@@ -213,12 +213,12 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def expert_plans() -> Callable[[int], DecodeExpertPlan]:
+def expert_plans() -> Callable[[int, int | None], DecodeExpertPlan]:
     device = torch.device("cuda", torch.cuda.current_device())
 
     @cache
-    def plan(local: int) -> DecodeExpertPlan:
-        return DecodeExpertPlan.build(device, local, enable_pdl=PDL)
+    def plan(local: int, balanced_rows: int | None) -> DecodeExpertPlan:
+        return DecodeExpertPlan.build(device, local, enable_pdl=PDL, balanced_rows=balanced_rows)
 
     return plan
 
@@ -228,7 +228,7 @@ def test_certified_cells(
     cell: Cell,
     certifying: Callable[[OpWrapper], None],  # noqa: F811
     expert_weights: Callable,
-    expert_plans: Callable[[int], DecodeExpertPlan],
+    expert_plans: Callable[[int, int | None], DecodeExpertPlan],
 ) -> None:
     """Each cell under inference mode, as the engine runs every forward.
 
@@ -244,9 +244,9 @@ def test_certified_cells(
     plan = None
     inputs = call_args[0]
     if spec.get("fused"):
-        plan = expert_plans(spec["local"])
+        plan = expert_plans(spec["local"], spec.get("balanced_rows"))
     elif spec.get("prefill"):
-        plan = replace(expert_plans(spec["local"]), prefill=True)
+        plan = replace(expert_plans(spec["local"], None), prefill=True)
         inputs = mxfp8_quantize.reference(inputs, False)
         ref_args[0] = inputs
     ref = op.reference(*ref_args)

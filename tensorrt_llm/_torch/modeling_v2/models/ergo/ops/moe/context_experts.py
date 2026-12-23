@@ -5,12 +5,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import mpi_comm, mpi_disabled
+from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.mapping import Mapping
 
 from ...comm_timeout import CommTimeout
@@ -22,8 +22,9 @@ if TYPE_CHECKING:
 class _Workspace:
     """The executor finds this resource as the plan module's comm attribute."""
 
-    def __init__(self, handle: McastGPUBuffer, local: torch.Tensor) -> None:
+    def __init__(self, handle: McastGPUBuffer, group_comm: Any, local: torch.Tensor) -> None:
         self.handle = handle
+        self._group_comm = group_comm
         self.local = local
         self._reset()
 
@@ -39,7 +40,7 @@ class _Workspace:
 
     def checkpoint_restore(self) -> None:
         # Fabric restore preserves all eight virtual addresses, but loses the protocol words.
-        if not self.handle.checkpoint_restore(mpi_comm().py2f()):
+        if not self.handle.checkpoint_restore(self._group_comm.py2f()):
             return
         ready = False
         try:
@@ -72,8 +73,8 @@ class ContextExperts(nn.Module):
             candidate = None
             if (
                 not mpi_disabled()
-                and mpi_comm().Get_size() == cls.ep_size
-                and mpi_comm().Get_rank() == mapping.tp_rank
+                and comm.Get_size() == cls.ep_size
+                and comm.Get_rank() == mapping.tp_rank
                 and mapping.local_rank == torch.cuda.current_device()
                 and not torch.cuda.is_current_stream_capturing()
             ):
@@ -91,8 +92,8 @@ class ContextExperts(nn.Module):
         # plan only after every device has also cleared its counters on the setup stream.
         ready = False
         try:
-            handle = _make_mnnvl_mcast_buffer(mpi_comm(), layout[0], mapping, True)
-            plan = cls(handle, mapping.tp_rank, layout, launch)
+            handle = _make_mnnvl_mcast_buffer(comm, layout[0], mapping, True)
+            plan = cls(handle, comm, mapping.tp_rank, layout, launch)
             ready = True
         finally:
             complete = all(comm.allgather(ready))
@@ -101,7 +102,12 @@ class ContextExperts(nn.Module):
         return plan
 
     def __init__(
-        self, handle: McastGPUBuffer, rank: int, layout: list[int], launch: Callable
+        self,
+        handle: McastGPUBuffer,
+        group_comm: Any,
+        rank: int,
+        layout: list[int],
+        launch: Callable,
     ) -> None:
         super().__init__()
         size, x, sf, ids, weights = layout
@@ -123,7 +129,7 @@ class ContextExperts(nn.Module):
         ):
             raise RuntimeError("Context expert workspace needs disjoint aligned peer mappings")
         local = self.peer_buffers[rank]
-        self.comm = _Workspace(handle, local)
+        self.comm = _Workspace(handle, group_comm, local)
         self.data = local[x:sf].view(torch.float8_e4m3fn).view(rows, 8192)
         self.scales = local[sf:ids].view(rows * 256)
         self.ids = local[ids:weights].view(torch.int64).view(rows, 8)

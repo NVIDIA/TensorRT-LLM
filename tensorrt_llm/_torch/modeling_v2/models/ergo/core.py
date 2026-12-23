@@ -104,6 +104,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import mnnvl_workspace_args
+from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 from tensorrt_llm._torch.models.modeling_speculative import (
@@ -114,7 +115,7 @@ from tensorrt_llm._torch.models.modeling_speculative import (
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS
-from tensorrt_llm._utils import get_hf_rope_theta, mpi_disabled
+from tensorrt_llm._utils import get_hf_rope_theta, mpi_comm, mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -455,6 +456,7 @@ class _TargetEmbedding(nn.Module):
 
 class ErgoDecoder(DecoderModel):
     _shared_group: list[int] | None = None
+    _mixed_global = False
 
     def __init__(
         self,
@@ -545,6 +547,14 @@ class ErgoDecoder(DecoderModel):
         self.dp_group = list(range(m.world_size))
         self.dp_process_group = (
             m.tp_group_pg.boxed() if mpi_disabled() and self.attention_dp else None
+        )
+
+        # A rank with no context can run decode while its peers prefill. Both targets must
+        # use the same reduction for gathered experts, including ranks with zero local rows.
+        self.dp_reduce_scatter: Callable[..., torch.Tensor] = (
+            functools.partial(ergo_reduce_scatter, rank=self.rank)
+            if self.attention_dp and self._mixed_global
+            else reducescatter
         )
 
         # The executor finds checkpointable communication on model modules.
@@ -772,7 +782,10 @@ class LayerTarget:
                     whole_rows=self._use_row_join
                     and d.replica_offset is not None
                     and d.local_slots == 64
-                    and core.model_config.use_cuda_graph,
+                    and core.model_config.use_cuda_graph
+                    and not mpi_disabled()
+                    and mpi_comm().Get_size() == mapping.tp_size
+                    and mpi_comm().Get_rank() == mapping.tp_rank,
                 )
                 self._collective_rows = self._collective.max_tokens
                 if self._collective.whole_rows is not None:
@@ -1428,8 +1441,8 @@ class LayerTarget:
             # The exchange returns complete sums. Gathered inputs still need reduce-scatter.
             routed = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
             if not exchange:
-                routed = ergo_reduce_scatter(
-                    routed, dp_sizes, core.dp_group, core.rank, core.dp_process_group
+                routed = core.dp_reduce_scatter(
+                    routed, dp_sizes, core.dp_group, process_group=core.dp_process_group
                 )
             if side is not None:
                 torch.cuda.current_stream(x.device).wait_stream(side)
@@ -1753,8 +1766,8 @@ class StagedDecoder(ErgoDecoder):
         shared_group: list[int] | None = None,
     ) -> None:
         self._shared_group = shared_group
-        super().__init__(model_config, step_targets=step_targets)
         self._mixed_global = mixed_global
+        super().__init__(model_config, step_targets=step_targets)
         self._share_heads = share_heads
         self._generation_only = generation_only
         if mixed_global:

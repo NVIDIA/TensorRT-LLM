@@ -465,6 +465,36 @@ class ErgoMxfp4Experts(OpWrapper):
             ),
         ),
         Cell(
+            why="first balanced TEP8 batch uses 16-row tiles",
+            spec=dict(
+                tokens=45,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=64,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                balanced_rows=90,
+            ),
+        ),
+        Cell(
+            why="balanced TEP8 reaches the 90-row capacity",
+            spec=dict(
+                tokens=90,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=64,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                balanced_rows=90,
+            ),
+        ),
+        Cell(
             why="a TP16 owner appends shared rows after nine speculative rows",
             spec=dict(
                 tokens=9,

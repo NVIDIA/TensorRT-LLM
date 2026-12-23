@@ -6,7 +6,7 @@ from collections.abc import Callable
 from collections.abc import Mapping as ReadOnlyMapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -17,9 +17,10 @@ from tensorrt_llm._torch.distributed.ops import (
     _get_mnnvl_workspace_comm,
     _make_mnnvl_mcast_buffer,
     _mnnvl_workspace_all_succeeded,
+    _mnnvl_workspace_size,
     use_mnnvl_fabric_handle,
 )
-from tensorrt_llm._utils import mpi_comm, mpi_disabled
+from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -101,6 +102,7 @@ class _WholeRows(torch.nn.Module):
     def __init__(
         self,
         handle: "McastGPUBuffer",
+        group_comm: Any,
         local: torch.Tensor,
         control: torch.Tensor,
         arena: _Addresses,
@@ -108,6 +110,7 @@ class _WholeRows(torch.nn.Module):
     ) -> None:
         super().__init__()
         self.handle = handle
+        self._group_comm = group_comm
         self.local = local
         self.control = control
         self.arena = arena
@@ -126,7 +129,15 @@ class _WholeRows(torch.nn.Module):
 
     def checkpoint_restore(self) -> None:
         # The handle retains each virtual address. Reset both protocols before allowing pushes.
-        if not self.handle.checkpoint_restore(mpi_comm().py2f()):
+        if mpi_disabled():
+            from tensorrt_llm._utils import torch_pybind11_abi
+
+            pending = self.handle.checkpoint_restore(
+                process_group=self._group_comm, pybind11_abi=torch_pybind11_abi()
+            )
+        else:
+            pending = self.handle.checkpoint_restore(self._group_comm.py2f())
+        if not pending:
             return
         ready = False
         try:
@@ -194,15 +205,14 @@ class CollectiveResidualPlan:
             raise ValueError(
                 "collective joins require SM103 TEP8 or TEP16 and uniform owner or replica windows"
             )
-        # The persistent grid needs one resident CTA per SM. Restore uses the complete TP group.
+        # The persistent grid needs one resident CTA per SM and the complete TP group.
         wide = _mnnvl_workspace_all_succeeded(
             comm,
             whole_rows
             and enable_pdl
             and ranks == 8
-            and not mpi_disabled()
-            and mpi_comm().Get_size() == ranks
-            and mpi_comm().Get_rank() == rank
+            and _mnnvl_workspace_size(comm) == ranks
+            and (comm.rank() if mpi_disabled() else comm.Get_rank()) == rank
             and torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
             == ROW_GRID,
         )
@@ -301,7 +311,7 @@ class CollectiveResidualPlan:
                     )
                     for kind in (KIND_ATTN, KIND_MOE)
                 )
-                row_plan = _WholeRows(handle, local, ctl, row_arena, row_launchers)
+                row_plan = _WholeRows(handle, comm, local, ctl, row_arena, row_launchers)
             result = cls(
                 rank,
                 ranks,

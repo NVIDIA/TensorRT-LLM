@@ -3,10 +3,10 @@
 """Certify the decode joins across two or four GB300 trays.
 
 Run from this directory with MASTER_ADDR and MASTER_PORT set for rank zero.
-Use NODES=2 for TEP8 or NODES=4 for TEP16. To include the two TP8 whole-row cells,
-use an MPI session with TLLM_DISABLE_MPI=0 and TRTLLM_ENABLE_PDL=1.
+Use NODES=2 for TEP8 or NODES=4 for TEP16. On 152-SM GPUs, the TP8 child
+checks the whole-row projection and balanced experts with PDL enabled.
 
-    TLLM_DISABLE_MPI=1 srun --nodes=$NODES --ntasks-per-node=4 --kill-on-bad-exit=1 \\
+    TLLM_DISABLE_MPI=1 TRTLLM_ENABLE_PDL=1 srun --nodes=$NODES --ntasks-per-node=4 --kill-on-bad-exit=1 \\
         python _ergo_collective_join_op_matrix.py
 
 CI sets RANK, WORLD_SIZE and LOCAL_RANK directly for each child.
@@ -193,6 +193,11 @@ def check_rank(rank: int) -> None:
             whole_rows=not replicas and ranks == 8,
         )
         if not replicas:
+            sms = torch.cuda.get_device_properties(plan.device).multi_processor_count
+            if ranks == 8 and enable_pdl and sms == 152:
+                assert plan.whole_rows is not None, (
+                    f"Missing TP8 whole-row plan with PDL={enable_pdl} and {sms} SMs"
+                )
             if plan.whole_rows is not None:
                 wide = plan.for_balanced_slots()
                 check_projection(wide)
