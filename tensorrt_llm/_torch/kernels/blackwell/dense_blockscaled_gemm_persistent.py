@@ -2611,8 +2611,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 cute.arch.relinquish_tmem_alloc_permit(
                     is_two_cta=use_2cta_instrs)
             epilog_threads = 32 * len(self.epilog_warp_id)
-            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id,
-                              number_of_threads=epilog_threads)
+            self._sync_epilogue(epilog_threads)
             if warp_idx == self.epilog_warp_id[0]:
                 if use_2cta_instrs:
                     cute.arch.mbarrier_arrive(tmem_dealloc_mbar_ptr,
@@ -2675,9 +2674,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
     @cute.jit
     def _sync_epilogue(self, threads: cutlass.Constexpr) -> None:
-        # Extra indexer warps join the same barrier from a separate branch.
-        if cutlass.const_expr(self.indexer_q_fusion
-                              and self.indexer_transform_warps > 4):
+        # Only a subset of the CTA participates in each indexer-Q barrier.
+        if cutlass.const_expr(self.indexer_q_fusion):
             prims.barrier_cta_sync(self.epilog_sync_bar_id,
                                    thread_count=threads)
         else:
