@@ -116,17 +116,15 @@ def test_a_static_input_copy_with_a_copier_is_merged_through_its_site():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("use_copier", [False, True])
-def test_helix_param_updates_route_through_device_copy_or_step_inputs(monkeypatch, use_copier):
+def test_helix_param_updates_route_through_device_copy(monkeypatch, use_copier):
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
     calls = []
-    monkeypatch.setattr(
-        step_inputs, "copy_metadata_", lambda dst, src: calls.append(("pack", dst.numel()))
-    )
-    monkeypatch.setattr(
-        device_copy, "copy", lambda site, dst, src: calls.append((site, dst.numel()))
-    )
-    monkeypatch.setattr(device_copy, "current", lambda: object() if use_copier else None)
+    monkeypatch.setattr(step_inputs, "copy_", lambda dst, src: calls.append(("pack", dst.numel())))
+    if use_copier:
+        monkeypatch.setattr(
+            device_copy, "copy", lambda site, dst, src: calls.append((site, dst.numel()))
+        )
 
     meta = TrtllmAttentionMetadata.__new__(TrtllmAttentionMetadata)
     meta.helix_position_offsets_cpu = torch.zeros(4, dtype=torch.int32)
@@ -144,7 +142,10 @@ def test_helix_param_updates_route_through_device_copy_or_step_inputs(monkeypatc
             (CopySite.ATTN_HELIX_GLOBAL_KV_LENS, 2),
         ]
     else:
-        assert calls == [("pack", 2), ("pack", 2), ("pack", 2)]
+        assert calls == []
+        assert meta.helix_position_offsets.tolist() == [5, 7, 0, 0]
+        assert meta.helix_is_inactive_rank.tolist() == [False, True, False, False]
+        assert meta.helix_global_kv_lens.tolist() == [6, 8, 0, 0]
 
 
 @pytest.mark.cpu_only
@@ -157,15 +158,13 @@ def test_token_inputs_coexistence_and_attention_dp_idle_unwritten_rows(
 
     calls = []
     zero_spans = []
-    monkeypatch.setattr(
-        step_inputs, "copy_metadata_", lambda dst, src: calls.append(("pack", dst.numel()))
-    )
-    monkeypatch.setattr(
-        device_copy, "copy", lambda site, dst, src: calls.append((site, dst.numel()))
-    )
-    monkeypatch.setattr(device_copy, "current", lambda: object() if use_copier else None)
+    monkeypatch.setattr(step_inputs, "copy_", lambda dst, src: calls.append(("pack", dst.numel())))
+    if use_copier:
+        monkeypatch.setattr(
+            device_copy, "copy", lambda site, dst, src: calls.append((site, dst.numel()))
+        )
+        monkeypatch.setattr(device_copy, "merges_now", lambda site: True)
     monkeypatch.setattr(device_copy, "is_open", lambda: False)
-    monkeypatch.setattr(device_copy, "merges_now", lambda site: use_copier)
     monkeypatch.setattr(dec_inputs, "prefer_pinned", lambda: False)
     monkeypatch.setattr(
         dec_inputs, "_zero_fill_row_spans", lambda buf, spans: zero_spans.extend(spans)
@@ -215,7 +214,11 @@ def test_token_inputs_coexistence_and_attention_dp_idle_unwritten_rows(
             (CopySite.INPUT_DRAFT_TOKENS, 3),
         ]
     else:
-        assert calls == [("pack", expected_ids), ("pack", 3)]
+        assert calls == []
+        assert inp._buffers.input_ids_cuda[:expected_ids].tolist() == (
+            [1, 1, 1] if adp_idle else [10, 11]
+        )
+        assert inp._buffers.draft_tokens_cuda[:3].tolist() == [20, 21, 22]
     assert zero_spans == ([] if adp_idle else [(2, 3)])
 
 
@@ -225,14 +228,12 @@ def test_spec_batch_slot_ids_coexistence(monkeypatch, use_copier):
     from tensorrt_llm._torch.speculative import interface as spec_iface
 
     calls = []
-    monkeypatch.setattr(
-        step_inputs, "copy_metadata_", lambda dst, src: calls.append(("pack", src.tolist()))
-    )
-    monkeypatch.setattr(
-        device_copy, "copy", lambda site, dst, src: calls.append((site, src.tolist()))
-    )
-    monkeypatch.setattr(device_copy, "current", lambda: object() if use_copier else None)
-    monkeypatch.setattr(device_copy, "merges_now", lambda site: use_copier)
+    monkeypatch.setattr(step_inputs, "copy_", lambda dst, src: calls.append(("pack", src.tolist())))
+    if use_copier:
+        monkeypatch.setattr(
+            device_copy, "copy", lambda site, dst, src: calls.append((site, src.tolist()))
+        )
+        monkeypatch.setattr(device_copy, "merges_now", lambda site: True)
     monkeypatch.setattr(spec_iface, "prefer_pinned", lambda: False)
 
     meta = spec_iface.SpecMetadata.__new__(spec_iface.SpecMetadata)
@@ -265,4 +266,5 @@ def test_spec_batch_slot_ids_coexistence(monkeypatch, use_copier):
     if use_copier:
         assert calls == [(CopySite.SPEC_BATCH_SLOT_IDS, [2, 0])]
     else:
-        assert calls == [("pack", [2, 0])]
+        assert calls == []
+        assert meta.batch_slot_ids.tolist() == [2, 0, 0, 0]
