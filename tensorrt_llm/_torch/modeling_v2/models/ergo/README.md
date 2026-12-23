@@ -202,7 +202,19 @@ For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
 **Attention DP.** Set `enable_attention_dp: true` and
 `prefill_cuda_graph_backend: disabled` on both DP8 context and DP16 generation
 workers. Each rank holds all eight KV heads for its requests.
-Size the host cache per rank. Keep window recovery disabled. With `all_reusable`
+Size the host cache per rank. Keep window recovery disabled. With a 512-token
+sliding window, DP8 can round a partial prefill chunk down to a 32-token
+page boundary while keeping the 256-token minimum budget. Prompt ends and
+explicit snapshot points retain their own boundaries.
+
+For transfers from DP8 to DP16, the workers use the fabric batch writer
+when the receiving pools can be mapped and the transfer is eligible.
+NIXL handles setup, notifications and ineligible copies. Large, fragmented
+histories benefit most. Small contiguous writes can take longer and the
+first peer mapping adds startup work. Set `TRTLLM_KV_FABRIC_WRITE=0` on
+both workers to disable this path.
+
+With `all_reusable`
 block reuse and a positive `swa_endpoint_rewind_tokens`, the DP8 context worker
 retains the last two windows of a continuing prefix. Cache pressure can still
 evict these windows.
@@ -290,8 +302,9 @@ verification. Batch sizes count requests per rank after graph padding.
   Local routing can change the order of nearly tied experts.
   Other batches use the gathered path. The residual kernel can prepare the
   MXFP8 inputs from seven requests, or six with paired shared experts.
-  At 5–9 requests, the residual join can sum the two shared expert
-  contributions in FP32 before rounding and normalizing the shared output.
+  With paired shared experts, the residual join sums both BF16 contributions
+  in FP32 for all 1–12 request batches on this path. It then rounds the sum to
+  BF16 before normalization.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 5–10 requests per rank and DP16 for 2–9. Other batch sizes keep the

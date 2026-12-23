@@ -4845,25 +4845,29 @@ class TestChunkedContext:
         assert ids(out.context_requests) == [0]
         assert req.context_chunk_size == 100  # last chunk, no rounding
 
-    def test_budget_limits_chunk(self):
+    @pytest.mark.parametrize(
+        "block_size, unit, block_aligned, expected",
+        [(64, 64, False, 256), (32, 256, False, 256), (32, 256, True, 288)],
+    )
+    def test_budget_limits_chunk(self, block_size, unit, block_aligned, expected):
         mgr = make_kv_cache_manager(
-            tokens_per_block=64,
+            tokens_per_block=block_size,
             enable_joint_kv_cache_reuse=True,
         )
-        draft_mgr = make_kv_cache_manager(tokens_per_block=64)
+        draft_mgr = make_kv_cache_manager(tokens_per_block=block_size)
         sched = make_scheduler(
             mgr,
             max_num_tokens=300,
-            ctx_chunk_config=(None, 64),
+            ctx_chunk_config=(None, unit),
+            block_aligned_context_chunks=block_aligned,
             draft_kv_cache_manager=draft_mgr,
         )
         req = make_ctx_request(0, context_remaining_length=1000)
         out = sched.schedule_request([req], set())
         assert ids(out.context_requests) == [0]
-        # 300 // 64 * 64 = 256
-        assert req.context_chunk_size == 256
-        mgr.resize_context.assert_called_once_with(req, 256)
-        draft_mgr.try_allocate_draft_context.assert_called_once_with(req, 256)
+        assert req.context_chunk_size == expected
+        mgr.resize_context.assert_called_once_with(req, expected)
+        draft_mgr.try_allocate_draft_context.assert_called_once_with(req, expected)
 
     def test_remote_tail_source_larger_than_budget_is_chunked(self):
         mgr = make_kv_cache_manager(tokens_per_block=64)
@@ -4889,9 +4893,15 @@ class TestChunkedContext:
         assert ids(out.context_requests) == [0]
         assert pending.context_chunk_size == 0
 
-    def test_min_budget_check(self):
-        mgr = make_kv_cache_manager(tokens_per_block=64)
-        sched = make_scheduler(mgr, max_num_tokens=50, ctx_chunk_config=(None, 64))
+    @pytest.mark.parametrize("block_size, block_aligned", [(64, False), (32, True)])
+    def test_min_budget_check(self, block_size, block_aligned):
+        mgr = make_kv_cache_manager(tokens_per_block=block_size)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=50,
+            ctx_chunk_config=(None, 64),
+            block_aligned_context_chunks=block_aligned,
+        )
         req = make_ctx_request(0, context_remaining_length=1000)
         out = sched.schedule_request([req], set())
         assert len(out.context_requests) == 0  # 50 < 64 min budget

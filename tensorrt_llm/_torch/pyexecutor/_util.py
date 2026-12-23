@@ -6618,6 +6618,8 @@ def create_py_executor_resources(
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
             store_lease_touch=model_hooks.store_lease_touch,
+            block_aligned_context_chunks=(
+                model_hooks.block_aligned_context_chunks),
             enable_context_only_preemption=model_hooks.ctx_only_preemption,
             # Least-progress victims where context-only preemption applies
             # (a disaggregated context worker).

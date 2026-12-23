@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -44,7 +45,6 @@ class DecodeTarget(StagedDecodeTarget):
 
     overlap = True
     _verify_sms = 0
-    _paired_join_rows = range(5 * QUERY_ROWS, 10 * QUERY_ROWS, QUERY_ROWS)
     _verify_rows = range(QUERY_ROWS, 12 * QUERY_ROWS + 1, QUERY_ROWS)
 
     def __init__(
@@ -185,6 +185,7 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
     """Reserve global KV staging at load for the longest context the worker admits."""
 
     step_targets = (PrefillTarget, DecodeTarget)
+    runtime_hooks = replace(PagedModel.runtime_hooks, kv_fabric_write=True)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
