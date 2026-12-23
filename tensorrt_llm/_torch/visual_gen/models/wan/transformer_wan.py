@@ -1067,6 +1067,8 @@ class WanTransformer3DModel(BaseDiffusionModel):
 
         # Time and text/image embeddings. WAN timestep embeddings use the
         # scheduler's 1000-step scale internally.
+        if timestep is None:
+            raise ValueError("WAN requires a timestep tensor.")
         timestep_for_embedding = timestep * 1000
         # Timestep shape: [batch_size] or [batch_size, seq_len]
         if timestep_for_embedding.ndim == 2:

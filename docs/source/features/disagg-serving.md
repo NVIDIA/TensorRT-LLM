@@ -14,6 +14,7 @@
   - [trtllm-serve](#trtllm-serve)
   - [Multiple Instances](#multiple-instances)
   - [Coordinator and Worker Fleet](#coordinator-and-worker-fleet)
+  - [DeepSeek-V4.1 host Engram sharing](#deepseek-v41-host-engram-sharing)
 - [Environment Variables](#environment-variables)
 - [Troubleshooting and FAQ](#troubleshooting-and-faq)
 
@@ -456,6 +457,96 @@ generation_servers:
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request. Authentication mismatches exit immediately without waiting for the timeout.
 ```
 
+### DeepSeek-V4.1 host Engram sharing
+
+The PyTorch DeepSeek-V4.1 model can share host Engram tables across nodes in
+one multi-node NVLink (MNNVL) domain. This feature is off by default.
+Generation workers load the weights and scales into host NUMA memory.
+Context GPUs read those bytes directly through a read-only CUDA mapping.
+An import avoids a second pinned host table. Context workers still read the checkpoint for verification.
+With sharing enabled, `modeling_v2: auto` selects the built-in DeepSeek-V4.1 model.
+Use `modeling_v2: "off"` to select it explicitly. The `require` mode rejects sharing before loading weights.
+
+Use the same immutable checkpoint on both workers. Both workers must run as the same user.
+The GPUs must support host NUMA virtual memory management.
+Grant both workers access to the same IMEX channel.
+Keep node-local table sharing enabled. Leave `TRTLLM_ENGRAM_DISABLE_NODE_SHARE` unset.
+Shared tables do not support in-place refit.
+
+Create a new private directory on a shared filesystem for each launch.
+Set its mode to `0700` before either worker starts.
+Use a literal absolute path without symbolic links or environment variables.
+Treat handle files as credentials. Restrict directory access to trusted workers.
+Serving infers the direction from the server role. An explicit role must match the server role.
+Outside serving, set `role: gen_export` or `role: ctx_import` in `fabric_sharing`.
+
+For generation TP4 and context TP2, add this block to the generation worker's
+`--config` file.
+
+```yaml
+engram_config:
+  fabric_sharing:
+    directory: /shared/run-42/engram
+    num_export_shards: 2
+```
+
+Use the same directory in the context worker's `--config` file.
+
+```yaml
+engram_config:
+  fabric_sharing:
+    directory: /shared/run-42/engram
+    discovery_timeout_s: 60
+```
+
+- Set `num_export_shards` on generation workers to the context table parallelism.
+  Context workers derive the count from their own Engram exchange group.
+  A combined disaggregated configuration can use one top-level `engram_config` block.
+  The launcher ignores workers with `num_instances: 0` when it resolves roles and shard counts.
+  For a generation-only launch, set `num_export_shards` explicitly.
+  With both workers active and no context attention DP, the launcher can infer the shard count from the context TP size.
+  With context attention DP, specify the generation shard count. The launcher rejects known layout conflicts before loading weights.
+  With attention DP, table parallelism is the Engram exchange group size.
+  The context table parallelism must divide the generation table parallelism. Place each group of consecutive generation ranks on one node.
+  The ranks share one allocation through POSIX file descriptors.
+- For attention DP, each Engram exchange group supplies one replica.
+  Context workers discover all matching replicas in the directory.
+  For example, 24 heads and generation DEP16 give two groups of eight ranks.
+  Each owner publishes a separate mode `0600` file after it fills the table.
+  Instances on the same node can share one owner. Its record disappears when the owner exits normally.
+  An abrupt exit can leave a stale record.
+- Start generation workers first. A context worker waits up to `discovery_timeout_s` seconds
+  for each Engram table (0 to 3600, default 60). The waits are sequential.
+  The two Flash tables can therefore wait up to 120 seconds with the default.
+  Zero checks once. This limit applies to polling. Filesystem calls, CUDA calls,
+  verification and local loading can take additional time.
+  On NFS, prefer the default close-to-open consistency. With `nocto`, allow extra time
+  for directory caching in `discovery_timeout_s`. Check the mount's `acdirmax` value (default 60 seconds).
+  Use a mount with close-to-open consistency if the total exceeds 3600 seconds.
+- The context worker orders available records by its hostname and the record name.
+  If only one publisher is ready, all readers can select it. The worker compares every weight
+  and scale byte with its checkpoint in bounded chunks. It tries other available records
+  after an invalid handle, a failed import or a mismatch. It tries each record once
+  and continues polling for new records until it verifies a table or reaches the deadline.
+  This includes replacement records from a restarted generation worker.
+- A grouped allocation can fail before the generation worker publishes a handle.
+  The owner tells the entire group to load per-rank tables. Only the local allocation can trigger
+  the existing page-cache eviction policy. Set `TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0`
+  to disable that policy. If no usable record is available by the deadline,
+  the context worker logs a warning and loads locally. Reserve host memory for this case.
+
+A generation group can span NUMA nodes. Some generation GPUs then read the other
+NUMA node's memory on every decode step. Context lookups also consume fabric bandwidth.
+Measure decode latency and prefill latency with your workload before enabling sharing in production.
+
+**Failure and restart.** Local fallback is available only during loading.
+Context workers keep reading their imported tables. A generation worker exit,
+a node failure or an IMEX restart can invalidate a mapping. Affected context workers
+can stop and lose all in-flight requests. Drain and stop context workers first.
+Restart the generation workers before restarting the affected context workers.
+Remove the launch directory after all workers exit.
+To disable sharing, omit `fabric_sharing` from `engram_config` on both sides and restart.
+
 ### DeepSeek-V4.1 DSpark context KV
 
 For ordinary native KV transfer, enable the same DSpark configuration on both
@@ -835,7 +926,7 @@ measured zero overhead. Diagnostics do not change admission or timeout policy.
 
 *Q. What are the limitations of disaggregated serving in TRT-LLM?*
 
-A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ, and TRT-LLM will handle the heterogeneity of KV cache.
+A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ. TensorRT LLM handles the heterogeneity of the KV cache. Both phases of a request must use the same `schedule_style`. The Python transceiver refuses either mismatched pairing. An unset `schedule_style` counts as `context_first`. On a refusal it writes no KV and fails the transfer and the generation request.
 
 *Q. Can a TRT-LLM server instance handle both context-only requests and generation-only requests?*
 

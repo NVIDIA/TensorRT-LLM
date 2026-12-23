@@ -5196,6 +5196,9 @@ class _DSparkHeadMixin:
     them (:meth:`draft_confidence_logits`) for the verification scheduler.
     """
 
+    config: PretrainedConfig
+    block_size: int
+
     def _init_dspark_heads(
         self,
         cfg,

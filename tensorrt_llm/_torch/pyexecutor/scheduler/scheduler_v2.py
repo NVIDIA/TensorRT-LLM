@@ -17,7 +17,7 @@ import enum
 import os
 import time
 from collections import Counter
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from tensorrt_llm._utils import env_switch
 from tensorrt_llm.llmapi.llm_args import (
@@ -51,6 +51,9 @@ from .scheduler import (
     drop_decoder_context_requests_waiting_for_encoder_output,
     request_lifetime,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotHost
 
 # Prefetch candidate selection (scheduler_config.context_prefetch_hold): engaged passes between
 # two log lines.
@@ -4108,7 +4111,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         (the GDN cache manager's in-forward snapshots), which saves the extra
         context iteration of the short tail [P, prompt end).
         """
-        manager = self.kv_cache_manager
+        manager: "InforwardSnapshotHost" = self.kv_cache_manager
         pos = req.context_current_position
         point = pos + chunk_size
         end = req.prompt_len

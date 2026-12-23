@@ -3475,6 +3475,19 @@
           "status": "prototype",
           "title": "Encoder Max Num Tokens"
         },
+        "engram_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EngramRuntimeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Runtime settings for DeepSeek-V4.1 Engram tables.",
+          "status": "prototype"
+        },
         "env_overrides": {
           "anyOf": [
             {
@@ -6259,6 +6272,82 @@
         "dtype"
       ],
       "title": "EncodeExtraInputSpec",
+      "type": "object"
+    },
+    "EngramFabricConfig": {
+      "additionalProperties": false,
+      "description": "Share DeepSeek-V4.1 host Engram tables across one NVLink domain.",
+      "properties": {
+        "directory": {
+          "description": "Absolute path to a private shared directory for this launch.",
+          "pattern": "^(?:/(?:\\.{0,2}[^./$\\x00]|\\.\\.\\.)[^/$\\x00]*)+/?$",
+          "title": "Directory",
+          "type": "string"
+        },
+        "discovery_timeout_s": {
+          "default": 60.0,
+          "description": "Maximum polling time per context table in seconds. Zero checks once.",
+          "maximum": 3600,
+          "minimum": 0,
+          "title": "Discovery Timeout S",
+          "type": "number"
+        },
+        "num_export_shards": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Generation shard count. Context workers use their Engram exchange size.",
+          "title": "Num Export Shards"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "gen_export",
+                "ctx_import"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Infer the direction from the server role. Set it explicitly outside serving.",
+          "title": "Role"
+        }
+      },
+      "required": [
+        "directory"
+      ],
+      "title": "EngramFabricConfig",
+      "type": "object"
+    },
+    "EngramRuntimeConfig": {
+      "additionalProperties": false,
+      "description": "Runtime settings for the Engram module.",
+      "properties": {
+        "fabric_sharing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EngramFabricConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share host Engram tables over MNNVL. Disabled by default."
+        }
+      },
+      "title": "EngramRuntimeConfig",
       "type": "object"
     },
     "ExecutorRuntimeConfig": {
@@ -14011,6 +14100,19 @@
       "description": "Maximum number of encoder tokens. For encoder-decoder models, this limits the total encoder tokens of the requests encoded in one iteration: encoder requests beyond it wait for later iterations, and a request whose encoder tokens alone exceed it is rejected. It also limits encoder CUDA graph total-token buckets. For multimodal models, it limits encoder attention tokens scheduled in one iteration and is shared across all encoded modalities. It falls back to `max_num_tokens` when unset. Because an atomic multimodal item cannot be split, the effective budget is raised to the model's largest atomic item when necessary.",
       "status": "prototype",
       "title": "Encoder Max Num Tokens"
+    },
+    "engram_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EngramRuntimeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Runtime settings for DeepSeek-V4.1 Engram tables.",
+      "status": "prototype"
     },
     "env_overrides": {
       "anyOf": [

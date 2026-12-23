@@ -75,7 +75,7 @@ def _is_dummy_request(request: LlmRequest) -> bool:
     return request.is_dummy_request is True
 
 
-def is_one_token_request(request: LlmRequest) -> bool:
+def is_one_token_request(request: PythonLlmRequest) -> bool:
     """Whether a combined request ends with its context phase.
 
     A beam-width-one context-and-generation request with max_tokens=1 takes its
@@ -854,7 +854,7 @@ class KvCacheConnectorSchedulerOutputRequest:
         self.block_ids_by_layer_group: List[List[int]] = []
         self.tokens = []
 
-    def update_and_build_data(self, req: LlmRequest, kv_cache_manager: "KVCacheManager"):
+    def update_and_build_data(self, req: PythonLlmRequest, kv_cache_manager: "KVCacheManager"):
         from ..kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
         is_v2 = isinstance(kv_cache_manager, KVCacheManagerV2)
@@ -1427,7 +1427,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def accept_prefix_load(
         self,
-        request: LlmRequest,
+        request: PythonLlmRequest,
         start: int,
         end: int,
         block_ids_by_layer_group: List[List[int]],
@@ -1599,7 +1599,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         return num_tokens, load_kv_async
 
     def commit_new_matched_tokens(
-        self, request: LlmRequest, num_tokens: int, load_kv_async: bool
+        self, request: PythonLlmRequest, num_tokens: int, load_kv_async: bool
     ) -> None:
         """Register the runtime's side of an answered query.
 
@@ -1677,7 +1677,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.commit_new_matched_tokens(request, num_tokens, load_kv_async)
         return num_tokens
 
-    def refuses(self, request: LlmRequest) -> bool:
+    def refuses(self, request: PythonLlmRequest) -> bool:
         """Whether this request can violate the connector's append-only contract."""
         return (
             self.speculative_prefill_only

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 from torch import nn
+from typing_extensions import NotRequired, TypedDict
 
 from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
@@ -190,8 +191,19 @@ def _dspark_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) 
     return int(max_ctx) + int(max_draft_len) + int(block_size) + 3
 
 
+class _PolicyWindowOutput(TypedDict):
+    new_tokens: torch.Tensor
+    new_tokens_lens: torch.Tensor
+    next_draft_tokens: torch.Tensor
+    next_new_tokens: torch.Tensor
+    verify_lens: NotRequired[torch.Tensor]
+    verify_lens_in_output_order: NotRequired[bool]
+    host_policy_windows_snapshot: NotRequired[bool]
+    native_uniform_verify: NotRequired[bool]
+
+
 def _publish_policy_window_output(
-    outputs: dict[str, torch.Tensor | bool],
+    outputs: _PolicyWindowOutput,
     verify_lens: Optional[torch.Tensor],
     *,
     num_contexts: int,
@@ -509,6 +521,9 @@ class DSparkConfidenceMixin:
     (request id -> confidence row) and :meth:`_batch_slot_buffer` (batch
     position -> row).
     """
+
+    spec_config: "DSparkDecodingConfig"
+    _req_to_slot: dict[int, int]
 
     def _init_confidence_state(self) -> None:
         # ``return_confidence`` is read once here (never per step) so the

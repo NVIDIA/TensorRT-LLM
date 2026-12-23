@@ -13,10 +13,9 @@ from enum import Enum
 from typing import Any, Callable, Optional, TypeAlias, TypeVar, cast
 
 import torch
-from strenum import StrEnum
 
 from tensorrt_llm.bindings import internal as tb_internal
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 from tensorrt_llm.logger import logger
 
 from ...tensor_lru_cache import CacheAcquireResult, TensorLRUCache
@@ -668,6 +667,9 @@ class BindCapacityScheduler(CapacityScheduler):
 
 
 class MicroBatchScheduler(ABC):
+    no_schedule_until_state: LlmRequestState
+    no_schedule_after_state: LlmRequestState
+
     @abstractmethod
     def schedule(
         self, active_requests: RequestList, inflight_request_ids: set[int]
@@ -687,7 +689,7 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         self,
         max_batch_size: int,
         max_num_tokens: int = None,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         no_schedule_until_state: LlmRequestState = LlmRequestState.CONTEXT_INIT,
         no_schedule_after_state: LlmRequestState = LlmRequestState.GENERATION_TO_COMPLETE,
     ) -> None:
@@ -3007,7 +3009,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
         kv_cache_manager: object | None,
         peft_cache_manager: object | None,
         scheduler_policy: CapacitySchedulerPolicy,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         cross_kv_cache_manager: object | None = None,
         two_step_lookahead: bool = False,
         scheduler_capacity: Optional[int] = None,
