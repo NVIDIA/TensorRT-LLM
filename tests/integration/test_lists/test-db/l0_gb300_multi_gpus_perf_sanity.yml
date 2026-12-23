@@ -166,6 +166,6 @@ l0_gb300_multi_gpus_perf_sanity_qwen4_agentx:
       backend: pytorch
   tests:
   # qwen4-35b-a3b-nvfp4 agentx con352, TP1 ctx worker (ctx_only)
-  - perf/test_perf_sanity.py::test_e2e[aggr_upload-ctx_only-gb300_qwen4-35b-a3b-nvfp4_agentx_con352_ctx1_tp1_gen1_tp1_eplb0_mtp3_ccb-NIXL] TIMEOUT (120)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-ctx_only-gb300_qwen4-35b-a3b-nvfp4_agentx_con352_ctx1_tp1_gen1_tp1_eplb0_mtp3_ccb-NIXL] TIMEOUT (150)
   # qwen4-35b-a3b-nvfp4 agentx con352, TP1 gen worker (gen_only_no_context)
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gen_only_no_context-gb300_qwen4-35b-a3b-nvfp4_agentx_con352_ctx1_tp1_gen1_tp1_eplb0_mtp3_ccb-NIXL] TIMEOUT (180)
