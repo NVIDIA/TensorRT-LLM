@@ -113,10 +113,11 @@ def _prepare_context(
         counts.append((t, values))
         return t
 
-    inputs = [vector(x) for x in (tuple(accumulate(q, initial=0)), q, kv)]
+    cu_q = vector(tuple(accumulate(q, initial=0)))
+    query_lens, kv_lens = vector(q), vector(kv)
     groups = []
     for stage in plan.stages:
-        group = [vector(x) for x in (stage.requests, stage.pages, stage.first_pages)]
+        group = vector(stage.requests), vector(stage.pages), vector(stage.first_pages)
         calls = []
         for call in stage.calls:
             ps = call.pieces
@@ -161,7 +162,9 @@ def _prepare_context(
     tab = (gpu[t.storage_offset() : t.storage_offset() + t.numel()].view(t.shape) for t in tables)
     stages = tuple(
         PageGroup(
-            *(gpu[t] for t in group),
+            gpu[requests],
+            gpu[pages],
+            gpu[first],
             maxp,
             tuple(
                 ContextCall(rows, next(tab), gpu[lengths], gpu[cq], gpu[ck], mq, mk)
@@ -171,9 +174,9 @@ def _prepare_context(
             ragged,
             None if compact is None else (gpu[compact[0]], gpu[compact[1]]),
         )
-        for group, maxp, calls, split, ragged, compact in groups
+        for (requests, pages, first), maxp, calls, split, ragged, compact in groups
     )
-    return Context(*(gpu[t] for t in inputs), sum(q), max(q), stages)
+    return Context(gpu[cu_q], gpu[query_lens], gpu[kv_lens], sum(q), max(q), stages)
 
 
 class _Pool(NamedTuple):
@@ -210,6 +213,8 @@ def _attend_paged(
 
 class _HeadWork(NamedTuple):
     rank: int
+    stage: int
+    start: int
     rows: int
     pages: int
     calls: tuple[ContextCall, ...]
@@ -292,24 +297,27 @@ class _HeadExchange:
     def plan(self, q: list[int], kv: list[int], ordinals: torch.Tensor) -> tuple[_HeadWork, ...]:
         batches = self.comm.allgather((q, kv))
         work = []
-        for rank in shared_head_owners(batches, self.limits.scratch_pages):
+        for rank, stage, requests in shared_head_owners(batches, self.limits.scratch_pages):
             queries, lengths = batches[rank]
-            ctx = _prepare_context(self.limits, queries, lengths, self.key.device, ordinals)
-            pages = sum((length + 31) // 32 for length in lengths)
-            work.append(_HeadWork(rank, ctx.rows, pages, ctx.groups[0].calls))
+            start = sum(queries[: requests.start])
+            q_rows, kv_rows = queries[requests], lengths[requests]
+            ctx = _prepare_context(self.limits, q_rows, kv_rows, self.key.device, ordinals)
+            pages = sum((length + 31) // 32 for length in kv_rows)
+            work.append(_HeadWork(rank, stage, start, ctx.rows, pages, ctx.groups[0].calls))
         return tuple(work)
 
     def run(
         self,
         work: tuple[_HeadWork, ...],
-        owns: bool,
+        owned_rows: slice | None,
         q: torch.Tensor,
         out: torch.Tensor,
         workspace: torch.Tensor,
         counter: torch.Tensor,
     ) -> None:
         head = self.rank
-        if owns:
+        if owned_rows is not None:
+            q, out = q[owned_rows], out[owned_rows]
             device_copy.copy(
                 _CopySite.SHARE_QUERY,
                 self.local.query[:, : len(q)],
@@ -336,7 +344,7 @@ class _HeadExchange:
                 _CopySite.RETURN_HEAD, peer.output[head, : item.rows], self.output[: item.rows]
             )
         allgather(self.sync, None, self.group)
-        if owns:
+        if owned_rows is not None:
             device_copy.copy(
                 _CopySite.JOIN_HEADS,
                 out.view(-1, 8, 8, 128),
@@ -354,6 +362,7 @@ class PageStep:
     context: Context
     shared: tuple[_HeadWork, ...] = ()
     scratch: tuple[torch.Tensor, torch.Tensor] | None = None
+    owned_rows: slice | None = None
 
 
 class PagedGlobalAttention:
@@ -369,6 +378,8 @@ class PagedGlobalAttention:
         share_heads: bool = False,
         generation_only: bool = False,
     ) -> None:
+        if config.pretrained_config is None:
+            raise ValueError("Global FP8 attention requires the model configuration")
         self.kv_heads = kv_heads
         self.query_heads = config.pretrained_config.num_attention_heads // (
             1 if config.mapping.enable_attention_dp else config.mapping.attn_tp_size
@@ -512,6 +523,7 @@ class PagedGlobalAttention:
                 scratch = (key, torch.empty_like(key))
             ctx = _prepare_context(limits, q, kv, self.key.device, self.ordinals)
         shared = ()
+        owned_rows = None
         # Use the same group-wide bound even on ranks with no context rows.
         # The causal work per key cannot exceed the number of local queries.
         if (
@@ -520,8 +532,23 @@ class PagedGlobalAttention:
             and max(md.all_rank_num_tokens) > HEAD_SHARE_MIN_ROWS
         ):
             shared = self.exchange.plan(q, kv, self.ordinals)
+            for item in shared:
+                if item.rank == self.exchange.rank:
+                    owned_rows = slice(item.start, item.start + item.rows)
+                    # Stage the shared group last so the peer reads see its pages.
+                    groups = list(ctx.groups)
+                    groups.append(groups.pop(item.stage))
+                    ctx = ctx._replace(groups=tuple(groups))
+                    break
         return PageStep(
-            manager, pools, tables, md.kv_lens_cuda_runtime[: md.num_seqs], ctx, shared, scratch
+            manager,
+            pools,
+            tables,
+            md.kv_lens_cuda_runtime[: md.num_seqs],
+            ctx,
+            shared,
+            scratch,
+            owned_rows,
         )
 
     def attend(
@@ -565,7 +592,6 @@ class PagedGlobalAttention:
         q = qkv[:, : self.query_heads * 128].unflatten(1, (self.query_heads, 128))
         o = out.view(-1, self.query_heads, 128)
         exchange = self.exchange
-        owns = exchange is not None and any(w.rank == exchange.rank for w in step.shared)
         for group in ctx.groups:
             key, value = step.scratch or (self.key, self.value)
             ergo_stage_kv(
@@ -579,7 +605,7 @@ class PagedGlobalAttention:
                 max_pages=group.max_pages,
                 compact=group.compact,
             )
-            if owns:
+            if step.owned_rows is not None and group is ctx.groups[-1]:
                 continue
             if self.split_workspace is not None:
                 for batch in group.split:
@@ -596,9 +622,7 @@ class PagedGlobalAttention:
                     )
             _attend_paged(group.calls, q, key, value, o, self.workspace, self.counter)
         if exchange is not None and step.shared:
-            exchange.run(
-                step.shared, owns, q[: ctx.rows], o[: ctx.rows], self.workspace, self.counter
-            )
+            exchange.run(step.shared, step.owned_rows, q, o, self.workspace, self.counter)
         if n < lengths.numel():
             ergo_paged_verify(
                 q[ctx.rows :],

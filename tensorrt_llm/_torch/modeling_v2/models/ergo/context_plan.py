@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import accumulate, groupby
 from typing import Sequence
@@ -65,41 +66,65 @@ class Limits:
         return (self.sms // self.query_heads) * QUERY_TILE
 
 
+def _page_groups(pages: Sequence[int], capacity: int) -> Iterator[slice]:
+    """Pack consecutive whole histories into the staging buffer in request order."""
+    start = used = 0
+    for i, count in enumerate(pages):
+        if used + count > capacity:
+            yield slice(start, i)
+            start, used = i, 0
+        used += count
+    if used:
+        yield slice(start, len(pages))
+
+
 def shared_head_owners(
     batches: Sequence[tuple[list[int], list[int]]], scratch_pages: int
-) -> tuple[int, ...]:
-    """Split the heaviest complete context batches if it shortens the critical path.
+) -> tuple[tuple[int, int, slice], ...]:
+    """Choose at most one stage per rank to share, in descending order of rank load.
 
-    Compare the slowest remaining rank plus one KV head of each shared batch
-    against the unsplit cost. All ranks see the same request lengths in rank order.
+    All ranks see the same request lengths in rank order. The shared stage stays
+    in the owner's scratch until its peers finish reading, so all other stages
+    on that rank contribute to the local part of the critical path.
     """
-    loads = [
-        sum(n * (2 * length - n + 1) // 2 for n, length in zip(q, kv, strict=True))
+    work = [
+        [n * (2 * length - n + 1) // 2 for n, length in zip(q, kv, strict=True)]
         for q, kv in batches
     ]
+    loads = [sum(w) for w in work]
     order = sorted(range(len(batches)), key=loads.__getitem__, reverse=True)
-    peak = loads[order[0]]
-    best = peak
-    shared = 0
-    count = 0
-    for i, rank in enumerate(order[:-1], 1):
+    peak = best = loads[order[0]]
+    shared = residual = count = 0
+    owners = []
+    for rank, next_rank in zip(order, order[1:], strict=False):
         _, kv = batches[rank]
-        pages = sum(ceildiv(k, PAGE_TOKENS) for k in kv)
-        # Short queries do too little computation per exchanged page. A shared
-        # history must fit in one stage until all readers have consumed it.
-        if (
-            loads[rank] < 64 * 1024**2
-            or loads[rank] < HEAD_SHARE_MIN_ROWS * sum(kv)
-            or pages > scratch_pages
-        ):
+        pages = [ceildiv(k, PAGE_TOKENS) for k in kv]
+        if any(count > scratch_pages for count in pages):
             break
-        shared += loads[rank] + pages * PAGE_TOKENS * _HEAD_TRANSFER_ROWS
-        cost = loads[order[i]] + ceildiv(shared, len(batches))
+        # Maximize work removed from the owner after charging its own head and transfers.
+        gain = 0
+        choice = None
+        for stage, requests in enumerate(_page_groups(pages, scratch_pages)):
+            load = sum(work[rank][requests])
+            if load < 64 * 1024**2 or load < HEAD_SHARE_MIN_ROWS * sum(kv[requests]):
+                continue
+            transfer = sum(pages[requests]) * PAGE_TOKENS * _HEAD_TRANSFER_ROWS
+            saved = (len(batches) - 1) * load - transfer
+            if saved > gain:
+                gain = saved
+                choice = stage, requests, load, transfer
+        if choice is None:
+            break
+        stage, requests, load, transfer = choice
+        owners.append((rank, stage, requests))
+        shared += load + transfer
+        residual = max(residual, loads[rank] - load)
+        cost = max(residual, loads[next_rank]) + ceildiv(shared, len(batches))
         if cost < best:
-            count = i
+            count = len(owners)
             best = cost
     # Leave headroom for the two synchronization points per layer.
-    return tuple(order[:count]) if 4 * best < 3 * peak else ()
+    return tuple(owners[:count]) if 4 * best < 3 * peak else ()
 
 
 @dataclass(frozen=True)
@@ -294,15 +319,9 @@ def plan_context(
     starts = tuple(accumulate(query_lengths, initial=0))
     pages = tuple(ceildiv(k, PAGE_TOKENS) for k in kv_lengths)
     stages = []
-    lo = 0
-    while lo < len(pages):
-        hi = lo
-        used = 0
-        while hi < len(pages) and used + pages[hi] <= limits.scratch_pages:
-            used += pages[hi]
-            hi += 1
-        reqs = tuple(range(lo, hi))
-        counts = pages[lo:hi]
+    for group in _page_groups(pages, limits.scratch_pages):
+        reqs = tuple(range(group.start, group.stop))
+        counts = pages[group]
         first = tuple(accumulate(counts, initial=0))[:-1]
         calls = []
         current = []
@@ -352,5 +371,4 @@ def plan_context(
         if split_pieces:
             split_calls.append(_split_call(split_pieces, limits))
         stages.append(Stage(reqs, counts, first, tuple(calls), tuple(split_calls), ragged))
-        lo = hi
     return ContextPlan(tuple(stages))

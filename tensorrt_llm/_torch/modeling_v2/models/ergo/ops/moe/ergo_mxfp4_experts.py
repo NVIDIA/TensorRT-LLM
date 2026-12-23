@@ -312,6 +312,7 @@ def combine_routes(
     local_expert_offset: int,
     out_dtype: torch.dtype,
     append: torch.Tensor | None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The per-route output norm and the weighted sum of a rank's routes, as one kernel, on what
     `routed_rows` returns. `[num_tokens, hidden]` in `out_dtype`, or with `append`
@@ -319,7 +320,11 @@ def combine_routes(
     """
     top_k = topk_ids.shape[-1]
     out_rows = num_tokens if append is None else 2 * num_tokens
-    out = torch.empty((out_rows, hidden), dtype=out_dtype, device=rows.device)
+    if out is None:
+        out = torch.empty((out_rows, hidden), dtype=out_dtype, device=rows.device)
+    else:
+        assert out.shape == (out_rows, hidden) and out.dtype == out_dtype
+        assert out.is_contiguous() and out.device == rows.device
     _expert_norm_combine_kernel[(out_rows,)](
         out,
         rows,
@@ -590,6 +595,13 @@ class ErgoMxfp4Experts(OpWrapper):
             torch.cuda.current_stream(data.device).wait_stream(append_stream)
         # `expanded_to_permuted[t * top_k + j]` is the row of `rows` that holds token t's j-th
         # route, or -1 when that expert is not this rank's.
+        # The fence protocol exposes its local BF16 input after dispatch. Combine consumes
+        # this view on the same stream before the next round reuses the workspace.
+        output = None
+        if exchange_rows is not None and exchange is not None and exchange.payload_in_workspace:
+            output = exchange.get_combine_payload_tensor_in_workspace(
+                max(exchange_rows), hidden, out_dtype
+            )
         partials = combine_routes(
             rows,
             expanded_to_permuted,
@@ -602,6 +614,7 @@ class ErgoMxfp4Experts(OpWrapper):
             local_expert_offset=local_expert_offset,
             out_dtype=out_dtype,
             append=append,
+            out=output,
         )
         # Combine widens BF16 owner sums to FP32 and rounds their pairwise sum to BF16.
         return exchange.combine(partials) if exchange is not None else partials
@@ -754,7 +767,8 @@ class ErgoMxfp4Experts(OpWrapper):
                 assert 0 < max(exchange_rows) <= exchange.max_num_tokens_per_rank
                 assert (hidden, intermediate_size, top_k, local_num_experts) == (8192, 4096, 8, 32)
             assert (exchange.num_experts, exchange.top_k) == (num_experts, top_k)
-            assert not exchange.use_low_precision_combine and not exchange.payload_in_workspace
+            assert not exchange.use_low_precision_combine
+            assert exchange_rows is not None or not exchange.payload_in_workspace
             assert all(t.data_ptr() % 16 == 0 for t in (topk_ids, topk_weights))
             assert exchange.ep_rank * local_num_experts == local_expert_offset
         if dep16_verify:
