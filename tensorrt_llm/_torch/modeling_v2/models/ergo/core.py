@@ -642,6 +642,7 @@ class LayerTarget:
             and d.dtype == torch.bfloat16
         )
         self._decode_expert_plan = None
+        self._dp_verify_experts: Callable[..., torch.Tensor] | None = None
         self._replica_plan = None
         self._router_plan = None
         self._router_logits: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor] = (
@@ -1154,12 +1155,15 @@ class LayerTarget:
                 prefetch=prefetch,
             )
         # Only the TP append consumes the shared rows inside the expert op.
-        run_experts = (
+        run_experts: Callable[..., torch.Tensor] = (
             functools.partial(ergo_mxfp4_experts, append_stream=side)
             if side is not None and append is not None
             else ergo_mxfp4_experts
         )
-        if plan is not None:
+        # In DEP16, the shared stream and the expert plan require the same uniform batch.
+        if side is not None and self._dp_verify_experts is not None:
+            run_experts = self._dp_verify_experts
+        elif plan is not None:
             run_experts = functools.partial(run_experts, decode_plan=plan)
         parts = []
         for start in range(0, route_rows, _MOE_MAX_ROWS):
