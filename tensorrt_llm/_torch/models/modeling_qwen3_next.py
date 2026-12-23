@@ -1827,6 +1827,9 @@ class Qwen3NextMTPHead(nn.Module):
 
 class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
 
+    # ``forward`` takes ``prompt_embeds_rows``.
+    takes_prompt_embeds_rows = True
+
     def __init__(self, model_config: ModelConfig[Qwen3NextConfig],
                  layer_idx: int, aux_stream_dict: Dict[AuxStreamType,
                                                        torch.cuda.Stream]):
@@ -1934,6 +1937,7 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         spec_metadata: Optional[SpecMetadata] = None,
         kv_lens_increment: int = 0,
         kept_rows: Optional[DraftKeptRows] = None,
+        prompt_embeds_rows: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         **kwargs,
     ) -> torch.Tensor:
         """``kv_lens_increment``: ``attn_metadata.kv_lens_cuda[:n] += 1`` with
@@ -1941,7 +1945,8 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         applied before anything reads kv_lens (inside the fused input launch
         when this pass takes it). ``kept_rows``: past attention only these rows
         are computed; they come back compact or at their positions (the other
-        rows zero)."""
+        rows zero). ``prompt_embeds_rows`` (``(dst, rows)``, draft step 0 only):
+        those input rows take ``rows`` in place of their token embeddings."""
         # Install this draft step's attention-DP token distribution: the draft
         # loop passes it as a kwarg and leaves attn_metadata alone, matching
         # Eagle3DraftModel.forward. The MoE below reads the per-rank counts off
@@ -1982,6 +1987,9 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
                 hidden_states = self._fc_input(input_ids, hidden_states,
                                                embed_tokens, chunked, tp_size,
                                                tp_rank)
+            if prompt_embeds_rows is not None:
+                self._overlay_prompt_embeds(hidden_states, prompt_embeds_rows,
+                                            tp_rank if chunked else 0)
 
             residual = None
             zero = self._fc_zero_residual
@@ -2024,6 +2032,29 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
             # too; otherwise a failed draft step corrupts every later forward.
             if all_rank_num_tokens is not None or kept_rows is not None:
                 attn_metadata.all_rank_num_tokens = previous_all_rank_num_tokens
+
+    def _overlay_prompt_embeds(self, fc_input: torch.Tensor,
+                               prompt_embeds_rows: Tuple[torch.Tensor,
+                                                         torch.Tensor],
+                               tp_rank: int) -> None:
+        """Write ``norm(rows)`` over the embedding half of ``fc_input`` rows ``dst``.
+
+        ``fc_input`` ([N, 2 * hidden / tp_size]) is this rank's column chunk of
+        ``concat([norm(embed(ids)), norm(hidden)])``. Only rows that take a
+        prompt embedding are recomputed.
+        """
+        dst_rows, rows = prompt_embeds_rows
+        hidden_size = rows.shape[-1]
+        chunk_width = fc_input.shape[-1]
+        # Equal column chunks (the row-parallel fc requires them).
+        assert 2 * hidden_size % chunk_width == 0
+        begin = tp_rank * chunk_width
+        width = min(begin + chunk_width, hidden_size) - begin
+        if width <= 0:
+            return
+        normed = self.pre_fc_norm_embedding(rows.to(fc_input.dtype))
+        fc_input[:, :width].index_copy_(0, dst_rows,
+                                        normed[:, begin:begin + width])
 
     def _fc_input(self, input_ids, hidden_states, embed_tokens, chunked,
                   tp_size, tp_rank):
@@ -2316,6 +2347,8 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
         {"replicate_embedding", "mnnvl_allreduce_fp8_payload"})
     # The GDN layers' Mamba metadata, whichever cache manager serves the model.
     mamba_metadata_cls = GDNMambaMetadata
+    # The context path resets the GDN state for a fresh request.
+    resets_recurrent_state_in_context = True
     # The fast paths' TP key exchange: temperature rows take the four-draws Gumbel kernel; argmax splits rows.
     spec_decode_fast_gumbel = True
     spec_decode_argmax_row_split = True

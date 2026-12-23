@@ -20,6 +20,10 @@ set(TRTLLM_NB_MODULE
 # Native codec of the trtllm.engine.v1 wire, built from its own directory
 add_subdirectory(${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native engine_wire)
 
+# Lock-free direct rank-0 gRPC ring bridge (pure C++20, no protobuf/gRPC dep)
+set(DIRECT_RING_SOURCES
+    ${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native/direct_grpc/ringBridge.cpp)
+
 set(SRCS
     batch_manager/algorithms.cpp
     batch_manager/bindings.cpp
@@ -30,10 +34,14 @@ set(SRCS
     batch_manager/kvCacheManagerV2.cpp
     common/tllmExceptions.cpp
     csa2HostPrep/csa2HostPrep.cpp
+    ${DIRECT_RING_SOURCES}
+    ${DIRECT_GRPC_SOURCES}
     ${ENGINE_WIRE_SOURCES}
     executor/bindings.cpp
     executor/executorConfig.cpp
     executor/request.cpp
+    executor/shmRing.cpp
+    genHost/genHost.cpp
     kvCacheCompression/bindings.cpp
     process_group/bindings.cpp
     runtime/bindings.cpp
@@ -64,6 +72,9 @@ if(ENABLE_BOLT_COMPATIBLE)
 else()
   nanobind_add_module(${TRTLLM_NB_MODULE} ${SRCS})
 endif()
+
+target_include_directories(
+  ${TRTLLM_NB_MODULE} PRIVATE ${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native)
 
 if(ENABLE_NANOBIND_PROFILING)
   file(STRINGS "${nanobind_SOURCE_DIR}/src/nb_func.cpp" TRTLLM_NB_HOOK
@@ -121,8 +132,8 @@ endif()
 # non-Debug builds.
 if(NOT MSVC)
   set_source_files_properties(
-    specHost/specHost.cpp PROPERTIES COMPILE_OPTIONS
-                                     "$<$<NOT:$<CONFIG:Debug>>:-O3>")
+    executor/shmRing.cpp specHost/specHost.cpp
+    PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 endif()
 
 # SHA-256 symbols are provided by tllm_kv_cache through the shared library. Its
@@ -137,6 +148,9 @@ add_dependencies(${TRTLLM_NB_MODULE} engine_wire_proto)
 # protobuf's own target: PyTorch's CMake package can define
 # protobuf::libprotobuf
 target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE libprotobuf)
+if(TRTLLM_ENABLE_ENGINE_GRPC)
+  target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE trtllm_engine_grpc)
+endif()
 set_property(TARGET ${TRTLLM_NB_MODULE} PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 target_link_directories(${TRTLLM_NB_MODULE} PUBLIC
@@ -160,11 +174,15 @@ target_link_libraries(
 target_link_libraries(
   ${TRTLLM_NB_MODULE} PRIVATE tllm::kernel_communication tllm::kernel_stream
                               tllm::kernel_speculative_decoding)
+if(RT_LIB)
+  target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE ${RT_LIB})
+endif()
 target_compile_definitions(
   ${TRTLLM_NB_MODULE}
   PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE} PYBIND11_DETAILED_ERROR_MESSAGES=1
   PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>
-          TRTLLM_ENABLE_NANOBIND_PROFILING=$<BOOL:${ENABLE_NANOBIND_PROFILING}>)
+          TRTLLM_ENABLE_NANOBIND_PROFILING=$<BOOL:${ENABLE_NANOBIND_PROFILING}>
+          TRTLLM_ENABLE_ENGINE_GRPC=$<BOOL:${TRTLLM_ENABLE_ENGINE_GRPC}>)
 
 if(NOT WIN32)
   set(TRTLLM_NB_MODULE_RPATH_LIST

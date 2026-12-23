@@ -73,6 +73,7 @@ add_th_common_family(
   SOURCES
   mlaPreprocessOp.cpp
   attentionOp.cpp
+  dsparkStage0Op.cpp
   phasedFmha.cpp
   fmhaPackMaskOp.cpp
   deepseekV4BlockTableOp.cpp
@@ -123,6 +124,7 @@ add_th_common_family(
   csa2_sparse_context_src
   csa2_sparse_decode_src
   csa2_indexer_sm103_src
+  dspark_stage0_src
   csa2_sm103_kernels_src)
 add_library(tllm::torch_attention ALIAS th_common_attention)
 if(TARGET dspark_attention_h8_src)
@@ -174,6 +176,7 @@ add_th_common_family(
   weightOnlyQuantOp.cpp
   finegrained_mixed_dtype_gemm_thop.cpp
   lmHeadArgmaxOp.cpp
+  bf16LmHeadArgmaxOp.cpp
   tinygemm2.cpp
   LINK_LIBRARIES
   tllm::torch_tensor_allocators
@@ -198,6 +201,7 @@ add_th_common_family(
   ws_layernorm_src
   fusedGatedRMSNormQuant_src
   OBJECT_LIBRARIES
+  bf16_lm_head_sm103_src
   trtllm_gen_gemm
   trtllm_gen_gemm_gated_act
   trtllm_gen_batched_gemm
@@ -267,6 +271,7 @@ add_th_common_family(
   userbuffersTensorOp.cpp
   virtualMemoryAllocator.cpp
   fusedGemmAllreduceOp.cpp
+  ../runtime/ipcNvlsMemoryTorch.cpp
   dwdpFabricGatherOp.cpp
   LINK_LIBRARIES
   tllm::torch_tensor_allocators
@@ -397,6 +402,11 @@ if(BUILD_DEEP_GEMM)
   target_compile_definitions(th_common_decoding
                              PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
   target_compile_definitions(th_common PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
+endif()
+
+if(USING_OSS_CUTLASS_ALLREDUCE_GEMM)
+  set_property(SOURCE fusedGemmAllreduceOp.cpp APPEND
+               PROPERTY COMPILE_DEFINITIONS USING_OSS_CUTLASS_ALLREDUCE_GEMM)
 endif()
 
 if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)

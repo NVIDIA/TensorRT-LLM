@@ -302,10 +302,12 @@ class DecoderCudaGraphs:
         warmup_inputs: torch.Tensor | None = None,
         inputs: DecoderInputPreparer | None = None,
         moe_load_balancer: BaseMoeLoadBalancer | None = None,
+        on_discard_graphs: Callable[[], None] | None = None,
     ) -> None:
         self.cuda_graph_runner = cuda_graph_runner
         self._moe_load_balancer = moe_load_balancer
         self._inputs = inputs
+        self._on_discard_graphs = on_discard_graphs
         self.breakable_cuda_graph_runner = breakable_cuda_graph_runner
         self._config = config
         self.mapping = mapping
@@ -652,7 +654,11 @@ class DecoderCudaGraphs:
             f"{', '.join(moved_tensors[:3]) or 'none'}{', ...' if len(moved_tensors) > 3 else ''}). "
             "Unset it for this model to avoid the extra pass."
         )
+        on_discard_graphs = getattr(self, "_on_discard_graphs", None)
+        if on_discard_graphs is not None:
+            on_discard_graphs()
         self.cuda_graph_runner.clear()
+        self._release_metadata_graph_arenas()
         return False
 
     def _single_pass_blocker(self) -> str | None:
@@ -809,6 +815,7 @@ class DecoderCudaGraphs:
             # A physically pruned context cache cannot become a decode
             # batch, including single-token synthetic prefill warmup rows.
             and getattr(kv_cache_manager, "context_swa_layer_limit", None) is None
+            and getattr(kv_cache_manager, "promotes_final_contexts", True)
             and self.cuda_graph_runner.enabled
             and can_promote_spec_decode
             and not ced_enabled
@@ -1724,6 +1731,13 @@ class DecoderCudaGraphs:
                         )
                     torch.cuda.synchronize()
 
+    def _release_metadata_graph_arenas(self) -> None:
+        metadata = getattr(self, "_metadata", None)
+        attn_metadata = getattr(metadata, "attn_metadata", None)
+        release_arenas = getattr(attn_metadata, "release_graph_arenas", None)
+        if callable(release_arenas):
+            release_arenas()
+
     def release(self, *, release_nccl_window_owners: bool = True) -> None:
         self.cuda_graph_runner.clear(release_nccl_window_owners=release_nccl_window_owners)
         if self.breakable_cuda_graph_runner is not None:
@@ -1735,6 +1749,7 @@ class DecoderCudaGraphs:
             released = None if model is None else runtime_hooks_of(model).prefill_graphs_released
             if released is not None:
                 released(model)
+        self._release_metadata_graph_arenas()
 
     def _set_warmup_ragged_windows(self, batch, verify_bucket: int, draft_len: int) -> None:
         """Give a capture batch per-request windows summing to ``verify_bucket``.

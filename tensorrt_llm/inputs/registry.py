@@ -207,6 +207,23 @@ def prefix_token_cache_of(
     return None if get_cache is None else get_cache()
 
 
+def enable_cache_split_encode(input_processor: object) -> bool:
+    """Split-encode the texts the input processor's prefix token cache tokenizes.
+
+    Returns False, with a warning, when the processor has no prefix token
+    cache, or the cache's tokenizer cannot encode in pieces or be copied.
+    """
+    prefix_cache = prefix_token_cache_of(input_processor)
+    if prefix_cache is None:
+        logger.warning(
+            "enable_tokenization_cache_split_encode is ignored: the input "
+            "processor has no prefix token cache "
+            "(enable_tokenization_cache)")
+        return False
+    cache, cache_tokenizer = prefix_cache
+    return cache.enable_split_encode(cache_tokenizer)
+
+
 class BaseMultimodalInputProcessor(ABC):
     """
     Base class for multimodal input processors with default implementations
@@ -347,6 +364,7 @@ class BaseMultimodalInputProcessor(ABC):
                  tokenizer,
                  trust_remote_code: bool = True,
                  vision_gpu_normalize: bool = False,
+                 mm_encoder_only: bool = False,
                  **kwargs) -> None:
         super().__init__(**kwargs)
         self._config = config
@@ -355,6 +373,7 @@ class BaseMultimodalInputProcessor(ABC):
         self._use_fast: bool = kwargs.get('use_fast', True)
         self._trust_remote_code = trust_remote_code
         self._vision_gpu_normalize = vision_gpu_normalize
+        self._mm_encoder_only = mm_encoder_only
         self._multimodal_hashing_supported: Optional[bool] = None
 
     def _init_tokenization_cache(self, enable_tokenization_cache: bool,

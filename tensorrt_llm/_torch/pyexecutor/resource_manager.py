@@ -267,6 +267,10 @@ class BaseResourceManager(ABC):
     # ``has_state_layers()`` for this rank's layout (see
     # ``cache_keeps_recurrent_state``).
     keeps_recurrent_state: bool = False
+    # A cache whose decode path needs state that a request's prefill sets up
+    # first overrides this, so the decoder runner never runs a final-context
+    # row as a decode row of a CUDA graph.
+    promotes_final_contexts: bool = True
 
     @abstractmethod
     def get_max_resource_count(self) -> int:
@@ -345,7 +349,12 @@ class BaseResourceManager(ABC):
         pass
 
     def shutdown(self):
-        pass
+        """Release per-phase state while keeping cross-phase managers reusable.
+
+        Called both after KV-cache estimation (``release_resources()``) and on
+        terminal executor close; cross-phase managers such as speculative
+        resource managers are reused across phases and must stay usable.
+        """
 
 
 def get_pp_layers(
@@ -3083,6 +3092,9 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
+    #: Model codecs that need metadata from local writes can opt out of pages
+    #: received by a disaggregated generation worker.
+    cold_page_codec_supports_disagg_generation = True
     #: Version of the page format this method's cold-page codec writes. A
     #: method that provides a codec sets it, and raises it whenever the same
     #: settings start producing different bytes, so a store shared across
@@ -3585,7 +3597,11 @@ class PeftCacheManager(BaseResourceManager):
         self.impl.mark_request_done(request)
 
     def shutdown(self):
-        pass
+        self._batch_peft_table = None
+        if self._lora_manager is not None:
+            self._lora_manager._cpp_peft_cache_manager = None
+            self._lora_manager = None
+        self.impl = None
 
     def get_and_reset_batch_peft_table(
             self) -> Dict[int, list[TaskLayerModuleConfig]]:

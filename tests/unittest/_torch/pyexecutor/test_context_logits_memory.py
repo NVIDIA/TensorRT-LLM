@@ -4,6 +4,7 @@
 """Context output storage, bounded projection and mixed-request row ownership."""
 
 from types import SimpleNamespace
+from typing import NoReturn
 
 import pytest
 import torch
@@ -149,23 +150,172 @@ def test_mixed_prefill_selects_only_requested_rows() -> None:
 
 @torch.inference_mode()
 def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
-    # One row beyond the 16 MiB FP32 reduction chunk.
-    logits = torch.randn(17, 262144, device="cuda")
-    tokens = [11 + 7 * index for index in range(17)]
-    original = torch.nn.functional.log_softmax
-    expected = original(logits.cpu(), dim=-1)[torch.arange(17), tokens].tolist()
-    calls = []
+    import tensorrt_llm.executor.logprobs as logprobs_mod
 
-    def fail_cuda(input, *args, **kwargs):
-        calls.append((input.device.type, input.shape[0]))
-        if input.is_cuda:
-            raise torch.OutOfMemoryError("injected reduction allocation failure")
+    # Streaming CUDA path: verify parity across dtypes, layouts, modes, and OOV targets.
+    # Also verify bounded scratch memory before injecting an OOM for CPU fallback.
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    vocab = 4099
+    fp32_strided = (
+        torch.randn((5, vocab + 7), device="cuda", dtype=torch.float32, generator=generator)[
+            :, :vocab
+        ]
+        * 4096
+    ).round() / 4096
+    fp32_strided[1].zero_()
+    fp32_strided[2, ::2] = float("-inf")
+    fp32_strided[3].fill_(float("-inf"))
+    fp32_strided[3, 0] = 0.0
+    # Near-tie row: 1e-8 collapses to a tie after FP32 log_softmax normalization.
+    fp32_near_tie = torch.zeros((1, vocab), device="cuda", dtype=torch.float32)
+    fp32_near_tie[0, 1] = 1e-8
+    tokens = [3, 10, 0, 0, 4098]
+    oov_tokens = [vocab, -1, 0, vocab + 5, -7]
+    bf16_contig = fp32_strided.to(torch.bfloat16).contiguous()
+    bf16_norm = torch.log_softmax(fp32_strided, dim=-1).to(torch.bfloat16).contiguous()
+
+    # Prevent silent CPU fallback from masking failures in the streaming CUDA checks.
+    orig_cpu_fallback = logprobs_mod._reduce_prompt_logprobs_cpu_chunked
+
+    def _forbid_cpu_fallback(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("Unexpected CPU fallback during streaming CUDA prompt logprobs")
+
+    monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cpu_chunked", _forbid_cpu_fallback)
+
+    # Representative scenarios covering every distinct branch:
+    # - strided fp32 raw + targets + top_k>0 (sliced torch.topk + multi-tile LSE)
+    # - strided fp32 raw + OOV targets + top_k=0 (bounds-checked OOV -> -inf)
+    # - contiguous bf16 raw + targets + top_k>0 (contiguous torch.topk + bf16 load)
+    # - contiguous bf16 raw + targets + top_k=0 (pure streaming kernel)
+    # - contiguous bf16 normalized + targets + top_k>0 (NORMALIZED=True skip-LSE path)
+    # - contiguous bf16 normalized + no targets + top_k>0 (skip Triton launch entirely)
+    # - fp32 near-tie raw + target + top_k=0 (preserve FP32 normalization ties in rank)
+    cases = [
+        (fp32_strided, tokens, 5, False),
+        (fp32_strided, oov_tokens, 0, False),
+        (bf16_contig, tokens, 5, False),
+        (bf16_contig, tokens, 0, False),
+        (bf16_norm, tokens, 5, True),
+        (bf16_norm, None, 5, True),
+        (fp32_near_tie, [0], 0, False),
+    ]
+    if hasattr(torch, "float8_e4m3fn"):
+        fp8_norm = bf16_norm[:1].to(torch.float8_e4m3fn).contiguous()
+        cases.append((fp8_norm, [vocab], 1, True))
+
+    for src, token_arg, top_k, normalized in cases:
+        actual = logprobs_mod.reduce_prompt_logprobs(src, token_arg, top_k, normalized=normalized)
+        expected = logprobs_mod.reduce_prompt_logprobs(
+            src.cpu(), token_arg, top_k, normalized=normalized
+        )
+        assert actual.shape == expected.shape
+        col = 0
+        if token_arg is not None:
+            torch.testing.assert_close(actual[:, 0], expected[:, 0], atol=2e-6, rtol=1e-6)
+            torch.testing.assert_close(actual[:, 1], expected[:, 1], atol=0, rtol=0)
+            for row_idx, tok in enumerate(token_arg):
+                if tok < 0 or tok >= src.shape[-1]:
+                    assert actual[row_idx, 0].item() == float("-inf")
+            col = 2
+        if top_k > 0:
+            top_vals = actual[:, col : col + top_k]
+            top_ids = actual[:, col + top_k : col + 2 * top_k].to(torch.int64)
+            torch.testing.assert_close(
+                top_vals,
+                expected[:, col : col + top_k],
+                atol=2e-6,
+                rtol=1e-6,
+            )
+            ref_logprobs = src.cpu().to(torch.float32)
+            if not normalized:
+                ref_logprobs = torch.nn.functional.log_softmax(ref_logprobs, dim=-1)
+            assert (top_ids >= 0).all() and (top_ids < src.shape[-1]).all()
+            for row_idx in range(top_ids.shape[0]):
+                assert top_ids[row_idx].unique().numel() == top_k
+            gathered = ref_logprobs.gather(1, top_ids).to(torch.float64)
+            torch.testing.assert_close(top_vals, gathered, atol=2e-6, rtol=1e-6)
+
+    # Row-strided 4096-row chunk with top_k=1 must slice torch.topk to bound scratch (< 32 MiB).
+    large_strided = torch.randn(
+        (4096, vocab + 7), device="cuda", dtype=torch.float32, generator=generator
+    )[:, :vocab]
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    strided_base = torch.cuda.memory_allocated()
+    strided_out = logprobs_mod.reduce_prompt_logprobs(large_strided, None, 1)
+    strided_peak = torch.cuda.max_memory_allocated() - strided_base
+    assert strided_out.shape == (4096, 2)
+    assert strided_peak < 32 * 1024 * 1024, f"Unexpected strided topk scratch: {strided_peak} bytes"
+    del large_strided, strided_out
+
+    # One row beyond the 16 MiB FP32 CPU fallback chunk (17 * 262144 * 4B = 17 MiB).
+    # Values on a 2**-12 grid stay distinct after FP32 normalization, so ranks do not
+    # depend on the log-sum's last bits.
+    logits = (torch.randn(17, 262144, device="cuda", generator=generator) * 4096).round() / 4096
+    oom_tokens = [11 + 7 * index for index in range(17)]
+    # Verify streaming path does not materialize a [rows, vocab] FP32 buffer
+    # (which would exceed 16 MiB for this tensor; streaming scratch is < 1 MiB).
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    streaming_out = logprobs_mod.reduce_prompt_logprobs(logits, oom_tokens, 0)
+    peak_delta = torch.cuda.max_memory_allocated() - base
+    assert streaming_out.shape == (17, 2)
+    assert peak_delta < 4 * 1024 * 1024, f"Unexpected scratch memory: {peak_delta} bytes"
+
+    # Restore CPU fallback before the intentional OOM recovery tests.
+    monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cpu_chunked", orig_cpu_fallback)
+
+    original = torch.nn.functional.log_softmax
+    cpu_oom_logprobs = original(logits.cpu(), dim=-1)
+    oom_target_idx = torch.tensor(oom_tokens, dtype=torch.int64).unsqueeze(1)
+    expected_oom_vals = cpu_oom_logprobs.gather(1, oom_target_idx).squeeze(1)
+    expected_oom_ranks = (cpu_oom_logprobs > expected_oom_vals.unsqueeze(1)).sum(dim=1) + 1
+    torch.testing.assert_close(
+        streaming_out[:, 0], expected_oom_vals.to(torch.float64), atol=2e-6, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        streaming_out[:, 1], expected_oom_ranks.to(torch.float64), atol=0, rtol=0
+    )
+    expected_oom = expected_oom_vals.tolist()
+    cuda_calls = []
+    cpu_calls = []
+
+    def fail_cuda_streaming(chunk: torch.Tensor, *args: object, **kwargs: object) -> NoReturn:
+        cuda_calls.append((chunk.device.type, chunk.shape[0]))
+        raise torch.OutOfMemoryError("injected reduction allocation failure")
+
+    def record_cpu_log_softmax(
+        input: torch.Tensor, *args: object, **kwargs: object
+    ) -> torch.Tensor:
+        cpu_calls.append((input.device.type, input.shape[0]))
         return original(input, *args, **kwargs)
 
-    monkeypatch.setattr(torch.nn.functional, "log_softmax", fail_cuda)
-    result = compute_prompt_logprobs(0, logits, tokens, True)
-    assert calls == [("cuda", 16), ("cpu", 16), ("cuda", 1), ("cpu", 1)]
-    assert_logprobs_equal(result.prompt, expected)
+    orig_cuda_streaming = logprobs_mod._reduce_prompt_logprobs_cuda_streaming
+    monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cuda_streaming", fail_cuda_streaming)
+    monkeypatch.setattr(torch.nn.functional, "log_softmax", record_cpu_log_softmax)
+    result = compute_prompt_logprobs(0, logits, oom_tokens, True)
+    assert cuda_calls == [("cuda", 17)]
+    assert cpu_calls == [("cpu", 16), ("cpu", 1)]
+    assert_logprobs_equal(result.prompt, expected_oom)
+
+    # Cross the 4096-row CUDA chunk boundary: first chunk succeeds on CUDA, second OOMs to CPU.
+    chunked_logits = torch.randn(4097, 3, device="cuda", generator=generator)
+    chunked_tokens = [i % 3 for i in range(4097)]
+    chunked_cuda_sizes: list[int] = []
+
+    def fail_second_chunk(chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        chunked_cuda_sizes.append(chunk.shape[0])
+        if len(chunked_cuda_sizes) == 2:
+            raise torch.OutOfMemoryError("injected second-chunk OOM")
+        return orig_cuda_streaming(chunk, *args, **kwargs)
+
+    monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cuda_streaming", fail_second_chunk)
+    monkeypatch.setattr(torch.nn.functional, "log_softmax", original)
+    mixed_actual = logprobs_mod.reduce_prompt_logprobs(chunked_logits, chunked_tokens, 1)
+    mixed_expected = logprobs_mod.reduce_prompt_logprobs(chunked_logits.cpu(), chunked_tokens, 1)
+    assert chunked_cuda_sizes == [4096, 1]
+    torch.testing.assert_close(mixed_actual, mixed_expected, atol=2e-6, rtol=1e-6)
 
 
 def make_model_and_mapping() -> tuple[torch.nn.Module, SimpleNamespace]:
@@ -361,6 +511,7 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
         _model=model,
         _mapping=mapping,
         runtime_hooks=SimpleNamespace(pack_step_inputs=False),
+        cuda_graph_runner=None,
         _copier=None,
         _step_pack=None,
         _context_logits_heads=context_logits_heads(model, mapping, is_spec_decode=False),

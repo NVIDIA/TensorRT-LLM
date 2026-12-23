@@ -15,6 +15,7 @@ the Engram ring, LoRA, and image input with the encoder on.
 """
 
 import ast
+import importlib
 import tempfile
 from pathlib import Path
 
@@ -206,11 +207,31 @@ def _sm120_config(overrides=None, composite=False):
     return _config({**_SM120_FIELDS, **(overrides or {})}, composite=composite)
 
 
+def _sm120_missing():
+    """None when this build carries the sm120 target's native library, else the loader's reason (a build that
+    omitted the target: routing imports it, so its cases cannot run). A broken library still raises."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    try:
+        importlib.import_module(
+            "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2"
+        )
+    except NoTarget as error:
+        return str(error)
+    return None
+
+
+_SM120_MISSING = _sm120_missing()
+
+
 def _sm120(id, refuse=None, *, model=None, pretrained=_sm120_config, **kw):
-    """A case on the sm120 target's deployment: RTX PRO 6000, the native release's MXFP4 experts."""
-    return _case(id, "sm120", refuse, sm=_SM120, mnnvl=False, pretrained=pretrained,
+    """A case on the sm120 target's deployment: RTX PRO 6000, the native release's MXFP4 experts. Skipped on a build
+    without the target."""
+    case = _case(id, "sm120", refuse, sm=_SM120, mnnvl=False, pretrained=pretrained,
                  model={"quant_config_dict": _experts(QuantAlgo.W4A8_MXFP4_MXFP8, group_size=32), **(model or {})},
                  **kw)  # fmt: skip
+    skip = pytest.mark.skipif(_SM120_MISSING is not None, reason=_SM120_MISSING or "")
+    return pytest.param(*case.values, id=case.id, marks=skip)
 
 
 def _sm120_vision_config():
@@ -262,6 +283,12 @@ CASES = [
           env={"TRTLLM_V41_BOUNDED_REPLAY_TOKENS": "512"}),
     _case("tep8-trtllm-backend", "tep8", args=dict(moe_config={"backend": "TRTLLM"})),
     _case("dep8-megamoe", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True), args=_megamoe(max_num_tokens=1280)),
+    _case("dep8-megamoe-fp8-override", "dep8", args=_megamoe(),
+          env={"MEGAMOE_COMBINE_FORMAT": "32e4m3xe8m0"},
+          pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2304))),
+    _case("dep8-megamoe-fp4-override", "dep8", args=_megamoe(megamoe_fuse_shared_expert=True),
+          env={"MEGAMOE_COMBINE_FORMAT": "16e2m1xbf16"},
+          pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2176))),
     _case("dep8-megamoe-fused-shared-expert", "dep8", args=_megamoe(megamoe_fuse_shared_expert=True),
           pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2304))),
     _case("dep32-megamoe-gen-b-balancer", "dep32", args=_megamoe(load_balancer=_GEN_B_BALANCER),
@@ -273,7 +300,8 @@ CASES = [
     _case("vision-tower-of-zero-layers", "dep2", pretrained=lambda: _vision_config(False, layers=0)),
     _sm120("sm120", modes=("unset", "auto", "require")),
     _sm120("sm120-cutlass-backend", args=dict(moe_config={"backend": "CUTLASS"})),
-    _sm120("sm120-cutlass-moe-tactic", model=dict(moe_tactic="cutlass", moe_backend="CUTLASS")),
+    _sm120("sm120-cutlass-moe-tactic", "honors no MoE tactic",
+           model=dict(moe_tactic="cutlass", moe_backend="CUTLASS")),
     _sm120("sm120-breakable-prefill-graph-runs-eager", args=dict(prefill_cuda_graph_backend="breakable")),
     _sm120("sm120-bf16-staging", model=_csa2(use_fp8_staging=False)),
     _sm120("sm120-fp8-staging", "use_fp8_staging true .*in bf16", model=_csa2(use_fp8_staging=True)),
@@ -283,6 +311,11 @@ CASES = [
     _sm120("sm120-hash-layers", "n_hash_layers 3", pretrained=lambda: _sm120_config(dict(n_hash_layers=3))),
     _sm120("sm120-two-shared-experts", "n_shared_experts 2",
            pretrained=lambda: _sm120_config(dict(n_shared_experts=2))),
+    *(_sm120(f"sm120-swiglu-limit-{v}", f"swiglu_limit {v}",
+             pretrained=lambda v=v: _sm120_config(dict(swiglu_limit=v)))
+      for v in (0.0, -1.0, float("nan"), float("inf"))),
+    _sm120("sm120-wide-experts", "moe_intermediate_size 8704",
+           pretrained=lambda: _sm120_config(dict(moe_intermediate_size=8704))),
     # ---- layouts and shapes no target was written for ----------------------------------------------------------
     _case("other-width", "tep8", r"shape \(40, 7168, 384, 1280\)", spec=None,
           pretrained=lambda: _config(dict(hidden_size=7168))),
@@ -380,8 +413,14 @@ CASES = [
     _case("megamoe-slots-not-multiple", "dep8", "num_slots 390", args=_megamoe(load_balancer={"num_slots": 390})),
     _case("megamoe-moe-cap-below-engine-cap", "dep8", "moe_config.max_num_tokens 1024 below max_num_tokens 1280",
           args=_megamoe(max_num_tokens=1024)),
-    _case("megamoe-combine-format-env", "dep8", "MEGAMOE_COMBINE_FORMAT", args=_megamoe(),
-          env={"MEGAMOE_COMBINE_FORMAT": "32e4m3xe8m0"}),
+    _case("megamoe-invalid-combine-format", "dep8", "MEGAMOE_COMBINE_FORMAT", args=_megamoe(),
+          env={"MEGAMOE_COMBINE_FORMAT": "invalid"}),
+    _case("megamoe-fp4-partial-shared-tile", "dep8", "moe_intermediate_size 2240",
+          args=_megamoe(megamoe_fuse_shared_expert=False, use_low_precision_moe_combine=True),
+          pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2240))),
+    _case("megamoe-fp4-two-shared-experts", "dep8", "n_shared_experts 2",
+          args=_megamoe(megamoe_fuse_shared_expert=False, use_low_precision_moe_combine=True),
+          pretrained=lambda: _config(dict(n_shared_experts=2, moe_intermediate_size=2304))),
     _case("megamoe-unfusable-shared-expert", "dep8", "megamoe_fuse_shared_expert with n_shared_experts 2",
           args=_megamoe(megamoe_fuse_shared_expert=True),
           pretrained=lambda: _config(dict(n_shared_experts=2, moe_intermediate_size=2304))),
@@ -474,6 +513,7 @@ def test_routing(case, monkeypatch):
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
     monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: case["mnnvl"]))
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
     for name, value in case["env"].items():
         monkeypatch.setenv(name, value)
     config = _model_config(case)

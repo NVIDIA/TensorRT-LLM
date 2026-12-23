@@ -204,6 +204,8 @@ trtllm-bench --model ${MODEL_NAME} \
 
 > **Note:** Similar to offline EP Load Balancer, you can enable expert ID counting to verify the effectiveness of EPLB, but remember to disable it when running inference for benchmarking or production purposes.
 
+> **Host copy threads (`TLLM_LOAD_BALANCE_NUM_COPY_THREADS`):** Online EPLB sets host copy threads per GPU to `min(16, max(4, cpu_count_per_gpu / 2))` by default. Set `TLLM_LOAD_BALANCE_NUM_COPY_THREADS` to override this count. On a GB300 generation server running DeepSeek-R1 NVFP4 at `dep32` (9 slots per rank, `layer_updates_per_iter: 1`), `TLLM_LOAD_BALANCE_NUM_COPY_THREADS=8` reduces CPU contention. The safe count depends on expert bytes copied per iteration (`slots_per_rank × layer_updates_per_iter × bytes_per_expert`). Do not lower this cap for larger slot counts, `layer_updates_per_iter: 2`, or larger dtypes (FP8/BF16) without measuring copy stalls.
+
 > **Explanation on max_num_tokens of moe_config:** For Large Scale EP, there can be extreme conditions that all ranks send tokens to a single rank since they all want that expert.
 In that case, that rank will have too many tokens to compute. In order not to make the hot rank OOM, there is one strategy that chunk the tokens if there are too much.
 `max_num_tokens` of moe_config is the parameter that controls the max chunk size. However, this may have performance penalty if there is enough since batch size is smaller.
@@ -416,7 +418,7 @@ A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs 
 |---|---|---|
 | DeepSeek-R1-0528 NVFP4 (`deepseek_v3/r1_0528_nvfp4__sm_10x__default`, SM100 and SM103) | static, online | attention DP with pure expert parallelism over 4 or 8 GPUs (dep4, dep8) |
 | Kimi K3.1 Pro NVFP4 (`kimi_k31/kimi_k31_pro_nvfp4__sm_107__dep16`, SM107) | adaptive | the dep16 generation (or aggregated) server; a context server refuses `mode: adaptive` |
-| Nemotron Shortcut (`nemotron_shortcut`, SM100 and SM103) | static (BF16/MXFP8/NVFP4), online (MXFP8/NVFP4) | static: single-node layouts with EP > 1; online (`moe_tensor_parallel_size: 1` only): NVFP4 at `tp4_ep4`, `dep4`, `tp2_ep2`, `dep2`; MXFP8 at `tp4_ep4` (SM100/SM103) and `tp2_ep2` (SM103) |
+| Nemotron Shortcut (`nemotron_shortcut`, SM90, SM100, SM103, and SM107) | static (BF16 on 8× SM90 >= 100 GiB, 2×8 PP2 × TP8 SM90, 4×/1×8 SM103, 2×4 SM100/SM103, and 4× SM107 >= 256 GiB; MXFP8/NVFP4 on SM90/SM100/SM103/SM107), online (MXFP8/NVFP4 on SM100 and SM103 only) | static: admitted layouts with EP > 1 (single-node on SM90/SM100/SM103/SM107, where SM90 < 100 GiB requires 8 GPUs for MXFP8/NVFP4 and 2×8 BF16 PP2 × TP8; 2×4 BF16 on SM100/SM103; 1×8 BF16 on SM103); online (`moe_tensor_parallel_size: 1` on SM100/SM103 only; refused with `prefill_cuda_graph_backend: breakable`): NVFP4 at `tp4_ep4`, `dep4`, `tp2_ep2`, `dep2`; MXFP8 at `tp4_ep4` (SM100/SM103) and `tp2_ep2` (SM103) |
 
 Every other target declines EPLB, so those deployments run the built-in model. For Nemotron Shortcut, online EPLB needs about 213 GiB of `/dev/shm` per node for NVFP4 (234 GiB with MTP) and 390 GiB for MXFP8 (see [Host OOM](../README.md#host-oom)), and with one-model MTP any explicit `initial_global_assignments` must include the MTP layer at index `num_hidden_layers`. A Kimi K3.1 deployment with `mode: adaptive` off the SM107 dep16 target fails: on SM100 and SM103 routing refuses `mode: adaptive`, and `moe_config.backend: MEGAMOE_CUTEDSL` for the NVFP4 export, with "adaptive EPLB for Kimi K3.1 is available on SM107 (dep16) only".
 
