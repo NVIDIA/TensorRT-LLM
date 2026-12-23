@@ -102,6 +102,21 @@ def test_idle_ignores_hint_and_keeps_blocking_probe():
     assert stub.request_broadcaster.broadcast.call_args.kwargs.get("known_nonempty", False) is False
 
 
+def test_the_attention_dp_early_fetch_never_takes_the_idle_wait():
+    # An idle fleet's post-launch fetch must not block before that pass
+    # flushes the errors a failed step buffered.
+    stub = _make_stub_executor(queued_items=[])
+    stub._adp_fetching_after_launch = True
+    waiting_queue = FCFSWaitingQueue()
+
+    _fetch(stub, waiting_queue, total_num_active_requests=0, new_requests_hint=None)
+
+    stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
+        datetime.timedelta(0), wait_for_batch=True
+    )
+    assert stub.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+
+
 def test_non_draining_control_blocks_fetch_without_trusting_hint():
     stub = _make_stub_executor(queued_items=[Mock()])
     stub.control_requests = [RequestQueueItem(CONTROL_REQUEST_ID, control_requires_drain=False)]

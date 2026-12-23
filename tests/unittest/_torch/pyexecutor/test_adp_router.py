@@ -4065,3 +4065,146 @@ def test_adp_moe_rows_use_owner_snapshot_and_preserve_missing():
     for rank in range(3):
         assert rows[rank]["moeLoadBalancerStats"] == counters[rank]
     assert "moeLoadBalancerStats" not in rows[3]
+
+
+# ---- per-rank planner state on the rank-state gathers ----------------------------------------------------------------
+
+
+class _RankPayloadPlanner:
+    """A KV-balanced admission planner that asks for per-rank state: its rank and the number of requests it got."""
+
+    def __init__(self, rank):
+        self.rank = rank
+        self.calls = 0
+
+    def window(self, max_new_requests, free_slots):
+        return 0
+
+    def plan(self, *args, **kwargs):
+        return []
+
+    def rank_payload(self, active_requests):
+        self.calls += 1
+        return [100 + self.rank, len(active_requests)]
+
+
+def _payload_active_requests():
+    live = [
+        Mock(py_orig_prompt_len=10, state=LlmRequestState.GENERATION_IN_PROGRESS) for _ in range(2)
+    ]
+    return [*live, _retiring_request(prompt_len=10)]
+
+
+def _gather_on_two_ranks(transport, gather, planners=None, **router_kwargs):
+    """Rank 0's `gather(router, rank)` result over both ranks' rows.
+
+    Each row is the one its rank put on `transport`.
+    """
+    planners = (
+        planners if planners is not None else [_RankPayloadPlanner(rank) for rank in range(2)]
+    )
+    router_kwargs = {"has_seq_slot_headroom": True, "kv_balanced_admission": True, **router_kwargs}
+    routers = [
+        DefaultADPRouter(
+            dist=_mock_dist(tp_rank=rank, tp_size=2),
+            kv_balanced_admission_planner=planners[rank],
+            **router_kwargs,
+        )
+        for rank in range(2)
+    ]
+    wrap = np.asarray if transport == "tp_allgather_int64" else list
+    rows = []
+    for rank, router in enumerate(routers):
+        getattr(router.dist, transport).side_effect = lambda payload: (
+            rows.append(list(payload)) or [wrap(list(payload))]
+        )
+        gather(router, rank)
+    getattr(routers[0].dist, transport).side_effect = lambda payload: [wrap(row) for row in rows]
+    return gather(routers[0], 0), rows
+
+
+@pytest.mark.parametrize("iter_stats_enabled", [False, True])
+def test_each_rank_planner_payload_rides_its_rank_state(iter_stats_enabled):
+    transport = "tp_allgather" if iter_stats_enabled else "tp_allgather_int64"
+    states, _ = _gather_on_two_ranks(
+        transport,
+        lambda router, rank: router.gather_all_rank_states(
+            _payload_active_requests(), iter_stats_enabled=iter_stats_enabled
+        ),
+    )
+
+    assert [state.rank for state in states] == [0, 1]
+    assert [state.num_active_requests for state in states] == [2, 2]
+    assert [state.planner_payload for state in states] == [[100, 2], [101, 2]]
+
+
+def test_the_rank_state_rows_are_unchanged_without_a_payload():
+    planners = [Mock(spec=["window", "plan"]) for _ in range(2)]
+    states, rows = _gather_on_two_ranks(
+        "tp_allgather_int64",
+        lambda router, rank: router.gather_all_rank_states(_payload_active_requests()),
+        planners=planners,
+    )
+
+    plain = DefaultADPRouter(dist=_mock_dist(), has_seq_slot_headroom=True)
+    plain_row = plain._build_local_rank_state(_payload_active_requests(), None, None, 0).serialize()
+
+    assert rows[0] == plain_row
+    assert [state.planner_payload for state in states] == [[], []]
+    assert all(getattr(planner, "calls", 0) == 0 for planner in planners)
+
+
+def test_the_planner_gets_every_rank_payload_at_admission():
+    calls = {}
+
+    class Planner(_RankPayloadPlanner):
+        def window(self, max_new_requests, free_slots):
+            return 2
+
+        def plan(self, **kwargs):
+            calls["plan"] = kwargs
+            return [(1, 0)]
+
+    router = ADPRouter.create(
+        dist=_mock_dist(tp_size=2),
+        has_seq_slot_headroom=False,
+        attention_dp_config=AttentionDpConfig(enable_kv_balanced_admission=True),
+        kv_balanced_admission_planner=Planner(rank=0),
+    )
+    states = _states([20000, 21000], [6, 7])
+    states[0].planner_payload = [100, 6]
+    states[1].planner_payload = [101, 7]
+
+    chosen, placement = router.pop_requests(_gen_queue([8000, 300, 400]), states, 4, 8)
+
+    assert (_ids(chosen), placement) == ([1], {1: 0})
+    assert calls["plan"]["rank_payloads"] == [[100, 6], [101, 7]]
+
+
+@pytest.mark.parametrize(
+    "has_cp_helix, has_pp", [(True, False), (False, True)], ids=["helix_cp", "pipeline"]
+)
+def test_a_payload_planner_is_refused_where_the_gather_misses_peers(has_cp_helix, has_pp):
+    dist = _mock_dist(tp_size=2, has_cp_helix=has_cp_helix, has_pp=has_pp)
+
+    with pytest.raises(ValueError, match="rank_payload"):
+        DefaultADPRouter(
+            dist=dist,
+            kv_balanced_admission=True,
+            kv_balanced_admission_planner=_RankPayloadPlanner(0),
+        )
+
+    class PlainPlanner:
+        def window(self, max_new_requests, free_slots):
+            return 0
+
+        def plan(self, *args, **kwargs):
+            return []
+
+    # A planner without per-rank state, and a payload planner with KV-balanced admission off, are accepted.
+    DefaultADPRouter(
+        dist=dist, kv_balanced_admission=True, kv_balanced_admission_planner=PlainPlanner()
+    )
+    DefaultADPRouter(
+        dist=dist, kv_balanced_admission=False, kv_balanced_admission_planner=_RankPayloadPlanner(0)
+    )
