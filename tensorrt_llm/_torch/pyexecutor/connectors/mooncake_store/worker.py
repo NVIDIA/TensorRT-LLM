@@ -2630,7 +2630,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         arena = self._save_arena
         half = arena.capacity // 2
         handle = _stream_handle(self._save_stream)
-        written = None
+        written: Optional[Tuple[EncodedBatch, int]] = None
         try:
             for index, batch in enumerate(
                 plan_encoded_batches(pending, self._codec.page_bytes, 0, half, self._batch_size)
@@ -2653,7 +2653,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # The store reads the arena on this thread, so the encode must be done.
                 _wait_event(encoded)
                 written = (batch, host_base)
-            self._put_staged(*written, groups)
+            if written is not None:
+                self._put_staged(*written, groups)
         finally:
             # If `_put_staged` raised on the previous batch, the encode queued
             # for the next batch may still be reading this request's GPU pages;

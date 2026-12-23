@@ -5139,7 +5139,9 @@ class Linear(nn.Module):
             weight = weights
 
         # Skip device transfers on integrated GPUs to conserve shared memory
-        if weight.device.type != device.type and is_device_integrated():
+        if (isinstance(weight, torch.Tensor)
+                and weight.device.type != device.type
+                and is_device_integrated()):
             # For integrated GPU systems (e.g., DGX Spark), CPU and GPU share limited physical memory.
             # Avoiding device transfers reduces memory consumption and unnecessary data copies,
             # enabling support for larger models on memory-constrained systems.

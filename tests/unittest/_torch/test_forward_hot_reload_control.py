@@ -1880,6 +1880,7 @@ class ExecutorHookTests(unittest.TestCase):
             PY_EXECUTOR,
             "PyExecutor",
             "_release_execution_resources",
+            ResourceManagerType=SimpleNamespace(KV_CACHE_COMPRESSION_MANAGER="kv_compression"),
             torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
         )
         fake_ops = types.ModuleType("tensorrt_llm._torch.custom_ops.torch_custom_ops")

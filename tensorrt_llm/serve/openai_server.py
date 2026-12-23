@@ -894,16 +894,16 @@ class OpenAIServer:
             raise ValueError(
                 "runtime_control_api_key is required when runtime control "
                 "endpoints are enabled")
-        if enable_runtime_control_endpoints and not isinstance(generator, LLM):
-            raise ValueError("Runtime control endpoints require LLM")
-        if (enable_runtime_control_endpoints
-                and generator.args.sleep_config is None):
-            raise ValueError("Runtime control endpoints require sleep_config")
-        if (enable_runtime_control_endpoints
-                and generator.args.num_serve_frontends > 1):
-            raise ValueError(
-                "Runtime control endpoints require num_serve_frontends=1 "
-                "because replay protection is local to each frontend.")
+        if enable_runtime_control_endpoints:
+            if not isinstance(generator, LLM):
+                raise ValueError("Runtime control endpoints require LLM")
+            if generator.args.sleep_config is None:
+                raise ValueError(
+                    "Runtime control endpoints require sleep_config")
+            if generator.args.num_serve_frontends > 1:
+                raise ValueError(
+                    "Runtime control endpoints require num_serve_frontends=1 "
+                    "because replay protection is local to each frontend.")
 
         # A broken built-in extension module must fail the server start, not
         # the first request that consults it.
@@ -4293,9 +4293,8 @@ class OpenAIServer:
 
         async def create_response(
                 promise: RequestOutput,
-                postproc_params: PostprocParams) -> ResponsesResponse:
+                args: ResponsesAPIPostprocArgs) -> ResponsesResponse:
             await promise.aresult()
-            args = postproc_params.postproc_args
             response = await self._postproc.apply_async(
                 promise,
                 lambda: responses_api_create_response(
@@ -4324,10 +4323,9 @@ class OpenAIServer:
             await self._extract_metrics(promise, raw_request)
             return response
 
-        async def create_streaming_generator(promise: RequestOutput,
-                                             postproc_params: PostprocParams):
-            args = postproc_params.postproc_args
-            streaming_processor = args.streaming_processor
+        async def create_streaming_generator(
+                promise: RequestOutput, postproc_params: PostprocParams,
+                streaming_processor: ResponsesStreamingProcessor):
             initial_responses = streaming_processor.get_initial_responses()
             for initial_response in initial_responses:
                 yield initial_response
@@ -4575,13 +4573,13 @@ class OpenAIServer:
                 return ClosingStreamingResponse(
                     content=keep_responses_stream_alive(
                         guard_responses_stream(
-                            create_streaming_generator(promise,
-                                                       postproc_params),
+                            create_streaming_generator(promise, postproc_params,
+                                                       streaming_processor),
                             streaming_processor.get_stream_failed_events,
                         )),
                     media_type="text/event-stream")
             else:
-                response = await create_response(promise, postproc_params)
+                response = await create_response(promise, postproc_args)
                 # Context-only: the orchestrator may ask for the prompt as a
                 # base64 int32 buffer, as on the chat path.
                 if relays_b64 and response.prompt_token_ids is not None:

@@ -74,6 +74,7 @@ from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import DecoderModel, register_auto_model
 
 if TYPE_CHECKING:
+    from ..attention.backends.sparse.glm_kpool.backend import GlmKpoolSparseAttention
     from ..modules.mamba.mamba2_metadata import Mamba2Metadata
     from ..modules.mhc.hyper_connection import mHC
     from .checkpoints.base_weight_mapper import BaseWeightMapper
@@ -1513,7 +1514,7 @@ class Glm5NextSparseAttention(nn.Module):
         # its head_dim is kv_lora_rank, and the latent cache is MQA-style
         # (one KV head). AttentionBackend is not an nn.Module: this is a
         # plain attribute, invisible to state_dict/loading.
-        self.attn_backend = create_attention(
+        self.attn_backend: "GlmKpoolSparseAttention" = create_attention(
             attn_backend,
             layer_idx,
             num_heads=self.num_heads,

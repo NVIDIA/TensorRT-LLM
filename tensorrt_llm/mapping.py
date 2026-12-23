@@ -750,6 +750,15 @@ class Mapping(MappingBase):
         def moe_ep_group(self) -> list[int]:
             ...
 
+        # DeviceMeshTopology supplies these names when MPI is disabled.
+        @property
+        def tp_group_name(self) -> str:
+            ...
+
+        @property
+        def cp_group_name(self) -> str:
+            ...
+
     # DeviceMesh specific methods
     @property
     def tp_group_pg(self) -> ProcessGroup:

@@ -20,7 +20,7 @@ from cuda.bindings import driver as cuda
 
 from tensorrt_llm._dlpack_utils import pack_strided_memory
 from tensorrt_llm._torch.modules.dwdp import vmm
-from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import HostMoeTensorSharer
+from tensorrt_llm._torch.moe.core.eplb.standard import HostMoeTensorSharer
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
