@@ -64,7 +64,7 @@ class ErgoDSparkWorker(DSparkWorker):
 
     _prefill_host: torch.Tensor | None = None
     _prefill_ready: torch.cuda.Event | None = None
-    _prefill_row: tuple[int, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    _prefill_rows: tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     _tp_sample_mapping: Mapping | None = None
     _ancestral_sampler: "FilteredMarkovSampler | None" = None
@@ -320,7 +320,7 @@ class ErgoDSparkWorker(DSparkWorker):
         return True
 
     def release_ctx_buffers(self) -> None:
-        self._prefill_row = None
+        self._prefill_rows = None
         self._prefill_host = None
         self._prefill_ready = None
         super().release_ctx_buffers()
@@ -333,17 +333,26 @@ class ErgoDSparkWorker(DSparkWorker):
         resource_manager: object,
     ) -> None:
         """Decode the table once and read its allocation while the target runs."""
-        self._prefill_row = None
-        if not self.supports_context_draft:
+        self._prefill_rows = None
+        if self.mapping is None:
             return
-        if (
-            attn_metadata.num_contexts != 1
-            or attn_metadata.num_seqs != 1
-            or not attn_metadata.num_ctx_tokens
-            or not spec_metadata.runtime_draft_len
-            or self.mapping is None
+        rows = attn_metadata.num_contexts
+        if rows <= 0 or rows != attn_metadata.num_seqs:
+            return
+        dep8 = self.mapping.tp_size == 8 and self.mapping.enable_attention_dp
+        if dep8:
+            if spec_metadata.is_cuda_graph:
+                return
+        elif (
+            not self.supports_context_draft
+            or rows != 1
             or self.mapping.tp_size != 16
             or self.mapping.enable_attention_dp
+        ):
+            return
+        if (
+            not attn_metadata.num_ctx_tokens
+            or not spec_metadata.runtime_draft_len
             or not self._ctx_buf_inited
             or not self._ctx_unified_cache
             or self._ctx_block_counts_host is not None
@@ -354,39 +363,38 @@ class ErgoDSparkWorker(DSparkWorker):
         if (
             not isinstance(manager, KVCacheManagerV2)
             or manager is not attn_metadata.kv_cache_manager
-            or manager.max_batch_size != 1
+            or (not dep8 and manager.max_batch_size != 1)
             or self._ctx_block_tables is None
             or self._ctx_block_counts is None
             or attn_metadata.kv_cache_block_offsets is None
             or attn_metadata.request_ids is None
-            or len(attn_metadata.request_ids) != 1
+            or len(attn_metadata.request_ids) != rows
             or not prefer_pinned()
             or torch.cuda.is_current_stream_capturing()
         ):
             return
-        if not super()._refresh_ctx_block_tables(attn_metadata, 1):
+        if not super()._refresh_ctx_block_tables(attn_metadata, rows):
             return
         counts = self._ctx_block_counts
         if self._prefill_host is None:
             self._prefill_host = torch.empty(
-                1, dtype=counts.dtype, device="cpu", pin_memory=prefer_pinned()
+                counts.numel(), dtype=counts.dtype, device="cpu", pin_memory=prefer_pinned()
             )
             self._prefill_ready = torch.cuda.Event()
         assert self._prefill_ready is not None
-        self._prefill_host.copy_(counts[:1], non_blocking=True)
+        self._prefill_host[:rows].copy_(counts[:rows], non_blocking=True)
         self._prefill_ready.record()
-        self._prefill_row = (
-            attn_metadata.request_ids[0],
+        self._prefill_rows = (
+            tuple(attn_metadata.request_ids),
             attn_metadata.kv_cache_block_offsets,
             self._ctx_block_tables,
             counts,
         )
 
-    def _has_prefill_row(self, attn_metadata: TrtllmAttentionMetadata, rows: int) -> bool:
-        row = self._prefill_row
-        if row is None or rows != 1:
+    def _has_prefill_rows(self, attn_metadata: TrtllmAttentionMetadata, rows: int) -> bool:
+        if self._prefill_rows is None:
             return False
-        request_id, offsets, tables, counts = row
+        request_ids, offsets, tables, counts = self._prefill_rows
         return (
             self._ctx_unified_cache
             and self._ctx_kv_manager is attn_metadata.kv_cache_manager
@@ -394,28 +402,28 @@ class ErgoDSparkWorker(DSparkWorker):
             and offsets is attn_metadata.kv_cache_block_offsets
             and counts is self._ctx_block_counts
             and attn_metadata.request_ids is not None
-            and len(attn_metadata.request_ids) == 1
-            and attn_metadata.request_ids[0] == request_id
+            and len(request_ids) == rows
+            and tuple(attn_metadata.request_ids) == request_ids
         )
 
     def _refresh_ctx_block_tables(
         self, attn_metadata: TrtllmAttentionMetadata, num_seqs: int
     ) -> bool:
-        if self._has_prefill_row(attn_metadata, num_seqs):
+        if self._has_prefill_rows(attn_metadata, num_seqs):
             return True
-        self._prefill_row = None
+        self._prefill_rows = None
         return super()._refresh_ctx_block_tables(attn_metadata, num_seqs)
 
     def _ctx_alloc_tokens(
         self, attn_metadata: TrtllmAttentionMetadata, num_contexts: int
     ) -> list[int]:
-        if not self._has_prefill_row(attn_metadata, num_contexts):
-            self._prefill_row = None
+        if not self._has_prefill_rows(attn_metadata, num_contexts):
+            self._prefill_rows = None
             return super()._ctx_alloc_tokens(attn_metadata, num_contexts)
-        self._prefill_row = None
+        self._prefill_rows = None
         assert self._prefill_ready is not None and self._prefill_host is not None
         self._prefill_ready.synchronize()
-        return [int(self._prefill_host[0]) * self._ctx_page_size]
+        return [pages * self._ctx_page_size for pages in self._prefill_host[:num_contexts].tolist()]
 
     def _finish_draft_proposals(
         self,
