@@ -3774,6 +3774,28 @@ class TestDeadlockDetection:
         out = sched.schedule_request(reqs, set())
         assert ids(out.failed_requests) == [req.py_request_id for req in reqs]
 
+    @pytest.mark.parametrize("releases_pages", [True, False])
+    def test_last_allocation_attempt_follows_an_inflight_prefetch(self, releases_pages):
+        available = False
+
+        def finish_read():
+            nonlocal available
+            available = releases_pages
+
+        mgr = make_kv_cache_manager(resize_context_fn=lambda req, n: available)
+        mgr.wait_for_running_prefetch.side_effect = finish_read
+        sched = make_scheduler(mgr, max_num_tokens=1000, enable_recompute_pause=False)
+        sched._DEADLOCK_STALL_ITERS = 3
+        reqs = [make_ctx_request(0, 100, is_first_context_chunk=False)]
+
+        assert not sched.schedule_request(reqs, set()).failed_requests
+        mgr.wait_for_running_prefetch.assert_not_called()
+        assert not sched.schedule_request(reqs, set()).failed_requests
+        out = sched.schedule_request(reqs, set())
+        mgr.wait_for_running_prefetch.assert_called_once()
+        assert ids(out.context_requests) == ([0] if releases_pages else [])
+        assert ids(out.failed_requests) == ([] if releases_pages else [0])
+
     def test_fails_requests_after_repeated_stalls_with_generation_candidates(self):
         mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
         sched = make_scheduler(mgr, max_num_tokens=100)

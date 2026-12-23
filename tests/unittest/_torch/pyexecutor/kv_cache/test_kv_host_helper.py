@@ -844,9 +844,9 @@ def test_validate_and_release_memory_drain_deferred_closes_and_prefetches() -> N
         assert seen == [(0, {}, 1, 0)], method
 
 
-@pytest.mark.parametrize("hot_reload", [False, True])
-def test_drain_waits_for_running_prefetch_without_release_thread(hot_reload: bool) -> None:
-    """No prefetch may race graph capture or a bulk cache transition."""
+@pytest.mark.parametrize("action", ["hot_reload", "drain", "retry", "cancel_then_retry"])
+def test_wait_for_running_prefetch_without_release_thread(action: str) -> None:
+    """A capacity retry waits only for the live read. Bulk operations drain all work."""
     import threading
 
     manager, helper = _prefetch_manager(limit=8)
@@ -879,17 +879,25 @@ def test_drain_waits_for_running_prefetch_without_release_thread(hot_reload: boo
         manager._helper_releases = False
         assert not finished.is_set()
 
+        if action == "cancel_then_retry":
+            manager._end_prefetch(5)
         with _release_when_waiting(helper, release) as wait:
-            if hot_reload:
+            if action == "hot_reload":
                 manager.forward_hot_reload_keep_cache_support = lambda: None
                 manager.impl.get_life_cycle_pool_group_indices.return_value = [0]
                 manager.begin_forward_hot_reload_keep_cache()
-            else:
+            elif action == "drain":
                 manager.drain_host_helper_work()
+            else:
+                manager.wait_for_running_prefetch()
         wait.assert_called_once()
         assert finished.is_set()
-        assert manager._prefetches == {}
-        assert manager._prefetch_blocks == 0
+        if action in ("retry", "cancel_then_retry"):
+            assert helper.num_pending(PREFETCH) == 1
+            assert manager.has_context_prefetch(6)
+        else:
+            assert manager._prefetches == {}
+            assert manager._prefetch_blocks == 0
     finally:
         release.set()
         if worker.is_alive():

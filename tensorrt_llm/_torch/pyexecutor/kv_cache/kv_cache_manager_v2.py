@@ -13825,6 +13825,11 @@ class KVCacheManagerV2(BaseResourceManager):
             self._refund_prefetch(prefetch)
         return max(self._prefetch_block_limit - self._prefetch_blocks, 0)
 
+    def wait_for_running_prefetch(self) -> None:
+        """A cancelled prefetch may still pin its matched prefix until the read retires."""
+        if self._host_helper is not None and self._prefetch_block_limit:
+            self._host_helper.wait_for_running(PREFETCH)
+
     def has_context_prefetch(self, request_id: int) -> bool:
         """Whether a prefetch has already been queued/run for this request."""
         return request_id in self._prefetches

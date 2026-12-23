@@ -1374,6 +1374,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         pending_multistep_request_id: int | None = None,
     ) -> SchedulerOutput:
         """Schedule the next batch. Only single-request decode can have a pending multi-step group."""
+        # The last allocation attempt must see pages released by an outstanding
+        # prefetch. The transfer owns its timeout. Do not reset the stall count.
+        if self._stalled_schedules == self._DEADLOCK_STALL_ITERS - 1:
+            self.kv_cache_manager.wait_for_running_prefetch()
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
         self.kv_cache_manager.begin_completion_admission(active_requests)
         if not self._adp_prefill_hold:

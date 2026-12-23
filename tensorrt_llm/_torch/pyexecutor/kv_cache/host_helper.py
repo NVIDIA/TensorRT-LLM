@@ -155,6 +155,14 @@ class KvHostHelper:
         with self._cond:
             return self._allowed(kind)
 
+    def wait_for_running(self, kind: int) -> None:
+        """Wait for the current item only. Keep queued work for the next window."""
+        with self._cond:
+            if self._running == kind:
+                completed = self.num_run[kind]
+                self._cond.wait_for(lambda: self.num_run[kind] != completed)
+        self.raise_pending_error()
+
     def drain(self, kind: int, run_inline: Callable[[], None]) -> None:
         """Finish work of one kind. Only the executor can enqueue more work."""
         with self._cond:
