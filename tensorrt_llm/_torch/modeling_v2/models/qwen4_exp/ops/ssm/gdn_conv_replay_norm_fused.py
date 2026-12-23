@@ -3036,10 +3036,136 @@ class GdnConvReplayNormFused(OpWrapper):
             config=config,
         )
 
-    def reference(self, *args, **kwargs):
-        raise NotImplementedError(
-            "test_w3b1_gdn_1launch.py builds the sequential fp32 PyTorch conv+replay+norm reference"
+    def reference(
+        self,
+        x: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        xrows: torch.Tensor,
+        xsave: torch.Tensor,
+        z: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        ssm_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        old_u: torch.Tensor,
+        old_k: torch.Tensor,
+        old_G: torch.Tensor,
+        cache_buf_idx: torch.Tensor,
+        prev_num_accepted_tokens: torch.Tensor,
+        history_size: int = HIST,
+        *,
+        num_k_heads: Optional[int] = None,
+        scale: Optional[float] = None,
+        use_qk_l2norm_in_kernel: bool = True,
+        A_log: Optional[torch.Tensor] = None,
+        dt_bias: Optional[torch.Tensor] = None,
+        launch_with_pdl: bool = True,
+        replay_indices: Optional[torch.Tensor] = None,
+        pad_slot_id: int = -1,
+        in_kernel_commit: bool = True,
+        output: Optional[torch.Tensor] = None,
+        config: Optional[dict] = None,
+    ) -> torch.Tensor:
+        """Plain-PyTorch FP32 reference for causal conv1d + SiLU + xsave + cached-replay GDN +
+        gated RMSNorm, updating `xsave`, `old_u`, `old_k`, `old_G`, and wrapping `ssm_states`."""
+        del launch_with_pdl, config
+        N, T, HV = g.shape
+        H = HV // GRP if num_k_heads is None else int(num_k_heads)
+        C = 2 * H * K + HV * V
+        sc = (K**-0.5) if scale is None else float(scale)
+        out = (
+            torch.empty((N, T, HV, V), dtype=torch.bfloat16, device=x.device)
+            if output is None
+            else output
         )
+        if N == 0:
+            return out
+        x_nt = x.reshape(N, T, C)
+        z_nt = z.reshape(N, T, HV, V).float()
+        nw = norm_weight.float()
+        w_f = conv_weight.float()  # [C, 4]
+        for b in range(N):
+            slot = int(state_indices[b].item())
+            if slot < 0 or slot == pad_slot_id:
+                continue
+            rslot = slot if replay_indices is None else int(replay_indices[b].item())
+            xr = int(xrows[b].item())
+            xsave[xr].copy_(x_nt[b])
+            # 1. Causal depthwise conv1d (width 4) + SiLU
+            hist_x = conv_state[slot].float()  # [C, 3]
+            seq_x = torch.cat([hist_x, x_nt[b].float().t()], dim=1)  # [C, 3 + T]
+            conv_out = torch.empty((T, C), dtype=torch.float32, device=x.device)
+            for t in range(T):
+                acc = (seq_x[:, t : t + 4] * w_f).sum(dim=1)
+                conv_out[t] = acc * torch.sigmoid(acc)
+            conv_bf = conv_out.to(torch.bfloat16).float()
+            q_b, k_b, v_b = torch.split(conv_bf, [H * K, H * K, HV * V], dim=1)
+            q_b = q_b.reshape(T, H, K)
+            k_b = k_b.reshape(T, H, K)
+            v_b = v_b.reshape(T, HV, V)
+            if use_qk_l2norm_in_kernel:
+                q_b = q_b * torch.rsqrt((q_b * q_b).sum(dim=-1, keepdim=True) + 1e-6)
+                k_b = k_b * torch.rsqrt((k_b * k_b).sum(dim=-1, keepdim=True) + 1e-6)
+            q_b = q_b * sc
+
+            # 2. Gating
+            g_b = g[b].float()  # [T, HV]
+            beta_b = beta[b].float()
+            if A_log is not None:
+                assert dt_bias is not None
+                g_b = -A_log.float().exp() * torch.nn.functional.softplus(g_b + dt_bias.float())
+                beta_b = torch.sigmoid(beta_b)
+
+            # 3. Cached-replay history rebuild + gated delta rule over T new tokens
+            p = int(prev_num_accepted_tokens[rslot].item())
+            rb = int(cache_buf_idx[rslot].item())
+            S = ssm_states[slot].float().clone()  # [HV, V, K]
+            if p > 0:
+                p_use = min(p, history_size)
+                hu = old_u[rslot, rb, :p_use].float()  # [p, HV, V]
+                hk = old_k[rslot, rb, :p_use].float()  # [p, H, K]
+                hG = old_G[rslot, rb, :, :p_use].float()  # [HV, p]
+                g_end = hG[:, p_use - 1]  # [HV]
+                S = S * g_end.exp()[:, None, None]
+                for i in range(p_use):
+                    decay = (g_end - hG[:, i]).exp()[:, None, None]  # [HV, 1, 1]
+                    hk_v = hk[i].repeat_interleave(GRP, dim=0)  # [HV, K]
+                    S = S + decay * hu[i, :, :, None] * hk_v[:, None, :]
+
+            wrap = p + T > history_size
+            if wrap and in_kernel_commit:
+                ssm_states[slot].copy_(S.to(torch.bfloat16))
+            wb = (1 - rb) if wrap else rb
+            base_pos = 0 if wrap else p
+            g_prev = (
+                old_G[rslot, rb, :, p - 1].float()
+                if (not wrap and p > 0)
+                else torch.zeros(HV, dtype=torch.float32, device=x.device)
+            )
+            y_b = torch.empty((T, HV, V), dtype=torch.float32, device=x.device)
+            for t in range(T):
+                k_v = k_b[t].repeat_interleave(GRP, dim=0)  # [HV, K]
+                q_v = q_b[t].repeat_interleave(GRP, dim=0)  # [HV, K]
+                S = S * g_b[t].exp()[:, None, None]
+                pred = (S * k_v[:, None, :]).sum(dim=-1)  # [HV, V]
+                u_t = beta_b[t][:, None] * (v_b[t] - pred)
+                S = S + u_t[:, :, None] * k_v[:, None, :]
+                y_b[t] = (S * q_v[:, None, :]).sum(dim=-1)
+                g_prev = g_prev + g_b[t]
+                pos_w = base_pos + t
+                if pos_w < history_size:
+                    old_u[rslot, wb, pos_w].copy_(u_t.to(torch.bfloat16))
+                    old_k[rslot, wb, pos_w].copy_(k_b[t].to(torch.bfloat16))
+                    old_G[rslot, wb, :, pos_w].copy_(g_prev)
+
+            # 4. Gated RMSNorm -> bf16
+            rstd = torch.rsqrt((y_b * y_b).mean(dim=-1, keepdim=True) + float(eps))
+            y_norm = y_b * rstd * nw * (z_nt[b] * torch.sigmoid(z_nt[b]))
+            out[b].copy_(y_norm.to(torch.bfloat16))
+        return out
 
     def is_valid(
         self,

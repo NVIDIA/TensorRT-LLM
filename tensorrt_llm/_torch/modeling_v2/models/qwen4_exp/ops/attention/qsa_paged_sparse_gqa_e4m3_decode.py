@@ -113,8 +113,9 @@ MIN_SPLITS = 4
 #: fast split-K + merge path: pre-wait block-table staging aliased inside `sRaw` (up to
 #: `_FAST_BT_STAGE` pages, zero extra SMEM), permuted-K 32-bit bank-conflict-free SMEM loads in
 #: `Q K^T` (exact BF16), K-first / V-second split `cp.async` overlap, F16 `P V` MMA (strictly
-#: higher 10-bit mantissa for `P in [0, 1]`, 2-instruction `e4m3 -> f16` widen), single-slot SMEM
-#: when `max_tps == 1`, and single-wave `CHUNK=64` vectorized merge at higher row counts.
+#: higher 10-bit mantissa for `P in [0, 1]`, 2-instruction `e4m3 -> f16` widen; probabilities
+#: below F16 subnormal `~6e-8` round to 0, negligible whenever the dominant token has non-zero V),
+#: single-slot SMEM when `max_tps == 1`, and single-wave `CHUNK=64` vectorized merge.
 QSA_GQA_FAST_ENV = "TRTLLM_QWEN4_EXP_QSA_GQA_FAST"
 _FAST_BT_STAGE = 4096
 

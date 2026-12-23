@@ -324,7 +324,9 @@ def test_pdl_chain_under_cuda_graph_replay(inter_q: int, m: int):
     before `griddepcontrol.wait()` would observe stale values and fail."""
     n_chain = 8
     width = -(-(2 * inter_q + 1) // 8) * 8
-    precompile_sharded_shared_fused([m], inter_q, hidden=_HIDDEN, pdl=True, return_gate_logit=True)
+    shared_scratch = precompile_sharded_shared_fused(
+        [m], inter_q, hidden=_HIDDEN, pdl=True, return_gate_logit=True
+    )
 
     g = torch.Generator(device="cuda").manual_seed(19100 + inter_q + m)
     gu_ws = [
@@ -345,7 +347,9 @@ def test_pdl_chain_under_cuda_graph_replay(inter_q: int, m: int):
         h = x
         outs = []
         for gu_t, dn_t in zip(gu_ws, dn_ws):
-            part, gl = bf16_sharded_shared_fused_pdl(h, gu_t, dn_t, inter_q, True, False, True)
+            part, gl = bf16_sharded_shared_fused_pdl(
+                h, gu_t, dn_t, inter_q, True, False, True, scratch=shared_scratch
+            )
             outs.append((part, gl))
             h = part.to(torch.bfloat16)
         return outs

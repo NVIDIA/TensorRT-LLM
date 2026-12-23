@@ -133,7 +133,11 @@ def test_single_step_bitwise_vs_t4_nonwrap_and_wrap(geom, n, wrap_p, pdl):
     sidx = _make_slots(n, slots_n, pad_last=False)
     xrows = torch.arange(n, dtype=torch.int32, device="cuda").flip(0)
     ridx = (
-        torch.tensor([11, 22, 1, 18][:n], dtype=torch.int32, device="cuda")
+        torch.tensor(
+            [11, 22, 1, 18, 4, 9, 15, 27, 2, 6, 14, 21][:n],
+            dtype=torch.int32,
+            device="cuda",
+        )
         if (wrap_p % 2 == 0)
         else None
     )
@@ -759,3 +763,63 @@ def test_t2_mtp1_and_alternate_configs_bitwise(t_len, cfg):
 def test_gdn_conv_replay_norm_fused_cells_spec(cell):
     spec = cell.spec
     assert fused.gdn_1launch_supported(spec["n"], spec["t"], spec["h"], spec["hv"])
+
+
+@pytest.mark.cpu_only
+def test_gdn_conv_replay_norm_fused_pytorch_reference():
+    """Plain-PyTorch `gdn_conv_replay_norm_fused_op.reference` computes conv1d+SiLU+xsave+
+    cached-replay+gated RMSNorm, handles wrap commits, and skips `pad_slot_id`."""
+    n, t, h, hv = 2, 4, 2, 6
+    c = 2 * h * K + hv * V
+    slots_n = 4
+    gen = torch.Generator().manual_seed(2026)
+    x = (torch.randn(n * t, c, generator=gen) * 0.2).to(torch.bfloat16)
+    cw = (torch.randn(c, 4, generator=gen) * 0.2).to(torch.bfloat16)
+    cs = (torch.randn(slots_n, c, 3, generator=gen) * 0.2).to(torch.bfloat16)
+    xrows = torch.tensor([1, 0], dtype=torch.int32)
+    xsave = torch.full((n, t, c), -3.0, dtype=torch.bfloat16)
+    z = (torch.randn(n * t, hv, V, generator=gen) * 0.3).to(torch.bfloat16)
+    nw = (torch.rand(V, generator=gen) + 0.5).to(torch.bfloat16)
+    g = (torch.randn(n, t, hv, generator=gen) * 0.2).to(torch.bfloat16)
+    beta = (torch.randn(n, t, hv, generator=gen) * 0.2).to(torch.bfloat16)
+    ssm = (torch.randn(slots_n, hv, V, K, generator=gen) * 0.1).to(torch.bfloat16)
+    ssm_orig = ssm.clone()
+    ou = (torch.randn(slots_n, 2, HIST, hv, V, generator=gen) * 0.1).to(torch.bfloat16)
+    ok = (torch.randn(slots_n, 2, HIST, h, K, generator=gen) * 0.1).to(torch.bfloat16)
+    og = -torch.rand(slots_n, 2, hv, HIST, generator=gen) * 0.1
+    cbi = torch.zeros(slots_n, dtype=torch.int32)
+    pnat = torch.tensor([14, 0, 0, 0], dtype=torch.int32)  # slot 0 wraps (14 + 4 > 16)
+    sidx = torch.tensor([0, PAD], dtype=torch.int32)
+    a_log = torch.randn(hv, generator=gen) * 0.2 - 1.0
+    dt_bias = torch.randn(hv, generator=gen) * 0.2
+
+    out = torch.full((n, t, hv, V), 7.0, dtype=torch.bfloat16)
+    got = fused.gdn_conv_replay_norm_fused_op.reference(
+        x,
+        cw,
+        cs,
+        xrows,
+        xsave,
+        z,
+        nw,
+        1e-6,
+        g,
+        beta,
+        ssm,
+        sidx,
+        ou,
+        ok,
+        og,
+        cbi,
+        pnat,
+        A_log=a_log,
+        dt_bias=dt_bias,
+        pad_slot_id=PAD,
+        output=out,
+    )
+    assert got is out and torch.isfinite(got[0]).all()
+    assert torch.equal(xsave[1], x[:t])
+    assert torch.all(xsave[0] == -3.0)  # pad slot skipped
+    assert torch.all(got[1] == 7.0)  # pad slot output untouched
+    assert not torch.equal(ssm[0], ssm_orig[0])  # wrap committed to ssm[0]
+    assert torch.equal(ssm[1:], ssm_orig[1:])

@@ -584,7 +584,18 @@ def test_qsa_k4_rpr56_parity_vs_row_by_row_and_fp64(rpr: int, compact: bool, ear
 
     with _temp_env(idx_fp8_mod._QSA_INDEX_RPR56_ENV, "1"):
         got_dispatch = qsa_index_scores_fp8(
-            q, icache, bt, pos, req, 32, 4, True, False, rows_per_request=rpr, early=early
+            q,
+            icache,
+            bt,
+            pos,
+            req,
+            32,
+            4,
+            True,
+            False,
+            rows_per_request=rpr,
+            early=early,
+            homogeneous_groups=True,
         )
         got_direct = qsa_index_scores_fp8_cute_flat(
             q, icache, bt, pos, req, 32, 4, rows_per_request=rpr, early=early
@@ -603,6 +614,36 @@ def test_qsa_k4_rpr56_parity_vs_row_by_row_and_fp64(rpr: int, compact: bool, ear
         torch.testing.assert_close(
             got_direct[r, :vis].double(), ref_fp64[r, :vis], rtol=1e-5, atol=1e-5
         )
+
+    # Mixed-request group (request_indices=[0,1,0,1,...]) without `homogeneous_groups=True`
+    # must preserve per-request scoring via Triton even when `TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56=1`.
+    if rpr == 6 and not compact:
+        q_mix, ic_mix, bt_mix, pos_mix, _ = _build_qsa_case(
+            [513, 1029], rpr, compact=False, table=128, seed=777, total_rows=rpr
+        )
+        req_mix = torch.tensor([0, 1, 0, 1, 0, 1], dtype=torch.int32, device="cuda")
+        ref_mix = qsa_index_scores_fp8.reference(
+            q_mix, ic_mix, bt_mix, pos_mix, req_mix, 32, 4, True, False, rows_per_request=rpr
+        )
+        with _temp_env(idx_fp8_mod._QSA_INDEX_RPR56_ENV, "1"):
+            got_mix = qsa_index_scores_fp8(
+                q_mix,
+                ic_mix,
+                bt_mix,
+                pos_mix,
+                req_mix,
+                32,
+                4,
+                True,
+                False,
+                rows_per_request=rpr,
+                early=early,
+            )
+        for r in range(rpr):
+            vis = min(max((int(pos_mix[r]) + 1) // 4, 0), bt_mix.shape[1] * 32 // 4)
+            torch.testing.assert_close(
+                got_mix[r, :vis].double(), ref_mix[r, :vis], rtol=1e-5, atol=1e-5
+            )
 
     # Partial last group (rows not a multiple of rpr).
     partial_rows = rpr + 2
@@ -1044,6 +1085,11 @@ def test_tep_gemv_ar_build_phase2b_gathers_all_tc_rows_before_compare(monkeypatc
         for g in got_all:
             g.copy_(out_buf)
 
+    class _TrackedWant(torch.Tensor):
+        def float(self, *a, **kw):
+            events.append(f"compare:{self.shape[0]}")
+            return super().float(*a, **kw)
+
     monkeypatch.setattr(dist, "all_gather", _fake_all_gather)
     monkeypatch.setattr(comm_mod.Distributed, "get", staticmethod(lambda _m: _FakeDistComm()))
     monkeypatch.setattr(M._TEP_GEMV_AR, "build", lambda *a, **kw: _FakeOp())
@@ -1052,11 +1098,14 @@ def test_tep_gemv_ar_build_phase2b_gathers_all_tc_rows_before_compare(monkeypatc
         "_bf16_gemv_pdl_chunked",
         lambda x, w_t: torch.zeros((x.shape[0], w_t.shape[1]), dtype=torch.bfloat16),
     )
-    monkeypatch.setattr(M._TEP_FINAR, "tp_sum_reference", lambda parts: parts[0])
+    monkeypatch.setattr(
+        M._TEP_FINAR, "tp_sum_reference", lambda parts: parts[0].as_subclass(_TrackedWant)
+    )
 
     op = M._tep_gemv_ar_build(core, SimpleNamespace(type="cuda"))
     assert op is not None
-    assert events == ["gather:1", "gather:4", "gather:8"]
+    assert events[:3] == ["gather:1", "gather:4", "gather:8"]
+    assert all(e.startswith("compare:") for e in events[3:]) and len(events) >= 6
 
 
 @pytest.mark.cpu_only

@@ -284,8 +284,9 @@ class NvlsMulticastArena:
         """Collectively allocate one UC+MC NVLS multicast arena over `dist.group.WORLD`."""
         import torch.distributed as dist
 
-        assert world in SUPPORTED_WORLDS, world
-        assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
+        assert dist.is_initialized(), "torch.distributed must be initialized"
+        pg_world = dist.get_world_size()
+        pg_rank = dist.get_rank()
 
         group = dist.group.WORLD
         dev = torch.device(dev)
@@ -297,15 +298,44 @@ class NvlsMulticastArena:
         err = None
         handle_type = None
         cu_dev = None
+        FABRIC = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        POSIX = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+
+        # Collectively agree on validation + shareable handle type BEFORE creating allocations so
+        # a single-node rank that fell back to POSIX never mismatches a FABRIC-selected peer.
+        pre_err = ""
+        local_ht = None
         try:
+            if world not in SUPPORTED_WORLDS:
+                raise ValueError(f"unsupported world={world}, expected {SUPPORTED_WORLDS}")
+            if pg_world != world or pg_rank != rank:
+                raise RuntimeError(
+                    f"NvlsMulticastArena.allocate: pg (rank={pg_rank}, world={pg_world}) "
+                    f"!= (rank={rank}, world={world})"
+                )
             with torch.cuda.device(dev):
                 _ck_cu(cuda.cuInit(0), "cuInit")
                 dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
                 cu_dev = int(_ck_cu(cuda.cuDeviceGet(int(dev_idx)), "cuDeviceGet"))
             if not is_nvls_multicast_supported(cu_dev):
                 raise RuntimeError("CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED is 0 on this GPU")
-            handle_type = _choose_handle_type(cu_dev, multi_node)
-            FABRIC = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+            local_ht = int(_choose_handle_type(cu_dev, multi_node))
+        except Exception as exc:  # noqa: BLE001
+            pre_err = f"{type(exc).__name__}: {exc}"
+        pre_gathered = [None] * pg_world
+        dist.all_gather_object(pre_gathered, (local_ht, pre_err), group=group)
+        pre_errs = [e for _, e in pre_gathered if e]
+        if pre_errs:
+            raise RuntimeError(pre_errs[0])
+        hts = {ht for ht, _ in pre_gathered}
+        if len(hts) == 1:
+            handle_type = FABRIC if next(iter(hts)) == int(FABRIC) else POSIX
+        elif not multi_node and int(POSIX) in hts:
+            handle_type = POSIX
+        else:
+            raise RuntimeError(f"NvlsMulticastArena: incompatible handle types across ranks: {hts}")
+
+        try:
             is_fabric = handle_type == FABRIC
 
             alloc_prop = cuda.CUmemAllocationProp()
@@ -1449,11 +1479,9 @@ def build_gemv_ar(
     """Build `TepNvlsGemvAr` (fused BF16 GEMV + NVLS `multimem.st` Lamport AR). Collective."""
     import torch.distributed as dist
 
-    k = int(k)
-    world = int(world)
-    assert k in SUPPORTED_K, k
-    assert world in SUPPORTED_WORLDS, world
-    assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
+    assert dist.is_initialized(), "torch.distributed must be initialized"
+    pg_world = dist.get_world_size()
+    pg_rank = dist.get_rank()
 
     dev = torch.device("cuda", torch.cuda.current_device())
     local_cfg = None
@@ -1461,6 +1489,18 @@ def build_gemv_ar(
     cpg = sc = mb = grid_ctas = sms = 0
     m1_early = False
     try:
+        k = int(k)
+        world = int(world)
+        if k not in SUPPORTED_K:
+            raise ValueError(f"nvls_gemv_ar: unsupported K={k}, expected {SUPPORTED_K}")
+        if world not in SUPPORTED_WORLDS:
+            raise ValueError(
+                f"nvls_gemv_ar: unsupported world={world}, expected {SUPPORTED_WORLDS}"
+            )
+        if pg_world != world or pg_rank != rank:
+            raise RuntimeError(
+                f"nvls_gemv_ar: pg (rank={pg_rank}, world={pg_world}) != (rank={rank}, world={world})"
+            )
         use_pdl = bool(use_pdl) and get_env_enable_pdl()
         use_fast = (
             _t5.tep_gemv_ar_fast_enabled()
@@ -1502,7 +1542,7 @@ def build_gemv_ar(
     except Exception as exc:  # noqa: BLE001 - exchange errors collectively before raising
         local_err = f"{type(exc).__name__}: {exc}"
 
-    gathered = [None] * world
+    gathered = [None] * pg_world
     dist.all_gather_object(gathered, (local_cfg, local_err), group=dist.group.WORLD)
     errs = [e for _, e in gathered if e]
     if errs:
@@ -1617,17 +1657,25 @@ def build_finar(
     """Build `TepNvlsFinar` (fused MoE finalize + NVLS `multimem.st` Lamport AR). Collective."""
     import torch.distributed as dist
 
-    world = int(world)
-    chunk = int(chunk)
-    assert world in SUPPORTED_WORLDS, world
-    assert chunk in SUPPORTED_CHUNKS, chunk
-    assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
+    assert dist.is_initialized(), "torch.distributed must be initialized"
+    pg_world = dist.get_world_size()
+    pg_rank = dist.get_rank()
 
     dev = torch.device("cuda", torch.cuda.current_device())
     local_cfg = None
     local_err = ""
     small_max = mid_max = sms = 0
     try:
+        world = int(world)
+        chunk = int(chunk)
+        if world not in SUPPORTED_WORLDS:
+            raise ValueError(f"nvls_finar: unsupported world={world}, expected {SUPPORTED_WORLDS}")
+        if chunk not in SUPPORTED_CHUNKS:
+            raise ValueError(f"nvls_finar: unsupported chunk={chunk}, expected {SUPPORTED_CHUNKS}")
+        if pg_world != world or pg_rank != rank:
+            raise RuntimeError(
+                f"nvls_finar: pg (rank={pg_rank}, world={pg_world}) != (rank={rank}, world={world})"
+            )
         use_pdl = bool(use_pdl) and get_env_enable_pdl()
         early = use_pdl and bool(early)
         sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
@@ -1642,7 +1690,7 @@ def build_finar(
     except Exception as exc:  # noqa: BLE001 - exchange errors collectively before raising
         local_err = f"{type(exc).__name__}: {exc}"
 
-    gathered = [None] * world
+    gathered = [None] * pg_world
     dist.all_gather_object(gathered, (local_cfg, local_err), group=dist.group.WORLD)
     errs = [e for _, e in gathered if e]
     if errs:
@@ -1763,17 +1811,25 @@ def build_tp_sum(
     """Build `TepNvlsTpSum` (plain NVLS `multimem.st` Lamport TP sum). Collective."""
     import torch.distributed as dist
 
-    world = int(world)
-    chunk = int(chunk)
-    assert world in SUPPORTED_WORLDS, world
-    assert chunk in SUPPORTED_CHUNKS, chunk
-    assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
+    assert dist.is_initialized(), "torch.distributed must be initialized"
+    pg_world = dist.get_world_size()
+    pg_rank = dist.get_rank()
 
     dev = torch.device("cuda", torch.cuda.current_device())
     local_cfg = None
     local_err = ""
     small_max = mid_max = sms = 0
     try:
+        world = int(world)
+        chunk = int(chunk)
+        if world not in SUPPORTED_WORLDS:
+            raise ValueError(f"nvls_tp_sum: unsupported world={world}, expected {SUPPORTED_WORLDS}")
+        if chunk not in SUPPORTED_CHUNKS:
+            raise ValueError(f"nvls_tp_sum: unsupported chunk={chunk}, expected {SUPPORTED_CHUNKS}")
+        if pg_world != world or pg_rank != rank:
+            raise RuntimeError(
+                f"nvls_tp_sum: pg (rank={pg_rank}, world={pg_world}) != (rank={rank}, world={world})"
+            )
         use_pdl = bool(use_pdl) and get_env_enable_pdl()
         early = use_pdl and bool(early)
         sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
@@ -1788,7 +1844,7 @@ def build_tp_sum(
     except Exception as exc:  # noqa: BLE001 - exchange errors collectively before raising
         local_err = f"{type(exc).__name__}: {exc}"
 
-    gathered = [None] * world
+    gathered = [None] * pg_world
     dist.all_gather_object(gathered, (local_cfg, local_err), group=dist.group.WORLD)
     errs = [e for _, e in gathered if e]
     if errs:

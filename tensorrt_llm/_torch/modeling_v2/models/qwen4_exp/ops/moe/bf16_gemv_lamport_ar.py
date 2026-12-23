@@ -1695,11 +1695,9 @@ def build(
     80-CTA 3-slot ring so `M=1..4` scalar W4-C2 stays 100% unchanged. Collective."""
     import torch.distributed as dist
 
-    k = int(k)
-    world = int(world)
-    assert k in SUPPORTED_K, f"unsupported K={k}, expected {SUPPORTED_K}"
-    assert world in SUPPORTED_WORLDS, f"unsupported world={world}, expected {SUPPORTED_WORLDS}"
-    assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
+    assert dist.is_initialized(), "torch.distributed must be initialized before build()"
+    pg_world = dist.get_world_size()
+    pg_rank = dist.get_rank()
 
     dev = torch.device("cuda", torch.cuda.current_device())
     local_cfg = None
@@ -1708,6 +1706,17 @@ def build(
     tc_sk = tc_pre = grid_ctas = sms = 0
     m1_early = False
     try:
+        k = int(k)
+        world = int(world)
+        if k not in SUPPORTED_K:
+            raise ValueError(f"unsupported K={k}, expected {SUPPORTED_K}")
+        if world not in SUPPORTED_WORLDS:
+            raise ValueError(f"unsupported world={world}, expected {SUPPORTED_WORLDS}")
+        if pg_world != world or pg_rank != rank:
+            raise RuntimeError(
+                f"bf16_gemv_lamport_ar: process group (rank={pg_rank}, world={pg_world}) "
+                f"!= requested (rank={rank}, world={world})"
+            )
         tc = resolve_gemv_ar_tc_mode(tc_mode)
         max_rows = resolve_gemv_ar_max_rows(max_rows, tc)
         use_pdl = bool(use_pdl) and get_env_enable_pdl()
@@ -1755,7 +1764,7 @@ def build(
     except Exception as exc:  # noqa: BLE001 - exchange errors collectively before raising
         local_err = f"{type(exc).__name__}: {exc}"
 
-    gathered = [None] * world
+    gathered = [None] * pg_world
     dist.all_gather_object(gathered, (local_cfg, local_err), group=dist.group.WORLD)
     errs = [err for _, err in gathered if err]
     if errs:

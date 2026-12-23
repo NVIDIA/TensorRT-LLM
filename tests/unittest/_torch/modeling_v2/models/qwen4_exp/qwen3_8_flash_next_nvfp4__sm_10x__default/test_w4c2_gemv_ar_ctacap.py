@@ -372,6 +372,29 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
             torch.cuda.synchronize(dev)
             dist.barrier()
 
+            # Deterministic baseline graph using stock `p2p_base` from an identical initial pool
+            pool_ref = pool.clone()
+            g_ref = torch.cuda.CUDAGraph()
+            stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(stream), torch.cuda.graph(g_ref, stream=stream):
+                hc_r, inj_r = hc0, inj0
+                ref_bo = None
+                for _ in range(n_layers):
+                    o_r = gdn_decode_rows_gated_norm(
+                        proj, pool_ref, slots, a_log, dt_bias, gnorm, 1e-6, 4, 128
+                    )
+                    ref_bo = p2p_base(o_r, w_out)
+                    hc_r, lw_r, inj_r, rs_r = hc_v8.first_rows_v8(
+                        hc_r, ref_bo, inj_r, hc_norm, w_first, 4, 324, 1e-6
+                    )
+                    ref_mx, _, _ = hc_v8.mix_rows_v8(lw_r, rs_r, w_up, hc_r, hc_norm, 4, gscale)
+            torch.cuda.current_stream(dev).wait_stream(stream)
+            for _ in range(200):
+                g_ref.replay()
+            _wait_stream(f"P2P_BASE 48L interleaved M={rows} x200")
+            assert bool(torch.isfinite(ref_bo).all())
+            assert bool(torch.isfinite(ref_mx).all())
+
             for label, op_cand in (("P2P_FAST", p2p_fast), ("NVLS_FAST", nvls_fast)):
                 pool_c = pool.clone()
                 g_c = torch.cuda.CUDAGraph()
@@ -394,6 +417,8 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
                 _wait_stream(f"{label} 48L interleaved M={rows} x200")
                 assert bool(torch.isfinite(last_bo).all())
                 assert bool(torch.isfinite(last_mx).all())
+                _assert_bitwise(f"{label} 48L interleaved bo M={rows}", last_bo, ref_bo)
+                _assert_bitwise(f"{label} 48L interleaved mx M={rows}", last_mx, ref_mx)
 
         torch.cuda.synchronize(dev)
         dist.barrier()
@@ -609,7 +634,13 @@ def _tep4_tc_m8_worker(rank: int, port: int):
                 with torch.cuda.stream(stream):
                     g.replay()
             _wait_stream(f"w5 tc m8 ABA tc={mode} x1000", stream=stream)
-            for idx, got in enumerate(outs):
+            w_all = [torch.empty_like(w_t.t()) for _ in range(4)]
+            dist.all_gather(w_all, w_t.t().contiguous())
+            w_t_all = [w.t() for w in w_all]
+            for idx, (x_i, got) in enumerate(zip(xs, outs)):
+                x_all = [torch.empty_like(x_i) for _ in range(4)]
+                dist.all_gather(x_all, x_i)
+                want = t5.true_fp32_gemv_ar_reference(x_all, w_t_all)
                 got_all = [torch.empty_like(got) for _ in range(4)]
                 dist.all_gather(got_all, got)
                 for p_rk in range(1, 4):
@@ -618,6 +649,16 @@ def _tep4_tc_m8_worker(rank: int, port: int):
                         == 0
                     )
                 assert bool(torch.isfinite(got).all())
+                if op.uses_tc(x_i.shape[0]):
+                    max_abs = float((got.float() - want.float()).abs().max().item())
+                    scale = float(want.float().abs().max().item()) + 1e-6
+                    assert max_abs <= max(0.5, 0.02 * scale), (
+                        f"tc={mode} replay idx={idx} M={x_i.shape[0]}: max_abs={max_abs}"
+                    )
+                else:
+                    _assert_bitwise(
+                        f"tc={mode} scalar replay idx={idx} M={x_i.shape[0]}", got, want
+                    )
         dist.barrier()
     finally:
         dist.destroy_process_group()

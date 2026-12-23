@@ -322,14 +322,14 @@ def test_w2a_fallback_switch_and_edge_cases():
             global_scale=o4["gscale"],
         )
     v8_hits = 0
-    orig_first_v8 = v8_mod.first_rows_v8
+    orig_compiled_first = v8_mod._compiled_first_v8
 
-    def _spy_first_v8(*a, **kw):
+    def _spy_compiled_first(*a, **kw):
         nonlocal v8_hits
         v8_hits += 1
-        return orig_first_v8(*a, **kw)
+        return orig_compiled_first(*a, **kw)
 
-    v8_mod.first_rows_v8 = _spy_first_v8
+    v8_mod._compiled_first_v8 = _spy_compiled_first
     try:
         with _temp_env(TRTLLM_QWEN4_EXP_HC_LOWM_V8="1"):
             hc_on, m_on, inj_on, fp4_on = v8_mod.hc_site_lowm_v8(
@@ -347,7 +347,7 @@ def test_w2a_fallback_switch_and_edge_cases():
                 global_scale=o4["gscale"],
             )
     finally:
-        v8_mod.first_rows_v8 = orig_first_v8
+        v8_mod._compiled_first_v8 = orig_compiled_first
     assert v8_hits == 1
     assert torch.equal(hc_on, hc_off)
     _assert_bf16_elem_parity(m_on, m_off, max_ulp=2, near_zero_abs=1e-3, label="hc_site_mixed")

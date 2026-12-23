@@ -304,21 +304,28 @@ def test_w2_dep_combine_fold_pf_cfg_and_route6144_wiring(monkeypatch):
     assert "pf_cfg" in inspect.signature(M._dp_a2a_fold_combine).parameters
 
     # ROUTE6144_TILE32 defaults OFF; XLAYER_PF auto DEP widens to 16:128
-    assert M._ROUTE6144_TILE32 is False
-    assert M._R6_TILES == (128, 256)
-    assert M._R6_MIN_G == 512
+    import os
+
+    if not os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_TILE32"):
+        assert M._ROUTE6144_TILE32 is False
+        assert M._R6_TILES == (128, 256)
+        assert M._R6_MIN_G == 512
 
 
 @pytest.mark.cpu_only
 def test_w2_group_sharded_sampling_cute_gather_and_gumbel_defaults():
     """Wave-2 GroupShardedVerify CuTeDSL gather & fused Gumbel switches default OFF."""
     import inspect
+    import os
 
     from tensorrt_llm._torch.speculative import group_sharded_sampling as gss
 
-    assert gss._GSS_CUTE_GATHER is False
-    assert gss._GSS_FUSED_GUMBEL is False
-    assert gss._GSS_1CTA is False
+    if not os.environ.get("TRTLLM_QWEN4_EXP_GSS_CUTE_GATHER"):
+        assert gss._GSS_CUTE_GATHER is False
+    if not os.environ.get("TRTLLM_QWEN4_EXP_GSS_FUSED_GUMBEL"):
+        assert gss._GSS_FUSED_GUMBEL is False
+    if not os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA"):
+        assert gss._GSS_1CTA is False
     assert "FUSED_KEYS" in inspect.signature(gss._select_kernel.fn).parameters
 
     stub = object.__new__(gss.GroupShardedVerify)

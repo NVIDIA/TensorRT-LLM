@@ -10372,6 +10372,35 @@ def _route_front_check(core, st: _RouteFront, L: _LayerWeights, layer: int, rows
     )
     if tables:
         bad.append(f"tables ({tables})")
+    if rows in st.route_only:
+        flat = st.flats[rows][layer]
+        flat.copy_((torch.arange(flat.numel(), device=flat.device) % rows).to(torch.int32))
+        out_r, _, _, ids_r, wts_r = _route_front_run(core, st, x, L, layer, logits, (xq0, xsf0))
+        ro_bad = []
+        for name, got, want in (
+            ("window output", out_r, ref),
+            ("selected experts", ids_r.to(torch.int64), ids0.to(torch.int64)),
+            ("routing weights", wts_r, wts0),
+        ):
+            if got.numel() != want.numel() or not torch.equal(
+                got.reshape(-1).view(torch.uint8), want.reshape(-1).view(torch.uint8)
+            ):
+                ro_bad.append(name)
+        ro_tables = _route_front_check_tables(
+            st.views[rows][layer],
+            ids_r,
+            core.expert_offset,
+            core.local_experts,
+            int(st.tactics[rows][0]),
+        )
+        if ro_tables:
+            ro_bad.append(f"tables ({ro_tables})")
+        if ro_bad:
+            logger.warning(
+                f"route-only front at layer {layer} rows={rows} differs ({', '.join(ro_bad)}); "
+                f"disabling route_only for rows={rows}"
+            )
+            st.route_only.discard(rows)
     return ", ".join(bad)
 
 
@@ -12085,8 +12114,9 @@ def _tep_nvls_bundle_build(core, device) -> None:
             core._tep_finar.layers,
             core._tep_finar.shared,
         )
-        core._tep_tpsum = nvls_tpsum
-        _tep_tpsum_bind(core, nvls_tpsum)
+        if _switch(TEP_TPSUM_LAMPORT_ENV, default=True):
+            core._tep_tpsum = nvls_tpsum
+            _tep_tpsum_bind(core, nvls_tpsum)
         logger.info(
             f"TEP NVLS multicast Lamport bundle enabled ({_TEP_NVLS_MM.TEP_NVLS_MULTIMEM_ENV}=1): "
             f"rank {rank} of {world}, K={k}, finar_rows={list(core._tep_finar.rows)}"
@@ -16240,6 +16270,8 @@ def _decode_index_scores(
         # `DP_SCORES_EARLY_ENV`: behind the prologue the anchor convert released its dependents
         # at its top, and the flat grid launches early (ignored by the other kernels).
         kw = {"early": True} if behind_prologue and getattr(core, "dp_scores_early", False) else {}
+        if rpr56:
+            kw["homogeneous_groups"] = True
         return qsa_index_scores_fp8(
             q, index_cache, block_table, logical, req_idx, tpb, core.compress_ratio, True, False,
             p if p > 1 else 1, **kw,

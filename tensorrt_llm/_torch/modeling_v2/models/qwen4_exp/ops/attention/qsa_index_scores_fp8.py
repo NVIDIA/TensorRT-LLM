@@ -1293,18 +1293,18 @@ def _early_sink(device_index: int, programs: int) -> torch.Tensor:
 
 def _qsa_index_scores_flat(
     q, index_cache, block_table, query_positions, request_indices, tokens_per_block,
-    compress_ratio, rows_per_request, early=False,
+    compress_ratio, rows_per_request, early=False, homogeneous_groups=False,
 ) -> torch.Tensor:  # fmt: skip
     """The flat kernel's scores (visible blocks only), one launch; the caller has checked the
     envelope (`_flat_refusal`). `early`: the PDL launch with the pre-wait tile map and L2
-    prefetch (module docstring). Opt-in CuTe flat dispatch (`_INDEX_CUTE_FLAT` /
-    `TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56`) requires homogeneous `rows_per_request` request groups."""
+    prefetch (module docstring). Opt-in CuTe flat dispatch for `rpr in (5, 6)` requires
+    `homogeneous_groups=True` (each `rows_per_request` run belongs to one request)."""
     rows, heads, dim = q.shape
     max_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
     early_pdl = bool(early and get_env_enable_pdl())
     rpr56 = _qsa_index_rpr56_enabled()
     use_cute_flat = (rows_per_request == 4 and _INDEX_CUTE_FLAT) or (
-        rows_per_request in (5, 6) and rpr56
+        rows_per_request in (5, 6) and rpr56 and bool(homogeneous_groups)
     )
     if (
         use_cute_flat
@@ -1312,6 +1312,10 @@ def _qsa_index_scores_flat(
         and dim == 128
         and compress_ratio == 4
         and q.stride(1) == dim
+        and q.stride(0) % 2 == 0
+        and q.data_ptr() % 4 == 0
+        and block_table.shape[0] > 0
+        and block_table.shape[1] > 0
         and block_table.stride(0) == block_table.shape[1]
         # Each 64-column CuTe tile addresses whole compressed pages.
         and 64 % (tokens_per_block // compress_ratio) == 0
@@ -1476,6 +1480,7 @@ def qsa_index_scores_fp8_launch(
     context_rows: bool,
     rows_per_request: int = 1,
     early: bool = False,
+    homogeneous_groups: bool = False,
 ) -> torch.Tensor:
     """The scores `[rows, max_compressed_blocks]` fp32 of `q` against the e4m3 anchors: a
     decode-sized generation call on the flat grid and a prefill-sized context call on the
@@ -1506,7 +1511,7 @@ def qsa_index_scores_fp8_launch(
     ):
         return _qsa_index_scores_flat(
             q, index_cache, block_table, query_positions, request_indices, tokens_per_block,
-            compress_ratio, rows_per_request, early,
+            compress_ratio, rows_per_request, early, homogeneous_groups,
         )  # fmt: skip
     if _takes_ctx_tile(q, only_visible_blocks, context_rows, rows_per_request):
         return _qsa_index_scores_fp8_ctx_tile(
@@ -1610,6 +1615,7 @@ class QsaIndexScoresFp8(OpWrapper):
         context_rows: bool,
         rows_per_request: int = 1,
         early: bool = False,
+        homogeneous_groups: bool = False,
     ) -> torch.Tensor:
         return qsa_index_scores_fp8_launch(
             q,
@@ -1623,6 +1629,7 @@ class QsaIndexScoresFp8(OpWrapper):
             context_rows,
             rows_per_request,
             early,
+            homogeneous_groups,
         )
 
     def reference(
@@ -1638,6 +1645,7 @@ class QsaIndexScoresFp8(OpWrapper):
         context_rows: bool,
         rows_per_request: int = 1,
         early: bool = False,
+        homogeneous_groups: bool = False,
     ) -> torch.Tensor:
         """float64 over the e4m3 operands, -inf past each row's visible blocks (the kernel
         leaves those columns unwritten with `only_visible_blocks`: compare visible columns)."""
@@ -1677,6 +1685,7 @@ class QsaIndexScoresFp8(OpWrapper):
         context_rows: bool,
         rows_per_request: int = 1,
         early: bool = False,
+        homogeneous_groups: bool = False,
     ) -> None:
         assert q.dtype == torch.bfloat16 and q.dim() == 3 and q.shape[1] in (2, 4, 8)
         assert index_cache.dim() == 4 and index_cache.shape[2] == 1

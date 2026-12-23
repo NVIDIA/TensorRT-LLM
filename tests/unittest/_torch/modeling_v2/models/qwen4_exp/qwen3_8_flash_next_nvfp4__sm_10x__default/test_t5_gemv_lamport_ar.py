@@ -114,14 +114,16 @@ def test_build_refuses_insufficient_sms(monkeypatch):
     """`build()` fails fast if `grid_ctas > sms - 4` (collective deadlock guard)."""
     import torch.distributed as dist
 
+    gathered_calls = []
+
+    def _fake_all_gather(out, obj, group=None):
+        gathered_calls.append(obj)
+        out[:] = [obj] * len(out)
+
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 4)
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(
-        dist,
-        "all_gather_object",
-        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
-    )
+    monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
@@ -130,6 +132,11 @@ def test_build_refuses_insufficient_sms(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="deadlock-safe limit"):
         op.build(rank=0, k=1536, world=4, cols_per_cta=20, use_pdl=False)
+    assert len(gathered_calls) == 1
+    # Invalid rank-local argument (k=769) must also reach the collective vote before raising.
+    with pytest.raises(RuntimeError, match="unsupported K=769"):
+        op.build(rank=0, k=769, world=4, cols_per_cta=20, use_pdl=False)
+    assert len(gathered_calls) == 2 and "unsupported K=769" in gathered_calls[1][1]
 
 
 @pytest.mark.cpu_only
