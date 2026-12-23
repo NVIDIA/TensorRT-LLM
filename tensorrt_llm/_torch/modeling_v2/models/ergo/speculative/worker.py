@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from typing import TYPE_CHECKING, Callable, cast
+from weakref import proxy
 
 import torch
 from torch import nn
@@ -141,7 +143,7 @@ class ErgoDSparkWorker(DSparkWorker):
             accepted = _tp_leader_accepted(*accepted, self._tp_sample_mapping)
         return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
 
-    _single_request_edit: (
+    _linear_edit: (
         Callable[
             [
                 torch.Tensor,
@@ -155,11 +157,32 @@ class ErgoDSparkWorker(DSparkWorker):
         | None
     ) = None
 
+    def enable_paged_verification(self) -> None:
+        """Verify linear requests using their own proposal slots and the engine sampler."""
+        spec = cast("DSparkDecodingConfig", self.spec_config)
+        if (
+            self.mapping is None
+            or not (
+                (self.mapping.tp_size == 8 and self._tp_sample_mapping is not None)
+                or (self.mapping.tp_size == 16 and self.mapping.enable_attention_dp)
+            )
+            or spec.max_draft_len != 8
+            or not spec.enable_penalty
+            or not spec.use_rejection_sampling
+            or spec.rejection_sample_method != "block"
+            or spec.advanced_sampling_mode is not AdvancedSamplingMode.FULL
+            or torch.are_deterministic_algorithms_enabled()
+            or os.environ.get("FORCE_DETERMINISTIC") == "1"
+        ):
+            return
+        self.enable_fused_logit_edits()
+        self.enable_linear_rejection_sampling(batched=True)
+
     def enable_fused_logit_edits(self) -> None:
         """Bind the linear verification editor for this worker at load."""
-        from .fused_logit_edits import edit_single_request
+        from .fused_logit_edits import edit_linear_requests
 
-        self._single_request_edit = edit_single_request
+        self._linear_edit = edit_linear_requests
 
     def _edit_target_logits(
         self,
@@ -169,13 +192,13 @@ class ErgoDSparkWorker(DSparkWorker):
         batch_size: int,
         spec_metadata: SpecMetadata,
     ) -> torch.Tensor:
-        edit = self._single_request_edit
+        edit = self._linear_edit
         if (
             edit is not None
             and num_contexts == 0
-            and batch_size == 1
+            and 1 <= batch_size <= 12
             and logits.is_cuda
-            and draft_tokens.shape == (1, 8)
+            and draft_tokens.shape == (batch_size, 8)
             and isinstance(spec_metadata, SpecMetadata)
             and spec_metadata.enable_penalty
             and not spec_metadata.is_ragged_verify
@@ -187,18 +210,25 @@ class ErgoDSparkWorker(DSparkWorker):
             state = spec_metadata.logit_edit_state
             edited = edit(logits, draft_tokens, slots, spec_metadata.penalty_state, state)
             if edited is not None:
-                return self._shift_edited_logits(edited, state, slots[:1])
+                rows = slots[:batch_size]
+                if batch_size > 1:
+                    rows = rows.repeat_interleave(9)
+                return self._shift_edited_logits(edited, state, rows)
         return super()._edit_target_logits(
             logits, draft_tokens, num_contexts, batch_size, spec_metadata
         )
 
-    def enable_linear_rejection_sampling(self) -> None:
+    def enable_linear_rejection_sampling(self, *, batched: bool = False) -> None:
         """Bind the slot verifier and its matching penalty update."""
-        from .fused_logit_edits import commit_single_request
+        from .fused_logit_edits import commit_linear_requests
         from .linear_slot_verify import verify_linear_rejection
 
-        self._slot_verifier = partial(verify_linear_rejection, pdl=get_env_enable_pdl())
-        self._single_request_commit = commit_single_request
+        self._slot_verifier = partial(
+            verify_linear_rejection,
+            pdl=get_env_enable_pdl(),
+            worker=proxy(self) if batched else None,
+        )
+        self._single_request_commit = commit_linear_requests
 
     _single_block_verify: (
         Callable[

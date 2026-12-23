@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Edit linear verification rows and commit the accepted prefix to one request slot."""
+"""Edit linear verification rows and commit the accepted prefix to request slots."""
 
 from __future__ import annotations
 
@@ -66,7 +66,10 @@ def _edit_rows(
     x = tl.load(logits + row * VOCAB + tokens, valid, 0.0).to(tl.float32)
     tl.store(scores + tokens, x, valid)
 
-    slot = tl.load(slots)
+    request = row // (DRAFT + 1)
+    row = row % (DRAFT + 1)
+    drafts += request * DRAFT
+    slot = tl.load(slots + request)
     slot = tl.where(slot < 0, slot + SLOTS, slot)
     if (slot < 0) | (slot >= SLOTS):
         return
@@ -140,7 +143,7 @@ def _edit_rows(
         )
 
 
-def edit_single_request(
+def edit_linear_requests(
     logits: torch.Tensor,
     drafts: torch.Tensor,
     slots: torch.Tensor | None,
@@ -157,19 +160,24 @@ def edit_single_request(
         or logits.requires_grad
         or logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)
         or drafts.ndim != 2
-        or drafts.shape[0] != 1
+        or not 1 <= drafts.shape[0] <= 12
         or not 1 <= drafts.shape[1] <= 8
         or drafts.dtype not in (torch.int32, torch.int64)
         or not drafts.is_contiguous()
         or slots.ndim != 1
-        or slots.numel() < 1
+        or slots.numel() < drafts.shape[0]
+        or not slots.is_contiguous()
         or slots.dtype != torch.int64
         or drafts.device != logits.device
         or slots.device != logits.device
     ):
         return None
     rows, vocab = logits.shape
-    if rows != drafts.shape[1] + 1 or not 0 < vocab == edits.vocab_size or rows * vocab >= 2**31:
+    if (
+        rows != drafts.shape[0] * (drafts.shape[1] + 1)
+        or not 0 < vocab == edits.vocab_size
+        or rows * vocab >= 2**31
+    ):
         return None
 
     capacity = penalty.dummy_row + 1
@@ -248,10 +256,18 @@ def _commit_history(
     TAIL: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    slot = tl.load(slots)
+    request = tl.program_id(0)
+    slot = tl.load(slots + request)
     if (slot < 0) | (slot >= SLOTS):
         return
-    n = tl.minimum(tl.maximum(tl.load(lengths), 0), WIDTH)
+    if slot == SLOTS - 1:
+        # Padding rows can share the scratch slot. Give its tail a single writer.
+        rows = tl.arange(0, 16)
+        duplicates = tl.load(slots + rows, rows < tl.num_programs(0), -1) == slot
+        if request != tl.max(tl.where(duplicates, rows, -1), 0):
+            return
+    accepted += request * WIDTH
+    n = tl.minimum(tl.maximum(tl.load(lengths + request), 0), WIDTH)
     positions = tl.arange(0, BLOCK)
     if tl.load(active + slot) != 0:
         tokens = tl.load(accepted + positions, positions < n, -1)
@@ -268,18 +284,18 @@ def _commit_history(
     tl.store(tail + positions, tl.where(idx < TAIL, old, new), positions < TAIL)
 
 
-def commit_single_request(
+def commit_linear_requests(
     accepted_tokens: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
     slots: torch.Tensor | None,
     penalty: PenaltyState | None,
     edits: logit_edits.LogitEditState | None,
 ) -> bool:
-    """Update one request's occurrence counts and bad-word tail.
+    """Update occurrence counts and bad-word tails of the accepted batch.
 
     Args:
-        accepted_tokens: Int32 token IDs of shape [1, 9], including the emitted token.
-        num_accepted_tokens: Int32 accepted prefix length of shape [1].
+        accepted_tokens: Int32 token IDs of shape [batch, 9], including the emitted token.
+        num_accepted_tokens: Int32 accepted prefix length of shape [batch].
         slots: Int64 slot IDs in batch order.
         penalty: Persistent occurrence counts and slot activation flags.
         edits: Persistent logit edits and token history.
@@ -289,10 +305,15 @@ def commit_single_request(
     """
     if slots is None or penalty is None or edits is None:
         return False
+    if accepted_tokens.ndim != 2:
+        return False
+    requests = accepted_tokens.shape[0]
     if (
         not accepted_tokens.is_cuda
+        or not 1 <= requests <= 12
         or slots.ndim != 1
-        or slots.numel() < 1
+        or not slots.is_contiguous()
+        or slots.numel() < requests
         or slots.dtype != torch.int64
         or slots.device != accepted_tokens.device
         or edits.dummy_row != penalty.dummy_row
@@ -302,8 +323,8 @@ def commit_single_request(
     capacity = penalty.dummy_row + 1
     tail = logit_edits._TAIL_LEN
     for buf, dtype, shape in (
-        (accepted_tokens, torch.int32, (1, 9)),
-        (num_accepted_tokens, torch.int32, (1,)),
+        (accepted_tokens, torch.int32, (requests, 9)),
+        (num_accepted_tokens, torch.int32, (requests,)),
         (penalty.counts, torch.int32, (capacity, edits.vocab_size)),
         (penalty.active, torch.bool, (capacity,)),
         (edits.tail, torch.int32, (capacity, tail)),
@@ -315,7 +336,7 @@ def commit_single_request(
             or not buf.is_contiguous()
         ):
             return False
-    _commit_history[(1,)](
+    _commit_history[(requests,)](
         accepted_tokens,
         num_accepted_tokens,
         slots,
