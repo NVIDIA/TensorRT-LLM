@@ -21,10 +21,10 @@ Other calls read the mask as one valid prefix per sample. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
 Q head in place.
 
-forward_with_lse also returns the FP32 log-sum-exp [B, H, SQ] in natural log, which Ring and
-Attention2D parallelism merge partial outputs with. The kernels write it in log2 units in
-[B, SQ, H] order; with Q/K smoothing it is that of the scores of the centered K, so the
-backend adds q k_mean^T / sqrt(D). A delegated call computes it from the FP32 scores.
+forward_with_lse also returns the FP32 log-sum-exp [B, H, SQ] in natural log for Ring and
+Attention2D merges. The kernels write log2 units in [B, SQ, H] order. With Q/K smoothing,
+that LSE reflects centered K, so the backend adds q k_mean^T / sqrt(D). A delegated call
+computes LSE from FP32 scores.
 
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
 and those of all valid text/audio rows by the remaining weight. A single valid group gets
@@ -160,7 +160,7 @@ class DeCoAttention(AttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         """Return attention over Q [B, SQ, H, D] and K/V [B, SK, Hkv, D] in [B, SQ, H, D] layout."""
-        return self._forward(q, k, v, False, **kwargs)[0]
+        return self._forward(q, k, v, **kwargs)[0]
 
     def forward_with_lse(
         self,
@@ -171,12 +171,17 @@ class DeCoAttention(AttentionBackend):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the output of forward and the FP32 log-sum-exp [B, H, SQ] of its rows in natural log.
 
-        A row without a valid key gets -inf, as its output is zero.
+        A query row past the valid query length, or a row without a valid key, gets -inf; its output is zero.
         """
-        return self._forward(q, k, v, True, **kwargs)
+        return self._forward(q, k, v, with_lse=True, **kwargs)
 
     def _forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, with_lse: bool, **kwargs: Any
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        with_lse: bool = False,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return the output and, with with_lse, the LSE of forward_with_lse."""
         key_padding_mask = kwargs.get("key_padding_mask")
@@ -268,10 +273,12 @@ class DeCoAttention(AttentionBackend):
         q: torch.Tensor,
         k: torch.Tensor,
         valid: torch.Tensor | None,
-        attention_mask: Any,
+        attention_mask: PredefinedAttentionMask | None,
     ) -> torch.Tensor:
-        """Return the FP32 LSE [B, H, SQ] of the scores q k^T / sqrt(D) over the valid keys (valid [B, SK]), causal
-        under the CAUSAL mask, from FP32 scores in chunks of LSE_CHUNK_ROWS query rows."""
+        """Return the FP32 LSE [B, H, SQ] of q k^T / sqrt(D) over valid keys (valid [B, SK]).
+
+        Applies causal masking under CAUSAL, computing FP32 scores in chunks of LSE_CHUNK_ROWS rows.
+        """
         groups = q.shape[2] // k.shape[2]
         kf = k.transpose(1, 2).float().repeat_interleave(groups, dim=1)
         scale = 1.0 / math.sqrt(q.shape[3])
