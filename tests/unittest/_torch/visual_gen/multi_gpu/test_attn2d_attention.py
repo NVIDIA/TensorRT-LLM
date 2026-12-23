@@ -435,6 +435,14 @@ def _logic_attn2d_invalid_mask(rank, world_size):
 
     with pytest.raises(ValueError, match="FULL"):
         attn(q, k, v, batch_size=2, attention_mask=PredefinedAttentionMask.CAUSAL)
+    with pytest.raises(ValueError, match="key_padding_mask"):
+        attn(
+            q,
+            k,
+            v,
+            batch_size=2,
+            key_padding_mask=torch.ones(2, 8, dtype=torch.bool, device=device),
+        )
 
 
 def _logic_attn2d_asymmetric_mesh_1x4(rank, world_size):

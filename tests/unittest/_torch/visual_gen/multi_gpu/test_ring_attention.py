@@ -215,6 +215,14 @@ def _logic_ring_invalid_mask(rank, world_size):
 
     with pytest.raises(NotImplementedError, match="only supports FULL attention mask"):
         attn(q, k, v, batch_size=2, attention_mask=PredefinedAttentionMask.CAUSAL)
+    with pytest.raises(NotImplementedError, match="key_padding_mask"):
+        attn(
+            q,
+            k,
+            v,
+            batch_size=2,
+            key_padding_mask=torch.ones(2, 8, dtype=torch.bool, device=device),
+        )
 
 
 def _logic_ring_fa4_vs_standard(rank, world_size):

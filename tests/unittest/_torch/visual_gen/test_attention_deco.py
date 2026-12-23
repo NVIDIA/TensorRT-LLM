@@ -1894,6 +1894,11 @@ def test_deco_delegates_unsupported_calls(
         valid = rows[:, None, :].expand_as(ref)
         assert (lse[~valid] == -math.inf).all()
         torch.testing.assert_close(lse[valid], ref[valid], rtol=0, atol=1e-4)
+        if case == "causal":
+            with monkeypatch.context() as mp:
+                mp.setattr(deco_backend, "LSE_CHUNK_SCORES", 2 * nh * lse_seq_len * 250)
+                _, small_lse = layer.forward_with_lse(qf, kf, vf, **call_kw)
+            torch.testing.assert_close(small_lse[valid], ref[valid], rtol=0, atol=1e-4)
     assert len(kernel_calls) == 2
 
 

@@ -279,7 +279,8 @@ class DeCoAttention(AttentionBackend):
     ) -> torch.Tensor:
         """Return the FP32 LSE [B, H, SQ] of q k^T / sqrt(D) over valid keys (valid [B, SK]).
 
-        Applies causal masking under CAUSAL, computing FP32 scores in chunks of LSE_CHUNK_ROWS rows.
+        Applies causal masking under CAUSAL, computing FP32 scores in row chunks bounded by
+        LSE_CHUNK_ROWS and LSE_CHUNK_SCORES.
         """
         groups = q.shape[2] // k.shape[2]
         kf = k.transpose(1, 2).float().repeat_interleave(groups, dim=1)

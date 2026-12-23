@@ -1436,6 +1436,8 @@ class Attention2DAttention(AttentionBackend):
             raise ValueError(
                 f"Attention2DAttention only supports FULL attention mask, got {attention_mask}."
             )
+        if kwargs.get("key_padding_mask") is not None:
+            raise ValueError("Attention2DAttention does not support key_padding_mask.")
 
         if self.row_group_size > 1:
             # All-gather q within row_process_group using a single flat buffer.
@@ -1730,6 +1732,8 @@ class RingAttention(AttentionBackend):
             raise NotImplementedError(
                 f"RingAttention only supports FULL attention mask, got {attention_mask}."
             )
+        if kwargs.get("key_padding_mask") is not None:
+            raise NotImplementedError("RingAttention does not support key_padding_mask.")
 
         inner_kw = {kk: vv for kk, vv in kwargs.items() if kk != "attention_mask"}
 
