@@ -195,6 +195,7 @@ _METHOD_TYPES = {
         control_pb2.GetRuntimeMetadataResponse,
     ),
 }
+_METHOD_RELEASE_STATS_REPLAY = 10
 _CALL_ID = struct.Struct("!Q")
 _OK = b"\x00"
 _ERROR = b"\x01"
@@ -289,6 +290,7 @@ class ZmqControlClient:
         self._completion_thread: Thread | None = None
         self._socket: zmq.Socket | None = None
         self._call_id = 0
+        self._has_stats_replay = False
         self._timed_out_stop_profile_ids: set[int] = set()
         self._timed_out_start_profile_ids: set[int] = set()
         self._late_stop_profile_error: str | None = None
@@ -326,6 +328,17 @@ class ZmqControlClient:
             if method == ControlMethod.ADMIN and isinstance(request, control_pb2.AdminRequest)
             else None
         )
+        stats_consume_mode: str | None = None
+        if (
+            method == ControlMethod.GET_ITERATION_STATS
+            and isinstance(request, control_pb2.GetIterationStatsRequest)
+            and request.consume
+        ):
+            stats_consume_mode = (
+                "tokenized"
+                if request.HasField("consume_token") and request.consume_token
+                else "untokenized"
+            )
         return self._executor.submit(
             self._call,
             method,
@@ -334,6 +347,7 @@ class ZmqControlClient:
             deadline,
             admin_command,
             handoff,
+            stats_consume_mode,
         )
 
     def _deadline(self, timeout: float | None) -> float:
@@ -423,6 +437,7 @@ class ZmqControlClient:
         deadline: float,
         admin_command: str | None = None,
         handoff: _CallHandoff | None = None,
+        stats_consume_mode: str | None = None,
     ) -> Message:
         if self._socket is None:
             socket = _open_socket(zmq.DEALER)
@@ -441,6 +456,8 @@ class ZmqControlClient:
             ChannelTag.CONTROL_MESSAGE, method, _CALL_ID.pack(call_id) + payload, self._hmac_key
         )
         self._poll(socket, zmq.POLLOUT, method, deadline)
+        if stats_consume_mode == "tokenized":
+            self._has_stats_replay = True
         socket.send(raw, flags=zmq.DONTWAIT)
         _bump_stat("control_frames_sent")
 
@@ -461,6 +478,12 @@ class ZmqControlClient:
                 status, body = reply[:1], reply[1:]
                 if status == _OK:
                     response = response_type.FromString(body)
+                    if stats_consume_mode == "untokenized" or (
+                        stats_consume_mode == "tokenized"
+                        and isinstance(response, control_pb2.GetIterationStatsResponse)
+                        and not response.stats
+                    ):
+                        self._has_stats_replay = False
                     if admin_command == "start_profile":
                         self._timed_out_stop_profile_ids.clear()
                         self._late_stop_profile_error = None
@@ -498,10 +521,48 @@ class ZmqControlClient:
                 self._timed_out_start_profile_ids.add(call_id)
             raise
 
+    def _release_stats_replay_on_close(self, socket: zmq.Socket) -> None:
+        self._has_stats_replay = False
+        try:
+            if not (socket.poll(0, zmq.POLLOUT) & zmq.POLLOUT):
+                return
+            self._call_id += 1
+            call_id = self._call_id
+            raw = pack_raw_frame(
+                ChannelTag.CONTROL_MESSAGE,
+                _METHOD_RELEASE_STATS_REPLAY,
+                _CALL_ID.pack(call_id),
+                self._hmac_key,
+            )
+            socket.send(raw, flags=zmq.DONTWAIT)
+            _bump_stat("control_frames_sent")
+            deadline = time.monotonic() + 0.25
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not (
+                    socket.poll(math.ceil(remaining * 1000), zmq.POLLIN) & zmq.POLLIN
+                ):
+                    return
+                parts = socket.recv_multipart(flags=zmq.DONTWAIT)
+                if len(parts) != 1:
+                    continue
+                try:
+                    reply_method, reply_id, _ = _unpack_control(parts[0], self._hmac_key)
+                except (FrameAuthError, FrameFormatError):
+                    continue
+                _bump_stat("control_frames_recv")
+                if reply_method == _METHOD_RELEASE_STATS_REPLAY and reply_id == call_id:
+                    return
+        except zmq.ZMQError:
+            return
+
     def _close_socket(self) -> None:
         if self._socket is not None:
-            self._socket.close()
+            socket = self._socket
             self._socket = None
+            if self._has_stats_replay:
+                self._release_stats_replay_on_close(socket)
+            socket.close()
 
     def close(self) -> None:
         with self._lock:
@@ -839,8 +900,18 @@ def _generation_capabilities(worker: BaseWorker, caps: capabilities_pb2.Capabili
 class ZmqControlServer:
     """Rank-zero ControlService adapter and its ROUTER socket owner."""
 
+    _MAX_REPLAY_CLIENTS = 32
+    _REPLAY_CACHE_TTL_S = 60.0
+    _MAX_EXPIRED_TOMBSTONES = 1024
+
     def __init__(
-        self, worker: BaseWorker, addr: str, hmac_key: bytes, *, drain_timeout: float = 60.0
+        self,
+        worker: BaseWorker,
+        addr: str,
+        hmac_key: bytes,
+        *,
+        drain_timeout: float = 60.0,
+        replay_cache_ttl_s: float = _REPLAY_CACHE_TTL_S,
     ) -> None:
         self._worker = worker
         self._metadata = None
@@ -890,9 +961,11 @@ class ZmqControlServer:
         self._unread_stats: deque[_StatsEntry] = deque()
         self._quarantined_raws: deque[object] = deque(maxlen=max(64, maxlen or 256))
         # Per-client last consumed page replay cache (bounded by 1 page/client, max 32 clients).
+        self._replay_cache_ttl_s = replay_cache_ttl_s
         self._last_consume_by_client: OrderedDict[
-            bytes, tuple[int, control_pb2.GetIterationStatsResponse]
+            bytes, tuple[int, control_pb2.GetIterationStatsResponse, float]
         ] = OrderedDict()
+        self._expired_consume_tokens: OrderedDict[bytes, int] = OrderedDict()
         self._ipc_path: Path | None = None
         self._kv_events: deque[tuple[stats_pb2.KvEvent, bool]] = deque()
         self._kv_event_next_id: dict[int | None, int] = {}
@@ -912,6 +985,7 @@ class ZmqControlServer:
             self._admin_requests.put(None)
             self._join_for_shutdown(self._admin_thread)
         self._last_consume_by_client.clear()
+        self._expired_consume_tokens.clear()
         ipc_path, self._ipc_path = self._ipc_path, None
         if ipc_path is not None:
             try:
@@ -965,6 +1039,7 @@ class ZmqControlServer:
                 continue
             _bump_stat("control_frames_recv")
             if method == ControlMethod.ADMIN:
+                self._touch_replay_client(identity)
                 self._admin_requests.put((identity, call_id, payload))
             else:
                 self._send(
@@ -986,6 +1061,13 @@ class ZmqControlServer:
             logger.debug("Control reply dropped because the client queue is full")
 
     def _reply(self, method: int, call_id: int, payload: bytes, *, client_id: bytes = b"") -> bytes:
+        if method == _METHOD_RELEASE_STATS_REPLAY:
+            if client_id:
+                self._last_consume_by_client.pop(client_id, None)
+                self._expired_consume_tokens.pop(client_id, None)
+            return pack_raw_frame(
+                ChannelTag.CONTROL_MESSAGE, method, _CALL_ID.pack(call_id) + _OK, self._hmac_key
+            )
         try:
             if method not in _METHOD_TYPES:
                 raise NotImplementedError(f"Unknown ControlService method {method}")
@@ -1011,6 +1093,8 @@ class ZmqControlServer:
     def _dispatch(
         self, method: ControlMethod, request: Message, *, client_id: bytes = b""
     ) -> Message:
+        if client_id and method not in (ControlMethod.GET_ITERATION_STATS, ControlMethod.ADMIN):
+            self._touch_replay_client(client_id)
         if method == ControlMethod.GET_INFO:
             return self._get_info()
         if method == ControlMethod.HEALTH:
@@ -1280,11 +1364,32 @@ class ZmqControlServer:
             self._quarantine_bad_stats_entry(entry)
             raise
 
-    _MAX_REPLAY_CLIENTS = 32
+    def _touch_replay_client(self, client_id: bytes, now: float | None = None) -> None:
+        entry = self._last_consume_by_client.get(client_id)
+        if entry is not None:
+            ts = time.monotonic() if now is None else now
+            self._last_consume_by_client[client_id] = (entry[0], entry[1], ts)
+            self._last_consume_by_client.move_to_end(client_id)
+
+    def _prune_expired_replays(self, now: float) -> None:
+        ttl = self._replay_cache_ttl_s
+        while (
+            self._last_consume_by_client
+            and len(self._expired_consume_tokens) < self._MAX_EXPIRED_TOMBSTONES
+        ):
+            oldest_id, (token, _, cached_at) = next(iter(self._last_consume_by_client.items()))
+            if now - cached_at < ttl:
+                break
+            self._last_consume_by_client.pop(oldest_id, None)
+            self._expired_consume_tokens[oldest_id] = token
+            self._expired_consume_tokens.move_to_end(oldest_id)
 
     def _get_iteration_stats(
         self, request: control_pb2.GetIterationStatsRequest, *, client_id: bytes = b""
     ) -> control_pb2.GetIterationStatsResponse:
+        now = time.monotonic()
+        if not request.consume and client_id:
+            self._touch_replay_client(client_id, now)
         worker = self._worker
         serializer = worker._stats_serializer
         has_since = request.HasField("since_iter")
@@ -1295,14 +1400,32 @@ class ZmqControlServer:
             else None
         )
         if request.consume:
+            # Check active replay hits before any TTL pruning so an idle live client
+            # always recovers its cached page when capacity is not exhausted.
             cached = self._last_consume_by_client.get(client_id)
             if consume_token is not None and cached is not None and cached[0] == consume_token:
+                self._last_consume_by_client[client_id] = (cached[0], cached[1], now)
                 self._last_consume_by_client.move_to_end(client_id)
                 return cached[1]
+            # Fail loudly without popping new rows if this exact token was previously
+            # evicted under TTL capacity pressure. Tombstones are never dropped silently,
+            # so any evicted client retrying its token always receives RequestError.
+            expired_token = self._expired_consume_tokens.get(client_id)
+            if consume_token is not None and expired_token == consume_token:
+                raise RequestError(
+                    "Control stats replay token expired; previously consumed page is no longer cached"
+                )
             # Client advanced past its previous token (or sent un-tokenized consume);
-            # release its acknowledged slot immediately.
+            # release its acknowledged slot and any stale tombstone immediately.
             if cached is not None:
                 self._last_consume_by_client.pop(client_id, None)
+            if expired_token is not None:
+                self._expired_consume_tokens.pop(client_id, None)
+            if (
+                consume_token is not None
+                and len(self._last_consume_by_client) >= self._MAX_REPLAY_CLIENTS
+            ):
+                self._prune_expired_replays(now)
             if (
                 consume_token is not None
                 and len(self._last_consume_by_client) >= self._MAX_REPLAY_CLIENTS
@@ -1456,7 +1579,7 @@ class ZmqControlServer:
         if request.max_count and not has_since:
             response.remaining_count = len(self._partial_consume_tail)
         if consume_token is not None and out:
-            self._last_consume_by_client[client_id] = (consume_token, response)
+            self._last_consume_by_client[client_id] = (consume_token, response, time.monotonic())
             self._last_consume_by_client.move_to_end(client_id)
         else:
             self._last_consume_by_client.pop(client_id, None)

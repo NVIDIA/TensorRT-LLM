@@ -874,9 +874,12 @@ class GenerationResultBase:
                         prompt_embeds_identity_equal
                     if not prompt_embeds_identity_equal(local_prompt_embeds,
                                                         wire_prompt_embeds):
-                        raise ValueError(
+                        err = ValueError(
                             "Context handoff prompt_embeds identity does not "
                             "match the submitted request's prompt_embeds.")
+                        self._terminal_error = err
+                        self._done = True
+                        raise err
                 # `multimodal_embedding_handles=None` since they should no longer be needed.
                 self._disaggregated_params = dataclasses.replace(
                     existing_disagg_params or DisaggregatedParams(),
