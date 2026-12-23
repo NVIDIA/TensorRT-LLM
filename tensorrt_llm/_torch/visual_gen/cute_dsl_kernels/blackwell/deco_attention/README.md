@@ -240,10 +240,11 @@ out = attention(operands, torch.empty(q.shape, dtype=q.dtype, device=q.device))
 - Preparation packs BF16 pages on every call. The page table width determines
   the workspace size and K Gram sample budget, so changing it can change the
   sampled keys. A warmed graph can replay with different page IDs and lengths.
-- Q/K smoothing samples folded Q rows and visible K rows in page table order.
-  It uses all rows up to 512. For longer inputs it takes the first 64, 384
-  evenly spaced interior rows and the last 64. This sampling is independent of
-  Gram sampling and also runs at rank zero, where no Grams are needed.
+- Q/K smoothing uses all rows up to 512. For longer inputs it keeps the first
+  and last 64 rows and draws 384 interior rows without replacement. All heads
+  share one draw for folded Q and one per visible K prefix in page table order.
+  On graph replay the GPU filters a cached, seeded permutation by the current
+  length. This draw is separate from Gram sampling and also runs at rank zero.
 - By default, `prepare_paged` allocates the workspace. To reuse storage across calls,
   pass a contiguous uint8 `workspace` of `paged_workspace_size` bytes. The folded Q
   storage doubles as the folded output after packing. Keep the workspace intact

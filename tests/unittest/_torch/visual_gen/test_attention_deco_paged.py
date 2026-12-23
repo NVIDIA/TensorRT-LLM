@@ -98,6 +98,35 @@ def test_deco_paged_grouped(require_deco_kernels, qk, pv):
     assert not torch.equal(out[0, :, 3:], changed[0, :, 3:])
 
 
+def test_deco_paged_smoothing_draw(require_deco_kernels):
+    """The transform must match the one obtained from just the selected Q and K rows."""
+    device = require_deco_kernels()
+    q, pool, table, lengths = _inputs(device, pages=256, seq_len=641, group=1)
+    lengths[1] = 513  # A sparse prefix requires more than one permutation tile.
+    kwargs = dict(rank=0, pv="fp8", qk_smoothing=True)
+
+    def draw(capacity, length):
+        generator = torch.Generator(device=device).manual_seed(0)
+        order = torch.randperm(capacity - 128, device=device, generator=generator)
+        middle = order[order < length - 128][:384] + 64
+        edge = torch.arange(64, device=device)
+        return torch.cat((edge, middle, length - 64 + edge))
+
+    # The same permutation is filtered separately for each live prefix.
+    ops = deco_attention.prepare_paged(q, pool, table, lengths, **kwargs)
+    selected_q = q.index_select(1, draw(641, 641))
+    selected = []
+    for pages, length in zip(table, lengths.tolist(), strict=True):
+        rows = draw(table.size(1) * pool.size(3), length)
+        tokens = pool[pages[rows // 32].long(), :, :, rows % 32]
+        selected.append(tokens.reshape(16, 32, 2, 2, 128).permute(0, 2, 3, 1, 4))
+    selected_table = torch.arange(32, device=device, dtype=torch.int32).view(2, 16)
+    expected = deco_attention.prepare_paged(
+        selected_q, torch.cat(selected), selected_table, torch.full_like(lengths, 512), **kwargs
+    )
+    assert torch.equal(ops.buffers["transform"], expected.buffers["transform"])
+
+
 @pytest.mark.parametrize("group", [1, 3])
 def test_deco_paged_replay(require_deco_kernels, group):
     device = require_deco_kernels()

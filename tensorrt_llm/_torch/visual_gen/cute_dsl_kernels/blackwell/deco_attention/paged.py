@@ -38,9 +38,66 @@ from .api import (
     _read_in_place,
     _terms,
 )
-from .constants import HEAD_DIM, PAGE_SIZES, Lens
+from .constants import HEAD_DIM, PAGE_SIZES, QK_SMOOTHING_EDGE_ROWS, QK_SMOOTHING_SAMPLE_ROWS, Lens
 from .inputs import Compensation, capture_graph, sample_rows
 from .runtime import Basis, Layout, carve, workspace_bytes
+
+
+@triton.jit(do_not_specialize=["sq", "sk"])
+def _draw_smoothing_rows(
+    q_perm,
+    k_perm,
+    lengths,
+    rows,
+    sq,
+    sk,
+    size: tl.constexpr,
+    edge: tl.constexpr,
+    tile: tl.constexpr,
+):
+    """One shared Q draw, then one K draw per live prefix. All heads share the indices."""
+    b = tl.program_id(0)
+    dest = rows + b * size
+    if b == 0:
+        perm, capacity, n = q_perm, sq, sq
+    else:
+        perm, capacity = k_perm, sk
+        n = tl.minimum(tl.maximum(tl.load(lengths + b - 1), 0), sk)
+    if n <= size:
+        # Inactive lanes may form addresses before predicating the load.
+        slots = tl.arange(0, size)
+        tl.store(dest + slots, tl.minimum(slots, tl.maximum(n - 1, 0)))
+    else:
+        ends = tl.arange(0, edge)
+        tl.store(dest + ends, ends)
+        tl.store(dest + size - edge + ends, n - edge + ends)
+        # Filtering a uniform permutation gives a uniform draw without replacement.
+        # Stop at the first tile containing enough live rows, even for a large cache.
+        start = 0
+        count = 0
+        while (count < size - 2 * edge) & (start < capacity - 2 * edge):
+            i = start + tl.arange(0, tile)
+            token = tl.load(perm + i, i < capacity - 2 * edge, capacity)
+            live = token < n - 2 * edge
+            slot = count + tl.cumsum(live.to(tl.int32), 0) - 1
+            tl.store(dest + edge + slot, token + edge, live & (slot < size - 2 * edge))
+            count += tl.sum(live.to(tl.int32), 0)
+            start += tile
+
+
+def _smoothing_rows(rows, lengths, sq, sk):
+    """Reuse seeded permutations across layers and steps. Only the live lengths vary on replay."""
+    size, edge = QK_SMOOTHING_SAMPLE_ROWS, QK_SMOOTHING_EDGE_ROWS
+
+    def permutation(capacity):
+        # The short-sequence branch never reads a permutation.
+        if capacity <= size:
+            return lengths
+        return sample_rows(capacity - 2 * edge, lengths.device, rate=1, min_rows=1)
+
+    _draw_smoothing_rows[(rows.shape[0],)](
+        permutation(sq), permutation(sk), lengths, rows, sq, sk, size, edge, tile=4096, num_warps=8
+    )
 
 
 @triton.jit(do_not_specialize=["count", "capacity"])
@@ -182,6 +239,8 @@ def _plan(
     if sk != max_pages * page_size:
         layout["table"] = torch.int32, (batch, sk // page_size)
         layout["kv_lens"] = torch.int32, (batch,)
+    if smoothing:
+        layout["smoothing_rows"] = torch.int32, (batch + 1, QK_SMOOTHING_SAMPLE_ROWS)
     if any(rank):
         layout["grams"] = torch.float32, (2, batch, num_kv_heads, HEAD_DIM, HEAD_DIM)
         if smoothing:
@@ -307,7 +366,11 @@ def prepare_paged(
                 raise ValueError("basis overlaps the paged preparation workspace")
         comp = comp._replace(basis=basis)
     else:
-        comp = comp._replace(grams=scratch.get("grams"), k_mean=scratch.get("k_mean"))
+        comp = comp._replace(
+            grams=scratch.get("grams"),
+            k_mean=scratch.get("k_mean"),
+            smoothing_rows=scratch.get("smoothing_rows"),
+        )
     group = heads // h
     folded = scratch.get("folded", q)
     if "folded" in scratch:
@@ -317,7 +380,12 @@ def prepare_paged(
         folded[:, seq_len * group :].zero_()
         scratch["q_lens"].fill_(seq_len * group)
     k, v = kv_pool.unbind(1)
-    if basis is None and "grams" in scratch:
+    if comp.smoothing_rows is not None:
+        with torch.cuda.device(device):
+            _smoothing_rows(
+                comp.smoothing_rows, seq_lens_kv, seq_len * group, page_table.shape[1] * page_size
+            )
+    if comp.grams is not None:
         with torch.cuda.device(device):
             _statistics(
                 folded,

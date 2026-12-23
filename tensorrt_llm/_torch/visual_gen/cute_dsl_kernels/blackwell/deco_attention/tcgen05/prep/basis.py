@@ -266,6 +266,7 @@ def _smooth_ht512(
     record: Int64,
     hadamard: cute.Tensor,
     write_record: Int32,
+    smoothing_rows,
     page_table,
     PAGE_SIZE: cutlass.Constexpr,
 ):
@@ -307,19 +308,22 @@ def _smooth_ht512(
     if cutlass.const_expr(PAGE_SIZE):
         # The K plane shares its page stride with V in the combined BF16 pool.
         pages = (page_table, Int64(ktens.stride[0]) * 2, ktens.shape[0])
+        q_rows = smoothing_rows
+        k_rows = smoothing_rows + Int64(batch + 1) * (QK_SMOOTHING_SAMPLE_ROWS * 4)
     else:
+        q_rows, k_rows = None, None
         k_h_off = Int64(k_head * 256 + cc * 16)
         k_batch_base = Int64(batch) * Int64(SK)
 
     for ch in cutlass.range_constexpr(QK_SMOOTHING_SAMPLE_ROWS // 256):
         k_smem = st.zbb if ch == 0 else st.vhb
         if st.tidx < 256:
-            for j in cutlass.range_constexpr(16):
+            for j in cutlass.range(16, unroll=4 if PAGE_SIZE else 16):
                 r = 16 * j + tt0
                 sample = Int32(ch * 256) + r
                 dst = (r * 16 + cc) * 16
-                q_tok = ht512_token(sample, nv_q)
-                k_tok = ht512_token(sample, nv_k)
+                q_tok = ht512_token(sample, nv_q, q_rows)
+                k_tok = ht512_token(sample, nv_k, k_rows)
                 nb_q = Int32(16) * Int32(sample < nq_s)
                 nb_k = Int32(16) * Int32(sample < nk_s)
                 cp_async16(
@@ -338,7 +342,7 @@ def _smooth_ht512(
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
         if st.tidx < 256:
-            for j in cutlass.range_constexpr(16):
+            for j in cutlass.range(16, unroll=4 if PAGE_SIZE else 16):
                 r = 16 * j + tt0
                 sample = Int32(ch * 256) + r
                 off = (r * 16 + cc) * 16
@@ -393,7 +397,7 @@ def _smooth_ht512(
         for ch in cutlass.range_constexpr(QK_SMOOTHING_SAMPLE_ROWS // 256):
             k_smem = st.zbb if ch == 0 else st.vhb
             if ch * 256 < nk_s:
-                for j in cutlass.range_constexpr(16):
+                for j in cutlass.range(16, unroll=4 if PAGE_SIZE else 16):
                     r = 16 * j + tt0
                     sample = Int32(ch * 256) + r
                     kw = load_vector(sptr(Uint32, k_smem + (r * 16 + cc) * 16, 16), 4)
@@ -1973,6 +1977,7 @@ def _eig_body(
             record,
             hadamard,
             write_record,
+            smoothing[2],
             page_table,
             PAGE_SIZE,
         )
@@ -2139,6 +2144,7 @@ def eig_smooth_kernel(
     lens,
     records: Int64,
     k_mean: Int64,
+    smoothing_rows: Int64,
     DIRECTIONS: cutlass.Constexpr,
     ROWS_MODE: cutlass.Constexpr,
     TWO_ROW_SETS: cutlass.Constexpr,
@@ -2173,7 +2179,7 @@ def eig_smooth_kernel(
         SEPARATE,
         rows_q if GRAMS else None,
         HEAD_GROUPS,
-        (records, k_mean),
+        (records, k_mean, smoothing_rows),
         page_table,
         PAGE_SIZE,
     )

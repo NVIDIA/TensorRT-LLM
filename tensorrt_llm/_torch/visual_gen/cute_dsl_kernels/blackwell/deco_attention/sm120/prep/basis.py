@@ -406,8 +406,8 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
     if st.tid < 256:
         for rb in cutlass.range(0, n_pass1, 16, unroll=1):
             sample = rb + tt0
-            q_tok = ht512_token(sample, nv_q)
-            k_tok = ht512_token(sample, nv_k)
+            q_tok = ht512_token(sample, nv_q, st.q_rows)
+            k_tok = ht512_token(sample, nv_k, st.k_rows)
             qw = load_vector(gptr(Uint32, chunk_src(st, 0, q_tok, cc), 16), 4)
             kw = _smooth_k_words(st, k_tok, cc)
             smooth_pass1_row(qw, kw, sample < nq_s, sample < nk_s, s_q, k_sum, k_hi, k_lo)
@@ -463,7 +463,7 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
             m_loc[e] = cute.arch.load(sptr(Float32, st.sb + FACT_MEAN + (cc * 8 + e) * 4), Float32)
         for rb in cutlass.range(0, nk_s, 16, unroll=1):
             sample = rb + tt0
-            k_tok = ht512_token(sample, nv_k)
+            k_tok = ht512_token(sample, nv_k, st.k_rows)
             kw = _smooth_k_words(st, k_tok, cc)
             smooth_pass2_row(kw, sample < nk_s, m_loc, s_k)
         base = st.sb + SM_SMOOTH + st.tid * 32
@@ -1110,7 +1110,7 @@ def _eig(
 
     * SQ, SK: the tokens of q and of k.
     * head_groups: the Q heads per head of k (chain.make_host): head h samples head h // head_groups of k.
-    * smoothing: None, or (tr_p, k_mean_p) for fused Q/K smoothing. When rank == (0, 0) with
+    * smoothing: None, or (tr_p, k_mean_p, smoothing_rows_p) for fused Q/K smoothing. When rank == (0, 0) with
       smoothing, writes the per-head transform record and skips the eigensolve.
     * lens: None, or the valid lengths (constants.Lens).
     * Both smoothing passes sample K through the page table even when the caller supplies the Gram matrices.
@@ -1152,9 +1152,14 @@ def _eig(
         else:
             st.nv = valid_len(lens.seq, b, SQ)  # the valid tokens of the batch element
     if cutlass.const_expr(qk_smoothing):
-        tr_p, k_mean_p = smoothing
+        tr_p, k_mean_p, smoothing_rows_p = smoothing
         st.pages = pages
         st.page_size = page_size
+        if cutlass.const_expr(pages is not None):
+            st.q_rows = smoothing_rows_p
+            st.k_rows = smoothing_rows_p + Int64(b + 1) * (QK_SMOOTHING_SAMPLE_ROWS * 4)
+        else:
+            st.q_rows, st.k_rows = None, None
         alive = Int32(1)
         if cutlass.const_expr(lens is not None and lens.seq is None):
             alive = Int32(st.nv[0] > 0) & Int32(st.nv[1] > 0)

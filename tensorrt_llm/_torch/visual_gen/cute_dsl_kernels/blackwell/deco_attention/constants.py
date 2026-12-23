@@ -48,7 +48,7 @@ DEFAULT_QK = "nvfp4"
 COMP_CHANNELS = 64
 MXFP8_COMP_CHANNELS = 64
 # Fused Q/K smoothing (prepare: qk_smoothing=True) draws up to QK_SMOOTHING_SAMPLE_ROWS tokens per operand:
-# QK_SMOOTHING_EDGE_ROWS leading, strided interior, and QK_SMOOTHING_EDGE_ROWS trailing tokens. It centers K by
+# QK_SMOOTHING_EDGE_ROWS at each end, with a strided (contiguous) or random (paged) interior. It centers K by
 # m_safe, which clamps the sampled mean toward zero at the sampled midrange. Next, it normalizes each sampled row by
 # its square-mean-root scale (mean_d sqrt(|x_{i,d}|))^2 and takes per-channel peaks s_Q(c) and s_K(c). Channel c of Q
 # is multiplied and (K - m_safe) is divided by clamp(sqrt((s_K(c) + eps) / (s_Q(c) + eps)), 1 / MAX_FACTOR, MAX_FACTOR).

@@ -61,6 +61,7 @@ class Compensation(NamedTuple):
                   qk_smoothing is True, must be mean outer products matching the sample weights of k_mean
     qk_smoothing  whether the fused Q/K smoothing is enabled (constants.py)
     k_mean        None, or contiguous FP32 [B, H, 128] weighted mean of K paired with caller-supplied grams
+    smoothing_rows    Paged smoothing only. Int32 [1 + B, 512] holds the shared Q draw and one K draw per row.
     """
 
     rank: tuple[int, int]
@@ -73,6 +74,7 @@ class Compensation(NamedTuple):
     grams: torch.Tensor | None = None
     qk_smoothing: bool = False
     k_mean: torch.Tensor | None = None
+    smoothing_rows: torch.Tensor | None = None
 
     def check_paged(self, grouped: bool, page_size: int) -> None:
         """Paged compensation supplies its own Grams. Smoothing samples the live pages directly."""
@@ -82,6 +84,8 @@ class Compensation(NamedTuple):
             )
         if self.qk_smoothing and self.basis is not None:
             raise ValueError("Paged QK smoothing cannot use a caller basis")
+        if self.qk_smoothing and self.smoothing_rows is None:
+            raise ValueError("Paged QK smoothing requires sampled row indices")
         if self.qk_smoothing and any(self.rank) and self.k_mean is None:
             raise ValueError("Paged QK smoothing with compensation requires a sampled K mean")
         if self.grams is None and self.basis is None and any(self.rank):

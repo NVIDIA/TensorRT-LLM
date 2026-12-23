@@ -326,6 +326,7 @@ def basis_kernel(
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
     k_mean_p=None,
+    smoothing_rows_p=None,
     hot=None,
     vtiles=None,
     grouped: cutlass.Constexpr = False,
@@ -367,7 +368,7 @@ def basis_kernel(
         rank,
         separate,
         head_groups,
-        (tr_p, k_mean_p) if cutlass.const_expr(qk_smoothing) else None,
+        (tr_p, k_mean_p, smoothing_rows_p) if cutlass.const_expr(qk_smoothing) else None,
         pages,
         page_size,
     )

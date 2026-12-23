@@ -107,6 +107,7 @@ def _launch_chain(
     lens,
     records: Int64,
     k_mean: Int64,
+    smoothing_rows: Int64,
     rotation_t: Int64,
     hot: Hot,
     hot_args: tuple,
@@ -177,7 +178,9 @@ def _launch_chain(
         )
         eig_build = (eig_directions(rank), rows_mode, two_row_sets, separate, grams, head_groups)
         if qk_smoothing:
-            eigs = eig_smooth_kernel(*eig_args, records, k_mean, *eig_build, page_table, page_size)
+            eigs = eig_smooth_kernel(
+                *eig_args, records, k_mean, smoothing_rows, *eig_build, page_table, page_size
+            )
         else:
             eigs = eig_kernel(*eig_args, *eig_build)
         eigs.launch(
@@ -366,6 +369,7 @@ def _make_host(config: tuple) -> Callable:
         lens,
         records: Int64,
         k_mean: Int64,
+        smoothing_rows: Int64,
         rotation_t: Int64,
         score_rows: Int64,
         page_table: Int64,
@@ -381,6 +385,7 @@ def _make_host(config: tuple) -> Callable:
             lens,
             records,
             k_mean,
+            smoothing_rows,
             rotation_t,
             Hot(hot_q_sum, hot_score, hot_perm, hot_moved, hot_pairs, hot_npairs, hot_cands, None),
             (score_rows, nscore, score_chunks, spans, span),
@@ -497,6 +502,7 @@ def run(
         grams,
         qk_smoothing,
         k_mean,
+        smoothing_rows,
     ) = comp
     separate = bases == "separate"
     compensated = rank != (0, 0)
@@ -592,6 +598,7 @@ def run(
         lens_addrs,
         records_addr,
         k_mean_addr,
+        smoothing_rows.data_ptr() if smoothing_rows is not None else 0,
         rot_t_addr,
         score_rows_addr,
         0 if page_table is None else page_table.data_ptr(),
