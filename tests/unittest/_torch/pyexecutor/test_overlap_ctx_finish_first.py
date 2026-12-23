@@ -34,13 +34,14 @@ from tensorrt_llm._torch.pyexecutor.py_executor import (
     OVERLAP_CTX_FINISH_FIRST_ENV,
     BatchState,
     PyExecutor,
+    SamplerWaitError,
     _overlap_ctx_finish_first_enabled,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
-from tensorrt_llm._utils import DISAGG_ROLE_ENV
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.mapping import Mapping
 
+_DISAGG_ROLE_ENV = "TRTLLM_DISAGG_ROLE"
 pytestmark = pytest.mark.cpu_only
 
 
@@ -68,25 +69,30 @@ def _batch(*requests) -> ScheduledRequests:
 
 
 @pytest.mark.parametrize(
-    "env,role,overlap_off,pp_size,transceiver,enabled",
+    "env,role,overlap_off,pp_size,transceiver,is_kv_v2,enabled",
     [
-        ("1", "context", False, 1, True, True),
-        ("0", "context", False, 1, True, False),
-        ("1", "generation", False, 1, True, False),
-        ("1", "context", True, 1, True, False),
-        ("1", "context", False, 2, True, False),
-        ("1", "context", False, 1, False, False),
+        ("1", "context", False, 1, True, True, True),
+        ("0", "context", False, 1, True, True, False),
+        ("1", "generation", False, 1, True, True, False),
+        ("1", "context", True, 1, True, True, False),
+        ("1", "context", False, 2, True, True, False),
+        ("1", "context", False, 1, False, True, False),
+        ("1", "context", False, 1, True, False, False),
     ],
-    ids=["on", "env-off", "generation", "non-overlap", "pp", "no-transceiver"],
+    ids=["on", "env-off", "generation", "non-overlap", "pp", "no-transceiver", "v1-kv-manager"],
 )
 def test_finish_first_only_on_a_context_overlap_server(
-    monkeypatch, env, role, overlap_off, pp_size, transceiver, enabled
+    monkeypatch, env, role, overlap_off, pp_size, transceiver, is_kv_v2, enabled
 ):
     monkeypatch.setenv(OVERLAP_CTX_FINISH_FIRST_ENV, env)
-    llm_args = SimpleNamespace(env_overrides={DISAGG_ROLE_ENV: role})
+    llm_args = SimpleNamespace(env_overrides={_DISAGG_ROLE_ENV: role})
     assert (
         _overlap_ctx_finish_first_enabled(
-            object() if transceiver else None, llm_args, overlap_off, pp_size
+            object() if transceiver else None,
+            llm_args,
+            overlap_off,
+            pp_size,
+            is_kv_manager_v2=is_kv_v2,
         )
         is enabled
     )
@@ -132,7 +138,13 @@ def _executor(monkeypatch, calls: list, *, finish_first: bool, previous, batch, 
     executor.speculation_gate = None
     executor.drafter = None
     executor.sampler = Mock()
-    executor.dist = Mock(tp_size=2 if attention_dp else 1, world_size=2 if attention_dp else 1)
+    executor.dist = SimpleNamespace(
+        rank=0,
+        tp_size=2 if attention_dp else 1,
+        cp_size=1,
+        world_size=2 if attention_dp else 1,
+        has_pp=lambda: False,
+    )
     executor._allgather_model_parallel_status = lambda value: [value]
     executor.model_engine = SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=None)
     executor.previous_batch = previous
@@ -567,7 +579,7 @@ def test_finish_first_skips_forward_when_previous_sampling_fails(monkeypatch):
     )
     executor.active_requests = [req1, req2]
 
-    def fail_update(sample_state, resource_manager=None):
+    def fail_update(sample_state, resource_manager=None, *, defer_error_handling=False):
         calls.append("update_failed")
         executor.active_requests.clear()
         return False
@@ -1171,61 +1183,136 @@ def test_finish_first_post_process_peer_fatal_and_non_fatal_abort_cleanup(monkey
             assert errors[1] is None and results[1] is False
 
     # Case 2: non-fatal curr_alive=False abort in _executor_loop_overlap reverts surviving
-    # scheduled_batch V2 allocs, terminates committed ADP dummy, and pauses surviving
-    # recompute_paused_requests (V2 real helper) / paused_requests (V1).
-    for is_v2 in (True, False):
-        calls = []
-        req_prev = _request(1)
-        req_curr = _request(2)
-        req_dummy = _request(99, dummy=True)
-        req_paused = _request(3)
-        req_paused.is_finished = False
-        batch2 = _batch(req_curr, req_dummy)
-        if is_v2:
-            batch2.recompute_paused_requests = [req_paused]
-        else:
-            batch2.paused_requests = [req_paused]
-        executor = _executor(
-            monkeypatch,
-            calls,
-            finish_first=True,
-            previous=_pending(req_prev),
-            batch=batch2,
-            attention_dp=True,
-        )
-        executor._is_kv_manager_v2 = is_v2
-        executor.active_requests = [req_prev, req_curr, req_dummy, req_paused]
-        executor.inflight_req_ids = SimpleNamespace(
-            erase=lambda rid: calls.append(("erase_inflight", rid))
-        )
-        executor._pending_recompute_pause_ids = set()
-        reverted = []
-        paused_v2 = []
-        paused_v1 = []
-        terminated = []
-        executor._revert_unexecuted_alloc = lambda sb: reverted.append(
-            [r.py_request_id for r in sb.all_requests()]
-        )
-        if is_v2:
-            # Exercise the real PyExecutor._pause_recompute_paused_requests method.
-            del executor._pause_recompute_paused_requests
-            executor._pause_recompute_request = lambda r: paused_v2.append(r.py_request_id)
-        else:
-            executor._pause_requests = lambda reqs: paused_v1.append(
-                [r.py_request_id for r in reqs]
-            )
-        executor._terminate_request = lambda r: terminated.append(r.py_request_id)
-        # Disjoint vote passes, sample vote passes, post-process curr_alive vote fails (non-fatal).
-        votes = iter(
-            [[True, True], [(True, False), (True, False)], [(True, False), (False, False)]]
-        )
-        executor._allgather_model_parallel_status = lambda payload: next(votes)
-        PyExecutor._executor_loop_overlap(executor)
-        assert "forward" not in calls
-        assert 99 in terminated
-        assert all(not r.is_attention_dp_dummy for r in executor.active_requests)
-        assert reverted == [[2]]
-        if is_v2:
-            assert paused_v2 == [3]
-        else:
-            assert paused_v1 == [[3]]
+    # scheduled_batch V2 allocs, terminates committed ADP dummy, pauses surviving
+    # recompute_paused_requests, and skips _handle_canceled_requests() when sample_state is None
+    # so surviving canceled requests are not stranded in active_requests.
+    calls = []
+    req_prev = _request(1)
+    req_curr = _request(2)
+    req_dummy = _request(99, dummy=True)
+    req_paused = _request(3)
+    req_paused.is_finished = False
+    batch2 = _batch(req_curr, req_dummy)
+    batch2.recompute_paused_requests = [req_paused]
+    executor = _executor(
+        monkeypatch,
+        calls,
+        finish_first=True,
+        previous=_pending(req_prev),
+        batch=batch2,
+        attention_dp=True,
+    )
+    executor._is_kv_manager_v2 = True
+    executor.active_requests = [req_prev, req_curr, req_dummy, req_paused]
+    executor.canceled_req_ids = [2]
+    cancel_scopes = []
+    executor._handle_canceled_requests = lambda *, only_request_ids=None: cancel_scopes.append(
+        only_request_ids
+    )
+    executor.inflight_req_ids = SimpleNamespace(
+        erase=lambda rid: calls.append(("erase_inflight", rid))
+    )
+    executor._pending_recompute_pause_ids = set()
+    reverted = []
+    paused_v2 = []
+    terminated = []
+    executor._revert_unexecuted_alloc = lambda sb: reverted.append(
+        [r.py_request_id for r in sb.all_requests()]
+    )
+    # Exercise the real PyExecutor._pause_recompute_paused_requests method.
+    del executor._pause_recompute_paused_requests
+    executor._pause_recompute_request = lambda r: paused_v2.append(r.py_request_id)
+    executor._terminate_request = lambda r: terminated.append(r.py_request_id)
+    # Disjoint vote passes, sample vote passes, post-process curr_alive vote fails (non-fatal).
+    votes = iter([[True, True], [(True, False), (True, False)], [(True, False), (False, False)]])
+    executor._allgather_model_parallel_status = lambda payload: next(votes)
+    PyExecutor._executor_loop_overlap(executor)
+    assert "forward" not in calls
+    # Only the previous-batch scoped cancel pass ({1}) may run; the unscoped post-forward
+    # _handle_canceled_requests() pass is skipped because sample_state is None.
+    assert cancel_scopes == [{1}]
+    assert executor.canceled_req_ids == [2]
+    assert 99 in terminated
+    assert all(not r.is_attention_dp_dummy for r in executor.active_requests)
+    assert reverted == [[2]]
+    assert paused_v2 == [3]
+
+    # V1 KV manager keeps finish-first gated off even if the flag is set on the executor.
+    calls_v1 = []
+    executor_v1 = _executor(
+        monkeypatch,
+        calls_v1,
+        finish_first=True,
+        previous=_pending(_request(11)),
+        batch=_batch(_request(12)),
+    )
+    executor_v1._is_kv_manager_v2 = False
+    executor_v1._pause_requests = Mock()
+    executor_v1._terminate_requests = Mock()
+    PyExecutor._executor_loop_overlap(executor_v1)
+    first_v1 = _first_pass(calls_v1)
+    assert first_v1.index("forward") < first_v1.index("send_kv")
+    assert first_v1.index("forward") < first_v1.index("handle_responses")
+
+
+def test_finish_first_falls_back_when_previous_encoder_shares_logical_id_with_current(monkeypatch):
+    """When previous_batch.scheduled_requests.encoder_requests shares a logical request ID with
+    the current batch, finish-first falls back to default overlap order."""
+    calls = []
+    enc_req = _request(42)
+    ctx_req = _request(42)
+    prev_batch = ScheduledRequests()
+    prev_batch.encoder_requests = [enc_req]
+    prev_state = BatchState(
+        scheduled_requests=prev_batch,
+        sample_state=Mock(nonfinite_requests=[]),
+    )
+    executor = _executor(
+        monkeypatch, calls, finish_first=True, previous=prev_state, batch=_batch(ctx_req)
+    )
+    PyExecutor._executor_loop_overlap(executor)
+    first = _first_pass(calls)
+    assert first.index("forward") < first.index("send_kv")
+    assert first.index("forward") < first.index("handle_responses")
+
+
+def test_finish_first_sampler_wait_error_failstops_before_voting(monkeypatch):
+    """A sampler_event.synchronize() failure with a recoverable message raises SamplerWaitError
+    and fail-stops before entering _allgather_mp_flags voting or reusing slots."""
+    calls = []
+    ex = _executor(
+        monkeypatch,
+        calls,
+        finish_first=True,
+        previous=BatchState(
+            scheduled_requests=_batch(_request(1)),
+            sample_state=SimpleNamespace(
+                sampler_event=SimpleNamespace(
+                    synchronize=lambda: (_ for _ in ()).throw(
+                        RuntimeError("transient sampler sync failure")
+                    )
+                ),
+                nonfinite_requests=[],
+                requests=[],
+            ),
+        ),
+        batch=_batch(_request(2)),
+        attention_dp=True,
+    )
+    del ex._update_requests
+    ex._fatal_error = None
+    handled = []
+    ex._handle_errors = lambda msg, *, charge_budget=True, fatal_is_collective_aligned=False: (
+        handled.append((msg, charge_budget, fatal_is_collective_aligned, ex._fatal_error))
+    )
+    ex._allgather_model_parallel_status = MagicMock(
+        side_effect=AssertionError("must not vote after sampler wait failure")
+    )
+    with pytest.raises(SamplerWaitError, match="transient sampler sync failure") as exc_info:
+        PyExecutor._finish_previous_batch_before_forward(ex, _batch(_request(2)))
+    assert ex._fatal_error is exc_info.value
+    assert len(handled) == 1
+    assert handled[0][1] is False
+    assert handled[0][2] is False
+    assert handled[0][3] is exc_info.value
+    ex._allgather_model_parallel_status.assert_not_called()

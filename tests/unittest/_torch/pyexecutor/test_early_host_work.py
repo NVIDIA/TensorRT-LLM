@@ -31,15 +31,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.config_utils import disagg_role
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     EARLY_HOST_WORK_ENV,
     PyExecutor,
+    SamplerWaitError,
     _early_host_work_enabled,
 )
-from tensorrt_llm._utils import DISAGG_ROLE_ENV, resolve_disagg_role
 from tensorrt_llm.bindings.executor import FinishReason
 
+_DISAGG_ROLE_ENV = "TRTLLM_DISAGG_ROLE"
 pytestmark = pytest.mark.cpu_only
 
 
@@ -96,7 +98,7 @@ def test_only_a_context_server_without_attention_dp_works_early(
         monkeypatch.delenv(EARLY_HOST_WORK_ENV, raising=False)
     else:
         monkeypatch.setenv(EARLY_HOST_WORK_ENV, env_val)
-    llm_args = SimpleNamespace(env_overrides={DISAGG_ROLE_ENV: role})
+    llm_args = SimpleNamespace(env_overrides={_DISAGG_ROLE_ENV: role})
     assert _early_host_work_enabled(object(), llm_args, attention_dp) is enabled
     assert not _early_host_work_enabled(None, llm_args, attention_dp)
 
@@ -424,13 +426,46 @@ def test_non_overlap_harvest_vote_aligns_peers_and_failstops_on_immediate_fatal(
             RuntimeError("CUDA error: an illegal memory access was encountered")
         )
     )
-    ex_imm._handle_errors = lambda msg: setattr(ex_imm, "_fatal_error", RuntimeError(msg))
+    ex_imm._handle_errors = lambda msg, *, charge_budget=True: setattr(
+        ex_imm, "_fatal_error", RuntimeError(msg)
+    )
     ex_imm._allgather_model_parallel_status = MagicMock(
         side_effect=AssertionError("must not enter collective after immediate_fatal harvest")
     )
     with pytest.raises(RuntimeError, match="illegal memory access"):
         PyExecutor._finish_non_overlap_sample_update(ex_imm, object())
     ex_imm._allgather_model_parallel_status.assert_not_called()
+
+    # A sampler_event.synchronize() failure with a recoverable message must still fail-stop
+    # before voting in _allgather_mp_flags so in-flight sampler slots are never reused.
+    ex_wait = _executor()
+    ex_wait.dist = SimpleNamespace(rank=0, world_size=2, tp_size=2, cp_size=1)
+    ex_wait.resource_manager = object()
+    ex_wait._fatal_error = None
+    ex_wait._error_budget = ErrorBudget(budget=1.0)
+    ex_wait.sampler = SimpleNamespace(update_requests=MagicMock())
+    wait_handled = []
+    ex_wait._handle_errors = lambda msg, *, charge_budget=True: wait_handled.append(
+        (msg, charge_budget, ex_wait._fatal_error)
+    )
+    ex_wait._allgather_model_parallel_status = MagicMock(
+        side_effect=AssertionError("must not vote after sampler wait failure")
+    )
+    bad_wait_state = SimpleNamespace(
+        sampler_event=SimpleNamespace(
+            synchronize=lambda: (_ for _ in ()).throw(RuntimeError("transient sync hiccup"))
+        ),
+        nonfinite_requests=[],
+        requests=[],
+    )
+    with pytest.raises(SamplerWaitError, match="transient sync hiccup") as wait_exc:
+        PyExecutor._finish_non_overlap_sample_update(ex_wait, bad_wait_state)
+    assert ex_wait._fatal_error is wait_exc.value
+    assert len(wait_handled) == 1
+    assert wait_handled[0][1] is False
+    assert wait_handled[0][2] is wait_exc.value
+    ex_wait._allgather_model_parallel_status.assert_not_called()
+    ex_wait.sampler.update_requests.assert_not_called()
 
 
 def test_allow_batch_wait_false_disables_idle_prefer_cpu_and_clock_side_effects():
@@ -521,7 +556,10 @@ def test_handle_canceled_requests_preserves_retained_context_transfer_aborts():
     executor.active_requests = []
     executor.waiting_queue = _WaitingQueue()
     executor.kv_cache_transceiver = object()
-    executor._disagg_coordinator = SimpleNamespace(requires_gen_cancellation_consensus=False)
+    executor._disagg_coordinator = SimpleNamespace(
+        requires_gen_cancellation_consensus=False,
+        supports_logical_context_cancellation=lambda _req: True,
+    )
     executor.async_transfer_manager = SimpleNamespace(
         requests_in_transfer=lambda: {
             101: SimpleNamespace(py_request_id=101, is_child=True, parent_request_id=77),
@@ -638,24 +676,260 @@ def test_non_overlap_loop_clears_sample_state_when_peer_forward_fails(monkeypatc
     assert close_out == [True]
 
 
-def test_resolve_disagg_role_precedence(monkeypatch):
-    """resolve_disagg_role reads llm_args.env_overrides before os.environ and normalizes role."""
-    monkeypatch.delenv(DISAGG_ROLE_ENV, raising=False)
-    assert resolve_disagg_role() == "generation"
+def test_disagg_role_precedence(monkeypatch):
+    """disagg_role reads llm_args.env_overrides before os.environ and normalizes role."""
+    monkeypatch.delenv(_DISAGG_ROLE_ENV, raising=False)
+    assert disagg_role(None) == "generation"
 
-    monkeypatch.setenv(DISAGG_ROLE_ENV, "ctx0")
-    assert resolve_disagg_role() == "context"
+    monkeypatch.setenv(_DISAGG_ROLE_ENV, "ctx0")
+    assert disagg_role(None) == "context"
 
-    # env_overrides takes precedence over process env for both mapping and attribute llm_args.
-    assert resolve_disagg_role({"env_overrides": {DISAGG_ROLE_ENV: "gen0"}}) == "generation"
+    # env_overrides takes precedence over process env.
     assert (
-        resolve_disagg_role(SimpleNamespace(env_overrides={DISAGG_ROLE_ENV: "generation"}))
-        == "generation"
+        disagg_role(SimpleNamespace(env_overrides={_DISAGG_ROLE_ENV: "generation"})) == "generation"
     )
 
-    monkeypatch.setenv(DISAGG_ROLE_ENV, "generation")
-    assert resolve_disagg_role({"env_overrides": {DISAGG_ROLE_ENV: "CONTEXT"}}) == "context"
+    monkeypatch.setenv(_DISAGG_ROLE_ENV, "generation")
+    assert disagg_role(SimpleNamespace(env_overrides={_DISAGG_ROLE_ENV: "ctx_worker"})) == "context"
+    from tensorrt_llm._torch.pyexecutor._util import _disagg_role
+
     assert (
-        resolve_disagg_role(SimpleNamespace(env_overrides={DISAGG_ROLE_ENV: "ctx_worker"}))
-        == "context"
+        _disagg_role(SimpleNamespace(env_overrides={_DISAGG_ROLE_ENV: "ctx_worker"})) == "context"
     )
+    assert _disagg_role(SimpleNamespace(env_overrides={_DISAGG_ROLE_ENV: "gen0"})) == "generation"
+
+
+def test_detached_transfer_retention_respects_connector_and_cancellable_guards():
+    """Retained transfer cancellation IDs are preserved only when no KV connector is attached
+    and the transfer supports logical context cancellation."""
+    detached = SimpleNamespace(
+        py_request_id=881,
+        is_child=False,
+        parent_request_id=881,
+        is_attention_dp_dummy=False,
+    )
+    for connector, supports_cancel, expected in (
+        (None, True, [881]),
+        (None, False, []),
+        (object(), True, []),
+    ):
+        ex = _executor()
+        ex.active_requests = []
+        ex.canceled_req_ids = [881]
+        ex.kv_connector_manager = connector
+        ex._disagg_coordinator.supports_logical_context_cancellation.return_value = supports_cancel
+        ex.async_transfer_manager = SimpleNamespace(
+            requests_in_transfer=lambda: {detached.py_request_id: detached}
+        )
+        PyExecutor._handle_canceled_requests(ex)
+        assert ex.canceled_req_ids == expected
+
+
+def test_non_overlap_applies_pending_pipelined_context_failure_before_responses(monkeypatch):
+    """When early reap_context_sends(0) retires a failed earlier slice of a pipelined transfer
+    during the request's last chunk, _executor_loop applies the pending failure before
+    _handle_responses so a max_tokens=1 context request receives an error instead of finishing
+    normally."""
+    from contextlib import nullcontext
+
+    import torch
+
+    import tensorrt_llm._torch.pyexecutor.py_executor as pe_mod
+    from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
+        DisaggTransferCoordinator,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+
+    for target in ("torch.cuda.set_device", "cudart.cudaSetDevice", "CUASSERT"):
+        monkeypatch.setattr(f"{pe_mod.__name__}.{target}", MagicMock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream=None: nullcontext())
+
+    req = SimpleNamespace(
+        request_id=501,
+        py_request_id=501,
+        py_disagg_request_id=501,
+        py_disaggregated_params=None,
+        is_child=False,
+        parent_request_id=501,
+        is_attention_dp_dummy=False,
+        is_last_context_chunk=True,
+        is_context_only_request=True,
+        is_generation_only_request=False,
+        is_context_finished=True,
+        is_finished_due_to_length=False,
+        is_finished_due_to_cancellation=False,
+        is_finished=True,
+        state=LlmRequestState.GENERATION_COMPLETE,
+        py_kv_transfer_committed_cause=None,
+    )
+    failed_requests = []
+    published_normal = []
+
+    class _FakeTransceiver:
+        pipeline_transfer_enabled = True
+        kv_transfer_timeout_ms = None
+
+        def __init__(self):
+            self._retired = set()
+            self._reaped = False
+
+        def has_retired_send_session(self, r):
+            return r.py_request_id in self._retired
+
+        def check_context_transfer_status(self, at_least_request_num=0):
+            if not self._reaped:
+                self._reaped = True
+                self._retired.add(req.py_request_id)
+                return SimpleNamespace(
+                    error_request_ids=[req.py_request_id], completed_request_ids=[]
+                )
+            return SimpleNamespace(error_request_ids=[], completed_request_ids=[])
+
+        def respond_and_send_async(self, r):
+            raise AssertionError("retired pipelined send must not be re-sent")
+
+    class _FakeTransferMgr:
+        should_store_blocks = False
+
+        def requests_in_transfer(self):
+            return {}
+
+        def start_transfer(self, r):
+            raise AssertionError("retired pipelined send must not start_transfer")
+
+    transceiver = _FakeTransceiver()
+    transfer_mgr = _FakeTransferMgr()
+    executor = object.__new__(PyExecutor)
+    executor.device_id = 0
+    executor.execution_stream = None
+    profiler = MagicMock()
+    profiler.__enter__.return_value = MagicMock()
+    executor._profiler = MagicMock(return_value=profiler)
+    executor.hang_detector = MagicMock()
+    executor.enable_iter_perf_stats = False
+    executor.enable_kv_cache_events = False
+    executor.enable_attention_dp = False
+    executor.enable_kv_pool_rebalance = False
+    executor.enable_early_first_token_response = False
+    executor.is_benchmark_disagg = False
+    executor._packed_sync_enabled = False
+    executor.iter_counter = 0
+    executor._resource_governor_enabled = False
+    executor._is_kv_manager_v2 = False
+    executor._mm_encoder_item_scheduling_enabled = False
+    executor._is_warmup = False
+    executor.is_shutdown = False
+    executor._fatal_error = None
+    executor.executor_request_queue = SimpleNamespace(batch_wait_timeout_ms=0)
+    executor.kv_cache_transceiver = transceiver
+    executor.kv_connector_manager = None
+    executor.guided_decoder = None
+    executor.capturable_guided_decoder = None
+    executor.drafter = None
+    executor.speculation_gate = None
+    executor.dwdp_manager = None
+    executor.dense_dwdp_manager = None
+    executor.active_requests = [req]
+    executor.waiting_queue = _WaitingQueue()
+    executor.control_requests = []
+    executor.canceled_req_ids = []
+    executor._pending_num_new_active_requests = 0
+    executor._early_host_work = True
+    executor.dist = SimpleNamespace(rank=0, world_size=1, tp_size=1, cp_size=1)
+    executor.resource_manager = SimpleNamespace(
+        prepare_resources=MagicMock(), update_resources=MagicMock(), resource_managers={}
+    )
+    executor.model_engine = SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=None)
+    executor.perf_manager = SimpleNamespace(
+        enabled=False,
+        create_timing_events=lambda: (None, None, None),
+        record_perf_events=lambda *a: MagicMock(
+            __enter__=lambda s: MagicMock(), __exit__=lambda *a: None
+        ),
+        compute_batch_gpu_times=lambda *a: None,
+    )
+
+    def _fail_requests(msg, requests, *, charge_budget=True):
+        failed_requests.extend((msg, r.py_request_id, r.state, charge_budget) for r in requests)
+        for r in requests:
+            if r in executor.active_requests:
+                executor.active_requests.remove(r)
+
+    effects = SimpleNamespace(
+        fail_requests=_fail_requests,
+        fail_fatal=MagicMock(),
+        enqueue_responses=MagicMock(),
+        enqueue_transfer_responses=MagicMock(),
+        terminate_requests=MagicMock(),
+    )
+    registry = SimpleNamespace(
+        active_requests=lambda: executor.active_requests,
+        contains=lambda r: r in executor.active_requests,
+        remove=lambda r: executor.active_requests.remove(r),
+        canceled_request_ids=lambda: executor.canceled_req_ids,
+    )
+    coordinator = DisaggTransferCoordinator(
+        transceiver=executor.kv_cache_transceiver,
+        transfer_manager=transfer_mgr,
+        kv_cache_manager=None,
+        dist=executor.dist,
+        effects=effects,
+        registry=registry,
+        enable_attention_dp=False,
+    )
+    coordinator.handle_timeouts_synced = MagicMock()
+    coordinator.check_transfer_timeouts = MagicMock()
+    executor._disagg_coordinator = coordinator
+
+    batch = ScheduledRequests()
+    batch.append_context_request(req)
+    passes = iter([(batch, None), (None, None)])
+    executor._prepare_and_schedule_batch = lambda: next(passes)
+    executor._check_benchmark_disagg_gate = MagicMock(return_value=(True, False))
+    executor._can_queue = MagicMock(return_value=(True, True))
+    executor._step_scope = MagicMock()
+    executor._forward_step = MagicMock(return_value={"logits": None})
+    executor._sample_async = MagicMock(
+        return_value=SimpleNamespace(nonfinite_requests=[], requests=[req])
+    )
+    executor._update_requests = lambda state, rm=None, *, defer_error_handling=False: True
+    executor._fetch_and_enqueue_requests = MagicMock()
+    executor._cancel_queued_requests = MagicMock()
+    executor._handle_responses = (
+        lambda: published_normal.extend(r.py_request_id for r in executor.active_requests) or []
+    )
+    for name in (
+        "_terminate_requests",
+        "_pause_requests",
+        "_release_unused_connector_reservations",
+        "_prepare_disagg_gen_transmission_complete",
+        "_handle_first_token_response",
+        "_handle_dynamic_draft_len",
+        "_maybe_record_hang_diagnostic_phase",
+        "_finalize_adp_dummy_allocation",
+        "_collect_scheduled_batch_stats",
+        "_commit_kv_cache_stats",
+        "_maybe_prefetch_next_iter_mm_encoders",
+        "_handle_guided_decoder_errors",
+        "_update_request_states",
+        "_handle_nonfinite_logits",
+        "_handle_capturable_guided_decoder_errors",
+        "_merge_pending_transfer_responses",
+        "_handle_canceled_requests",
+        "_enqueue_responses",
+        "_kv_connector_terminate_requests",
+        "_flush_pending_transfer_responses",
+        "_flush_iter_stats_synced",
+        "_adp_clear_packed_sync_state",
+        "_process_close_out_iter_stats",
+    ):
+        setattr(executor, name, MagicMock())
+    monkeypatch.setattr(PyExecutor, "should_stop_processing", property(lambda _s: False))
+
+    PyExecutor._executor_loop(executor)
+
+    assert published_normal == []
+    assert len(failed_requests) == 1
+    assert failed_requests[0][1] == 501
+    assert failed_requests[0][2] == LlmRequestState.DISAGG_TRANS_ERROR
+    assert failed_requests[0][3] is False
