@@ -164,11 +164,12 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return state
 
 
-def _backend(cls: type = MegaMoECuteDsl) -> MegaMoECuteDsl:
+def _backend(cls: type = MegaMoECuteDsl, **config) -> MegaMoECuteDsl:
     model_config = ModelConfig(
         mapping=Mapping(world_size=1, rank=0, tp_size=1, moe_tp_size=1, moe_ep_size=1),
         moe_backend=MoeTestFamily.MEGAMOE_CUTEDSL.value,
         skip_create_weights_in_init=True,
+        **config,
     )
     return cls(
         routing_method=RenormalizeMoeRoutingMethod(top_k=2),

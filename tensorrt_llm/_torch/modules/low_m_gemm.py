@@ -5,7 +5,7 @@ import functools
 import os
 import threading
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, overload
 
 import torch
 
@@ -1396,6 +1396,42 @@ def _rope_placeholders(m: int, device):
         torch.zeros((m,), dtype=torch.int32, device=device),
         torch.zeros((1, 2, 32), dtype=torch.float32, device=device),
     )
+
+
+@overload
+def mxfp8_lowm_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale_lin: torch.Tensor,
+    *,
+    split_n: Literal[0] = 0,
+    rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = ...,
+    scale_swizzled: bool = ...,
+    smem_carveout: int = ...,
+    rms_norm: Optional[Tuple[torch.Tensor, float]] = ...,
+    n_tiles: int = ...,
+    swiglu_out_limit: Optional[float] = ...,
+    release_after_wait: bool = ...,
+    mma_options: tuple[bool, bool] | None = ...,
+) -> torch.Tensor: ...
+
+
+@overload
+def mxfp8_lowm_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale_lin: torch.Tensor,
+    *,
+    split_n: int,
+    rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = ...,
+    scale_swizzled: bool = ...,
+    smem_carveout: int = ...,
+    rms_norm: Optional[Tuple[torch.Tensor, float]] = ...,
+    n_tiles: int = ...,
+    swiglu_out_limit: Optional[float] = ...,
+    release_after_wait: bool = ...,
+    mma_options: tuple[bool, bool] | None = ...,
+) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]: ...
 
 
 def mxfp8_lowm_linear(

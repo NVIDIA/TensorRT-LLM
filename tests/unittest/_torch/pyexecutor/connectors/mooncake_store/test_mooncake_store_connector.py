@@ -35,13 +35,14 @@ from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorManager,
+    KvCacheConnectorShutdownIncomplete,
     RequestData,
     SchedulerOutput,
 )
@@ -112,6 +113,7 @@ pytestmark = pytest.mark.cpu_only
 TOKENS_PER_BLOCK = 4
 # Mooncake `ErrorCode` values a per-key get result can carry.
 OBJECT_NOT_FOUND = -704
+LEASE_EXPIRED = -707
 TRANSFER_FAIL = -800
 
 
@@ -1141,6 +1143,71 @@ def test_worker_load_fails_on_a_transfer_failure_where_a_miss_restarts(store_con
         assert fake_store.unregistered == []
 
 
+def test_worker_load_restarts_a_request_whose_read_lease_expired(
+    store_config: Path, fake_store: FakeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An expired read lease leaves no write in flight, so the request can restart."""
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        assert worker._recover_failed_loads
+        block_hash = b"\x0f" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        monkeypatch.setattr(
+            fake_store,
+            "batch_get_into_multi_buffers",
+            lambda keys, _addresses, _sizes: [LEASE_EXPIRED] * len(keys),
+        )
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.bind_connector_meta(
+            SimpleNamespace(loads=[RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])], saves=[])
+        )
+        worker.start_load_kv(None)
+        assert worker.take_failed_load_requests() == {7}
+        assert not worker._unsettled_write
+
+
+@pytest.mark.parametrize(
+    "world_size, attention_dp, restarts",
+    [(2, False, False), (2, True, True), (1, False, True)],
+    ids=["tensor_parallel", "attention_dp", "single_rank"],
+)
+def test_worker_async_load_whose_read_lease_expired_is_a_lost_page(
+    store_config: Path,
+    fake_store: FakeStore,
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+    attention_dp: bool,
+    restarts: bool,
+) -> None:
+    """An expired read lease on a load thread has the same effect as a missing page.
+
+    A rank that holds whole pages can restart the request. A tensor-parallel
+    rank reports the failure at the poll. Neither case leaves a write in flight.
+    """
+    enable_async_load(store_config)
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: world_size)
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: world_size - 1)
+    with make_worker(fake_store, layout=make_layout(), enable_attention_dp=attention_dp) as worker:
+        assert worker._recover_failed_loads is restarts
+        block_hash = b"\x11" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        monkeypatch.setattr(
+            fake_store,
+            "batch_get_into_multi_buffers",
+            lambda keys, _addresses, _sizes: [LEASE_EXPIRED] * len(keys),
+        )
+        queue_async(worker, RequestTransfers(4, [PageTransfer(block_hash, 0, 1)]))
+        wait_async_idle(worker)
+        worker.start_load_kv(None)
+        if restarts:
+            assert worker.get_finished([], [4]) == ([], [4])
+            assert worker.take_failed_async_load_requests() == {4}
+        else:
+            with pytest.raises(RuntimeError, match="cannot restart the request alone"):
+                worker.get_finished([], [4])
+        assert worker._load_error is None
+        assert not worker._unsettled_write
+
+
 @pytest.mark.parametrize(
     "async_load, disable_overlap_scheduler, warned",
     [(True, False, True), (True, True, False), (False, False, False)],
@@ -1209,6 +1276,25 @@ def test_worker_poll_raises_a_load_error_kept_after_its_first_check(store_config
         with pytest.raises(RuntimeError, match="background load failed"):
             worker.get_finished([], [5])
         assert worker.take_failed_async_load_requests() == set()
+
+
+@pytest.mark.parametrize("attention_dp", [False, True], ids=["tensor_parallel", "attention_dp"])
+def test_worker_raises_a_background_error_where_no_peer_is_left_waiting(
+    store_config: Path, fake_store: FakeStore, monkeypatch: pytest.MonkeyPatch, attention_dp: bool
+) -> None:
+    """Only attention DP shares batch-start failures. Both layouts share poll failures."""
+    enable_async_load(store_config)
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 1)
+    with make_worker(fake_store, enable_attention_dp=attention_dp) as worker:
+        worker._stash_load_error(RuntimeError("load thread failed"))
+        if attention_dp:
+            with pytest.raises(RuntimeError, match="background load failed"):
+                worker.start_load_kv(None)
+        else:
+            worker.start_load_kv(None)
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [])
 
 
 def test_worker_failed_load_drops_that_requests_saves_from_the_pass(store_config, fake_store):
@@ -1671,6 +1757,20 @@ def test_worker_counts_a_single_block_hole(store_config, fake_store):
         assert stats.lookups == 0
 
 
+def test_worker_probe_lookup_leaves_the_hole_stats_alone(store_config, fake_store):
+    """`record_stats=False` answers the same prefix and records nothing."""
+    set_pool_setting(store_config, stats_interval=60)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        hashes = [bytes([index]) * 16 for index in range(3)]
+        # Stored, missing, stored: a hole the statistics would count.
+        _store_blocks(fake_store, worker, hashes, [0, 2])
+        assert worker.count_prefix_hit(hashes, record_stats=False) == 1
+        assert worker._hole_stats.lookups == 0
+        assert worker._hole_stats.holes == 0
+        assert worker.count_prefix_hit(hashes) == 1
+        assert (worker._hole_stats.lookups, worker._hole_stats.holes) == (1, 1)
+
+
 def test_worker_hole_stats_ignore_a_clean_prefix(store_config, fake_store):
     set_pool_setting(store_config, stats_interval=60)
     with make_worker(fake_store, layout=make_layout()) as worker:
@@ -2085,6 +2185,22 @@ def _untranslated_max_concurrency():
     config = Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft", max_concurrency=4)
     object.__setattr__(config, "draft_len_schedule", None)
     return config
+
+
+@pytest.mark.parametrize(
+    "role, async_load, expected",
+    [
+        ("both", True, True),
+        ("producer", True, False),
+        ("both", False, False),
+    ],
+)
+def test_scheduler_loads_async_follows_async_load_and_role(
+    store_config, role, async_load, expected
+):
+    set_pool_setting(store_config, role=role, async_load=async_load)
+    scheduler = make_scheduler(store_config)
+    assert scheduler.loads_async is expected
 
 
 def test_mooncake_declares_speculative_prefill_support():
@@ -3392,13 +3508,16 @@ class FakeWorker:
     def __init__(self, hit_blocks=0):
         self.hit_blocks = hit_blocks
         self.queries = []
+        #: The `record_stats` of each query, in order.
+        self.recorded = []
         #: Chain mode off, as on a worker without mooncake_store.host_tier_chain.
         self._chain = None
         #: What the last `wait_for_save` queued; see `submit_saves`.
         self.submitted = set()
 
-    def count_prefix_hit(self, block_hashes):
+    def count_prefix_hit(self, block_hashes, *, record_stats=True):
         self.queries.append(list(block_hashes))
+        self.recorded.append(record_stats)
         return min(self.hit_blocks, len(block_hashes))
 
     def take_submitted_saves(self):
@@ -4565,6 +4684,78 @@ def test_scheduler_recomputes_after_failed_load_despite_persistent_store_hit(
     assert scheduler.get_num_new_matched_tokens(healthy, 0) == (2 * TOKENS_PER_BLOCK, async_load)
 
 
+# ---- prefix probe ----
+
+
+@pytest.mark.parametrize("local", [0, TOKENS_PER_BLOCK])
+def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config, local):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    probed = make_scheduler(store_config, hit_blocks=3)
+    looked_up = make_scheduler(store_config, hit_blocks=3)
+    offered, _ = looked_up.get_num_new_matched_tokens(make_request(1, tokens), local)
+    assert probed.probe_num_matched_tokens(make_request(1, tokens), local) == offered > 0
+    assert probed._worker.queries == looked_up._worker.queries
+    # The probe leaves the hit statistics alone; the lookup counts its hit.
+    assert set(probed._worker.recorded) == {False}
+    assert set(looked_up._worker.recorded) == {True}
+    assert probed._requests == {}
+
+
+def test_probe_leaves_an_offered_lookup_alone(store_config):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=3)
+    request = make_request(1, tokens)
+    offered, _ = scheduler.get_num_new_matched_tokens(request, 0)
+    assert offered == 3 * TOKENS_PER_BLOCK
+    state = scheduler._requests[1]
+    before = (state.load_first_block, state.load_blocks, state.load_async)
+    # The store now holds less; a probe reports that without replacing the offer.
+    scheduler._worker.hit_blocks = 2
+    assert scheduler.probe_num_matched_tokens(request, 0) == 2 * TOKENS_PER_BLOCK
+    assert (state.load_first_block, state.load_blocks, state.load_async) == before
+    assert scheduler._worker.recorded == [True, False]
+    assert scheduler._probe_chains == {}
+
+
+@pytest.mark.parametrize("refusal", ["load_failed", "producer"])
+def test_probe_offers_nothing_where_the_lookup_would_not(store_config, refusal):
+    if refusal == "producer":
+        set_pool_setting(store_config, role="producer")
+    scheduler = make_scheduler(store_config, hit_blocks=3)
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    if refusal == "load_failed":
+        request.py_connector_load_failed = True
+    assert scheduler.probe_num_matched_tokens(request, 0) == 0
+    assert scheduler._worker.queries == []
+
+
+@pytest.mark.parametrize("forget", ["request_finished", "request_reset"])
+def test_lookup_reuses_the_probe_chain_until_the_request_ends(store_config, forget):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    request = make_request(1, tokens)
+    scheduler.probe_num_matched_tokens(request, 0)
+    chain = scheduler._probe_chains[1]
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 2 * TOKENS_PER_BLOCK
+    assert scheduler._requests[1].chain is chain and scheduler._probe_chains == {}
+
+    other = make_request(2, tokens)
+    scheduler.probe_num_matched_tokens(other, 0)
+    if forget == "request_finished":
+        scheduler.request_finished(other, [])
+    else:
+        scheduler.request_reset(other)
+    assert scheduler._probe_chains == {}
+
+
+def test_probe_chain_cache_is_bounded(store_config, monkeypatch):
+    monkeypatch.setattr(scheduler_module, "PROBE_CHAIN_CACHE_SIZE", 2)
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    for request_id in (1, 2, 3):
+        scheduler.probe_num_matched_tokens(make_request(request_id, list(range(20))), 0)
+    assert list(scheduler._probe_chains) == [2, 3]
+
+
 # ---- cold-page codec ----
 
 
@@ -4907,12 +5098,15 @@ def test_codec_save_writes_every_page_when_the_probe_answers_short(
     assert fake_store.put_calls[0][0] == expected
 
 
-def test_codec_is_closed_when_the_worker_shuts_down(store_config, fake_store):
-    """The cache manager frees its pools next; no save may start an encode over them."""
+def test_codec_is_closed_when_the_worker_shuts_down(
+    store_config: Path, fake_store: FakeStore
+) -> None:
+    """A successful shutdown closes the codec and releases both staging arenas."""
     codec = FakeCodec({0: 24})
-    with make_worker(fake_store, layout=codec_layout(codec)):
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
         pass
     assert codec.closed
+    assert worker._load_arena is None and worker._save_arena is None
 
 
 def test_codec_is_closed_when_a_worker_without_a_save_thread_shuts_down(store_config, fake_store):
@@ -4996,41 +5190,44 @@ def test_encoded_staging_arena_closes_buffer_when_store_registration_fails(monke
     "close_result", [-1, RuntimeError("close failed")], ids=["nonzero", "raises"]
 )
 def test_shutdown_retains_staging_arenas_when_store_close_fails(
-    store_config, fake_store, monkeypatch, close_result
-):
-    """Staging arenas stay mapped if `store.close()` fails so the fabric cannot hit freed memory."""
-    codec = FakeCodec({0: 24})
-    freed = []
+    store_config: Path,
+    fake_store: FakeStore,
+    monkeypatch: pytest.MonkeyPatch,
+    close_result: int | RuntimeError,
+) -> None:
+    """A second shutdown must keep both arenas even if a second close would return zero."""
+    load_arena, save_arena = Mock(), Mock()
+    arenas = Mock(side_effect=[load_arena, save_arena])
+    monkeypatch.setattr(worker_module, "EncodedStagingArena", arenas)
+    close = Mock(side_effect=[close_result, 0])
+    monkeypatch.setattr(fake_store, "close", close)
+    worker = MooncakeStoreConnectorWorker(make_llm_args())
+    worker.register_kv_cache_layout(codec_layout(FakeCodec({0: 24})))
 
-    def close_store():
-        if isinstance(close_result, BaseException):
-            raise close_result
-        return close_result
+    for _ in range(2):
+        with pytest.raises(KvCacheConnectorShutdownIncomplete, match=r"store\.close\(\) failed"):
+            worker.shutdown()
+        assert worker._store is fake_store
+        assert worker._load_arena is load_arena
+        assert worker._save_arena is save_arena
+        load_arena.free_after_store_closed.assert_not_called()
+        save_arena.free_after_store_closed.assert_not_called()
+    close.assert_called_once_with()
 
-    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
-        for arena in (worker._load_arena, worker._save_arena):
-            orig_free = arena.free_after_store_closed
-            monkeypatch.setattr(
-                arena,
-                "free_after_store_closed",
-                lambda orig=orig_free: (freed.append(True), orig())[1],
-            )
-        monkeypatch.setattr(fake_store, "close", close_store)
-        worker.shutdown()
-        assert freed == []
-        assert worker._store is fake_store
-        assert worker._load_arena is not None and worker._save_arena is not None
-        # Repeated shutdown (for example from __del__) keeps the arenas until close succeeds.
-        worker.shutdown()
-        assert freed == []
-        assert worker._store is fake_store
-        assert worker._load_arena is not None and worker._save_arena is not None
-        # Once close succeeds, shutdown releases both arenas cleanly.
-        monkeypatch.setattr(fake_store, "close", lambda: 0)
-        worker.shutdown()
-        assert len(freed) == 2
-        assert worker._store is None
-        assert worker._load_arena is None and worker._save_arena is None
+
+def test_failed_registration_names_a_store_that_did_not_close(
+    store_config: Path, fake_store: FakeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report a failed close during registration cleanup and preserve the original exception."""
+    worker = MooncakeStoreConnectorWorker(make_llm_args())
+    registration_error = RuntimeError("registration failed")
+    monkeypatch.setattr(worker, "_register_layout", Mock(side_effect=registration_error))
+    monkeypatch.setattr(fake_store, "close", lambda: -1)
+    with pytest.raises(
+        KvCacheConnectorShutdownIncomplete, match=r"store\.close\(\) failed"
+    ) as raised:
+        worker.register_kv_cache_layout(make_layout())
+    assert raised.value.__context__ is registration_error
 
 
 @pytest.mark.parametrize(

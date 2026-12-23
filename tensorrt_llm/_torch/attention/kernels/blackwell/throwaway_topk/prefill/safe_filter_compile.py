@@ -16,7 +16,7 @@
 import functools,torch,cutlass,cutlass.cute as cute
 from ..api import DTYPES
 @functools.cache
-def compile_filter(qkv,k,cap,dtype,sms,signature,safe,epi=8,full_q_blocks=False,heads=64,small_head_large_kv=False,dense_candidates=False,qsa_weights=0,qsa_unit_scale=False,offsets32=False,glm_kv_parts=1,glm_mid_kv=False,dsv4=False,aligned_k=False,glm_integer_period=0,dsv32_short=False,glm_short_tile=False,glm_dual_kv=False,glm_prepare_sf=False,packed_store_enabled=False,glm_mx_tiny=False,q8192_flash_epi=False,q8192_glm_dual_kv=False,q8192_pair_queries=False, pdl=False, native_bf16=False, native_fp16=False, shared_kv_queries=False, shared_fp8_queries=False):
+def compile_filter(qkv,k,cap,dtype,sms,signature,safe,epi=8,full_q_blocks=False,heads=64,small_head_large_kv=False,dense_candidates=False,qsa_weights=0,qsa_unit_scale=False,offsets32=False,glm_kv_parts=1,glm_mid_kv=False,dsv4=False,aligned_k=False,glm_integer_period=0,dsv32_short=False,glm_short_tile=False,glm_dual_kv=False,glm_prepare_sf=False,packed_store_enabled=False,glm_mx_tiny=False,q8192_flash_epi=False,q8192_glm_dual_kv=False,q8192_pair_queries=False, pdl=False, native_bf16=False, native_fp16=False, shared_kv_queries=False, shared_fp8_queries=False, csa2_reduction=False):
  block_fp8 = qkv == 'mxfp8'
  if block_fp8:qkv = 'mxfp4'
  if native_bf16 and native_fp16:raise ValueError('native modes are mutually exclusive')
@@ -97,4 +97,5 @@ def compile_filter(qkv,k,cap,dtype,sms,signature,safe,epi=8,full_q_blocks=False,
   if i in(len(signature)-7,len(signature)-2):t=cute.runtime.make_fake_tensor(DTYPES[d],dims,stride=((shape[1] if heads in (4,32) and i==len(signature)-2 else cute.sym_int64()),1),assumed_align=16)
   else:t=cute.runtime.make_fake_compact_tensor(DTYPES[d],dims,stride_order=order,assumed_align=16)
   tensors.append(t)
+ if csa2_reduction:attrs["csa2_reduction"]=True
  return cute.compile(GEMM(**attrs),*tensors,cutlass.Int32(1),cutlass.Int32(1),cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),options='--enable-tvm-ffi'+(' --ptxas-options=--maxrregcount=96' if qkv=='fp8' and heads!=32 and not (native_bf16 or native_fp16) else ''))

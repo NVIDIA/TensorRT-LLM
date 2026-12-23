@@ -11,8 +11,8 @@ import torch
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     CudaGraphConfig,
-    DecodingBaseConfig,
     PrefillCudaGraphBackend,
+    SpeculativeConfig,
 )
 
 from ..interface import RunnerConfig
@@ -29,7 +29,7 @@ class DecoderRunnerConfig(RunnerConfig):
     enable_attention_dp: bool
     disable_overlap_scheduler: bool
     is_spec_decode: bool
-    spec_config: DecodingBaseConfig | None
+    spec_config: SpeculativeConfig | None
     max_draft_len: int
     max_total_draft_tokens: int
     max_draft_loop_tokens: int

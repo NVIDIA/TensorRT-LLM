@@ -2219,3 +2219,8 @@ class PersistentDenseGemmKernel:
             max_active_clusters,
             stream,
         )
+
+
+PersistentDenseGemmKernel.kernel.set_name_prefix(
+    PersistentDenseGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

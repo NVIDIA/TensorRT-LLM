@@ -625,6 +625,7 @@ The existing subtree exemptions also remain:
 - `tests/integration/test_lists/dev/` — developer-side artifacts, no L0
   consumer.
 - `tests/integration/defs/.test_durations` — pytest-split timing cache.
+- `tests/integration/defs/test_durations/` — per-cluster timing files.
 - `tests/integration/defs/agg_unit_mem_df.csv` — worker parallelism metadata.
 - `tests/microbenchmarks/` — benchmarking scripts, no L0 stage.
 - `jenkins/scripts/cbts/` — selection infrastructure.

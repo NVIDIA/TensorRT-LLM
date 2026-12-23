@@ -1071,8 +1071,10 @@ def test_pp_eplb_registers_only_local_moe_layers(monkeypatch: pytest.MonkeyPatch
     for pp_rank, expected_prefixes in ((0, ["l0_"]), (1, ["l2_", "l3_"])):
         registered: list[tuple[tuple[int, ...], int]] = []
 
-        def _fake_register(slots, topk, repeat_count=1, *, aux_stream=None, _reg=registered):
-            del repeat_count, aux_stream
+        def _fake_register(
+            slots, topk, repeat_count=1, *, view=None, aux_stream=None, _reg=registered
+        ):
+            del repeat_count, view, aux_stream
             _reg.append((slots.global_assignments, topk))
             return SimpleNamespace(slots=slots, _order=None, online=False)
 
@@ -1107,7 +1109,7 @@ def test_pp_non_last_forward_returns_empty_dict_and_validates_spec(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Non-last PP stage skips dummy LMHead logits allocation and validates spec_metadata symmetrically."""
-    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayers
+    from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayers
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
 
     super_calls = 0
