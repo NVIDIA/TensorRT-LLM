@@ -2069,14 +2069,92 @@ class TestLTX2TwoStageLoRAHelpers:
         )
         merged_ref = weakref.ref(cache._entries[0].merged_weight)
 
-        # cleanup() restores original bindings and releases merged weight tensors.
-        with patch.object(ltx2_two_stages.LTX2Pipeline, "cleanup", lambda self: None):
+        # cleanup() must run superclass cleanup (releasing CUDA graphs) BEFORE clearing the cache.
+        super_cleanup_calls = 0
+
+        def _spy_super_cleanup(self_pipe):
+            nonlocal super_cleanup_calls
+            super_cleanup_calls += 1
+            active_cache = self_pipe._distilled_lora_weight_cache
+            assert active_cache is not None and len(active_cache._entries) == 1
+            assert torch.allclose(
+                self_pipe.transformer.weight, original_weight + delta.to(torch.bfloat16)
+            )
+
+        with patch.object(ltx2_two_stages.LTX2Pipeline, "cleanup", _spy_super_cleanup):
             pipeline.cleanup()
         del cache
         gc.collect()
+        assert super_cleanup_calls == 1
         assert pipeline._distilled_lora_weight_cache is None
         assert torch.equal(pipeline.transformer.weight, original_weight)
         assert merged_ref() is None
+
+        # OOM during multi-variant dispatcher build clears partial entries, preserves originals
+        # and deltas, and re-raises; non-dispatcher OOM falls back cleanly to deltas.
+        m1, m2 = TinyModule(), TinyModule()
+        orig_m1 = m1.weight.detach().clone()
+        orig_m2 = m2.weight.detach().clone()
+        built_refs: list[weakref.ref] = []
+        orig_build = ltx2_two_stages._PersistentLoRAWeightCache.build
+        build_calls = [0]
+
+        def _oom_on_second(model, deltas_arg):
+            build_calls[0] += 1
+            if build_calls[0] == 1:
+                built = orig_build(model, deltas_arg)
+                built_refs.append(weakref.ref(built._entries[0].merged_weight))
+                return built
+            raise torch.cuda.OutOfMemoryError("injected OOM on second variant")
+
+        pipe_disp = object.__new__(ltx2_two_stages.LTX2TwoStagesPipeline)
+        torch.nn.Module.__init__(pipe_disp)
+        pipe_disp.pipeline_config = SimpleNamespace(cuda_graph=SimpleNamespace(enable=False))
+        pipe_disp.model_config = pipe_disp.pipeline_config
+        pipe_disp.transformer = m1
+        pipe_disp._transformer_quant_dispatchers = {"transformer": SimpleNamespace()}
+        pipe_disp.transformer_quant_models = lambda name: [("v1", m1), ("v2", m2)]
+        fut_disp = Future()
+        fut_disp.set_result({"weight": delta})
+        with patch.object(
+            ltx2_two_stages._PersistentLoRAWeightCache,
+            "build",
+            staticmethod(_oom_on_second),
+        ):
+            with pytest.raises(torch.cuda.OutOfMemoryError, match="second variant"):
+                ltx2_two_stages.LTX2TwoStagesPipeline._load_two_stage_components(
+                    pipe_disp, torch.device("cpu"), torch.bfloat16, "", "lora", fut_disp
+                )
+        gc.collect()
+        assert built_refs and built_refs[0]() is None
+        assert torch.equal(m1.weight, orig_m1) and torch.equal(m2.weight, orig_m2)
+        assert "weight" in pipe_disp._distilled_lora_deltas
+
+        # Non-dispatcher fallback: OOM disables persistent cache and retains CPU deltas.
+        m3 = TinyModule()
+        pipe_fb = object.__new__(ltx2_two_stages.LTX2TwoStagesPipeline)
+        torch.nn.Module.__init__(pipe_fb)
+        pipe_fb.pipeline_config = SimpleNamespace(cuda_graph=SimpleNamespace(enable=False))
+        pipe_fb.model_config = pipe_fb.pipeline_config
+        pipe_fb.transformer = m3
+        pipe_fb._transformer_quant_dispatchers = {}
+        fut_fb = Future()
+        fut_fb.set_result({"weight": delta})
+        with (
+            patch.object(
+                ltx2_two_stages._PersistentLoRAWeightCache,
+                "build",
+                staticmethod(
+                    lambda m, d: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("oom"))
+                ),
+            ),
+            patch.object(torch.cuda, "empty_cache", lambda: None),
+        ):
+            ltx2_two_stages.LTX2TwoStagesPipeline._load_two_stage_components(
+                pipe_fb, torch.device("cpu"), torch.bfloat16, "", "lora", fut_fb
+            )
+        assert pipe_fb._distilled_lora_weight_cache is None
+        assert "weight" in pipe_fb._distilled_lora_deltas
 
     @pytest.mark.cpu_only
     def test_dequantize_fp4_weight_chunked_matches_reference_without_int64_index(self, monkeypatch):
