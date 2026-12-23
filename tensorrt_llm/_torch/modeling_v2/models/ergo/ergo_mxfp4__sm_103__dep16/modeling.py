@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Ergo DEP16 generation and verification on four GB300 trays."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from tensorrt_llm._torch.model_config import ModelConfig
+
+from ..core import (
+    ErgoModel,
+    PagedModel,
+    PlainDecodeTarget,
+    PlainPrefillTarget,
+    StagedDecoder,
+    StagedDecodeTarget,
+)
+from ..core import StagedPrefillTarget as PrefillTarget
+from ..kernels.paged_verify_launch import QUERY_ROWS
+
+if TYPE_CHECKING:
+    from ..kernels.collective_residual_plan import CollectiveResidualPlan
+
+
+class DecodeTarget(StagedDecodeTarget):
+    """Overlap the shared expert with a uniform captured generation batch."""
+
+    overlap = True
+    _verify_rows = range(QUERY_ROWS, 12 * QUERY_ROWS + 1, QUERY_ROWS)
+
+    def _overlap_shared(
+        self,
+        num_tokens: int,
+        dp_sizes: list[int] | None,
+        captured: bool,
+        collective: CollectiveResidualPlan | None,
+    ) -> bool:
+        return captured and dp_sizes is None and num_tokens in self._verify_rows
+
+
+class ModelingV2ErgoDep16(ErgoModel):
+    """Aggregate DEP16 keeps native attention for both types of step."""
+
+    step_targets = (PlainPrefillTarget, PlainDecodeTarget)
+
+
+class ModelingV2ErgoPagedAttentionDP(PagedModel):
+    """Use compact prefill scratch for generation and allow larger direct requests."""
+
+    step_targets = (PrefillTarget, DecodeTarget)
+
+    @classmethod
+    def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:
+        return StagedDecoder(
+            model_config, step_targets=cls.step_targets, mixed_global=True, generation_only=True
+        )

@@ -4,14 +4,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ...kernels.paged_verify_launch import QUERY_ROWS
 from ..moe.ergo_mxfp4_experts import combine_routes, ergo_mxfp4_experts
 from ..residual.ergo_gated_residual import (
     ergo_feed_forward_join,
@@ -33,14 +32,27 @@ class ExpertShard(NamedTuple):
     norm: torch.Tensor
 
 
-def _operand(t, shape, dtype, device, alignment=16):
+def _operand(
+    t: torch.Tensor,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    alignment: int = 16,
+) -> None:
     assert t.device == device and t.shape == shape and t.dtype == dtype
     assert t.is_contiguous() and t.data_ptr() % alignment == 0
 
 
-def _join_operands(plan, residual, norm, branch, residual_coeff, next_weight):
+def _join_operands(
+    plan: CollectiveResidualPlan,
+    residual: torch.Tensor,
+    norm: torch.Tensor,
+    branch: torch.Tensor,
+    residual_coeff: torch.Tensor,
+    next_weight: torch.Tensor,
+) -> None:
     t, h = residual.shape
-    dev = plan.debug.device
+    dev = plan.device
     assert dev.type == "cuda" and h == 8192 and 0 < t <= plan.max_tokens
     _operand(residual, (t, h), torch.float32, dev)
     for w in (norm, branch, residual_coeff, next_weight):
@@ -65,35 +77,44 @@ class ErgoCollectiveJoin(OpWrapper):
     def __call__(
         self,
         plan: CollectiveResidualPlan,
-        partial,
-        residual,
-        norm,
-        branch,
-        residual_coeff,
-        next_weight,
+        partial: torch.Tensor,
+        residual: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
         *,
-        quant=False,
-    ):
+        quant: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         return plan.attn(partial, residual, norm, branch, residual_coeff, next_weight, quant=quant)
 
     def is_valid(
-        self, plan, partial, residual, norm, branch, residual_coeff, next_weight, *, quant=False
-    ):
+        self,
+        plan: CollectiveResidualPlan,
+        partial: torch.Tensor,
+        residual: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        *,
+        quant: bool = False,
+    ) -> None:
         _join_operands(plan, residual, norm, branch, residual_coeff, next_weight)
         _operand(partial, residual.shape, torch.bfloat16, residual.device)
 
     def reference(
         self,
-        plan,
-        partials_by_rank,
-        residual,
-        norm,
-        branch,
-        residual_coeff,
-        next_weight,
+        plan: CollectiveResidualPlan,
+        partials_by_rank: Sequence[torch.Tensor],
+        residual: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
         *,
-        quant=False,
-    ):
+        quant: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         """The collective reference takes all partials in TP rank order."""
         assert len(partials_by_rank) == plan.ranks
         total = ergo_mnnvl_sum.reference(partials_by_rank)
@@ -128,24 +149,23 @@ class ErgoCollectiveExperts(OpWrapper):
         self,
         plan: CollectiveResidualPlan,
         experts: DecodeExpertPlan,
-        xq,
-        ids,
-        weights,
+        xq: tuple[torch.Tensor, torch.Tensor],
+        ids: torch.Tensor,
+        weights: torch.Tensor,
         shard: ExpertShard,
-        shared,
-        shared_norm,
-        residual,
-        norm,
-        branch,
-        residual_coeff,
-        next_weight,
+        shared: torch.Tensor,
+        shared_norm: torch.Tensor,
+        residual: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
-    ):
+    ) -> tuple[torch.Tensor, ...]:
         tokens, hidden = residual.shape
-        counters = plan.routed_counters if tokens == QUERY_ROWS else None
-        rows, permutation = experts.routed_rows(*xq, ids, *shard[:4], plan.local_offset, counters)
+        rows, permutation = experts.routed_rows(*xq, ids, *shard[:4], plan.local_offset)
         if tokens <= plan.fold_limit:
             routed = None
             fold = (rows, permutation, ids, weights, shard.norm)
@@ -183,23 +203,23 @@ class ErgoCollectiveExperts(OpWrapper):
 
     def is_valid(
         self,
-        plan,
-        experts,
-        xq,
-        ids,
-        weights,
-        shard,
-        shared,
-        shared_norm,
-        residual,
-        norm,
-        branch,
-        residual_coeff,
-        next_weight,
+        plan: CollectiveResidualPlan,
+        experts: DecodeExpertPlan,
+        xq: tuple[torch.Tensor, torch.Tensor],
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        shard: ExpertShard,
+        shared: torch.Tensor,
+        shared_norm: torch.Tensor,
+        residual: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
-    ):
+    ) -> None:
         _join_operands(plan, residual, norm, branch, residual_coeff, next_weight)
         t, h = residual.shape
         dev = residual.device
@@ -225,23 +245,23 @@ class ErgoCollectiveExperts(OpWrapper):
 
     def reference(
         self,
-        plan,
-        experts,
-        xq,
-        ids,
-        weights,
-        shard,
-        shared,
-        shared_norm,
-        residual,
-        norm,
-        branch,
-        residual_coeff,
-        next_weight,
+        plan: CollectiveResidualPlan,
+        experts: DecodeExpertPlan,
+        xq: tuple[torch.Tensor, torch.Tensor],
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        shard: ExpertShard,
+        shared: torch.Tensor,
+        shared_norm: torch.Tensor,
+        residual: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
-    ):
+    ) -> tuple[torch.Tensor, ...]:
         """Use each rank's checkpoint-layout weights; gather its two BF16 partials before summing."""
         import torch.distributed as dist
 

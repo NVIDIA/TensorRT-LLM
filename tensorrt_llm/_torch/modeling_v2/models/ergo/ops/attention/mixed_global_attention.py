@@ -52,14 +52,15 @@ class MixedGlobalAttention:
         device: torch.device,
         *,
         scratch_pages: int,
+        enable_pdl: bool,
         max_batch: int = MAX_UNITS // 2,
     ) -> MixedGlobalAttention:
         """Prepare both read paths before cache sizing."""
         context = ContextReadPlan.prepare(device)
-        generation = GenerationReadPlan.prepare(context)
+        generation = GenerationReadPlan.prepare(context, enable_pdl=enable_pdl)
         return cls(
             context,
-            ScratchContextReader.prepare(device, scratch_pages),
+            ScratchContextReader.prepare(device, scratch_pages, enable_pdl=enable_pdl),
             torch.cuda.get_device_properties(device).multi_processor_count,
             generation.bind,
             max_batch=max_batch,
@@ -130,7 +131,14 @@ class MixedGlobalAttention:
         gen = self.bind_generation_read(width, live[nc:]) if ng else None
         heads = HEADS * self.kv_heads
 
-        def attend(qkv, out, pages, table, metadata, rows_per_generation):
+        def attend(
+            qkv: torch.Tensor,
+            out: torch.Tensor,
+            pages: torch.Tensor,
+            table: torch.Tensor,
+            metadata: MixedAttentionMetadata,
+            rows_per_generation: int,
+        ) -> torch.Tensor:
             if (
                 metadata is not md
                 or rows_per_generation != width
@@ -171,7 +179,7 @@ class MixedGlobalAttention:
 
 
 def prepare_worker_paths(
-    device: torch.device, *, kv_heads: int, scratch_pages: int, max_batch: int
+    device: torch.device, *, kv_heads: int, scratch_pages: int, max_batch: int, enable_pdl: bool
 ) -> GlobalAttentionPaths:
     """Bind both warmup and serving phases before sizing a TP4 or TP8 worker's cache."""
     from ...cache_layout import GlobalAttentionPaths
@@ -180,11 +188,11 @@ def prepare_worker_paths(
         raise ValueError("Unsupported paged global attention worker geometry")
     if kv_heads == 2:
         mixed = MixedGlobalAttention.prepare(
-            device, scratch_pages=scratch_pages, max_batch=max_batch
+            device, scratch_pages=scratch_pages, max_batch=max_batch, enable_pdl=enable_pdl
         )
         return GlobalAttentionPaths(mixed.bind, mixed.bind)
 
-    verify = VerifyPlan.prepare(device, max_batch)
+    verify = VerifyPlan.prepare(device, max_batch, enable_pdl=enable_pdl)
     generation = GlobalVerifyStep(verify)
 
     def bind_suffix(width: int, lengths: torch.Tensor) -> GenerationRead:
@@ -198,7 +206,7 @@ def prepare_worker_paths(
 
     mixed = MixedGlobalAttention(
         None,
-        ScratchContextReader.prepare(device, scratch_pages, kv_heads=1),
+        ScratchContextReader.prepare(device, scratch_pages, kv_heads=1, enable_pdl=enable_pdl),
         torch.cuda.get_device_properties(device).multi_processor_count,
         bind_suffix,
         kv_heads=1,

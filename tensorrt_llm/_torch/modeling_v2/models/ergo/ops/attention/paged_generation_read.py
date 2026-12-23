@@ -35,7 +35,7 @@ class GenerationReadPlan:
     counters: torch.Tensor
 
     @classmethod
-    def prepare(cls, context: ContextReadPlan) -> GenerationReadPlan:
+    def prepare(cls, context: ContextReadPlan, *, enable_pdl: bool) -> GenerationReadPlan:
         from cuda.bindings import driver
 
         partials, counters = context.partials, context.counters
@@ -60,8 +60,10 @@ class GenerationReadPlan:
                     "Insufficient FP32 partials or arrival counters for a TP4 generation batch"
                 )
             stream = driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
-            single = paged_tp4.compile_read(1, ctas, stream, pdl=True)
-            verify = paged_tp4.compile_read(QUERY_ROWS, ctas, stream, pdl=True, compensate_pv=True)
+            single = paged_tp4.compile_read(1, ctas, stream, pdl=enable_pdl)
+            verify = paged_tp4.compile_read(
+                QUERY_ROWS, ctas, stream, pdl=enable_pdl, compensate_pv=True
+            )
             return cls(single, verify, partials, counters)
 
     def bind(self, width: int, lengths: torch.Tensor) -> Callable:
@@ -75,7 +77,9 @@ class GenerationReadPlan:
         ):
             raise ValueError("No TP4 FP32-partial tactic for these generation requests")
 
-        def read(q, out, pages, table):
+        def read(
+            q: torch.Tensor, out: torch.Tensor, pages: torch.Tensor, table: torch.Tensor
+        ) -> None:
             paged_generation_read(self, width, q, out, pages, table, lengths)
 
         return read

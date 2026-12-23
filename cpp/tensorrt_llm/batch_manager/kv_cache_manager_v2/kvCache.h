@@ -288,6 +288,7 @@ public:
     // Priority callback: (blockOrdinal, lifeCycleId) → Priority.
     using PriorityCb = std::function<Priority(BlockOrdinal, LifeCycleId)>;
 
+    //! Select the constructor for an empty cache that cannot publish reusable blocks.
     struct ScratchTag
     {
     };

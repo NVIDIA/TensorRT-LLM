@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16-query attention for global target layers; K/V alone use unit-scale E4M3 storage."""
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from weakref import WeakKeyDictionary
 
 import torch
@@ -28,17 +31,24 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.quantization import QuantMode
 
-from ..kernels.paged_verify import PagedVerifyPlan
-from ..ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
-from ..ops.attention.ergo_paged_prefill import ergo_paged_prefill
-from ..ops.attention.ergo_paged_verify import ergo_paged_verify
-from ..ops.attention.ergo_ragged_prefill import RaggedOffsets, RaggedWorkspace, ergo_ragged_prefill
-from ..ops.attention.ergo_split_context import (
+from .context_plan import HEAD_SHARE_MIN_ROWS, Limits, plan_context, shared_head_owners
+from .kernels.paged_verify import PagedVerifyPlan
+from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
+from .ops.attention.ergo_paged_prefill import ergo_paged_prefill
+from .ops.attention.ergo_paged_verify import ergo_paged_verify
+from .ops.attention.ergo_ragged_prefill import RaggedOffsets, RaggedWorkspace, ergo_ragged_prefill
+from .ops.attention.ergo_split_context import (
     ContextWorkspace,
     SplitContextBatch,
     ergo_split_context,
 )
-from .context_plan import HEAD_SHARE_MIN_ROWS, Limits, plan_context, shared_head_owners
+
+if TYPE_CHECKING:
+    from mpi4py import MPI
+
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.mapping import Mapping
 
 
 class _CopySite(device_copy.CopySiteEnum):
@@ -95,7 +105,7 @@ def _prepare_context(
     words = plan.table_words
     counts = []
 
-    def vector(values):
+    def vector(values: Sequence[int]) -> slice:
         nonlocal words
         t = slice(words, words + len(values))
         words = t.stop
@@ -215,7 +225,7 @@ class _HeadExchange:
     """Share staged global pages across the eight attention ranks of a prefill worker."""
 
     @classmethod
-    def build(cls, mapping, limits: Limits, device) -> "_HeadExchange | None":
+    def build(cls, mapping: Mapping, limits: Limits, device: torch.device) -> _HeadExchange | None:
         if mpi_disabled():
             return None
         comm = _get_mnnvl_workspace_comm(mapping)
@@ -243,7 +253,9 @@ class _HeadExchange:
             ) from failure
         return exchange
 
-    def __init__(self, comm, mapping, limits: Limits, device):
+    def __init__(
+        self, comm: MPI.Comm, mapping: Mapping, limits: Limits, device: torch.device
+    ) -> None:
         self.comm = comm
         self.rank = mapping.tp_rank
         self.group = list(range(8))
@@ -340,12 +352,22 @@ class PageStep:
     lengths: torch.Tensor
     context: Context
     shared: tuple[_HeadWork, ...] = ()
+    scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
-class GlobalAttention:
+class PagedGlobalAttention:
     exchange: _HeadExchange | None = None
 
-    def __init__(self, config, layers, device, kv_heads: int, *, share_heads: bool = False):
+    def __init__(
+        self,
+        config: ModelConfig,
+        layers: Iterable[int],
+        device: torch.device,
+        kv_heads: int,
+        *,
+        share_heads: bool = False,
+        generation_only: bool = False,
+    ) -> None:
         self.kv_heads = kv_heads
         self.query_heads = config.pretrained_config.num_attention_heads // (
             1 if config.mapping.enable_attention_dp else config.mapping.attn_tp_size
@@ -356,6 +378,11 @@ class GlobalAttention:
         max_seq = config.max_seq_len
         if not max_seq or not config.max_batch_size:
             raise ValueError("global FP8 KV requires resolved sequence and batch limits")
+        self._max_sequence = max_seq
+        # Generation workers stage context for profiling and short health probes.
+        # Keep space for one query budget instead of the entire decode history.
+        if generation_only:
+            max_seq = min(max_seq, config.max_num_tokens)
         pages = (max_seq + 31) // 32
         self.limits = Limits(
             self.query_heads,
@@ -365,7 +392,9 @@ class GlobalAttention:
             config.max_batch_size,
             config.max_num_tokens,
         )
-        self.ordinals = torch.arange(pages, dtype=torch.int32, device="cpu")
+        self.ordinals = torch.arange(
+            (self._max_sequence + 31) // 32, dtype=torch.int32, device="cpu"
+        )
         if share_heads and kv_heads == 8:
             self.exchange = _HeadExchange.build(config.mapping, self.limits, device)
         if self.exchange is None:
@@ -400,7 +429,7 @@ class GlobalAttention:
         self.decode_context = Context(empty, empty[:0], empty[:0], 0, 0, ())
         self._bindings: WeakKeyDictionary = WeakKeyDictionary()
 
-    def bind(self, manager, tables):
+    def bind(self, manager: KVCacheManagerV2, tables: torch.Tensor) -> dict[int, _Pool]:
         """Bind the native view for this manager, not a former sizing allocation or a captured table."""
         if not isinstance(manager, KVCacheManagerV2):
             raise TypeError("global FP8 KV needs a native unified V2 manager")
@@ -451,11 +480,12 @@ class GlobalAttention:
         self._bindings[manager] = pools
         return pools
 
-    def prepare(self, md):
+    def prepare(self, md: TrtllmAttentionMetadata) -> PageStep:
         tables = md.kv_cache_block_offsets
         manager = md.kv_cache_manager
         pools = self.bind(manager, tables)
         ctx = self.decode_context
+        scratch = None
         q, kv = [], []
         if md.num_contexts:
             n = md.num_contexts
@@ -463,7 +493,16 @@ class GlobalAttention:
             kv = md.kv_lens_runtime[:n].tolist()
             if sum(q) != md.num_ctx_tokens:
                 raise ValueError("live context lengths do not cover the packed query rows")
-            ctx = _prepare_context(self.limits, q, kv, self.key.device, self.ordinals)
+            limits = self.limits
+            # A direct request to a generation worker can have a cached prefix.
+            # Give its larger staging buffers the lifetime of this step.
+            longest = max(kv)
+            if limits.max_sequence < longest <= self._max_sequence:
+                pages = (longest + 31) // 32
+                limits = replace(limits, max_sequence=longest, scratch_pages=pages)
+                key = self.key.new_empty((pages, *self.key.shape[1:]))
+                scratch = (key, torch.empty_like(key))
+            ctx = _prepare_context(limits, q, kv, self.key.device, self.ordinals)
         shared = ()
         # Use the same group-wide bound even on ranks with no context rows.
         # The causal work per key cannot exceed the number of local queries.
@@ -473,7 +512,9 @@ class GlobalAttention:
             and max(md.all_rank_num_tokens) > HEAD_SHARE_MIN_ROWS
         ):
             shared = self.exchange.plan(q, kv, self.ordinals)
-        return PageStep(manager, pools, tables, md.kv_lens_cuda_runtime[: md.num_seqs], ctx, shared)
+        return PageStep(
+            manager, pools, tables, md.kv_lens_cuda_runtime[: md.num_seqs], ctx, shared, scratch
+        )
 
     def attend(
         self,
@@ -518,14 +559,15 @@ class GlobalAttention:
         exchange = self.exchange
         owns = exchange is not None and any(w.rank == exchange.rank for w in step.shared)
         for group in ctx.groups:
+            key, value = step.scratch or (self.key, self.value)
             ergo_stage_kv(
                 pages,
                 table,
                 group.requests,
                 group.pages,
                 group.first,
-                self.key,
-                self.value,
+                key,
+                value,
                 max_pages=group.max_pages,
                 compact=group.compact,
             )
@@ -538,13 +580,13 @@ class GlobalAttention:
                 for run in group.ragged:
                     ergo_ragged_prefill(
                         q[run.rows],
-                        self.key.view(-1, 1, 128)[run.keys],
-                        self.value.view(-1, 1, 128)[run.keys],
+                        key.view(-1, 1, 128)[run.keys],
+                        value.view(-1, 1, 128)[run.keys],
                         run.offsets,
                         self.ragged_workspace,
                         o[run.rows],
                     )
-            _attend_paged(group.calls, q, self.key, self.value, o, self.workspace, self.counter)
+            _attend_paged(group.calls, q, key, value, o, self.workspace, self.counter)
         if exchange is not None and step.shared:
             exchange.run(
                 step.shared, owns, q[: ctx.rows], o[: ctx.rows], self.workspace, self.counter

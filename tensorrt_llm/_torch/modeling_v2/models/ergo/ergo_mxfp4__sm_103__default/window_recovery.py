@@ -110,6 +110,10 @@ class WindowGeometry:
         start = latest // page * page
         if not 0 < start < h or (common is not None and start - common < saving):
             return Selection(common)
+        first = max(0, start - self.window + 1) // page
+        end = target_floor // page
+        # A long chunk can cover the entire missing prefix. No reader indexes
+        # the scratch ring outside [first, end), even across multiple chunks.
         size = (chunk + page - 1) // page + (self.window - 1 + page - 1) // page + 3
         return Selection(
             common,
@@ -118,9 +122,9 @@ class WindowGeometry:
                 h,
                 h if retain else draft_floor,
                 retain,
-                max(0, start - self.window + 1) // page,
-                target_floor // page,
-                size,
+                first,
+                end,
+                min(size, max(1, end - first)),
             ),
         )
 

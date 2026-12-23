@@ -36,7 +36,7 @@ from typing import NamedTuple
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import weights as w
+from tensorrt_llm._torch.modeling_v2.models.ergo import weights as w
 from tensorrt_llm._torch.modeling_v2.models.ergo.routing import _LAYOUTS
 from tensorrt_llm.mapping import Mapping
 

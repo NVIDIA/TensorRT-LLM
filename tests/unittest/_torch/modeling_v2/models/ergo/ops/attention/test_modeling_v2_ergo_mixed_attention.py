@@ -17,6 +17,7 @@
 import pytest
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify_launch import VerifyPlan
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention import context_scratch as scratch
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.mixed_kv_append import (
@@ -45,16 +46,22 @@ from _validating import certifying  # noqa: E402,F401
 
 
 @pytest.fixture(scope="module")
-def device():
+def device() -> torch.device:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("Ergo mixed attention requires SM103")
     return torch.device("cuda", torch.cuda.current_device())
 
 
 @pytest.fixture(scope="module")
-def plans(device):
+def plans(
+    device: torch.device,
+) -> tuple[ContextReadPlan, dict[int, VerifyPlan | GenerationReadPlan]]:
     context = ContextReadPlan.prepare(device)
-    return context, {1: VerifyPlan.prepare(device, 3), 2: GenerationReadPlan.prepare(context)}
+    pdl = get_env_enable_pdl()
+    return context, {
+        1: VerifyPlan.prepare(device, 3, enable_pdl=pdl),
+        2: GenerationReadPlan.prepare(context, enable_pdl=pdl),
+    }
 
 
 def _paged_inputs(cell, device, rows, heads, lengths):
@@ -105,7 +112,9 @@ def test_bf16_context_read(cell, device, certifying):  # noqa: F811
         start += n
     (group,) = scratch.plan_groups(tuple(rows), frozenset(), 4, 152, kv_heads=heads)
     (call,) = scratch.PreparedScratchGroup.prepare(group, device).calls
-    buffers = scratch.ScratchContextReader.prepare(device, 4, kv_heads=heads)
+    buffers = scratch.ScratchContextReader.prepare(
+        device, 4, kv_heads=heads, enable_pdl=get_env_enable_pdl()
+    )
     rng = torch.Generator().manual_seed(789)
     for dst in (buffers.keys, buffers.values):
         dst.copy_(torch.randn(dst.shape, generator=rng).to(torch.float8_e4m3fn).bfloat16())

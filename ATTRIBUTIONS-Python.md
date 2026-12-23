@@ -64676,7 +64676,7 @@ SOFTWARE.
   - `Homepage`: https://github.com/vllm-project/MSA
 
 
-## vLLM (MiniMax-M3 and Kimi K3 sources)
+## vLLM (MiniMax-M3, Kimi K3 and Ergo sources)
 
 Source files with NVIDIA modifications, in
 `tensorrt_llm/_torch/modeling_v2/models/minimax_m3/`, derived from
@@ -64698,6 +64698,15 @@ Copyright contributors to the vLLM project. Each file and the upstream file it d
 For Kimi K3, `tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_common/ull/tensor_views.py`
 is derived from `vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/primitives.py` at vLLM commit
 `3f1bcfd82bb2e93fcd364fc7a5491718453a77e2`. Copyright contributors to the vLLM project. Modified by NVIDIA.
+
+For Ergo, NVIDIA adapted the tcgen05 helpers in
+`tensorrt_llm/_torch/modeling_v2/models/ergo/kernels/paged_attention_ptx.py` and
+`tensorrt_llm/_torch/modeling_v2/models/ergo/kernels/small_projection_ptx.py`
+from `vllm/cute_utils/_tcgen05.py` in https://github.com/vllm-project/vllm at commit `bded28aa`.
+The E4M3 conversion in `paged_attention_ptx.py` also derives from
+`vllm/models/muse_spark/nvidia/specialized_decode/cutedsl/common/primitives.py` in vLLM.
+Copyright contributors to the vLLM project. Copyright (c) 2026 by FlashInfer team.
+FlashInfer NOTICE: "FlashInfer / Copyright 2025-2026 NVIDIA / Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)".
 
 ### Licenses
 License: `Apache License 2.0`

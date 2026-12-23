@@ -21,6 +21,7 @@ from tensorrt_llm._torch.distributed.ops import (
 )
 from tensorrt_llm.mapping import Mapping
 
+from ..comm_timeout import CommTimeout
 from .collective_residual import (
     CTAS,
     HIDDEN,
@@ -30,12 +31,13 @@ from .collective_residual import (
     THREADS,
     ErgoCollectiveResidualKernel,
 )
-from .routed_experts import SUPPORTED_N_TILES, max_tiles_for
 
 MAX_JOIN_TOKENS = 36
 _FOLD_LIMIT = 27
 _ONE_SHOT_MESSAGE_ROWS = 9
 _VB = THREADS * 16
+_TIMEOUT = CommTimeout("ErgoCollectiveResidual", 30)
+_Fold = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 @dataclass(frozen=True)
@@ -98,10 +100,9 @@ class CollectiveResidualPlan:
     control_bytes: int
     # Owning references keep mappings and device pointer tables alive as long as captured graphs use them.
     storage: tuple
-    debug: torch.Tensor
-    routed_counters: torch.Tensor | None
+    device: torch.device
     addresses: ReadOnlyMapping[tuple[int, bool], _Addresses]
-    launchers: ReadOnlyMapping[tuple[int, bool, bool, bool, bool], Callable]
+    launchers: ReadOnlyMapping[tuple[int, bool, bool, bool], Callable]
 
     @classmethod
     def build(
@@ -111,9 +112,8 @@ class CollectiveResidualPlan:
         offset: int,
         local_experts: int,
         *,
-        check_sums: bool = False,
         enable_pdl: bool = False,
-        comm=None,
+        comm: object | None = None,
     ) -> "CollectiveResidualPlan":
         if comm is None:
             comm = _get_mnnvl_workspace_comm(mapping)
@@ -151,12 +151,6 @@ class CollectiveResidualPlan:
             with torch.inference_mode():
                 local.fill_(-0.0)
                 ctl = torch.zeros(control // 4, device=dev, dtype=torch.int32)
-                debug = torch.zeros(8, device=dev, dtype=torch.int32)
-                routed_counters = None
-                if replicas and ranks == 16:
-                    # The smallest tile bounds the scratch for every ordered use of this plan.
-                    tiles = max_tiles_for(MAX_JOIN_TOKENS, local_experts, min(SUPPORTED_N_TILES))
-                    routed_counters = torch.zeros((2, tiles), device=dev, dtype=torch.int32)
                 addresses = {
                     (a.kind, a.two_shot): _Addresses(
                         local.data_ptr() + a.offset,
@@ -170,9 +164,11 @@ class CollectiveResidualPlan:
                     for a in arenas
                 }
             torch.cuda.synchronize(dev)
+            _TIMEOUT.register()
             launchers = {}
             stream = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
-            signature = [Int64(1 << 20)] * 23 + [
+            signature = [Int64(1 << 20)] * 21 + [
+                Int64(_TIMEOUT.timeout_ns),
                 Int32(rank),
                 Int32(1),
                 Int32(HIDDEN),
@@ -185,24 +181,20 @@ class CollectiveResidualPlan:
                 else:
                     modes = ((True, False), (False, False)) if a.two_shot else ((True, False),)
                 for fold, quant in modes:
-                    for sums in (False, True) if check_sums else (False,):
-                        kernel = ErgoCollectiveResidualKernel(
-                            a.kind,
-                            a.two_shot,
-                            fold,
-                            quant,
-                            float(eps),
-                            a.region,
-                            a.scatter,
-                            offset,
-                            local_experts,
-                            ranks,
-                            sum_out=sums,
-                            enable_pdl=enable_pdl,
-                        )
-                        launchers[a.kind, a.two_shot, fold, quant, sums] = cute.compile(
-                            kernel, *signature
-                        )
+                    kernel = ErgoCollectiveResidualKernel(
+                        a.kind,
+                        a.two_shot,
+                        fold,
+                        quant,
+                        float(eps),
+                        a.region,
+                        a.scatter,
+                        offset,
+                        local_experts,
+                        ranks,
+                        enable_pdl=enable_pdl,
+                    )
+                    launchers[a.kind, a.two_shot, fold, quant] = cute.compile(kernel, *signature)
         except (
             Exception
         ) as exc:  # All ranks must make the same decision before entering the first exchange.
@@ -220,8 +212,7 @@ class CollectiveResidualPlan:
             data,
             control,
             (handle, local, multicast, peers, ctl),
-            debug,
-            routed_counters,
+            dev,
             MappingProxyType(addresses),
             MappingProxyType(launchers),
         )
@@ -233,16 +224,15 @@ class CollectiveResidualPlan:
 
     def attn(
         self,
-        partial,
-        residual,
-        norm,
-        branch,
-        residual_coeff,
-        next_weight,
+        partial: torch.Tensor,
+        residual: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
         *,
-        quant=False,
-        sum_out=None,
-    ):
+        quant: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         return self._launch(
             KIND_ATTN,
             partial,
@@ -255,23 +245,21 @@ class CollectiveResidualPlan:
             None,
             None,
             quant,
-            sum_out,
         )
 
     def moe(
         self,
-        routed,
-        shared,
-        shared_norm,
-        residual,
-        norm,
-        branch,
-        residual_coeff,
-        next_weight,
+        routed: torch.Tensor | None,
+        shared: torch.Tensor,
+        shared_norm: torch.Tensor,
+        residual: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
         *,
-        fold=None,
-        sum_out=None,
-    ):
+        fold: _Fold | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         if (fold is None) != (routed is not None) or (fold is not None) != (
             0 < residual.shape[0] <= _FOLD_LIMIT
         ):
@@ -290,30 +278,28 @@ class CollectiveResidualPlan:
             shared_norm,
             fold,
             False,
-            sum_out,
         )
 
     def _launch(
         self,
-        kind,
-        x,
-        shared,
-        res,
-        norm,
-        branch,
-        residual_coeff,
-        next_weight,
-        shared_norm,
-        fold,
-        quant,
-        sums,
-    ):
+        kind: int,
+        x: torch.Tensor | None,
+        shared: torch.Tensor | None,
+        res: torch.Tensor,
+        norm: torch.Tensor,
+        branch: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        shared_norm: torch.Tensor | None,
+        fold: _Fold | None,
+        quant: bool,
+    ) -> tuple[torch.Tensor, ...]:
         tokens = res.shape[0]
         two = self._route(kind, tokens)
         arena = self.addresses[kind, two]
         if tokens > arena.max_tokens:
             raise ValueError("join exceeds its selected multicast arena")
-        fn = self.launchers[kind, two, fold is not None, quant, sums is not None]
+        fn = self.launchers[kind, two, fold is not None, quant]
         out = torch.empty_like(res)
         nxt = torch.empty((tokens, HIDDEN), device=res.device, dtype=torch.bfloat16)
         data = torch.empty_like(nxt, dtype=torch.float8_e4m3fn) if quant else None
@@ -323,9 +309,8 @@ class CollectiveResidualPlan:
             else None
         )
         rows, indices, ids, weights, expert_norm = fold if fold is not None else (None,) * 5
-        dummy = self.debug.data_ptr()
         args = tuple(
-            Int64(t.data_ptr() if t is not None else dummy)
+            Int64(t.data_ptr() if t is not None else 0)
             for t in (
                 x,
                 shared,
@@ -352,12 +337,13 @@ class CollectiveResidualPlan:
             Int64(arena.multicast),
             Int64(arena.control),
             Int64(arena.peer_table.data_ptr()),
-            Int64(dummy),
-            Int64(sums.data_ptr() if sums is not None else dummy),
+            Int64(_TIMEOUT.timeout_ns),
             Int32(self.rank),
             Int32(0 if rows is None else rows.shape[0]),
             Int32(HIDDEN if rows is None else rows.stride(0)),
             Int32(tokens * CTAS),
             cuda.CUstream(torch.cuda.current_stream(res.device).cuda_stream),
         )
-        return (out, nxt, data, scales) if quant else (out, nxt)
+        if data is not None and scales is not None:
+            return out, nxt, data, scales
+        return out, nxt

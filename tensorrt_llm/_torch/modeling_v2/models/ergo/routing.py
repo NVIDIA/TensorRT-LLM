@@ -1,11 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Where an ErgoForCausalLM config lands. Read this file and you know.
+"""Select an Ergo ModelCore by deployment layout and cache policy.
 
-``route`` is one forward-reading decision: the facts that fix which code runs,
-compared against the deployments the ModelCores below were written for. When none
-fits it raises ``NoTarget`` stating the requirements the deployment does not meet. Ergo
-has no built-in model, so a deployment no ModelCore takes does not load.
+The loader validates a deployment before importing its implementation.
+Ergo has no built-in fallback. A refusal states which requirements the deployment misses.
 """
 
 from __future__ import annotations
@@ -15,30 +13,31 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 
-from tensorrt_llm._utils import get_hf_rope_theta
+from tensorrt_llm._utils import get_hf_rope_theta, normalize_disagg_role
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
 from .placement import placement_refusal
 
-# The GPUs the default ModelCore serves: sm_103 (GB300 and B300).
+# GB300 and B300.
 _SMS = frozenset({(10, 3)})
 
-# The layouts the default ModelCore admits, under attention TP and under attention DP, as
-# (world_size, nodes, attention_dp, moe_tp, moe_ep). An expert's output is normalized on its
-# own before the routes are summed, so an expert cannot be split over an MoE TP group: only
-# moe_tp == 1 is implemented.
+# (world_size, nodes, attention_dp, moe_tp, moe_ep). Each rank normalizes
+# complete expert outputs before the route sum, so MoE TP must be one.
+_Layout = tuple[int, int, bool, int, int]
+_TEP4 = (4, 1, False, 1, 4)
+_TEP8 = (8, 2, False, 1, 8)
+_DEP8 = (8, 2, True, 1, 8)
+_DEP16 = (16, 4, True, 1, 16)
 _LAYOUTS = frozenset(
     {
-        # Four ranks of one node, a GB300 tray or four GPUs of a B300 node: attention TP 4,
-        # the experts split over EP 4.
-        (4, 1, False, 1, 4),
-        (8, 2, False, 1, 8),  # two trays of one NVLink domain: attention TP 8, EP 8
-        (4, 1, True, 1, 4),  # four ranks of one node, attention DP: a rank its own requests, EP 4
-        (8, 2, True, 1, 8),  # two trays, attention DP, EP 8
-        (16, 4, True, 1, 16),  # four trays, attention DP, EP 16
-        (8, 1, False, 1, 8),  # one eight-GPU B300 node: attention TP 8, EP 8
-        (8, 1, True, 1, 8),  # one B300 node, attention DP, EP 8
+        _TEP4,
+        _TEP8,
+        _DEP8,
+        _DEP16,
+        (4, 1, True, 1, 4),
+        (8, 1, False, 1, 8),  # One B300 node uses the default ModelCore.
+        (8, 1, True, 1, 8),
     }
 )
 
@@ -54,7 +53,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
 
-def _rope_is_unscaled(rope, theta: float) -> bool:
+def _rope_is_unscaled(rope: object, theta: float) -> bool:
     """Whether a `rope_scaling` or `rope_parameters` value rotates as `theta` alone does.
 
     It does with the default type, a factor of 1 and no other base. The settings it holds for
@@ -83,35 +82,53 @@ def _expert_quant_method(pretrained_config: PretrainedConfig) -> str | None:
     return getattr(quant, "quant_method", None)
 
 
-def _cache_policy() -> tuple[str, bool]:
+def _worker_env(args: TorchLlmArgs, name: str) -> str | None:
+    """Read worker overrides before the launcher's environment."""
+    value = (args.env_overrides or {}).get(name)
+    return os.environ.get(name) if value is None else str(value)
+
+
+def _cache_policy(args: TorchLlmArgs) -> tuple[str, bool]:
     """Read the per-global-layer storage and window recovery requests at model selection."""
     # Default to the engine KV format. Select fp8 only for workers that store global KV in E4M3.
     # Retire this switch when the loader can select storage per attention layer.
-    dtype = os.environ.get("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE", "").strip().lower()
+    dtype = (_worker_env(args, "TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE") or "").strip().lower()
     # Recovery defaults to off. Enable it on context workers that rebuild missing KV windows.
     # Retire this switch when cache policy selects recovery for each worker.
-    warmup = os.environ.get("TRTLLM_KV_SWA_WARMUP", "0")
+    recover = _worker_env(args, "TRTLLM_ERGO_WINDOW_RECOVERY") or "0"
     if dtype not in ("", "auto", "fp8"):
         raise NoTarget("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE must be unset, auto or fp8")
-    if warmup not in ("", "0", "1"):
-        raise NoTarget("TRTLLM_KV_SWA_WARMUP must be unset, 0 or 1")
-    if warmup == "1" and dtype != "fp8":
+    if recover not in ("0", "1"):
+        raise NoTarget("TRTLLM_ERGO_WINDOW_RECOVERY must be unset, 0 or 1")
+    if recover == "1" and dtype != "fp8":
         raise NoTarget("Ergo window recovery requires global-only E4M3 KV")
-    return dtype, warmup == "1"
+    return dtype, recover == "1"
 
 
 def _validate_paged_worker(
-    config: ModelConfig, args: TorchLlmArgs, nodes: int, recover: bool
+    config: ModelConfig, args: TorchLlmArgs, layout: _Layout, recover: bool, raw_role: str | None
 ) -> None:
     from .kernels.paged_verify_launch import HEAD_DIM, HEADS, MAX_UNITS, PAGE, QUERY_ROWS
 
     mapping, spec, cache = config.mapping, config.spec_config, args.kv_cache_config
     transport = args.cache_transceiver_config
+    if transport is None:
+        raise NoTarget("Paged Ergo requires disaggregated Python NIXL in cache_transceiver_config")
+    # The first routing pass precedes model defaults. A finite timeout and
+    # NIXL let the loader resolve the automatic runtime to Python.
+    backend, _ = transport._resolve_default_backend()
     if (
-        transport is None
-        or transport.backend != "NIXL"
-        or transport.transceiver_runtime != "PYTHON"
-        or args.attn_backend != "TRTLLM"
+        backend != "NIXL"
+        or transport.transceiver_runtime not in ("PYTHON", "auto")
+        or transport.kv_transfer_timeout_ms is None
+    ):
+        raise NoTarget(
+            "Paged Ergo requires disaggregated Python NIXL with a finite KV timeout, "
+            f"got backend={backend!r}, transceiver_runtime={transport.transceiver_runtime!r}, "
+            f"kv_transfer_timeout_ms={transport.kv_transfer_timeout_ms}"
+        )
+    if (
+        args.attn_backend != "TRTLLM"
         or args.kv_cache_compression_config is not None
         or cache.use_kv_cache_manager_v2 is False
         or cache.tokens_per_block != PAGE
@@ -120,7 +137,7 @@ def _validate_paged_worker(
         or config.sparse_attention_config is not None
     ):
         raise NoTarget(
-            "Paged Ergo requires disaggregated Python NIXL, TRTLLM attention and "
+            "Paged Ergo requires TRTLLM attention and "
             "native 32-token V2 pages without compression, sparse attention or expert replicas"
         )
     if (
@@ -147,15 +164,19 @@ def _validate_paged_worker(
         raise NoTarget("Paged Ergo requires 64 query heads, 8 KV heads and head dimension 128")
 
     # The launcher supplies the worker role. TP width alone also describes aggregated deployments.
-    role = os.environ.get("TRTLLM_DISAGG_ROLE")
+    role = normalize_disagg_role(raw_role)
+    if role is None:
+        raise NoTarget(
+            f"Paged Ergo requires TRTLLM_DISAGG_ROLE=context or generation, got {raw_role!r}"
+        )
     graph = args.prefill_cuda_graph_backend.value
-    prefill = role == "context" and (mapping.world_size, nodes, graph) == (4, 1, "breakable")
-    decode = role == "generation" and (mapping.world_size, nodes, graph) == (8, 2, "disabled")
+    prefill = role == "context" and layout == _TEP4 and graph == "breakable"
+    decode = role == "generation" and layout == _TEP8 and graph == "disabled"
     if mapping.enable_attention_dp:
         # Each DP rank holds all heads. Only the prefill worker may admit mixed
         # context requests. Neither worker captures a breakable prefill graph.
-        context_dp = role == "context" and (mapping.world_size, nodes) == (8, 2)
-        generation_dp = role == "generation" and (mapping.world_size, nodes) == (16, 4)
+        context_dp = role == "context" and layout == _DEP8
+        generation_dp = role == "generation" and layout == _DEP16
         if (
             graph != "disabled"
             or not (context_dp or generation_dp)
@@ -205,7 +226,7 @@ def _validate_paged_worker(
 
     # The native V2 manager needs the target and standalone drafter in the same cache.
     shared = "TRTLLM_DISAGG_SHARED_DRAFT_KV"
-    if (args.env_overrides or {}).get(shared, os.environ.get(shared)) not in ("1", "auto"):
+    if _worker_env(args, shared) not in ("1", "auto"):
         raise NoTarget(f"Paged Ergo requires {shared}=1 or auto")
 
 
@@ -363,11 +384,10 @@ def route(
     checkpoint = pretrained_config.to_dict()
     mapping = model_config.mapping
     spec_config = model_config.spec_config
-    worker_storage, recover = _cache_policy()
+    worker_storage, recover = _cache_policy(llm_args)
     # A worker must validate both its role and its transport even if one is missing.
-    worker = (
-        bool(os.environ.get("TRTLLM_DISAGG_ROLE")) or llm_args.cache_transceiver_config is not None
-    )
+    raw_role = _worker_env(llm_args, "TRTLLM_DISAGG_ROLE")
+    worker = bool(raw_role) or llm_args.cache_transceiver_config is not None
     paged = worker_storage == "fp8" and worker
     mixed_global = worker_storage == "fp8" and not worker
     if recover and not worker:
@@ -498,11 +518,7 @@ def route(
     breakable = (
         prefill_graph == "breakable"
         and dspark
-        and (
-            layout == (8, 2, False, 1, 8)
-            or (mixed_global and layout == (4, 1, False, 1, 4))
-            or tep16
-        )
+        and (layout == _TEP8 or (mixed_global and layout == _TEP4) or tep16)
     )
     every = checkpoint.get("global_attention_every_n_layers")
     window = checkpoint.get("local_attention_window")
@@ -545,31 +561,36 @@ def route(
             raise NoTarget(
                 "a unified global FP8 KV pool ratio needs explicit target windows and three lifecycle shares"
             )
-        if not (
-            bf16_kv
-            and breakable
-            and spec_config.max_draft_len == 8
-            and spec_config.attention_backend == "TRTLLM"
-            and spec_config.draft_len_schedule is None
-            and llm_args.attn_backend == "TRTLLM"
-            and llm_args.max_beam_width == 1
-            and llm_args.cache_transceiver_config is None
-            and llm_args.kv_cache_compression_config is None
-            and cache.use_kv_cache_manager_v2 is True
-            and cache.tokens_per_block == 32
-            and not cache.enable_swa_scratch_reuse
-            and cache.dtype == "auto"
-            and (
-                checkpoint.get("head_dim"),
-                checkpoint.get("num_attention_heads"),
-                checkpoint.get("num_key_value_heads"),
-            )
-            == (128, 64, 8)
-        ):
+        if not dspark or spec_config is None:
+            raise NoTarget(f"Ergo global FP8 KV requires standalone DSpark, got {speculation}")
+        if not breakable:
             raise NoTarget(
-                "Ergo global FP8 KV requires BF16 target/draft defaults, native 32-token V2 pages, "
-                "and TEP4, two-tray TEP8 or four-tray TEP16 with breakable prefill and eight-token TRTLLM DSpark"
+                "Ergo global FP8 KV requires breakable prefill at TP4, two-tray TP8 or four-tray TP16, "
+                f"got prefill_cuda_graph_backend={prefill_graph}, layout={layout}"
             )
+        if not bf16_kv:
+            raise NoTarget(
+                "Ergo global FP8 KV requires BF16 target and draft defaults, "
+                f"got torch_dtype={model_config.torch_dtype}, kv_cache_quant_algo={kv_cache_quant_algo}"
+            )
+        requirements = (
+            ("speculative_config.max_draft_len", spec_config.max_draft_len, 8),
+            ("speculative_config.attention_backend", spec_config.attention_backend, "TRTLLM"),
+            ("speculative_config.draft_len_schedule", spec_config.draft_len_schedule, None),
+            ("attn_backend", llm_args.attn_backend, "TRTLLM"),
+            ("max_beam_width", llm_args.max_beam_width, 1),
+            ("kv_cache_compression_config", llm_args.kv_cache_compression_config, None),
+            ("kv_cache_config.use_kv_cache_manager_v2", cache.use_kv_cache_manager_v2, True),
+            ("kv_cache_config.tokens_per_block", cache.tokens_per_block, 32),
+            ("kv_cache_config.enable_swa_scratch_reuse", cache.enable_swa_scratch_reuse, False),
+            ("kv_cache_config.dtype", cache.dtype, "auto"),
+            ("head_dim", head_dim, 128),
+            ("num_attention_heads", heads_q, 64),
+            ("num_key_value_heads", heads_kv, 8),
+        )
+        for field, actual, required in requirements:
+            if actual != required:
+                raise NoTarget(f"Ergo global FP8 KV requires {field}={required!r}, got {actual!r}")
 
     # Each requirement of the ModelCore, as what this deployment has and what it would need.
     unmet = [
@@ -723,36 +744,75 @@ def route(
     refusal = placement_refusal(model_config, llm_args, layout)
     if refusal is not None:
         unmet.append(refusal)
-    if not unmet:
+    if unmet:
+        raise NoTarget(
+            "Ergo with MXFP4 routed experts on sm_103 does not serve this deployment: "
+            + "; ".join(unmet)
+        )
+    if paged:
+        _validate_paged_worker(model_config, llm_args, layout, recover, raw_role)
+
+    if tep16:
+        from .ergo_mxfp4__sm_103__tep16.modeling import ModelingV2ErgoMixedGlobalKV as Tep16GlobalKV
+
+        return Tep16GlobalKV
+
+    if layout == _TEP8:
         if paged:
-            _validate_paged_worker(model_config, llm_args, nodes, recover)
-            if mapping.enable_attention_dp:
-                from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoPagedAttentionDP
+            from .ergo_mxfp4__sm_103__tep8.modeling import (
+                ModelingV2ErgoMxfp4Sm103Paged as Tep8Generation,
+            )
 
-                return ModelingV2ErgoPagedAttentionDP
-            if recover:
-                from .ergo_mxfp4__sm_103__default.modeling import (
-                    ModelingV2ErgoMxfp4Sm103PagedRecovery,
-                )
-
-                return ModelingV2ErgoMxfp4Sm103PagedRecovery
-            from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103Paged
-
-            return ModelingV2ErgoMxfp4Sm103Paged
+            return Tep8Generation
         if mixed_global:
-            from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMixedGlobalKV
+            from .ergo_mxfp4__sm_103__tep8.modeling import (
+                ModelingV2ErgoMixedGlobalKV as Tep8GlobalKV,
+            )
 
-            return ModelingV2ErgoMixedGlobalKV
+            return Tep8GlobalKV
         if breakable:
-            from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoBreakablePrefill
+            from .ergo_mxfp4__sm_103__tep8.modeling import ModelingV2ErgoBreakablePrefill
 
             return ModelingV2ErgoBreakablePrefill
+        from .ergo_mxfp4__sm_103__tep8.modeling import ModelingV2ErgoTep8
 
-        from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103Default
+        return ModelingV2ErgoTep8
 
-        return ModelingV2ErgoMxfp4Sm103Default
+    if layout == _DEP8:
+        if paged:
+            from .ergo_mxfp4__sm_103__dep8.modeling import (
+                ModelingV2ErgoPagedAttentionDP as Dep8Context,
+            )
 
-    raise NoTarget(
-        "the ergo ModelCore (Ergo with MXFP4 routed experts on sm_103) does not serve this "
-        "deployment: " + "; ".join(unmet)
-    )
+            return Dep8Context
+        from .ergo_mxfp4__sm_103__dep8.modeling import ModelingV2ErgoDep8
+
+        return ModelingV2ErgoDep8
+
+    if layout == _DEP16:
+        if paged:
+            from .ergo_mxfp4__sm_103__dep16.modeling import (
+                ModelingV2ErgoPagedAttentionDP as Dep16Generation,
+            )
+
+            return Dep16Generation
+        from .ergo_mxfp4__sm_103__dep16.modeling import ModelingV2ErgoDep16
+
+        return ModelingV2ErgoDep16
+
+    # Only the TP4 context worker can recover sliding windows.
+    if paged:
+        if recover:
+            from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103PagedRecovery
+
+            return ModelingV2ErgoMxfp4Sm103PagedRecovery
+        from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103Paged
+
+        return ModelingV2ErgoMxfp4Sm103Paged
+    if mixed_global:
+        from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMixedGlobalKV
+
+        return ModelingV2ErgoMixedGlobalKV
+    from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103Default
+
+    return ModelingV2ErgoMxfp4Sm103Default

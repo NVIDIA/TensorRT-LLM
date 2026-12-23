@@ -2,47 +2,33 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compiled SM103 paged attention launches for the two local KV heads of a TP4 rank."""
 
+from __future__ import annotations
+
 import math
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 
-from .paged_verify_launch import HEAD_DIM, PAGE
+from .paged_verify_launch import HEAD_DIM, HEADS, PAGE, compile_paged_read, paged_read_args
+
+if TYPE_CHECKING:
+    from cuda.bindings import driver
 
 KV_HEADS = 2
-GROUP = 8
+GROUP = HEADS
 MAX_QUERY = 16
 
 
-def compile_read(width, ctas, stream, *, pdl, compensate_pv=False):
-    import cutlass
-    import cutlass.cute as cute
-
-    from .paged_attention_kernel import PagedGlobalAttentionKernel
-
-    kernel = PagedGlobalAttentionKernel(width, KV_HEADS, ctas, pdl=pdl, compensate_pv=compensate_pv)
-    z, i = cutlass.Int64(0), cutlass.Int32
-    return cute.compile(
-        kernel,
-        z,
-        i(1280),
-        z,
-        i(1024),
-        z,
-        i(1 << 20),
-        z,
-        i(4096),
-        i(2048),
-        z,
-        i(1),
-        z,
-        z,
-        cutlass.Float32(0.1),
-        i(8),
-        stream,
+def compile_read(
+    width: int, ctas: int, stream: driver.CUstream, *, pdl: bool, compensate_pv: bool = False
+) -> Callable:
+    return compile_paged_read(
+        width, ctas, stream, kv_heads=KV_HEADS, pdl=pdl, compensate_pv=compensate_pv
     )
 
 
-def check_data_views(rows, q, out, pages):
+def check_data_views(rows: int, q: torch.Tensor, out: torch.Tensor, pages: torch.Tensor) -> None:
     expected = (rows, KV_HEADS * GROUP, HEAD_DIM)
     for t in (q, out):
         if (
@@ -67,25 +53,18 @@ def check_data_views(rows, q, out, pages):
         raise ValueError("Query, output and KV data must share a device")
 
 
-def launch_read(kernel, q, out, pages, table, lengths, partials, counters, stream):
-    import cutlass
-
-    i64, i32 = cutlass.Int64, cutlass.Int32
-    kernel(
-        i64(q.data_ptr()),
-        i32(q.stride(0)),
-        i64(out.data_ptr()),
-        i32(out.stride(0)),
-        i64(pages.data_ptr()),
-        i32(pages.size(0) * KV_HEADS * PAGE),
-        i64(table.data_ptr()),
-        i32(table.stride(0)),
-        i32(table.stride(1)),
-        i64(lengths.data_ptr()),
-        i32(lengths.numel()),
-        i64(partials.data_ptr()),
-        i64(counters.data_ptr()),
-        cutlass.Float32(HEAD_DIM**-0.5 * math.log2(math.e)),
-        i32(8),
-        stream,
+def launch_read(
+    kernel: Callable,
+    q: torch.Tensor,
+    out: torch.Tensor,
+    pages: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    partials: torch.Tensor,
+    counters: torch.Tensor,
+    stream: driver.CUstream,
+) -> None:
+    args = paged_read_args(
+        q, pages, out, table, lengths, partials, counters, HEAD_DIM**-0.5 * math.log2(math.e)
     )
+    kernel(*args, stream)

@@ -22,10 +22,13 @@ import torch
 import triton
 import triton.language as tl
 
-from . import logit_edits
+from tensorrt_llm._torch.speculative import logit_edits
 
 if TYPE_CHECKING:
-    from ..pyexecutor.sampler.penalties import PenaltyState
+    from tensorrt_llm._torch.pyexecutor.sampler.penalties import PenaltyState
+
+_ANY_TOKEN = tl.constexpr(logit_edits._ANY_TOKEN)
+_LIMIT = tl.constexpr(torch.finfo(torch.float32).max)
 
 
 @triton.jit
@@ -102,8 +105,8 @@ def _edit_rows(
         # Match occurrence_penalized_logits, including nonfinite input and overflow.
         repeated = tl.where(x < 0, x * p, x / p)
         y = tl.where(seen | seen_prompt, repeated, x) - tl.where(seen, delta, 0.0)
-        y = tl.maximum(y, -3.4028234663852886e38, propagate_nan=tl.PropagateNan.ALL)
-        y = tl.minimum(y, 3.4028234663852886e38, propagate_nan=tl.PropagateNan.ALL)
+        y = tl.maximum(y, -_LIMIT, propagate_nan=tl.PropagateNan.ALL)
+        y = tl.minimum(y, _LIMIT, propagate_nan=tl.PropagateNan.ALL)
         finite = (x == x) & (tl.abs(x) != float("inf"))
         tl.store(scores + tokens, tl.where(finite, y, x), valid)
 
@@ -121,9 +124,9 @@ def _edit_rows(
         rule = tl.load(
             prefixes + (slot * RULES + rules[:, None]) * TAIL + pos[None, :],
             pos[None, :] < TAIL,
-            -1,
+            _ANY_TOKEN,
         )
-        matches = (rule == -1) | (rule == history[None, :])
+        matches = (rule == _ANY_TOKEN) | (rule == history[None, :])
         hit = local & (tl.min(matches.to(tl.int32), 1) != 0)
         tl.debug_barrier()
         current = tl.load(scores + tokens, hit, 0.0)
@@ -171,7 +174,7 @@ def edit_single_request(
 
     capacity = penalty.dummy_row + 1
     rules = logit_edits.MAX_BAD_WORDS
-    tail = logit_edits.MAX_BAD_WORD_LEN - 1
+    tail = logit_edits._TAIL_LEN
     biases = logit_edits.MAX_BIAS_TOKENS
     if edits.dummy_row != penalty.dummy_row:
         return None
@@ -297,7 +300,7 @@ def commit_single_request(
     ):
         return False
     capacity = penalty.dummy_row + 1
-    tail = logit_edits.MAX_BAD_WORD_LEN - 1
+    tail = logit_edits._TAIL_LEN
     for buf, dtype, shape in (
         (accepted_tokens, torch.int32, (1, 9)),
         (num_accepted_tokens, torch.int32, (1,)),

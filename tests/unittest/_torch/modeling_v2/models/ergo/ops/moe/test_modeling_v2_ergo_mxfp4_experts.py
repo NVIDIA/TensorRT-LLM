@@ -3,11 +3,17 @@
 """GPU tests for the ergo_mxfp4_experts entry and its weight-layout helpers."""
 
 import zlib
+from collections.abc import Callable
+from dataclasses import replace
+from functools import cache
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.routed_experts import DecodeExpertPlan
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts import (
     dequantize_mxfp4,
     kernel_scales,
@@ -206,8 +212,24 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
     assert cos > MIN_COSINE, f"lowest per-token cosine {cos:.5f}"
 
 
+@pytest.fixture(scope="module")
+def expert_plans() -> Callable[[int], DecodeExpertPlan]:
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    @cache
+    def plan(local: int) -> DecodeExpertPlan:
+        return DecodeExpertPlan.build(device, local, enable_pdl=PDL)
+
+    return plan
+
+
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
-def test_certified_cells(cell, certifying, expert_weights) -> None:  # noqa: F811
+def test_certified_cells(
+    cell: Cell,
+    certifying: Callable[[OpWrapper], None],  # noqa: F811
+    expert_weights: Callable,
+    expert_plans: Callable[[int], DecodeExpertPlan],
+) -> None:
     """Each cell under inference mode, as the engine runs every forward.
 
     The pattern of `LOCAL_ROUTES` gives every cell of three tokens or more a token with no
@@ -219,9 +241,19 @@ def test_certified_cells(cell, certifying, expert_weights) -> None:  # noqa: F81
     call_args, ref_args = _args(
         spec, _seed(cell.why), expert_weights, rank=spec["rank"], append=spec["append"]
     )
+    plan = None
+    inputs = call_args[0]
+    if spec.get("fused"):
+        plan = expert_plans(spec["local"])
+    elif spec.get("prefill"):
+        plan = replace(expert_plans(spec["local"]), prefill=True)
+        inputs = mxfp8_quantize.reference(inputs, False)
+        ref_args[0] = inputs
     ref = op.reference(*ref_args)
     with torch.inference_mode():
-        out = op(*call_args)
+        out = op(inputs, *call_args[1:], decode_plan=plan)
+    if plan is not None:
+        assert not plan.counters.any()
     assert out.shape[0] == (2 * tokens if spec["append"] else tokens)
     if spec["append"]:
         # One message: the sums, and the shared expert's rows copied behind them bit for bit.

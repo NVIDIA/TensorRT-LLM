@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Ergo's MXFP4 routed experts on FlashInfer's trtllm-gen fused MoE (MXFP8 activations, ReLU2).
+"""Ergo's MXFP4 routed experts with MXFP8 activations and squared ReLU.
+
+A load-time plan runs both GEMMs in one cooperative CuTe kernel for up to 144 rows.
+Other batches use FlashInfer's trtllm-gen fused MoE.
 
 One rank's experts `[offset, offset + E)` over every token of the step. Per token and chosen
 expert `e` with weight `w`:
@@ -10,8 +13,8 @@ expert `e` with weight `w`:
     out += w * scale_e * y_e / rms(y_e)          (eps), fp32
 
 An expert's output is normalized on its own, with its own per-channel `scale`, before the
-routes are summed. The kernel is therefore called with `do_finalize=False`: it returns each
-route's `y_e` (`routed_rows`), and a second kernel normalizes and sums a token's routes: one
+routes are summed. Both paths return each route's `y_e` (`routed_rows`). FlashInfer uses
+`do_finalize=False` for this. A second kernel normalizes and sums a token's routes: one
 program a token reads its local routes' rows, so the per-route fp32 rows are never
 materialized. The result is this rank's partial sum; a collective over the EP group completes
 it. The sums are rounded to the dtype the collective carries, and the kernel can write another
@@ -376,6 +379,20 @@ class ErgoMxfp4Experts(OpWrapper):
                 intermediate=4096,
                 experts=256,
                 top_k=8,
+            ),
+        ),
+        Cell(
+            why="TP16 prefill with linear MXFP8 activations and a partial tile",
+            spec=dict(
+                tokens=257,
+                local=16,
+                rank=15,
+                append=True,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                top_k=8,
+                prefill=True,
             ),
         ),
         Cell(

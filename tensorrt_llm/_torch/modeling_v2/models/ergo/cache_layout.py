@@ -78,6 +78,6 @@ def global_e4m3_layer_specs(
     """Describe unsharded target layers; the drafter declares its storage separately."""
     if min(layers, global_every, window, kv_heads, q_heads, head_dim) <= 0 or global_every > layers:
         raise ValueError("Invalid attention geometry for a global KV cache")
-    global_kv = KVCacheLayerSpec(head_dim, kv_heads, q_heads, storage_dtype=torch.float8_e4m3fn)
+    global_kv = KVCacheLayerSpec(head_dim, kv_heads, q_heads)
     sliding_kv = KVCacheLayerSpec(head_dim, kv_heads, q_heads, attention_window=window)
     return tuple(global_kv if (i + 1) % global_every == 0 else sliding_kv for i in range(layers))

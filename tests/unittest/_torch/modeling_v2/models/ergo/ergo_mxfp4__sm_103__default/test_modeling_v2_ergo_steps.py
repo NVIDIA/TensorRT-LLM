@@ -25,7 +25,7 @@ import torch
 import tensorrt_llm._torch.speculative as speculative
 from tensorrt_llm._torch.configs import ErgoConfig
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import modeling
+from tensorrt_llm._torch.modeling_v2.models.ergo import core as modeling
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -67,9 +67,9 @@ def _model_config(layout: dict, rank: int = 0) -> ModelConfig:
     return ModelConfig(pretrained_config=_config(), mapping=Mapping(**dict(layout, rank=rank)))
 
 
-def _core(layout: dict, rank: int = 0) -> modeling.ErgoMxfp4DefaultModelingV2:
+def _core(layout: dict, rank: int = 0) -> modeling.ErgoDecoder:
     """The ModelCore of rank `rank` of `layout`, its weights declared and left unset."""
-    return modeling.ErgoMxfp4DefaultModelingV2(_model_config(layout, rank))
+    return modeling.ErgoDecoder(_model_config(layout, rank))
 
 
 # --- rows of a generation request
@@ -371,7 +371,7 @@ def _drafter_config_as_built(monkeypatch, **declared) -> tuple:
         epilogue=[],
         _enable_vocab_parallel_argmax=lambda *args: None,
     )
-    modeling.ModelingV2ErgoMxfp4Sm103Default._build_dspark(shell, _model_config(_TEP4), spec_config)
+    modeling.ErgoModel._build_dspark(shell, _model_config(_TEP4), spec_config)
     assert len(built) == 1, "the drafter is built once"
     return built[0]
 

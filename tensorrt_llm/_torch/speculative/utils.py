@@ -786,17 +786,22 @@ def update_spec_config_from_draft_model_config(spec_config,
     spec_config._num_draft_hidden_layers = num_layers
 
 
-def get_spec_worker(spec_config,
-                    model_config,
-                    mapping,
-                    use_separate_draft_kv_cache: bool = False,
-                    key_exchange=None,
-                    spec_decode_fast_paths: bool = False):
+def get_spec_worker(
+        spec_config,
+        model_config,
+        mapping,
+        use_separate_draft_kv_cache: bool = False,
+        key_exchange=None,
+        spec_decode_fast_paths: bool = False,
+        *,
+        standalone_dspark_worker_cls: Optional[type[DSparkWorker]] = None):
     """The one-engine worker of spec_config. key_exchange: the TP key
     exchange (ll_exchange.TPKeyExchange) the linear Eagle3 / MTP-Eagle
     worker samples vocabulary-sharded logits with, or None.
     spec_decode_fast_paths: the model takes the one-engine speculative fast
-    paths (SpecDecOneEngineForCausalLM.spec_decode_fast_paths)."""
+    paths (SpecDecOneEngineForCausalLM.spec_decode_fast_paths).
+    standalone_dspark_worker_cls: the target's worker for a standalone
+    DSpark checkpoint. Other worker selections are unchanged."""
     spec_dec_mode = spec_config.spec_dec_mode
     if spec_dec_mode.is_mtp_vanilla():
         return MTPWorker(spec_config,
@@ -846,7 +851,8 @@ def get_spec_worker(spec_config,
                                          use_separate_draft_kv_cache)
             return DSv4DSparkWorker(spec_config, mapping,
                                     use_separate_draft_kv_cache)
-        return DSparkWorker(spec_config, mapping, use_separate_draft_kv_cache)
+        worker_cls = standalone_dspark_worker_cls or DSparkWorker
+        return worker_cls(spec_config, mapping, use_separate_draft_kv_cache)
     if spec_dec_mode.is_sa():
         return SAWorker(spec_config, model_config, mapping)
     if spec_dec_mode.is_draft_target_one_model():

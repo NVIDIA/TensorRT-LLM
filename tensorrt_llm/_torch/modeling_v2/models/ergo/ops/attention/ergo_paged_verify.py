@@ -15,6 +15,13 @@ class ErgoPagedVerify(OpWrapper):
         Cell(why="attention DP with a padded sequence", spec=dict(batch=12, rows=9, kv_heads=8)),
         Cell(why="attention DP with one decode request", spec=dict(batch=1, rows=1, kv_heads=8)),
         Cell(why="one TP16 verify request", spec=dict(batch=1, rows=9, kv_heads=1, group=4)),
+        Cell(
+            why="single TP16 verify with padding, a short block, a merge and stage reuse",
+            # More than eight pages per CTA forces reuse of the two 128-token stages on 152 SMs.
+            spec=dict(
+                batch=1, rows=9, kv_heads=1, group=4, single_tep16=True, lengths=(0, 9, 300, 38913)
+            ),
+        ),
         Cell(why="padded TP16 decode", spec=dict(batch=3, rows=1, kv_heads=1, group=4)),
         Cell(
             why="one BF16 query distinguishable from its E4M3 rounding",

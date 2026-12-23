@@ -16,11 +16,17 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
 
 from .ergo_draft_book import _check
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
+    from tensorrt_llm._torch.speculative.dflash_attention import DFlashTrtllmGenOps
 
 
 @triton.jit
@@ -92,18 +98,18 @@ def _pool_supported(pool: torch.Tensor, device: torch.device) -> bool:
 
 
 def store(
-    draft_model,
-    projected,
-    positions,
-    accepted,
-    rows,
-    cols,
-    table,
-    pools,
-    tokens_per_request,
+    draft_model: DFlashForCausalLM,
+    projected: torch.Tensor,
+    positions: torch.Tensor,
+    accepted: torch.Tensor,
+    rows: torch.Tensor,
+    cols: torch.Tensor | None,
+    table: torch.Tensor,
+    pools: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    tokens_per_request: int,
     *,
-    capacity_counts=None,
-    max_col=None,
+    capacity_counts: torch.Tensor | None = None,
+    max_col: int | None = None,
 ) -> bool:
     """Apply the accepted-row mask and store five layers from a single nine-row projection."""
     dev = projected.device
@@ -167,7 +173,16 @@ def store(
     return True
 
 
-def block_store(keys, values, rows, positions, indices, indptr, cache, page_size: int) -> bool:
+def block_store(
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    rows: torch.Tensor,
+    positions: torch.Tensor,
+    indices: torch.Tensor,
+    indptr: torch.Tensor,
+    cache: torch.Tensor,
+    page_size: int,
+) -> bool:
     """Append an eight-token block directly from its strided K and V views."""
     dev = keys.device
     if (
@@ -216,3 +231,52 @@ def block_store(keys, values, rows, positions, indices, indptr, cache, page_size
         num_warps=1,
     )
     return True
+
+
+def decode_table(
+    ops: DFlashTrtllmGenOps,
+    query: torch.Tensor,
+    pools: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+) -> torch.Tensor:
+    """Expand this step's shared table once when all five native GQA layers use one layout."""
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+        _expand_shared_gqa_block_table,
+        _gqa_pool_layout,
+        trtllm_gen_batch_decode_with_kv_cache,
+    )
+    from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
+
+    if (
+        ops.batch_decode_with_kv_cache is not trtllm_gen_batch_decode_with_kv_cache
+        or query.shape != (8, 4, 128)
+        or query.dtype != torch.bfloat16
+        or not isinstance(pools, (list, tuple))
+        or len(pools) != 5
+        or table.ndim != 2
+        or table.shape[0] != 1
+        or not table.shape[1]
+        or lengths.shape != (1,)
+        or any(
+            t.device != query.device or t.dtype != torch.int32 or not t.is_contiguous()
+            for t in (table, lengths)
+        )
+    ):
+        return table
+    # Pool views may have different page counts and base pointers. The subpage strides must match.
+    layout = None
+    for pool in pools:
+        if pool.shape[1:] != (2, 1, 32, 128) or not pool.is_contiguous():
+            return table
+        try:
+            current = _gqa_pool_layout(query, pool)[1:]
+        except ValueError:
+            return table
+        if layout is not None and current != layout:
+            return table
+        layout = current
+    assert layout is not None
+    expanded = _expand_shared_gqa_block_table(table, layout[-2], layout[-1])
+    pdl_wait_barrier(expanded)
+    return expanded

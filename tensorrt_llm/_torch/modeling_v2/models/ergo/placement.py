@@ -11,6 +11,17 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 
+def replica_assignments(ranks: int) -> list[int]:
+    """Return the expert ids in global slot order for the fixed two-copy ring."""
+    local = 256 // ranks
+    return [
+        expert
+        for rank in range(ranks)
+        for owner in (rank, (rank - 1) % ranks)
+        for expert in range(owner * local, (owner + 1) * local)
+    ]
+
+
 def placement_refusal(
     config: ModelConfig, args: TorchLlmArgs, layout: tuple[int, int, bool, int, int]
 ) -> str | None:
@@ -39,20 +50,15 @@ def placement_refusal(
         return (
             "static expert replicas require 256 experts, top-8 routing and intermediate size 4096"
         )
-    if lb.num_slots != 512 or lb.initial_global_assignments is None:
-        return "static expert replicas require 512 slots with explicit owner and left-neighbor assignments"
-    ranks = layout[0]
-    local = 256 // ranks
-    expected = [
-        expert
-        for rank in range(ranks)
-        for owner in (rank, (rank - 1) % ranks)
-        for expert in range(owner * local, (owner + 1) * local)
-    ]
+    if lb.num_slots != 512:
+        return f"static expert replicas require 512 slots, got {lb.num_slots}"
     if cfg.get("num_dense_blocks") != 1 or cfg.get("num_hidden_layers") != 64:
         return "static expert replicas require one dense layer followed by 63 routed layers"
-    layers = range(1, 64)
     assignments = lb.initial_global_assignments
+    if assignments is None:
+        return None
+    layers = range(1, 64)
+    expected = replica_assignments(layout[0])
     if set(assignments) != set(layers) or any(assignments[i] != expected for i in layers):
         return "each routed layer must place this rank's own experts before its left neighbor's experts"
     return None

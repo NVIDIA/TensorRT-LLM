@@ -106,49 +106,6 @@ def dflash_merge_future_block_attention(
     return merged.to(out_causal.dtype)
 
 
-def _ergo_decode_table(ops, query, pools, table, lengths):
-    """Expand this step's shared table once when all five native GQA layers use one layout."""
-    from ..attention.backends.fmha.trtllm_gen_prepared_decode import (
-        _expand_shared_gqa_block_table,
-        _gqa_pool_layout,
-        trtllm_gen_batch_decode_with_kv_cache,
-    )
-    from ..attention.backends.fmha.utils import pdl_wait_barrier
-
-    if (
-        ops.batch_decode_with_kv_cache is not trtllm_gen_batch_decode_with_kv_cache
-        or query.shape != (8, 4, 128)
-        or query.dtype != torch.bfloat16
-        or not isinstance(pools, (list, tuple))
-        or len(pools) != 5
-        or table.ndim != 2
-        or table.shape[0] != 1
-        or not table.shape[1]
-        or lengths.shape != (1,)
-        or any(
-            t.device != query.device or t.dtype != torch.int32 or not t.is_contiguous()
-            for t in (table, lengths)
-        )
-    ):
-        return table
-    # Pool views may have different page counts and base pointers. The subpage strides must match.
-    layout = None
-    for pool in pools:
-        if pool.shape[1:] != (2, 1, 32, 128) or not pool.is_contiguous():
-            return table
-        try:
-            current = _gqa_pool_layout(query, pool)[1:]
-        except ValueError:
-            return table
-        if layout is not None and current != layout:
-            return table
-        layout = current
-    assert layout is not None
-    expanded = _expand_shared_gqa_block_table(table, layout[-2], layout[-1])
-    pdl_wait_barrier(expanded)
-    return expanded
-
-
 def dflash_trtllm_windowed_block_attention(
     trtllm_gen_ops,
     query: torch.Tensor,
@@ -733,10 +690,11 @@ class DFlashForCausalLM(nn.Module):
     _dflash_fused_indices = None
     _dflash_fused_qk_norm_rope = None
     _dflash_fused_qk_norm_rope_append = None
-    # The Ergo GQA drafter can project the stacked context K/V and append strided block rows.
-    _ergo_projections = False
-    _ergo_ctx_kv_linear = None
-    _ergo_block_store = None
+    # A worker can bind projections after loading weights and handle strided block rows.
+    _dflash_projection_binder: Optional[Callable] = None
+    _dflash_ctx_kv_linear: Optional[Callable] = None
+    _dflash_block_store: Optional[Callable] = None
+    _dflash_decode_table: Optional[Callable] = None
     # Launch the TRTLLM-backend block attention with programmatic dependent launch.
     _dflash_attn_pdl = False
     # Fused AR + norm (see DFlashWorker.enable_fused_ar_norm): each row-parallel o_proj / down_proj skips its own
@@ -1743,7 +1701,7 @@ class DFlashForCausalLM(nn.Module):
         elif projected_hidden.dtype != weight_dtype:
             projected_hidden = projected_hidden.to(weight_dtype)
 
-        project = self._ergo_ctx_kv_linear or F.linear
+        project = self._dflash_ctx_kv_linear or F.linear
         kv_flat = project(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
         # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...] keeps K and V contiguous
         # after the select() splits — no extra copy required.
@@ -2278,7 +2236,9 @@ class DFlashForCausalLM(nn.Module):
         # The fused flashinfer path reads self._get_cos_sin_cache() inline.
         rope_dtype = hidden_states.dtype
         q_rope = None
-        if not use_fused_rope and not (self._ergo_projections and use_fused_qk_norm_rope):
+        if not use_fused_rope and not (
+            self._dflash_projection_binder is not None and use_fused_qk_norm_rope
+        ):
             q_rope = self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
         _rope = RotaryEmbedding.apply_rotary_pos_emb
 
@@ -2536,7 +2496,7 @@ class DFlashForCausalLM(nn.Module):
                 if not kv_appended:
                     k_rows = k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
                     v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
-                    if self._ergo_block_store is None or not self._ergo_block_store(
+                    if self._dflash_block_store is None or not self._dflash_block_store(
                         k_rows,
                         v_rows,
                         append_batch_indices,
@@ -2562,10 +2522,10 @@ class DFlashForCausalLM(nn.Module):
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
                 if causal or window_left >= 0:
-                    if self._ergo_projections and causal and window_left >= 0:
+                    if self._dflash_decode_table is not None and causal and window_left >= 0:
                         if decode_table is None:
                             # Keep the original shared indices for block appends on this stream.
-                            decode_table = _ergo_decode_table(
+                            decode_table = self._dflash_decode_table(
                                 trtllm_gen_ops, q_flat, ctx_kv_cache, block_tables, seq_lens_after
                             )
                         block_tables = decode_table

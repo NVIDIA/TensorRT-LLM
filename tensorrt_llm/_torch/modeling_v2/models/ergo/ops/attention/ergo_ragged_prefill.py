@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16 causal context attention on consecutive, token-packed query and retained KV segments."""
 
+from __future__ import annotations
+
 from collections import OrderedDict
 from typing import NamedTuple
 
@@ -25,20 +27,26 @@ class RaggedOffsets(NamedTuple):
 class RaggedWorkspace:
     """Bound cuDNN plan storage on the same ordered stream as the shared K/V staging buffers."""
 
-    def __init__(self, device: torch.device, max_requests: int, slots: int = 16):
+    def __init__(self, device: torch.device, max_requests: int, slots: int = 16) -> None:
         if slots < 1 or max_requests < 1:
             raise ValueError("ragged context needs positive plan and batch capacities")
         scratch = torch.zeros(32 << 20, device=device, dtype=torch.uint8)
-        self._wrappers = [
-            flashinfer.BatchPrefillWithRaggedKVCacheWrapper(scratch, "NHD", backend="cudnn")
-            for _ in range(slots)
-        ]
+        # cuDNN uses only the float workspace. Release the default integer
+        # workspace and its pinned mirror before allocating the next wrapper.
+        unused = torch.empty(0, dtype=torch.uint8, device=device)
+        self._wrappers = []
+        for _ in range(slots):
+            wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+                scratch, "NHD", backend="cudnn"
+            )
+            wrapper.reset_workspace_buffer(scratch, unused)
+            self._wrappers.append(wrapper)
         self._offsets = torch.empty(
             (slots, 2 * (max_requests + 1)), dtype=torch.int32, device=device
         )
         self._slots: OrderedDict[RaggedOffsets, int] = OrderedDict()
 
-    def resolve(self, offsets: RaggedOffsets):
+    def resolve(self, offsets: RaggedOffsets) -> flashinfer.BatchPrefillWithRaggedKVCacheWrapper:
         # Resolve at use, not at batch construction: no live batch holds an evictable wrapper.
         if offsets in self._slots:
             self._slots.move_to_end(offsets)
@@ -95,7 +103,15 @@ class ErgoRaggedPrefill(OpWrapper):
         workspace.resolve(offsets).run(q, k, v, out=out)
         return out
 
-    def is_valid(self, q, k, v, offsets, workspace, out):
+    def is_valid(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        offsets: RaggedOffsets,
+        workspace: RaggedWorkspace,
+        out: torch.Tensor,
+    ) -> None:
         assert (
             q.is_cuda
             and q.ndim == 3
@@ -117,7 +133,15 @@ class ErgoRaggedPrefill(OpWrapper):
         assert len(a) == len(b) >= 2 and a[0] == b[0] == 0 and a[-1] == len(q) and b[-1] == len(k)
         assert all(0 < a[i + 1] - a[i] <= b[i + 1] - b[i] for i in range(len(a) - 1))
 
-    def reference(self, q, k, v, offsets, workspace, out):
+    def reference(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        offsets: RaggedOffsets,
+        workspace: RaggedWorkspace,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
         result = torch.empty_like(out)
         a, b = offsets
         for i in range(len(a) - 1):

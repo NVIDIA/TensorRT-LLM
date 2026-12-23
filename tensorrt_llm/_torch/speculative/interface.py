@@ -38,7 +38,7 @@ from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import (AttentionBackend, TrtllmAttention,
                                          TrtllmAttentionMetadata)
 from ..distributed import AllReduceStrategy
-from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from ..modules.bf16_draft_head import BF16DraftHead, build_bf16_draft_head
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor import device_copy, step_inputs
@@ -2543,12 +2543,17 @@ class SpecWorkerBase(nn.Module, ABC):
     # four-draws Gumbel noise bumps the seed, samples and accepts in one launch
     # (fused_accept.sample_and_strict_accept; same outputs).
     fused_sample_accept: bool = False
-    _linear_rejection_enabled: bool = False
-
-    def enable_linear_rejection_sampling(self) -> None:
-        """Enable slot-based verification for one linear request at model load."""
-        self._linear_rejection_pdl = get_env_enable_pdl()
-        self._linear_rejection_enabled = True
+    # A worker that drafts during prefill declares this capability at load.
+    supports_context_draft: bool = False
+    # A worker can bind these operations at load. They return None or False
+    # to use the standard path for an unsupported shape.
+    _slot_verifier: Optional[Callable[
+        [torch.Tensor, torch.Tensor, SpecMetadata, torch.Tensor, torch.Tensor],
+        Optional[tuple[torch.Tensor, torch.Tensor]]]] = None
+    _single_request_commit: Optional[Callable[[
+        torch.Tensor, torch.Tensor, torch.Tensor, Optional[
+            penalty_ops.PenaltyState], Optional[logit_edits.LogitEditState]
+    ], bool]] = None
 
     #: Whether the target logits may stay in the LM head's dtype (no fp32
     #: copy). The acceptance helpers compute in fp32 either way; a worker opts
@@ -3669,8 +3674,7 @@ class SpecWorkerBase(nn.Module, ABC):
                                              stored_vocab, num_contexts,
                                              batch_size, logits, spec_metadata):
                 # Padding can write in place only on the private edited copy.
-                if (self._linear_rejection_enabled and num_contexts == 0
-                        and batch_size == 1 and draft_len == 8
+                if (self._slot_verifier is not None and num_contexts == 0
                         and logits is not raw_logits and logits.is_cuda
                         and logits.ndim == 2 and stored_vocab == logits.shape[1]
                         and self._d2t is None
@@ -3682,18 +3686,12 @@ class SpecWorkerBase(nn.Module, ABC):
                         and not _watermark_active(spec_metadata)
                         and _PADDING_FILL_OVERRIDE is None
                         and not _CHEAP_PADDING_ROWS):
-                    from .linear_slot_verify import verify_linear_rejection
                     seed, offset = self._rng_state_per_request(
                         spec_metadata,
                         slot=spec_metadata.rng_accept_slot,
                         end=batch_size)
-                    result = verify_linear_rejection(
-                        logits,
-                        draft_tokens,
-                        spec_metadata,
-                        seed,
-                        offset,
-                        pdl=self._linear_rejection_pdl)
+                    result = self._slot_verifier(logits, draft_tokens,
+                                                 spec_metadata, seed, offset)
                     if result is not None:
                         # The verifier owns both outputs. No context rows
                         # require separate result buffers.
@@ -3753,14 +3751,14 @@ class SpecWorkerBase(nn.Module, ABC):
         slot_ids = spec_metadata.batch_slot_ids
         if slot_ids is None:
             return accepted
-        if (self._linear_rejection_enabled and batch_size == 1
+        if (self._single_request_commit is not None
                 and not spec_metadata.is_ragged_verify
                 and not spec_metadata.is_spec_dec_tree
                 and not spec_metadata.is_spec_dec_dynamic_tree):
-            from .fused_logit_edits import commit_single_request
-            if commit_single_request(accepted_tokens, num_accepted_tokens,
-                                     slot_ids, spec_metadata.penalty_state,
-                                     spec_metadata.logit_edit_state):
+            if self._single_request_commit(accepted_tokens, num_accepted_tokens,
+                                           slot_ids,
+                                           spec_metadata.penalty_state,
+                                           spec_metadata.logit_edit_state):
                 return accepted
         slot_rows = slot_ids[:batch_size].to(torch.int64)
         penalty_ops.update_penalty_counts(spec_metadata, slot_rows,
@@ -4581,6 +4579,8 @@ class SpecWorkerBase(nn.Module, ABC):
         """Fill the draft suffix only on rows eligible for forced acceptance."""
         if not getattr(self, "force_num_accepted_tokens", None):
             return
+        # The decoder can read beyond the accepted prefix when the forced
+        # count grows. The slice bounds are static during CUDA graph capture.
         suffix = accepted[:, 1:drafts.shape[1] + 1]
         real_rows = _real_draft_rows(spec_metadata, drafts.shape[0])
         if real_rows is not None:
@@ -4640,8 +4640,8 @@ class SpecWorkerBase(nn.Module, ABC):
         num_drafts = draft_tokens.shape[1]
         uniforms = counter_uniforms(seed, offset, num_drafts)
 
-        sample_emitted = self._block_emission_sampler(spec_metadata, seed,
-                                                      offset)
+        sample_emitted = SpecWorkerBase._block_emission_sampler(
+            self, spec_metadata, seed, offset)
         return block_verify(draft_tokens,
                             draft_probs,
                             target_probs,

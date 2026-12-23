@@ -23,6 +23,9 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     griddepcontrol_wait,
 )
 
+from .routed_experts import _rcp_approx, mxfp8_scale
+from .sliding_attention_ptx import mbar_wait_cluster
+
 HIDDEN = 8192
 CTAS = 8
 VEC = 8
@@ -30,7 +33,6 @@ THREADS = HIDDEN // VEC // CTAS
 WARPS = THREADS // 32
 TOPK = 8
 STATE_STRIDE = 128
-SPIN_NS = 30_000_000_000
 NEG0 = -2147483648
 KIND_ATTN = 0
 KIND_MOE = 1
@@ -46,11 +48,7 @@ _st_shared_f32, _ld_shared_f32, _cluster_sync = (
     _m._cluster_sync,
 )
 _ld_cg_s32, _mbar_init, _mbar_expect_tx = _s._ld_cg_s32, _s._mbar_init, _s._mbar_expect_tx
-_mbar_try_wait, _st_async_f32, _tree_sum_smem = (
-    _s._mbar_try_wait,
-    _s._st_async_f32,
-    _s._tree_sum_smem,
-)
+_st_async_f32, _tree_sum_smem = _s._st_async_f32, _s._tree_sum_smem
 
 
 def _asm(res, operands, text, constraints, side=True, *, loc=None, ip=None):
@@ -144,45 +142,6 @@ def clamp448(a: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def mxfp8_scale(vmax: Float32, *, loc=None, ip=None) -> Int32:
-    """FlashInfer's block scale code of a block max: ``ue8m0_round_up(mul.rn(vmax, rcp.approx.ftz(448)))``
-    (linear UE8M0 scales), an int32 in [0, 254]."""
-    return Int32(
-        _asm(
-            T.i32(),
-            [Float32(vmax).ir_value(loc=loc, ip=ip)],
-            "{\n\t.reg .f32 r, sf;\n\t.reg .b32 b, e, mn, nr, sb;\n\t.reg .pred pm, ps, pz;\n\t"
-            "rcp.approx.ftz.f32 r, 0f43E00000;\n\tmul.rn.f32 sf, $1, r;\n\tmov.b32 b, sf;\n\t"
-            "shr.u32 e, b, 23;\n\tand.b32 e, e, 255;\n\tand.b32 mn, b, 8388607;\n\t"
-            "setp.ne.u32 pm, mn, 0;\n\tselp.u32 nr, 1, 0, pm;\n\tadd.u32 nr, e, nr;\n\tmin.u32 nr, nr, 254;\n\t"
-            "setp.gt.u32 ps, mn, 4194304;\n\tselp.u32 sb, 1, 0, ps;\n\tsetp.eq.u32 pz, e, 0;\n\t"
-            "selp.u32 $0, sb, nr, pz;\n\t}",
-            "=r,f",
-            False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def mxfp8_inv(code: Int32, *, loc=None, ip=None) -> Float32:
-    """``ue8m0_inverse_scale``: ``2^(127 - code)``, 0.0 for code 0."""
-    return Float32(
-        _asm(
-            T.f32(),
-            [Int32(code).ir_value(loc=loc, ip=ip)],
-            "{\n\t.reg .b32 t;\n\t.reg .pred p;\n\tsub.s32 t, 254, $1;\n\tmax.s32 t, t, 0;\n\tshl.b32 t, t, 23;\n\t"
-            "setp.eq.s32 p, $1, 0;\n\tselp.b32 t, 0, t, p;\n\tmov.b32 $0, t;\n\t}",
-            "=f,r",
-            False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def st_u8(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
     _asm(
         None,
@@ -204,19 +163,19 @@ def trap(*, loc=None, ip=None) -> None:
     _asm(None, [], "membar.sys;\n\ttrap;", "", loc=loc, ip=ip)
 
 
-def ld8f(addr):
+def ld8f(addr: Int64) -> list[Float32]:
     """Eight FP32 at a 16-byte aligned address."""
     a = _ld_v4(addr)
     b = _ld_v4(addr + Int64(16))
     return [as_f32(w) for w in a] + [as_f32(w) for w in b]
 
 
-def st8f(addr, v):
+def st8f(addr: Int64, v: list[Float32]) -> None:
     _st_v4(addr, as_i32(v[0]), as_i32(v[1]), as_i32(v[2]), as_i32(v[3]))
     _st_v4(addr + Int64(16), as_i32(v[4]), as_i32(v[5]), as_i32(v[6]), as_i32(v[7]))
 
 
-def unpack8(words):
+def unpack8(words: list[Int32]) -> list[Float32]:
     out = []
     for w in words:
         out.append(_lo(w))
@@ -224,11 +183,11 @@ def unpack8(words):
     return out
 
 
-def pack8(v):
+def pack8(v: list[Float32]) -> list[Int32]:
     return [_pack_bf16(v[2 * i], v[2 * i + 1]) for i in range(4)]
 
 
-def sumsq(v):
+def sumsq(v: list[Float32]) -> Float32:
     """Sum of squares of this thread's elements in element order (FMA chain from +0.0)."""
     acc = Float32(0.0)
     for e in range(len(v)):
@@ -236,14 +195,14 @@ def sumsq(v):
     return acc
 
 
-def absmax(v):
+def absmax(v: list[Float32]) -> Float32:
     m = fabs(v[0])
     for e in range(1, len(v)):
         m = fmax(m, fabs(v[e]))
     return m
 
 
-def warp_sum(v):
+def warp_sum(v: Float32) -> Float32:
     for k in range(5):
         v = _add(v, _shfl_bfly(v, Int32(16 >> k)))
     return v
@@ -264,9 +223,8 @@ class ErgoCollectiveResidualKernel:
         local_offset: int,
         local_experts: int,
         ranks: int,
-        sum_out: bool = False,
         enable_pdl: bool = False,
-    ):
+    ) -> None:
         assert ranks in (CTAS, 2 * CTAS)
         self.ranks = ranks
         self.kind = kind
@@ -280,12 +238,11 @@ class ErgoCollectiveResidualKernel:
         self.scatter_bytes = scatter_bytes
         self.local_offset = local_offset
         self.local_experts = local_experts
-        self.sum_out = sum_out
         self.use_pdl = enable_pdl and ranks == 16 and two_shot
         self.sink_words = THREADS if self.use_pdl else 0
 
     def smem_bytes(self) -> int:
-        def up16(n):
+        def up16(n: int) -> int:
             return (n + 15) // 16 * 16
 
         need = up16(4 * self.nph * WARPS) + up16(4 * self.nph * CTAS) + 32 + 8 * (self.nph + 1)
@@ -318,14 +275,13 @@ class ErgoCollectiveResidualKernel:
         mcast: Int64,
         ctl: Int64,
         peers: Int64,
-        dbg: Int64,
-        sout: Int64,
+        timeout_ns: Int64,
         rank: Int32,
         num_rows: Int32,
         rows_stride: Int32,
         grid: Int32,
         stream: cuda.CUstream,
-    ):
+    ) -> None:
         self.kernel(
             x,
             s,
@@ -348,12 +304,10 @@ class ErgoCollectiveResidualKernel:
             mcast,
             ctl,
             peers,
-            dbg,
-            sout,
+            timeout_ns,
             rank,
             num_rows,
             rows_stride,
-            grid,
         ).launch(
             grid=(grid, 1, 1),
             block=(THREADS, 1, 1),
@@ -384,9 +338,7 @@ class ErgoCollectiveResidualKernel:
         total = _tree_sum_smem(red_addr, WARPS)
         if tidx < Int32(CTAS):
             _st_async_f32(csum_addr + Int32(4) * part, mbar_addr, tidx, total)
-        ready = _mbar_try_wait(mbar_addr, Int32(0))
-        while ready == Int32(0):
-            ready = _mbar_try_wait(mbar_addr, Int32(0))
+        mbar_wait_cluster(mbar_addr, Int32(0))
         out = Float32(0.0)
         for p in cutlass.range_constexpr(CTAS):
             out = _add(out, _ld_shared_f32(csum_addr + Int32(4 * p)))
@@ -398,12 +350,9 @@ class ErgoCollectiveResidualKernel:
         base: Int64,
         stride: Int64,
         count: cutlass.Constexpr,
-        got,
-        dbg: Int64,
-        code: Int32,
-        bid: Int32,
-        n: Int32,
-    ):
+        got: cute.Tensor,
+        timeout_ns: Int64,
+    ) -> None:
         """Spin until none of the ``count`` vectors at ``base + j * stride`` holds the sentinel word; their words
         land in ``got[4 j ..]``."""
         neg0 = Int32(NEG0)
@@ -426,10 +375,7 @@ class ErgoCollectiveResidualKernel:
                 if d == neg0:
                     pending = Int32(1)
             if pending != Int32(0):
-                if globaltimer() - t0 > Int64(SPIN_NS):
-                    _st_s32(dbg, code)
-                    _st_s32(dbg + Int64(4), bid)
-                    _st_s32(dbg + Int64(8), n)
+                if globaltimer() - t0 > timeout_ns:
                     trap()
 
     @cute.kernel
@@ -456,13 +402,11 @@ class ErgoCollectiveResidualKernel:
         mcast: Int64,
         ctl: Int64,
         peers: Int64,
-        dbg: Int64,
-        sout: Int64,
+        timeout_ns: Int64,
         rank: Int32,
         num_rows: Int32,
         rows_stride: Int32,
-        grid: Int32,
-    ):
+    ) -> None:
         W: cutlass.Constexpr = self.ranks
         NR: cutlass.Constexpr = self.nr
         NPH: cutlass.Constexpr = self.nph
@@ -589,9 +533,7 @@ class ErgoCollectiveResidualKernel:
                         tidx // Int32(TOPK),
                         tot,
                     )
-                ready = _mbar_try_wait(mb_addr + Int32(8 * NPH), Int32(0))
-                while ready == Int32(0):
-                    ready = _mbar_try_wait(mb_addr + Int32(8 * NPH), Int32(0))
+                mbar_wait_cluster(mb_addr + Int32(8 * NPH), Int32(0))
                 acc = [Float32(0.0)] * VEC
                 for k in cutlass.range_constexpr(TOPK):
                     tot = Float32(0.0)
@@ -631,7 +573,7 @@ class ErgoCollectiveResidualKernel:
             clr = Int64(pq) * Int64(REGION) + Int64(bid) * Int64(blk) + Int64(tidx) * Int64(16)
             for j in cutlass.range_constexpr(W * NR):
                 _st_v4(own + clr + Int64(j) * vb, neg0, neg0, neg0, neg0)
-            self.poll(own + data, vb, W * NR, got, dbg, Int32(1), bid, n)
+            self.poll(own + data, vb, W * NR, got, timeout_ns)
             for row in cutlass.range_constexpr(NR):
                 for i in cutlass.range_constexpr(4):
                     lo = Float32(0.0)
@@ -693,7 +635,7 @@ class ErgoCollectiveResidualKernel:
                 )
                 for j in cutlass.range_constexpr(W * NR):
                     _st_v4(own + sclr + Int64(j) * vb, neg0, neg0, neg0, neg0)
-                self.poll(own + sc, vb, W * NR, got, dbg, Int32(2), bid, n)
+                self.poll(own + sc, vb, W * NR, got, timeout_ns)
                 for row in cutlass.range_constexpr(NR):
                     for i in cutlass.range_constexpr(4):
                         lo = Float32(0.0)
@@ -712,15 +654,9 @@ class ErgoCollectiveResidualKernel:
                         sumw[4 * row + 3],
                     )
             else:
-                self.poll(own + bc, vb, NR, got, dbg, Int32(3), bid, n)
+                self.poll(own + bc, vb, NR, got, timeout_ns)
                 for j in cutlass.range_constexpr(NR * 4):
                     sumw[j] = got[j]
-
-        if const_expr(self.sum_out):
-            ntok = grid // Int32(CTAS)
-            for row in cutlass.range_constexpr(NR):
-                so = sout + (Int64(row) * Int64(ntok) * Int64(HIDDEN) + rowe) * Int64(2)
-                _st_v4(so, sumw[4 * row], sumw[4 * row + 1], sumw[4 * row + 2], sumw[4 * row + 3])
 
         # ---- the join on the summed row(s) ----
         if const_expr(self.kind == KIND_MOE):
@@ -761,8 +697,7 @@ class ErgoCollectiveResidualKernel:
             amax = absmax(yb)
             amax = fmax(amax, _shfl_bfly(amax, Int32(1)))
             amax = fmax(amax, _shfl_bfly(amax, Int32(2)))
-            code = mxfp8_scale(amax)
-            inv = mxfp8_inv(code)
+            code, inv = mxfp8_scale(amax, _rcp_approx(Float32(448.0)))
             q = [clamp448(_mul(yb[e], inv)) for e in range(VEC)]
             q01 = _e4m3x2(q[0], q[1])
             q23 = _e4m3x2(q[2], q[3])

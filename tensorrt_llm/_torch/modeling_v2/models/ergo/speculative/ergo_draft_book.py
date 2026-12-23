@@ -16,9 +16,14 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata
 
 
 @triton.jit
@@ -85,17 +90,17 @@ def _prepare_kernel(
 
 
 def gen_prepare_a(
-    embedding,
-    accepted,
-    counts,
-    slots,
-    lengths,
-    max_ctx,
-    mask_id,
-    trained,
-    block,
-    tokens_per_request,
-):
+    embedding: torch.nn.Module,
+    accepted: torch.Tensor,
+    counts: torch.Tensor,
+    slots: torch.Tensor,
+    lengths: torch.Tensor,
+    max_ctx: int,
+    mask_id: int,
+    trained: torch.Tensor | None,
+    block: int,
+    tokens_per_request: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Build the anchor, eight query positions, nine target positions and BF16 noise block."""
     table = embedding.weight
     dev = table.device
@@ -199,23 +204,23 @@ def _rebase_kernel(rows, out, tables, read, width, TILE: tl.constexpr):
 
 
 def gen_prepare_b(
-    slots,
-    rows,
-    accepted,
-    lengths,
-    max_ctx,
-    dummy,
-    counts,
-    bases,
-    tables,
-    read,
-    page_size,
-    block_size,
+    slots: torch.Tensor,
+    rows: torch.Tensor,
+    accepted: torch.Tensor,
+    lengths: torch.Tensor,
+    max_ctx: int,
+    dummy: int,
+    counts: torch.Tensor,
+    bases: torch.Tensor,
+    tables: torch.Tensor,
+    read: torch.Tensor,
+    page_size: int,
+    block_size: int,
     *,
     unified: bool,
-    seq_lens: torch.Tensor,
+    seq_lens: torch.Tensor | None,
     step_width: int,
-):
+) -> torch.Tensor | None:
     """Advance one slot and write its read view. Leave the absolute write table intact."""
     if (
         (page_size, block_size, step_width) != (32, 8, 9)
@@ -280,8 +285,13 @@ def _prelude_kernel(lengths, indices, positions, out, width):
 
 
 def dflash_paged_prelude(
-    num_ctx, batch_idx, query_positions, block_size, pages_per_slot, page_size
-):
+    num_ctx: torch.Tensor,
+    batch_idx: torch.Tensor,
+    query_positions: torch.Tensor,
+    block_size: int,
+    pages_per_slot: int,
+    page_size: int,
+) -> tuple[torch.Tensor, ...] | None:
     """Produce the seven int32 tensors consumed by the paged GQA block."""
     if (
         (block_size, page_size) != (8, 32)
@@ -310,7 +320,14 @@ def _refresh_kernel(src, table, counts, width, stride, divisor, TILE: tl.constex
         tl.store(counts, width)
 
 
-def refresh(offsets, pool, rows, divisor, tables, counts) -> bool:
+def refresh(
+    offsets: torch.Tensor,
+    pool: int,
+    rows: int,
+    divisor: int,
+    tables: torch.Tensor,
+    counts: torch.Tensor,
+) -> bool:
     """Decode a V2 row with no negative placeholders and a known full extent."""
     if (
         rows != 1
@@ -340,7 +357,7 @@ def refresh(offsets, pool, rows, divisor, tables, counts) -> bool:
     return True
 
 
-def write_greedy_proposals(metadata, tokens: torch.Tensor) -> None:
+def write_greedy_proposals(metadata: SpecMetadata, tokens: torch.Tensor) -> None:
     """Publish the point masses of an argmax step before a later sampled step reuses its slot."""
     probs = metadata.draft_probs
     if probs is None or metadata.batch_slot_ids is None:

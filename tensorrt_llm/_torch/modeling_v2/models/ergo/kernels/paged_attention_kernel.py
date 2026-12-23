@@ -29,15 +29,12 @@ from cutlass.experimental.cuda import (
 )
 
 from . import paged_attention_ptx as P
+from .paged_verify_launch import HEAD_DIM, HEADS, MAX_UNITS, PAGE, PARTIAL_WORDS, QUERY_ROWS
 
-HEADS = 8  # Query heads per local KV head.
-HEAD_DIM = 128
-PAGE = 32
 TILE = 128
 PPT = TILE // PAGE
 MAX_QT = 16
-MAX_UNITS = 128
-ROW_F = HEAD_DIM + 4  # FP32 output, log2-sum-exp, and three words of alignment.
+ROW_F = PARTIAL_WORDS
 ROW_BYTES = 4 * ROW_F
 LSE_OFF = 4 * HEAD_DIM
 DEQUANT_WARPS = 4
@@ -80,12 +77,12 @@ class PagedGlobalAttentionKernel:
         pdl: bool,
         compensate_pv: bool = False,
         heads_per_kv: int = HEADS,
-    ):
+    ) -> None:
         if ctas < 1 or kv_heads not in (1, 2) or not 1 <= query_rows <= MAX_QT:
             raise ValueError("Unsupported attention geometry")
-        if kv_heads == 1 and (not pdl or query_rows not in (1, 9)):
+        if kv_heads == 1 and query_rows not in (1, QUERY_ROWS):
             raise ValueError("Unsupported E4M3 grouped attention geometry")
-        if heads_per_kv != HEADS and (heads_per_kv, kv_heads, query_rows) != (4, 1, 9):
+        if heads_per_kv != HEADS and (heads_per_kv, kv_heads, query_rows) != (4, 1, QUERY_ROWS):
             raise ValueError("Four query heads require a single KV head and nine verification rows")
         self.q_len = query_rows
         self.kv_heads = kv_heads
@@ -150,6 +147,8 @@ class PagedGlobalAttentionKernel:
             block=(32 * WARPS, 1, 1),
             stream=stream,
             use_pdl=self.pdl,
+            # The in-grid merge waits for peer CTAs. All must be able to run together.
+            cooperative=not self.four_heads,
             min_blocks_per_mp=1,
         )
         if const_expr(self.four_heads):
@@ -470,7 +469,7 @@ class PagedGlobalAttentionKernel:
         stages = 2
         page_bytes = PAGE_HALF
         tmap_addr = kv_tmap.get_ptr().toint()
-        waited = Int32(0) if const_expr(self.pdl) else Int32(1)
+        waited = Int32(0)
         g = Int32(0)
         for u in range(u0, u1 + 1):
             s0, s1, L, n, first = self._seg(table, u, a, b)
@@ -488,7 +487,9 @@ class PagedGlobalAttentionKernel:
             nn = Int32(0)
             if s0 + 64 + lane < s1:
                 nn = P.ld_g_s32_nc(row_tab + Int64(4) * Int64(s0 + 64 + lane))
-            if const_expr(not self.four_heads):
+            # TP8 and TP16 stage one KV head in the two-stage E4M3 ring.
+            # Only TP4 prefetches six tiles ahead for its two KV heads.
+            if const_expr(self.kv_heads == 2):
                 for t in cutlass.range_constexpr(1, 6):
                     for p in cutlass.range_constexpr(PPT):
                         pb0 = cute.arch.shuffle_sync(cur, PPT * t + p)
@@ -503,7 +504,7 @@ class PagedGlobalAttentionKernel:
                     nn = Int32(0)
                     if p0 + 64 + lane < s1:
                         nn = P.ld_g_s32_nc(row_tab + Int64(4) * Int64(p0 + 64 + lane))
-                if const_expr(not self.four_heads):
+                if const_expr(self.kv_heads == 2):
                     for p in cutlass.range_constexpr(PPT):
                         idx = off + PPT * 6 + p
                         b_lo = cute.arch.shuffle_sync(cur, idx & 31)
@@ -512,10 +513,11 @@ class PagedGlobalAttentionKernel:
                         if p0 + PPT * 6 + p < s1:
                             self._prefetch_page(tmap_addr, pb1, hk)
                 npg = cutlass.min(Int32(PPT), s1 - p0)
-                if waited == Int32(0):
-                    if (p0 + npg) * PAGE > new_from:
-                        cute.arch.griddepcontrol_wait()
-                        waited = Int32(1)
+                if const_expr(self.pdl):
+                    if waited == Int32(0):
+                        if (p0 + npg) * PAGE > new_from:
+                            cute.arch.griddepcontrol_wait()
+                            waited = Int32(1)
                 st = g % stages
                 if g >= stages:
                     cute.arch.mbarrier_wait(empty + st, g // stages - 1 & 1)
@@ -1183,14 +1185,8 @@ class PagedGlobalAttentionKernel:
                     P.bar_sync(BAR_MERGE, MERGE_THREADS)
             if const_expr(not self.four_heads):
                 if thread_idx == Int32(0):
-                    if const_expr(self.decode_merge):
-                        old = P.atom_relaxed_add_u32(
-                            cnt + Int64(8) * Int64(u) + Int64(4), Uint32(1)
-                        )
-                    else:
-                        old = P.atom_acq_rel_add_u32(
-                            cnt + Int64(8) * Int64(u) + Int64(4), Uint32(1)
-                        )
+                    # The last CTA must observe all completions before it resets the counters.
+                    old = P.atom_acq_rel_add_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(1))
                     if old == Uint32(nc - 1):
                         P.st_g_u32(cnt + Int64(8) * Int64(u), Uint32(0))
                         P.st_g_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(0))

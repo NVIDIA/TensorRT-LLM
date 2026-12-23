@@ -153,11 +153,9 @@ def _gated_residual_kernel(
 
     updated_ms = tl.sum(updated * updated, axis=0) / HIDDEN
     next_weight = tl.load(next_weight_ptr + offs, mask=mask, other=0.0)
-    tl.store(next_ptr + base, updated * tl.rsqrt(updated_ms + eps) * next_weight, mask=mask)
+    nxt = (updated * tl.rsqrt(updated_ms + eps) * next_weight).to(next_ptr.dtype.element_ty)
+    tl.store(next_ptr + base, nxt, mask=mask)
     if WRITE_MXFP8:
-        # Read the rounded BF16 row after all warps finish their stores.
-        tl.debug_barrier()
-        nxt = tl.load(next_ptr + base)
         _store_expert_input(nxt, expert_data, expert_scales, row, HIDDEN)
 
 

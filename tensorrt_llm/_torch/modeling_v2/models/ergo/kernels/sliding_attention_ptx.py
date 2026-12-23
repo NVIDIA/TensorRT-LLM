@@ -169,6 +169,24 @@ def mbar_wait(addr, parity, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def mbar_wait_cluster(addr: Int32, parity: Int32, *, loc=None, ip=None) -> None:
+    """Acquire peer writes to shared memory once the cluster has completed the phase."""
+    _asm(
+        None,
+        [_i(addr, loc, ip), _i(parity, loc, ip)],
+        "{\n\t.reg .pred p;\n"
+        "ERGO_CLUSTER_WAIT:\n\t"
+        "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 p, [$0], $1;\n\t"
+        "@!p bra ERGO_CLUSTER_WAIT;\n\t"
+        "fence.acquire.sync_restrict::shared::cluster.cluster;\n\t}",
+        "r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def tma_load_2d(dst, tensor_map, c0, c1, mbar, *, loc=None, ip=None) -> None:
     """Box of `tensor_map` at (c0 inner, c1) into this CTA's shared `dst`, completing on mbarrier `mbar`."""
     _asm(

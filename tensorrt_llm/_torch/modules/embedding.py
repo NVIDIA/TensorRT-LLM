@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -225,8 +225,6 @@ class LMHead(Linear):
                     "mode")
         self.output_dtype = output_dtype
         self.context_logits_workspace: ContextLogitsWorkspace | None = None
-        self.logits_gather_op: Optional[Callable[[torch.Tensor],
-                                                 Optional[torch.Tensor]]] = None
 
     @property
     def supports_context_logits_workspace(self) -> bool:
@@ -280,14 +278,6 @@ class LMHead(Linear):
             slice_end = min((tp_rank + 1) * slice_width, self.out_features)
             weight = self.weight[slice_start:slice_end, :]
             output = _matmul_with_output_dtype(input, weight, self.output_dtype)
-        elif (self.logits_gather_op is not None
-              and self.tp_mode == TensorParallelMode.COLUMN
-              and self.gather_output and self.gather_output_sizes is None
-              and all_reduce_params is None):
-            local = self.local_logits(input)
-            output = self.logits_gather_op(local)
-            if output is None:
-                output = allgather(local, self.mapping)
         else:
             output = super().forward(input, all_reduce_params=all_reduce_params)
         if (self.tp_mode == TensorParallelMode.COLUMN and self.gather_output

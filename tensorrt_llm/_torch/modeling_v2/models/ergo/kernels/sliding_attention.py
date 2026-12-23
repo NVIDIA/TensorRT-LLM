@@ -369,7 +369,7 @@ class ErgoSlidingAttentionKernel:
                             P.mapa(mbar, Int32(jj)),
                         )
         if rows_mine > 0:
-            P.mbar_wait(mbar, 0)
+            P.mbar_wait_cluster(mbar, Int32(0))
         P.cluster_arrive()  # this CTA's inbox has landed: every copy out of a peer's staging into it is done
         if rows_mine > 0:
             for it in cutlass.range_constexpr(-(-(MERGE_ROWS * (D // 8)) // THREADS)):

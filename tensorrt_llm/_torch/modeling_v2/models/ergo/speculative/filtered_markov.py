@@ -23,23 +23,24 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modeling_v2.models.ergo.comm_timeout import CommTimeout
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
+from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
-from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
-from .interface import _RNG_SLOT_SPAN
 from .linear_block_verify import draft_rng_offsets, zero_padding_rows_inplace
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.distributed.ll_exchange import _PeerBuffers
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata
     from tensorrt_llm.mapping import Mapping
-
-    from ..distributed.ll_exchange import _PeerBuffers
-    from .interface import SpecMetadata
 
 _VOCAB = 262144
 _DIM = 256
 _STEPS = 8
 _TP = 16
+_TIMEOUT = CommTimeout("ErgoFilteredMarkov", 20)
 
 
 @triton.jit
@@ -97,7 +98,7 @@ class FilteredMarkovSampler:
         kernel = FilteredMarkovKernel(self.distributed, pdl, GREEDY_TEMPERATURE_THRESHOLD)
         self._launch: Callable = cute.compile(
             kernel,
-            *([cutlass.Int64(0)] * 17),
+            *([cutlass.Int64(0)] * 18),
             *([cutlass.Int32(0)] * 3),
             cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
         )
@@ -107,10 +108,10 @@ class FilteredMarkovSampler:
         cls, mapping: Mapping, w1: torch.Tensor, w2: torch.Tensor
     ) -> FilteredMarkovSampler | None:
         """Agree on the layout, transport and compiled launch across the TP group at load."""
-        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-        from ..distributed.ll_exchange import _PeerBuffers
-        from ..distributed.mnnvl_memory import MnnvlMemory, TpMnnvlMemory
-        from ..flashinfer_utils import get_env_enable_pdl
+        from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+        from tensorrt_llm._torch.distributed.ll_exchange import _PeerBuffers
+        from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, TpMnnvlMemory
+        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
         if mapping.tp_size != _TP or mapping.enable_attention_dp or mapping.world_size != _TP:
             return None
@@ -130,7 +131,23 @@ class FilteredMarkovSampler:
         ranks = comm.allgather((mapping.tp_rank, usable, capable, get_env_enable_pdl()))
         if [r[0] for r in ranks] != list(range(_TP)) or not all(r[1] for r in ranks):
             return None
+        from cutlass.base_dsl.common import DSLBaseError
+
         pdl = all(r[3] for r in ranks)
+
+        def compile_plan(buffers: _PeerBuffers | None) -> FilteredMarkovSampler | None:
+            # Every rank must use the same sampler, including after a local compile failure.
+            plan = None
+            try:
+                if buffers is not None:
+                    _TIMEOUT.register()
+                plan = cls(w1.device, pdl, buffers, mapping.tp_rank if buffers else 0)
+            except (DSLBaseError, ImportError, OSError, RuntimeError, ValueError) as exc:
+                logger.warning(
+                    f"Cannot prepare the Markov sampler on rank {mapping.tp_rank}: {exc}"
+                )
+            return plan if all(comm.allgather(plan is not None)) else None
+
         with torch.cuda.device(w1.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Prepare the ancestral sampler before CUDA graph capture")
@@ -143,15 +160,11 @@ class FilteredMarkovSampler:
                     and buffers.peer_ptrs[mapping.tp_rank] == buffers.local_ptr
                 )
                 if all(comm.allgather(valid)):
-                    plan = None
-                    try:
-                        plan = cls(w1.device, pdl, buffers, mapping.tp_rank)
-                    except RuntimeError as exc:
-                        logger.warning(f"Cannot prepare the distributed Markov projection: {exc}")
-                    if all(comm.allgather(plan is not None)):
+                    plan = compile_plan(buffers)
+                    if plan is not None:
                         return plan
             logger.info("Using the replicated Markov projection for ancestral sampling")
-            return cls(w1.device, pdl)
+            return compile_plan(None)
 
     def _decline_layout(self, operand: str) -> None:
         # A local fallback would leave the other ranks waiting for this rank's bias shard.
@@ -241,6 +254,7 @@ class FilteredMarkovSampler:
             i64(slots.data_ptr()),
             i64(out.data_ptr()),
             i64(tokens.data_ptr()),
+            i64(_TIMEOUT.timeout_ns),
             i32(self.start),
         )
         if self.distributed:

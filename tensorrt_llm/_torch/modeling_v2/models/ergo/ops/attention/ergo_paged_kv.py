@@ -5,6 +5,7 @@
 from itertools import accumulate
 
 import torch
+import triton
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
@@ -55,17 +56,13 @@ class ErgoAppendKV(OpWrapper):
             pool,
             table,
             lengths,
-            cu_q,
-            ctx_q,
-            ctx_kv,
-            ctx_q.numel(),
-            context_rows,
-            gen_q,
-            lengths.numel(),
-            max_q,
-            qkv.size(1) // 128 - 2 * pool.size(1),
-            pool.size(1),
-            128,
+            gen_q=gen_q,
+            nctx=ctx_q.numel(),
+            context_rows=context_rows,
+            tiles=triton.cdiv(max_q, 16),
+            cu_q=cu_q,
+            ctx_q=ctx_q,
+            ctx_kv=ctx_kv,
         )
         return pool
 

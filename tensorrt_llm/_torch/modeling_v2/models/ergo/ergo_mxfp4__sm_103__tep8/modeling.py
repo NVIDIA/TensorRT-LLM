@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Ergo TEP8 aggregate and paged generation targets on two GB300 trays."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+import torch
+
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+
+from ..core import (
+    BreakableModel,
+    ErgoDecoder,
+    ErgoModel,
+    LayerWeights,
+    MixedGlobalModel,
+    PagedTarget,
+    PagedTPModel,
+    PlainDecodeTarget,
+    PlainPrefillTarget,
+    StagedDecodeTarget,
+    StagedPrefillTarget,
+)
+from ..kernels.paged_verify_launch import QUERY_ROWS
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+
+    from ..kernels.collective_residual_plan import CollectiveResidualPlan
+
+
+class ModelingV2ErgoTep8(ErgoModel):
+    """TEP8 with native attention on both trays."""
+
+    step_targets = (PlainPrefillTarget, PlainDecodeTarget)
+
+
+class ModelingV2ErgoBreakablePrefill(BreakableModel):
+    """Run attention outside prefill graph replay with BF16 KV."""
+
+    step_targets = (StagedPrefillTarget, StagedDecodeTarget)
+
+
+class MixedPrefillTarget(StagedPrefillTarget):
+    """Use the persistent expert join for large aggregate prefills."""
+
+    _use_prefill_experts = True
+
+
+class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
+    """Stage E4M3 global histories for aggregate DSpark."""
+
+    step_targets = (MixedPrefillTarget, StagedDecodeTarget)
+
+
+class PrefillTarget(PagedTarget):
+    """Serve mixed inputs and run sizing steps on the generation worker."""
+
+    _decode = False
+    _use_prefill_experts = True
+
+
+class DecodeTarget(PagedTarget):
+    """The TEP8 generation worker overlaps the shared expert on captured verification steps."""
+
+    _decode = True
+    _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
+
+    def __init__(
+        self,
+        core: ErgoDecoder,
+        layers: list[LayerWeights],
+        tp_sum: Callable,
+        *,
+        bind_attention: Callable,
+    ) -> None:
+        super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
+        if self._collective is not None and self._replica_plan is None:
+            self._shared_stream = torch.cuda.Stream(device=core.w["final_norm"].device)
+
+    def _expert_join_sms(self, rows: int, captured: bool) -> int:
+        # Above the 64-row tile, pass the normalized MXFP8 rows directly to the experts.
+        if (
+            captured
+            and self._enable_pdl
+            and self._decode_expert_plan is not None
+            and rows > 64
+            and rows in self._verify_rows
+        ):
+            return self._decode_expert_plan.num_sms
+        return 0
+
+    def _overlap_shared(
+        self,
+        num_tokens: int,
+        dp_sizes: list[int] | None,
+        captured: bool,
+        collective: CollectiveResidualPlan | None,
+    ) -> bool:
+        return captured and num_tokens in self._verify_rows
+
+
+class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
+    step_targets = (PrefillTarget, DecodeTarget)
+
+    def _build_dspark(self, model_config: ModelConfig, spec_config: DSparkDecodingConfig) -> None:
+        super()._build_dspark(model_config, spec_config)
+        mapping = model_config.mapping
+        if (
+            self.spec_worker is not None
+            and mapping.tp_size == 8
+            and not mapping.enable_attention_dp
+            and spec_config.advanced_sampling_mode is AdvancedSamplingMode.FULL
+        ):
+            # The exchange covers sampled draft blocks. Single-token and fallback
+            # steps still sample independently on each rank.
+            self.spec_worker.enable_tp_sample_sync()

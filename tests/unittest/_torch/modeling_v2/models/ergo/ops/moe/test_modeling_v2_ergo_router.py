@@ -3,11 +3,21 @@
 """GPU tests for the ergo_router and ergo_router_logits entries."""
 
 import zlib
+from collections.abc import Callable
+from functools import cache
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import DOT_ROWS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.router_projection import (
+    RouterProjectionPlan,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
+    DOT_ROWS,
+    ergo_prefill_router,
+    ergo_verify_logits,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import ergo_router as op
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
     ergo_router_logits as logits_op,
@@ -176,7 +186,7 @@ def test_ids_come_in_descending_order_and_a_tie_goes_to_the_lower_id() -> None:
     """The order of a token's picks is part of the contract: the expert kernel and every rank
     read the same `[T, top_k]` layout. Exactly equal biased scores are ordered by expert id."""
     experts, top_k = 256, 8
-    logits = torch.full((3, experts), -20.0, device="cuda")
+    logits = torch.full((4, experts), -20.0, device="cuda")
     bias = torch.zeros(experts, device="cuda")
     # Token 0: distinct scores, highest at id 200 down to id 193.
     logits[0, 193:201] = torch.arange(1.0, 9.0, device="cuda")
@@ -184,13 +194,16 @@ def test_ids_come_in_descending_order_and_a_tie_goes_to_the_lower_id() -> None:
     logits[1, 40:72:2] = 3.0
     # Token 2: every logit equal, so ids 0..7.
     logits[2] = 0.5
+    # All sigmoid scores underflow, but the weights must still follow the relative log scores.
+    logits[3] = -1000.0 - torch.arange(experts, device="cuda")
     ids, weights = op(logits, bias, top_k, SCALE)
     assert ids[0].tolist() == [200, 199, 198, 197, 196, 195, 194, 193]
     assert ids[1].tolist() == list(range(40, 56, 2))
     assert ids[2].tolist() == list(range(8))
     # The reference orders its picks and breaks its ties the same way.
-    ref_ids, _ = op.reference(logits, bias, top_k, SCALE)
+    ref_ids, ref_weights = op.reference(logits, bias, top_k, SCALE)
     assert ref_ids.tolist() == ids.tolist()
+    torch.testing.assert_close(weights[3], ref_weights[3], rtol=WEIGHT_RTOL, atol=0.0)
     assert (weights[0, :-1] > weights[0, 1:]).all(), "weights follow the order of the picks"
     torch.testing.assert_close(weights[2], torch.full((top_k,), SCALE / top_k, device="cuda"))
 
@@ -203,14 +216,39 @@ def _logits_inputs(tokens: int, experts: int, hidden: int, seed: int):
     return x, rows.contiguous()
 
 
-@pytest.mark.parametrize("cell", logits_op.CELLS, ids=[c.why[:48] for c in logits_op.CELLS])
-def test_router_logits_certified_cells(cell, certifying) -> None:  # noqa: F811
-    certifying(logits_op)
+@pytest.fixture(scope="module")
+def verify_plans() -> Callable[[bool], RouterProjectionPlan]:
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    @cache
+    def plan(pdl: bool) -> RouterProjectionPlan:
+        return RouterProjectionPlan(device, pdl)
+
+    return plan
+
+
+@pytest.mark.parametrize(
+    "entry,cell",
+    [
+        pytest.param(entry, cell, id=cell.why[:48])
+        for entry in (logits_op, ergo_verify_logits)
+        for cell in entry.CELLS
+    ],
+)
+def test_router_logits_certified_cells(
+    entry: OpWrapper,
+    cell: Cell,
+    verify_plans: Callable[[bool], RouterProjectionPlan],
+    certifying: Callable[[OpWrapper], None],  # noqa: F811
+) -> None:
+    certifying(entry)
     spec = cell.spec
-    x, rows = _logits_inputs(spec["tokens"], spec["experts"], spec["hidden"], _seed(cell.why))
-    out = logits_op(x, rows, DOT_ROWS)
-    ref = logits_op.reference(x, rows, DOT_ROWS)
-    assert out.shape == (spec["tokens"], spec["experts"]) and out.dtype == torch.float32
+    tokens, experts = spec["tokens"], spec.get("experts", 256)
+    x, rows = _logits_inputs(tokens, experts, spec.get("hidden", 8192), _seed(cell.why))
+    prefix = (verify_plans(spec["pdl"]),) if entry is ergo_verify_logits else ()
+    out = entry(*prefix, x, rows, DOT_ROWS)
+    ref = entry.reference(*prefix, x, rows, DOT_ROWS)
+    assert out.shape == (tokens, experts) and out.dtype == torch.float32
     scale = ref.abs().amax(dim=1, keepdim=True)
     rms = ((out - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
     print(
@@ -218,10 +256,36 @@ def test_router_logits_certified_cells(cell, certifying) -> None:  # noqa: F811
         f"{((out - ref).abs() / scale).max().item() / 2.0**-23:.1f} ulp, RMS {rms / 2.0**-23:.1f} ulp"
     )
     # The band of the kernel the step runs: dot products up to DOT_ROWS, the GEMM past it.
-    if spec["tokens"] <= DOT_ROWS:
+    if tokens <= DOT_ROWS:
         assert_within_ulp(out, ref, element_ulp=LOGITS_ELEMENT_ULP, rms_ulp=LOGITS_RMS_ULP)
     else:
         assert_within_ulp(out, ref, element_ulp=GEMM_ELEMENT_ULP, rms_ulp=GEMM_RMS_ULP)
+
+
+@pytest.mark.parametrize("cell", ergo_prefill_router.CELLS, ids=lambda c: c.why)
+def test_prefill_router(
+    cell: Cell,
+    certifying: Callable[[OpWrapper], None],  # noqa: F811
+) -> None:
+    certifying(ergo_prefill_router)
+    tokens = cell.spec["tokens"]
+    g = torch.Generator(device="cuda").manual_seed(cell.seed_base())
+    # Exact products keep the top-k ties independent of the GEMM's reduction order.
+    x = torch.zeros(tokens, 8192, device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = torch.arange(tokens, device="cuda") % 4
+    x[0, 1] = 1
+    router = torch.zeros(256, 8192, device="cuda", dtype=torch.bfloat16)
+    router[:, 0] = (torch.arange(256, device="cuda") % 32) / 16
+    router[:, 1] = -128
+    bias = torch.zeros(256, device="cuda")
+    bias[7] = 0.75
+    up = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16, generator=g)
+    args = x, router, bias, SCALE, up
+    expected = ergo_prefill_router.reference(*args, enable_pdl=cell.spec["pdl"])
+    ids, weights, activated = ergo_prefill_router(*args, enable_pdl=cell.spec["pdl"])
+    assert torch.equal(ids, expected[0])
+    torch.testing.assert_close(weights, expected[1], atol=0, rtol=WEIGHT_RTOL)
+    assert activated is up and torch.equal(activated, expected[2])
 
 
 def test_router_logits_kernels_route_alike() -> None:
