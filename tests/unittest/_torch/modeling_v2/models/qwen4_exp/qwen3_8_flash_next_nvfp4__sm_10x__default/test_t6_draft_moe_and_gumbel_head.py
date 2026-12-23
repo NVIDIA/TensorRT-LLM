@@ -1,12 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Track T6 unit tests:
-  - Part A: Fused Draft FP8 MoE Front (`draft_fp8_moe_front.py`) for E=512, topk=10, H=2560, M=1..16.
-  - Part B: High-BW C++ `lmHeadArgmax.cu` (1-row..16-row greedy & opt-in Philox Gumbel-max verify).
+  - Fused Draft FP8 MoE Front (`draft_fp8_moe_front.py`) for E=512, topk=10, H=2560, M=1..16.
 
-Covers CPU-only static contract / default-OFF switch / guard checks plus SM10x GPU bitwise greedy
-parity, multi-shard Philox Gumbel-max invariance, chi-squared categorical parity, and CUDA-graph
-capture/replay verification.
+Covers CPU-only static contract / default-OFF switch / guard checks plus SM103 GPU bitwise parity
+and CUDA-graph capture/replay verification.
 """
 
 from __future__ import annotations

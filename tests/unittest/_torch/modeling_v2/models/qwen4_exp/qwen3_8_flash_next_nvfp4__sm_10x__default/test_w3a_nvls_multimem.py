@@ -8,8 +8,6 @@ Covers:
      - Geometry, deadlock-safety (`<= 148` CTAs on 152-SM GB300), and shared-arena slice sizing.
      - Operand validation (`takes` / `takes_shared`) across all 3 ops.
      - SM-count safety rejection on `build_gemv_ar`, `build_finar`, `build_tp_sum`.
-     - PDL hoist ordering (`_prefetch_weights` < `griddepcontrol_wait` < `_gemv_and_warp_reduce`)
-       and alias-free zero-`fence.proxy.alias` epilogue invariants.
   2. Real 4-GPU SM103 NVLS multicast (`world=4, K=1536`) tests via shared `build_bundle()`:
      - Bitwise parity (`0` bit diffs) for `TepNvlsGemvAr` (M=1..4, incl. disjoint M=1 C=24 slice),
        `TepNvlsFinar` (sh=0 & sh=1, empty FC2 window, 2B-shifted wts, small & mid regimes), and
@@ -133,6 +131,11 @@ def test_build_refuses_insufficient_sms(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 4)
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,

@@ -548,6 +548,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 and torch.cuda.is_available()):
             self._promotion_stream = torch.cuda.Stream()
             self._promotion_done = torch.cuda.Event()
+        else:
+            self._promotion_stream = None
+            self._promotion_done = None
 
     def _step0_draft_layer_picks_rows(self, draft_model: nn.Module,
                                       use_epilogue: bool) -> bool:
@@ -701,7 +704,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             num_gens > 0 and self._promotion_stream is not None
             and (do_multi_stream() or getattr(
                 draft_model, "promotes_beside_without_multi_stream", False)))
-        capturing = torch.cuda.is_current_stream_capturing()
+        capturing = beside and torch.cuda.is_current_stream_capturing()
         # Overlap auxiliary-state promotion only during CUDA graph capture so
         # eager steps keep the post-draft-prep staging guarantee on failure.
         aux_beside = bool(
@@ -713,11 +716,12 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         try:
             if beside:
                 self._promotion_stream.wait_stream(torch.cuda.current_stream())
-                promotion_started = True
-                if not capturing:
-                    num_accepted_tokens.record_stream(self._promotion_stream)
                 with torch.cuda.stream(self._promotion_stream):
+                    promotion_started = True
                     try:
+                        if not capturing:
+                            num_accepted_tokens.record_stream(
+                                self._promotion_stream)
                         self._commit_accepted_base_state(acceptance)
                         if aux_beside:
                             self._commit_accepted_auxiliary_state(

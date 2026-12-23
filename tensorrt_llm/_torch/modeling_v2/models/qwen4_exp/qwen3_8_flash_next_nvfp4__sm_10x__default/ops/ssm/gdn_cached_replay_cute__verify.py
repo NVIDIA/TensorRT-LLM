@@ -2297,31 +2297,41 @@ def precompile(
     return len(keys)
 
 
-def norm_tpc_ok(n: int, t: int, commit: bool, config: Optional[dict] = None) -> bool:
+def norm_tpc_ok(
+    n: int, t: int, commit: bool, config: Optional[dict] = None, *, h: int = 16
+) -> bool:
     """Whether a call of `n` requests x `t` tokens can take the norm mode: whole v heads per CTA
     (tpc 8 or 24) or cluster-reduced v heads (tpc 1, 2, or 4), and `t` is even."""
-    cfg = dict(default_config(n, t, commit))
+    cfg = dict(default_config(n, t, commit, h=h, norm=True))
     if config:
         cfg.update(config)
     return cfg["tpc"] in (1, 2, 4, 8, 24) and t % 2 == 0
 
 
-def _compile(key, kern):
-    fn = _COMPILED.get(key)
+def _compile(key, kern, device=None):
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    cache_key = (dev_idx,) + key
+    fn = _COMPILED.get(cache_key)
     if fn is None:
-        dummy = torch.zeros(4, dtype=torch.int32, device="cuda")
-        i64 = cutlass.Int64(0)
-        fn = cute.compile(
-            kern,
-            from_dlpack(dummy, assumed_align=4).mark_layout_dynamic(leading_dim=0),
-            *([i64] * 34),
-            cutlass.Int32(1),
-            cutlass.Float32(1.0),
-            cutlass.Float32(1.0),
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--opt-level 2 --enable-tvm-ffi",
-        )
-        _COMPILED[key] = fn
+        with torch.cuda.device(dev):
+            dummy = torch.zeros(4, dtype=torch.int32, device=dev)
+            i64 = cutlass.Int64(0)
+            fn = cute.compile(
+                kern,
+                from_dlpack(dummy, assumed_align=4).mark_layout_dynamic(leading_dim=0),
+                *([i64] * 34),
+                cutlass.Int32(1),
+                cutlass.Float32(1.0),
+                cutlass.Float32(1.0),
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--opt-level 2 --enable-tvm-ffi",
+            )
+        _COMPILED[cache_key] = fn
     return fn
 
 
@@ -2492,14 +2502,15 @@ def cached_replay_update(
         separate_replay_slots=rsep,
         norm=norm is not None,
     )
-    assert norm is None or norm_tpc_ok(N, T, commit, config), (
-        f"the norm mode needs whole v heads a CTA and an even token count ({N} x {T})"
+    assert norm is None or norm_tpc_ok(N, T, commit, config, h=H), (
+        f"the norm mode needs tpc in (1, 2, 4, 8, 24) and an even token count ({N} x {T})"
     )
     use_wi = kw["use_wi"]
     key = tuple(sorted(kw.items()))
-    fn = _COMPILED.get(key)
+    dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    fn = _COMPILED.get((dev_idx,) + key)
     if fn is None:
-        fn = _compile(key, _Replay(**kw))
+        fn = _compile(key, _Replay(**kw), device=q.device)
     sidx = state_indices if state_indices.dtype == torch.int32 else state_indices.to(torch.int32)
     fn(
         sidx,

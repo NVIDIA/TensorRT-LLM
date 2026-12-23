@@ -113,10 +113,10 @@ def test_low_m_bf16_mm_t1c_plans_and_backwards_compat(monkeypatch):
 
 @_GPU
 @pytest.mark.parametrize("n", [128, 256, 1024, 31040, 62080])
-@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 6, 8])
 @pytest.mark.parametrize("round_logits", [True, False])
 def test_t1a_lm_head_argmax_parity(m: int, n: int, round_logits: bool):
-    """Exact argmax & max-val parity against FP32 reference across N and M=1..4."""
+    """Exact argmax & max-val parity against FP32 reference across N and M=1..8."""
     dev = torch.device("cuda")
     k = 2560
     g = torch.Generator(device=dev).manual_seed(1000 + m * 97 + n + int(round_logits) * 7)

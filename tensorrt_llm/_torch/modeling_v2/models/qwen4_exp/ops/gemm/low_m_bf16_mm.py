@@ -199,13 +199,16 @@ def plan(m: int, n: int, k: int, wide: int = 0, tep8_low_m: bool = False) -> _Pl
     split-K's own default tactic where that tactic takes it (the shared expert, the PLE
     projections), cuBLAS where it does not, and `_WIDE_DEFAULT_FIRST`'s shapes on that tactic
     ahead of the table. `wide` 3 / 4 override `_WIDE` at 17..`WIDE32_MAX_ROWS` with `_WIDE32`.
-    `tep8_low_m=True` enables `_TEP8_TABLE` (M <= 8) and `_TEP8_WIDE` (M = 9..16 under `wide`)."""
+    `tep8_low_m=True` enables `_TEP8_TABLE` (M <= 8) and `_TEP8_WIDE` (M = 9..32 under `wide`)."""
     if wide >= 3:
         if _WIDE32_MIN_ROWS < m <= WIDE32_MAX_ROWS:
             for bound, choice in _WIDE32.get((n, k), ()):
                 if m <= bound:
-                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
-                    return _Plan("splitk", tuple(choice[1:]))
+                    try:
+                        _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                        return _Plan("splitk", tuple(choice[1:]))
+                    except Exception:  # noqa: BLE001 — fall through to `_WIDE` / default / cuBLAS
+                        break
         wide -= 2
     if wide == 2 and (n, k) in _WIDE_DEFAULT_FIRST and m <= WIDE_MAX_ROWS:
         try:
@@ -214,10 +217,21 @@ def plan(m: int, n: int, k: int, wide: int = 0, tep8_low_m: bool = False) -> _Pl
             return _Plan("splitk", t)
         except Exception:  # noqa: BLE001 — a refused shape takes the table's rows below
             pass
-    table_rows = _TEP8_TABLE.get((n, k), ()) if tep8_low_m else ()
-    if not table_rows:
-        table_rows = _TABLE.get((n, k), ())
-    for bound, choice in table_rows:
+    if tep8_low_m:
+        for bound, choice in _TEP8_TABLE.get((n, k), ()):
+            if m <= bound:
+                try:
+                    if choice[0] == "direct":
+                        t = _fi_direct.DirectTactic(
+                            choice[1], choice[2], _fi_direct.default_tactic(m, n, k).rows_per_block
+                        )
+                        _fi_direct.validate_tactic(t, m, n, k)
+                        return _Plan("direct", tuple(choice[1:]) + (t.rows_per_block,))
+                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                    return _Plan("splitk", tuple(choice[1:]))
+                except Exception:  # noqa: BLE001 — fall through to `_TABLE`
+                    break
+    for bound, choice in _TABLE.get((n, k), ()):
         if m <= bound:
             if choice[0] == "direct":
                 t = _fi_direct.DirectTactic(
@@ -231,8 +245,11 @@ def plan(m: int, n: int, k: int, wide: int = 0, tep8_low_m: bool = False) -> _Pl
         if tep8_low_m:
             for bound, choice in _TEP8_WIDE.get((n, k), ()):
                 if m <= bound:
-                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
-                    return _Plan("splitk", tuple(choice[1:]))
+                    try:
+                        _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                        return _Plan("splitk", tuple(choice[1:]))
+                    except Exception:  # noqa: BLE001 — fall through to `_WIDE` / default / cuBLAS
+                        break
         for bound, choice in _WIDE.get((n, k), ()):
             if m <= bound:
                 try:

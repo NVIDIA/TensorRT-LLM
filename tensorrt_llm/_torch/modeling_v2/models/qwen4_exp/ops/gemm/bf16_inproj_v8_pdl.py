@@ -52,7 +52,12 @@ except ImportError:  # older CuTe DSL
 
 #: Default-off opt-in switch for routing trunk ``in_proj`` (M <= 8) to this kernel.
 INPROJ_V8_GEMV_ENV = "TRTLLM_QWEN4_EXP_INPROJ_V8_GEMV"
-_PDL = bool(get_env_enable_pdl())
+
+
+@functools.lru_cache(maxsize=None)
+def _is_sm103(dev_idx: int) -> bool:
+    return torch.cuda.get_device_capability(dev_idx) == (10, 3)
+
 
 #: Largest row count served by one launch (single m16n8k16 n=8 tile).
 MAX_ROWS = 8
@@ -220,8 +225,8 @@ def _ld_shared_v4_f32(addr: Int32, *, loc=None, ip=None):
         _struct_f32(4),
         [_i32(addr, loc, ip)],
         "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,r",
-        False,
+        "=f,=f,=f,=f,r,~{memory}",
+        True,
         loc=loc,
         ip=ip,
     )
@@ -722,6 +727,7 @@ def plan_inproj_v8(m: int, n: int, k: int) -> Tuple[int, int, int, int, str, boo
 
 @functools.lru_cache(maxsize=None)
 def _compiled_inproj_v8(
+    dev_idx: int,
     m: int,
     k: int,
     n_tile: int,
@@ -742,17 +748,18 @@ def _compiled_inproj_v8(
         early_pdl=early_pdl,
         tree_red=tree_red,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    z64 = Int64(0)
-    return cute_ext.compile(
-        kern,
-        z64,
-        z64,
-        z64,
-        Int32(0),
-        stream,
-        options=f"--ptxas-options -maxrregcount={maxr}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        z64 = Int64(0)
+        return cute_ext.compile(
+            kern,
+            z64,
+            z64,
+            z64,
+            Int32(0),
+            stream,
+            options=f"--ptxas-options -maxrregcount={maxr}",
+        )
 
 
 def _align_mat_a(x: torch.Tensor) -> torch.Tensor:
@@ -779,24 +786,39 @@ def bf16_inproj_v8_pdl(
     """
     assert mat_a.dtype == torch.bfloat16 and mat_b.dtype == torch.bfloat16, "bf16 operands only"
     assert mat_a.dim() == 2 and mat_b.dim() == 2
+    assert mat_a.is_cuda and mat_b.is_cuda and mat_a.device == mat_b.device, (
+        "operands must be on the same CUDA device"
+    )
     m, k = mat_a.shape
     k_b, n = mat_b.shape
-    assert k == k_b and k % 64 == 0 and 1 <= m <= MAX_ROWS and n >= 1
+    assert k == k_b and k % 64 == 0 and 0 <= m <= MAX_ROWS and n >= 1
     assert mat_b.stride(0) == 1 and mat_b.stride(1) == k, "mat_b must be dense col-major [K, N]"
     assert mat_b.data_ptr() % 32 == 0, "mat_b must be 32-byte aligned"
 
-    mat_a = _align_mat_a(mat_a)
     dev = mat_a.device
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
     else:
-        assert out.shape == (m, n) and out.dtype == torch.bfloat16 and out.is_contiguous()
+        assert (
+            out.shape == (m, n)
+            and out.dtype == torch.bfloat16
+            and out.is_contiguous()
+            and out.device == dev
+        )
         assert out.data_ptr() % 16 == 0, "out must be 16-byte aligned"
+    if m == 0:
+        return out
 
-    use_pdl = bool(pdl and _PDL)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if not _is_sm103(dev_idx):
+        raise RuntimeError(
+            f"bf16_inproj_v8_pdl requires SM103, got {torch.cuda.get_device_capability(dev_idx)}"
+        )
+    mat_a = _align_mat_a(mat_a)
+    use_pdl = bool(pdl and get_env_enable_pdl())
     n_tile, split_k, preload_chunks, maxr, early_pdl, tree_red = plan_inproj_v8(m, n, k)
     fn = _compiled_inproj_v8(
-        m, k, n_tile, split_k, preload_chunks, use_pdl, early_pdl, tree_red, maxr
+        dev_idx, m, k, n_tile, split_k, preload_chunks, use_pdl, early_pdl, tree_red, maxr
     )
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(
@@ -818,14 +840,21 @@ def precompile_inproj_v8(
         (4352, 2560),
     ),
     pdl: bool = True,
+    device: Optional[torch.device | int] = None,
 ) -> None:
     """Warm the CuTe DSL compilation cache before CUDA-graph capture."""
-    use_pdl = bool(pdl and _PDL)
+    if device is None:
+        dev_idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        dev_idx = device
+    else:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    use_pdl = bool(pdl and get_env_enable_pdl())
     for n, k in shapes:
         for m in rows:
             n_tile, split_k, preload_chunks, maxr, early_pdl, tree_red = plan_inproj_v8(m, n, k)
             _compiled_inproj_v8(
-                m, k, n_tile, split_k, preload_chunks, use_pdl, early_pdl, tree_red, maxr
+                dev_idx, m, k, n_tile, split_k, preload_chunks, use_pdl, early_pdl, tree_red, maxr
             )
 
 

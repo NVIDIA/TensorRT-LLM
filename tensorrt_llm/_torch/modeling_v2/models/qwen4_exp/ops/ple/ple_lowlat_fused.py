@@ -74,7 +74,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inje
 
 #: Default-OFF opt-in environment switch for W4-C3 fused low-latency PLE ops.
 PLE_LOWLAT_FUSED_ENV = "TRTLLM_QWEN4_EXP_PLE_LOWLAT_FUSED"
-_PDL = bool(get_env_enable_pdl())
 
 #: Maximum token rows M served by ``ple_kv_proj_v8_pdl`` and ``ple_tail_fused_pdl``.
 MAX_ROWS = 16
@@ -1880,6 +1879,7 @@ def plan_ple_tail(num_seqs: int, max_rows: int) -> Tuple[int, int, int, int]:
 
 @functools.lru_cache(maxsize=None)
 def _compiled_ple_kv_proj(
+    dev_idx: int,
     m: int,
     k: int,
     warps: int,
@@ -1894,25 +1894,27 @@ def _compiled_ple_kv_proj(
         grid_ctas=grid_ctas,
         pdl=pdl,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    z64 = Int64(0)
-    z32 = Int32(0)
-    return cute_ext.compile(
-        kern,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z32,
-        z32,
-        stream,
-        options=f"--ptxas-options -maxrregcount={maxr}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        z64 = Int64(0)
+        z32 = Int32(0)
+        return cute_ext.compile(
+            kern,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z32,
+            z32,
+            stream,
+            options=f"--ptxas-options -maxrregcount={maxr}",
+        )
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_ple_tail(
+    dev_idx: int,
     hidden: int,
     hc_count: int,
     ksize: int,
@@ -1951,51 +1953,52 @@ def _compiled_ple_tail(
         pdl=pdl,
         early_launch=early_launch,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    z64 = Int64(0)
-    z32 = Int32(0)
-    zf = Float32(0.0)
-    return cute_ext.compile(
-        kern,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        zf,
-        zf,
-        zf,
-        z64,
-        z32,
-        z32,
-        stream,
-        options=f"--ptxas-options -maxrregcount={maxr}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        z64 = Int64(0)
+        z32 = Int32(0)
+        zf = Float32(0.0)
+        return cute_ext.compile(
+            kern,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            zf,
+            zf,
+            zf,
+            z64,
+            z32,
+            z32,
+            stream,
+            options=f"--ptxas-options -maxrregcount={maxr}",
+        )
 
 
 def _align_row_major_32(x: torch.Tensor) -> torch.Tensor:
@@ -2035,30 +2038,43 @@ def ple_kv_proj_v8_pdl(
     assert ple_val.stride(0) == 1 and ple_val.stride(1) == k
     assert ple_key.data_ptr() % 32 == 0 and ple_val.data_ptr() % 32 == 0
 
-    ngram = _align_row_major_32(ngram)
+    assert ngram.is_cuda and ple_key.is_cuda and ple_val.is_cuda
+    assert ngram.device == ple_key.device == ple_val.device
     dev = ngram.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if not _is_sm103(dev_idx):
+        raise RuntimeError(
+            f"ple_kv_proj_v8_pdl requires SM103, got {torch.cuda.get_device_capability(dev_idx)}"
+        )
+    ngram = _align_row_major_32(ngram)
     if out_key is None:
         out_key = torch.empty((m, n_key), dtype=torch.bfloat16, device=dev)
     else:
         assert (
-            out_key.shape == (m, n_key)
+            out_key.is_cuda
+            and out_key.device == dev
+            and out_key.shape == (m, n_key)
             and out_key.dtype == torch.bfloat16
             and out_key.is_contiguous()
+            and (n_key % 8 != 0 or out_key.data_ptr() % 16 == 0)
         )
     if out_val is None:
         out_val = torch.empty((m, n_val), dtype=torch.bfloat16, device=dev)
     else:
         assert (
-            out_val.shape == (m, n_val)
+            out_val.is_cuda
+            and out_val.device == dev
+            and out_val.shape == (m, n_val)
             and out_val.dtype == torch.bfloat16
             and out_val.is_contiguous()
+            and (n_val % 8 != 0 or out_val.data_ptr() % 16 == 0)
         )
 
-    use_pdl = bool(pdl and _PDL)
+    use_pdl = bool(pdl and get_env_enable_pdl())
     warps, grid_ctas, maxr = (
         plan_override if plan_override is not None else plan_ple_kv_proj(m, k, n_key, n_val)
     )
-    fn = _compiled_ple_kv_proj(m, k, warps, grid_ctas, use_pdl, maxr)
+    fn = _compiled_ple_kv_proj(dev_idx, m, k, warps, grid_ctas, use_pdl, maxr)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(
         Int64(ngram.data_ptr()),
@@ -2121,35 +2137,119 @@ def ple_tail_fused_pdl(
         hc_out, normed = out
     num_seqs = state_indices.shape[0]
     if num_seqs == 0 or rows == 0:
-        return hc_out, normed
+        return (hc_out, None) if skip_next_norm else (hc_out, normed)
+
+    max_p, cluster_size, vec, maxr = (
+        plan_override if plan_override is not None else plan_ple_tail(num_seqs, max_rows)
+    )
+    dev = hc.device
+    dev_idx = (
+        (dev.index if dev.index is not None else torch.cuda.current_device()) if hc.is_cuda else -1
+    )
+    act_align = 4 * vec
+    cw_align = 8 * vec
+
+    def _row_bf16_ok(t: torch.Tensor) -> bool:
+        return (
+            t.is_cuda
+            and t.device == dev
+            and t.dtype == torch.bfloat16
+            and t.dim() == 2
+            and t.stride(1) == 1
+            and t.data_ptr() % act_align == 0
+            and (t.shape[0] <= 1 or (t.stride(0) * 2) % act_align == 0)
+        )
+
+    def _norm_bf16_ok(t: torch.Tensor) -> bool:
+        return (
+            t.is_cuda
+            and t.device == dev
+            and t.dtype == torch.bfloat16
+            and t.is_contiguous()
+            and t.data_ptr() % act_align == 0
+        )
+
+    inject_ok = True
+    if inject_block is not None:
+        blk_t, inj_t, sh_t, gate_t = inject_block
+        inject_ok = (
+            _row_bf16_ok(blk_t)
+            and inj_t.is_cuda
+            and inj_t.device == dev
+            and inj_t.dtype == torch.bfloat16
+            and inj_t.dim() == 2
+            and inj_t.stride(1) == 1
+            and (
+                sh_t is None
+                or (
+                    _row_bf16_ok(sh_t)
+                    and gate_t is not None
+                    and gate_t.is_cuda
+                    and gate_t.device == dev
+                    and gate_t.dtype == torch.bfloat16
+                )
+            )
+        )
 
     if (
-        hc.dtype != torch.bfloat16
+        not hc.is_cuda
+        or not _is_sm103(dev_idx)
         or not supports_ple_tail(rows, width, hc_count, ksize, dilation, state_len, max_rows)
-        or conv_states.data_ptr() % 16 != 0
-        or (conv_states.stride(0) * 2) % 16 != 0
-        or hc.data_ptr() % 8 != 0
-        or key.data_ptr() % 8 != 0
-        or value.data_ptr() % 8 != 0
-        or hc_out.data_ptr() % 8 != 0
+        or not _row_bf16_ok(hc)
+        or not _row_bf16_ok(key)
+        or not _row_bf16_ok(value)
+        or not _row_bf16_ok(hc_out)
+        or not _norm_bf16_ok(key_norm)
+        or not _norm_bf16_ok(query_norm)
+        or not _norm_bf16_ok(conv_norm)
+        or not (
+            conv_weight.is_cuda
+            and conv_weight.device == dev
+            and conv_weight.dtype == torch.bfloat16
+            and conv_weight.is_contiguous()
+            and conv_weight.data_ptr() % cw_align == 0
+        )
+        or not (
+            conv_states.is_cuda
+            and conv_states.device == dev
+            and conv_states.dtype == torch.bfloat16
+            and conv_states.stride()[1:] == (state_len, 1)
+            and conv_states.data_ptr() % 16 == 0
+            and (conv_states.stride(0) * 2) % 16 == 0
+        )
+        or not (
+            state_indices.is_cuda
+            and state_indices.device == dev
+            and state_indices.is_contiguous()
+            and query_start_loc.is_cuda
+            and query_start_loc.device == dev
+            and query_start_loc.is_contiguous()
+        )
+        or (conv_input is not None and not _row_bf16_ok(conv_input))
         or (
             not skip_next_norm
-            and (normed is None or normed.data_ptr() % 8 != 0 or next_norm is None)
+            and (
+                normed is None
+                or not _row_bf16_ok(normed)
+                or next_norm is None
+                or not _norm_bf16_ok(next_norm)
+            )
         )
         or (
             has_initial_states is not None
-            and has_initial_states.dtype not in (torch.bool, torch.uint8, torch.int8)
+            and (
+                not has_initial_states.is_cuda
+                or has_initial_states.device != dev
+                or not has_initial_states.is_contiguous()
+                or has_initial_states.dtype not in (torch.bool, torch.uint8, torch.int8)
+            )
         )
-        or (
-            inject_block is not None
-            and inject_block[2] is not None
-            and inject_block[3].dtype != torch.bfloat16
-        )
+        or not inject_ok
     ):
         nm_fb = (
-            normed
-            if normed is not None
-            else torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
+            torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
+            if (skip_next_norm or normed is None)
+            else normed
         )
         nx_fb = next_norm if next_norm is not None else conv_norm
         res_hc, res_nm = ple_gate_conv_inject_norm(
@@ -2215,11 +2315,9 @@ def ple_tail_fused_pdl(
     slots_is_i64 = state_indices.dtype == torch.int64
     assert slots_is_i64 or state_indices.dtype == torch.int32
 
-    use_pdl = bool(pdl and _PDL)
-    max_p, cluster_size, vec, maxr = (
-        plan_override if plan_override is not None else plan_ple_tail(num_seqs, max_rows)
-    )
+    use_pdl = bool(pdl and get_env_enable_pdl())
     fn = _compiled_ple_tail(
+        dev_idx,
         hidden,
         hc_count,
         ksize,
@@ -2280,46 +2378,56 @@ def ple_tail_fused_pdl(
         Int32(num_seqs),
         stream,
     )
-    return hc_out, normed
+    return (hc_out, None) if skip_next_norm else (hc_out, normed)
 
 
 def precompile_ple_lowlat_fused(
     rows: Tuple[int, ...] = (1, 4, 8, 12, 16),
     max_ps: Tuple[int, ...] = (1, 4),
     pdl: bool = True,
+    device: Optional[torch.device | int] = None,
 ) -> None:
     """Warm CuTe-DSL compilation caches before CUDA-graph capture."""
-    use_pdl = bool(pdl and _PDL)
+    if device is None:
+        dev_idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        dev_idx = device
+    else:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    use_pdl = bool(pdl and get_env_enable_pdl())
     for m in rows:
         if supports_ple_kv_proj(m, PLE_K, PLE_N_KEY, PLE_N_VAL):
             warps, gc, maxr = plan_ple_kv_proj(m, PLE_K, PLE_N_KEY, PLE_N_VAL)
-            _compiled_ple_kv_proj(m, PLE_K, warps, gc, use_pdl, maxr)
+            _compiled_ple_kv_proj(dev_idx, m, PLE_K, warps, gc, use_pdl, maxr)
     for mp in max_ps:
-        for num_seqs in (1, 4):
+        for num_seqs in (1, 5, 9):
             max_p, cs, vec, maxr = plan_ple_tail(num_seqs, mp)
             for has_inj in (False, True):
-                for has_ci in (False, True):
-                    for skip_n in (False, True):
-                        _compiled_ple_tail(
-                            CKPT_HIDDEN,
-                            CKPT_HC_COUNT,
-                            PLE_CONV_KSIZE,
-                            CKPT_DILATION,
-                            PLE_CONV_STATE,
-                            max_p,
-                            cs,
-                            vec,
-                            has_inj,
-                            False,
-                            False,
-                            has_ci,
-                            skip_n,
-                            True,
-                            False,
-                            use_pdl,
-                            True,
-                            maxr,
-                        )
+                shared_opts = (False, True) if has_inj else (False,)
+                for has_shared in shared_opts:
+                    for has_ci in (False, True):
+                        for skip_n in (False, True):
+                            _compiled_ple_tail(
+                                dev_idx,
+                                CKPT_HIDDEN,
+                                CKPT_HC_COUNT,
+                                PLE_CONV_KSIZE,
+                                CKPT_DILATION,
+                                PLE_CONV_STATE,
+                                max_p,
+                                cs,
+                                vec,
+                                has_inj,
+                                has_shared,
+                                False,
+                                has_ci,
+                                skip_n,
+                                True,
+                                False,
+                                use_pdl,
+                                True,
+                                maxr,
+                            )
 
 
 # =============================================================================

@@ -24,6 +24,8 @@ from cutlass import Float32, Int32, Int64, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 HEAD_DIM = 128
 K_LD = 128
 
@@ -31,6 +33,11 @@ K_LD = 128
 @functools.lru_cache(maxsize=None)
 def _sm_count(device_index: int) -> int:
     return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_ge_89(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) >= (8, 9)
 
 
 @dsl_user_op
@@ -77,6 +84,21 @@ def _sts1(saddr: Int32, v: Int32, *, loc=None, ip=None) -> None:
         [saddr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
         "st.shared.u32 [$0], $1;",
         "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _stg1f(addr: Int64, a: Float32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip), a.ir_value(loc=loc, ip=ip)],
+        "st.global.f32 [$0], $1;",
+        "l,f",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -675,12 +697,21 @@ class IdxFp8CuteFlatV2:
                             if (g & 3) == 0:
                                 col = col0_tile + n_local + 2 * c
                                 if oka & (col < vis_a):
-                                    _stg2f(out_a + Int64(col) * 4, s0 * scale, s1 * scale)
+                                    if col + 1 < vis_a:
+                                        _stg2f(out_a + Int64(col) * 4, s0 * scale, s1 * scale)
+                                    else:
+                                        _stg1f(out_a + Int64(col) * 4, s0 * scale)
                                 if okb & (col < vis_b):
-                                    _stg2f(out_b + Int64(col) * 4, s2 * scale, s3 * scale)
+                                    if col + 1 < vis_b:
+                                        _stg2f(out_b + Int64(col) * 4, s2 * scale, s3 * scale)
+                                    else:
+                                        _stg1f(out_b + Int64(col) * 4, s2 * scale)
                                 if const_expr(rpr > 4):
                                     if okc & (col < vis_c):
-                                        _stg2f(out_c + Int64(col) * 4, t0 * scale, t1 * scale)
+                                        if col + 1 < vis_c:
+                                            _stg2f(out_c + Int64(col) * 4, t0 * scale, t1 * scale)
+                                        else:
+                                            _stg1f(out_c + Int64(col) * 4, t0 * scale)
                     cute.arch.cp_async_wait_group(0)
                     cute.arch.sync_threads()
 
@@ -709,9 +740,6 @@ def qsa_index_rpr56_enabled() -> bool:
     )
 
 
-_QSA_INDEX_RPR56_ON = qsa_index_rpr56_enabled()
-
-
 def qsa_index_scores_fp8_cute_flat(
     q: torch.Tensor,
     index_cache: torch.Tensor,
@@ -723,6 +751,8 @@ def qsa_index_scores_fp8_cute_flat(
     rows_per_request: int = 4,
     early: bool = False,
     out: torch.Tensor | None = None,
+    *,
+    pf_tiles: int | None = None,
 ) -> torch.Tensor:
     """Drop-in bitwise-exact (`max_diff=0.0`) flat CuTe DSL FP8 index scorer for decode `rpr == 4`
     (and `rpr in (5, 6)` when `TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56=1`).
@@ -738,10 +768,26 @@ def qsa_index_scores_fp8_cute_flat(
         )
     else:
         assert rpr == 4
+    assert q.is_cuda and index_cache.is_cuda and block_table.is_cuda
+    assert query_positions.is_cuda and request_indices.is_cuda
+    assert (
+        q.device
+        == index_cache.device
+        == block_table.device
+        == query_positions.device
+        == request_indices.device
+    )
     assert num_heads == 4 and head_dim == HEAD_DIM and compress_ratio == 4
-    assert q.dtype == torch.bfloat16 and q.stride(1) == HEAD_DIM and q.stride(2) == 1
+    assert (
+        q.dtype == torch.bfloat16
+        and q.stride(1) == HEAD_DIM
+        and q.stride(2) == 1
+        and q.data_ptr() % 4 == 0
+        and q.stride(0) % 2 == 0
+    )
     bt_width = block_table.shape[1]
     num_requests = block_table.shape[0]
+    assert num_requests > 0 and bt_width > 0
     assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
     assert block_table.stride(0) == bt_width
     assert query_positions.dtype in (torch.int32, torch.int64) and (
@@ -758,28 +804,44 @@ def qsa_index_scores_fp8_cute_flat(
         out = torch.empty((rows, max_blocks), dtype=torch.float32, device=q.device)
     else:
         assert (
-            out.dtype == torch.float32
+            out.is_cuda
+            and out.device == q.device
+            and out.dtype == torch.float32
             and out.stride(1) == 1
             and out.stride(0) % 2 == 0
             and out.data_ptr() % 8 == 0
         )
     if rows == 0:
         return out
+    dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    if not _sm_ge_89(dev_idx):
+        raise RuntimeError(
+            f"qsa_index_scores_fp8_cute_flat requires SM89+, got "
+            f"{torch.cuda.get_device_capability(dev_idx)}"
+        )
     compact = (
         index_cache.dtype == torch.float8_e4m3fn
         and index_cache.shape[1] == tokens_per_block // compress_ratio
     )
     cache8 = index_cache if compact else index_cache.view(torch.float8_e4m3fn)
-    sm_cnt = _sm_count(q.device.index or 0)
+    assert (
+        cache8.stride(-1) == 1
+        and cache8.data_ptr() % 16 == 0
+        and cache8.stride(0) % 16 == 0
+        and cache8.stride(1) % 16 == 0
+    ), "index_cache must be 16-byte aligned with unit inner stride"
+    sm_cnt = _sm_count(dev_idx)
     progs = _CUTE_FLAT_CTAS_PER_SM * sm_cnt
-    use_pdl = (
-        (_CUTE_FLAT_PDL_ENV not in ("0", "false", "off", "no"))
-        if _CUTE_FLAT_PDL_ENV
-        else bool(early)
+    use_pdl = bool(early and get_env_enable_pdl()) and _CUTE_FLAT_PDL_ENV.lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
     )
-    pf_t = _CUTE_FLAT_PF if use_pdl else 0
+    pf_t = (_CUTE_FLAT_PF if pf_tiles is None else int(pf_tiles)) if use_pdl else 0
     stg = _CUTE_FLAT_STAGES
-    key = (rpr, tokens_per_block, progs, pf_t, stg, bool(use_pdl), bool(compact))
+    assert stg >= 2, f"TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_STAGES must be >= 2, got {stg}"
+    key = (dev_idx, rpr, tokens_per_block, progs, pf_t, stg, bool(use_pdl), bool(compact))
     fn = _COMPILED_FLAT.get(key)
     if fn is None:
         kern = IdxFp8CuteFlatV2(
@@ -794,26 +856,27 @@ def qsa_index_scores_fp8_cute_flat(
             compact_cache=bool(compact),
             rpr=rpr,
         )
-        fn = cute.compile(
-            kern,
-            Int64(q.data_ptr()),
-            Int64(cache8.data_ptr()),
-            Int64(block_table.data_ptr()),
-            Int64(query_positions.data_ptr()),
-            Int64(request_indices.data_ptr()),
-            Int64(out.data_ptr()),
-            Int32(rows),
-            Int32(q.stride(0)),
-            Int64(cache8.stride(0)),
-            Int64(cache8.stride(1)),
-            Int32(out.stride(0)),
-            Int32(max_blocks),
-            Int32(bt_width),
-            Int32(num_requests),
-            Int32(query_positions.element_size()),
-            Int32(groups),
-            cuda.CUstream(0),
-        )
+        with torch.cuda.device(q.device):
+            fn = cute.compile(
+                kern,
+                Int64(q.data_ptr()),
+                Int64(cache8.data_ptr()),
+                Int64(block_table.data_ptr()),
+                Int64(query_positions.data_ptr()),
+                Int64(request_indices.data_ptr()),
+                Int64(out.data_ptr()),
+                Int32(rows),
+                Int32(q.stride(0)),
+                Int64(cache8.stride(0)),
+                Int64(cache8.stride(1)),
+                Int32(out.stride(0)),
+                Int32(max_blocks),
+                Int32(bt_width),
+                Int32(num_requests),
+                Int32(query_positions.element_size()),
+                Int32(groups),
+                cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream),
+            )
         _COMPILED_FLAT[key] = fn
     fn(
         Int64(q.data_ptr()),
@@ -832,7 +895,7 @@ def qsa_index_scores_fp8_cute_flat(
         Int32(num_requests),
         Int32(query_positions.element_size()),
         Int32(groups),
-        cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream),
     )
     return out
 
@@ -954,10 +1017,19 @@ if __name__ == "__main__":
                 os.environ[_QSA_INDEX_RPR56_ENV] = prev_rpr56
             out_b = torch.zeros_like(ref_s)
             for pf_v in (0, 1, 2):
-                os.environ["TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT_PF"] = str(pf_v)
                 out_b.zero_()
                 qsa_index_scores_fp8_cute_flat(
-                    iq, icaches[0], bt, pos, req_idx, TPB, 4, rpr_v, early=True, out=out_b
+                    iq,
+                    icaches[0],
+                    bt,
+                    pos,
+                    req_idx,
+                    TPB,
+                    4,
+                    rpr_v,
+                    early=True,
+                    out=out_b,
+                    pf_tiles=pf_v,
                 )
                 torch.cuda.synchronize()
                 md = max(
@@ -998,7 +1070,8 @@ if __name__ == "__main__":
                         4,
                         rpr_v,
                         early=True,
-                        out=out_b,  # noqa: E741
+                        out=out_b,
+                        pf_tiles=pf_v,
                     )
                 )
                 print(

@@ -47,8 +47,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject
     _sigmoid,
 )
 
-_PDL = bool(get_env_enable_pdl())
-
 #: Qwen3.8-Flash-Next's hyper-connection bottleneck width (Qwen4-35B-A3B: 256, hidden 2048).
 RANK = 320
 #: (hidden, rank) pairs compiled for: Qwen3.8-Flash-Next and Qwen4-35B-A3B.
@@ -719,7 +717,7 @@ def first_rows(
         rows,
         has_inject,
         has_shared,
-        _PDL,
+        bool(get_env_enable_pdl()),
         hyper_input.stride(0),
         blk.stride(0),
         gate.stride(0),
@@ -1189,29 +1187,30 @@ class _Mix2Transposed4W:
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_mix_1wave(hidden, streams, rank, rows, hc_stride, pdl, use_cg):
+def _compiled_mix_1wave(dev_idx, hidden, streams, rank, rows, hc_stride, pdl, use_cg):
     kern = _Mix2Transposed4W(
         hidden=hidden, streams=streams, rank=rank, rows=rows, pdl=pdl, use_cg=use_cg
     )
-    dev, bf = "cuda", torch.bfloat16
+    dev, bf = torch.device("cuda", dev_idx), torch.bfloat16
     width = hidden * streams
-    low = torch.empty(rows, rank, dtype=bf, device=dev)
-    rstd = torch.empty(rows, streams, dtype=torch.float32, device=dev)
-    up = torch.empty(width, rank, dtype=bf, device=dev)
-    hc = torch.empty(rows, hc_stride, dtype=bf, device=dev)[:, :width]
-    norm = torch.empty(1, width, dtype=bf, device=dev)
-    mixed = torch.empty(rows, hidden, dtype=bf, device=dev)
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute_ext.compile(
-        kern,
-        _dl(low),
-        _dl(rstd, 4),
-        _dl(up),
-        _dl(hc, 16),
-        _dl(norm, 2),
-        _dl(mixed, 2),
-        stream,
-    )
+    with torch.cuda.device(dev):
+        low = torch.empty(rows, rank, dtype=bf, device=dev)
+        rstd = torch.empty(rows, streams, dtype=torch.float32, device=dev)
+        up = torch.empty(width, rank, dtype=bf, device=dev)
+        hc = torch.empty(rows, hc_stride, dtype=bf, device=dev)[:, :width]
+        norm = torch.empty(1, width, dtype=bf, device=dev)
+        mixed = torch.empty(rows, hidden, dtype=bf, device=dev)
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+        return cute_ext.compile(
+            kern,
+            _dl(low),
+            _dl(rstd, 4),
+            _dl(up),
+            _dl(hc, 16),
+            _dl(norm, 2),
+            _dl(mixed, 2),
+            stream,
+        )
 
 
 @functools.lru_cache(maxsize=None)
@@ -1244,7 +1243,7 @@ def mix_rows(low, rstd, up, hc_out, norm_weight, hc_count):
     rank = up.shape[0]
     dev, dt = hc_out.device, hc_out.dtype
     mixed = torch.empty((rows, hidden), dtype=dt, device=dev)
-    pdl = _PDL
+    pdl = bool(get_env_enable_pdl())
     up_t = up.t()
     r128 = lambda n: -(-n // 128) * 128  # noqa: E731
     ld = rank + PAD
@@ -1264,7 +1263,10 @@ def mix_rows(low, rstd, up, hc_out, norm_weight, hc_count):
         )
     )
     if use_1wave:
-        fn = _compiled_mix_1wave(hidden, hc_count, rank, rows, hc_out.stride(0), pdl, rows <= 12)
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        fn = _compiled_mix_1wave(
+            dev_idx, hidden, hc_count, rank, rows, hc_out.stride(0), pdl, rows <= 12
+        )
     else:
         fn = _compiled_mix(hidden, hc_count, rank, rows, hc_out.stride(0), pdl)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)

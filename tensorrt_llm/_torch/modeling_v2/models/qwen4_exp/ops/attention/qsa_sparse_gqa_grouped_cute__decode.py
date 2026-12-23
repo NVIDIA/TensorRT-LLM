@@ -2687,25 +2687,20 @@ def sparse_gqa_grouped(
     # the reach starts at the caller's `min_groups` (else at the call's own count), so a later
     # call at fewer groups than the first, but not fewer than the caller routes, compiles none.
     floor = min(MIN_GROUPS, n_groups if min_groups is None else int(min_groups))
-    flavours = [(gated, gate_t, gate_stride, gate_hs)]
-    for f_gated, f_gate, f_stride, f_hs in flavours:
-        f_key = key[:13] + (f_gated,) + key[14:]
-        planned_key = f_key[:5] + f_key[7:] + (floor,)
-        if planned_key in _PLANNED:
-            continue
-        f_kw = dict(kern_kw, gated=f_gated)
-        f_args = grouped_args(f_gate, f_stride, f_hs)
-        f_merge = merge_args_of(f_gate, f_stride, f_hs)
+    planned_key = key[:5] + key[7:] + (floor,)
+    if planned_key not in _PLANNED:
+        f_args = grouped_args(gate_t, gate_stride, gate_hs)
+        f_merge = merge_args_of(gate_t, gate_stride, gate_hs)
         for plan_splits_, plan_tail in reachable_plans(
             block_table.shape[0], num_kv_heads, width, _num_sms(q.device.index or 0), floor
         ):
             if _layout(rpr, group, width, 1 if plan_tail else plan_splits_) is None:
                 continue
-            _compile_grouped(f_key[:5] + (plan_splits_, plan_tail) + f_key[7:], f_kw, f_args)
+            _compile_grouped(key[:5] + (plan_splits_, plan_tail) + key[7:], kern_kw, f_args)
             if plan_tail or plan_splits_ > 1:
-                _compile_merge(num_q_heads, plan_splits_, f_gated, use_pdl, f_merge, f_gate.dim())
+                _compile_merge(num_q_heads, plan_splits_, gated, use_pdl, f_merge, gate_t.dim())
         if bal_fits and reaches_balanced(block_table.shape[0], num_kv_heads, n_sms):
-            _compile_grouped(f_key[:5] + (1, "bal") + f_key[7:], f_kw, f_args)
+            _compile_grouped(key[:5] + (1, "bal") + key[7:], kern_kw, f_args)
             _compile_plan(pkey, plan_kw, plan_args)
         _PLANNED.add(planned_key)
     fn = _compile_grouped(key, kern_kw, compile_args)

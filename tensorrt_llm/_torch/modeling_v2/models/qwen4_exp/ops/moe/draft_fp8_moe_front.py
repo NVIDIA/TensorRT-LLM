@@ -49,7 +49,12 @@ HIDDEN = 2560
 
 def draft_fp8_moe_front_enabled() -> bool:
     """Whether the fused draft FP8 MoE front opt-in switch is enabled (default False)."""
-    return os.environ.get(DRAFT_FP8_MOE_FRONT_ENV, "0").strip() == "1"
+    return os.environ.get(DRAFT_FP8_MOE_FRONT_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 @triton.jit
@@ -141,8 +146,12 @@ def _draft_fp8_moe_front_kernel(
 
 
 @functools.cache
+def _sm_ge_90(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
+
+
 def _pdl(device_index: int) -> bool:
-    return get_env_enable_pdl() and torch.cuda.get_device_capability(device_index)[0] >= 9
+    return bool(get_env_enable_pdl()) and _sm_ge_90(device_index)
 
 
 #: Tuned (num_warps, separate_quant) per padded row count on GB300 (SM103):
@@ -236,6 +245,8 @@ class DraftFp8MoeFront(OpWrapper):
         self, x: torch.Tensor, router_rows: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = x.shape[0]
+        if not (1 <= rows <= MAX_ROWS):
+            raise ValueError(f"draft_fp8_moe_front expects 1 <= rows <= {MAX_ROWS}, got {rows}")
         logits = torch.empty([rows, EXPERTS], dtype=torch.bfloat16, device=x.device)
         xq = torch.empty([rows, HIDDEN], dtype=torch.float8_e4m3fn, device=x.device)
         xsf = torch.empty([HIDDEN // QUANT_BLOCK, rows], dtype=torch.float32, device=x.device)

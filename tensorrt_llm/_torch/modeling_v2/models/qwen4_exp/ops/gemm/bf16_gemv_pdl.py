@@ -413,7 +413,12 @@ SHARDED_SHARED_K = 2560
 SHARDED_SHARED_INTER_QS = (80, 160)
 #: Opt-in default-off switch for routing `modeling.py:_tep_finar_quarter` (M <= 16) to these kernels.
 TEP_FINAR_SHARED_PDL_ENV = "TRTLLM_QWEN4_EXP_TEP_FINAR_SHARED_PDL"
-_PDL = bool(get_env_enable_pdl())
+
+
+@functools.lru_cache(maxsize=None)
+def _is_sm103(dev_idx: int) -> bool:
+    return torch.cuda.get_device_capability(dev_idx) == (10, 3)
+
 
 _SmemAllocator = getattr(
     getattr(cutlass, "memory", None), "SmemAllocator", cutlass.utils.SmemAllocator
@@ -1213,26 +1218,29 @@ class _ShardedDownMmaFp32Kernel:
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_sharded_gate_up_silu(rows: int, k: int, inter_q: int, has_gate: bool, pdl: bool):
+def _compiled_sharded_gate_up_silu(
+    dev_idx: int, rows: int, k: int, inter_q: int, has_gate: bool, pdl: bool
+):
     ks, kw, nt, maxreg = sharded_gate_up_silu_tiling(rows, inter_q)
     kern = _ShardedGateUpSiluMmaKernel(
         rows=rows, k=k, inter_q=inter_q, ks=ks, kw=kw, nt=nt, has_gate=has_gate, pdl=pdl
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(
-        kern,
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        stream,
-        options=f"--enable-tvm-ffi --ptxas-options -maxrregcount={maxreg}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        return cute.compile(
+            kern,
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            stream,
+            options=f"--enable-tvm-ffi --ptxas-options -maxrregcount={maxreg}",
+        )
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_sharded_down_fp32(
-    rows: int, n: int, k: int, has_gate: bool, gate_is_fp32: bool, pdl: bool
+    dev_idx: int, rows: int, n: int, k: int, has_gate: bool, gate_is_fp32: bool, pdl: bool
 ):
     warps, n8, maxreg = sharded_down_fp32_tiling(rows, k)
     kern = _ShardedDownMmaFp32Kernel(
@@ -1245,17 +1253,18 @@ def _compiled_sharded_down_fp32(
         gate_is_fp32=gate_is_fp32,
         pdl=pdl,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(
-        kern,
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        stream,
-        options=f"--enable-tvm-ffi --ptxas-options -maxrregcount={maxreg}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        return cute.compile(
+            kern,
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            stream,
+            options=f"--enable-tvm-ffi --ptxas-options -maxrregcount={maxreg}",
+        )
 
 
 def launch_sharded_gate_up_silu(
@@ -1266,13 +1275,26 @@ def launch_sharded_gate_up_silu(
     pdl: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Launch the SM103 PDL fused sharded gate_up + SiLU-and-mul (+ optional gate_logit) kernel."""
+    assert mat_a.dim() == 2 and mat_b.dim() == 2
+    assert mat_a.is_cuda and mat_b.is_cuda and mat_a.device == mat_b.device
+    assert mat_a.dtype == torch.bfloat16 and mat_b.dtype == torch.bfloat16
     m, k = mat_a.shape
+    need_n = 2 * inter_q + (1 if return_gate_logit else 0)
+    assert mat_b.shape[0] == k and mat_b.shape[1] >= need_n
+    assert mat_a.is_contiguous() and mat_b.stride(0) == 1 and mat_b.stride(1) == k
+    assert mat_a.data_ptr() % 16 == 0 and mat_b.data_ptr() % 16 == 0
     dev = mat_a.device
-    pdl = bool(pdl and _PDL)
+    pdl = bool(pdl and get_env_enable_pdl())
     act = torch.empty((m, inter_q), dtype=mat_a.dtype, device=dev)
     gate = torch.empty((m, 1), dtype=mat_a.dtype, device=dev) if return_gate_logit else None
     if m > 0:
-        fn = _compiled_sharded_gate_up_silu(m, k, inter_q, bool(return_gate_logit), pdl)
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        if not _is_sm103(dev_idx):
+            raise RuntimeError(
+                f"launch_sharded_gate_up_silu requires SM103, got "
+                f"{torch.cuda.get_device_capability(dev_idx)}"
+            )
+        fn = _compiled_sharded_gate_up_silu(dev_idx, m, k, inter_q, bool(return_gate_logit), pdl)
         stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
         fn(
             mat_a.data_ptr(),
@@ -1291,15 +1313,33 @@ def launch_sharded_down_fp32(
     pdl: bool = True,
 ) -> torch.Tensor:
     """Launch the SM103 PDL sharded down projection with fp32 output (+ optional sigmoid gate)."""
+    assert mat_a.dim() == 2 and mat_b.dim() == 2
+    assert mat_a.is_cuda and mat_b.is_cuda and mat_a.device == mat_b.device
+    assert mat_a.dtype == torch.bfloat16 and mat_b.dtype == torch.bfloat16
     m, k = mat_a.shape
     n = mat_b.shape[1]
+    assert mat_b.shape[0] == k
+    assert mat_a.is_contiguous() and mat_b.stride(0) == 1 and mat_b.stride(1) == k
+    assert mat_a.data_ptr() % 16 == 0 and mat_b.data_ptr() % 16 == 0
     dev = mat_a.device
-    pdl = bool(pdl and _PDL)
+    pdl = bool(pdl and get_env_enable_pdl())
     out = torch.empty((m, n), dtype=torch.float32, device=dev)
     if m > 0:
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        if not _is_sm103(dev_idx):
+            raise RuntimeError(
+                f"launch_sharded_down_fp32 requires SM103, got "
+                f"{torch.cuda.get_device_capability(dev_idx)}"
+            )
         has_gate = gate_logit is not None
+        if has_gate:
+            assert gate_logit.is_cuda and gate_logit.device == dev
+            assert gate_logit.dtype in (torch.bfloat16, torch.float32), (
+                f"gate_logit dtype must be bfloat16 or float32, got {gate_logit.dtype}"
+            )
+            assert gate_logit.shape[0] >= m
         gate_is_fp32 = bool(has_gate and gate_logit.dtype == torch.float32)
-        fn = _compiled_sharded_down_fp32(m, n, k, has_gate, gate_is_fp32, pdl)
+        fn = _compiled_sharded_down_fp32(dev_idx, m, n, k, has_gate, gate_is_fp32, pdl)
         stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
         if has_gate:
             g_ptr = gate_logit.data_ptr()
@@ -1318,18 +1358,31 @@ def precompile_sharded_shared_pdl(
     return_gate_logit: bool = True,
     down_with_gate: bool = False,
     gate_is_fp32: bool = False,
+    device: torch.device | int | None = None,
 ) -> None:
     """Eagerly compile both sharded shared-expert PDL kernels for every row count in `rows_list`
     (called during engine build so CUDA-graph capture never misses the CuTe-DSL JIT cache)."""
+    if device is None:
+        dev_idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        dev_idx = device
+    else:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     pdl_eff = bool(pdl and get_env_enable_pdl())
     for r in rows_list:
         r_int = int(r)
         if 1 <= r_int <= SHARDED_SHARED_MAX_ROWS:
             _compiled_sharded_gate_up_silu(
-                r_int, hidden, int(inter_q), bool(return_gate_logit), pdl_eff
+                dev_idx, r_int, hidden, int(inter_q), bool(return_gate_logit), pdl_eff
             )
             _compiled_sharded_down_fp32(
-                r_int, hidden, int(inter_q), bool(down_with_gate), bool(gate_is_fp32), pdl_eff
+                dev_idx,
+                r_int,
+                hidden,
+                int(inter_q),
+                bool(down_with_gate),
+                bool(gate_is_fp32),
+                pdl_eff,
             )
 
 

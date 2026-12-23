@@ -72,7 +72,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject
 
 #: Default-OFF opt-in environment switch for SM103 ultra-low-M (M <= 8) 256b-v8 HC kernels.
 HC_LOWM_V8_ENV = "TRTLLM_QWEN4_EXP_HC_LOWM_V8"
-_PDL = bool(get_env_enable_pdl())
 
 HIDDEN = 2560
 HC_COUNT = 4
@@ -91,9 +90,6 @@ def hc_lowm_v8_enabled() -> bool:
         "no",
         "off",
     )
-
-
-_HC_LOWM_V8_ON = hc_lowm_v8_enabled()
 
 
 @functools.lru_cache(maxsize=None)
@@ -459,8 +455,8 @@ def _ld_shared_v4_u32(addr: Int32, *, loc=None, ip=None):
         _struct_i32(4),
         [_i32(addr, loc, ip)],
         "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,r",
-        False,
+        "=r,=r,=r,=r,r,~{memory}",
+        True,
         loc=loc,
         ip=ip,
     )
@@ -494,8 +490,8 @@ def _ld_shared_v4_f32(addr: Int32, *, loc=None, ip=None):
         _struct_f32(4),
         [_i32(addr, loc, ip)],
         "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,r",
-        False,
+        "=f,=f,=f,=f,r,~{memory}",
+        True,
         loc=loc,
         ip=ip,
     )
@@ -1061,35 +1057,24 @@ class _First2ClusterV8Direct:
                 x2, x3 = _unpack_bf16x2(xw1)
                 if const_expr(self.inject):
                     if const_expr(TOPK > 0):
-                        f_rows = []
-                        t_wts = []
-                        for tk in cutlass.range_constexpr(TOPK):
-                            tr = _ld_shared_i32(stopr_b + Int32((m_i * TOPK + tk) * 4))
-                            tw = _selp_ge0_f32(
-                                tr, _ld_shared_f32(stopw_b + Int32((m_i * TOPK + tk) * 4))
-                            )
-                            t_wts.append(tw)
-                            f_rows.append(
-                                _ld_v2_ca_after_wait(
-                                    blk_ptr
-                                    + Int64(cutlass.max(tr, Int32(0)) * blk_stride + k0 + k_off)
-                                    * Int64(2),
-                                    dep,
-                                )
-                            )
                         b0 = Float32(0.0)
                         b1 = Float32(0.0)
                         b2 = Float32(0.0)
                         b3 = Float32(0.0)
                         for tk in cutlass.range_constexpr(TOPK):
-                            fw0, fw1 = f_rows[tk]
-                            f0, f1 = _unpack_bf16x2(fw0)
-                            f2, f3 = _unpack_bf16x2(fw1)
-                            tw = t_wts[tk]
-                            b0 = cute.math.fma(f0, tw, b0)
-                            b1 = cute.math.fma(f1, tw, b1)
-                            b2 = cute.math.fma(f2, tw, b2)
-                            b3 = cute.math.fma(f3, tw, b3)
+                            tr = _ld_shared_i32(stopr_b + Int32((m_i * TOPK + tk) * 4))
+                            if tr >= Int32(0):
+                                tw = _ld_shared_f32(stopw_b + Int32((m_i * TOPK + tk) * 4))
+                                fw0, fw1 = _ld_v2_ca_after_wait(
+                                    blk_ptr + Int64(tr * blk_stride + k0 + k_off) * Int64(2),
+                                    dep,
+                                )
+                                f0, f1 = _unpack_bf16x2(fw0)
+                                f2, f3 = _unpack_bf16x2(fw1)
+                                b0 = cute.math.fma(f0, tw, b0)
+                                b1 = cute.math.fma(f1, tw, b1)
+                                b2 = cute.math.fma(f2, tw, b2)
+                                b3 = cute.math.fma(f3, tw, b3)
                         b0, b1 = _unpack_bf16x2(_pack_bf16x2(b0, b1))
                         b2, b3 = _unpack_bf16x2(_pack_bf16x2(b2, b3))
                     else:
@@ -1551,6 +1536,7 @@ class _Mix2V8Reg5Kernel:
 
 @functools.lru_cache(maxsize=None)
 def _compiled_first_v8(
+    dev_idx: int,
     rows: int,
     n_cols: int,
     n_per: int,
@@ -1573,35 +1559,37 @@ def _compiled_first_v8(
         early_launch=early_launch,
         smem_floor=smem_floor,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    z64 = Int64(0)
-    z32 = Int32(0)
-    return cute_ext.compile(
-        kern,
-        z64,
-        z32,
-        z64,
-        z32,
-        z64,
-        z64,
-        z64,
-        z32,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        Float32(1e-6),
-        stream,
-        options=f"--ptxas-options -maxrregcount={maxr}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        z64 = Int64(0)
+        z32 = Int32(0)
+        return cute_ext.compile(
+            kern,
+            z64,
+            z32,
+            z64,
+            z32,
+            z64,
+            z64,
+            z64,
+            z32,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            Float32(1e-6),
+            stream,
+            options=f"--ptxas-options -maxrregcount={maxr}",
+        )
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_mix_v8(
+    dev_idx: int,
     rows: int,
     fp4: bool,
     pdl: bool,
@@ -1618,24 +1606,25 @@ def _compiled_mix_v8(
         early_launch=early_launch,
         min_bpmp=min_bpmp,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    z64 = Int64(0)
-    z32 = Int32(0)
-    return cute_ext.compile(
-        kern,
-        z64,
-        z64,
-        z64,
-        z64,
-        z32,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        stream,
-        options=f"--ptxas-options -maxrregcount={maxr}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        z64 = Int64(0)
+        z32 = Int32(0)
+        return cute_ext.compile(
+            kern,
+            z64,
+            z64,
+            z64,
+            z64,
+            z32,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            stream,
+            options=f"--ptxas-options -maxrregcount={maxr}",
+        )
 
 
 def can_use_first_v8(
@@ -1656,6 +1645,19 @@ def can_use_first_v8(
     """Return True iff operands satisfy all SM103 256b-v8 alignment and geometry preconditions."""
     if not hyper_input.is_cuda or not _is_sm103(hyper_input.device.index):
         return False
+    dev = hyper_input.device
+    for t in (
+        block_out,
+        inject,
+        norm_weight,
+        first,
+        shared,
+        gate_logits,
+        topk_weights,
+        topk_rows,
+    ):
+        if t is not None and t.device != dev:
+            return False
     rows, width = hyper_input.shape
     if (
         groups != 1
@@ -1709,7 +1711,7 @@ def can_use_first_v8(
             or shared.shape != (rows, HIDDEN)
             or (shared.data_ptr() % 8 != 0)
             or gate_logits.dtype != torch.bfloat16
-            or gate_logits.numel() != rows
+            or tuple(gate_logits.shape) not in ((rows,), (rows, 1))
         ):
             return False
     if topk_rows is not None:
@@ -1739,6 +1741,10 @@ def can_use_mix_v8(
     """Return True iff operands satisfy all SM103 256b-v8 Mix2 preconditions."""
     if not hc_out.is_cuda or not _is_sm103(hc_out.device.index):
         return False
+    dev = hc_out.device
+    for t in (low, rstd, up, norm_weight, global_scale):
+        if t is not None and t.device != dev:
+            return False
     rows, width = hc_out.shape
     up_t = up.t()
     if (
@@ -1837,7 +1843,8 @@ def first_rows_v8(
     low = torch.empty((rows, RANK), dtype=dt, device=dev)
     inj_out = torch.empty((rows, hc_count), dtype=dt, device=dev) if n_cols > RANK else None
     rstd = torch.empty((rows, hc_count), dtype=torch.float32, device=dev)
-    pdl = _PDL
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    pdl = bool(get_env_enable_pdl())
     w_t = first.t()
     gate = (
         (gate_logits.squeeze(-1) if gate_logits.dim() == 2 else gate_logits) if has_shared else None
@@ -1845,7 +1852,7 @@ def first_rows_v8(
     gate_stride = (gate.stride(0) if rows > 1 else 1) if has_shared else 1
     n_per, smem_floor, maxr = first2_plan(rows)
     fn = _compiled_first_v8(
-        rows, n_cols, n_per, has_inject, has_shared, topk, pdl, True, smem_floor, maxr
+        dev_idx, rows, n_cols, n_per, has_inject, has_shared, topk, pdl, True, smem_floor, maxr
     )
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(
@@ -1898,9 +1905,10 @@ def mix_rows_v8(
     mixed = torch.empty((rows, hidden), dtype=dt, device=dev)
     xq = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=dev) if fp4 else None
     xsf = torch.empty((rows * (hidden // 16),), dtype=torch.uint8, device=dev) if fp4 else None
-    pdl = _PDL
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    pdl = bool(get_env_enable_pdl())
     warps, min_bpmp, maxr = mix2_plan(rows, fp4)
-    fn = _compiled_mix_v8(rows, fp4, pdl, warps, True, min_bpmp, maxr)
+    fn = _compiled_mix_v8(dev_idx, rows, fp4, pdl, warps, True, min_bpmp, maxr)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(
         Int64(low.data_ptr()),
@@ -1942,7 +1950,7 @@ def hc_site_lowm_v8(
     transparently delegates to `qwen4_exp_hc_decode_rows_tc.{first_rows, mix_rows}`.
     """
     n_cols = RANK + (hc_count if with_inject else 0)
-    if _HC_LOWM_V8_ON:
+    if hc_lowm_v8_enabled():
         hc_out, low, inject_out, rstd = first_rows_v8(
             hc,
             block_out,
@@ -1985,9 +1993,16 @@ def precompile_lowm_v8(
     *,
     include_fold: bool = False,
     topk: int = 10,
+    device: Optional[torch.device | int] = None,
 ) -> None:
     """Eagerly compile SM103 CuTe-DSL variants before CUDA-graph capture."""
-    pdl = _PDL
+    if device is None:
+        dev_idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        dev_idx = device
+    else:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    pdl = bool(get_env_enable_pdl())
     for rows in rows_list:
         if not (1 <= rows <= MAX_ROWS):
             continue
@@ -2001,16 +2016,16 @@ def precompile_lowm_v8(
             (RANK, True, True, 0),
         ):
             _compiled_first_v8(
-                rows, n_cols, n_per, inject, combine, tk, pdl, True, smem_floor, f_maxr
+                dev_idx, rows, n_cols, n_per, inject, combine, tk, pdl, True, smem_floor, f_maxr
             )
         if include_fold:
             for n_cols in (RANK, RANK + HC_COUNT):
                 _compiled_first_v8(
-                    rows, n_cols, n_per, True, True, topk, pdl, True, smem_floor, f_maxr
+                    dev_idx, rows, n_cols, n_per, True, True, topk, pdl, True, smem_floor, f_maxr
                 )
         for fp4 in (False, True):
             warps, min_bpmp, m_maxr = mix2_plan(rows, fp4)
-            _compiled_mix_v8(rows, fp4, pdl, warps, True, min_bpmp, m_maxr)
+            _compiled_mix_v8(dev_idx, rows, fp4, pdl, warps, True, min_bpmp, m_maxr)
 
 
 # =============================================================================

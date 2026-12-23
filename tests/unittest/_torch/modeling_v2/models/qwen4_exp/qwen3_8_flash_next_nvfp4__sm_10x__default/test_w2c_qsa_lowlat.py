@@ -478,7 +478,23 @@ def _make_c2_case(
 @pytest.mark.parametrize("rpr", [4, 1])
 @pytest.mark.parametrize("req_lens", [[110003], [32003, 110007], [2, 19, 32005, 110001]])
 @pytest.mark.parametrize("early", [True, False])
-def test_c2_index_fast_bitwise_parity(compact: bool, rpr: int, req_lens: list[int], early: bool):
+def test_c2_index_fast_bitwise_parity(
+    compact: bool, rpr: int, req_lens: list[int], early: bool, monkeypatch
+):
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
+        qsa_index_scores_fp8 as idx_mod,
+    )
+
+    fast_hits = 0
+    orig_fast = idx_mod._qsa_index_scores_flat_fast_kernel
+
+    class _SpyKernel:
+        def __getitem__(self, grid):
+            nonlocal fast_hits
+            fast_hits += 1
+            return orig_fast[grid]
+
+    monkeypatch.setattr(idx_mod, "_qsa_index_scores_flat_fast_kernel", _SpyKernel())
     q, ic, bt, pos, req, tpb, cr = _make_c2_case(
         req_lens,
         rpr,
@@ -490,8 +506,10 @@ def test_c2_index_fast_bitwise_parity(compact: bool, rpr: int, req_lens: list[in
     with _temp_env("TRTLLM_ENABLE_PDL", "1"):
         with _temp_env(QSA_INDEX_FAST_ENV, "0"):
             ref = qsa_index_scores_fp8(q, ic, bt, pos, req, tpb, cr, True, False, rpr, early=early)
+        assert fast_hits == 0
         with _temp_env(QSA_INDEX_FAST_ENV, "1"):
             got = qsa_index_scores_fp8(q, ic, bt, pos, req, tpb, cr, True, False, rpr, early=early)
+        assert fast_hits == 1
     torch.cuda.synchronize()
     for r in range(q.shape[0]):
         vis = min(max((int(pos[r]) + 1) // cr, 0), max_blocks)
@@ -663,7 +681,20 @@ def _make_c3_case(
 @pytest.mark.parametrize("heads_q", [3, 6])
 @pytest.mark.parametrize("rows", [1, 4, 8, 12, 16])
 @pytest.mark.parametrize("width", [2048, 2051])
-def test_c3_gqa_fast_ulp_parity(heads_q: int, rows: int, width: int):
+def test_c3_gqa_fast_ulp_parity(heads_q: int, rows: int, width: int, monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
+        qsa_paged_sparse_gqa_e4m3_decode as gqa_mod,
+    )
+
+    fast_hits = 0
+    orig_fast_splitk = gqa_mod._compiled_fast_splitk
+
+    def _spy_fast_splitk(*a, **kw):
+        nonlocal fast_hits
+        fast_hits += 1
+        return orig_fast_splitk(*a, **kw)
+
+    monkeypatch.setattr(gqa_mod, "_compiled_fast_splitk", _spy_fast_splitk)
     args = _make_c3_case(
         rows, heads_q, width=width, gated=True, holes=False, seed=800 + rows * 13 + heads_q
     )
@@ -671,8 +702,10 @@ def test_c3_gqa_fast_ulp_parity(heads_q: int, rows: int, width: int):
     with _temp_env("TRTLLM_ENABLE_PDL", "1"):
         with _temp_env(QSA_GQA_FAST_ENV, "0"):
             base = qsa_paged_sparse_gqa_e4m3_decode(*args)
+        assert fast_hits == 0
         with _temp_env(QSA_GQA_FAST_ENV, "1"):
             got = qsa_paged_sparse_gqa_e4m3_decode(*args)
+        assert fast_hits == 1
     torch.cuda.synchronize()
     _assert_bf16_ulp(got, ref, element_ulp=4.0, rms_ulp=2.0)
     _assert_bf16_ulp(got, base, element_ulp=4.0, rms_ulp=2.0)

@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
     qsa_sparse_gqa_splitk_cute__decode as splitk_mod,
 )
@@ -143,8 +144,8 @@ def test_hc_moe_site_forms(monkeypatch, pairs, rows, expected, fp4):
 
 
 _GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="the CuTe split-K decode kernel serves SM10x",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason="the CuTe split-K decode and HC kernels serve SM103/SM107",
 )
 
 #: The tep4 shard: 6 q heads on one KV head of 256, 32-token pages, 2048 + 4 - 1 selected tokens.
@@ -1087,7 +1088,7 @@ def test_tpsum_lamport_single_rank_oom_exits_all_ranks_before_collectives(monkey
 
     assert errors == []
     assert results == [None] * world
-    assert len(vote_calls) == world
+    assert len(vote_calls) == 2 * world  # Phase 0 dist bootstrap vote + Phase 1 prep vote
     assert any(r == 2 and "CUDA out of memory" in v for r, v in vote_calls)
     assert op_calls == []
     assert allgather_calls == []

@@ -353,8 +353,12 @@ _PART_BUFS: dict = {}
 
 
 def get_part_buf(device: torch.device, num_local: int, ncta: int = 64) -> torch.Tensor:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, ncta, num_local)
+    device = torch.device(device)
+    if device.type == "cuda":
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        key = ("cuda", dev_idx, ncta, num_local)
+    else:
+        key = (device.type, device.index, ncta, num_local)
     p = _PART_BUFS.get(key)
     if p is None:
         p = torch.zeros((ncta, num_local), dtype=torch.int32, device=device)
@@ -376,48 +380,66 @@ def route6144_ids32_fast(
 ):
     """Drop-in vectorized 128-bit 64-CTA routing front (`NL=32/34`, `expanded_p2e=True` for CUTEDSL,
     `skip_pass1=True` when `disp_poll` already populated `part_buf[64, NL]` inline!)."""
+    if skip_pass1 and part_buf is None:
+        raise ValueError("route6144_ids32_fast requires part_buf when skip_pass1=True")
+    assert ids.is_cuda and tables.is_cuda and ids.device == tables.device
+    assert ids.dtype == torch.int32 and tables.dtype == torch.int32
+    assert ids.dim() == 2 and ids.is_contiguous() and tables.is_contiguous()
+    assert ids.data_ptr() % 16 == 0 and tables.data_ptr() % 16 == 0
     rows, k = int(ids.shape[0]), int(ids.shape[1])
     assert (rows * k) % (ncta * 4) == 0 and 1 <= num_local <= 128
-    dev_idx = ids.device.index
+    dev_idx = ids.device.index if ids.device.index is not None else torch.cuda.current_device()
     pdl = bool(get_env_enable_pdl())
     early_b = bool(early) and pdl
     key = (dev_idx, rows, k, num_local, tile, ncta, pdl, bool(expanded_p2e), early_b)
     pair = _CACHE.get(key)
-    part = part_buf if part_buf is not None else get_part_buf(ids.device, num_local, ncta)
+    if part_buf is not None:
+        assert (
+            part_buf.is_cuda
+            and part_buf.device == ids.device
+            and part_buf.dtype == torch.int32
+            and part_buf.is_contiguous()
+            and tuple(part_buf.shape) == (ncta, num_local)
+        )
+        part = part_buf
+    else:
+        part = get_part_buf(ids.device, num_local, ncta)
     if pair is None:
         max_ctas = max_num_tiles(rows, k, num_local, tile)
-        st0 = cuda.CUstream(torch.cuda.current_stream(ids.device).cuda_stream)
-        f1 = cute.compile(
-            _r1_entry,
-            Int64(ids.data_ptr()),
-            Int64(part.data_ptr()),
-            Int32(local_offset),
-            st0,
-            rows,
-            k,
-            num_local,
-            ncta,
-            pdl,
-            options="--enable-tvm-ffi",
-        )
-        f2 = cute.compile(
-            _r2_entry,
-            Int64(ids.data_ptr()),
-            Int64(part.data_ptr()),
-            Int64(tables.data_ptr()),
-            Int32(local_offset),
-            st0,
-            rows,
-            k,
-            num_local,
-            tile,
-            ncta,
-            max_ctas,
-            pdl,
-            bool(expanded_p2e),
-            early_b,
-            options="--enable-tvm-ffi",
-        )
+        with torch.cuda.device(ids.device):
+            cutlass.cuda.initialize_cuda_context(dev_idx)
+            st0 = cuda.CUstream(torch.cuda.current_stream(ids.device).cuda_stream)
+            f1 = cute.compile(
+                _r1_entry,
+                Int64(ids.data_ptr()),
+                Int64(part.data_ptr()),
+                Int32(local_offset),
+                st0,
+                rows,
+                k,
+                num_local,
+                ncta,
+                pdl,
+                options="--enable-tvm-ffi",
+            )
+            f2 = cute.compile(
+                _r2_entry,
+                Int64(ids.data_ptr()),
+                Int64(part.data_ptr()),
+                Int64(tables.data_ptr()),
+                Int32(local_offset),
+                st0,
+                rows,
+                k,
+                num_local,
+                tile,
+                ncta,
+                max_ctas,
+                pdl,
+                bool(expanded_p2e),
+                early_b,
+                options="--enable-tvm-ffi",
+            )
         pair = (f1, f2)
         _CACHE[key] = pair
     f1, f2 = pair

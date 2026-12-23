@@ -93,7 +93,7 @@ def test_default_config_is_whole_vhead_single_cluster():
 
 
 def _make_slots(n: int, slots_n: int, pad_last: bool = False) -> torch.Tensor:
-    base = [slots_n - 1, 0, 17, 23][:n]
+    base = [slots_n - 1, 0, 17, 23, 5, 11, 29, 3, 13, 19, 7, 25][:n]
     assert len(set(base)) == n
     s = torch.tensor(base, dtype=torch.int32, device="cuda")
     if pad_last and n >= 2:
@@ -103,7 +103,7 @@ def _make_slots(n: int, slots_n: int, pad_last: bool = False) -> torch.Tensor:
 
 @_GPU
 @pytest.mark.parametrize("geom", _GEOMS)
-@pytest.mark.parametrize("n", [1, 2, 4])
+@pytest.mark.parametrize("n", [1, 2, 4, 6, 8])
 @pytest.mark.parametrize("wrap_p", [0, 7, 12, 13, 14, 15, 16])
 @pytest.mark.parametrize("pdl", [True, False])
 def test_single_step_bitwise_vs_t4_nonwrap_and_wrap(geom, n, wrap_p, pdl):

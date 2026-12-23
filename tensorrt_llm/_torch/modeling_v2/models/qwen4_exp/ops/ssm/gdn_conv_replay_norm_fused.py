@@ -49,9 +49,10 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T as _ty
 from cutlass.cutlass_dsl import dsl_user_op
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-#: Default-off opt-in switch for single-launch fused GDN conv1d+SiLU+replay+norm on TEP4/8 (M<=4).
+#: Default-off opt-in switch for single-launch fused GDN conv1d+SiLU+replay+norm on TEP4/8 (max_n=12).
 GDN_1LAUNCH_ENV = "TRTLLM_QWEN4_EXP_GDN_1LAUNCH"
 
 K, V, HIST = 128, 128, 16
@@ -67,7 +68,12 @@ LN2 = 0.6931471805599453
 
 def gdn_1launch_enabled() -> bool:
     """Whether default-off `TRTLLM_QWEN4_EXP_GDN_1LAUNCH=1` is enabled."""
-    return os.environ.get(GDN_1LAUNCH_ENV, "0").strip() == "1"
+    return os.environ.get(GDN_1LAUNCH_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def gdn_1launch_supported(
@@ -1091,7 +1097,12 @@ class _FusedConvReplayNorm:
     ):
         assert 2 <= T <= 8 and T % 2 == 0, f"even T in 2..8 required, got {T}"
         assert (h, hv) in GEOMETRIES, f"unsupported geometry {(h, hv)}"
-        assert tpc in (1, 2, 4, 8) and warps in (1, 2, 4, 8) and tpc % warps == 0
+        assert (
+            tpc in (1, 2, 4, 8)
+            and warps in (1, 2, 4, 8)
+            and tpc % warps == 0
+            and (tpc * 16) // (32 * warps) <= 2
+        ), f"unsupported (tpc={tpc}, warps={warps})"
         self.T = T
         self.TP = 4 if T <= 4 else 8
         self.NT = self.TP // 4
@@ -2592,6 +2603,7 @@ class _FusedConvReplayNorm:
             for k_ in cutlass.range_constexpr(TPW * (T // 2)):
                 _stg_bf16(kad[k_], ky[k_])
         else:
+            _cp_wait_group_0()
             if const_expr(self.pdl):
                 cute.arch.griddepcontrol_wait()
                 if const_expr(not self.trigger_top):
@@ -2670,23 +2682,31 @@ def _kernel_kw(
     )
 
 
-def _compile(key, kern):
-    fn = _COMPILED.get(key)
+def _compile(key, kern, device=None):
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    cache_key = (dev_idx,) + key
+    fn = _COMPILED.get(cache_key)
     if fn is None:
-        dummy = torch.zeros(4, dtype=torch.int32, device="cuda")
-        i64 = cutlass.Int64(0)
-        fn = cute.compile(
-            kern,
-            from_dlpack(dummy, assumed_align=4).mark_layout_dynamic(leading_dim=0),
-            *([i64] * 30),
-            cutlass.Int32(1),
-            cutlass.Int32(-1),
-            cutlass.Float32(1.0),
-            cutlass.Float32(1.0),
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--opt-level 2 --enable-tvm-ffi",
-        )
-        _COMPILED[key] = fn
+        with torch.cuda.device(dev):
+            dummy = torch.zeros(4, dtype=torch.int32, device=dev)
+            i64 = cutlass.Int64(0)
+            fn = cute.compile(
+                kern,
+                from_dlpack(dummy, assumed_align=4).mark_layout_dynamic(leading_dim=0),
+                *([i64] * 30),
+                cutlass.Int32(1),
+                cutlass.Int32(-1),
+                cutlass.Float32(1.0),
+                cutlass.Float32(1.0),
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--opt-level 2 --enable-tvm-ffi",
+            )
+        _COMPILED[cache_key] = fn
     return fn
 
 
@@ -2700,8 +2720,10 @@ def precompile(
     separate_replay_slots: bool = True,
     commit: bool = True,
     configs: Optional[dict] = None,
+    device=None,
 ) -> int:
     """Compile fused kernels for `1..max_requests` at bind time so graph capture incurs no JIT."""
+    pdl_eff = bool(pdl) and bool(get_env_enable_pdl())
     keys = set()
     configs = configs or {}
     for n in range(1, max_requests + 1):
@@ -2711,7 +2733,7 @@ def precompile(
             h,
             hv,
             commit=commit,
-            pdl=pdl,
+            pdl=pdl_eff,
             l2norm=True,
             gating=True,
             g_f32=False,
@@ -2722,7 +2744,7 @@ def precompile(
         key = tuple(sorted(kw.items()))
         if key not in keys:
             keys.add(key)
-            _compile(key, _FusedConvReplayNorm(**kw))
+            _compile(key, _FusedConvReplayNorm(**kw), device=device)
     return len(keys)
 
 
@@ -2798,6 +2820,18 @@ def gdn_conv_replay_norm_fused(
         and old_k.dtype == torch.bfloat16
         and old_G.dtype == torch.float32
     )
+    for _name, _t, _rows in (
+        ("old_u", old_u, (2, HIST, HV, V)),
+        ("old_k", old_k, (2, HIST, H, K)),
+        ("old_G", old_G, (2, HV, HIST)),
+    ):
+        assert tuple(_t.shape[1:]) == _rows and (_t.shape[0] == 0 or _t[0].is_contiguous()), (
+            f"{_name} is {tuple(_t.shape)} with strides {_t.stride()}; expected packed "
+            f"[slots, {', '.join(map(str, _rows))}] rows"
+        )
+        assert _t.data_ptr() % 16 == 0 and (_t.stride(0) * _t.element_size()) % 16 == 0, (
+            f"{_name}: base and slot stride must be 16-byte aligned"
+        )
     assert g.stride(2) == 1 and beta.stride(2) == 1
     assert g.stride(0) == T * g.stride(1) and beta.stride(0) == T * beta.stride(1)
     assert g.dtype in (torch.bfloat16, torch.float32) and beta.dtype in (
@@ -2843,13 +2877,14 @@ def gdn_conv_replay_norm_fused(
     else:
         ridx_ptr = 0
 
+    pdl_eff = bool(launch_with_pdl) and bool(get_env_enable_pdl())
     kw = _kernel_kw(
         N,
         T,
         H,
         HV,
         commit=bool(in_kernel_commit),
-        pdl=bool(launch_with_pdl),
+        pdl=pdl_eff,
         l2norm=bool(use_qk_l2norm_in_kernel),
         gating=gating,
         g_f32=g.dtype == torch.float32,
@@ -2859,6 +2894,9 @@ def gdn_conv_replay_norm_fused(
     )
     # Verify vectorization alignment for chosen CPTH_QK / CPTH_V
     cpth_qk = 256 // (32 * kw["warps"])
+    assert conv_weight.data_ptr() % (8 if cpth_qk == 1 else 16) == 0, (
+        f"conv_weight alignment violation for warps={kw['warps']} (cpth_qk={cpth_qk})"
+    )
     if cpth_qk > 1:
         ab = cpth_qk * 2
         assert (
@@ -2867,13 +2905,13 @@ def gdn_conv_replay_norm_fused(
             and conv_state.data_ptr() % ab == 0
             and conv_state.stride(0) % cpth_qk == 0
             and xsave.data_ptr() % ab == 0
-            and conv_weight.data_ptr() % 16 == 0
         ), f"alignment violation for warps={kw['warps']} (cpth_qk={cpth_qk})"
 
     key = tuple(sorted(kw.items()))
-    fn = _COMPILED.get(key)
+    dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+    fn = _COMPILED.get((dev_idx,) + key)
     if fn is None:
-        fn = _compile(key, _FusedConvReplayNorm(**kw))
+        fn = _compile(key, _FusedConvReplayNorm(**kw), device=x.device)
 
     fn(
         sidx,
@@ -2929,8 +2967,8 @@ class GdnConvReplayNormFused(OpWrapper):
 
     note = """
     Single-launch CuTeDSL GDN verify kernel replacing `gdn_conv_lean_v4` +
-    `cached_replay_norm_update` for low-batch TEP4/TEP8 decode (`n <= 4`, `T = 4`), eliminating
-    36 kernel launches and 36 `[n*T, C]` global round-trips per step.
+    `cached_replay_norm_update` for low-batch TEP4/TEP8 decode (`n <= 12` for `H <= 4`, `n <= 4`
+    for `H > 4`, `T = 4`), eliminating 36 kernel launches and 36 `[n*T, C]` global round-trips.
     """
 
     def __call__(

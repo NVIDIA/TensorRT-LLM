@@ -233,11 +233,23 @@ def _silu_mul_v4_enabled() -> bool:
     )
 
 
+_SILU_V4_CAP_CACHE: dict[int, tuple[int, int]] = {}
+
+
+def _device_capability(device: torch.device) -> tuple[int, int]:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cap = _SILU_V4_CAP_CACHE.get(dev_idx)
+    if cap is None:
+        cap = tuple(torch.cuda.get_device_capability(device))
+        _SILU_V4_CAP_CACHE[dev_idx] = cap
+    return cap
+
+
 def _try_silu_mul_v4(x: torch.Tensor, inter: int):
     if (
         not _silu_mul_v4_enabled()
         or not x.is_cuda
-        or torch.cuda.get_device_capability(x.device) != SM_103
+        or _device_capability(x.device) != SM_103
         or x.dtype is not torch.bfloat16
         or inter != 640
         or x.stride(1) != 1

@@ -90,10 +90,14 @@ def test_fc1_supports_and_plan_selection():
     assert T7.select_tiny_m_fc1_plan(8, 64) == (1, 10, 6)
     assert T7.select_tiny_m_fc1_plan(12, 64) == (1, 10, 5)
     assert T7.select_tiny_m_fc1_plan(16, 64) == (1, 10, 5)
+    assert T7.select_tiny_m_fc1_plan(24, 64) == (1, 10, 5)
+    assert T7.select_tiny_m_fc1_plan(32, 64) == (1, 10, 5)
     assert T7.select_tiny_m_fc1_plan(4, 128) == (1, 10, 7)
     assert T7.select_tiny_m_fc1_plan(8, 128) == (1, 10, 6)
     assert T7.select_tiny_m_fc1_plan(12, 128) == (1, 10, 5)
-    assert T7.select_tiny_m_fc1_plan(16, 128) == (1, 10, 5)
+    assert T7.select_tiny_m_fc1_plan(16, 128) == (1, 10, 0)
+    assert T7.select_tiny_m_fc1_plan(24, 128) == (1, 10, 0)
+    assert T7.select_tiny_m_fc1_plan(32, 128) == (1, 10, 0)
 
 
 # =============================================================================

@@ -93,7 +93,9 @@ TINY_M_MOE_FC12_ENV = "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC12"
 #: Default-off switch for SM103 tcgen05 tiny-M MoE FC1 (0/1 or integer max-M in 1..32).
 TINY_M_MOE_FC1_ENV = "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC1"
 
-_PDL = bool(get_env_enable_pdl())
+_SmemAllocator = getattr(
+    getattr(cutlass, "memory", None), "SmemAllocator", cutlass.utils.SmemAllocator
+)
 
 #: Default maximum token rows handled by the tiny-M MoE path when enabled.
 DEFAULT_MAX_M = 32
@@ -134,7 +136,7 @@ def tiny_m_moe_fc12_enabled() -> bool:
 
 
 def tiny_m_moe_fc12_max_m() -> int:
-    """Maximum M served when enabled (defaults to 16; integer env values override)."""
+    """Maximum M served when enabled (defaults to 32; integer env values override)."""
     raw = os.environ.get(TINY_M_MOE_FC12_ENV, "").strip().lower()
     if raw in ("", "0", "false", "no", "off"):
         return 0
@@ -157,7 +159,7 @@ def tiny_m_moe_fc1_enabled() -> bool:
 
 
 def tiny_m_moe_fc1_max_m() -> int:
-    """Maximum M served by `tiny_m_nvfp4_moe_fc1` when enabled (defaults to 16; int in [1, 32])."""
+    """Maximum M served by `tiny_m_nvfp4_moe_fc1` when enabled (defaults to 32; int in [1, 32])."""
     raw = os.environ.get(TINY_M_MOE_FC1_ENV, "").strip().lower()
     if raw in ("", "0", "false", "no", "off"):
         return 0
@@ -2319,7 +2321,7 @@ class TinyMTcgen05Fc1Kernel:
             tmem_base: cutlass.Int32
             sSFB_raw: cute.struct.Align[cute.struct.MemRange[cutlass.Float8E4M3FN, SfbBytes], 1024]
 
-        smem = cutlass.memory.SmemAllocator()
+        smem = _SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sA = smem.allocate_tensor(
             element_type=self.a_dtype,
@@ -2731,9 +2733,13 @@ def compile_tiny_m_fc12(
     pre_pdl_tables: bool = False,
 ):
     if device is None:
-        device = torch.device("cuda")
-    pdl = _PDL if use_pdl is None else bool(use_pdl)
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device(device)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    pdl = bool(get_env_enable_pdl()) if use_pdl is None else bool(use_pdl)
     key = (
+        dev_idx,
         int(hidden),
         int(inter),
         int(split_k),
@@ -2809,9 +2815,20 @@ def compile_tiny_m_fc2(
     zero_tail: bool = False,
 ):
     if device is None:
-        device = torch.device("cuda")
-    pdl = _PDL if use_pdl is None else bool(use_pdl)
-    key = (int(hidden), int(inter), int(ctas_per_sm), int(num_stages), pdl, bool(zero_tail))
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device(device)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    pdl = bool(get_env_enable_pdl()) if use_pdl is None else bool(use_pdl)
+    key = (
+        dev_idx,
+        int(hidden),
+        int(inter),
+        int(ctas_per_sm),
+        int(num_stages),
+        pdl,
+        bool(zero_tail),
+    )
     fn = _COMPILED_FC2.get(key)
     if fn is not None:
         return fn
@@ -2899,9 +2916,40 @@ def tiny_m_nvfp4_moe_fc2(
     """Run ultra-lean SM103 tcgen05 NVFP4 FC2 (bitwise identical to trtllm-gen FC2 cubin)."""
     dev = act.device
     w2_u8 = w2.view(torch.uint8)
+    act_u8 = act.view(torch.uint8)
+    act_sf_u8 = act_sf.view(torch.uint8)
     e_local, hidden, half_i = w2_u8.shape
     inter = 2 * half_i
     max_ctas = int(cta_batch.numel())
+    cap_rows = max_ctas * TILE_N
+    if (
+        not act_u8.is_cuda
+        or not act_u8.is_contiguous()
+        or act_u8.data_ptr() % 16 != 0
+        or act_u8.dim() != 2
+        or act_u8.shape[0] < cap_rows
+        or act_u8.shape[1] != inter // 2
+    ):
+        raise ValueError(
+            f"act must be 16B-aligned contiguous CUDA uint8 [>={cap_rows}, {inter // 2}], "
+            f"got {tuple(act_u8.shape)}"
+        )
+    if not act_sf_u8.is_cuda or act_sf_u8.device != dev or not act_sf_u8.is_contiguous():
+        raise ValueError("act_sf must be contiguous CUDA tensor on act.device")
+    if (
+        not out.is_cuda
+        or out.device != dev
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or out.data_ptr() % 8 != 0
+        or out.dim() != 2
+        or out.shape[0] < cap_rows
+        or out.shape[1] != hidden
+    ):
+        raise ValueError(
+            f"out must be 8B-aligned contiguous CUDA bf16 [>={cap_rows}, {hidden}], "
+            f"got {tuple(out.shape)}"
+        )
     if ctas_per_sm is None or num_stages is None:
         r_hint = rows_hint if rows_hint is not None else max(1, min(32, max_ctas // 4))
         auto_csm, auto_st = select_tiny_m_fc2_plan(r_hint, e_local)
@@ -2987,10 +3035,16 @@ def tiny_m_nvfp4_moe_fc12(
         if workspace is not None
         else _get_default_workspace(cap_rows, hidden, inter, dev, max_split_k=split_k)
     )
-    if ws.cap_rows < cap_rows or ws.max_split_k < split_k:
+    if (
+        ws.cap_rows < cap_rows
+        or ws.max_split_k < split_k
+        or ws.hidden != hidden
+        or ws.inter != inter
+    ):
         raise ValueError(
-            f"workspace (cap_rows={ws.cap_rows}, max_split_k={ws.max_split_k}) "
-            f"< required ({cap_rows}, {split_k})"
+            f"workspace (cap_rows={ws.cap_rows}, hidden={ws.hidden}, inter={ws.inter}, "
+            f"max_split_k={ws.max_split_k}) incompatible with required "
+            f"({cap_rows}, {hidden}, {inter}, {split_k})"
         )
     out_t = out if out is not None else ws.out[:cap_rows]
     if (
@@ -3080,7 +3134,7 @@ def select_tiny_m_fc1_plan(rows: int, local_experts: int) -> tuple[int, int, int
         +11.6..+21.2 us on TEP8 and +11.6..+27.2 us on TEP4.
       - Runtime `pdl_kt` schedules `griddepcontrol.launch_dependents` cleanly into
         `TinyMTcgen05Fc2Kernel` without Cycle-0 contention: `7` for `rows <= 4`, `6` for
-        `5 <= rows <= 8`, and `5` for `rows > 8`.
+        `5 <= rows <= 8`, `0` for `local_experts >= 128 and rows >= 16`, and `5` otherwise.
     """
     if rows <= 4:
         return (1, _FC1_MAX_STAGES, 7)
@@ -3101,10 +3155,13 @@ def compile_tiny_m_fc1(
     use_pdl: Optional[bool] = None,
 ):
     if device is None:
-        device = torch.device("cuda")
-    pdl = _PDL if use_pdl is None else bool(use_pdl)
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device(device)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    pdl = bool(get_env_enable_pdl()) if use_pdl is None else bool(use_pdl)
     eff_stages = min(int(num_stages), int(hidden) // TILE_K, _FC1_MAX_STAGES)
-    key = (int(hidden), int(inter), int(ctas_per_sm), eff_stages, pdl)
+    key = (dev_idx, int(hidden), int(inter), int(ctas_per_sm), eff_stages, pdl)
     fn = _COMPILED_FC1.get(key)
     if fn is not None:
         return fn
@@ -3188,6 +3245,30 @@ def tiny_m_nvfp4_moe_fc1(
         raise ValueError(
             f"tiny_m_nvfp4_moe_fc1: unsupported shape w31={tuple(w31_u8.shape)}, max_ctas={max_ctas}"
         )
+    if (
+        not w31_sf_u8.is_cuda
+        or w31_sf_u8.device != dev
+        or not w31_sf_u8.is_contiguous()
+        or w31_sf_u8.data_ptr() % 16 != 0
+    ):
+        raise ValueError("w31_sf must be 16B-aligned contiguous CUDA tensor on xq.device")
+    if (
+        not xq_u8.is_cuda
+        or not xq_u8.is_contiguous()
+        or xq_u8.data_ptr() % 16 != 0
+        or xq_u8.dim() != 2
+        or xq_u8.shape[1] != hidden // 2
+    ):
+        raise ValueError(
+            f"xq must be 16B-aligned contiguous CUDA uint8 [M, {hidden // 2}], got {tuple(xq_u8.shape)}"
+        )
+    if (
+        not xsf_u8.is_cuda
+        or xsf_u8.device != dev
+        or not xsf_u8.is_contiguous()
+        or xsf_u8.data_ptr() % 4 != 0
+    ):
+        raise ValueError("xsf must be 4B-aligned contiguous CUDA tensor on xq.device")
 
     if h is None or hsf is None:
         ws = (

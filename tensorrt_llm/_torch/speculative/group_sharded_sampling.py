@@ -35,6 +35,7 @@ by then), and a call's pushes wait until every member has released the previous 
 
 from __future__ import annotations
 
+import functools
 import os
 from typing import List, Optional
 
@@ -46,6 +47,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed.peer_buffers import PeerBuffers, PeerTransport
+from ..flashinfer_utils import get_env_enable_pdl
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from .sharded_sampling import prefer_argmax
 
@@ -282,7 +284,7 @@ try:
             cute.arch.sync_threads()
 
             total_v4 = count * row_v4
-            dst_rows = p_base + rows_offset + Int64(rank * total_v4) * Int64(16)
+            dst_rows = p_base + rows_offset + Int64(rank) * Int64(total_v4) * Int64(16)
             idx = tidx
             while idx < total_v4:
                 off16 = Int64(idx) * Int64(16)
@@ -291,7 +293,7 @@ try:
                 idx = idx + Int32(256)
 
             r = tidx
-            dst_params = p_base + params_offset + Int64(rank * count * 3) * Int64(8)
+            dst_params = p_base + params_offset + Int64(rank) * Int64(count) * Int64(24)
             while r < count:
                 if cutlass.const_expr(SAMPLED):
                     tb = _gss_ld_u32_zext_i64(temps_ptr + Int64(r) * Int64(4))
@@ -431,14 +433,17 @@ except Exception:
     _CUTE_GATHER_OK = False
 
 
+@functools.lru_cache(maxsize=None)
+def _gss_sm_ge_90(dev_idx: int) -> bool:
+    return torch.cuda.get_device_capability(dev_idx) >= (9, 0)
+
+
 def _get_cute_gather_pair(
     dev_idx: int, nranks: int, sampled: bool, unpack_gumbel: bool, *, allow_compile: bool = True
 ):
-    if not _CUTE_GATHER_OK:
+    if not _CUTE_GATHER_OK or not _gss_sm_ge_90(dev_idx):
         return None
-    from ..flashinfer_utils import get_env_enable_pdl
-
-    pdl = bool(get_env_enable_pdl()) and torch.cuda.get_device_capability(dev_idx) >= (9, 0)
+    pdl = bool(get_env_enable_pdl())
     k_g = ("g", dev_idx, nranks, bool(sampled), pdl)
     k_w = ("w", dev_idx, nranks, bool(unpack_gumbel), pdl)
     fg = _CUTE_GATHER_CACHE.get(k_g)
@@ -447,6 +452,7 @@ def _get_cute_gather_pair(
         return fg, fw
     if not allow_compile or torch.cuda.is_current_stream_capturing():
         return None
+    cutlass.cuda.initialize_cuda_context(dev_idx)
     st0 = cuda.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
     z64 = Int64(1 << 20)
     z32 = Int32(1)
@@ -981,15 +987,14 @@ class GroupShardedVerify:
         self.tokens = _wrap(local + layout["tokens"], 1, max_rows * 8, torch.int64)[0]
         self.arrival = _wrap(local + layout["arrival"], 1, g * 8, torch.int64)[0]
         self.consumed = _wrap(local + layout["consumed"], 1, g * 8, torch.int64)[0]
-        self.peers = torch.tensor(buffers.peer_ptrs, dtype=torch.int64, device="cuda")
-        self.calls = torch.zeros(1, dtype=torch.int64, device="cuda")
-        self.push_ticket = torch.zeros(1, dtype=torch.int32, device="cuda")
-        self.row_tickets = torch.zeros(total, dtype=torch.int32, device="cuda")
-        self.part_a = torch.empty(total * self.num_chunks, dtype=torch.float32, device="cuda")
-        self.part_b = torch.empty(total * self.num_chunks, dtype=torch.int32, device="cuda")
-        self.slice_logits = torch.empty(
-            (total, self.local_vocab), dtype=torch.bfloat16, device="cuda"
-        )
+        dev = weight.device
+        self.peers = torch.tensor(buffers.peer_ptrs, dtype=torch.int64, device=dev)
+        self.calls = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.push_ticket = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.row_tickets = torch.zeros(total, dtype=torch.int32, device=dev)
+        self.part_a = torch.empty(total * self.num_chunks, dtype=torch.float32, device=dev)
+        self.part_b = torch.empty(total * self.num_chunks, dtype=torch.int32, device=dev)
+        self.slice_logits = torch.empty((total, self.local_vocab), dtype=torch.bfloat16, device=dev)
         self._local_keys: Optional[torch.Tensor] = None
         from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -1004,14 +1009,26 @@ class GroupShardedVerify:
                 self.weight,
                 vocab_offset=self.vocab_offset,
             ):
-                self._local_keys = torch.zeros((total,), dtype=torch.int64, device=weight.device)
+                self._local_keys = torch.zeros((total,), dtype=torch.int64, device=dev)
         self._peers_aligned16 = all((int(p) % 16) == 0 for p in buffers.peer_ptrs)
-        self._g_temps = torch.empty((total,), dtype=torch.float32, device=weight.device)
-        self._g_seeds = torch.empty((total,), dtype=torch.int64, device=weight.device)
-        self._g_offsets = torch.empty((total,), dtype=torch.int64, device=weight.device)
+        if _GSS_FUSED_GUMBEL:
+            self._g_temps: Optional[torch.Tensor] = torch.empty(
+                (total,), dtype=torch.float32, device=dev
+            )
+            self._g_seeds: Optional[torch.Tensor] = torch.empty(
+                (total,), dtype=torch.int64, device=dev
+            )
+            self._g_offsets: Optional[torch.Tensor] = torch.empty(
+                (total,), dtype=torch.int64, device=dev
+            )
+        else:
+            self._g_temps = None
+            self._g_seeds = None
+            self._g_offsets = None
         self._fused_argmax_active = False
         self._fused_gumbel_active = False
         self._fused_gumbel_enabled = False
+        self._fused_gumbel_max_rows = 0
         self._cute_gather_enabled = True
         self._failed_fused_buckets: set[tuple] = set()
         self._count = 0
@@ -1050,8 +1067,17 @@ class GroupShardedVerify:
         )
 
         total_cap = min(self.group_size * max_rows, self._local_keys.numel())
+        buckets = tuple(bf16_argmax_bucket_rows(total_cap, self.local_vocab))
+        if not buckets:
+            return False
+        if self._g_temps is None:
+            dev = self.weight.device
+            total = self._local_keys.numel()
+            self._g_temps = torch.empty((total,), dtype=torch.float32, device=dev)
+            self._g_seeds = torch.empty((total,), dtype=torch.int64, device=dev)
+            self._g_offsets = torch.empty((total,), dtype=torch.int64, device=dev)
         with torch.cuda.device(self.weight.device):
-            for rep_m in bf16_argmax_bucket_rows(total_cap, self.local_vocab):
+            for rep_m in buckets:
                 if is_bf16_argmax_ready(rep_m, self.local_vocab, self.weight.device, gumbel=True):
                     continue
                 x_zero = torch.zeros(
@@ -1059,17 +1085,18 @@ class GroupShardedVerify:
                 )
                 t_one = torch.ones((rep_m,), dtype=torch.float32, device=self.weight.device)
                 z_i64 = torch.zeros((rep_m,), dtype=torch.int64, device=self.weight.device)
+                tmp_keys = torch.zeros((rep_m,), dtype=torch.int64, device=self.weight.device)
                 bf16_head_gumbel_keys(
                     x_zero,
                     self.weight,
                     t_one,
                     z_i64,
                     z_i64,
-                    self._local_keys,
+                    tmp_keys,
                     valid_n=self.local_vocab,
                     vocab_offset=self.vocab_offset,
                 )
-                self._local_keys[:rep_m].zero_()
+        self._fused_gumbel_max_rows = max(self._fused_gumbel_max_rows, total_cap)
         return True
 
     def prewarm_fused_argmax(self, max_rows: int) -> int:
@@ -1183,7 +1210,24 @@ class GroupShardedVerify:
         ``self._local_keys``). With ``temperatures`` (and the rows'
         Philox ``seeds`` / ``offsets``) rows above the greedy threshold are drawn by :meth:`sample`;
         without them every row is greedy."""
-        count = rows.shape[0]
+        if rows.dim() != 2 or rows.shape[1] != self.hidden:
+            raise ValueError(
+                f"GroupShardedVerify.logits expects rows shape [R, {self.hidden}], got {tuple(rows.shape)}"
+            )
+        count = int(rows.shape[0])
+        if not (0 < count <= self.max_rows):
+            raise ValueError(
+                f"GroupShardedVerify.logits expects 0 < count <= {self.max_rows}, got {count}"
+            )
+        if not rows.is_cuda or rows.dtype != torch.bfloat16:
+            raise ValueError(
+                f"GroupShardedVerify.logits expects CUDA bfloat16 rows, got {rows.device} {rows.dtype}"
+            )
+        if rows.device != self.weight.device or rows.device != self.calls.device:
+            raise ValueError(
+                f"GroupShardedVerify.logits device mismatch: rows={rows.device}, "
+                f"weight={self.weight.device}, calls={self.calls.device}"
+            )
         rows = rows.contiguous()
         self._count = count
         g = self.group_size
@@ -1192,14 +1236,29 @@ class GroupShardedVerify:
         sampled = temperatures is not None
         self._sampled = sampled
         if sampled:
+            if seeds is None or offsets is None:
+                raise ValueError(
+                    "GroupShardedVerify.logits requires seeds and offsets when temperatures is set"
+                )
             temperatures = temperatures.contiguous()
             seeds = seeds.contiguous()
             offsets = offsets.contiguous()
+            if temperatures.numel() < count or seeds.numel() < count or offsets.numel() < count:
+                raise ValueError(
+                    f"GroupShardedVerify.logits sampling params too short for count={count}: "
+                    f"temps={temperatures.numel()}, seeds={seeds.numel()}, offsets={offsets.numel()}"
+                )
         greedy = not sampled and self._local_keys is not None
         use_native = greedy and 0 < total_rows <= self.sm103_argmax_rows
         use_fused = False
         use_fused_gumbel = bool(
-            sampled and self._fused_gumbel_enabled and self._local_keys is not None
+            sampled
+            and self._fused_gumbel_enabled
+            and self._local_keys is not None
+            and self._g_temps is not None
+            and self._g_seeds is not None
+            and self._g_offsets is not None
+            and (self._fused_gumbel_max_rows == 0 or total_rows <= self._fused_gumbel_max_rows)
         )
         if greedy and not use_native:
             from ..kernels.blackwell.argmax_epilogue import (
@@ -1250,6 +1309,20 @@ class GroupShardedVerify:
                     f"GroupShardedVerify fused Gumbel bucket not prewarmed for total_rows={total_rows}"
                 )
         dummy = self.calls
+        sampled_cute_ok = not sampled or (
+            temperatures.is_cuda
+            and seeds.is_cuda
+            and offsets.is_cuda
+            and temperatures.device == rows.device
+            and seeds.device == rows.device
+            and offsets.device == rows.device
+            and temperatures.dtype == torch.float32
+            and seeds.dtype == torch.int64
+            and offsets.dtype == torch.int64
+            and (temperatures.data_ptr() % 4) == 0
+            and (seeds.data_ptr() % 8) == 0
+            and (offsets.data_ptr() % 8) == 0
+        )
         cute_pair = None
         if (
             _GSS_CUTE_GATHER
@@ -1258,6 +1331,7 @@ class GroupShardedVerify:
             and self._peers_aligned16
             and (self.hidden % 8 == 0)
             and ((rows.data_ptr() % 16) == 0)
+            and sampled_cute_ok
         ):
             dev_idx = (
                 rows.device.index if rows.device.index is not None else torch.cuda.current_device()
@@ -1302,9 +1376,9 @@ class GroupShardedVerify:
                 self.arrival.data_ptr(),
                 self.calls.data_ptr(),
                 self.params.data_ptr(),
-                self._g_temps.data_ptr(),
-                self._g_seeds.data_ptr(),
-                self._g_offsets.data_ptr(),
+                self._g_temps.data_ptr() if self._g_temps is not None else 0,
+                self._g_seeds.data_ptr() if self._g_seeds is not None else 0,
+                self._g_offsets.data_ptr() if self._g_offsets is not None else 0,
                 total_rows,
                 st,
             )

@@ -129,9 +129,6 @@ def qsa_gqa_fast_enabled() -> bool:
     )
 
 
-_QSA_GQA_FAST_ON = qsa_gqa_fast_enabled()
-
-
 # ---------------------------------------------------------------------------------------
 # inline PTX helpers
 # ---------------------------------------------------------------------------------------
@@ -828,7 +825,9 @@ class _FastSplitKKernel:
         self.n_tiles = -(-width // CAP)
         self.max_tps = -(-self.n_tiles // splits)
         self.n_slots = 1 if self.max_tps == 1 else 2
-        assert 1 <= self.max_tps <= MAX_TPS and MIN_SPLITS <= splits <= MAX_SPLITS
+        assert 1 <= self.max_tps <= MAX_TPS and MIN_SPLITS <= splits <= min(
+            MAX_SPLITS, self.n_tiles
+        )
         self.scale = scale * LOG2E
         self.bt_width, self.num_pages, self.num_requests = bt_width, num_pages, num_requests
         self.k_strides, self.v_strides = k_strides, v_strides
@@ -969,16 +968,6 @@ class _FastSplitKKernel:
         for zi in cutlass.range_constexpr((M - group) * dim // THREADS):
             ze = tidx + zi * THREADS
             sQ[group + ze // dim, ze % dim] = cutlass.BFloat16(0.0)
-        req = mReq[row]
-        req_ok = (req >= 0) & (req < self.num_requests)
-        safe_req = cutlass.min(cutlass.max(req, 0), self.num_requests - 1)
-        if const_expr(self.stage_bt):
-            for bi in cutlass.range_constexpr(-(-bt_width // THREADS)):
-                e = tidx + bi * THREADS
-                ec = cutlass.min(e, bt_width - 1)
-                v = mBT[safe_req, ec]
-                if e < bt_width:
-                    sBT[e] = v
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
 
@@ -996,7 +985,18 @@ class _FastSplitKKernel:
             cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
 
-        # 2. Resolve tokens after PDL wait (selection is written by preceding top-k).
+        # 2. Read request index, block table, and selection strictly after PDL wait.
+        req = mReq[row]
+        req_ok = (req >= 0) & (req < self.num_requests)
+        safe_req = cutlass.min(cutlass.max(req, 0), self.num_requests - 1)
+        if const_expr(self.stage_bt):
+            for bi in cutlass.range_constexpr(-(-bt_width // THREADS)):
+                e = tidx + bi * THREADS
+                ec = cutlass.min(e, bt_width - 1)
+                v = mBT[safe_req, ec]
+                if e < bt_width:
+                    sBT[e] = v
+            cute.arch.sync_threads()
         for ti in cutlass.range_constexpr(-(-(max_tps * CAP) // THREADS)):
             cl = tidx + ti * THREADS
             col = t0 * CAP + cl
@@ -1421,6 +1421,7 @@ def plan(rows: int, kv_heads: int, width: int) -> tuple[int, int]:
 
 @functools.lru_cache(maxsize=None)
 def _compiled_splitk(
+    dev_idx,
     rows,
     q_shape,
     q_stride,
@@ -1451,31 +1452,33 @@ def _compiled_splitk(
         num_requests=bt_shape[0],
         pdl=pdl,
     )
-    dev = "cuda"
-    q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
-    kv = torch.empty(64, dtype=torch.uint8, device=dev)
-    bt = torch.empty(bt_shape, dtype=torch.int32, device=dev)
-    sel = torch.empty(rows, width, dtype=torch.int32, device=dev)
-    req = torch.empty(rows, dtype=torch.int32, device=dev)
-    part = torch.empty(64, dtype=torch.float32, device=dev)
-    lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute_ext.compile(
-        kern,
-        _dl(q, 16),
-        _ptr(kv, cutlass.Uint8),
-        _ptr(kv, cutlass.Uint8),
-        _dl(bt),
-        _dl(sel),
-        _dl(req),
-        _ptr(part, cutlass.Float32),
-        _dl(lse),
-        stream,
-    )
+    dev = torch.device("cuda", dev_idx)
+    with torch.cuda.device(dev):
+        q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
+        kv = torch.empty(64, dtype=torch.uint8, device=dev)
+        bt = torch.empty(bt_shape, dtype=torch.int32, device=dev)
+        sel = torch.empty(rows, width, dtype=torch.int32, device=dev)
+        req = torch.empty(rows, dtype=torch.int32, device=dev)
+        part = torch.empty(64, dtype=torch.float32, device=dev)
+        lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+        return cute_ext.compile(
+            kern,
+            _dl(q, 16),
+            _ptr(kv, cutlass.Uint8),
+            _ptr(kv, cutlass.Uint8),
+            _dl(bt),
+            _dl(sel),
+            _dl(req),
+            _ptr(part, cutlass.Float32),
+            _dl(lse),
+            stream,
+        )
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_fast_splitk(
+    dev_idx,
     rows,
     q_shape,
     q_stride,
@@ -1504,48 +1507,50 @@ def _compiled_fast_splitk(
         num_requests=bt_shape[0],
         pdl=pdl,
     )
-    dev = "cuda"
-    q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
-    kv = torch.empty(64, dtype=torch.uint8, device=dev)
-    bt = torch.empty(bt_shape, dtype=torch.int32, device=dev)
-    sel = torch.empty(rows, width, dtype=torch.int32, device=dev)
-    req = torch.empty(rows, dtype=torch.int32, device=dev)
-    part = torch.empty(64, dtype=torch.float32, device=dev)
-    lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute_ext.compile(
-        kern,
-        _dl(q, 16),
-        _ptr(kv, cutlass.Uint8),
-        _ptr(kv, cutlass.Uint8),
-        _dl(bt),
-        _dl(sel),
-        _dl(req),
-        _ptr(part, cutlass.Float32),
-        _dl(lse),
-        stream,
-    )
+    dev = torch.device("cuda", dev_idx)
+    with torch.cuda.device(dev):
+        q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
+        kv = torch.empty(64, dtype=torch.uint8, device=dev)
+        bt = torch.empty(bt_shape, dtype=torch.int32, device=dev)
+        sel = torch.empty(rows, width, dtype=torch.int32, device=dev)
+        req = torch.empty(rows, dtype=torch.int32, device=dev)
+        part = torch.empty(64, dtype=torch.float32, device=dev)
+        lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+        return cute_ext.compile(
+            kern,
+            _dl(q, 16),
+            _ptr(kv, cutlass.Uint8),
+            _ptr(kv, cutlass.Uint8),
+            _dl(bt),
+            _dl(sel),
+            _dl(req),
+            _ptr(part, cutlass.Float32),
+            _dl(lse),
+            stream,
+        )
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_fast_merge(heads, dim, n_splits, warps, gated, pdl):
+def _compiled_fast_merge(dev_idx, heads, dim, n_splits, warps, gated, pdl):
     kern = _FastMergeKernel(
         heads=heads, dim=dim, splits=n_splits, warps=warps, gated=gated, pdl=pdl
     )
-    dev = "cuda"
-    f = torch.empty(64, dtype=torch.float32, device=dev)
-    b = torch.empty(64, dtype=torch.bfloat16, device=dev)
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute_ext.compile(
-        kern,
-        _ptr(f, cutlass.Float32),
-        _ptr(f, cutlass.Float32),
-        _ptr(b, cutlass.BFloat16),
-        _ptr(b, cutlass.BFloat16),
-        cutlass.Int32(1),
-        cutlass.Int32(heads * dim),
-        stream,
-    )
+    dev = torch.device("cuda", dev_idx)
+    with torch.cuda.device(dev):
+        f = torch.empty(64, dtype=torch.float32, device=dev)
+        b = torch.empty(64, dtype=torch.bfloat16, device=dev)
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+        return cute_ext.compile(
+            kern,
+            _ptr(f, cutlass.Float32),
+            _ptr(f, cutlass.Float32),
+            _ptr(b, cutlass.BFloat16),
+            _ptr(b, cutlass.BFloat16),
+            cutlass.Int32(1),
+            cutlass.Int32(heads * dim),
+            stream,
+        )
 
 
 def launch(
@@ -1571,6 +1576,7 @@ def launch(
         return output
     n_splits, tps = plan(rows, num_kv_heads, width)
     dev = q.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     use_pdl = bool(pdl and get_env_enable_pdl())
     partial_output = torch.empty(
         (n_splits, rows, num_q_heads, head_dim), dtype=torch.float32, device=dev
@@ -1578,8 +1584,9 @@ def launch(
     partial_lse = torch.empty((n_splits, rows, num_q_heads), dtype=torch.float32, device=dev)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     gate2d = None if output_gate is None else output_gate.reshape(rows, num_q_heads * head_dim)
-    if _QSA_GQA_FAST_ON:
+    if qsa_gqa_fast_enabled():
         fn = _compiled_fast_splitk(
+            dev_idx,
             rows,
             tuple(q.shape),
             tuple(q.stride()),
@@ -1617,6 +1624,7 @@ def launch(
         )
         if fast_mg_warps and gate_aligned and output.data_ptr() % 4 == 0:
             mfn = _compiled_fast_merge(
+                dev_idx,
                 num_q_heads,
                 head_dim,
                 n_splits,
@@ -1652,6 +1660,7 @@ def launch(
         )
         return output
     fn = _compiled_splitk(
+        dev_idx,
         rows,
         tuple(q.shape),
         tuple(q.stride()),
@@ -1762,6 +1771,9 @@ def supports(
         and k_cache.stride(3) == 1
         and v_cache.stride(3) == 1
         and block_table.dtype == torch.int32
+        and block_table.dim() == 2
+        and block_table.shape[0] > 0
+        and block_table.shape[1] > 0
         and block_table.is_contiguous()
         and selected_tokens.dtype == torch.int32
         and selected_tokens.is_contiguous()

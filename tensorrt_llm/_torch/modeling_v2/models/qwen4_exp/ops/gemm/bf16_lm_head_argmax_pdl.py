@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""High-bandwidth 1..4-row BF16 LM-head GEMV + fused argmax / Philox Gumbel-Max with PDL (SM103).
+"""High-bandwidth 1..8-row BF16 LM-head GEMV + fused argmax / Philox Gumbel-Max with PDL (SM103).
 
 Tier 5 (CuTe DSL written for GB300 / SM103). Computes the fused BF16 vocabulary-shard
 projection and per-row local/global greedy argmax or temperature-sampled Philox4x32-10
-Gumbel-Max for ``M in {1, 2, 3, 4}``, ``K % 128 == 0`` (primary targets ``K = 2560``,
+Gumbel-Max for ``M in 1..8``, ``K % 128 == 0`` (primary targets ``K = 2560``,
 ``N in {31040, 62080}`` and general ``N >= 1``) without materializing the ``[M, N]`` logits:
 
 * **Zero-sync independent-warp register-direct Tensor Core ``m16n8k16``**:
@@ -17,7 +17,7 @@ Gumbel-Max for ``M in {1, 2, 3, 4}``, ``K % 128 == 0`` (primary targets ``K = 25
 * **256-bit streaming weight loads + bank-conflict-free SMEM activations**:
   each warp streams ``W`` directly into registers via double-buffered
   ``ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32`` (32 B / 16 BF16 per thread, 100%
-  coalesced 128 B cache lines), while ``X`` (``[M, K]``, 5-20 KB) is cooperatively loaded
+  coalesced 128 B cache lines), while ``X`` (``[M, K]``, 5-40 KB) is cooperatively loaded
   via 256-bit ``ld.global.ca.v8.b32`` into ``+16 B`` row-padded shared memory strictly after
   ``griddepcontrol.wait`` (eliminating LSU contention with ``W`` and SMEM bank conflicts).
 * **Wave-0 L2-safe PDL prefetch**: only CTAs ``bidx < min(G, SMs)`` issue
@@ -62,15 +62,19 @@ try:
 except ImportError:  # older CuTe DSL
     from cutlass.utils import SmemAllocator as _SmemAllocator
 
-#: Largest row count one launch serves (m16n8k16 n=8 tile; tuned for M in 1..4).
+#: Largest row count one launch serves (m16n8k16 n=8 tile; serves M in 1..8).
 MAX_ROWS = 8
 _EXCH_OFF = MAX_ROWS
 _WARP_RED_OFF = MAX_ROWS + MAX_ROWS * 16
-_PDL = bool(get_env_enable_pdl())
 #: Preserved scratch capacity constant for backward compatibility with ``make_scratch`` callers.
 MAX_SCRATCH_CTAS = 4096
 #: Warps per CTA for the zero-sync independent-warp SMEM-X MMA kernel.
 _WARPS_PER_CTA = 8
+
+
+@functools.lru_cache(maxsize=None)
+def _is_sm103(dev_idx: int) -> bool:
+    return torch.cuda.get_device_capability(dev_idx) == (10, 3)
 
 
 # =============================================================================
@@ -201,8 +205,8 @@ def _ld_shared_v4_b32(addr: Int32, *, loc=None, ip=None):
         _struct_i32(4),
         [_i32(addr, loc, ip)],
         "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,r",
-        False,
+        "=r,=r,=r,=r,r,~{memory}",
+        True,
         loc=loc,
         ip=ip,
     )
@@ -1371,7 +1375,15 @@ def make_scratch(device: torch.device | int) -> Tuple[torch.Tensor, torch.Tensor
 
 @functools.lru_cache(maxsize=None)
 def _compiled_local(
-    m: int, k: int, warps: int, grid: int, pf_cap: int, round_bf16: bool, pdl: bool, maxr: int
+    dev_idx: int,
+    m: int,
+    k: int,
+    warps: int,
+    grid: int,
+    pf_cap: int,
+    round_bf16: bool,
+    pdl: bool,
+    maxr: int,
 ):
     kern = _Bf16LmHeadArgmaxKernel(
         m=m,
@@ -1383,24 +1395,26 @@ def _compiled_local(
         pdl=pdl,
         gumbel=False,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    z64 = Int64(0)
-    return cute_ext.compile(
-        kern,
-        z64,
-        z64,
-        Int32(0),
-        z64,
-        z64,
-        z64,
-        z64,
-        stream,
-        options=f"--ptxas-options -maxrregcount={maxr}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        z64 = Int64(0)
+        return cute_ext.compile(
+            kern,
+            z64,
+            z64,
+            Int32(0),
+            z64,
+            z64,
+            z64,
+            z64,
+            stream,
+            options=f"--ptxas-options -maxrregcount={maxr}",
+        )
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_exchange(
+    dev_idx: int,
     m: int,
     k: int,
     warps: int,
@@ -1423,40 +1437,60 @@ def _compiled_exchange(
         gumbel=gumbel,
         advance_seed=advance_seed,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    z64 = Int64(0)
-    z32 = Int32(0)
-    zf = Float32(0.0)
-    return cute_ext.compile(
-        kern,
-        z64,
-        z64,
-        z32,
-        z32,
-        z64,
-        z64,
-        z64,
-        z64,
-        z64,
-        z32,
-        z32,
-        z32,
-        z64,
-        z64,
-        zf,
-        stream,
-        options=f"--ptxas-options -maxrregcount={maxr}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        z64 = Int64(0)
+        z32 = Int32(0)
+        zf = Float32(0.0)
+        return cute_ext.compile(
+            kern,
+            z64,
+            z64,
+            z32,
+            z32,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z32,
+            z32,
+            z32,
+            z64,
+            z64,
+            zf,
+            stream,
+            options=f"--ptxas-options -maxrregcount={maxr}",
+        )
 
 
 def _align_input(x: torch.Tensor) -> torch.Tensor:
     if (
-        x.stride(-1) != 1
+        not x.is_contiguous()
         or x.data_ptr() % 32 != 0
         or (x.shape[0] > 1 and (x.stride(0) * x.element_size()) % 32 != 0)
     ):
         return x.clone(memory_format=torch.contiguous_format)
     return x
+
+
+def _validate_scratch(
+    scratch: Tuple[torch.Tensor, torch.Tensor], dev: torch.device, m: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    parts, ctrl = scratch
+    assert (
+        parts.is_cuda
+        and ctrl.is_cuda
+        and parts.device == dev
+        and ctrl.device == dev
+        and parts.dtype == torch.int64
+        and ctrl.dtype == torch.int32
+        and parts.is_contiguous()
+        and ctrl.is_contiguous()
+        and parts.numel() >= m
+        and ctrl.numel() >= 1
+    ), "invalid scratch pair"
+    return parts, ctrl
 
 
 # =============================================================================
@@ -1482,6 +1516,7 @@ def bf16_lm_head_argmax_pdl(
     m, k = x.shape
     n = weight.shape[0]
     assert 1 <= m <= MAX_ROWS, f"M={m} outside 1..{MAX_ROWS}"
+    assert x.is_cuda and weight.is_cuda and x.device == weight.device
     assert weight.shape == (n, k) and weight.dtype == torch.bfloat16 and weight.is_contiguous()
     assert x.dtype == torch.bfloat16 and k % 128 == 0 and n >= 1
     assert weight.data_ptr() % 32 == 0, "weight must be 32-byte aligned"
@@ -1489,17 +1524,39 @@ def bf16_lm_head_argmax_pdl(
     x = _align_input(x)
     dev = x.device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if not _is_sm103(dev_idx):
+        raise RuntimeError(
+            f"bf16_lm_head_argmax_pdl requires SM103, got {torch.cuda.get_device_capability(dev_idx)}"
+        )
     sms = _device_sm_count(dev_idx)
     warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
-    use_pdl = bool(pdl and _PDL)
+    use_pdl = bool(pdl and get_env_enable_pdl())
 
-    parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
+    parts, ctrl = (
+        _default_scratch(dev_idx) if scratch is None else _validate_scratch(scratch, dev, m)
+    )
     if out_vals is None:
         out_vals = torch.empty(m, dtype=torch.float32, device=dev)
+    else:
+        assert (
+            out_vals.is_cuda
+            and out_vals.device == dev
+            and out_vals.dtype == torch.float32
+            and out_vals.is_contiguous()
+            and out_vals.numel() >= m
+        )
     if out_ids is None:
         out_ids = torch.empty(m, dtype=torch.int32, device=dev)
+    else:
+        assert (
+            out_ids.is_cuda
+            and out_ids.device == dev
+            and out_ids.dtype == torch.int32
+            and out_ids.is_contiguous()
+            and out_ids.numel() >= m
+        )
 
-    fn = _compiled_local(m, k, warps, grid_ctas, pf_cap, bool(round_logits), use_pdl, maxr)
+    fn = _compiled_local(dev_idx, m, k, warps, grid_ctas, pf_cap, bool(round_logits), use_pdl, maxr)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(
         Int64(x.data_ptr()),
@@ -1531,32 +1588,61 @@ def bf16_lm_head_argmax_exchange_pdl(
 ) -> torch.Tensor:
     """Single-launch fused BF16 LM-head GEMV + argmax + optional ``TPKeyExchange`` LL exchange.
 
-    Drop-in replacement for ``torch.ops.trtllm.lm_head_argmax`` for ``1 <= M <= 4``,
+    Drop-in replacement for ``torch.ops.trtllm.lm_head_argmax`` for ``1 <= M <= 8``,
     ``K % 128 == 0``, BF16 weights on SM103.
     """
     m, k = x.shape
     n = weight.shape[0]
     assert 1 <= m <= MAX_ROWS, f"M={m} outside 1..{MAX_ROWS}"
+    assert x.is_cuda and weight.is_cuda and x.device == weight.device
     assert weight.shape == (n, k) and weight.dtype == torch.bfloat16 and weight.is_contiguous()
     assert x.dtype == torch.bfloat16 and k % 128 == 0 and n >= 1
     assert weight.data_ptr() % 32 == 0, "weight must be 32-byte aligned"
+    dev = x.device
     if nranks > 1:
         assert exchange_epoch is not None and peers is not None
+        assert (
+            exchange_epoch.is_cuda
+            and exchange_epoch.device == dev
+            and exchange_epoch.dtype == torch.int32
+            and exchange_epoch.numel() >= 1
+        )
+        assert (
+            peers.is_cuda
+            and peers.device == dev
+            and peers.dtype == torch.int64
+            and peers.is_contiguous()
+            and peers.numel() >= nranks
+        )
         assert exchange_words >= 2 * m and 0 <= rank < nranks and nranks <= 16
 
     x = _align_input(x)
-    dev = x.device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if not _is_sm103(dev_idx):
+        raise RuntimeError(
+            f"bf16_lm_head_argmax_exchange_pdl requires SM103, got "
+            f"{torch.cuda.get_device_capability(dev_idx)}"
+        )
     sms = _device_sm_count(dev_idx)
     warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
-    use_pdl = bool(pdl and _PDL)
+    use_pdl = bool(pdl and get_env_enable_pdl())
 
-    parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
+    parts, ctrl = (
+        _default_scratch(dev_idx) if scratch is None else _validate_scratch(scratch, dev, m)
+    )
     if out is None:
         out = torch.empty(m, dtype=torch.int32, device=dev)
+    else:
+        assert (
+            out.is_cuda
+            and out.device == dev
+            and out.dtype == torch.int32
+            and out.is_contiguous()
+            and out.numel() >= m
+        )
 
     fn = _compiled_exchange(
-        m, k, warps, grid_ctas, pf_cap, bool(round_logits), use_pdl, False, False, maxr
+        dev_idx, m, k, warps, grid_ctas, pf_cap, bool(round_logits), use_pdl, False, False, maxr
     )
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(
@@ -1609,32 +1695,69 @@ def bf16_lm_head_gumbel_exchange_pdl(
     m, k = x.shape
     n = weight.shape[0]
     assert 1 <= m <= MAX_ROWS, f"M={m} outside 1..{MAX_ROWS}"
+    assert x.is_cuda and weight.is_cuda and x.device == weight.device
     assert weight.shape == (n, k) and weight.dtype == torch.bfloat16 and weight.is_contiguous()
     assert x.dtype == torch.bfloat16 and k % 128 == 0 and n >= 1
     assert weight.data_ptr() % 32 == 0, "weight must be 32-byte aligned"
+    dev = x.device
     if temperature is not None:
-        assert temperature.dtype == torch.float32 and temperature.dim() == 1
+        assert (
+            temperature.is_cuda
+            and temperature.device == dev
+            and temperature.dtype == torch.float32
+            and temperature.dim() == 1
+        )
         assert temperature.shape[0] >= m and temperature.is_contiguous()
     if seed is not None:
-        assert seed.dtype == torch.int64 and seed.numel() >= 1
+        assert (
+            seed.is_cuda and seed.device == dev and seed.dtype == torch.int64 and seed.numel() >= 1
+        )
     if advance_seed:
         assert seed is not None, "advance_seed=True requires a device int64 seed tensor"
     if nranks > 1:
         assert exchange_epoch is not None and peers is not None
+        assert (
+            exchange_epoch.is_cuda
+            and exchange_epoch.device == dev
+            and exchange_epoch.dtype == torch.int32
+            and exchange_epoch.numel() >= 1
+        )
+        assert (
+            peers.is_cuda
+            and peers.device == dev
+            and peers.dtype == torch.int64
+            and peers.is_contiguous()
+            and peers.numel() >= nranks
+        )
         assert exchange_words >= 2 * m and 0 <= rank < nranks and nranks <= 16
 
     x = _align_input(x)
-    dev = x.device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if not _is_sm103(dev_idx):
+        raise RuntimeError(
+            f"bf16_lm_head_gumbel_exchange_pdl requires SM103, got "
+            f"{torch.cuda.get_device_capability(dev_idx)}"
+        )
     sms = _device_sm_count(dev_idx)
     warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
-    use_pdl = bool(pdl and _PDL)
+    use_pdl = bool(pdl and get_env_enable_pdl())
 
-    parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
+    parts, ctrl = (
+        _default_scratch(dev_idx) if scratch is None else _validate_scratch(scratch, dev, m)
+    )
     if out is None:
         out = torch.empty(m, dtype=torch.int32, device=dev)
+    else:
+        assert (
+            out.is_cuda
+            and out.device == dev
+            and out.dtype == torch.int32
+            and out.is_contiguous()
+            and out.numel() >= m
+        )
 
     fn = _compiled_exchange(
+        dev_idx,
         m,
         k,
         warps,
@@ -1690,6 +1813,8 @@ class Bf16LmHeadArgmaxPdl(OpWrapper):
         _cell("TEP4 draft M=1, N=62080, K=2560, PDL on", 1, 62080, 2560),
         _cell("TEP4 draft M=2, N=62080, K=2560, PDL on", 2, 62080, 2560),
         _cell("TEP4 verify/draft M=4, N=62080, K=2560, PDL on", 4, 62080, 2560),
+        _cell("TEP4 draft M=6, N=62080, K=2560, PDL on", 6, 62080, 2560),
+        _cell("TEP4 draft M=8, N=62080, K=2560, PDL on", 8, 62080, 2560),
         _cell("General N % 128 == 0 small shard M=2, N=1024, K=2560", 2, 1024, 2560),
     )
 
@@ -1734,7 +1859,7 @@ class Bf16LmHeadArgmaxPdl(OpWrapper):
         pdl: bool = True,
     ) -> None:
         assert x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16
-        assert x.dim() == 2 and weight.dim() == 2
+        assert x.dim() == 2 and weight.dim() == 2 and x.is_contiguous()
         assert 1 <= x.shape[0] <= MAX_ROWS
         assert weight.shape[1] == x.shape[1] and x.shape[1] % 128 == 0
         assert weight.is_contiguous() and weight.data_ptr() % 32 == 0 and weight.shape[0] >= 1

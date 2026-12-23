@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Vectorized register-resident `_conv_lean_v4` (zero smem, zero sync_threads).
 
-Supports `CPTH` in `(2, 4, 8)` contiguous BF16 channels per thread across `T_LEN` verify tokens:
+Supports `CPTH` in `(1, 2, 4, 8)` contiguous BF16 channels per thread across `T_LEN` verify tokens:
 - `CPTH=8`: 128-bit `v4` loads/stores (3x `v4` state, 4x `v4` weight, 1x `v4` x/out/xsave per tok).
 - `CPTH=4`: 64-bit `v2` loads/stores for x/state/out/xsave, 2x `v4` weight (2x more CTAs at low n).
 - `CPTH=2`: 32-bit `b32` loads/stores for x/state/out/xsave, 1x `v4` weight (4x more CTAs at low n,
   100% coalesced 128B warp transactions, low register pressure).
+- `CPTH=1`: 16-bit `b16` loads/stores for x/state/out/xsave, 1x `v2` weight (default for `n <= 4`,
+  `c <= 2560`, minimal per-thread critical path inside one SM103 PDL wave).
 
 Arithmetic matches Triton `causal_conv1d_triton_update` / `_conv_lean_kernel` bit for bit:
 each tap product rounded in `bf16` (`mul.rn.bf16x2`), widened to `fp32`, accumulated in tap order,

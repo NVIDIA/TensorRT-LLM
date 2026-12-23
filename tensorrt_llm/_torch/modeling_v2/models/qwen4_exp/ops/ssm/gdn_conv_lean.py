@@ -123,7 +123,7 @@ _GDN_VEC = os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1"
 _PROMOTE_VEC = os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "1") != "0"
 
 
-#: Default-off tuning override (`cpth,warps` or `cpth,warps,maxreg`) for `conv_lean_v4`.
+#: Default-off tuning override (`THxCPTH`, e.g. `128x1` or `64x4`) for `conv_lean_v4`.
 CONV_V4_CFG_ENV = "TRTLLM_QWEN4_EXP_CONV_V4_CFG"
 _CONV_V4_CFG = os.environ.get(CONV_V4_CFG_ENV, "").strip()
 
@@ -133,19 +133,34 @@ def _conv_v4_plan(
 ) -> tuple[int, int] | None:
     """Choose `(TH, CPTH)` for `_conv_lean_v4_kernel`, or None if alignment/divisibility forbids it."""
     override = _CONV_V4_CFG
+    cands: list[tuple[int, int]] | None = None
     if override and "x" in override:
         a, _, b = override.partition("x")
-        cands = [(int(a), int(b))]
-    elif n <= 4 and c <= 2560:
-        # 128 threads x 1 channel/thread: minimal per-thread critical path and <= 80 CTAs
-        # (TEP8: 10..40 CTAs, TEP4: 20..80 CTAs), keeping conv + replay inside one SM103 PDL wave.
-        cands = [(128, 1), (64, 1), (32, 2), (32, 4), (32, 8)]
-    elif c % 512 == 0:
-        cands = [(64, 8), (32, 8), (32, 4), (32, 2)]
-    else:
-        cands = [(32, 8), (32, 4), (32, 2)]
+        try:
+            th_o, cpth_o = int(a), int(b)
+        except ValueError:
+            cands = []
+        else:
+            cands = (
+                [(th_o, cpth_o)]
+                if th_o in (32, 64, 128, 256, 512, 1024) and cpth_o in (1, 2, 4, 8)
+                else []
+            )
+    if cands is None:
+        if n <= 4 and c <= 2560:
+            # 128 threads x 1 channel/thread: minimal per-thread critical path and <= 80 CTAs
+            # (TEP8: 10..40 CTAs, TEP4: 20..80 CTAs), keeping conv + replay inside one SM103 PDL wave.
+            cands = [(128, 1), (64, 1), (32, 2), (32, 4), (32, 8)]
+        elif c % 512 == 0:
+            cands = [(64, 8), (32, 8), (32, 4), (32, 2)]
+        else:
+            cands = [(32, 8), (32, 4), (32, 2)]
     for th, cpth in cands:
-        if cpth not in (1, 2, 4, 8) or c % (th * cpth) != 0:
+        if (
+            th not in (32, 64, 128, 256, 512, 1024)
+            or cpth not in (1, 2, 4, 8)
+            or c % (th * cpth) != 0
+        ):
             continue
         align_b = cpth * 2
         w_align_b = 8 if cpth == 1 else 16
@@ -180,6 +195,8 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
         and xrows.dtype == torch.int32
         and slots.is_contiguous()
         and xrows.is_contiguous()
+        and weight.is_contiguous()
+        and xsave.is_contiguous()
     ):
         plan = _conv_v4_plan(
             c,

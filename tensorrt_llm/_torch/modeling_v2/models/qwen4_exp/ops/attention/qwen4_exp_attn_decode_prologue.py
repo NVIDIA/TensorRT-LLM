@@ -1058,7 +1058,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             USE_PDL=pdl,
             COMPACT_C1=compact_c1,
             STAGE_VERIFY=stage_verify,
-            ANCHOR_FP8=bool(anchor_fp8),
+            ANCHOR_FP8=bool(anchor_fp8 and not compact_c1),
             num_warps=warps,
             launch_pdl=pdl,
         )
@@ -1208,6 +1208,11 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         scores = kwargs.get("index_scores")
         if kwargs.get("anchor_fp8", False):
             assert scores is None, "in-launch bf16 scores are not used with anchor_fp8=True"
+            if kwargs.get("tail_k") is None and len(args) >= 7:
+                index_cache = args[6]
+                assert index_cache.dtype == torch.bfloat16, (
+                    "anchor_fp8=True requires a bf16 index_cache plane"
+                )
         if scores is not None:
             assert scores.dtype == torch.float32 and scores.stride(1) == 1, "fp32 index scores"
             assert proj.shape[0] <= SCORE_ROWS and kwargs.get("rows_per_request", 1) == 1, (

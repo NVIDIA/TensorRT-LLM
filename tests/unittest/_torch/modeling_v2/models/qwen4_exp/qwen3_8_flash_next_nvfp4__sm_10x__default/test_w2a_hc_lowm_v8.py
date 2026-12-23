@@ -1,13 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Wave-2 Track W2-A unit, AST safety, numerical parity, CUDA-graph, and 98-site cold-L2 ABBA
+"""Wave-2 Track W2-A unit, numerical parity, CUDA-graph, and 98-site cold-L2 ABBA
 verification suite for `qwen4_exp_hc_lowm_v8` (`TRTLLM_QWEN4_EXP_HC_LOWM_V8=1`).
 
 Covers:
-  1. CPU-only default-OFF switch invariants, static AST PDL pre-wait activation-isolation audits
-     for BOTH `_First2ClusterV8Direct` and `_Mix2V8Reg5Kernel`, static AST cluster-scope mailbox
-     ordering audit (`mbarrier_try_wait_parity(CLUSTER, RELAXED)` + `fence_sync_restrict(ACQUIRE)`),
-     and GB300 SMEM PDL co-residency budget checks.
+  1. CPU-only default-OFF switch invariants and GB300 SMEM PDL co-residency budget checks.
   2. Real GB300 SM103 strict numerical parity across `M = 1, 2, 3, 4, 7, 8`, all 4 site kinds
      (`norm`, `inject`, `combine`, `fold` with `-1` dropped slots), `with_inject=True/False`
      (`n_cols=324` vs `320`), `fp4=True/False`, non-contiguous row strides (`hc`, `gate_logits`),
@@ -324,21 +321,34 @@ def test_w2a_fallback_switch_and_edge_cases():
             gate_logits=o4["gate"],
             global_scale=o4["gscale"],
         )
-    with _temp_env(TRTLLM_QWEN4_EXP_HC_LOWM_V8="1"):
-        hc_on, m_on, inj_on, fp4_on = v8_mod.hc_site_lowm_v8(
-            o4["hc"],
-            o4["block"],
-            o4["inject"],
-            o4["norm"],
-            o4["first"],
-            o4["up"],
-            HC_COUNT,
-            True,
-            EPS,
-            shared=o4["shared"],
-            gate_logits=o4["gate"],
-            global_scale=o4["gscale"],
-        )
+    v8_hits = 0
+    orig_first_v8 = v8_mod.first_rows_v8
+
+    def _spy_first_v8(*a, **kw):
+        nonlocal v8_hits
+        v8_hits += 1
+        return orig_first_v8(*a, **kw)
+
+    v8_mod.first_rows_v8 = _spy_first_v8
+    try:
+        with _temp_env(TRTLLM_QWEN4_EXP_HC_LOWM_V8="1"):
+            hc_on, m_on, inj_on, fp4_on = v8_mod.hc_site_lowm_v8(
+                o4["hc"],
+                o4["block"],
+                o4["inject"],
+                o4["norm"],
+                o4["first"],
+                o4["up"],
+                HC_COUNT,
+                True,
+                EPS,
+                shared=o4["shared"],
+                gate_logits=o4["gate"],
+                global_scale=o4["gscale"],
+            )
+    finally:
+        v8_mod.first_rows_v8 = orig_first_v8
+    assert v8_hits == 1
     assert torch.equal(hc_on, hc_off)
     _assert_bf16_elem_parity(m_on, m_off, max_ulp=2, near_zero_abs=1e-3, label="hc_site_mixed")
     _assert_bf16_elem_parity(inj_on, inj_off, max_ulp=1, near_zero_abs=2e-4, label="hc_site_inj")

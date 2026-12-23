@@ -13,8 +13,6 @@ Covers:
        footprint (`smem_cols == 0`, `min_blocks == 1`, 4 warps on K=768 / 8 warps on K=1536),
        and explicit kwarg / `TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS` override precedence.
      - Extended `SUPPORTED_COLS_PER_CTA` (`20..64`, 40..128 CTAs) deadlock-safety invariants.
-     - PDL hoist ordering (`_prefetch_weights` < `griddepcontrol_wait` < `_gemv_and_warp_reduce`)
-       and zero-`fence.proxy.alias` epilogue invariants.
      - SM-count safety rejection under fast mode on both P2P and NVLS builders.
   2. Real 4-GPU SM103 silicon verification (`world=4, K=1536`):
      - Default-off (`FAST=0`) builds exact legacy geometry (`C=20, cpg=4, sm=2, early=True, mb=2`).
@@ -156,6 +154,11 @@ def test_fast_mode_refuses_insufficient_sms(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 4)
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,

@@ -76,9 +76,13 @@ def test_supports_geometry():
     assert T7.select_tiny_m_fc2_plan(4, 64) == (2, 4)
     assert T7.select_tiny_m_fc2_plan(8, 64) == (2, 4)
     assert T7.select_tiny_m_fc2_plan(12, 64) == (3, 3)
+    assert T7.select_tiny_m_fc2_plan(24, 64) == (2, 4)
+    assert T7.select_tiny_m_fc2_plan(32, 64) == (2, 4)
     assert T7.select_tiny_m_fc2_plan(4, 128) == (2, 4)
     assert T7.select_tiny_m_fc2_plan(8, 128) == (3, 3)
     assert T7.select_tiny_m_fc2_plan(16, 128) == (2, 4)
+    assert T7.select_tiny_m_fc2_plan(24, 128) == (2, 4)
+    assert T7.select_tiny_m_fc2_plan(32, 128) == (2, 4)
 
 
 # =============================================================================

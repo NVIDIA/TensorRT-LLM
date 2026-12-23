@@ -107,7 +107,12 @@ _SENTINEL_U32 = 0x80008000
 
 def nvls_multimem_enabled() -> bool:
     """Whether `TRTLLM_QWEN4_EXP_TEP_NVLS_MULTIMEM=1` is set (default off)."""
-    return os.environ.get(TEP_NVLS_MULTIMEM_ENV, "0").strip() == "1"
+    return os.environ.get(TEP_NVLS_MULTIMEM_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _align_up(val: int, align: int) -> int:
@@ -143,7 +148,7 @@ def is_nvls_multicast_supported(dev_id: int | None = None) -> bool:
     try:
         _ck_cu(cuda.cuInit(0), "cuInit")
         if dev_id is None:
-            dev_id = int(_ck_cu(cuda.cuCtxGetDevice(), "cuCtxGetDevice"))
+            dev_id = int(_ck_cu(cuda.cuDeviceGet(int(torch.cuda.current_device())), "cuDeviceGet"))
         val = int(
             _ck_cu(
                 cuda.cuDeviceGetAttribute(
@@ -242,16 +247,25 @@ class NvlsMulticastArena:
         if self._closed:
             return
         self._closed = True
-        try:
-            cuda.cuMemUnmap(self._mc_va, self.size)
-            cuda.cuMemAddressFree(self._mc_va, self.size)
-            cuda.cuMulticastUnbind(self._mc_handle, self.dev, 0, self.size)
-            cuda.cuMemRelease(self._mc_handle)
-            cuda.cuMemUnmap(self._uc_va, self.size)
-            cuda.cuMemAddressFree(self._uc_va, self.size)
-            cuda.cuMemRelease(self._uc_handle)
-        except Exception:  # noqa: BLE001 - safe during process teardown
-            pass
+        steps = [
+            lambda: cuda.cuMemUnmap(self._mc_va, self.size),
+            lambda: cuda.cuMemAddressFree(self._mc_va, self.size),
+        ]
+        if hasattr(cuda, "cuMulticastUnbind"):
+            steps.append(lambda: cuda.cuMulticastUnbind(self._mc_handle, self.dev, 0, self.size))
+        steps.extend(
+            [
+                lambda: cuda.cuMemRelease(self._mc_handle),
+                lambda: cuda.cuMemUnmap(self._uc_va, self.size),
+                lambda: cuda.cuMemAddressFree(self._uc_va, self.size),
+                lambda: cuda.cuMemRelease(self._uc_handle),
+            ]
+        )
+        for step in steps:
+            try:
+                step()
+            except Exception:  # noqa: BLE001 - safe during process teardown
+                pass
 
     def __del__(self) -> None:
         self.close()
@@ -274,15 +288,20 @@ class NvlsMulticastArena:
         assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
 
         group = dist.group.WORLD
+        dev = torch.device(dev)
         ok = torch.ones(1, dtype=torch.int32, device=dev)
-        cu_dev = int(_ck_cu(cuda.cuCtxGetDevice(), "cuCtxGetDevice"))
 
         uc_handle = uc_va = mc_handle = mc_va = None
         imported_fd = None
         size = 0
         err = None
         handle_type = None
+        cu_dev = None
         try:
+            with torch.cuda.device(dev):
+                _ck_cu(cuda.cuInit(0), "cuInit")
+                dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+                cu_dev = int(_ck_cu(cuda.cuDeviceGet(int(dev_idx)), "cuDeviceGet"))
             if not is_nvls_multicast_supported(cu_dev):
                 raise RuntimeError("CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED is 0 on this GPU")
             handle_type = _choose_handle_type(cu_dev, multi_node)
@@ -981,6 +1000,7 @@ def _compile_gemv(
     min_blocks: int,
 ):
     key = (
+        torch.cuda.current_device(),
         int(rank),
         int(world),
         int(rows),
@@ -1042,6 +1062,7 @@ def _compile_finar(
     row_base: int,
 ):
     key = (
+        torch.cuda.current_device(),
         int(rank),
         int(world),
         int(chunk),
@@ -1434,59 +1455,83 @@ def build_gemv_ar(
     assert world in SUPPORTED_WORLDS, world
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
 
-    use_pdl = bool(use_pdl) and get_env_enable_pdl()
-    use_fast = (
-        _t5.tep_gemv_ar_fast_enabled()
-        and cols_per_cta is None
-        and not os.environ.get(_t5.TEP_GEMV_AR_COLS_ENV, "").strip()
-    )
-    cols_per_cta, cpg, sc, early, mb, m1_early = _t5.resolve_gemv_ar_config(
-        k,
-        use_pdl=use_pdl,
-        early=early,
-        cols_per_cta=cols_per_cta,
-        fast=use_fast,
-    )
-    if use_m1_c24 is None:
-        # In W4-C2 fast mode, the single low-footprint C=20 cpg=5 sm=0 (early=True at M=1) slice
-        # beats the disjoint C=24 M=1 slice on TEP4 (+3.2 us / 48L) while avoiding a 2nd arena slice.
-        use_m1_c24 = (not use_fast) and (k == 1536) and (cols_per_cta == 20)
-
     dev = torch.device("cuda", torch.cuda.current_device())
-    sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
-    safe_ctas = sms - 4
-    grid_ctas = _t5._grid_ctas_for_cols(cols_per_cta)
-    if grid_ctas > safe_ctas:
-        raise RuntimeError(
-            f"nvls_gemv_ar: grid_ctas={grid_ctas} exceeds deadlock-safe limit sms-4={safe_ctas}"
+    local_cfg = None
+    local_err = ""
+    cpg = sc = mb = grid_ctas = sms = 0
+    m1_early = False
+    try:
+        use_pdl = bool(use_pdl) and get_env_enable_pdl()
+        use_fast = (
+            _t5.tep_gemv_ar_fast_enabled()
+            and cols_per_cta is None
+            and not os.environ.get(_t5.TEP_GEMV_AR_COLS_ENV, "").strip()
         )
+        cols_per_cta, cpg, sc, early, mb, m1_early = _t5.resolve_gemv_ar_config(
+            k,
+            use_pdl=use_pdl,
+            early=early,
+            cols_per_cta=cols_per_cta,
+            fast=use_fast,
+        )
+        if use_m1_c24 is None:
+            # In W4-C2 fast mode, the single low-footprint C=20 cpg=5 sm=0 (early=True at M=1) slice
+            # beats the disjoint C=24 M=1 slice on TEP4 (+3.2 us / 48L) while avoiding a 2nd arena slice.
+            use_m1_c24 = (not use_fast) and (k == 1536) and (cols_per_cta == 20)
 
-    _finar._check_rank_config_agreement(
-        (k, world, cols_per_cta, cpg, sc, use_pdl, early, m1_early, mb, bool(use_m1_c24), sms),
-        world,
-        "nvls_gemv_ar",
-    )
+        sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+        safe_ctas = sms - 4
+        grid_ctas = _t5._grid_ctas_for_cols(cols_per_cta)
+        if grid_ctas > safe_ctas:
+            raise RuntimeError(
+                f"nvls_gemv_ar: grid_ctas={grid_ctas} exceeds deadlock-safe limit sms-4={safe_ctas}"
+            )
+        local_cfg = (
+            k,
+            world,
+            cols_per_cta,
+            cpg,
+            sc,
+            use_pdl,
+            early,
+            m1_early,
+            mb,
+            bool(use_m1_c24),
+            sms,
+        )
+    except Exception as exc:  # noqa: BLE001 - exchange errors collectively before raising
+        local_err = f"{type(exc).__name__}: {exc}"
+
+    gathered = [None] * world
+    dist.all_gather_object(gathered, (local_cfg, local_err), group=dist.group.WORLD)
+    errs = [e for _, e in gathered if e]
+    if errs:
+        raise RuntimeError(errs[0])
+    cfgs = [cfg for cfg, _ in gathered]
+    if len(set(cfgs)) != 1:
+        raise RuntimeError(f"nvls_gemv_ar: rank config mismatch: {cfgs}")
 
     main_bytes = _gemv_slice_bytes(cols_per_cta, world)
     m1_bytes = _gemv_slice_bytes(24, world) if use_m1_c24 else 0
     total_bytes = _align_up(main_bytes, 4096) + (_align_up(m1_bytes, 4096) if m1_bytes else 0)
     multi_node = bool(mapping is not None and (mapping.is_multi_node() or world > 4)) or (world > 4)
-    if arena is None:
+    owned_arena = arena is None
+    if owned_arena:
         arena = NvlsMulticastArena.allocate(
             total_bytes, rank, world, dev, multi_node=multi_node, fill_u32=_SENTINEL_U32
         )
-    uc_ptr, mc_ptr = arena.slice(main_bytes)
-    m1_uc = m1_mc = 0
-    m1_counters = None
-    if use_m1_c24:
-        m1_uc, m1_mc = arena.slice(m1_bytes)
 
     group = dist.group.WORLD
     ok = torch.ones(1, dtype=torch.int32, device=dev)
     err = None
+    uc_ptr = mc_ptr = m1_uc = m1_mc = 0
+    m1_counters = None
     counters = state = None
     fns = {}
     try:
+        uc_ptr, mc_ptr = arena.slice(main_bytes)
+        if use_m1_c24:
+            m1_uc, m1_mc = arena.slice(m1_bytes)
         counters = torch.zeros((grid_ctas,), dtype=torch.int32, device=dev)
         if use_m1_c24:
             m1_counters = torch.zeros((_t5._grid_ctas_for_cols(24),), dtype=torch.int32, device=dev)
@@ -1525,8 +1570,12 @@ def build_gemv_ar(
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
     if err is not None:
+        if owned_arena:
+            arena.close()
         raise err
     if not int(ok.item()):
+        if owned_arena:
+            arena.close()
         raise RuntimeError("nvls_gemv_ar.build_gemv_ar failed on a peer rank")
 
     return TepNvlsGemvAr(
@@ -1574,38 +1623,50 @@ def build_finar(
     assert chunk in SUPPORTED_CHUNKS, chunk
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
 
-    use_pdl = bool(use_pdl) and get_env_enable_pdl()
-    early = use_pdl and bool(early)
     dev = torch.device("cuda", torch.cuda.current_device())
-    sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
-    safe_ctas = sms - 4
-    small_max = min(_FINAR_MID_BASE, safe_ctas // (HIDDEN // chunk))
-    mid_max = min(FINAR_MAX_ROWS, safe_ctas // (HIDDEN // FINAR_MID_CHUNK))
-    if small_max < 1 or mid_max < small_max:
-        raise RuntimeError(
-            f"nvls_finar: insufficient SMs ({sms}) for <=1 CTA/SM single-wave residency"
-        )
+    local_cfg = None
+    local_err = ""
+    small_max = mid_max = sms = 0
+    try:
+        use_pdl = bool(use_pdl) and get_env_enable_pdl()
+        early = use_pdl and bool(early)
+        sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+        safe_ctas = sms - 4
+        small_max = min(_FINAR_MID_BASE, safe_ctas // (HIDDEN // chunk))
+        mid_max = min(FINAR_MAX_ROWS, safe_ctas // (HIDDEN // FINAR_MID_CHUNK))
+        if small_max < 1 or mid_max < small_max:
+            raise RuntimeError(
+                f"nvls_finar: insufficient SMs ({sms}) for <=1 CTA/SM single-wave residency"
+            )
+        local_cfg = (world, chunk, small_max, mid_max, use_pdl, early, bool(with_shared), sms)
+    except Exception as exc:  # noqa: BLE001 - exchange errors collectively before raising
+        local_err = f"{type(exc).__name__}: {exc}"
 
-    _finar._check_rank_config_agreement(
-        (world, chunk, small_max, mid_max, use_pdl, early, bool(with_shared), sms),
-        world,
-        "nvls_finar",
-    )
+    gathered = [None] * world
+    dist.all_gather_object(gathered, (local_cfg, local_err), group=dist.group.WORLD)
+    errs = [e for _, e in gathered if e]
+    if errs:
+        raise RuntimeError(errs[0])
+    cfgs = [cfg for cfg, _ in gathered]
+    if len(set(cfgs)) != 1:
+        raise RuntimeError(f"nvls_finar: rank config mismatch: {cfgs}")
 
     nbytes = _finar_slice_bytes(world, _FINAR_TOTAL_ROWS)
     multi_node = bool(mapping is not None and (mapping.is_multi_node() or world > 4)) or (world > 4)
-    if arena is None:
+    owned_arena = arena is None
+    if owned_arena:
         arena = NvlsMulticastArena.allocate(
             nbytes, rank, world, dev, multi_node=multi_node, fill_u32=_SENTINEL_U32
         )
-    uc_ptr, mc_ptr = arena.slice(nbytes)
 
     group = dist.group.WORLD
     ok = torch.ones(1, dtype=torch.int32, device=dev)
     err = None
+    uc_ptr = mc_ptr = 0
     state = empty_fc2 = None
     fn = fn_mid = fn_shared = fn_shared_mid = None
     try:
+        uc_ptr, mc_ptr = arena.slice(nbytes)
         state = torch.zeros((4,), dtype=torch.int32, device=dev)
         empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
         fn = _compile_finar(
@@ -1660,8 +1721,12 @@ def build_finar(
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
     if err is not None:
+        if owned_arena:
+            arena.close()
         raise err
     if not int(ok.item()):
+        if owned_arena:
+            arena.close()
         raise RuntimeError("nvls_finar.build_finar failed on a peer rank")
 
     return TepNvlsFinar(
@@ -1704,37 +1769,49 @@ def build_tp_sum(
     assert chunk in SUPPORTED_CHUNKS, chunk
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
 
-    use_pdl = bool(use_pdl) and get_env_enable_pdl()
-    early = use_pdl and bool(early)
     dev = torch.device("cuda", torch.cuda.current_device())
-    sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
-    safe_ctas = sms - 4
-    small_max = min(_TPSUM_MID_BASE, safe_ctas // (HIDDEN // chunk))
-    mid_max = min(TPSUM_MAX_ROWS, safe_ctas // (HIDDEN // TPSUM_MID_CHUNK))
-    if small_max < 1 or mid_max < small_max:
-        raise RuntimeError(
-            f"nvls_tp_sum: insufficient SMs ({sms}) for <=1 CTA/SM single-wave residency"
-        )
+    local_cfg = None
+    local_err = ""
+    small_max = mid_max = sms = 0
+    try:
+        use_pdl = bool(use_pdl) and get_env_enable_pdl()
+        early = use_pdl and bool(early)
+        sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+        safe_ctas = sms - 4
+        small_max = min(_TPSUM_MID_BASE, safe_ctas // (HIDDEN // chunk))
+        mid_max = min(TPSUM_MAX_ROWS, safe_ctas // (HIDDEN // TPSUM_MID_CHUNK))
+        if small_max < 1 or mid_max < small_max:
+            raise RuntimeError(
+                f"nvls_tp_sum: insufficient SMs ({sms}) for <=1 CTA/SM single-wave residency"
+            )
+        local_cfg = (world, chunk, small_max, mid_max, use_pdl, early, sms)
+    except Exception as exc:  # noqa: BLE001 - exchange errors collectively before raising
+        local_err = f"{type(exc).__name__}: {exc}"
 
-    _finar._check_rank_config_agreement(
-        (world, chunk, small_max, mid_max, use_pdl, early, sms),
-        world,
-        "nvls_tp_sum",
-    )
+    gathered = [None] * world
+    dist.all_gather_object(gathered, (local_cfg, local_err), group=dist.group.WORLD)
+    errs = [e for _, e in gathered if e]
+    if errs:
+        raise RuntimeError(errs[0])
+    cfgs = [cfg for cfg, _ in gathered]
+    if len(set(cfgs)) != 1:
+        raise RuntimeError(f"nvls_tp_sum: rank config mismatch: {cfgs}")
 
     nbytes = _finar_slice_bytes(world, _TPSUM_TOTAL_ROWS)
     multi_node = bool(mapping is not None and (mapping.is_multi_node() or world > 4)) or (world > 4)
-    if arena is None:
+    owned_arena = arena is None
+    if owned_arena:
         arena = NvlsMulticastArena.allocate(
             nbytes, rank, world, dev, multi_node=multi_node, fill_u32=_SENTINEL_U32
         )
-    uc_ptr, mc_ptr = arena.slice(nbytes)
 
     group = dist.group.WORLD
     ok = torch.ones(1, dtype=torch.int32, device=dev)
     err = None
+    uc_ptr = mc_ptr = 0
     state = counters = counters_mid = fn = fn_mid = None
     try:
+        uc_ptr, mc_ptr = arena.slice(nbytes)
         state = torch.zeros((4,), dtype=torch.int32, device=dev)
         counters = torch.zeros((_TPSUM_MID_BASE, HIDDEN // chunk), dtype=torch.int32, device=dev)
         counters_mid = torch.zeros(
@@ -1769,8 +1846,12 @@ def build_tp_sum(
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
     if err is not None:
+        if owned_arena:
+            arena.close()
         raise err
     if not int(ok.item()):
+        if owned_arena:
+            arena.close()
         raise RuntimeError("nvls_tp_sum.build_tp_sum failed on a peer rank")
 
     return TepNvlsTpSum(
@@ -1813,11 +1894,20 @@ def build_bundle(
         multi_node=multi_node,
         fill_u32=_SENTINEL_U32,
     )
-    gemv_op = build_gemv_ar(rank, k, world=world, use_pdl=use_pdl, mapping=mapping, arena=arena)
-    finar_op = build_finar(
-        rank, world=world, use_pdl=use_pdl, with_shared=with_shared, mapping=mapping, arena=arena
-    )
-    tpsum_op = build_tp_sum(rank, world=world, use_pdl=use_pdl, mapping=mapping, arena=arena)
+    try:
+        gemv_op = build_gemv_ar(rank, k, world=world, use_pdl=use_pdl, mapping=mapping, arena=arena)
+        finar_op = build_finar(
+            rank,
+            world=world,
+            use_pdl=use_pdl,
+            with_shared=with_shared,
+            mapping=mapping,
+            arena=arena,
+        )
+        tpsum_op = build_tp_sum(rank, world=world, use_pdl=use_pdl, mapping=mapping, arena=arena)
+    except Exception:
+        arena.close()
+        raise
     return arena, gemv_op, finar_op, tpsum_op
 
 

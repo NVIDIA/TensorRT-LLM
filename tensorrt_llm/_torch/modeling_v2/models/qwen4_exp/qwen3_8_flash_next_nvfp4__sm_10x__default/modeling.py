@@ -888,14 +888,14 @@ _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
         "Enable (=1) on low-batch SM90+/SM103 greedy MTP decode deployments.",
     ),
     "TRTLLM_QWEN4_EXP_VERIFY_BF16_GUMBEL_HEAD": (
-        "Fuses temperature-only Philox Gumbel-Max verify LM head on SM103 (M<=4).",
+        "Fuses temperature-only Philox Gumbel-Max verify LM head on SM103 (M<=8).",
         "0 (off)",
-        "Enable (=1) on SM103 TEP4/TEP8 temperature-only sampling (M<=4).",
+        "Enable (=1) on SM103 TEP4/TEP8 temperature-only sampling (M<=8).",
     ),
     "TRTLLM_QWEN4_EXP_FAST_BF16_HEAD": (
         "Uses SM103 256b-v8 CuTeDSL BF16 LM-head argmax + exchange PDL kernel.",
         "0 (off)",
-        "Enable (=1) on SM103 TEP4/TEP8 low-latency decode (M<=4).",
+        "Enable (=1) on SM103 TEP4/TEP8 low-latency decode (M<=8).",
     ),
     "TRTLLM_QWEN4_EXP_FAST_MTP_FCH": (
         "Routes MTP fc_h projection to split-K low_m_bf16_mm during CUDA graph decode.",
@@ -958,9 +958,9 @@ _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
         "Enable (=1) on SM103 TEP4/TEP8 decode at M<=16 when SHARED_1LAUNCH is off.",
     ),
     "TRTLLM_QWEN4_EXP_SHARED_1LAUNCH": (
-        "Uses zero-cluster v8.b32 transposed-MMA sharded shared-expert PDL kernels (M<=8).",
+        "Uses zero-cluster v8.b32 transposed-MMA sharded shared-expert PDL kernels (M<=16).",
         "0 (off)",
-        "Enable (=1) on SM103 TEP4/TEP8 ultra-low-latency decode (M<=8).",
+        "Enable (=1) on SM103 TEP4/TEP8 ultra-low-latency decode (M<=16).",
     ),
     "TRTLLM_QWEN4_EXP_TEP_GDN_LOWBATCH_LEAN": (
         "Lowers lean GDN conv+replay+norm floor to 4 rows on TEP4/TEP8.",
@@ -968,14 +968,14 @@ _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
         "Enable (=1) on SM103 TEP4/TEP8 low-batch MTP decode (b=1..4).",
     ),
     "TRTLLM_QWEN4_EXP_CONV_V4_CFG": (
-        "Optional `cpth,warps[,maxreg]` override for gdn_conv_lean_v4 tiling.",
+        "Optional `THxCPTH` override (e.g. `128x1`) for gdn_conv_lean_v4 tiling.",
         "empty (auto)",
         "Set only when tuning gdn_conv_lean_v4 on a new SM10x geometry.",
     ),
     "TRTLLM_QWEN4_EXP_GDN_1LAUNCH": (
         "Fuses GDN conv1d+SiLU+xsave+replay+gated_rmsnorm into one SM103 launch.",
         "0 (off)",
-        "Enable (=1) on SM103 TEP4/TEP8 low-batch decode (b=1..4) with lean GDN.",
+        "Enable (=1) on SM103 TEP4/TEP8 low-batch decode (b<=12 for H<=4) with lean GDN.",
     ),
     "TRTLLM_QWEN4_EXP_TEP_GEMV_AR": (
         "Fuses decode BF16 out_proj GEMV + 1-shot symmetric-memory Lamport AR.",
@@ -998,9 +998,9 @@ _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
         "Set =m8 (M>=5) or =all on SM103 TEP4/TEP8 when GEMV_AR_MAX_ROWS=8.",
     ),
     "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_TC_SK": (
-        "Split-K factor override (1 or 2) for SM103 TC fused GemvLamportAR.",
+        "Split-K factor override (sk>=2, K%(64*sk)==0; defaults 4/8) for SM103 TC GemvLamportAR.",
         "auto",
-        "Set =1 or =2 only when A/B-tuning TC split-K on a new K/world shape.",
+        "Set >=2 only when A/B-tuning TC split-K on a new K/world shape.",
     ),
     "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS": (
         "CTA column-tile override (cols_per_cta) for GemvLamportAR / NVLS GemvAR.",
@@ -1020,7 +1020,7 @@ _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
     "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC12": (
         "Routes tiny-M trunk NVFP4 MoE FC2 to 3-CTA/SM tcgen05 kernel (0/1 or 1..32).",
         "0 (off)",
-        "Enable (=1 or max M) on SM103 TEP4/TEP8 low-batch decode (M<=16).",
+        "Enable (=1 or max M) on SM103 TEP4/TEP8 low-batch decode (M<=32).",
     ),
     "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC1": (
         "Routes tiny-M trunk NVFP4 MoE FC1 to 7-warp 10-stage tcgen05 kernel (0/1 or 1..32).",
@@ -1028,7 +1028,7 @@ _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
         "Enable (=1 or max M) on SM103 TEP4/TEP8 low-batch decode paired with FC2.",
     ),
     "TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56": (
-        "Enables rpr=5/6 flat CuTe FP8 index scorer for 4- and 5-draft MTP verify.",
+        "Enables rpr=5/6 flat CuTe FP8 index scorer for homogeneous 4- and 5-draft MTP verify.",
         "0 (off)",
         "Enable (=1) on SM103 deployments running MTP draft length 4 or 5.",
     ),
@@ -1041,6 +1041,11 @@ _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
         "Uses fast SM103 E4M3 sparse GQA split-K and merge path for decode.",
         "0 (off)",
         "Enable (=1) on SM103 low-batch QSA decode with FP8 KV cache.",
+    ),
+    "TRTLLM_QWEN4_EXP_SILU_MUL_V4": (
+        "Enables SM103 vectorized CuTe SiLU-and-mul kernel for inter=640.",
+        "0 (off)",
+        "Enable (=1) on SM103 low-batch decode when A/B-testing vectorized SiLU-and-mul.",
     ),
     "TRTLLM_QWEN4_EXP_INPLACE_ANCHOR_FP8_FUSED": (
         "Fuses e4m3 anchor quantization into one_rank_attn_decode_prologue.",
@@ -11725,9 +11730,10 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
             and a2a_pf.fold is not None
             and hasattr(a2a_pf.fold, "ensure_pf_compiled")
         ):
-            a2a_pf.fold.ensure_pf_compiled(
-                mode, sorted(a2a_pf.fold_rows), fold_rows=a2a_pf.fold_rows
-            )
+            with torch.cuda.device(device):
+                a2a_pf.fold.ensure_pf_compiled(
+                    mode, sorted(a2a_pf.fold_rows), fold_rows=a2a_pf.fold_rows
+                )
 
     avg_a = sum(sum(nb for _, nb in sp) for sp in site_a.values()) / max(1, len(site_a)) / 1e6
     avg_b = sum(sum(nb for _, nb in sp) for sp in site_b.values()) / max(1, len(site_b)) / 1e6
@@ -11946,6 +11952,10 @@ def _tep_nvls_bundle_build(core, device) -> None:
         return
     world = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD)
     k = getattr(core, "value_dim", 0)
+    hc_fuse_raw = os.environ.get(TEP_FINAR_HC_FUSE_ENV, "0").strip().lower()
+    hc_fuse_on = hc_fuse_raw not in ("", *_SWITCH_OFF)
+    xlpf_raw = os.environ.get(XLAYER_PF_ENV, "").strip().lower()
+    xlpf_on = xlpf_raw not in ("", *_SWITCH_OFF)
     if (
         not core.tep_fast
         or core.one_rank
@@ -11956,8 +11966,8 @@ def _tep_nvls_bundle_build(core, device) -> None:
         or core.hidden != 2560
         or k != (1536 if world == 4 else 768)
         or core._tep_finar is None
-        or _switch(TEP_FINAR_HC_FUSE_ENV, default=False)
-        or bool(os.environ.get(XLAYER_PF_ENV, "").strip())
+        or hc_fuse_on
+        or xlpf_on
     ):
         logger.warning(f"{_TEP_NVLS_MM.TEP_NVLS_MULTIMEM_ENV}: skipped (layout/flags ineligible)")
         return
@@ -11975,8 +11985,9 @@ def _tep_nvls_bundle_build(core, device) -> None:
         return
     arena = None
     try:
-        prep_err = ""
-        nvls_gemv = nvls_finar = nvls_tpsum = None
+        # Phase 0: bootstrap torch.distributed and verify WORLD rank/size collectively BEFORE
+        # calling `build_bundle` (which runs `dist` collectives inside).
+        boot_err = ""
         try:
             ensure_cutedsl_torch_distributed(world)
             if (
@@ -11985,6 +11996,15 @@ def _tep_nvls_bundle_build(core, device) -> None:
                 or dist.get_rank() != rank
             ):
                 raise RuntimeError("torch WORLD group mismatch")
+        except Exception as exc:  # noqa: BLE001
+            boot_err = f"{type(exc).__name__}: {exc}"
+        boot_errs = [e for e in dist_comm.tp_allgather(boot_err) if e]
+        if boot_errs:
+            raise RuntimeError(f"preparation failed: {boot_errs[0]}")
+
+        prep_err = ""
+        nvls_gemv = nvls_finar = nvls_tpsum = None
+        try:
             with torch.cuda.device(device):
                 arena, nvls_gemv, nvls_finar, nvls_tpsum = _TEP_NVLS_MM.build_bundle(
                     rank,
@@ -12113,14 +12133,24 @@ def _tep_gemv_ar_build(core, device):
     rank = core.mapping.tp_rank
     dist_comm = Distributed.get(core.mapping)
     try:
-        op = None
-        prep_err = ""
+        # Phase 0: bootstrap torch.distributed and agree on WORLD rank/size before `_TEP_GEMV_AR.build`
+        # enters `dist` collectives, so a single-rank bootstrap failure never strands peers.
+        boot_err = ""
         try:
             ensure_cutedsl_torch_distributed(world)
             if not dist.is_initialized() or dist.get_world_size() != world:
                 raise RuntimeError(f"{TEP_GEMV_AR_ENV} found no {world}-rank torch group")
             if dist.get_rank() != rank:
                 raise RuntimeError(f"{TEP_GEMV_AR_ENV}: torch WORLD rank order differs from TP's")
+        except Exception as exc:  # noqa: BLE001 - collective vote exits every rank together
+            boot_err = f"{type(exc).__name__}: {exc}"
+        boot_errs = [e for e in dist_comm.tp_allgather(boot_err) if e]
+        if boot_errs:
+            raise RuntimeError(f"{TEP_GEMV_AR_ENV}: preparation failed: {boot_errs[0]}")
+
+        op = None
+        prep_err = ""
+        try:
             with torch.cuda.device(device):
                 op = _TEP_GEMV_AR.build(
                     rank, k, use_pdl=get_env_enable_pdl(), world=world, mapping=core.mapping
@@ -12196,15 +12226,18 @@ def _tep_gemv_ar_build(core, device):
         if run_errs:
             raise RuntimeError(f"{TEP_GEMV_AR_ENV}: self-check failed ({run_errs[0]})")
 
-        # Phase 2b: every rank succeeded locally; now run the TC cross-rank bitwise agreement gather.
+        # Phase 2b: every rank succeeded locally; complete ALL TC `dist.all_gather` collectives
+        # before any fallible local comparison so an exception between rows cannot strand peers.
         tc_err = ""
         try:
             with torch.cuda.device(device):
+                for rows, _, _, out_buf, _, got_all in prepared:
+                    if op.uses_tc(rows):
+                        dist.all_gather(got_all, out_buf)
                 for rows, _, _, out_buf, want, got_all in prepared:
                     if op.uses_tc(rows):
                         # Tensor Core m16n8k16 uses exact FP32 accumulation in a different K-tree
                         # than scalar GEMV: verify 0 bit diff across all ranks AND <=1-2 BF16 ULP.
-                        dist.all_gather(got_all, out_buf)
                         rank_diff = sum(
                             int((g.view(torch.int16) != got_all[0].view(torch.int16)).sum())
                             for g in got_all[1:]
@@ -12280,13 +12313,17 @@ def _tep_tpsum_build(core, device):
 
     rank = core.mapping.tp_rank
     dist_comm = Distributed.get(core.mapping)
-    # Phase 1: transport setup, deterministic inputs/references, distinct BF16 destinations, and
-    # synchronize BEFORE the collective readiness vote. Any failure here falls back cleanly on
-    # every rank together.
-    op = None
-    check_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-    prep_err = ""
+    # Phase 0: bootstrap torch.distributed and validate rank-local env overrides collectively
+    # before `tep_tp_sum_build` enters `dist` collectives, so a single-rank error never hangs peers.
+    boot_err = ""
     try:
+        raw_chunk = os.environ.get("TRTLLM_QWEN4_EXP_TEP_FINAR_CHUNK", "").strip()
+        if raw_chunk:
+            chunk_val = int(raw_chunk)
+            if chunk_val not in _TEP_FINAR.CHUNKS:
+                raise ValueError(
+                    f"TRTLLM_QWEN4_EXP_TEP_FINAR_CHUNK={chunk_val} not in {_TEP_FINAR.CHUNKS}"
+                )
         ensure_cutedsl_torch_distributed(world)
         if not dist.is_initialized() or dist.get_world_size() != world:
             raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV} found no {world}-rank torch group")
@@ -12294,6 +12331,20 @@ def _tep_tpsum_build(core, device):
             raise RuntimeError(
                 f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's"
             )
+    except Exception as exc:  # noqa: BLE001 - collective readiness vote exits every rank together
+        boot_err = f"{type(exc).__name__}: {exc}"
+    boot_errs = [e for e in dist_comm.tp_allgather(boot_err) if e]
+    if boot_errs:
+        logger.warning(f"{TEP_TPSUM_LAMPORT_ENV}: falling back to stock tp_sum ({boot_errs[0]})")
+        return None
+
+    # Phase 1: transport setup, deterministic inputs/references, distinct BF16 destinations, and
+    # synchronize BEFORE the collective readiness vote. Any failure here falls back cleanly on
+    # every rank together.
+    op = None
+    check_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    prep_err = ""
+    try:
         with torch.cuda.device(device):
             op = tep_tp_sum_build(
                 rank, get_env_enable_pdl(), early=True, world=world, mapping=core.mapping
@@ -12968,7 +13019,7 @@ def _dp_a2a_wide_state(
                 g > _ROUTE_FRONT_LEAN_MAX_ROWS
                 or (
                     _ROUTE6144_FAST
-                    and g >= 256
+                    and g >= _R6_MIN_G
                     and (g * core.topk) % 256 == 0
                     and 1 <= core.local_experts <= 128
                     and tile in _R6_TILES
@@ -21288,7 +21339,7 @@ def _build_mtp_bf16_draft_head(core, lm_head, worker) -> _MtpBf16DraftHead | Non
 #: Opt-in (`=1`, default off): run `trtllm::lm_head_argmax` on the speculative verify step for
 #: strictly greedy batches (`spec_metadata.is_all_greedy_sample == True`, `1 <= rows <= max_rows`)
 #: using TPKeyExchange channel 1 (separate from the draft head's channel 0). Never engages on
-#: temperature-only (e.g. AgentX default temperature=1.0) or non-greedy requests.
+#: temperature-only (e.g. default temperature=1.0) or non-greedy requests.
 VERIFY_BF16_HEAD_ENV = "TRTLLM_QWEN4_EXP_VERIFY_BF16_HEAD"
 _VERIFY_KEY_EXCHANGE_CHANNEL = 1
 
@@ -21427,7 +21478,7 @@ class _VerifyBf16Head:
             return self.sample(head_rows)
         if not (self._gumbel_on and is_temp_only):
             return None
-        # Temperature-only Philox Gumbel-Max verify (W2-D Part 1B, SM103 CuTeDSL, M <= 4)
+        # Temperature-only Philox Gumbel-Max verify (W2-D Part 1B, SM103 CuTeDSL, M <= 8)
         if getattr(spec_metadata, "use_rejection_sampling", False) or not getattr(
             worker, "samples_sharded_temperature", False
         ):
@@ -22244,32 +22295,32 @@ class SpeculativeRollback:
             )
             return pending
         position, position_old = pending["position"]
-        # When called on a secondary promotion stream (`commits_auxiliary_state_beside`) in eager
-        # mode, keep every staged tensor allocated on the trunk/PLE stream alive until this stream
-        # finishes reading it (covers both fused and non-fused eager rollback paths).
+        # When called on a non-default stream in eager mode, keep staged tensors alive until this
+        # stream finishes reading them (under CUDA graph capture, `aux_keepalive` retains them).
         if num_accepted_tokens.is_cuda and not torch.cuda.is_current_stream_capturing():
             cur = torch.cuda.current_stream()
-            for t in (
-                num_accepted_tokens,
-                state_indices,
-                pending.get("ngram_stream"),
-                pending.get("ngram_candidates"),
-                pending.get("conv_prev"),
-                pending.get("conv_x"),
-                position_old,
-                pages,
-                within,
-                pending.get("index_all"),
-            ):
-                if isinstance(t, torch.Tensor) and t.is_cuda:
-                    try:
-                        t.record_stream(cur)
-                    except RuntimeError as e:
-                        if (
-                            torch.cuda.memory.get_allocator_backend() != "cudaMallocAsync"
-                            or "ptr not found in ptr_info" not in str(e)
-                        ):
-                            raise
+            if cur != torch.cuda.default_stream(cur.device):
+                for t in (
+                    num_accepted_tokens,
+                    state_indices,
+                    pending.get("ngram_stream"),
+                    pending.get("ngram_candidates"),
+                    pending.get("conv_prev"),
+                    pending.get("conv_x"),
+                    position_old,
+                    pages,
+                    within,
+                    pending.get("index_all"),
+                ):
+                    if isinstance(t, torch.Tensor) and t.is_cuda:
+                        try:
+                            t.record_stream(cur)
+                        except RuntimeError as e:
+                            if (
+                                torch.cuda.memory.get_allocator_backend() != "cudaMallocAsync"
+                                or "ptr not found in ptr_info" not in str(e)
+                            ):
+                                raise
         if pending["fused"]:
             spec_rollback_commit(
                 num_accepted_tokens[num_contexts : num_contexts + n],

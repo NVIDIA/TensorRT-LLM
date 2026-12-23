@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Wave-3 Track W3-B2 unit tests, static PDL safety audit, strict FP32/BF16 parity checks,
+"""Wave-3 Track W3-B2 unit tests, strict FP32/BF16 parity checks,
 CUDA-graph PDL replay tests, and 48-layer cold-L2 chained ABBA microbenchmark vs Track T3
 for `bf16_sharded_shared_fused_pdl` (`TRTLLM_QWEN4_EXP_SHARED_1LAUNCH=1`).
 """

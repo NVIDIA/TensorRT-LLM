@@ -86,9 +86,29 @@ def _unpack_pf_cfg(pf_cfg):
             return 0, 0, 0, 0, 0
         p0, n0 = spans[0]
         p1, n1 = spans[1] if len(spans) >= 2 else (0, 0)
-        return int(m), int(p0), int(n0), int(p1), int(n1)
-    m, p0, n0, p1, n1 = pf_cfg
-    return int(m), int(p0), int(n0), int(p1), int(n1)
+    else:
+        m, p0, n0, p1, n1 = pf_cfg
+    m = int(m)
+    if m not in (1, 2, 3, 4):
+        return 0, 0, 0, 0, 0
+
+    def _clean(p, n):
+        p_i, n_i = int(p), int(n)
+        if p_i <= 0 or n_i < 16:
+            return 0, 0
+        if m in (1, 2):
+            if p_i % 16 != 0:
+                return 0, 0
+            n_i = (n_i // 16) * 16
+            if n_i < 16:
+                return 0, 0
+        return p_i, n_i
+
+    p0, n0 = _clean(p0, n0)
+    p1, n1 = _clean(p1, n1)
+    if n0 == 0 and n1 == 0:
+        return 0, 0, 0, 0, 0
+    return m, p0, n0, p1, n1
 
 
 @cute.jit
@@ -110,7 +130,7 @@ def _issue_xlayer_pf(
             if tidx == cutlass.Int32(0):
                 pol = _rs._pf_policy_evl() if cutlass.const_expr(PF_MODE == 2) else cutlass.Int64(0)
                 for pbase, pnb in ((pf0_base, pf0_bytes), (pf1_base, pf1_bytes)):
-                    if pnb > cutlass.Int32(0):
+                    if pbase != cutlass.Int64(0) and pnb > cutlass.Int32(0):
                         nchunks = (pnb + cutlass.Int32(_PF_CHUNK - 1)) // cutlass.Int32(_PF_CHUNK)
                         idx = cta_id
                         while idx < nchunks:
@@ -119,6 +139,7 @@ def _issue_xlayer_pf(
                             sz = cutlass.Int32(_PF_CHUNK)
                             if rem < cutlass.Int32(_PF_CHUNK):
                                 sz = rem
+                            sz = sz & cutlass.Int32(-16)
                             if sz >= cutlass.Int32(16):
                                 if cutlass.const_expr(PF_MODE == 1):
                                     _rs._pf_bulk(pbase + off, sz)
@@ -129,7 +150,7 @@ def _issue_xlayer_pf(
             tid_g = cta_id * cutlass.Int32(bdim) + tidx
             str_g = n_ctas * cutlass.Int32(bdim)
             for pbase, pnb in ((pf0_base, pf0_bytes), (pf1_base, pf1_bytes)):
-                if pnb > cutlass.Int32(0):
+                if pbase != cutlass.Int64(0) and pnb > cutlass.Int32(0):
                     nlines = (pnb + cutlass.Int32(127)) // cutlass.Int32(128)
                     idx = tid_g
                     while idx < nlines:

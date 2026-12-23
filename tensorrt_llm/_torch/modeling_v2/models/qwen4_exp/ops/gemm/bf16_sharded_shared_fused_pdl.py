@@ -39,8 +39,9 @@ and against an upgraded zero-cluster 256-bit `v8.b32` transposed-MMA pair:
      output columns per MMA vs T3 (16 vs 8), pairs matching `(gate, up)` lanes in the same thread's
      registers, uses 2-stage parallel SMEM tree reduction, avoids M=4 L1 bank serialization via
      `_clamp_m`, and reuses preloaded weight registers across both halves for `M = 9..16`.
-   - **Persistent 5 KiB per-device L2-hot scratch**: eliminates per-call `torch.empty` allocations
-     for the 640B-2560B intermediate `act` tensor under CUDA-graph capture and replay.
+   - **Caller-owned 5 KiB L2-hot scratch (`make_shared_scratch`)**: eliminates per-call
+     `torch.empty` allocations for the 640B-2560B intermediate `act` tensor under CUDA-graph
+     capture and replay without module-level GPU tensor caches.
 
 Default-OFF switch: `TRTLLM_QWEN4_EXP_SHARED_1LAUNCH=1`.
 """
@@ -68,9 +69,14 @@ SHARDED_SHARED_MAX_ROWS = 16
 SHARDED_SHARED_K = 2560
 #: Certified per-rank intermediate widths: 80 (TEP8, 640 / 8) and 160 (TEP4, 640 / 4).
 SHARDED_SHARED_INTER_QS = (80, 160)
-#: Default-off opt-in switch for routing `modeling.py:_tep_finar_quarter` (M <= 8) to this op.
+#: Default-off opt-in switch for routing `modeling.py:_tep_finar_quarter` (M <= 16) to this op.
 SHARED_1LAUNCH_ENV = "TRTLLM_QWEN4_EXP_SHARED_1LAUNCH"
-_PDL = bool(get_env_enable_pdl())
+
+
+@functools.lru_cache(maxsize=None)
+def _is_sm103(dev_idx: int) -> bool:
+    return torch.cuda.get_device_capability(dev_idx) == (10, 3)
+
 
 _SmemAllocator = getattr(
     getattr(cutlass, "memory", None), "SmemAllocator", cutlass.utils.SmemAllocator
@@ -990,25 +996,28 @@ class _DownV8TransposedMmaFp32Kernel:
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_gu_zero_cluster(rows: int, k: int, inter_q: int, has_gate: bool, pdl: bool):
+def _compiled_gu_zero_cluster(
+    dev_idx: int, rows: int, k: int, inter_q: int, has_gate: bool, pdl: bool
+):
     nw, maxreg = sharded_shared_gu_tiling(rows, inter_q)
     kern = _GateUpV8ZeroClusterKernel(
         rows=rows, k=k, inter_q=inter_q, nw=nw, has_gate=has_gate, pdl=pdl
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(
-        kern,
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        stream,
-        options=f"--enable-tvm-ffi --ptxas-options -maxrregcount={maxreg}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        return cute.compile(
+            kern,
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            stream,
+            options=f"--enable-tvm-ffi --ptxas-options -maxrregcount={maxreg}",
+        )
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_dn_v8_fp32(rows: int, n: int, k: int, apply_gate: bool, pdl: bool):
+def _compiled_dn_v8_fp32(dev_idx: int, rows: int, n: int, k: int, apply_gate: bool, pdl: bool):
     warps, n16_w, maxreg = sharded_shared_dn_tiling(rows, k)
     kern = _DownV8TransposedMmaFp32Kernel(
         rows=rows,
@@ -1019,16 +1028,17 @@ def _compiled_dn_v8_fp32(rows: int, n: int, k: int, apply_gate: bool, pdl: bool)
         apply_gate=apply_gate,
         pdl=pdl,
     )
-    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(
-        kern,
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        stream,
-        options=f"--enable-tvm-ffi --ptxas-options -maxrregcount={maxreg}",
-    )
+    with torch.cuda.device(dev_idx):
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+        return cute.compile(
+            kern,
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            stream,
+            options=f"--enable-tvm-ffi --ptxas-options -maxrregcount={maxreg}",
+        )
 
 
 def launch_sharded_shared_fused(
@@ -1043,24 +1053,64 @@ def launch_sharded_shared_fused(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run the SM103 W3-B2 zero-cluster `v8.b32` transposed-MMA sharded shared-expert path
     (`gate_up + SiLU + down -> fp32`, + optional `gate_logit` / `sigmoid` scaling)."""
+    assert mat_a.dim() == 2 and gu_t.dim() == 2 and dn_t.dim() == 2
+    assert (
+        mat_a.is_cuda
+        and gu_t.is_cuda
+        and dn_t.is_cuda
+        and mat_a.device == gu_t.device == dn_t.device
+    )
+    assert (
+        mat_a.dtype == torch.bfloat16
+        and gu_t.dtype == torch.bfloat16
+        and dn_t.dtype == torch.bfloat16
+    )
     m, k = mat_a.shape
     n = dn_t.shape[1]
+    need_gate = bool(return_gate_logit or apply_gate_sigmoid)
+    need_gu_n = 2 * inter_q + (1 if need_gate else 0)
+    assert gu_t.shape[0] == k and gu_t.shape[1] >= need_gu_n
+    assert dn_t.shape[0] == inter_q
+    assert mat_a.is_contiguous()
+    assert gu_t.stride(0) == 1 and gu_t.stride(1) == k
+    assert dn_t.stride(0) == 1 and dn_t.stride(1) == inter_q
     dev = mat_a.device
     if mat_a.data_ptr() % 32 or gu_t.t().data_ptr() % 32 or dn_t.t().data_ptr() % 32:
         raise ValueError("bf16_sharded_shared_fused_pdl requires 32-byte aligned operands")
-    pdl_eff = bool(pdl and _PDL)
+    pdl_eff = bool(pdl and get_env_enable_pdl())
     out = torch.empty((m, n), dtype=torch.float32, device=dev)
-    need_gate = bool(return_gate_logit or apply_gate_sigmoid)
     gate = torch.empty((m, 1), dtype=mat_a.dtype, device=dev) if return_gate_logit else None
     if m > 0:
-        act_scratch, gate_scratch = make_shared_scratch(dev) if scratch is None else scratch
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        if not _is_sm103(dev_idx):
+            raise RuntimeError(
+                f"launch_sharded_shared_fused requires SM103, got "
+                f"{torch.cuda.get_device_capability(dev_idx)}"
+            )
+        if scratch is None:
+            act_scratch, gate_scratch = make_shared_scratch(dev)
+        else:
+            act_scratch, gate_scratch = scratch
+            assert (
+                act_scratch.is_cuda
+                and gate_scratch.is_cuda
+                and act_scratch.device == dev
+                and gate_scratch.device == dev
+                and act_scratch.dtype == torch.bfloat16
+                and gate_scratch.dtype == torch.bfloat16
+                and act_scratch.is_contiguous()
+                and gate_scratch.is_contiguous()
+                and act_scratch.numel() >= m * inter_q
+                and gate_scratch.numel() >= m
+                and act_scratch.data_ptr() % 32 == 0
+            )
         gate_ptr = (
             gate.data_ptr()
             if gate is not None
             else (gate_scratch.data_ptr() if apply_gate_sigmoid else 0)
         )
-        fn_gu = _compiled_gu_zero_cluster(m, k, inter_q, need_gate, pdl_eff)
-        fn_dn = _compiled_dn_v8_fp32(m, n, inter_q, bool(apply_gate_sigmoid), pdl_eff)
+        fn_gu = _compiled_gu_zero_cluster(dev_idx, m, k, inter_q, need_gate, pdl_eff)
+        fn_dn = _compiled_dn_v8_fp32(dev_idx, m, n, inter_q, bool(apply_gate_sigmoid), pdl_eff)
         stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
         fn_gu(mat_a.data_ptr(), gu_t.t().data_ptr(), act_scratch.data_ptr(), gate_ptr, stream)
         fn_dn(act_scratch.data_ptr(), dn_t.t().data_ptr(), out.data_ptr(), gate_ptr, stream)
@@ -1083,13 +1133,16 @@ def precompile_sharded_shared_fused(
         if device is None
         else torch.device(device)
     )
-    pdl_eff = bool(pdl and _PDL)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    pdl_eff = bool(pdl and get_env_enable_pdl())
     need_gate = bool(return_gate_logit or apply_gate_sigmoid)
     for r in rows_list:
         r_int = int(r)
         if 1 <= r_int <= SHARDED_SHARED_MAX_ROWS:
-            _compiled_gu_zero_cluster(r_int, hidden, int(inter_q), need_gate, pdl_eff)
-            _compiled_dn_v8_fp32(r_int, hidden, int(inter_q), bool(apply_gate_sigmoid), pdl_eff)
+            _compiled_gu_zero_cluster(dev_idx, r_int, hidden, int(inter_q), need_gate, pdl_eff)
+            _compiled_dn_v8_fp32(
+                dev_idx, r_int, hidden, int(inter_q), bool(apply_gate_sigmoid), pdl_eff
+            )
     return make_shared_scratch(dev)
 
 
@@ -1159,8 +1212,8 @@ class Bf16ShardedSharedFusedPdl(OpWrapper):
     note = """
     Zero-cluster 256-bit `v8.b32` transposed-MMA (`mma.sync.aligned.m16n8k16`, fp32 accumulation)
     sharded shared-expert op for `1 <= M <= 16`, `H = 2560`, `inter_q in {80, 160}`.
-    Uses persistent 5 KiB per-device L2-hot intermediate scratch (`act_buf`) strictly after
-    `griddepcontrol.wait()`, eliminating per-call allocations and T3's cluster launch overhead.
+    Uses caller-owned 5 KiB L2-hot intermediate scratch (`make_shared_scratch(device)`) strictly
+    after `griddepcontrol.wait()`, eliminating per-call allocations and T3's cluster launch overhead.
     """
 
     def __call__(

@@ -311,7 +311,7 @@ def _select(scores, starts, ends) -> torch.Tensor:
     return out
 
 
-@_cuda
+@_served
 @pytest.mark.parametrize(
     "width, form",
     # The cluster launch serves the 65600-wide table only (2080 is below its narrowest).
@@ -366,7 +366,7 @@ def test_selection_matches_the_canonical_composition(width, form, monkeypatch):
     assert torch.equal(selected, expected_tokens)
 
 
-@_cuda
+@_served
 @pytest.mark.parametrize(
     "cap, context, launch",
     [(40, False, "cluster"), (39, False, "fused"), (40, True, "fused")],

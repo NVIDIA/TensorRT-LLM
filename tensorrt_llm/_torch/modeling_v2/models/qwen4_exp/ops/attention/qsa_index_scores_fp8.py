@@ -38,6 +38,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8_cute_flat import (  # noqa: E501
@@ -152,6 +153,7 @@ def index_anchors_to_fp8(
         return
     cache8 = _fp8_view(index_cache)
     block_r = 4
+    pdl_eff = bool(use_pdl and get_env_enable_pdl())
     _anchors_to_fp8_kernel[(triton.cdiv(rows, block_r),)](
         index_cache,
         cache8,
@@ -168,9 +170,9 @@ def index_anchors_to_fp8(
         TOKENS_PER_BLOCK=tokens_per_block,
         COMPRESS_RATIO=compress_ratio,
         BLOCK_R=block_r,
-        USE_PDL=use_pdl,
+        USE_PDL=pdl_eff,
         num_warps=4,
-        launch_pdl=use_pdl,
+        launch_pdl=pdl_eff,
     )
 
 
@@ -569,9 +571,6 @@ def qsa_index_fast_enabled() -> bool:
         "yes",
         "on",
     )
-
-
-_QSA_INDEX_FAST_ON = qsa_index_fast_enabled()
 
 
 #: Opt-in CuTe flat-grid FP8 index scorer for rpr=4 (default off; set =1 to enable).
@@ -1294,13 +1293,15 @@ def _early_sink(device_index: int, programs: int) -> torch.Tensor:
 
 def _qsa_index_scores_flat(
     q, index_cache, block_table, query_positions, request_indices, tokens_per_block,
-    compress_ratio, rows_per_request, early=False, pdl_safe=True,
+    compress_ratio, rows_per_request, early=False,
 ) -> torch.Tensor:  # fmt: skip
     """The flat kernel's scores (visible blocks only), one launch; the caller has checked the
     envelope (`_flat_refusal`). `early`: the PDL launch with the pre-wait tile map and L2
-    prefetch (module docstring)."""
+    prefetch (module docstring). Opt-in CuTe flat dispatch (`_INDEX_CUTE_FLAT` /
+    `TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56`) requires homogeneous `rows_per_request` request groups."""
     rows, heads, dim = q.shape
     max_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
+    early_pdl = bool(early and get_env_enable_pdl())
     rpr56 = _qsa_index_rpr56_enabled()
     use_cute_flat = (rows_per_request == 4 and _INDEX_CUTE_FLAT) or (
         rows_per_request in (5, 6) and rpr56
@@ -1328,14 +1329,14 @@ def _qsa_index_scores_flat(
             tokens_per_block,
             compress_ratio,
             rows_per_request=rows_per_request,
-            early=early,
+            early=early_pdl,
         )
     output = torch.empty((rows, max_blocks), dtype=torch.float32, device=q.device)
     cache8 = _fp8_view(index_cache)
     runs = triton.cdiv(rows, rows_per_request)
     groups_per_page = tokens_per_block // compress_ratio
     if (
-        _QSA_INDEX_FAST_ON
+        qsa_index_fast_enabled()
         and heads == 4
         and dim == 128
         and rows_per_request in (1, 4)
@@ -1348,8 +1349,7 @@ def _qsa_index_scores_flat(
         and cache8.stride(1) % 128 == 0
     ):
         programs = (2 if runs <= 2 else 4) * _sm_count(q.device.index or 0)
-        early_fast = bool(early and pdl_safe)
-        sink = _early_sink(q.device.index or 0, programs) if early_fast else output
+        sink = _early_sink(q.device.index or 0, programs) if early_pdl else output
         _qsa_index_scores_flat_fast_kernel[(programs,)](
             q,
             cache8,
@@ -1376,18 +1376,18 @@ def _qsa_index_scores_flat(
             BLOCK_N=_FAST_FLAT_BLOCK_N,
             MAX_GROUPS=4 if runs <= 4 else 16,
             PROGRAMS=programs,
-            EARLY=early_fast,
-            PF_TILES=_EARLY_PF_TILES if early_fast and not 0 < _EARLY_PF_ROWS < rows else 0,
+            EARLY=early_pdl,
+            PF_TILES=_EARLY_PF_TILES if early_pdl and not 0 < _EARLY_PF_ROWS < rows else 0,
             SINGLE_GROUP=(runs == 1),
             CHECK_SHARED=True,
             COMPACT_CACHE=_is_compact_index_cache(index_cache, tokens_per_block, compress_ratio),
             num_warps=_FAST_FLAT_WARPS,
             num_stages=_FAST_FLAT_STAGES,
-            launch_pdl=early_fast,
+            launch_pdl=early_pdl,
         )
         return output
     programs = _FLAT_PROGRAMS_PER_SM * _sm_count(q.device.index or 0)
-    sink = _early_sink(q.device.index or 0, programs) if early else output
+    sink = _early_sink(q.device.index or 0, programs) if early_pdl else output
     _qsa_index_scores_flat_kernel[(programs,)](
         q,
         cache8,
@@ -1415,11 +1415,11 @@ def _qsa_index_scores_flat(
         MAX_GROUPS=16 if runs <= 16 else 32 if runs <= 32 else 64 if runs <= 64 else 128,
         PROGRAMS=programs,
         ROW_BY_ROW=(rows_per_request > 1 and not (rows_per_request == 4 and _INDEX_SHARED_RPR4)),
-        EARLY=bool(early),
-        PF_TILES=_EARLY_PF_TILES if early and not 0 < _EARLY_PF_ROWS < rows else 0,
+        EARLY=early_pdl,
+        PF_TILES=_EARLY_PF_TILES if early_pdl and not 0 < _EARLY_PF_ROWS < rows else 0,
         COMPACT_CACHE=_is_compact_index_cache(index_cache, tokens_per_block, compress_ratio),
         num_warps=_FLAT_WARPS,
-        launch_pdl=bool(early),
+        launch_pdl=early_pdl,
     )
     return output
 
@@ -1486,7 +1486,7 @@ def qsa_index_scores_fp8_launch(
     # The kernels read one position and one request index a row at unit stride.
     # If either tensor needs a copy kernel, disable `early` so it cannot race with that copy.
     pos_req_contig = query_positions.is_contiguous() and request_indices.is_contiguous()
-    early = bool(early and pos_req_contig)
+    early = bool(early and pos_req_contig and get_env_enable_pdl())
     query_positions = query_positions.contiguous()
     request_indices = request_indices.contiguous()
     if (
@@ -1504,10 +1504,9 @@ def qsa_index_scores_fp8_launch(
         )  # fmt: skip
         is None
     ):
-        kw = {} if pos_req_contig else {"pdl_safe": False}
         return _qsa_index_scores_flat(
             q, index_cache, block_table, query_positions, request_indices, tokens_per_block,
-            compress_ratio, rows_per_request, early, **kw,
+            compress_ratio, rows_per_request, early,
         )  # fmt: skip
     if _takes_ctx_tile(q, only_visible_blocks, context_rows, rows_per_request):
         return _qsa_index_scores_fp8_ctx_tile(

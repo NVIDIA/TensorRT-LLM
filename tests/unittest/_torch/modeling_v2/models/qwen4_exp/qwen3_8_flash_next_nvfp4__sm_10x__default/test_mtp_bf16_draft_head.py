@@ -309,11 +309,9 @@ def test_dep_and_tep_pack_spec_rng_uploads_follows_stepedge_full(monkeypatch, la
     assert hooks.spec_small_h2d is (enabled and layout == "tep4")
 
 
-def test_qsa_gated_compile_skips_unused_ungated_flavour():
+def test_qsa_gated_compile_skips_unused_ungated_flavour(monkeypatch):
     """Neither `qsa_sparse_gqa_grouped_cute__decode` nor `qsa_paged_sparse_gqa_fp8_verify`
     precompiles an unused ungated flavour when compiling a gated call."""
-    import inspect
-
     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
         qsa_paged_sparse_gqa_fp8_verify as fp8_verify,
     )
@@ -321,6 +319,59 @@ def test_qsa_gated_compile_skips_unused_ungated_flavour():
         qsa_sparse_gqa_grouped_cute__decode as grouped_dec,
     )
 
-    for mod in (fp8_verify, grouped_dec):
-        src = inspect.getsource(mod)
-        assert "flavours.append((False" not in src
+    q = torch.empty((16, 6, 256), dtype=torch.bfloat16)
+    k = torch.empty((8, 1, 32, 256), dtype=torch.float8_e4m3fn)
+    v = torch.empty((8, 1, 32, 256), dtype=torch.float8_e4m3fn)
+    bt = torch.zeros((4, 16), dtype=torch.int32)
+    sel = torch.zeros((16, 2048), dtype=torch.int32)
+    req = torch.arange(4, dtype=torch.int32).repeat_interleave(4)
+    gate = torch.empty((16, 6 * 256), dtype=torch.bfloat16)
+
+    fake_dl = lambda *_a, **_kw: SimpleNamespace(mark_layout_dynamic=lambda **_k: None)  # noqa: E731
+    fake_ptr = lambda *_a, **_kw: None  # noqa: E731
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    verify_gated_flags: list[bool] = []
+    monkeypatch.setattr(fp8_verify, "_PLANNED", set())
+    monkeypatch.setattr(fp8_verify, "_num_sms", lambda _dev: 152)
+    monkeypatch.setattr(fp8_verify, "get_env_enable_pdl", lambda: False)
+    monkeypatch.setattr(fp8_verify, "from_dlpack", fake_dl)
+    monkeypatch.setattr(fp8_verify, "_ptr", fake_ptr)
+    monkeypatch.setattr(
+        fp8_verify,
+        "_compile_verify",
+        lambda key, kw, args: (verify_gated_flags.append(bool(kw["gated"])), lambda *a: None)[1],
+    )
+    monkeypatch.setattr(fp8_verify, "_compile_merge", lambda *a, **kw: lambda *x: None)
+    fp8_verify.fp8_sparse_gqa_verify_grouped(
+        q,
+        k,
+        v,
+        bt,
+        sel,
+        req,
+        32,
+        256**-0.5,
+        4,
+        output_gate=gate,
+        union_checked=True,
+    )
+    assert verify_gated_flags and all(verify_gated_flags)
+
+    grouped_gated_flags: list[bool] = []
+    monkeypatch.setattr(grouped_dec, "_PLANNED", set())
+    monkeypatch.setattr(grouped_dec, "_num_sms", lambda _dev: 152)
+    monkeypatch.setattr(grouped_dec, "from_dlpack", fake_dl)
+    monkeypatch.setattr(grouped_dec, "_ptr", fake_ptr)
+    monkeypatch.setattr(
+        grouped_dec,
+        "_compile_grouped",
+        lambda key, kw, args: (grouped_gated_flags.append(bool(kw["gated"])), lambda *a: None)[1],
+    )
+    monkeypatch.setattr(grouped_dec, "_compile_merge", lambda *a, **kw: lambda *x: None)
+    monkeypatch.setattr(grouped_dec, "_compile_plan", lambda *a, **kw: lambda *x: None)
+    grouped_dec.sparse_gqa_grouped(
+        q, k, v, bt, sel, req, 32, 256**-0.5, 4, output_gate=gate, min_groups=4, compile_only=True
+    )
+    assert grouped_gated_flags and all(grouped_gated_flags)

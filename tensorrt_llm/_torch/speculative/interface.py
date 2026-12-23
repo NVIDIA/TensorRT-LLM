@@ -2691,14 +2691,17 @@ class SpecWorkerBase(nn.Module, ABC):
         num_accepted_tokens: torch.Tensor,
         state_indices: torch.Tensor,
         num_contexts: int,
+        retained: Optional[list[object]] = None,
     ) -> Optional[list[object]]:
         """Promote registered model-side states using accepted token counts."""
         keepalive: list[object] = []
         for handler in self._auxiliary_state_handlers:
-            retained = handler.commit_speculative_states(
+            handler_keepalive = handler.commit_speculative_states(
                 num_accepted_tokens, state_indices, num_contexts)
-            if retained is not None:
-                keepalive.append(retained)
+            if handler_keepalive is not None:
+                keepalive.append(handler_keepalive)
+                if retained is not None:
+                    retained.append(handler_keepalive)
         return keepalive or None
 
     def prepare_capture(self, draft_model: object,
@@ -2734,9 +2737,8 @@ class SpecWorkerBase(nn.Module, ABC):
             keepalive = self.commit_auxiliary_speculative_states(
                 acceptance.num_accepted_tokens,
                 mamba_metadata.state_indices[:batch_size],
-                acceptance.num_contexts)
-            if retained is not None and keepalive is not None:
-                retained.extend(keepalive)
+                acceptance.num_contexts,
+                retained=retained)
         manager = acceptance.attn_metadata.kv_cache_manager
         if manager is not None:
             manager.on_speculative_acceptance(

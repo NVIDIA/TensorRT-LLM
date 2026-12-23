@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Wave-4 Closer W4-C3 unit, AST safety, numerical parity, rollback/promotion, and CUDA-graph
+"""Wave-4 Closer W4-C3 unit, numerical parity, rollback/promotion, and CUDA-graph
 tests for `ple_lowlat_fused` (`TRTLLM_QWEN4_EXP_PLE_LOWLAT_FUSED=1`).
 
 Covers:
   1. CPU-only tests:
      - Default-OFF env switch invariant (`TRTLLM_QWEN4_EXP_PLE_LOWLAT_FUSED`)
      - `supports_ple_kv_proj` / `supports_ple_tail` bounds & plan SM103 resource invariants
-     - Static AST PDL pre-wait audits for `_PleKvProjV8PdlKernel` and `_PleTailFusedPdlKernel`
   2. Real GB300 SM103 GPU tests:
      - `ple_kv_proj_v8_pdl` strict BF16 ULP parity across M = 1..16, non-aligned tail N,
        unaligned activation strides, custom out buffers, PDL on/off

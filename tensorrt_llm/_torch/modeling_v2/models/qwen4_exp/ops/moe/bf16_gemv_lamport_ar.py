@@ -92,7 +92,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tep_finalize_allre
     _SENTINEL_WORD,
     _SPIN_LIMIT,
     _alloc_symmetric,
-    _check_rank_config_agreement,
     tp_sum_reference,
 )
 
@@ -109,7 +108,7 @@ TEP_GEMV_AR_MAX_ROWS_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_MAX_ROWS"
 #:   "1" / "m8"    = keep scalar W4-C2 for M=1..4, use Tensor Core kernel for M=5..8 (auto max_rows=8)
 #:   "all"         = use Tensor Core kernel for M=1..8 (auto max_rows=8)
 TEP_GEMV_AR_TC_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_TC"
-#: Default-off split-K override (`1` or `2`) for SM103 TC fused GEMV+Lamport AR.
+#: Default-off split-K override (`sk >= 2`, `K % (64 * sk) == 0`) for SM103 TC fused GEMV+Lamport AR.
 TEP_GEMV_AR_TC_SK_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_TC_SK"
 #: Default-off CTA column-tile override for fused GEMV+Lamport AR (`cols_per_cta`).
 TEP_GEMV_AR_COLS_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS"
@@ -1437,6 +1436,7 @@ def _compile_tc(
     max_rows: int = EXTENDED_MAX_ROWS,
 ):
     key = (
+        torch.cuda.current_device(),
         int(rank),
         int(world),
         int(rows),
@@ -1497,6 +1497,7 @@ def _compile(
     max_rows: int = MAX_ROWS,
 ):
     key = (
+        torch.cuda.current_device(),
         int(rank),
         int(world),
         int(rows),
@@ -1624,11 +1625,15 @@ class TepGemvLamportAr:
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not self.takes(mat_a, mat_b):
+            rows_err = int(mat_a.shape[0]) if mat_a.dim() == 2 else 0
+            align_err = 32 if self.uses_tc(rows_err) else 16
             raise RuntimeError(
                 f"bf16_gemv_lamport_ar: invalid operands: mat_a {mat_a.dtype} "
-                f"{tuple(mat_a.shape)} strides {tuple(mat_a.stride())} ptr%16={mat_a.data_ptr() % 16}, "
+                f"{tuple(mat_a.shape)} strides {tuple(mat_a.stride())} "
+                f"ptr%{align_err}={mat_a.data_ptr() % align_err}, "
                 f"mat_b {mat_b.dtype} {tuple(mat_b.shape)} strides {tuple(mat_b.stride())} "
-                f"ptr%16={mat_b.data_ptr() % 16} (expected K={self.k}, N={HIDDEN}, M in 1..{self.max_rows})"
+                f"ptr%{align_err}={mat_b.data_ptr() % align_err} "
+                f"(expected K={self.k}, N={HIDDEN}, M in 1..{self.max_rows})"
             )
         rows = int(mat_a.shape[0])
         if out is None:
@@ -1692,41 +1697,47 @@ def build(
 
     k = int(k)
     world = int(world)
-    tc = resolve_gemv_ar_tc_mode(tc_mode)
-    max_rows = resolve_gemv_ar_max_rows(max_rows, tc)
     assert k in SUPPORTED_K, f"unsupported K={k}, expected {SUPPORTED_K}"
     assert world in SUPPORTED_WORLDS, f"unsupported world={world}, expected {SUPPORTED_WORLDS}"
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
 
-    use_pdl = bool(use_pdl) and get_env_enable_pdl()
-    cols_per_cta, cols_per_group, smem_cols, early, min_blocks, m1_early = resolve_gemv_ar_config(
-        k,
-        use_pdl=use_pdl,
-        early=early,
-        cols_per_cta=cols_per_cta,
-        cols_per_group=cols_per_group,
-        smem_cols=smem_cols,
-        min_blocks=min_blocks,
-    )
-    tc_sk = resolve_gemv_ar_tc_split_k(k, tc_split_k) if tc != "off" else 0
-    tc_pre = DEFAULT_TC_PRELOAD[k] if tc != "off" else 0
-
     dev = torch.device("cuda", torch.cuda.current_device())
-    sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
-    safe_ctas = sms - 4
-    grid_ctas = _grid_ctas_for_cols(cols_per_cta)
-    if grid_ctas > safe_ctas:
-        raise RuntimeError(
-            f"bf16_gemv_lamport_ar: grid_ctas={grid_ctas} exceeds deadlock-safe limit "
-            f"sms-4={safe_ctas} on {sms}-SM GPU (cols_per_cta={cols_per_cta})"
+    local_cfg = None
+    local_err = ""
+    tc = "off"
+    tc_sk = tc_pre = grid_ctas = sms = 0
+    m1_early = False
+    try:
+        tc = resolve_gemv_ar_tc_mode(tc_mode)
+        max_rows = resolve_gemv_ar_max_rows(max_rows, tc)
+        use_pdl = bool(use_pdl) and get_env_enable_pdl()
+        cols_per_cta, cols_per_group, smem_cols, early, min_blocks, m1_early = (
+            resolve_gemv_ar_config(
+                k,
+                use_pdl=use_pdl,
+                early=early,
+                cols_per_cta=cols_per_cta,
+                cols_per_group=cols_per_group,
+                smem_cols=smem_cols,
+                min_blocks=min_blocks,
+            )
         )
-    if tc != "off" and TC_GRID_CTAS > safe_ctas:
-        raise RuntimeError(
-            f"bf16_gemv_lamport_ar: TC_GRID_CTAS={TC_GRID_CTAS} exceeds sms-4={safe_ctas}"
-        )
+        tc_sk = resolve_gemv_ar_tc_split_k(k, tc_split_k) if tc != "off" else 0
+        tc_pre = DEFAULT_TC_PRELOAD[k] if tc != "off" else 0
 
-    _check_rank_config_agreement(
-        (
+        sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+        safe_ctas = sms - 4
+        grid_ctas = _grid_ctas_for_cols(cols_per_cta)
+        if grid_ctas > safe_ctas:
+            raise RuntimeError(
+                f"bf16_gemv_lamport_ar: grid_ctas={grid_ctas} exceeds deadlock-safe limit "
+                f"sms-4={safe_ctas} on {sms}-SM GPU (cols_per_cta={cols_per_cta})"
+            )
+        if tc != "off" and TC_GRID_CTAS > safe_ctas:
+            raise RuntimeError(
+                f"bf16_gemv_lamport_ar: TC_GRID_CTAS={TC_GRID_CTAS} exceeds sms-4={safe_ctas}"
+            )
+        local_cfg = (
             k,
             world,
             cols_per_cta,
@@ -1740,10 +1751,18 @@ def build(
             tc,
             tc_sk,
             sms,
-        ),
-        world,
-        "bf16_gemv_lamport_ar",
-    )
+        )
+    except Exception as exc:  # noqa: BLE001 - exchange errors collectively before raising
+        local_err = f"{type(exc).__name__}: {exc}"
+
+    gathered = [None] * world
+    dist.all_gather_object(gathered, (local_cfg, local_err), group=dist.group.WORLD)
+    errs = [err for _, err in gathered if err]
+    if errs:
+        raise RuntimeError(errs[0])
+    cfgs = [cfg for cfg, _ in gathered]
+    if len(set(cfgs)) != 1:
+        raise RuntimeError(f"bf16_gemv_lamport_ar: rank config mismatch: {cfgs}")
 
     scalar_max_rows = min(max_rows, MAX_ROWS) if tc == "m8" else (0 if tc == "all" else max_rows)
     tc_rows = (

@@ -252,8 +252,47 @@ def test_w2_dep_combine_fold_pf_cfg_and_route6144_wiring(monkeypatch):
         32768,
     )
     assert a2a_cf._unpack_pf_cfg((1, 1024, 2048, 4096, 8192)) == (1, 1024, 2048, 4096, 8192)
+    # Invalid mode, null base pointers, misaligned bulk addr, and non-multiple-of-16 bulk bytes
+    assert a2a_cf._unpack_pf_cfg((5, 4096, 16384, 0, 0)) == (0, 0, 0, 0, 0)
+    assert a2a_cf._unpack_pf_cfg((1, 0, 16384, 0, 0)) == (0, 0, 0, 0, 0)
+    assert a2a_cf._unpack_pf_cfg((1, 4098, 16384, 0, 0)) == (0, 0, 0, 0, 0)
+    assert a2a_cf._unpack_pf_cfg((1, 4096, 20, 0, 0)) == (1, 4096, 16, 0, 0)
+    assert a2a_cf._unpack_pf_cfg((1, 4096, 12, 0, 0)) == (0, 0, 0, 0, 0)
     monkeypatch.setattr(a2a_cf, "_A2A_FOLD_XLAYER_PF", False)
     assert a2a_cf._unpack_pf_cfg((2, ((4096, 16384),))) == (0, 0, 0, 0, 0)
+
+    # A2aFold.ensure_pf_compiled covers 2k, 1k, and strided (ct < 0 -> pf_mode=0 clamp)
+    monkeypatch.setattr(a2a_cf, "_A2A_FOLD_XLAYER_PF", True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    poll_keys: list[tuple] = []
+    comp_calls: list[tuple] = []
+    monkeypatch.setattr(a2a_cf, "_compile_poll_2k", lambda k: poll_keys.append(k))
+    fold = object.__new__(a2a_cf.A2aFold)
+    fold.rank, fold.world, fold.hidden, fold.topk, fold.hc_count = 0, 8, 2560, 10, 4
+    fold.pdl, fold.fast, fold.dbg, fold.sm_count = True, False, 0, 152
+    fold.compiled = lambda ct, f, inj, pf_mode=0: comp_calls.append((ct, f, inj, pf_mode))
+    monkeypatch.setattr(a2a_cf._dep_a2a_config, "use_two_kernels", lambda _w, sl: sl == 16)
+    fold.ctas = lambda sl: -2 if sl == 64 else 4
+    fold.ensure_pf_compiled(
+        2, [16, 32, 64], fold_rows={16: ("fin",), 32: ("inject",), 64: ("fin",)}
+    )
+    assert [k[-1] for k in poll_keys] == [0, 2]
+    assert (4, False, True, 0) in comp_calls and (4, False, True, 2) in comp_calls
+    assert (-2, True, False, 0) in comp_calls and (-2, True, False, 2) not in comp_calls
+
+    # route6144_fast CPU device handling and skip_pass1 guard
+    cpu_buf = r6_fast.get_part_buf(torch.device("cpu"), 32, ncta=64)
+    assert cpu_buf.shape == (64, 32) and cpu_buf.device.type == "cpu"
+    with pytest.raises(ValueError, match="part_buf"):
+        r6_fast.route6144_ids32_fast(
+            torch.zeros((8, 10), dtype=torch.int32),
+            torch.zeros(64, dtype=torch.int32),
+            128,
+            0,
+            32,
+            skip_pass1=True,
+            part_buf=None,
+        )
 
     # pf_cfg / pf_mode / early APIs wired across combine-fold, route6144, and modeling
     assert "pf_cfg" in inspect.signature(a2a_cf.A2aFold.run).parameters
@@ -285,6 +324,17 @@ def test_w2_group_sharded_sampling_cute_gather_and_gumbel_defaults():
     stub = object.__new__(gss.GroupShardedVerify)
     stub._peers_aligned16 = True
     stub.hidden = 2560
+    stub.max_rows = 4
+    stub.group_size = 4
     stub._local_keys = None
+    stub.weight = torch.empty((16, 2560), dtype=torch.bfloat16)
+    stub.calls = torch.zeros(1, dtype=torch.int64)
     assert stub.prewarm_cute_gather() is False
     assert stub.prewarm_fused_gumbel(16) is False
+    # Bounds and device checks reject invalid inputs BEFORE touching gather/collectives
+    with pytest.raises(ValueError, match="0 < count"):
+        stub.logits(torch.empty((0, 2560), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="0 < count"):
+        stub.logits(torch.empty((5, 2560), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="CUDA bfloat16"):
+        stub.logits(torch.empty((2, 2560), dtype=torch.bfloat16))

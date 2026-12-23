@@ -144,7 +144,7 @@ def test_inproj_v8_is_valid_guards():
 
 @_GPU
 @pytest.mark.parametrize("n", [128, 1024, 31040, 62080])
-@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 6, 8])
 @pytest.mark.parametrize("round_logits", [True, False])
 def test_w2d_lmhead_argmax_parity(m: int, n: int, round_logits: bool):
     """Exact argmax & max-val parity against FP32 ref and stock `trtllm::lm_head_argmax`."""

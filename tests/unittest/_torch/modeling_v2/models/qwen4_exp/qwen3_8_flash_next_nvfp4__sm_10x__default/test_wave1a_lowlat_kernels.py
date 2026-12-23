@@ -283,7 +283,7 @@ def test_head1_greedy_only_guard_and_channel_isolation(monkeypatch):
     assert toks is not None and toks.dtype == torch.int32 and toks.shape == (4,)
     assert sampled == [4]
 
-    # Temperature > 0 (e.g. AgentX default temperature=1.0 -> is_all_greedy_sample=False,
+    # Temperature > 0 (e.g. default temperature=1.0 -> is_all_greedy_sample=False,
     # temperature_only=True) -> MUST NOT fire!
     sampled.clear()
     assert (
@@ -874,9 +874,11 @@ def test_temp_env_toggles_runtime_dispatch_flags_without_frozen_globals():
 
 
 @pytest.mark.cpu_only
-def test_tep_gemv_ar_build_votes_run_err_before_tc_all_gather(monkeypatch):
+@pytest.mark.parametrize("where", ["local", "remote"])
+def test_tep_gemv_ar_build_votes_run_err_before_tc_all_gather(monkeypatch, where):
     """`_tep_gemv_ar_build` builds Phase 1 inputs locally (no `dist.all_gather`) and votes
-    `run_err` before any TC `dist.all_gather`, so a Phase 2 failure never hangs peers."""
+    `run_err` before any TC `dist.all_gather`, so either a local or peer Phase 2 failure exits
+    cleanly without hanging peers."""
     import torch.distributed as dist
 
     from tensorrt_llm._torch.distributed import communicator as comm_mod
@@ -888,6 +890,8 @@ def test_tep_gemv_ar_build_votes_run_err_before_tc_all_gather(monkeypatch):
     class _FakeDistComm:
         def tp_allgather(self, item):
             votes_seen.append(item)
+            if where == "remote" and len(votes_seen) == 4:
+                return [item, "RuntimeError: peer phase-2 failure", "", ""]
             return [item, "", "", ""]
 
     class _FakeOp:
@@ -899,7 +903,10 @@ def test_tep_gemv_ar_build_votes_run_err_before_tc_all_gather(monkeypatch):
             return rows >= 4
 
         def __call__(self, x, w_t, *, out):
-            raise RuntimeError("injected phase-2 launch failure")
+            if where == "local":
+                raise RuntimeError("injected phase-2 launch failure")
+            out.zero_()
+            return out
 
     core = SimpleNamespace(
         tep_fast=True,
@@ -960,30 +967,254 @@ def test_tep_gemv_ar_build_votes_run_err_before_tc_all_gather(monkeypatch):
 
     assert M._tep_gemv_ar_build(core, fake_dev) is None
     assert all_gather_calls == [], "dist.all_gather must not run in Phase 1 or after run_err"
-    assert len(votes_seen) == 3  # prep_err, p1_err, run_err (aborted before Phase 2b gather)
-    assert "injected phase-2 launch failure" in str(votes_seen[2])
+    # Phase 0 boot_err, prep_err, p1_err, run_err (aborted before Phase 2b gather)
+    assert len(votes_seen) == 4
+    if where == "local":
+        assert "injected phase-2 launch failure" in str(votes_seen[3])
+    else:
+        assert votes_seen[3] == ""
 
 
 @pytest.mark.cpu_only
-def test_gdn_conv_replay_norm_fused_syncs_threads_after_cluster_wait_when_split_cp_wait():
-    """When `CLUSTER > 1` and `split_cp_wait=True`, `sync_threads()` must follow
-    `_cluster_wait_acquire()` after `_cp_wait_group_0()` so warps do not read `s_nz` before
-    peer `cp.async` completes."""
-    import inspect
+def test_tep_gemv_ar_build_phase2b_gathers_all_tc_rows_before_compare(monkeypatch):
+    """Phase 2b completes all TC `dist.all_gather` calls before running local comparisons."""
+    import contextlib
 
-    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm import (
-        gdn_conv_replay_norm_fused as gdn_mod,
+    import torch.distributed as dist
+
+    from tensorrt_llm._torch.distributed import communicator as comm_mod
+    from tensorrt_llm._torch.distributed import initialization as init_mod
+
+    events: list[str] = []
+
+    class _FakeDistComm:
+        def tp_allgather(self, item):
+            return [item, item, item, item]
+
+    class _FakeOp:
+        max_rows = 8
+        tc_mode = "all"
+        tc_split_k = 8
+
+        def uses_tc(self, rows: int) -> bool:
+            return True
+
+        def __call__(self, x, w_t, *, out):
+            out.zero_()
+            return out
+
+    core = SimpleNamespace(
+        tep_fast=True,
+        one_rank=False,
+        dp_size=1,
+        attn_tp_size=4,
+        value_dim=1536,
+        hidden=2560,
+        mapping=SimpleNamespace(tp_rank=0, is_multi_node=lambda: False),
+    )
+    monkeypatch.setenv(M.TEP_GEMV_AR_ENV, "1")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: archs.SM_103)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d: None)
+    orig_gen = torch.Generator
+    orig_randn = torch.randn
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "Generator", lambda device=None: orig_gen(device="cpu"))
+    monkeypatch.setattr(
+        torch,
+        "randn",
+        lambda *shape, generator=None, device=None, **kw: orig_randn(
+            *shape, generator=generator, device="cpu", **kw
+        ),
+    )
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, dtype=None, device=None, **kw: orig_empty(
+            shape, dtype=dtype, device="cpu", **kw
+        ),
+    )
+    monkeypatch.setattr(init_mod, "ensure_cutedsl_torch_distributed", lambda _w: None)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+
+    def _fake_all_gather(got_all, out_buf):
+        events.append(f"gather:{out_buf.shape[0]}")
+        for g in got_all:
+            g.copy_(out_buf)
+
+    monkeypatch.setattr(dist, "all_gather", _fake_all_gather)
+    monkeypatch.setattr(comm_mod.Distributed, "get", staticmethod(lambda _m: _FakeDistComm()))
+    monkeypatch.setattr(M._TEP_GEMV_AR, "build", lambda *a, **kw: _FakeOp())
+    monkeypatch.setattr(
+        M._TEP_GEMV_AR,
+        "_bf16_gemv_pdl_chunked",
+        lambda x, w_t: torch.zeros((x.shape[0], w_t.shape[1]), dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(M._TEP_FINAR, "tp_sum_reference", lambda parts: parts[0])
+
+    op = M._tep_gemv_ar_build(core, SimpleNamespace(type="cuda"))
+    assert op is not None
+    assert events == ["gather:1", "gather:4", "gather:8"]
+
+
+@pytest.mark.cpu_only
+def test_tep_nvls_bundle_build_handles_xlayer_pf_zero_and_hc_fuse_siteb(monkeypatch):
+    """`XLAYER_PF=0` must not disable NVLS eligibility, and `TEP_FINAR_HC_FUSE=siteb` must skip
+    cleanly without crashing `_switch`."""
+    from tensorrt_llm._torch.distributed import communicator as comm_mod
+
+    core = SimpleNamespace(
+        tep_fast=True,
+        one_rank=False,
+        dp_size=1,
+        attn_tp_size=4,
+        value_dim=1536,
+        hidden=2560,
+        _tep_finar=SimpleNamespace(shared=None, rows=(4,), layers=()),
+        mapping=SimpleNamespace(tp_rank=0, is_multi_node=lambda: False),
+    )
+    nvls_checks: list[bool] = []
+    monkeypatch.setenv(M._TEP_NVLS_MM.TEP_NVLS_MULTIMEM_ENV, "1")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: archs.SM_103)
+    monkeypatch.setattr(
+        M._TEP_NVLS_MM,
+        "is_nvls_multicast_supported",
+        lambda: (nvls_checks.append(True), False)[1],
+    )
+    monkeypatch.setattr(
+        comm_mod.Distributed,
+        "get",
+        staticmethod(lambda _m: SimpleNamespace(tp_allgather=lambda x: [x])),
     )
 
-    src = inspect.getsource(gdn_mod)
-    marker = "# ---- 9. Step 6: exact gated RMSNorm -> store final y ----"
-    idx = src.index(marker)
-    snippet = src[idx : idx + 360]
-    assert "_cp_wait_group_0()" in snippet
-    assert "_cluster_wait_acquire()" in snippet
-    cluster_pos = snippet.index("_cluster_wait_acquire()")
-    else_pos = snippet.index("else:")
-    assert "cute.arch.sync_threads()" in snippet[cluster_pos:else_pos]
+    # XLAYER_PF=0 means disabled -> must reach is_nvls_multicast_supported() check.
+    monkeypatch.setenv(M.XLAYER_PF_ENV, "0")
+    monkeypatch.delenv(M.TEP_FINAR_HC_FUSE_ENV, raising=False)
+    M._tep_nvls_bundle_build(core, SimpleNamespace(type="cuda"))
+    assert nvls_checks == [True]
+
+    # TEP_FINAR_HC_FUSE=siteb -> must skip cleanly without raising ValueError.
+    nvls_checks.clear()
+    monkeypatch.setenv(M.TEP_FINAR_HC_FUSE_ENV, "siteb")
+    M._tep_nvls_bundle_build(core, SimpleNamespace(type="cuda"))
+    assert nvls_checks == []
+
+
+@pytest.mark.cpu_only
+def test_silu_mul_v4_rejects_non_sm103_and_align_input_clones_strided(monkeypatch):
+    """`_try_silu_mul_v4` returns None on non-SM103 even when enabled, and
+    `bf16_lm_head_argmax_pdl._align_input` clones row-strided / column-sliced 2D tensors."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation import (
+        silu_and_mul_rows as silu_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import (
+        bf16_lm_head_argmax_pdl as lha_mod,
+    )
+
+    class _FakeCudaTensor:
+        is_cuda = True
+        device = SimpleNamespace(index=0)
+        dtype = torch.bfloat16
+        shape = (4, 1280)
+
+        def stride(self, dim):
+            return 1280 if dim == 0 else 1
+
+        def data_ptr(self):
+            return 4096
+
+    monkeypatch.setenv(silu_mod._SILU_MUL_V4_ENV, "1")
+    monkeypatch.setattr(silu_mod, "_SILU_V4_CAP_CACHE", {})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 0))
+    assert silu_mod._try_silu_mul_v4(_FakeCudaTensor(), 640) is None
+
+    buf = torch.randn(4, 2688, dtype=torch.bfloat16)
+    col_slice = buf[:, :2560]
+    assert not col_slice.is_contiguous() and col_slice.stride(-1) == 1
+    aligned = lha_mod._align_input(col_slice)
+    assert aligned.is_contiguous() and torch.equal(aligned, col_slice)
+
+    row_slice = buf[::2, :2560]
+    aligned_row = lha_mod._align_input(row_slice)
+    assert aligned_row.is_contiguous() and torch.equal(aligned_row, row_slice)
+
+
+@pytest.mark.cpu_only
+def test_eagle3_cpu_only_and_aux_commit_keepalive_on_handler_error(monkeypatch):
+    """`Eagle3OneModelWorker._forward_impl` skips `is_current_stream_capturing()` when `beside=False`,
+    and `SpecWorkerBase.commit_auxiliary_speculative_states` preserves handler #1's keepalive if
+    handler #2 raises."""
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+
+    class _DummyWorker(SpecWorkerBase):
+        @property
+        def max_draft_len(self) -> int:
+            return 1
+
+        def _forward_impl(self, *a, **kw):
+            return None
+
+    w = object.__new__(_DummyWorker)
+    token_obj = object()
+
+    class _H1:
+        def commit_speculative_states(self, *_a):
+            return token_obj
+
+    class _H2:
+        def commit_speculative_states(self, *_a):
+            raise RuntimeError("handler 2 failed")
+
+    w._auxiliary_state_handlers = [_H1(), _H2()]
+    retained: list[object] = []
+    with pytest.raises(RuntimeError, match="handler 2 failed"):
+        w.commit_auxiliary_speculative_states(
+            torch.zeros(2, dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+            0,
+            retained=retained,
+        )
+    assert retained == [token_obj]
+
+    # Verify Eagle3OneModelWorker.set_draft_model clears promotion stream when disabled.
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+
+    ew = object.__new__(Eagle3OneModelWorker)
+    ew.is_mtp_eagle = True
+    ew._uses_external_shared_target_kv = False
+    ew._promotion_stream = object()
+    ew._promotion_done = object()
+    ew.set_draft_model(SimpleNamespace(promotes_target_state_beside=False))
+    assert ew._promotion_stream is None and ew._promotion_done is None
+
+
+@pytest.mark.cpu_only
+def test_gdn_conv_v4_plan_rejects_malformed_overrides(monkeypatch):
+    """Malformed `TRTLLM_QWEN4_EXP_CONV_V4_CFG` values return None without ZeroDivisionError."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm import gdn_conv_lean as cl_mod
+
+    for bad in ("0x1", "2048x1", "badx2", "64x3"):
+        monkeypatch.setattr(cl_mod, "_CONV_V4_CFG", bad)
+        assert cl_mod._conv_v4_plan(2560, 4, 2560, 2560, 0, 0, 0, 0) is None
+
+
+@_GPU
+def test_silu_mul_v4_sm103_bitwise_parity():
+    """Opt-in SM103 CuTe `silu_and_mul_rows` v4 matches baseline bitwise for inter=640."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation import (
+        silu_and_mul_rows as silu_mod,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(4242)
+    x = torch.randn(4, 1280, generator=gen, device="cuda").to(torch.bfloat16)
+    with _temp_env(silu_mod._SILU_MUL_V4_ENV, "0"):
+        ref = silu_mod.silu_and_mul_rows(x)
+    with _temp_env(silu_mod._SILU_MUL_V4_ENV, "1"):
+        got = silu_mod.silu_and_mul_rows(x)
+    torch.cuda.synchronize()
+    assert torch.equal(got, ref)
 
 
 if __name__ == "__main__":

@@ -337,6 +337,57 @@ def test_build_off(monkeypatch):
     assert M._dp_head_shard_build(_build_shell(), torch.device("cpu")) is None
 
 
+@pytest.mark.parametrize(
+    "local_fg, peer_fg, local_cg, peer_cg, exp_fg, exp_cg",
+    [
+        (True, True, True, True, True, True),
+        (True, False, True, True, False, True),
+        (True, True, True, False, True, False),
+        (False, True, False, True, False, False),
+    ],
+)
+def test_build_agrees_on_cute_gather_and_fused_gumbel_across_peers(
+    monkeypatch, local_fg, peer_fg, local_cg, peer_cg, exp_fg, exp_cg
+):
+    """If any peer fails `prewarm_cute_gather` or `prewarm_fused_gumbel`, every rank disables
+    that extension via the 4-tuple `tp_allgather` consensus vote."""
+    import tensorrt_llm._torch.distributed.communicator as comm
+    import tensorrt_llm._torch.distributed.peer_buffers as pb
+    import tensorrt_llm._torch.speculative.group_sharded_sampling as gss
+
+    monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "1")
+    monkeypatch.setenv(M.DP_HEAD_SHARD_GROUP_ENV, "node")
+    group = _Group(size=4)
+    group.prewarm_cute_gather = lambda: local_cg
+    group.prewarm_fused_argmax = lambda _m: 0
+    group.prewarm_fused_gumbel = lambda _m: local_fg
+    group._fused_gumbel_enabled = False
+    group._cute_gather_enabled = False
+    monkeypatch.setattr(
+        gss, "GroupShardedVerify", SimpleNamespace(create=lambda *a, **kw: group), raising=False
+    )
+    monkeypatch.setattr(pb, "PeerTransport", SimpleNamespace(IPC="ipc"), raising=False)
+    monkeypatch.setattr(
+        comm,
+        "Distributed",
+        SimpleNamespace(
+            get=lambda _m: SimpleNamespace(
+                tp_allgather=lambda obj: [obj, ("", [], peer_fg, peer_cg)]
+            )
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(M, "_dp_decode_rank", lambda core, device: True)
+    monkeypatch.setattr(M, "LMHead", _Head)
+    monkeypatch.setattr(M, "_dp_head_shard_check", lambda g, head, counts: [])
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
+
+    shard = M._dp_head_shard_build(_build_shell(), torch.device("cpu"))
+    assert shard is not None
+    assert group._fused_gumbel_enabled is exp_fg
+    assert group._cute_gather_enabled is exp_cg
+
+
 class _Core:
     _lamport_steps = None
     vocab = 100
