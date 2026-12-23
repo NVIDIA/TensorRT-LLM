@@ -228,7 +228,8 @@ def test_beam_draft_pool_ratio_across_estimation_and_allocation(
     creator._max_seq_len = creator._unification_max_seq_len = 69632
     creator._pool_ratio_in = ratio
     config = creator._kv_cache_config
-    for live_ratio in (None, ratio):
+    for length, live_ratio in ((512, None), (69632, ratio)):
+        creator._max_seq_len = length
         config.pool_ratio = live_ratio
         assert creator._should_unify_dflash_kv_cache() is bool(expected)
         specs = creator._build_unified_dflash_layer_specs(config)
@@ -295,7 +296,9 @@ def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
 
     assert creator._should_unify_dflash_kv_cache()
     assert not creator._should_create_separate_draft_kv_cache()
+    creator._max_seq_len = 512
     creator._per_manager_cache_cost(RecordingManager, layout, include_request_cost=True)
+    creator._max_seq_len = creator._unification_max_seq_len
     create_manager = Mock(return_value=SimpleNamespace(max_seq_len=4096))
     monkeypatch.setattr(_util, "_create_kv_cache_manager", create_manager)
     creator._create_kv_cache_manager()
@@ -308,6 +311,7 @@ def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
         create_manager,
     ):
         assert call.call_count == 1
+        assert call.call_args.kwargs["max_seq_len"] == 4096
         assert call.call_args.kwargs["shared_draft_block_width"] == expected_width
         assert call.call_args.kwargs["layer_specs"] == runtime_specs
 
@@ -1066,7 +1070,7 @@ def test_dflash_sizing_and_build_use_one_ownership_decision(monkeypatch, shared)
     monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "1" if shared else "0")
     layout = _model_config(kv_heads=8, head_dim=128)
     layout.is_generation = True
-    creator = _creator(is_disagg=True, target=layout, draft=layout)
+    creator = _creator(is_disagg=True, target=layout, draft=layout, draft_windows=[512])
     _configure_manager_creation(creator, monkeypatch)
     spec = creator._speculative_config
     spec.max_draft_len = 2
@@ -1077,7 +1081,11 @@ def test_dflash_sizing_and_build_use_one_ownership_decision(monkeypatch, shared)
     class RecordingManager(KVCacheManagerV2):
         get_cache_size_per_token = Mock(return_value=(1, 0))
 
+    # Profiling can cap the live length at the draft window. Final construction
+    # restores the configured limit and must see exactly the layout we costed.
+    creator._max_seq_len = 512
     creator._per_manager_cache_cost(RecordingManager, layout)
+    creator._max_seq_len = creator._unification_max_seq_len
     sizing = RecordingManager.get_cache_size_per_token.call_args.kwargs
     assert creator._should_create_separate_draft_kv_cache() is (not shared)
     # An already sized deployment must keep its ownership decision through construction.
@@ -1089,6 +1097,8 @@ def test_dflash_sizing_and_build_use_one_ownership_decision(monkeypatch, shared)
     assert sizing.get("layer_specs") == allocated["layer_specs"]
     assert sizing.get("shared_draft_block_width") == allocated["shared_draft_block_width"]
     if shared:
+        assert sizing["max_seq_len"] == allocated["max_seq_len"] == 4096
+        assert [s.sliding_window_size for s in allocated["layer_specs"]] == [None, None, 512, 512]
         assert [s.owner.name for s in allocated["layer_specs"]] == [
             "TARGET",
             "TARGET",
@@ -1097,5 +1107,6 @@ def test_dflash_sizing_and_build_use_one_ownership_decision(monkeypatch, shared)
         ]
         assert allocated["layer_mask"] is None
     else:
+        assert sizing["max_seq_len"] == 512
         assert allocated["layer_specs"] is None
         assert allocated["layer_mask"] == [True, True]

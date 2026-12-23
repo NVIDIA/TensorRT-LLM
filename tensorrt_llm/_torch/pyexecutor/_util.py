@@ -1652,6 +1652,7 @@ class KvCacheCreator:
             extra_kwargs = _with_draft_kv_opt_ins(manager_cls,
                                                   self._draft_kv_opt_ins,
                                                   extra_kwargs)
+        extra_kwargs["max_seq_len"] = self._max_seq_len
         if not is_draft:
             draft_specs = self._get_embedded_draft_layer_specs()
             if draft_specs:
@@ -1669,6 +1670,9 @@ class KvCacheCreator:
                             kv_cache_config)
                     extra_kwargs["shared_draft_block_width"] = (
                         self._unified_drafter_block_width())
+                    # V2 clamps explicit windows again when costing tokens
+                    # and requests. Use the final layout, not the profiling cap.
+                    extra_kwargs["max_seq_len"] = self._unification_max_seq_len
         # Plain V2 reads all windows from explicit specs. A target-only check
         # would reject valid pool ratios that also cover draft windows.
         has_complete_layer_specs = (manager_cls is KVCacheManagerV2
@@ -1690,7 +1694,6 @@ class KvCacheCreator:
                 model_config,
                 mapping if mapping is not None else self._mapping,
                 tokens_per_block=tokens_per_block,
-                max_seq_len=self._max_seq_len,
                 max_batch_size=self._max_batch_size,
                 gen_preemption_headroom=self._gen_preemption_headroom,
                 max_num_tokens=self._max_num_tokens,
@@ -1759,7 +1762,6 @@ class KvCacheCreator:
             mapping if mapping is not None else self._mapping,
             tokens_per_block=(tokens_per_block if tokens_per_block is not None
                               else self._tokens_per_block),
-            max_seq_len=self._max_seq_len,
             max_batch_size=self._max_batch_size,
             max_num_tokens=self._max_num_tokens,
             kv_cache_config=kv_cache_config,
@@ -3568,8 +3570,8 @@ class KvCacheCreator:
         target_heads, target_head_dim, target_dtype, target_k_only = (
             self._dflash_kv_layout(target_model_config,
                                    self._model_engine.model.config.torch_dtype))
-        target_windows = self._unified_target_windows(kv_cache_config,
-                                                      self._max_seq_len)
+        target_windows = self._unified_target_windows(
+            kv_cache_config, self._unification_max_seq_len)
 
         specs = [
             KVCacheLayerSpec(
@@ -3599,9 +3601,9 @@ class KvCacheCreator:
             self._dflash_kv_layout(draft_model_config,
                                    draft_config.torch_dtype))
         draft_windows = _resolve_v2_max_attention_window_vec(
-            self._get_draft_max_attention_window(self._max_seq_len,
+            self._get_draft_max_attention_window(self._unification_max_seq_len,
                                                  kv_cache_config),
-            self._max_seq_len,
+            self._unification_max_seq_len,
             draft_local_ids,
         )
         return tuple(
