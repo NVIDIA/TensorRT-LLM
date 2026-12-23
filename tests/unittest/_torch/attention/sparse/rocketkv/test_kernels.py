@@ -303,6 +303,8 @@ def test_triton_bmm(batch_size, q_len_per_seq, k_lens, num_q_heads, num_kv_heads
         (1, [128], 8, 4, 128, 3, 64),
         # Multiple batches with different kv_len
         (3, [100, 200, 150], 8, 4, 128, 3, 64),
+        # Non-power-of-two head_dim exercises masked q lanes
+        (1, [128], 8, 4, 80, 3, 64),
     ],
 )
 def test_triton_rocket_paged_kt_cache_bmm(
