@@ -215,15 +215,25 @@ struct DiskPageSlotState
     uint64_t activePhysicalSeq = 0;
     size_t activePhysicalThreads = 0;
     size_t activeReaders = 0;
+    size_t activeFailedUntrackedWriters = 0;
 
     size_t directWriteRemainingPieces = 0;
     bool directWriteFailed = false;
 
     size_t enqueuedWrites = 0;
+    uint64_t failedSubmitOrder = 0;
+    uint64_t failedOrder = 0;
     bool retainedFailureReported = false;
-    bool retiring = false;
-    bool erased = false;
+    std::atomic<bool> retiring{false};
+    std::atomic<bool> erased{false};
     std::atomic<uint32_t> urgentReaders{0};
+};
+
+//! Pin held by a failing untracked async write until all of its physical pieces finish.
+struct DiskUntrackedFailurePin
+{
+    std::shared_ptr<DiskPageSlotState> slot;
+    bool emergency = false;
 };
 
 //! Per-read-task pin ensuring every chunk of a multi-piece read observes one consistent page version.
@@ -347,6 +357,18 @@ public:
         return mHasEmergencyFailure.load(std::memory_order_acquire);
     }
 
+    //! Fast check for whether any failed page or emergency failure entry is currently tracked.
+    [[nodiscard]] bool hasFailureState() const noexcept
+    {
+        return mFailedPages.load(std::memory_order_acquire) > 0 || mHasEmergencyFailure.load(std::memory_order_acquire);
+    }
+
+    //! Monotonic sequence used to causally order untracked write submissions, failures, and recovery overwrites.
+    [[nodiscard]] uint64_t nextOrderSeq() noexcept
+    {
+        return mOrderSeq.fetch_add(1, std::memory_order_acq_rel);
+    }
+
     //! Fast check for whether \p inst is a zero-quota instance with no tracked slots and no emergency failure.
     [[nodiscard]] bool isCleanZeroQuotaInstance(std::shared_ptr<DiskWriteBehindInstance> const& inst) const noexcept
     {
@@ -394,7 +416,21 @@ public:
     void endReadTaskPiece(DiskReadTaskPin& pin) noexcept;
 
     //! Record failure for an untracked zero-quota direct write (allocation-safe via emergency fail-closed fallback).
-    void recordUntrackedWriteFailure(int fd, uint64_t fileGeneration, ssize_t pos) noexcept;
+    //! When \p pinOut is non-null, pins an active failed-untracked-writer count until endUntrackedWriteFailure() runs
+    //! once all pieces of the failing transfer have completed.
+    void recordUntrackedWriteFailure(int fd, uint64_t fileGeneration, ssize_t pos, uint64_t submitOrder = 0,
+        DiskUntrackedFailurePin* pinOut = nullptr, bool isRepeatPiece = false) noexcept;
+
+    //! Release an untracked failure pin after all physical pieces of the failing transfer have completed and advance
+    //! the slot's failure barrier past the completion of those pieces.
+    void endUntrackedWriteFailure(int fd, uint64_t fileGeneration, ssize_t pos, DiskUntrackedFailurePin& pin) noexcept;
+
+    //! Clear a prior failure on (\p fd, \p fileGeneration, \p pos) after an untracked write with strictly newer
+    //! \p submitOrder that began every piece strictly after \p startOrder completes all pieces successfully with no
+    //! failed untracked writer still active; if \p submitOrder is older than or equal to the recorded failure, advance
+    //! the failure barrier past this stale completion.
+    void clearUntrackedWriteFailure(
+        int fd, uint64_t fileGeneration, ssize_t pos, uint64_t submitOrder, uint64_t startOrder) noexcept;
 
     //! Non-blocking failure check for an untracked (zero-quota) async read before calling diskReadAll().
     //! Fast-paths with lock-free atomic loads when no slot in the process is failed or emergency-failed.
@@ -442,13 +478,22 @@ private:
         std::shared_ptr<DiskWriteBehindInstance> instance;
     };
 
+    struct EmergencyFailedEntry
+    {
+        DiskPageKey key{};
+        uint64_t failedSubmitOrder = 0;
+        uint64_t failedOrder = 0;
+        size_t activeFailedUntrackedWriters = 0;
+    };
+
     static constexpr size_t kEmergencyFailedCap = 64;
 
     void notifyStateChange() const noexcept;
     void notifyUrgentReader(int fd, ssize_t pos) const noexcept;
     void maybeGcSlotLocked(std::map<DiskPageKey, std::shared_ptr<DiskPageSlotState>>::iterator it) noexcept;
     [[nodiscard]] bool isEmergencyFailedLocked(DiskPageKey const& key) const noexcept;
-    void recordEmergencyFailureLocked(DiskPageKey const& key) noexcept;
+    void recordEmergencyFailureLocked(
+        DiskPageKey const& key, uint64_t submitOrder, uint64_t failOrder, bool pinActive) noexcept;
     void clearEmergencyFailureKeyLocked(DiskPageKey const& key) noexcept;
     void clearEmergencyFailuresForFileLocked(int fd, uint64_t fileGeneration, ssize_t minPos) noexcept;
     void syncBufferCapacity(size_t newCapacity, bool keepIdle) noexcept;
@@ -494,9 +539,10 @@ private:
     std::atomic<size_t> mStagedPages{0};
     std::atomic<size_t> mFailedPages{0};
     std::atomic<uint64_t> mStateEpoch{0};
+    std::atomic<uint64_t> mOrderSeq{1};
     uint64_t mFlushPermanentFailures = 0;
     uint64_t mRejectedFailedReads = 0;
-    std::array<DiskPageKey, kEmergencyFailedCap> mEmergencyFailed{};
+    std::array<EmergencyFailedEntry, kEmergencyFailedCap> mEmergencyFailed{};
     size_t mEmergencyFailedCount = 0;
     bool mEmergencyFailedOverflow = false;
     std::atomic<bool> mHasEmergencyFailure{false};
@@ -526,6 +572,8 @@ struct DiskIoWriteTask
     uint64_t fileGeneration = 0;
     std::shared_ptr<DiskPageSlotState> slot;
     uint64_t writeSeq = 0;
+    DiskUntrackedFailurePin failurePin{};
+    bool untrackedFailurePinned = false;
 };
 
 //! Pure-CPU unit of async disk work executed by DiskIoPoolCore.
@@ -559,6 +607,11 @@ struct DiskIoTransfer
     std::vector<DiskIoWriteTask> writes;
     ssize_t numBytes = 0;
     uint64_t ticket = 0;
+    uint64_t submitOrder = 0;
+    std::atomic<uint64_t> firstUntrackedStartOrder{0};
+    std::atomic<bool> untrackedStartedBeforeFailure{false};
+    std::mutex untrackedFailMutex;
+    std::atomic<bool> hasPinnedUntrackedFailure{false};
     std::atomic<LaunchState> launchState{LaunchState::kPending};
     std::atomic<size_t> remaining{0};
     std::atomic<bool> completed{false};

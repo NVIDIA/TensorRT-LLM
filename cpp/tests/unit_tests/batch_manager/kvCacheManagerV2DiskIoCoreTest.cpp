@@ -19,6 +19,7 @@
 
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/diskIoCore.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/funcGuard.h"
 
 #include <gtest/gtest.h>
 
@@ -1649,18 +1650,19 @@ TEST(DiskWriteBehindCoreTest, UntrackedZeroGenOverwriteClearsPriorFailure)
     EXPECT_EQ(readBuf, data1);
 
     // 2. Async multi-piece writes on a previously failed zero-quota page:
-    //    - a stale untracked write (slot == nullptr, fileGeneration == 0) must NOT clear a newer failure;
+    //    - a genuinely stale untracked write (submitted before a newer failure) must NOT clear that newer failure;
     //    - a tracked overwrite (allocated via prepareWriteSlotResolved because hasTrackedState() is true):
     //      * partial failure keeps kFailed intact;
     //      * full success clears kFailed cleanly and restores readable data.
     DiskIoPoolCore pool(kTestPageBytes / 2, &wb);
     ASSERT_EQ(pool.start(2, 0, /*detached=*/false), 2u);
 
-    wb.recordUntrackedWriteFailure(file.fd(), 0, kTestPageBytes);
-    EXPECT_FALSE(wb.checkUntrackedReadAllowed(file.fd(), kTestPageBytes, 0));
-
     auto staleUntrackedTx = makeWriteTransfer(file.fd(), kTestPageBytes, data2.data(), kTestPageBytes);
+    pool.holdWrites(std::chrono::milliseconds(100));
     pool.submit(staleUntrackedTx);
+    wb.recordUntrackedWriteFailure(file.fd(), 0, kTestPageBytes, wb.nextOrderSeq());
+    EXPECT_FALSE(wb.checkUntrackedReadAllowed(file.fd(), kTestPageBytes, 0));
+    pool.holdWrites(std::chrono::milliseconds(0));
     staleUntrackedTx->wait();
     EXPECT_TRUE(staleUntrackedTx->ok.load());
     EXPECT_EQ(wb.stats().failedPages, 1u);
@@ -1730,6 +1732,452 @@ TEST(DiskCacheTierConfigTest, ValidateWriteBehindBounds)
     expectInvalid(makeConfig(0, -1), boundsMsg);
     expectInvalid(makeConfig(4, kMaxBytes + 1), boundsMsg);
     expectInvalid(makeConfig(0, kMaxBytes), "writeBehindBytes requires numIoThreads > 0");
+}
+
+// Regression for zero-quota async writes queued to the same slot before the first fails:
+// - W2 submitted after W1 and executing after W1 fails must clear kFailed once all pieces succeed.
+// - An older stale untracked write submitted before a newer failure must NOT clear that newer failure.
+// - An overlapping untracked write that started before W1 failed must NOT clear kFailed.
+TEST(DiskIoCoreTest, ZeroQuotaQueuedAsyncOverwriteRecoversWhileStaleAndOverlappingStayFailed)
+{
+    constexpr ssize_t kPageBytes = 8192;
+    constexpr ssize_t kChunkBytes = 4096;
+    TempFile file(static_cast<size_t>(kPageBytes));
+    auto const seed = makePattern(kPageBytes, 1);
+    auto const badBytes = makePattern(kPageBytes, 2);
+    auto const goodBytes = makePattern(kPageBytes, 3);
+    ASSERT_TRUE(diskWriteAll(file.fd(), 0, seed.data(), kPageBytes));
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kChunkBytes, &wb);
+    wb.setStateChangeCallback([&pool]() { pool.onPageStateChanged(); });
+    wb.setUrgentReaderCallback([&pool](int fd, ssize_t pos) { pool.promoteSlot(fd, pos); });
+    ASSERT_EQ(pool.start(/*numThreads=*/2, /*maxWriters=*/1, /*detach=*/false), 2u);
+
+    auto instZero = wb.registerInstance(0);
+    uint64_t const gen = wb.registerFile(file.fd(), instZero);
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            wb.discardPages(file.fd(), 0, gen);
+            wb.unregisterFile(file.fd(), gen);
+            wb.unregisterInstance(std::move(instZero));
+        });
+    auto const stopPool = FuncGuard(
+        [&]()
+        {
+            setInjectedDiskWriteFailures(0);
+            pool.holdWrites(std::chrono::milliseconds(0));
+            pool.stop();
+        });
+
+    // Case 1: Both W1 and W2 prepare against clean zero-quota (slot == nullptr) before W1 executes and fails.
+    // maxWriters == 1 ensures W1 executes and fails before W2 begins executing its pieces.
+    uint64_t fg1 = 0;
+    uint64_t fg2 = 0;
+    std::shared_ptr<DiskWriteBehindInstance> inst1;
+    std::shared_ptr<DiskWriteBehindInstance> inst2;
+    auto slot1 = wb.prepareWriteSlot(file.fd(), 0, /*requireSlot=*/false, fg1, inst1);
+    auto slot2 = wb.prepareWriteSlot(file.fd(), 0, /*requireSlot=*/false, fg2, inst2);
+    ASSERT_EQ(slot1, nullptr);
+    ASSERT_EQ(slot2, nullptr);
+
+    auto w1 = std::make_shared<DiskIoTransfer>();
+    w1->numBytes = kPageBytes;
+    w1->writes.push_back(DiskIoWriteTask{file.fd(), 0, badBytes.data(), fg1, nullptr, 0});
+
+    auto w2 = std::make_shared<DiskIoTransfer>();
+    w2->numBytes = kPageBytes;
+    w2->writes.push_back(DiskIoWriteTask{file.fd(), 0, goodBytes.data(), fg2, nullptr, 0});
+
+    setInjectedDiskWriteFailures(1);
+    pool.submit(w1);
+    pool.submit(w2);
+    w1->wait();
+    w2->wait();
+    pool.waitIdle();
+
+    EXPECT_FALSE(w1->ok.load());
+    EXPECT_TRUE(w2->ok.load());
+    // W2 wrote all pieces after W1 failed, so kFailed is cleared and reads succeed with goodBytes.
+    EXPECT_TRUE(wb.preflightReadSource(file.fd(), 0));
+    std::vector<std::byte> readBack(static_cast<size_t>(kPageBytes), std::byte{0});
+    EXPECT_TRUE(wb.readPageSync(file.fd(), 0, readBack.data(), kPageBytes));
+    EXPECT_EQ(readBack, goodBytes);
+
+    // Case 2: An older untracked write (submitOrder < newer failure) must NEVER clear the newer failure.
+    auto wOld = std::make_shared<DiskIoTransfer>();
+    wOld->numBytes = kPageBytes;
+    wOld->writes.push_back(DiskIoWriteTask{file.fd(), 0, seed.data(), fg1, nullptr, 0});
+
+    // Hold writes briefly so wOld is submitted before a newer failure is recorded, then let wOld complete.
+    pool.holdWrites(std::chrono::milliseconds(50));
+    pool.submit(wOld);
+    uint64_t const newerSubmitOrder = wb.nextOrderSeq();
+    wb.recordUntrackedWriteFailure(file.fd(), gen, 0, newerSubmitOrder);
+    pool.holdWrites(std::chrono::milliseconds(0));
+    wOld->wait();
+    pool.waitIdle();
+
+    EXPECT_TRUE(wOld->ok.load());
+    EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
+
+    // Case 3: Repeated piece failures on the same submitOrder still advance failedOrder, so a write that started
+    // between the first and second piece failures must stay fail-closed.
+    uint64_t const repeatSubmit = wb.nextOrderSeq();
+    wb.recordUntrackedWriteFailure(file.fd(), gen, 0, repeatSubmit);
+    uint64_t const betweenPiecesStart = wb.nextOrderSeq();
+    wb.recordUntrackedWriteFailure(file.fd(), gen, 0, repeatSubmit);
+    wb.clearUntrackedWriteFailure(file.fd(), gen, 0, repeatSubmit + 1, betweenPiecesStart);
+    EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
+
+    // A genuinely newer untracked overwrite submitted and started after the failure clears it cleanly.
+    auto wRecover = std::make_shared<DiskIoTransfer>();
+    wRecover->numBytes = kPageBytes;
+    wRecover->writes.push_back(DiskIoWriteTask{file.fd(), 0, goodBytes.data(), fg2, nullptr, 0});
+    pool.submit(wRecover);
+    wRecover->wait();
+    pool.waitIdle();
+
+    EXPECT_TRUE(wRecover->ok.load());
+    EXPECT_TRUE(wb.preflightReadSource(file.fd(), 0));
+}
+
+// Regression for multi-writer zero-quota overlapping untracked pieces:
+// - If W1 piece 0 is still in flight when W1 piece 1 fails, an already-queued untracked W2 that overlaps W1
+//   (whether W2 finishes after W1 or completely before W1's stale piece returns) must NOT clear kFailed.
+// - A new tracked overwrite prepared after W1's first failure must wait for W1's active piece to exit before
+//   writing so the restored page is never torn.
+TEST(DiskIoCoreTest, ZeroQuotaConcurrentMultiPieceOverlapPreventsTornRead)
+{
+    constexpr ssize_t kPageBytes = 8192;
+    constexpr ssize_t kChunkBytes = 4096;
+    TempFile file(static_cast<size_t>(kPageBytes));
+    auto const oldBytes = makePattern(kPageBytes, 1);
+    auto const newBytes = makePattern(kPageBytes, 2);
+    auto const trackedBytes = makePattern(kPageBytes, 3);
+    ASSERT_TRUE(diskWriteAll(file.fd(), 0, oldBytes.data(), kPageBytes));
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kChunkBytes, &wb);
+    wb.setStateChangeCallback([&pool]() { pool.onPageStateChanged(); });
+    wb.setUrgentReaderCallback([&pool](int fd, ssize_t pos) { pool.promoteSlot(fd, pos); });
+    ASSERT_EQ(pool.start(/*numThreads=*/2, /*maxWriters=*/2, /*detach=*/false), 2u);
+
+    auto instZero = wb.registerInstance(0);
+    uint64_t const gen = wb.registerFile(file.fd(), instZero);
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            wb.discardPages(file.fd(), 0, gen);
+            wb.unregisterFile(file.fd(), gen);
+            wb.unregisterInstance(std::move(instZero));
+        });
+
+    std::mutex hookMu;
+    std::condition_variable hookCv;
+    bool w1Piece0Paused = false;
+    bool releaseW1Piece0 = false;
+    bool delayW2Piece1UntilW1Done = false;
+    bool w2Piece1Paused = false;
+    bool w1Piece0Done = false;
+    uint64_t w1Order = 0;
+    uint64_t w2Order = 0;
+    bool timedOut = false;
+
+    auto const stopPool = FuncGuard(
+        [&]()
+        {
+            {
+                std::lock_guard<std::mutex> lock(hookMu);
+                releaseW1Piece0 = true;
+                w1Piece0Done = true;
+                w2Piece1Paused = true;
+            }
+            hookCv.notify_all();
+            pool.holdWrites(std::chrono::milliseconds(0));
+            wb.setPhysicalWriteHookForTesting(nullptr);
+            setInjectedDiskWriteFailures(0);
+            pool.stop();
+        });
+
+    auto waitFlag = [&](std::unique_lock<std::mutex>& lock, bool const& flag)
+    {
+        if (!hookCv.wait_for(lock, std::chrono::seconds(2), [&]() { return flag; }))
+        {
+            timedOut = true;
+        }
+    };
+
+    wb.setPhysicalWriteHookForTesting(
+        [&](int /*fd*/, ssize_t pos, uint64_t seq, bool /*isFlush*/)
+        {
+            std::unique_lock<std::mutex> lock(hookMu);
+            if (seq == w1Order && pos == 0)
+            {
+                w1Piece0Paused = true;
+                hookCv.notify_all();
+                waitFlag(lock, releaseW1Piece0);
+            }
+            else if (seq == w1Order && pos == kChunkBytes)
+            {
+                waitFlag(lock, w1Piece0Paused);
+                setInjectedDiskWriteFailures(1);
+            }
+            else if (seq == w2Order && pos == kChunkBytes && delayW2Piece1UntilW1Done)
+            {
+                w2Piece1Paused = true;
+                hookCv.notify_all();
+                waitFlag(lock, w1Piece0Done);
+            }
+        });
+
+    auto makeUntrackedTx = [&](std::vector<std::byte> const& bytes)
+    {
+        auto t = std::make_shared<DiskIoTransfer>();
+        t->numBytes = kPageBytes;
+        t->writes.push_back(DiskIoWriteTask{file.fd(), 0, bytes.data(), gen, nullptr, 0});
+        return t;
+    };
+
+    auto submitW1AndWaitForPiece1Failure = [&]()
+    {
+        auto w1 = makeUntrackedTx(oldBytes);
+        pool.holdWrites(std::chrono::seconds(2));
+        pool.submit(w1);
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            w1Order = w1->submitOrder;
+        }
+        pool.holdWrites(std::chrono::milliseconds(0));
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!wb.hasFailureState() && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return w1;
+    };
+
+    // Scenario A: W1 piece 0 overlaps W2 piece 0; W2 starts strictly after W1 piece 1 fails and finishes after W1 ->
+    // must stay kFailed (no torn read).
+    {
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            w1Piece0Paused = false;
+            releaseW1Piece0 = false;
+            delayW2Piece1UntilW1Done = true;
+            w2Piece1Paused = false;
+            w1Piece0Done = false;
+            w1Order = 0;
+            w2Order = 0;
+            timedOut = false;
+        }
+        auto w1 = submitW1AndWaitForPiece1Failure();
+        ASSERT_TRUE(wb.hasFailureState());
+
+        // W2 was prepared as untracked (slot == nullptr) before W1 failed, and starts executing after W1 piece 1 fails.
+        auto w2 = makeUntrackedTx(newBytes);
+        pool.holdWrites(std::chrono::seconds(2));
+        pool.submit(w2);
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            w2Order = w2->submitOrder;
+        }
+        pool.holdWrites(std::chrono::milliseconds(0));
+
+        {
+            std::unique_lock<std::mutex> lock(hookMu);
+            waitFlag(lock, w2Piece1Paused);
+            releaseW1Piece0 = true;
+            hookCv.notify_all();
+        }
+        w1->wait();
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            w1Piece0Done = true;
+            hookCv.notify_all();
+        }
+        w2->wait();
+        pool.waitIdle();
+
+        EXPECT_FALSE(timedOut);
+        EXPECT_FALSE(w1->ok.load());
+        EXPECT_TRUE(w2->ok.load());
+        EXPECT_FALSE(w2->untrackedStartedBeforeFailure.load(std::memory_order_acquire));
+        EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
+        std::vector<std::byte> dst(static_cast<size_t>(kPageBytes), std::byte{0});
+        EXPECT_FALSE(wb.readPageSync(file.fd(), 0, dst.data(), kPageBytes));
+    }
+
+    // Reset slot cleanly before Scenario B.
+    wb.discardPages(file.fd(), 0, gen);
+
+    // Scenario B: W2 starts after W1 piece 1 fails and finishes all pieces while W1 piece 0 is still active ->
+    // preflight must reject both during and after W1 piece 0 completes.
+    {
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            w1Piece0Paused = false;
+            releaseW1Piece0 = false;
+            delayW2Piece1UntilW1Done = false;
+            w2Piece1Paused = false;
+            w1Piece0Done = false;
+            w1Order = 0;
+            w2Order = 0;
+            timedOut = false;
+        }
+        auto w1 = submitW1AndWaitForPiece1Failure();
+        ASSERT_TRUE(wb.hasFailureState());
+
+        auto w2 = makeUntrackedTx(newBytes);
+        pool.holdWrites(std::chrono::seconds(2));
+        pool.submit(w2);
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            w2Order = w2->submitOrder;
+        }
+        pool.holdWrites(std::chrono::milliseconds(0));
+
+        w2->wait();
+        EXPECT_TRUE(w2->ok.load());
+        EXPECT_FALSE(w2->untrackedStartedBeforeFailure.load(std::memory_order_acquire));
+        // While W1 piece 0 is still active, reads must be rejected immediately.
+        EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
+
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            releaseW1Piece0 = true;
+            hookCv.notify_all();
+        }
+        w1->wait();
+        pool.waitIdle();
+
+        EXPECT_FALSE(timedOut);
+        EXPECT_FALSE(w1->ok.load());
+        EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
+        std::vector<std::byte> dst(static_cast<size_t>(kPageBytes), std::byte{0});
+        EXPECT_FALSE(wb.readPageSync(file.fd(), 0, dst.data(), kPageBytes));
+    }
+
+    // Reset slot cleanly before Scenario C.
+    wb.discardPages(file.fd(), 0, gen);
+
+    // Scenario C: W2 is prepared AFTER W1's first piece fails while W1 piece 0 is still active -> W2 gets a tracked
+    // slot, waits for W1 piece 0 to exit before touching disk, and restores an untorn page.
+    {
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            w1Piece0Paused = false;
+            releaseW1Piece0 = false;
+            delayW2Piece1UntilW1Done = false;
+            w2Piece1Paused = false;
+            w1Piece0Done = false;
+            w1Order = 0;
+            w2Order = 0;
+            timedOut = false;
+        }
+        auto w1 = submitW1AndWaitForPiece1Failure();
+        ASSERT_EQ(wb.stats().failedPages, 1u);
+        EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
+
+        uint64_t fgTracked = 0;
+        std::shared_ptr<DiskWriteBehindInstance> instTracked;
+        auto trackedSlot = wb.prepareWriteSlot(file.fd(), 0, /*requireSlot=*/false, fgTracked, instTracked);
+        ASSERT_NE(trackedSlot, nullptr);
+
+        auto wTracked = std::make_shared<DiskIoTransfer>();
+        wTracked->numBytes = kPageBytes;
+        wTracked->writes.push_back(DiskIoWriteTask{file.fd(), 0, trackedBytes.data(), fgTracked, trackedSlot, 0});
+        pool.submit(wTracked);
+
+        // Give workers a moment; wTracked must remain parked while W1 piece 0 still holds activeFailedUntrackedWriters.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_FALSE(wTracked->completed.load(std::memory_order_acquire));
+
+        {
+            std::lock_guard<std::mutex> lock(hookMu);
+            releaseW1Piece0 = true;
+            hookCv.notify_all();
+        }
+        w1->wait();
+        wTracked->wait();
+        pool.waitIdle();
+
+        EXPECT_FALSE(timedOut);
+        EXPECT_FALSE(w1->ok.load());
+        EXPECT_TRUE(wTracked->ok.load());
+        EXPECT_TRUE(wb.preflightReadSource(file.fd(), 0));
+        std::vector<std::byte> dst(static_cast<size_t>(kPageBytes), std::byte{0});
+        ASSERT_TRUE(wb.readPageSync(file.fd(), 0, dst.data(), kPageBytes));
+        EXPECT_EQ(dst, trackedBytes);
+    }
+}
+
+// Regression for cross-lock atomic visibility between discardPages() (mPageMutex) and purgeRetiredFlushes() (mMutex).
+TEST(DiskIoCoreTest, ConcurrentDiscardPagesAndPurgeRetiredFlushes)
+{
+    constexpr ssize_t kPageBytes = 4096;
+    TempFile file(static_cast<size_t>(kPageBytes * 4));
+    auto const data = makePattern(kPageBytes, 77);
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kPageBytes, &wb);
+    wb.setStateChangeCallback([&pool]() { pool.onPageStateChanged(); });
+    ASSERT_EQ(pool.start(/*numThreads=*/2, /*maxWriters=*/1, /*detach=*/false), 2u);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(kPageBytes * 4));
+    uint64_t const gen = wb.registerFile(file.fd(), inst);
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            wb.discardPages(file.fd(), 0, gen);
+            pool.purgeRetiredFlushes();
+            wb.unregisterFile(file.fd(), gen);
+            wb.unregisterInstance(std::move(inst));
+        });
+    auto const stopPool = FuncGuard(
+        [&]()
+        {
+            pool.delayFlushes(std::chrono::milliseconds(0));
+            pool.stop();
+        });
+
+    pool.delayFlushes(std::chrono::seconds(2));
+
+    for (int round = 0; round < 20; ++round)
+    {
+        for (int p = 0; p < 4; ++p)
+        {
+            uint64_t fg = 0;
+            std::shared_ptr<DiskWriteBehindInstance> resolved;
+            auto slot = wb.prepareWriteSlot(file.fd(), static_cast<ssize_t>(p) * kPageBytes, true, fg, resolved);
+            ASSERT_NE(slot, nullptr);
+            ASSERT_TRUE(wb.tryReserveStaging(resolved, static_cast<size_t>(kPageBytes)));
+            auto t = std::make_shared<DiskIoTransfer>();
+            t->staged = true;
+            t->stagedInstance = resolved;
+            t->writeBehind = &wb;
+            t->unconsumedStagingBytes.store(static_cast<size_t>(kPageBytes), std::memory_order_release);
+            t->numBytes = kPageBytes;
+            t->writes.push_back(
+                DiskIoWriteTask{file.fd(), static_cast<ssize_t>(p) * kPageBytes, data.data(), fg, slot, 0});
+            pool.submit(t);
+            t->wait();
+        }
+        std::thread purger(
+            [&pool]()
+            {
+                for (int k = 0; k < 16; ++k)
+                {
+                    pool.purgeRetiredFlushes();
+                }
+            });
+        wb.discardPages(file.fd(), 0, gen);
+        purger.join();
+        pool.purgeRetiredFlushes();
+        pool.waitIdle();
+        EXPECT_EQ(wb.stagedPageCount(), 0u);
+    }
 }
 
 } // namespace

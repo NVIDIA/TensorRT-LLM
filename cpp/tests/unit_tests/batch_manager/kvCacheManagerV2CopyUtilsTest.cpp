@@ -148,6 +148,13 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriterCapReservesReadWorkers)
     auto const destroyReadStream = FuncGuard([&readStream]() { static_cast<void>(cuStreamDestroy(readStream)); });
 
     waitForDiskIo();
+    TempFile file(static_cast<size_t>(kPageBytes * 5));
+    std::vector<std::byte> seed(static_cast<size_t>(kPageBytes));
+    fillPattern(seed, 1, 101);
+    std::vector<std::byte> writeBuf(static_cast<size_t>(kPageBytes * 4));
+    fillPattern(writeBuf, 4, 202);
+    std::vector<std::byte> readBack(static_cast<size_t>(kPageBytes), std::byte{0});
+
     size_t const previousCap = setDiskIoMaxWriteThreadsForTesting(2);
     auto const cleanup = FuncGuard(
         [this, &readStream, previousCap]()
@@ -159,13 +166,8 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriterCapReservesReadWorkers)
             waitForDiskIo();
         });
 
-    TempFile file(static_cast<size_t>(kPageBytes * 5));
-    std::vector<std::byte> seed(static_cast<size_t>(kPageBytes));
-    fillPattern(seed, 1, 101);
     ASSERT_TRUE(diskWriteAll(file.fd(), 0, seed.data(), kPageBytes));
 
-    std::vector<std::byte> writeBuf(static_cast<size_t>(kPageBytes * 4));
-    fillPattern(writeBuf, 4, 202);
     std::vector<Task<DiskAddress, MemAddress>> writeTasks;
     for (int i = 0; i < 4; ++i)
     {
@@ -185,7 +187,6 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriterCapReservesReadWorkers)
     }
     ASSERT_EQ(diskIoWriteCapStatsForTesting(false).peakWriters, 2u);
 
-    std::vector<std::byte> readBack(static_cast<size_t>(kPageBytes), std::byte{0});
     std::vector<Task<MemAddress, DiskAddress>> readTasks{
         Task<MemAddress, DiskAddress>{reinterpret_cast<MemAddress>(readBack.data()), DiskAddress{file.fd(), 0}}};
     auto const start = std::chrono::steady_clock::now();
@@ -209,20 +210,11 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriteBehindDoubleFailureAndQueuedReadRejec
 
     CUstream readStream = nullptr;
     ASSERT_EQ(cuStreamCreate(&readStream, CU_STREAM_NON_BLOCKING), CUDA_SUCCESS);
-    auto const cleanup = FuncGuard(
-        [this, &readStream]()
-        {
-            delayDiskWriteBehindFlushesForTesting(0.0);
-            setInjectedDiskWriteFailures(0);
-            static_cast<void>(cuStreamSynchronize(mStream));
-            static_cast<void>(cuStreamSynchronize(readStream));
-            waitForDiskIo();
-            setDiskWriteBehindForTesting(0);
-            static_cast<void>(cuStreamDestroy(readStream));
-        });
+    auto const destroyReadStream = FuncGuard([&readStream]() { static_cast<void>(cuStreamDestroy(readStream)); });
 
     waitForDiskIo();
     setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes));
+    auto const resetWriteBehind = FuncGuard([]() { setDiskWriteBehindForTesting(0); });
 
     TempFile file(static_cast<size_t>(kPageBytes * 2));
     auto inst = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes));
@@ -239,9 +231,21 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriteBehindDoubleFailureAndQueuedReadRejec
     std::vector<std::byte> fillerBytes(static_cast<size_t>(kPageBytes));
     std::vector<std::byte> newBytes(static_cast<size_t>(kPageBytes));
     std::vector<std::byte> poisonBytes(static_cast<size_t>(kPageBytes), std::byte{0xCC});
+    std::vector<std::byte> readDst = poisonBytes;
     fillPattern(oldBytes, 1, 301);
     fillPattern(fillerBytes, 1, 302);
     fillPattern(newBytes, 1, 303);
+
+    auto const cleanup = FuncGuard(
+        [this, &readStream]()
+        {
+            delayDiskWriteBehindFlushesForTesting(0.0);
+            setInjectedDiskWriteFailures(0);
+            static_cast<void>(cuStreamSynchronize(mStream));
+            static_cast<void>(cuStreamSynchronize(readStream));
+            waitForDiskIo();
+        });
+
     ASSERT_TRUE(diskWriteAll(file.fd(), 0, oldBytes.data(), kPageBytes));
 
     // Fill the 1-page staging pool with slot 1 while flushes are delayed.
@@ -260,7 +264,6 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriteBehindDoubleFailureAndQueuedReadRejec
                   kPageBytes, mStream),
         CUDA_SUCCESS);
 
-    std::vector<std::byte> readDst = poisonBytes;
     EXPECT_NE(copyDiskToHost({Task<MemAddress, DiskAddress>{
                                  reinterpret_cast<MemAddress>(readDst.data()), DiskAddress{file.fd(), 0}}},
                   kPageBytes, readStream),
@@ -299,17 +302,9 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriteBehindReuseAndZeroQuotaIsolation)
     configureAsyncDiskIo(4);
     ASSERT_TRUE(asyncDiskIoEnabled());
 
-    auto const cleanup = FuncGuard(
-        [this]()
-        {
-            delayDiskWriteBehindFlushesForTesting(0.0);
-            static_cast<void>(cuStreamSynchronize(mStream));
-            waitForDiskIo();
-            setDiskWriteBehindForTesting(0);
-        });
-
     waitForDiskIo();
     setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes));
+    auto const resetWriteBehind = FuncGuard([]() { setDiskWriteBehindForTesting(0); });
 
     TempFile filePos(static_cast<size_t>(kPageBytes));
     TempFile fileZero(static_cast<size_t>(kPageBytes));
@@ -330,6 +325,14 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriteBehindReuseAndZeroQuotaIsolation)
 
     std::vector<std::byte> payload(static_cast<size_t>(kPageBytes));
     fillPattern(payload, 1, 401);
+
+    auto const cleanup = FuncGuard(
+        [this]()
+        {
+            delayDiskWriteBehindFlushesForTesting(0.0);
+            static_cast<void>(cuStreamSynchronize(mStream));
+            waitForDiskIo();
+        });
 
     // Zero-quota instance strictly bypasses staging even when flushes are delayed.
     delayDiskWriteBehindFlushesForTesting(5.0);
