@@ -1435,6 +1435,8 @@ def test_runtime_workspace_normalizes_context_disagg_role(
 
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "")
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    monkeypatch.delenv("TRTLLM_CSA2_COMPUTE_BACKEND", raising=False)
+    monkeypatch.delenv("TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET", raising=False)
     if raw_role is not None:
         monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_role)
     monkeypatch.setattr(backend, "is_sm_100f", lambda: True)
