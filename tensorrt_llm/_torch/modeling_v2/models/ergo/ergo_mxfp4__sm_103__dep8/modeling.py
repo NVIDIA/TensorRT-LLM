@@ -25,9 +25,11 @@ from ..core import (
 from ..core import StagedDecodeTarget as DecodeTarget
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
-
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
+
+
+# KV cache sizing uses the same dispatch as serving so it measures the full route buffers.
+_EXCHANGE_ROWS = 4096
 
 
 class PrefillTarget(StagedPrefillTarget):
@@ -69,21 +71,18 @@ class ContextDecoder(StagedDecoder):
             and (d.hidden, d.inter, d.top_k, d.local_experts, d.num_experts)
             == (8192, 4096, 8, 32, 256)
         )
-        self.comm = prepare_expert_exchange(self, enabled, _MOE_MAX_ROWS // 8)
+        self.comm = prepare_expert_exchange(self, enabled, _EXCHANGE_ROWS)
 
     def _context_exchange_chunks(
-        self, md: AttentionMetadata, rows: int, sizes: list[int] | None
+        self, rows: int, sizes: list[int] | None
     ) -> list[list[int]] | None:
-        # Keep the larger all-gather allocation in the group-wide KV memory estimate.
-        if getattr(md.kv_cache_manager, "is_estimating_kv_cache", False):
-            return None
         # The receiver reserves one slot per source for each row on the busiest rank.
         # Use the gathered path when fewer than five ranks' worth of slots are active.
         counts = sizes if sizes is not None else [rows] * 8
         total, peak = sum(counts), max(counts)
         if min(counts) <= 0 or peak > 8192 or total < max(2 * _MOE_MAX_ROWS, 5 * peak):
             return None
-        width = _MOE_MAX_ROWS // 8
+        width = _EXCHANGE_ROWS
         return [[max(0, min(width, n - start)) for n in counts] for start in range(0, peak, width)]
 
 

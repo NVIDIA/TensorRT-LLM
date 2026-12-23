@@ -104,8 +104,10 @@ their intermediate dimension and every rank holds every token. Under attention D
 holds the full dense block and shared expert. Routed experts normally gather tokens across
 ranks, compute local contributions and return their sums with reduce-scatter.
 
-* The routed experts use MXFP8 activations and squared ReLU. Each call handles up to
-  16384 rows. Small steps can use a dedicated expert plan. Otherwise FlashInfer runs
+* The routed experts use MXFP8 activations and squared ReLU. Gathered batches run in
+  chunks of up to 16,384 rows. DEP8 prefill can dispatch up to 4,096 rows per source
+  rank, reserving 32,768 slots per receiver. KV cache sizing follows the same dispatch
+  rule as serving. Small steps can use a dedicated expert plan. Otherwise FlashInfer runs
   the expert GEMMs without finalization. The op normalizes each route's output before
   summing the routes.
 * A residual join writes the FP32 stream and the pre-norm the next sublayer reads.
@@ -215,8 +217,7 @@ from 4,096 to 8,192. Every rank must have at least one row.
 The total must reach 32,768 rows and at least five times the largest
 local count. Each rank participates even after sending all its rows.
 Experts write their BF16 sums directly into the communication workspace.
-Smaller or more uneven batches use all-gather. KV cache sizing also uses
-all-gather to account for its larger temporary buffers.
+Smaller or more uneven batches use all-gather.
 
 **Generation.** TP8 and DP16 share a transposed attention kernel for
 nine-row verification. It reads E4M3 pages, keeps queries in BF16 and
