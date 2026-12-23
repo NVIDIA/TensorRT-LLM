@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from enum import Enum, IntEnum
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Event, Lock, Thread, current_thread
+from threading import Event, Lock, Thread, current_thread, local
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -966,6 +966,7 @@ class ZmqControlServer:
             bytes, tuple[int, control_pb2.GetIterationStatsResponse, float]
         ] = OrderedDict()
         self._expired_consume_tokens: OrderedDict[bytes, int] = OrderedDict()
+        self._dispatch_client_id = local()
         self._ipc_path: Path | None = None
         self._kv_events: deque[tuple[stats_pb2.KvEvent, bool]] = deque()
         self._kv_event_next_id: dict[int | None, int] = {}
@@ -1073,7 +1074,12 @@ class ZmqControlServer:
                 raise NotImplementedError(f"Unknown ControlService method {method}")
             request_type, _ = _METHOD_TYPES[ControlMethod(method)]
             request = request_type.FromString(payload)
-            reply = self._dispatch(ControlMethod(method), request, client_id=client_id)
+            prev_client_id = getattr(self._dispatch_client_id, "value", b"")
+            self._dispatch_client_id.value = client_id
+            try:
+                reply = self._dispatch(ControlMethod(method), request)
+            finally:
+                self._dispatch_client_id.value = prev_client_id
         except RequestError as exc:
             body = _error(common_pb2.ERROR_CODE_FAILED_PRECONDITION, str(exc))
         except NotImplementedError as exc:
@@ -1091,10 +1097,16 @@ class ZmqControlServer:
         )
 
     def _dispatch(
-        self, method: ControlMethod, request: Message, *, client_id: bytes = b""
+        self, method: ControlMethod, request: Message, *, client_id: bytes | None = None
     ) -> Message:
-        if client_id and method not in (ControlMethod.GET_ITERATION_STATS, ControlMethod.ADMIN):
-            self._touch_replay_client(client_id)
+        active_client_id = (
+            getattr(self._dispatch_client_id, "value", b"") if client_id is None else client_id
+        )
+        if active_client_id and method not in (
+            ControlMethod.GET_ITERATION_STATS,
+            ControlMethod.ADMIN,
+        ):
+            self._touch_replay_client(active_client_id)
         if method == ControlMethod.GET_INFO:
             return self._get_info()
         if method == ControlMethod.HEALTH:
@@ -1104,7 +1116,7 @@ class ZmqControlServer:
         if method == ControlMethod.GET_KV_CAPACITY:
             return self._get_capacity()
         if method == ControlMethod.GET_ITERATION_STATS:
-            return self._get_iteration_stats(request, client_id=client_id)
+            return self._get_iteration_stats(request, client_id=active_client_id)
         if method == ControlMethod.GET_KV_EVENTS:
             return self._get_kv_events(request)
         if method == ControlMethod.GET_TRANSCEIVER_STATE:
