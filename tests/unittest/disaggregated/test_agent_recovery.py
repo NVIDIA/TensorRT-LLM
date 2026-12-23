@@ -320,7 +320,8 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     receiver._registrations = {}
     receiver._rank_info_timeout_s = 10
     receiver._rank_info_auth_key = sender._rank_info_auth_key
-    info = SimpleNamespace(sender_endpoints=["ctx0"])
+    info = SimpleNamespace(instance_name="ctx", sender_endpoints=["ctx0"])
+    sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
 
     def fetch(*args):
         yield from ()
@@ -330,7 +331,8 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     frames = []
     dealer = Mock(endpoint="ctx0")
     dealer.send.side_effect = frames.append
-    monkeypatch.setattr(transfer, "ZMQMessenger", Mock(return_value=dealer))
+    connect = Mock(return_value=dealer)
+    monkeypatch.setattr(transfer, "ZMQMessenger", connect)
 
     def deliver(message):
         sender._register_peer_rank(b"route", message)
@@ -416,14 +418,42 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     receiver._incompatible_peers.clear()
 
     def progress_ack(*args, **kwargs):
-        yield "ctx0", deliver(frames[-1])
+        yield sender.endpoint, deliver(frames[-1])
 
     monkeypatch.setattr(transfer, "receive_ready_replies", progress_ack)
     sender._shared_ucx_progress = False
     with pytest.raises(transfer.PeerIncompatibleError, match="shared UCX progress"):
         receiver._get_sender_info(params)
     sender._shared_ucx_progress = True
-    assert receiver._get_sender_info(params).shared_ucx_progress
+    # A replacement can reuse both the bootstrap address and the writer port.
+    local = sender._registrar.self_rank_info
+    local.instance_name = "replacement"
+    with pytest.raises(transfer.PeerRegistrationError, match="writer identity"):
+        receiver._get_sender_info(params)
+    info = SimpleNamespace(instance_name="replacement", sender_endpoints=["ctx0"])
+    local.instance_rank = 1
+    with pytest.raises(transfer.PeerRegistrationError, match="writer identity"):
+        receiver._get_sender_info(params)
+    local.instance_rank = 0
+    assert receiver._get_sender_info(params) is info
+    assert info.shared_ucx_progress
+
+    receiver._refresh_registrations = {"ctx-info"}
+    old_ack = deliver(frames[-1])
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            transfer, "receive_ready_replies", Mock(return_value=iter([("ctx0", old_ack)]))
+        )
+        with pytest.raises(transfer.PeerRegistrationError, match="writer identity"):
+            receiver._get_sender_info(params)
+        patch.setattr(transfer, "receive_ready_replies", Mock(side_effect=TimeoutError))
+        with pytest.raises(transfer.PeerRegistrationError, match="timed out"):
+            receiver._get_sender_info(params)
+    info = SimpleNamespace(instance_name="replacement", sender_endpoints=["ctx-new"])
+    sender._messenger.endpoint = "ctx-new"
+    assert receiver._get_sender_info(params) is info
+    connect.assert_called_with(mode="DEALER", endpoint="ctx-new")
+    sender._messenger.endpoint = "ctx0"
 
     sender._agent_failed = True
     worker._receiver._kv_binding_version = 2
@@ -479,6 +509,19 @@ def test_refresh_fences_stale_publications_and_queued_writes(worker, task):
     info = publish(2)
     sender._save_peer_req_info.assert_called_once_with(info)
     sender._send_failed_result_to_receiver.assert_not_called()
+
+    # A restart after the ACK must not admit a publication for the previous writer.
+    sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
+    receiver._get_or_connect_dealer = Mock()
+    for writer in (("old", 0), ("ctx", 1), ("ctx", 0)):
+        receiver._request_sender_data("ctx0", info.to_bytes(), token, writer=writer)
+        message = receiver._get_or_connect_dealer.return_value.send.call_args.args[0]
+        sender._respond_with_kv(b"route", message)
+        if writer != ("ctx", 0):
+            sender._send_failed_result_to_receiver.assert_called_once_with(info, include_aux=True)
+            sender._send_failed_result_to_receiver.reset_mock()
+            assert sender._save_peer_req_info.call_count == 1
+    assert sender._save_peer_req_info.call_count == 2
 
     # A write parked before the refresh must also fail at submission.
     with pytest.raises(transfer._TransferNotSubmittedError, match="KV binding changed"):
@@ -1579,6 +1622,16 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     unproven_rx = _make_rx(transfer.AgentResult.FAILED)
     receiver = unproven_rx._receiver
     receiver.send_cancel_to_senders.assert_called_once_with(601, {"ctx"}, nonblocking=True)
+    receiver._registrations = {}
+    receiver._get_or_connect_dealer.return_value.try_send.return_value = True
+    receiver.drain_rank_info_replies()
+    receiver._sleep_tracker._next_service_retry = 0
+    receiver.drain_rank_info_replies()
+    assert receiver.send_cancel_to_senders.call_count == (1 if initial_cancel_queued else 2)
+    if not initial_cancel_queued:
+        receiver.send_cancel_to_senders.assert_called_with(
+            601, {"ctx"}, nonblocking=True, receiver_identity=("gen-original", 3)
+        )
     assert receiver._sleep_tracker.pending[(601, 0)].tokens == {(transfer.WriteMetaType.KV, token)}
     receiver._process_session_quiesced([b"SESSION_QUIESCED", b"1", b"601"])
     assert receiver._sleep_tracker
@@ -1731,7 +1784,7 @@ def test_writer_overflow_blocks_only_kv_release(worker, monkeypatch):
 
 
 def test_only_fresh_replacement_at_original_rank_retires_writer(monkeypatch):
-    from tensorrt_llm._torch.disaggregation.native import kv_sleep, messenger
+    from tensorrt_llm._torch.disaggregation.native import kv_sleep, messenger, registration
 
     tracker = SleepWriterTracker()
     sender = SimpleNamespace(instance_name="old", sender_endpoints=["ctx0", "ctx1"])
@@ -1764,8 +1817,15 @@ def test_only_fresh_replacement_at_original_rank_retires_writer(monkeypatch):
 
     monkeypatch.setattr(messenger, "ZMQMessenger", connect)
     monkeypatch.setattr(messenger, "receive_ready_replies", replies)
+    monkeypatch.setattr(registration, "os", SimpleNamespace(listdir=lambda _: range(5)))
+    monkeypatch.setattr(registration.resource, "getrlimit", lambda _: (84, 84))
+    tracker._check_replacements(receiver, float("inf"))
+    assert not dealers
+    # With 80 free descriptors only one probe fits above the control reserve.
+    monkeypatch.setattr(registration.resource, "getrlimit", lambda _: (85, 85))
     tracker.progress_drain(receiver)
     tracker._probe.join(timeout=2)
+    assert set(dealers) == {"ctx0"}
     assert set(tracker.pending) == {(3, 1)}
     assert not receiver._sender_ep_instance_map
     for dealer in dealers.values():

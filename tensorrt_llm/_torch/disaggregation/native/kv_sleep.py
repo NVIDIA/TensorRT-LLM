@@ -23,10 +23,13 @@ import secrets
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 import zmq
+
+from .registration import kv_probe_capacity
 
 if TYPE_CHECKING:
     from ..transceiver import KvCacheTransceiverV2
@@ -157,6 +160,8 @@ class SleepWriterTracker:
     def __init__(self) -> None:
         self.pending: dict[tuple[int, int], _UnprovenWriter] = {}
         self._overflowed = False
+        self._unsent: OrderedDict[tuple[int, int], set[str]] = OrderedDict()
+        self._next_service_retry = 0.0
         self._changed = threading.Condition()
         self._next_retry = 0.0
         self._probe: threading.Thread | None = None
@@ -174,12 +179,12 @@ class SleepWriterTracker:
                     "Stop outstanding writers and restart decode before releasing KV memory."
                 )
 
-    def track_closed_session(self, session: RxSession) -> bool:
+    def track_closed_session(self, session: RxSession) -> tuple[tuple[int, int], ...]:
         """Keep unproven publications after logical failure, under the session lock."""
         from .transfer import SessionStatus, WriteMetaType
 
         if session.status == SessionStatus.TRANSFERRED or session._uses_legacy_bounce:
-            return False
+            return ()
         pending: dict[tuple[int, int], set[tuple[WriteMetaType, bytes]]] = {}
         for task in session._kv_tasks:
             if not task._legacy_published:
@@ -200,7 +205,7 @@ class SleepWriterTracker:
                         (WriteMetaType.AUX, task._kv_result_report_tokens[rank])
                     )
         if not pending:
-            return False
+            return ()
         rank = session._receiver._registrar.self_rank_info
         self.track(
             pending,
@@ -208,7 +213,7 @@ class SleepWriterTracker:
             session._sender_endpoints,
             session._sleep_sender_info,
         )
-        return True
+        return tuple(pending)
 
     def track(
         self,
@@ -236,6 +241,7 @@ class SleepWriterTracker:
     def quiesced(self, rid: int, rank: int) -> None:
         with self._changed:
             self.pending.pop((rid, rank), None)
+            self._unsent.pop((rid, rank), None)
             if not self.pending:
                 self._changed.notify_all()
 
@@ -261,6 +267,31 @@ class SleepWriterTracker:
             if not record.tokens:
                 self.quiesced(unique_rid, peer_rank)
             return True
+
+    def defer_unsent(self, keys: tuple[tuple[int, int], ...], endpoints: set[str]) -> None:
+        if not endpoints:
+            return
+        with self._changed:
+            for key in keys:
+                record = self.pending.get(key)
+                if record is not None and (missing := record.endpoints & endpoints):
+                    self._unsent[key] = missing
+
+    def retry_unsent(self, receiver: Receiver) -> None:
+        """Retry only backpressured cancels during serving, without filling a dead peer's queue."""
+        if not self._unsent or time.monotonic() < self._next_service_retry:
+            return
+        with self._changed:
+            self._next_service_retry = time.monotonic() + self._WAIT_SECONDS
+            batch = []
+            for _ in range(min(16, len(self._unsent))):
+                key, endpoints = self._unsent.popitem(last=False)
+                batch.append((key, endpoints, self.pending[key].receiver_identity))
+        for key, endpoints, identity in batch:
+            sent = receiver.send_cancel_to_senders(
+                key[0], endpoints, nonblocking=True, receiver_identity=identity
+            )
+            self.defer_unsent((key,), endpoints - sent)
 
     def retry(self, receiver: Receiver, *, force: bool = False) -> None:
         targets: dict[tuple[int, tuple[str, int]], set[str]] = {}
@@ -307,7 +338,10 @@ class SleepWriterTracker:
             # Rotate a bounded batch of fresh sockets even if earlier peers stay silent.
             peers = list(targets)
             start = self._probe_offset % len(peers)
-            peers = (peers[start:] + peers[:start])[:16]
+            capacity = kv_probe_capacity(min(16, len(peers)))
+            if not capacity:
+                return
+            peers = (peers[start:] + peers[:start])[:capacity]
             self._probe_offset = start + len(peers)
         nonce = secrets.token_bytes(32)
         dealers = []
@@ -380,3 +414,12 @@ def writer_proof(key: bytes | None, nonce: bytes, endpoint: str, name: bytes, ra
     """Bind a fresh challenge to the contacted writer, its rank and its instance."""
     payload = b"kv-writer-v1" + nonce + b"\0".join((endpoint.encode(), name, rank))
     return hmac.digest(key, payload, "sha256") if key else hashlib.sha256(payload).digest()
+
+
+def writer_registration_ack(
+    key: bytes | None, challenge: bytes, ack: bytes, endpoint: str, instance: str, rank: int
+) -> bytes:
+    """Bind the registration result to the responding writer and this attempt."""
+    return ack + writer_proof(
+        key, b"register" + challenge + ack, endpoint, instance.encode(), str(rank).encode()
+    )

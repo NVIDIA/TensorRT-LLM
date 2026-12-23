@@ -93,6 +93,18 @@ class PeerBindingRefresh:
         return version
 
 
+def kv_probe_capacity(requested: int) -> int:
+    """Leave the control reserve intact across all groups in a probe batch."""
+    limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if limit == resource.RLIM_INFINITY:
+        return requested
+    try:
+        free = limit - len(os.listdir("/proc/self/fd"))
+    except OSError:
+        return 0
+    return max(0, min(requested, (free - _FD_RESERVE) // _FDS_PER_PEER_RANK))
+
+
 def kv_refresh_fd_error(peer_ranks: int = 0) -> str | None:
     """Check process-wide headroom before a KV remap or connection refresh."""
     limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)

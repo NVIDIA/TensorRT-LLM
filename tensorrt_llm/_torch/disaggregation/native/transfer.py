@@ -89,7 +89,11 @@ from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     validate_context_first_peer,
 )
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
-from tensorrt_llm._torch.disaggregation.native.kv_sleep import SleepWriterTracker, writer_proof
+from tensorrt_llm._torch.disaggregation.native.kv_sleep import (
+    SleepWriterTracker,
+    writer_proof,
+    writer_registration_ack,
+)
 from tensorrt_llm._torch.disaggregation.native.messenger import (
     ZMQMessenger,
     decode_message,
@@ -3415,6 +3419,17 @@ class Sender(SenderBase):
                 and refresh_enabled
             ):
                 ack += PeerBindingRefresh.SHARED_PROGRESS
+            challenge = getattr(ri, "writer_challenge", None)
+            if isinstance(challenge, bytes):
+                local = self._registrar.self_rank_info
+                ack = writer_registration_ack(
+                    self._rank_info_auth_key,
+                    challenge,
+                    ack,
+                    self.endpoint,
+                    local.instance_name,
+                    local.instance_rank,
+                )
             agent_name = ri.instance_name + str(ri.instance_rank)
             logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
             # NIXL serializes descriptor load against submit internally. This lock
@@ -3672,9 +3687,16 @@ class Sender(SenderBase):
             logger.debug(str(error))
             self._send_failed_result_to_receiver(info)
             return
-        if len(message) != 3:
+        if len(message) not in (3, 4):
             raise ValueError("REQUEST_DATA must carry a KV result report token")
         info.kv_result_report_token = _check_kv_result_report_token(message[2])
+        if len(message) == 4:
+            local = self._registrar.self_rank_info
+            if message[3] != msgpack.packb((local.instance_name, local.instance_rank)):
+                self._send_failed_result_to_receiver(
+                    info, include_aux=info.aux_slot is not None and info.slice_id == 0
+                )
+                return
         agent_name = info.instance_name + str(info.instance_rank)
         bindings = getattr(self, "_peer_kv_bindings", None)
         if bindings is not None and not bindings.matches_publication(
@@ -5421,11 +5443,17 @@ class Receiver(ReceiverBase):
                         with disagg_diagnostics.suppress_diagnostic_errors():
                             send_timestamp = disagg_diagnostics.capture_timestamp()
                     try:
-                        self._request_sender_data(
-                            peer_infos.sender_endpoints[rank],
-                            receiver_req_bytes,
-                            task._kv_result_report_tokens[rank],
-                        )
+                        endpoint = peer_infos.sender_endpoints[rank]
+                        token = task._kv_result_report_tokens[rank]
+                        if self._sleep_tracker is None:
+                            self._request_sender_data(endpoint, receiver_req_bytes, token)
+                        else:
+                            self._request_sender_data(
+                                endpoint,
+                                receiver_req_bytes,
+                                token,
+                                writer=(peer_infos.instance_name, rank),
+                            )
                     except (LookupError, _RequestNotSent) as error:
                         # Raised before any send, so this rank was never asked either.
                         session.withdraw_unasked_writers(task, ranks[index:], error)
@@ -5561,6 +5589,8 @@ class Receiver(ReceiverBase):
 
     def drain_rank_info_replies(self) -> None:
         """Progress abandoned registrations on the executor thread, without admission votes."""
+        if self._sleep_tracker is not None:
+            self._sleep_tracker.retry_unsent(self)
         if self._registrations:
             for registration in list(self._registrations.values()):
                 registration.drain()
@@ -5592,13 +5622,24 @@ class Receiver(ReceiverBase):
             self._incompatible_peers[info_endpoint] = (recheck_at, msg)
             return PeerIncompatibleError(msg)
 
-        sender_info = self._sender_ep_instance_map.get(info_endpoint)
+        # A restart can keep the bootstrap address while changing any sender port.
+        # Rediscover on each sleep refresh, including retries after a timeout.
+        sender_info = (
+            None
+            if self._sleep_tracker is not None
+            else self._sender_ep_instance_map.get(info_endpoint)
+        )
         if sender_info is None:
             if self._kv_binding_version and (error := kv_refresh_fd_error(1)):
                 raise PeerRegistrationError(error)
             sender_info = yield from self._fetch_sender_info(
                 info_endpoint, deadline, attempt, _record_incompatible
             )
+        writer_ranks = {}
+        if self._sleep_tracker is not None:
+            writer_ranks = {ep: rank for rank, ep in enumerate(sender_info.sender_endpoints)}
+            if not writer_ranks or len(writer_ranks) != len(sender_info.sender_endpoints):
+                raise PeerRegistrationError("KV sleep requires a distinct endpoint for each writer")
         self._ensure_fabric_export()
         while True:
             # Collect every old reply before resending on fresh connections, so CTX
@@ -5608,8 +5649,12 @@ class Receiver(ReceiverBase):
                 # A missing ACK does not imply that CTX missed the previous descriptor.
                 version = generation[1]
                 local_info = self._registrar.self_rank_info
+                challenge = None
                 if self._sleep_tracker is not None:
-                    local_info = replace(local_info, shared_ucx_progress=True)
+                    challenge = secrets.token_bytes(_RANK_INFO_NONCE_BYTES)
+                    local_info = replace(
+                        local_info, shared_ucx_progress=True, writer_challenge=challenge
+                    )
                 registration = local_info.to_bytes()
             # Other requests may have consumed headroom since sleep was prepared.
             if version and (error := kv_refresh_fd_error(len(sender_info.sender_endpoints))):
@@ -5644,9 +5689,25 @@ class Receiver(ReceiverBase):
                         yield (registration_error if self._local_binding() == generation else None)
                         continue
                     endpoint, reply = response
-                    if self._sleep_tracker is not None and reply == [
-                        expected_ack + PeerBindingRefresh.SHARED_PROGRESS
-                    ]:
+                    if (
+                        challenge is not None
+                        and len(reply) == 1
+                        and reply[0].startswith(expected_ack)
+                    ):
+                        ack = expected_ack + PeerBindingRefresh.SHARED_PROGRESS
+                        if not reply[0].startswith(ack):
+                            ack = expected_ack
+                            shared_progress = False
+                        expected = writer_registration_ack(
+                            self._rank_info_auth_key,
+                            challenge,
+                            ack,
+                            endpoint,
+                            sender_info.instance_name,
+                            writer_ranks[endpoint],
+                        )
+                        if not hmac.compare_digest(reply[0], expected):
+                            registration_error = f"KV writer identity mismatch at '{endpoint}'."
                         continue
                     if reply == [expected_ack]:
                         shared_progress = False
@@ -6091,7 +6152,12 @@ class Receiver(ReceiverBase):
             self._sleep_tracker.retire(unique_rid, peer_rank, WriteMetaType.AUX, message[4])
 
     def _request_sender_data(
-        self, endpoint: str, receiver_info_bytes: bytes, kv_result_report_token: bytes
+        self,
+        endpoint: str,
+        receiver_info_bytes: bytes,
+        kv_result_report_token: bytes,
+        *,
+        writer: tuple[str, int] | None = None,
     ):
         # receiver_info serialized once and reused for every peer rank (block-table msgpack isn't free at fan-out).
         # The report token is per-writer, so it travels as its own frame.
@@ -6101,7 +6167,10 @@ class Receiver(ReceiverBase):
         except Exception as error:
             raise _RequestNotSent(f"no connection to sender endpoint {endpoint!r}") from error
         try:
-            messenger.send([MessageType.REQUEST_DATA, receiver_info_bytes, kv_result_report_token])
+            message = [MessageType.REQUEST_DATA, receiver_info_bytes, kv_result_report_token]
+            if writer is not None:
+                message.append(msgpack.packb(writer))
+            messenger.send(message)
         except zmq.Again as error:
             raise _RequestNotSent(f"KV sender queue full at {endpoint!r}") from error
 
@@ -7170,12 +7239,13 @@ class RxSession(RxSessionBase):
                 tracker = (
                     self._receiver._sleep_tracker if isinstance(self._receiver, Receiver) else None
                 )
-                pending = tracker is not None and tracker.track_closed_session(self)
+                pending = tracker.track_closed_session(self) if tracker is not None else ()
                 self._closed = True
-            if pending and self._sender_endpoints:
-                self._receiver.send_cancel_to_senders(
+            if tracker is not None and pending and self._sender_endpoints:
+                sent = self._receiver.send_cancel_to_senders(
                     self.disagg_request_id, self._sender_endpoints, nonblocking=True
                 )
+                tracker.defer_unsent(pending, self._sender_endpoints - sent)
         if self._aux_buffer is not None and self.aux_slot is not None:
             if getattr(self, "_aux_slot_quarantined", False):
                 # The receive retires without a silent writer's auxiliary result, but
@@ -7348,6 +7418,9 @@ def validate_kv_sleep_progress() -> None:
         raise ValueError("enable_kv_sleep requires the C++ NIXL agent with UCX")
     if _nixl_num_threads() != 0:
         raise ValueError("enable_kv_sleep requires TRTLLM_NIXL_NUM_THREADS=0 on all peers")
+    # NIXL gives environment overrides priority over the agent's engine_config.
+    if os.environ.get("UCX_RCACHE_ENABLE", "n").lower() not in ("n", "no", "off", "0"):
+        raise ValueError("enable_kv_sleep requires UCX_RCACHE_ENABLE unset or disabled")
 
 
 def _create_nixl_agent(
@@ -7382,10 +7455,6 @@ def _create_nixl_agent(
         resolved_num_workers = num_threads + num_workers
     kwargs = {}
     if enable_kv_sleep:
-        # UCX's registration cache can retain exported VMM file descriptors after
-        # deregistration. NIXL gives environment overrides priority over engine_config.
-        if os.environ.get("UCX_RCACHE_ENABLE", "n").lower() not in ("n", "no", "off", "0"):
-            raise ValueError("enable_kv_sleep requires UCX_RCACHE_ENABLE unset or disabled")
         kwargs["engine_config"] = "RCACHE_ENABLE=n"
         kwargs["enable_kv_sleep"] = True
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:

@@ -98,6 +98,7 @@ class RankInfo:
     fabric_export: Optional[bytes] = None
     # Only a sleep-enabled receiver asks each sender rank to confirm shared progress.
     shared_ucx_progress: Optional[bool] = None
+    writer_challenge: Optional[bytes] = None
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -109,6 +110,8 @@ class RankInfo:
         data = asdict(self)
         if self.shared_ucx_progress is None:
             data.pop("shared_ucx_progress")
+        if self.writer_challenge is None:
+            data.pop("writer_challenge")
         if not self.context_first_ownership:
             # Preserve the legacy wire shape for endpoints outside this profile.
             data.pop("context_first_ownership")

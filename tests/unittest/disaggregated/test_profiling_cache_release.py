@@ -393,7 +393,7 @@ def test_sleep_preserves_nixl_progress(
         assert agent.call_args.kwargs["engine_config"] == "RCACHE_ENABLE=n"
         monkeypatch.setenv("UCX_RCACHE_ENABLE", "try")
         with pytest.raises(ValueError, match="UCX_RCACHE_ENABLE"):
-            worker._new_agent()
+            transfer.TransferWorkerConfig(manager, 0, "peer", enable_kv_sleep=True)
     else:
         assert "engine_config" not in agent.call_args.kwargs
 

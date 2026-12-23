@@ -318,7 +318,8 @@ does not require this opt-in or a change to the default eight UCX threads.
 Leave `UCX_RCACHE_ENABLE` unset or set it to `n` on workers that release KV.
 The KV-sleep agent disables its UCX registration cache so exported CUDA file
 descriptors cannot keep the old pools allocated after deregistration. An
-environment setting that enables caching overrides the agent and is rejected.
+environment setting that enables caching overrides the agent. If any rank has
+this setting, all ranks reject startup before creating transfer workers.
 
 Drain both sides before calling `release(["kv_cache"])`. The worker fences
 transfers and keeps its agent, auxiliary registrations and listeners resident.
@@ -333,16 +334,20 @@ publication. If registration overruns its deadline, the worker terminates all
 ranks in the group because native registration cannot be cancelled safely.
 
 Ordinary registration uses the two-frame v6 handshake. After a remap, decode
-requires a versioned refresh acknowledgement from each context rank. It sends
-the new binding version with each destination. Context rejects stale versions
-before submitting a write.
+rediscovers the context endpoints and verifies each writer's instance and rank
+in its versioned refresh acknowledgement. Each destination carries the binding
+version and intended writer identity. Context checks both before submitting a
+write.
 
 PACT physical ownership, the FP4 MLA ownership bridge and exported KV fabric
-mappings cannot be parked. Preparation retries cancellation until the five-second
-drain deadline. A matching terminal result, quiescence acknowledgement or fresh
-reply proving that a different instance now owns the original rank endpoint
-retires a writer. Silence leaves the pools mapped. Decode tracks up to 4,096
-unresolved request and rank pairs. If another pair exceeds that limit, receives
+mappings cannot be parked. While serving, decode retries cancellations it could
+not queue. Preparation retries all unresolved cancellations until the five-second
+drain deadline and limits replacement probes to available file descriptors.
+A matching terminal result, quiescence acknowledgement or fresh reply proving
+that a different instance now owns the original rank endpoint retires a writer.
+Silence leaves the pools mapped. Decode tracks up to 4,096
+unresolved request and rank pairs, including live writers that have yet to
+confirm retirement. If another pair exceeds that limit, receives
 continue but KV release stays disabled because retirement can no longer be
 proven. After overflow or permanent loss of a writer endpoint, stop the old
 writers and restart decode before attempting KV release.

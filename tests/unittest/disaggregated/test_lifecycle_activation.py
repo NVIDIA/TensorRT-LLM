@@ -204,6 +204,20 @@ def test_local_selection_exception_rejects_every_rank_before_worker_creation(
     activation.warning.assert_not_called()
 
 
+def test_kv_sleep_rejects_rank_local_ucx_cache_override(monkeypatch, activation):
+    activation.config.enable_kv_sleep = True
+    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
+    monkeypatch.setenv("UCX_RCACHE_ENABLE", "try")
+    with pytest.raises(ValueError, match="rank 0: .*UCX_RCACHE_ENABLE"):
+        _select(activation)
+    rejected = activation.dist.allgather.call_args.args[0]
+    monkeypatch.setenv("UCX_RCACHE_ENABLE", "n")
+    activation.dist.allgather.side_effect = lambda local: [rejected, local]
+    with pytest.raises(ValueError, match="rank 0: .*UCX_RCACHE_ENABLE"):
+        _select(activation)
+    activation.dist.allgather.assert_called_with((False, False, None))
+
+
 def test_activation_collective_failure_propagates_without_retry(
     monkeypatch: pytest.MonkeyPatch, activation: SimpleNamespace
 ) -> None:
