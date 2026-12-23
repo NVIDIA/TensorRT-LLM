@@ -1608,12 +1608,8 @@
       "path": "moe_expert_parallel_size"
     },
     {
-      "allowed_values": [
-        1,
-        3
-      ],
-      "capture_policy": "literal",
-      "kind": "categorical",
+      "capture_policy": "int",
+      "kind": "value",
       "path": "moe_replica_size"
     },
     {

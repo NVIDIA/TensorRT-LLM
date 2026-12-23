@@ -490,7 +490,8 @@ class BaseLLM:
                     world_size = (
                         int(tensor_parallel_size) *
                         int(kwargs.get("pipeline_parallel_size") or 1) *
-                        int(kwargs.get("context_parallel_size") or 1))
+                        int(kwargs.get("context_parallel_size") or 1) *
+                        int(kwargs.get("moe_replica_size") or 1))
                 except (TypeError, ValueError):
                     world_size = 1
                 kwargs["gpus_per_node"] = max(1, world_size)
@@ -566,6 +567,10 @@ class BaseLLM:
                                      revision=revision,
                                      tokenizer_revision=tokenizer_revision,
                                      **kwargs)
+            if self.args.moe_replica_size != 1:
+                from .._torch.pyexecutor.config_utils import \
+                    validate_moe_replica_layout
+                validate_moe_replica_layout(self.args)
             self.args._enable_routing_load = enable_routing_load
             self.args._openengine_discovery = openengine_discovery
             from tensorrt_llm.executor.checkpoint import (
