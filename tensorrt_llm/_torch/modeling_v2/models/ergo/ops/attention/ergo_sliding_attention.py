@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Sliding-window attention and BF16 KV append for one TP16 verification block."""
+"""Sliding-window attention and BF16 KV append for nine-token verification blocks."""
 
 from __future__ import annotations
 
@@ -22,14 +22,18 @@ if TYPE_CHECKING:
 class SlidingAttention:
     """Prepare the launch at load and bind each manager's BF16 target pools on first use."""
 
-    def __init__(self, device: torch.device, enable_pdl: bool) -> None:
+    def __init__(
+        self, device: torch.device, enable_pdl: bool, *, kv_heads: int = 1, splits: int = 7
+    ) -> None:
         import cutlass
         import cutlass.cute as cute
         from cuda.bindings import driver
 
-        from ...kernels.sliding_attention import HEADS, WINDOW, ErgoSlidingAttentionKernel
+        from ...kernels.sliding_attention import WINDOW, ErgoSlidingAttentionKernel
 
-        self.heads = HEADS
+        kernel = ErgoSlidingAttentionKernel(enable_pdl, kv_heads, splits)
+        self.heads = kernel.heads_per_kv * kv_heads
+        self.kv_heads = kv_heads
         self.window = WINDOW
         self.device = device
         self._bindings: WeakKeyDictionary = WeakKeyDictionary()
@@ -40,7 +44,7 @@ class SlidingAttention:
                 raise RuntimeError("Prepare sliding attention on SM103 before capture")
             ptr, size = cutlass.Int64(0), cutlass.Int32(1)
             self.launch = cute.compile(
-                ErgoSlidingAttentionKernel(enable_pdl),
+                kernel,
                 ptr,
                 size,
                 ptr,
@@ -49,7 +53,9 @@ class SlidingAttention:
                 size,
                 ptr,
                 size,
+                size,
                 ptr,
+                size,
                 driver.CUstream(torch.cuda.current_stream(device).cuda_stream),
             )
 
@@ -67,7 +73,7 @@ class SlidingAttention:
             if not (
                 spec.dtype == DataType.BF16
                 and spec.sliding_window_size in (None, self.window)
-                and spec.num_kv_heads == 1
+                and spec.num_kv_heads == self.kv_heads
                 and spec.head_dim == HEAD_DIM
                 and manager.tokens_per_block == PAGE
                 and manager.get_layer_kv_factor(layer) == 2
@@ -79,7 +85,7 @@ class SlidingAttention:
                 manager.kv_cache_pool_mapping,
                 tables,
                 local,
-                1,
+                self.kv_heads,
                 PAGE,
                 HEAD_DIM,
                 2,
@@ -104,7 +110,9 @@ class SlidingAttention:
             *, q: torch.Tensor, output: torch.Tensor, local_layer_idx: int, **_
         ) -> torch.Tensor:
             pool, index = pools[local_layer_idx]
-            result, _ = ergo_sliding_attention(self, q, pool, tables[index, :1], lengths, output)
+            result, _ = ergo_sliding_attention(
+                self, q, pool, tables[index, : lengths.numel()], lengths, output
+            )
             return result
 
         return attend
@@ -120,6 +128,8 @@ class ErgoSlidingAttention(OpWrapper):
         Cell(why="the append crosses two CTA ranges on one page", spec=dict(length=83)),
         Cell(why="a full window with a split page append", spec=dict(length=548)),
         Cell(why="only the final window has live pages", spec=dict(length=327680)),
+        Cell(why="six splits per KV head on an attention-DP rank", spec=dict(length=548, batch=5)),
+        Cell(why="five splits per KV head with a padded request", spec=dict(length=519, batch=7)),
     )
 
     def __call__(
@@ -134,16 +144,19 @@ class ErgoSlidingAttention(OpWrapper):
         from cuda.bindings import driver
         from cutlass import Int32, Int64
 
+        lengths = lengths.contiguous()
         plan.launch(
             Int64(qkv.data_ptr()),
             Int32(qkv.stride(0)),
             Int64(out.data_ptr()),
             Int32(out.stride(0)),
             Int64(pool.data_ptr()),
-            Int32(pool.size(0) * PAGE),
+            Int32(pool.size(0) * plan.kv_heads * PAGE),
             Int64(table.data_ptr()),
+            Int32(table.stride(0)),
             Int32(table.stride(1)),
             Int64(lengths.data_ptr()),
+            Int32(lengths.numel() * plan.kv_heads),
             driver.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream),
         )
         return out, pool
@@ -161,21 +174,32 @@ class ErgoSlidingAttention(OpWrapper):
             t.device == plan.device for t in (qkv, out, pool, table, lengths)
         )
         assert qkv.dtype == out.dtype == pool.dtype == torch.bfloat16
-        for tensor, heads in ((qkv, plan.heads + 2), (out, plan.heads)):
-            assert tensor.shape == (QUERY_ROWS, heads * HEAD_DIM)
+        b = lengths.numel()
+        assert b == 1 if plan.kv_heads == 1 else 5 <= b <= 7
+        for tensor, heads in ((qkv, plan.heads + 2 * plan.kv_heads), (out, plan.heads)):
+            assert tensor.shape == (b * QUERY_ROWS, heads * HEAD_DIM)
             assert tensor.stride(1) == 1 and tensor.stride(0) >= tensor.size(1)
             assert tensor.data_ptr() % 16 == 0 and tensor.stride(0) % 8 == 0
-        assert pool.ndim == 4 and pool.shape[1:] == (1, PAGE, HEAD_DIM)
+        assert pool.ndim == 4 and pool.shape[1:] == (plan.kv_heads, PAGE, HEAD_DIM)
         assert pool.is_contiguous() and pool.data_ptr() % 128 == 0
-        assert lengths.dtype == table.dtype == torch.int32 and lengths.shape == (1,)
-        assert table.ndim == 3 and table.shape[:2] == (1, 2) and table.stride(2) == 1
-        assert max(pool.size(0) * PAGE, table.stride(1), qkv.stride(0), out.stride(0)) < 2**31
-        length = int(lengths[0])
-        assert 0 <= length <= table.size(2) * PAGE
-        start = max(0, length - plan.window - QUERY_ROWS + 1)
-        live = table[0, :, start // PAGE : (length + PAGE - 1) // PAGE]
-        assert ((live >= 0) & (live < pool.size(0))).all()
-        assert live.unique().numel() == live.numel()
+        assert lengths.dtype == table.dtype == torch.int32 and lengths.shape == (b,)
+        assert table.ndim == 3 and table.shape[:2] == (b, 2) and table.stride(2) == 1
+        assert (
+            max(
+                pool.size(0) * plan.kv_heads * PAGE,
+                table.stride(0),
+                table.stride(1),
+                qkv.stride(0),
+                out.stride(0),
+            )
+            < 2**31
+        )
+        for request, length in enumerate(lengths.tolist()):
+            assert 0 <= length <= table.size(2) * PAGE
+            start = max(0, length - plan.window - QUERY_ROWS + 1)
+            live = table[request, :, start // PAGE : (length + PAGE - 1) // PAGE]
+            assert ((live >= 0) & (live < pool.size(0))).all()
+            assert live.unique().numel() == live.numel()
 
     def reference(
         self,
@@ -187,21 +211,26 @@ class ErgoSlidingAttention(OpWrapper):
         out: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Append to a copy and attend over the exact causal window in FP32."""
-        length = int(lengths[0])
-        first = length - QUERY_ROWS
-        rows = qkv.view(QUERY_ROWS, plan.heads + 2, HEAD_DIM)
         cache = pool.clone()
         result = torch.zeros_like(out)
+        groups = plan.heads // plan.kv_heads
+        rows = qkv.view(-1, plan.heads + 2 * plan.kv_heads, HEAD_DIM)
         with true_fp32_matmul():
-            for row in range(max(0, -first), QUERY_ROWS):
-                pos = first + row
-                pages = table[0, :, pos // PAGE].long()
-                cache[pages, 0, pos % PAGE] = rows[row, plan.heads :]
-                keys = torch.arange(max(0, pos + 1 - plan.window), pos + 1, device=pool.device)
-                blocks = table[0, :, keys // PAGE].long()
-                k, v = cache[blocks, 0, keys % PAGE].float().unbind(0)
-                scores = (rows[row, : plan.heads].float() @ k.T) / math.sqrt(HEAD_DIM)
-                result[row] = (scores.softmax(dim=-1) @ v).flatten()
+            for request, length in enumerate(lengths.tolist()):
+                first = length - QUERY_ROWS
+                for token in range(max(0, -first), QUERY_ROWS):
+                    pos = first + token
+                    row = request * QUERY_ROWS + token
+                    pages = table[request, :, pos // PAGE].long()
+                    cache[pages, :, pos % PAGE] = rows[row, plan.heads :].view(
+                        2, plan.kv_heads, HEAD_DIM
+                    )
+                    keys = torch.arange(max(0, pos + 1 - plan.window), pos + 1, device=pool.device)
+                    blocks = table[request, :, keys // PAGE].long()
+                    k, v = cache[blocks, :, keys % PAGE].float().transpose(1, 2).unbind(0)
+                    q = rows[row, : plan.heads].float().view(plan.kv_heads, groups, HEAD_DIM)
+                    scores = (q @ k.transpose(1, 2)) / math.sqrt(HEAD_DIM)
+                    result[row] = (scores.softmax(dim=-1) @ v).flatten()
         return result, cache
 
 

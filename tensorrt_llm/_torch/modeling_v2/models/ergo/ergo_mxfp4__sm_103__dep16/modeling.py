@@ -26,9 +26,12 @@ from ..core import (
 )
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
+from ..ops.attention.ergo_sliding_attention import SlidingAttention
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
     from ..paged_attention import PagedGlobalAttention
 
@@ -48,6 +51,7 @@ class DecodeTarget(StagedDecodeTarget):
         pages: PagedGlobalAttention | None = None,
     ) -> None:
         super().__init__(core, layers, tp_sum, pages=pages)
+        self._sliding: dict[int, SlidingAttention] = {}
         d = core.dims
         if self._shared_stream is None or not core.attention_dp:
             return
@@ -88,6 +92,35 @@ class DecodeTarget(StagedDecodeTarget):
             self._dp_verify_experts = functools.partial(
                 ergo_mxfp4_experts, decode_plan=plan, dep16_verify=True, exchange=core.comm
             )
+
+        if (
+            enabled
+            and core.window == 512
+            and (d.heads_q, d.heads_kv, core.checkpoint.head_dim) == (64, 8, 128)
+        ):
+            device = core.w["final_norm"].device
+            self._sliding = {
+                s: SlidingAttention(device, self._enable_pdl, kv_heads=8, splits=s) for s in (5, 6)
+            }
+
+    def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
+        global_attention, local = super()._step_attention(md)
+        if (
+            self._sliding
+            and md.is_cuda_graph
+            and not md.num_contexts
+            and not md.is_spec_dec_tree
+            and 5 <= md.num_seqs <= 7
+            and md.num_tokens == md.num_seqs * QUERY_ROWS
+        ):
+            # One cluster per KV head. The smaller batch leaves room for another split.
+            plan = self._sliding[6 if md.num_seqs == 5 else 5]
+            local = plan.bind(
+                md.kv_cache_manager,
+                md.kv_cache_block_offsets,
+                md.kv_lens_cuda_runtime[: md.num_seqs],
+            )
+        return global_attention, local
 
     def _overlap_shared(
         self,
