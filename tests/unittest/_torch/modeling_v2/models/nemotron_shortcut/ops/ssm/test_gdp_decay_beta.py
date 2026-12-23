@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Certify GdpDecayBeta against its plain-Torch reference."""
 
+import math
 from collections.abc import Callable
 
 import pytest
@@ -47,15 +48,24 @@ def test_gdp_decay_beta_cells(cell: Cell, certifying: Callable[..., None]) -> No
 # MV2-EXCEPTION(unit-test): regression test for large negative softplus inputs in FP32.
 def test_gdp_decay_beta_negative_softplus_tail(certifying: Callable[..., None]) -> None:  # noqa: F811
     """Verify softplus keeps precision for large negative inputs without cancellation."""
-    rows, heads, m, clamp = 8, 8, 2, 20.0
-    time = torch.full((rows, heads), -20.0, device="cuda", dtype=torch.bfloat16)
-    beta = torch.zeros((rows, m * heads), device="cuda", dtype=torch.bfloat16)
-    a_log = torch.full((heads,), 12.0, device="cuda", dtype=torch.float32)
-    dt_bias = torch.zeros((heads,), device="cuda", dtype=torch.float32)
-    args = (time, beta, a_log, dt_bias, clamp, m)
-    certifying(gdp_decay_beta)
-    log_decay, g_lin, beta_out = gdp_decay_beta(*args)
-    ref_log, ref_lin, ref_beta = gdp_decay_beta.reference(*args)
-    torch.testing.assert_close(log_decay, ref_log, rtol=1e-4, atol=1e-6)
-    torch.testing.assert_close(g_lin, ref_lin, rtol=1e-4, atol=1e-6)
-    torch.testing.assert_close(beta_out, ref_beta, rtol=0.015625, atol=0.015625)
+    rows, heads, m = 8, 8, 2
+    for a_log_val, clamp in ((12.0, 20.0), (20.0, 5.0)):
+        time = torch.full((rows, heads), -20.0, device="cuda", dtype=torch.bfloat16)
+        beta = torch.zeros((rows, m * heads), device="cuda", dtype=torch.bfloat16)
+        a_log = torch.full((heads,), a_log_val, device="cuda", dtype=torch.float32)
+        dt_bias = torch.zeros((heads,), device="cuda", dtype=torch.float32)
+        args = (time, beta, a_log, dt_bias, clamp, m)
+        certifying(gdp_decay_beta)
+        log_decay, g_lin, beta_out = gdp_decay_beta(*args)
+        ref_log, ref_lin, ref_beta = gdp_decay_beta.reference(*args)
+        expected_log = max(-math.exp(a_log_val) * math.log1p(math.exp(-20.0)), -clamp)
+        expected_lin = math.exp(expected_log)
+        torch.testing.assert_close(
+            log_decay, torch.full_like(log_decay, expected_log), rtol=1e-4, atol=1e-5
+        )
+        torch.testing.assert_close(
+            g_lin, torch.full_like(g_lin, expected_lin), rtol=1e-4, atol=1e-5
+        )
+        torch.testing.assert_close(log_decay, ref_log, rtol=1e-4, atol=1e-6)
+        torch.testing.assert_close(g_lin, ref_lin, rtol=1e-4, atol=1e-6)
+        torch.testing.assert_close(beta_out, ref_beta, rtol=0.015625, atol=0.015625)
