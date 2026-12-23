@@ -119,10 +119,18 @@ class ConsumableWeightsDict:
         """
         with self._lock:
             start = len(prefix) + 1
-            return {
-                key[start:]: self._weights[key]
-                for key in self._keys_with_prefix_locked(prefix)
-            }
+            keys = self._keys_with_prefix_locked(prefix)
+            filtered = {key[start:]: self._weights[key] for key in keys}
+            if len(filtered) < len(keys):
+                # Some keys have the same name after the prefix. For such a
+                # name, the scan keeps the key that the dictionary holds last.
+                # Read the dictionary in its order to get the same result.
+                matched = set(keys)
+                filtered = {
+                    key[start:]: value
+                    for key, value in self._weights.items() if key in matched
+                }
+            return filtered
 
     def _keys_with_prefix_locked(self, prefix: str) -> list[str]:
         """Return the live keys starting with ``prefix``, in sorted order.

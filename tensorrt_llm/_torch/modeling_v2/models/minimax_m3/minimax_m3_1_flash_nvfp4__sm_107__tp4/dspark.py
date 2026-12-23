@@ -72,6 +72,8 @@ from tensorrt_llm._torch.speculative.interface import (
     _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
     _FORCE_ACCEPT_RNG_POOL_SIZE,
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
+    _force_accept_params,
+    _real_draft_rows,
     should_use_separate_draft_kv_cache,
 )
 from tensorrt_llm.logger import logger
@@ -274,11 +276,9 @@ TAIL_FC_GATHER = TAIL_FORK and not m31_disabled("TAIL_FC_GATHER")
 # reads before the join) runs on the fork instead of on the critical path before the verify sampling. Kill switch
 # TRTLLM_M31_DISABLE_TAIL_FORK_REFRESH=1.
 TAIL_FORK_REFRESH = TAIL_FORK and not m31_disabled("TAIL_FORK_REFRESH")
-# TAIL_FORCEVEC: a fractional forced acceptance (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, the benchmark knob) draws
-# the step's forced counts with the one-launch m3_force_vec (the Eagle3 path's op) instead of the in-tree
-# _apply_force_accepted_tokens' ~11 launches: the same counter bump, (counter, slot) hash, pool read, fp32 compare and
-# clamp, written into the accepted counts in place (bitwise). Default ON; kill switch
-# TRTLLM_M31_DISABLE_TAIL_FORCEVEC=1.
+# TAIL_FORCEVEC fuses the fractional draw for all generation rows with one counter update.
+# When a mask is present, a separate select preserves the verifier count for placeholder rows.
+# Enabled by default. Set TRTLLM_M31_DISABLE_TAIL_FORCEVEC=1 to compare with the engine draw.
 TAIL_FORCEVEC = not m31_disabled("TAIL_FORCEVEC")
 # TAIL_LEAN_WORKER: at the draft lengths S10 (lean glue) does not cover (K7), the worker-side half of it only: the
 # cached read-only arange tensors of the drafter inputs and the identity gather of the block outputs before the draft
@@ -1110,7 +1110,7 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
             else False
         )
         logger.info(
-            f"M3.1 DSpark TAIL_FORCEVEC: one-launch forced counts {'on' if warm else 'off'} on rank {rank}"
+            f"M3.1 DSpark TAIL_FORCEVEC: fused fractional draws {'on' if warm else 'off'} on rank {rank}"
         )
 
     def _tf_prebuild_gather(self, draft_model):
@@ -1172,8 +1172,7 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
     def _apply_force_accepted_tokens(
         self, num_accepted_tokens, num_contexts, runtime_draft_len: int, spec_metadata=None
     ):
-        """TAIL_FORCEVEC: the in-tree fractional forced acceptance in one launch (m3_force_vec), else the in-tree
-        lines."""
+        """Use the fused fractional draw when available and preserve masked counts."""
         if TAIL_FORCEVEC and self._tfv_warm and self.force_num_accepted_tokens != 0.0:
             done = self._tfv_draw(
                 num_accepted_tokens, num_contexts, runtime_draft_len, spec_metadata
@@ -1185,18 +1184,14 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
         )
 
     def _tfv_draw(self, num_accepted_tokens, num_contexts, runtime_draft_len: int, spec_metadata):
-        """The draw kernel's call where it reproduces the in-tree draw path (fractional part > 0 and a base count below
-        the maximum: one counter bump, then every generation request's count), else None."""
-        if spec_metadata is not None and (
-            spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
-        ):
-            return None  # the warmup: the in-tree method returns unchanged counts
-        force = self.force_num_accepted_tokens
-        int_part = int(force)
-        frac = force - int_part
-        max_total = runtime_draft_len + 1
-        base_total = min(int_part + 1, max_total)
-        if not (frac > 0.0 and base_total < max_total):
+        """Draw once per generation row and apply only eligible counts."""
+        params = _force_accept_params(
+            self, runtime_draft_len, spec_metadata, num_accepted_tokens.device
+        )
+        if params is None:
+            return None
+        base_total, max_total, frac = params
+        if frac <= 0.0:
             return None
         pool = getattr(self, "_force_accept_rng_pool", None)
         counter = getattr(self, "_force_accept_rng_counter", None)
@@ -1211,10 +1206,13 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
             or num_gens > 64
         ):
             return None
+        gen = num_accepted_tokens[num_contexts:]
+        real = _real_draft_rows(spec_metadata, num_gens)
+        draws = gen if real is None else torch.empty_like(gen)
         m3_force_vec(
             pool,
             counter,
-            num_accepted_tokens[num_contexts:],
+            draws,
             num_gens,
             base_total,
             max_total,
@@ -1224,10 +1222,12 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
             _FORCE_ACCEPT_RNG_POOL_SIZE - 1,
             max(16, 1 << (num_gens - 1).bit_length()),
         )
+        if real is not None:
+            torch.where(real, draws, gen, out=gen)
         if not self._tfv_logged:
             self._tfv_logged = True
             logger.info(
-                f"[M3 dispatch] TAIL_FORCEVEC taken: forced accepted counts in one launch ({num_gens} requests) on "
+                f"[M3 dispatch] TAIL_FORCEVEC taken: fused fractional draws ({num_gens} requests) on "
                 f"rank {getattr(self.mapping, 'tp_rank', None)}"
             )
         return num_accepted_tokens

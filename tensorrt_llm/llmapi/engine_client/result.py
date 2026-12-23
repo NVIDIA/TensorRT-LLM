@@ -6,6 +6,7 @@ import dataclasses
 import json
 import math
 import os
+import threading
 import time
 import traceback
 import weakref
@@ -28,7 +29,8 @@ from ...executor.logprobs import (Logprob, LogProbsResult, SimpleTokenLogprobs,
                                   reduce_prompt_logprobs)
 from ...executor.utils import (EngineDeadError, ErrorResponse, ResponseWrapper,
                                _build_perf_metrics_dict, get_metrics_dict,
-                               has_event_loop, is_llm_response)
+                               has_event_loop, is_llm_response,
+                               is_wrapped_result)
 from ...logger import logger
 from ...metrics import MetricNames, RequestEventTiming
 from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
@@ -36,6 +38,7 @@ from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
 from ...metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
 from ...sampling_params import LogprobParams, SamplingParams
+from ...tokenizer import TransformersTokenizer
 from ..tracer import global_tracer
 from ..utils import AsyncQueue, print_traceback_on_error
 from .postprocessor_hook import (PostProcessorHook, apply_post_processor_hook,
@@ -52,6 +55,7 @@ _REEXPORTS = (
 
 if TYPE_CHECKING:
     from ...executor.request import GenerationRequest, PostprocParams
+    from ...executor.utils import RawResponse
     from .executor import GenerationExecutor
     from .postproc_worker import PostprocWorker
 
@@ -99,6 +103,7 @@ class CompletionOutput:
         logprobs_diff (TokenLogprobs | SimpleTokenLogprobs): Logprobs of newly generated tokens.
         text_diff (str): Newly generated tokens.
         routed_experts (Optional[torch.Tensor]): Per-token pre-EPLB logical top-k MoE expert ids (Router Replay / R3), or None when not requested.
+        postprocess_result (Any): What the post-processor returned for this output when post-processing ran in a postproc worker; None otherwise.
     """
     index: int
     text: str = ""
@@ -199,6 +204,14 @@ class CompletionOutput:
     def logprobs_diff(self) -> TokenLogprobs | SimpleTokenLogprobs:
         return self.logprobs[self._last_logprobs_len:]
 
+    @property
+    def postprocess_result(self) -> Any:
+        """The post-processor's return value stored by a postproc worker.
+
+        None when post-processing did not run in a postproc worker.
+        """
+        return self._postprocess_result
+
 
 def _apply_completion_delta(
     target: CompletionOutput,
@@ -232,6 +245,8 @@ def _apply_completion_delta(
 
 class GenerationResultBase:
     """This holds the core logic of the GenerationResult class."""
+
+    _multimodal_hashes: list[list[int]] | None = None
 
     def __init__(self,
                  id: int,
@@ -359,6 +374,11 @@ class GenerationResultBase:
     def error(self) -> Optional[str]:
         """Return the error message if this result completed with an error."""
         return self._error_msg
+
+    @property
+    def finished(self) -> bool:
+        """Whether the whole request has finished. A read-only view of ``_done``."""
+        return self._done
 
     def _maybe_fill_spec_dec_perf_metrics(
             self, perf_metrics: "tllm.RequestPerfMetrics") -> None:
@@ -691,7 +711,7 @@ class GenerationResultBase:
                       color="red",
                       category="GenerationResultBase")
     def _handle_response(self,
-                         response: Union["PostprocWorker.Output", tllm.Response,
+                         response: Union["PostprocWorker.Output", "RawResponse",
                                          ResponseWrapper, ErrorResponse]):
         """Update outputs, completion state, and handoff metadata from a response.
 
@@ -716,32 +736,47 @@ class GenerationResultBase:
                                                0)
             self.ctx_first_begin = getattr(response, 'ctx_first_begin', -1)
             self.ctx_num_chunks = getattr(response, 'ctx_num_chunks', 0)
+            target_output = self._outputs[0]
             if isinstance(response.res, PostprocWorker.SequenceOutputs):
-                for seq_idx, output in enumerate(response.res.outputs):
-                    if isinstance(output, PostprocWorker.CompletionDelta):
-                        _apply_completion_delta(self._outputs[seq_idx], output)
+                for seq_idx, seq_output in enumerate(response.res.outputs):
+                    if isinstance(seq_output, PostprocWorker.CompletionDelta):
+                        _apply_completion_delta(self._outputs[seq_idx],
+                                                seq_output)
                     else:
-                        self._outputs[seq_idx] = output
+                        self._outputs[seq_idx] = seq_output
+                active_idx = response.res.active_index
+                target_output = (self._outputs[active_idx]
+                                 if 0 <= active_idx < len(self._outputs) else
+                                 self._outputs[0])
             elif isinstance(response.res, PostprocWorker.CompletionDelta):
                 _apply_completion_delta(self._outputs[0], response.res)
+                target_output = self._outputs[0]
             elif isinstance(response.res, CompletionOutput):
-                self._outputs[0] = response.res
+                seq_output = response.res
+                seq_idx = seq_output.index if self.postproc_params is None else 0
+                for idx, sibling in enumerate(self._outputs):
+                    if idx != seq_idx:
+                        sibling._last_token_ids_len = len(sibling.token_ids)
+                        sibling._last_logprobs_len = len(sibling.logprobs)
+                        sibling._last_text_len = len(sibling.text)
+                self._outputs[seq_idx] = seq_output
+                target_output = seq_output
             else:
-                self._outputs[0]._postprocess_result = response.res
+                target_output._postprocess_result = response.res
 
             if getattr(response, 'context_logits', None) is not None:
                 self._context_logits = response.context_logits
 
-            self._outputs[
-                0].request_perf_metrics = response.request_perf_metrics
-            if not self._outputs[0].disaggregated_params:
+            if not isinstance(response.res, PostprocWorker.SequenceOutputs):
+                target_output.request_perf_metrics = response.request_perf_metrics
+            if not target_output.disaggregated_params:
                 disaggregated_params = response.disaggregated_params
 
                 # Generation only response has no disaggregated_params attached
                 if not disaggregated_params:
                     disaggregated_params = self.disaggregated_params
 
-                self._outputs[0].disaggregated_params = disaggregated_params
+                target_output.disaggregated_params = disaggregated_params
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
@@ -771,7 +806,7 @@ class GenerationResultBase:
                         self._outputs[0].token_ids = [
                             -1
                         ] * response.num_generated_tokens  # placeholder for tracing token_ids.length
-                self.do_tracing(self._outputs[0], req_perf_metrics_dict)
+                self.do_tracing(target_output, req_perf_metrics_dict)
 
             if response.abort_sent:
                 self._aborted = True
@@ -788,7 +823,7 @@ class GenerationResultBase:
                 return  # Never fall through to response.result
 
             response_result = response.result
-            if hasattr(response_result, "_result") and isinstance(
+            if is_wrapped_result(response_result) and isinstance(
                     response_result._result, bytes):
                 response_result.deserialize()
 
@@ -823,7 +858,9 @@ class GenerationResultBase:
                     self._disaggregated_params or DisaggregatedParams(),
                     ctx_usage=ctx_usage,
                 )
-            if context_phase_params is not None:
+            if isinstance(context_phase_params, DisaggregatedParams):
+                self._disaggregated_params = context_phase_params
+            elif context_phase_params is not None:
                 existing_disagg_params = self.disaggregated_params
                 remote_tail_start = getattr(response_result,
                                             "remote_tail_start", None)
@@ -885,7 +922,8 @@ class GenerationResultBase:
             # For context_only responses, carry the first gen token's
             # logprobs and generation logits so the generation_only side
             # can prepend them.
-            if (context_phase_params is not None
+            if (context_phase_params is not None and
+                    not isinstance(context_phase_params, DisaggregatedParams)
                     and self._disaggregated_params is not None
                     and self._disaggregated_params.remote_tail_start is None):
                 first_gen_lp = getattr(response_result, "first_gen_log_probs",
@@ -934,7 +972,8 @@ class GenerationResultBase:
                 self._disaggregated_params.mrope_position_ids_handle = (
                     response_result.mrope_position_ids_handle)
                 self._disaggregated_params.mrope_position_deltas_handle = (
-                    response_result.mrope_position_deltas_handle)
+                    getattr(response_result, "mrope_position_deltas_handle",
+                            None))
 
             # Processing background errors here ASAF during generation.
             if self._background_error_handler and (
@@ -1231,7 +1270,10 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
             return
         self.abort()
 
-    def _handle_response(self, response: "GenerationExecutor.Response"):
+    def _handle_response(
+        self, response: Union["PostprocWorker.Output", "RawResponse",
+                              ResponseWrapper, ErrorResponse]
+    ) -> None:
         raw_response = (response._response if isinstance(
             response, ResponseWrapper) else response)
         try:
@@ -1280,6 +1322,28 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                 hasattr(self.tokenizer, 'decode_incrementally')
                 and self._streaming and not self.sampling_params.use_beam_search
                 and not self._logprobs_reported_cumulatively)
+            hold_trailing_ws = self.__dict__.get('_hold_trailing_whitespace')
+            if hold_trailing_ws is None:
+                # Hold whitespace-only tokens when an excluded stop string starts
+                # with whitespace, so streaming deltas do not leak its prefix.
+                stop_opt = self.sampling_params.stop
+                stops = ([stop_opt] if isinstance(stop_opt, str) else
+                         (stop_opt or ()))
+                tok_cls = type(self.tokenizer)
+                hold_trailing_ws = (
+                    can_decode_incrementally
+                    and not self.sampling_params.include_stop_str_in_output
+                    and any(
+                        isinstance(s, str) and bool(s) and s[0].isspace()
+                        for s in stops)
+                    and getattr(tok_cls, 'decode_incrementally', None)
+                    is TransformersTokenizer.decode_incrementally
+                    and getattr(tok_cls, 'trtllm_decode_incrementally', None)
+                    is TransformersTokenizer.trtllm_decode_incrementally)
+                self.__dict__['_hold_trailing_whitespace'] = hold_trailing_ws
+            incremental_kwargs = ({
+                **kwargs, 'hold_trailing_whitespace': True
+            } if hold_trailing_ws else kwargs)
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search
@@ -1301,7 +1365,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                 flush=True,
                                 stream_interval=self.sampling_params.
                                 _stream_interval,
-                                **kwargs))
+                                **incremental_kwargs))
                     continue
                 # A stop word matched by token id is trimmed from token_ids in
                 # _handle_sequence. If some of its ids came in earlier streamed
@@ -1331,7 +1395,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         flush=(self._done
                                or beam_output.finish_reason is not None),
                         stream_interval=self.sampling_params._stream_interval,
-                        **kwargs)
+                        **incremental_kwargs)
                     beam_output._text_append_only = True
                 else:
                     beam_output.text = self.tokenizer.decode(
@@ -1432,6 +1496,8 @@ class GenerationResult(GenerationResultBase):
         executor (GenerationExecutor, optional): The executor that created this result. Defaults to None.
     """
 
+    _cached_prompt_logprobs: TokenLogprobs | SimpleTokenLogprobs | None
+
     def __init__(
         self,
         generation_request: "GenerationRequest",
@@ -1456,6 +1522,7 @@ class GenerationResult(GenerationResultBase):
         # for aborting the request
         self._executor: Optional[weakref.ReferenceType[
             "GenerationExecutor"]] = weakref.ref(executor) if executor else None
+        self._postproc_terminal_published: Optional[threading.Event] = None
 
         mm_input = getattr(
             getattr(generation_request, "multimodal_params", None),
@@ -1487,10 +1554,6 @@ class GenerationResult(GenerationResultBase):
         assert self._executor is not None, "The executor is not set for this result."
         self._executor().abort_request(self.request_id)
         super().abort()
-
-    @property
-    def finished(self) -> bool:
-        return self._done
 
     def clear_logprob_params(self) -> None:
         # Remove temporary attribute used in executor

@@ -76,11 +76,11 @@ def test_scope_files_cover_the_serve_tree_and_the_cli() -> None:
         path.relative_to(REPO_ROOT).as_posix() for path in scope_files(REPO_ROOT, visual_gen=True)
     }
     assert visual_gen_relative == {
-        "tensorrt_llm/serve/openai_video_routes.py",
-        "tensorrt_llm/serve/visual_gen_utils.py",
-        "tensorrt_llm/serve/visual_gen_metrics.py",
-        "tensorrt_llm/serve/_visual_gen_errors.py",
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in (REPO_ROOT / "tensorrt_llm/serve/api/visual_gen").rglob("*.py")
     }
+    assert "tensorrt_llm/serve/api/visual_gen/media.py" in visual_gen_relative
+    assert "tensorrt_llm/serve/api/visual_gen/utils.py" in visual_gen_relative
     assert visual_gen_relative <= relative
 
 
@@ -738,6 +738,7 @@ EXPECTED = {
     "TRTLLM_MM_EMBEDS_MAX_BYTES": RAW,
     "TRTLLM_PROMPT_EMBEDS_MAX_BYTES": RAW,
     "TLLM_TORCH_PROFILER_DIR": RAW,
+    "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE": RAW,
     # Launcher-internal variables.
     "TRTLLM_DISAGG_CONFIG_FILE": REQUIRED,
     "TRTLLM_DISAGG_COORDINATOR_URL": REQUIRED,
@@ -749,7 +750,9 @@ EXPECTED = {
     "TRTLLM_DISAGG_WORKER_PROCESS_ID": RAW_ZERO_DEFAULT,
     "TLLM_DISAGG_INSTANCE_IDX": RAW,
     "TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT": RAW,
+    "TLLM_DISAGG_COLOCATED_INSTANCES": RAW,
     "TLLM_EXECUTOR_ATTACH_INFO": PRESENT,
+    "TLLM_REMOTE_FRONTEND_ATTACHED": PRESENT,
     "TLLM_EXECUTOR_FRONTEND_ID": REQUIRED_INT,
     "TLLM_FRONTEND_READY_FD": RAW,
     "TLLM_FRONTEND_AFFINITY_FD": RAW,

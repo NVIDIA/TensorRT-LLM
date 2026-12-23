@@ -458,7 +458,7 @@ class _StreamedGeneration:
             frames = self._steps.pop(0)
             return SimpleNamespace(
                 finished=not self._steps,
-                outputs=[SimpleNamespace(_postprocess_result=frames)],
+                outputs=[SimpleNamespace(postprocess_result=frames)],
             )
         if self._then is not None:
             raise self._then
@@ -494,7 +494,6 @@ def _streaming_chat_server(monkeypatch, generation):
     server.tool_parser = None
     server.tool_call_id_type = "random"
     server.multimodal_server_config = None
-    server._is_visual_gen = False
     server._adjusted_steady_clock = SimpleNamespace(now=time.monotonic)
     server.generator = SimpleNamespace(
         args=SimpleNamespace(

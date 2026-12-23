@@ -56,7 +56,7 @@ def _fused_kernel(
     T: cutlass.Constexpr,
     H: cutlass.Constexpr,
     HV: cutlass.Constexpr,
-    HMAX: cutlass.Constexpr,  # history window W = CAPACITY - T
+    HMAX: cutlass.Constexpr,  # accepted-history window, independent of active T
     QKVZ: cutlass.Constexpr,  # raw_x row stride
     RXBS: cutlass.Constexpr,  # raw_x batch stride
     BW: cutlass.Constexpr,  # b row stride
@@ -668,6 +668,7 @@ def gdn_mtp_replay(
     output: torch.Tensor,
     candidate_x: torch.Tensor,
     replay_indices: torch.Tensor | None = None,
+    history_window: int | None = None,
 ) -> None:
     """Fuse Conv4 and one BF16 GDN replay step.
 
@@ -678,7 +679,9 @@ def gdn_mtp_replay(
     history and its length by ``replay_indices`` (default: ``state_indices``).
     History slots may be strided, e.g. views of KV-cache pool pages.
     Neither persistent checkpoint is changed here; ``candidate_x`` retains the
-    compact raw candidates needed by the all-layer commit.
+    compact raw candidates needed by the all-layer commit. ``history_window``
+    separates the accepted-history window from storage reserved for the maximum
+    step width when the active width changes between batches.
     """
     if replay_indices is None:
         replay_indices = state_indices
@@ -687,7 +690,7 @@ def gdn_mtp_replay(
     R = history_u.shape[0]
     H = history_k.shape[2]
     CAP = history_u.shape[1]
-    HMAX = CAP - T
+    HMAX = CAP - T if history_window is None else history_window
 
     if B == 0:
         return
@@ -697,6 +700,8 @@ def gdn_mtp_replay(
         raise ValueError("GDN MTP replay requires 1 <= tokens_per_step <= 8")
     if HMAX != 16:
         raise ValueError("GDN MTP replay requires a history window of 16")
+    if CAP < HMAX + T:
+        raise ValueError("GDN MTP replay history capacity is smaller than window + active width")
     if H <= 0 or HV <= 0 or HV % H != 0:
         raise ValueError("value_heads must be divisible by key_heads")
     if C != (2 * H + HV) * KDIM:

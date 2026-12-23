@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 
 import torch
 import triton
@@ -1251,7 +1251,7 @@ class DeepseekV4WeightLoader:
                                 .view(*attn_module.v_b_proj_dequant.shape)
                                 .to(attn_module.v_b_proj_dequant.dtype)
                             )
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
                     parent_prefix = ".".join(names[:-1])
@@ -1453,7 +1453,7 @@ class DeepseekV4WeightLoader:
                         module.weight.data[0 : fused_a.shape[0]].copy_(fused_a)
                         module._weights_transformed = False
                         module._output_slice_cache = None
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         if (
                             not allow_partial_loading
                             or kv_a_w_key in weights
@@ -1477,7 +1477,7 @@ class DeepseekV4WeightLoader:
                     module.load_weights(
                         weights=module_weights, allow_partial_loading=allow_partial_loading
                     )
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         for src_name, src_weights in zip(params_map[names[-1]], module_weights):
                             if src_weights:
                                 weights.mark_consumed(".".join(names[:-1] + [src_name]))
@@ -2120,12 +2120,19 @@ def full_tp_shared_expert_forward(
     swiglu_limit: Optional[float],
     *,
     use_sm103_fast_fc1: bool = False,
+    use_sm103_fast_fc2: bool = False,
 ) -> torch.Tensor:
-    """One rank's piece of the shared expert: its unscaled share of the TP all-reduce's sum."""
-    from ..flashinfer_utils import get_env_enable_pdl
+    """Compute one rank's unscaled contribution to the shared expert TP sum.
+
+    Args:
+        x: BF16 token rows.
+        weights: Local gate/up and down weights with their linear scales.
+        swiglu_limit: Optional SwiGLU clamp.
+        use_sm103_fast_fc1: Enable the SM103 gate/up producer for up to eight rows.
+        use_sm103_fast_fc2: Tune both projections together during warmup and reuse the selected tactic.
+    """
     from ..modules.low_m_gemm import mxfp8_lowm_linear, swiglu_out_supported
     from ..modules.swiglu import swiglu
-    from ..moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
 
     w13, s13, w2, s2 = weights
     sm107_fusion = (
@@ -2139,35 +2146,17 @@ def full_tp_shared_expert_forward(
         x.shape[0], x.shape[1], w13, swiglu_limit
     ):
         if (
-            use_sm103_fast_fc1
+            (use_sm103_fast_fc1 or use_sm103_fast_fc2)
             and 1 <= x.shape[0] <= 8
-            and x.shape[1] == 5120
-            and w13.shape[0] % 16 == 0
             and swiglu_limit is not None
-            and swiglu_limit < float("inf")
-            and sm103_lowm_moe_supported(x.device)
-            and x.dtype == torch.bfloat16
-            and x.is_contiguous()
-            and x.data_ptr() % 16 == 0
-            and w13.dtype == torch.float8_e4m3fn
-            and w13.is_contiguous()
-            and w13.data_ptr() % 16 == 0
-            and s13.dtype == torch.uint8
-            and s13.is_contiguous()
-            and s13.shape == (w13.shape[0], 160)
         ):
-            hidden = torch.empty(
-                (x.shape[0], w13.shape[0] // 2), dtype=torch.bfloat16, device=x.device
+            from ..moe.kernels.blackwell.sm103_shared_expert import run_sm103_shared_expert
+
+            result = run_sm103_shared_expert(
+                x, weights, swiglu_limit, native_fc1=use_sm103_fast_fc1, tune_fc2=use_sm103_fast_fc2
             )
-            torch.ops.trtllm.sm103_fast_shared_fc1_swiglu(
-                x,
-                w13.view(torch.uint8),
-                s13,
-                float(swiglu_limit),
-                hidden,
-                enable_pdl=bool(get_env_enable_pdl()),
-            )
-            return mxfp8_lowm_linear(hidden, w2, s2, mma_options=mma_options)
+            if result is not None:
+                return result
         # Dependents wait before reading hidden; SM107 lets their weight loads start earlier.
         hidden = mxfp8_lowm_linear(
             x,
@@ -2335,9 +2324,12 @@ class DeepseekV4MoE(nn.Module):
         # their weights once built; the shard's tp_size // shared_tp_size replicas take one each.
         from ..moe.fused_moe.impl_contract import MoEDecodeOptions
 
-        self._sm103_fast_shared_fc1 = MoEDecodeOptions.of(
-            model_config.extra_attrs
-        ).sm103_fast_shared_fc1
+        decode_options = MoEDecodeOptions.of(model_config.extra_attrs)
+        self._sm103_fast_shared_fc1 = decode_options.sm103_fast_shared_fc1
+        self._sm103_fast_shared_fc2 = (
+            decode_options.sm103_fast_shared_fc2
+            and not self._keep_stock_shared_fc2(model_config, experts_quant_config.quant_algo)
+        )
         self._full_tp_shared_piece = None
         self._full_tp_shared_weights = None
         if self.shared_output_scale is not None:
@@ -2461,6 +2453,21 @@ class DeepseekV4MoE(nn.Module):
                 shared_output_scale = shared_tp_size / self.mapping.tp_size
 
         return shared_tp_size, shared_output_scale
+
+    @staticmethod
+    def _keep_stock_shared_fc2(model_config: ModelConfig, routed_quant: QuantAlgo | None) -> bool:
+        # On GB300, the TP4/EP4 DSpark-5 graph with NVFP4 routed experts took longer
+        # with pair tuning. Preserve the stock FC2 for that configuration only.
+        mapping = model_config.mapping
+        spec = model_config.spec_config
+        return (
+            routed_quant == QuantAlgo.NVFP4
+            and mapping.tp_size == mapping.moe_ep_size == 4
+            and not mapping.enable_attention_dp
+            and spec is not None
+            and spec.spec_dec_mode.is_dspark()
+            and spec.max_draft_len == 5
+        )
 
     @staticmethod
     def _eager_overlap_eligible(experts: MoE | VanillaMoE) -> bool:
@@ -2677,12 +2684,13 @@ class DeepseekV4MoE(nn.Module):
         do_finalize: Optional[bool] = True,
         image_mask: Optional[torch.Tensor] = None,
         unrouted_rows: Optional[torch.Tensor] = None,
-        defer_moe_fold: bool = False,
+        defer_moe_fold: bool | Literal["engram_fp4"] = False,
     ) -> Any:
         """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip.
         ``defer_moe_fold`` lets a downstream split mHC boundary fold either an unreduced BF16
         MegaMoE combine plane (:class:`MoeCombinePlane`) or ``shared + routed``
-        (:class:`MoeSharedAdd`) directly into its post-update launch."""
+        (:class:`MoeSharedAdd`) directly into its post-update launch. The Engram consumer
+        can also fold existing E2M1 rows with BF16 maxima."""
         if not do_finalize:
             assert not self.use_dp
 
@@ -2696,13 +2704,22 @@ class DeepseekV4MoE(nn.Module):
         max_chunk_tokens = (
             max(all_rank_num_tokens) if all_rank_num_tokens else int(hidden_states.shape[0])
         )
+        packed_engram = defer_moe_fold == "engram_fp4"
+        if packed_engram:
+            fold_eligible = (
+                fold_eligible
+                and self.shared_experts is not None
+                and self.top_k == 6
+                and hasattr(backend, "supports_engram_fp4_fold")
+                and backend.supports_engram_fp4_fold(max_chunk_tokens)
+            )
         defer_backend = (
             backend
             if (
                 fold_eligible
                 and backend is not None
                 and hasattr(backend, "supports_deferred_bf16_topk_reduce")
-                and backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens)
+                and (packed_engram or backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens))
             )
             else None
         )
@@ -2777,6 +2794,7 @@ class DeepseekV4MoE(nn.Module):
                     weights,
                     self.shared_experts.swiglu_limit,
                     use_sm103_fast_fc1=self._sm103_fast_shared_fc1,
+                    use_sm103_fast_fc2=self._sm103_fast_shared_fc2,
                 )
             # The FP8 projection would quantize these same bytes itself.
             shared_output = self.shared_experts(
@@ -2828,9 +2846,12 @@ class DeepseekV4MoE(nn.Module):
                 from ..modules.mhc.mhc_lowm import MoeCombinePlane
 
                 u = unreduced_plane[0]
+                if (u.fp4_scales is not None) != packed_engram:
+                    raise RuntimeError("MegaMoE returned a different combine format than requested")
                 return MoeCombinePlane(
                     shared=shared_output,
                     combine_plane=u.combine_plane,
+                    fp4_scales=u.fp4_scales,
                     topk_idx=u.topk_idx,
                     num_experts=u.num_experts,
                     topk_score=u.topk_score,
@@ -3408,11 +3429,12 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         skip_allreduce: bool = False,
         trigger_allreduce_at_end: bool = True,
         unfinalized: bool = False,
-        defer_moe_fold: bool = False,
+        defer_moe_fold: bool | Literal["engram_fp4"] = False,
     ) -> Any:
         """``skip_allreduce`` / ``unfinalized``: the next mHC boundary all-reduces the partial
         output, or also combines the un-finalized expert rows, itself. ``defer_moe_fold`` lets
-        the next split mHC boundary fold an unreduced BF16 combine plane or ``shared + routed``."""
+        the next split mHC boundary fold an unreduced BF16 combine plane or ``shared + routed``.
+        Only ``"engram_fp4"`` accepts packed E2M1 rows with BF16 block maxima."""
         if hidden_states_normalized and self.fusion_config.PRE_MOE_FUSION:
             raise ValueError("Pre-normalized MoE input cannot use pre-MoE allreduce fusion")
         # A normalized input may also come quantized for the routed experts.
@@ -3440,7 +3462,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
                 image_mask=image_mask,
                 unrouted_rows=unrouted_rows,
                 **(
-                    {"defer_moe_fold": True}
+                    {"defer_moe_fold": defer_moe_fold}
                     if defer_moe_fold and not self.fusion_config.POST_MOE_FUSION
                     else {}
                 ),
@@ -3742,12 +3764,17 @@ class DeepseekV4Model(DecoderModel):
                 norm_eps=config.rms_norm_eps,
                 dtype=config.torch_dtype,
             )
-            self.engram_hash_provider = EngramHashProvider(engram_config)
+            self.engram_hash_provider = EngramHashProvider.for_model(
+                engram_config,
+                attention_dp=model_config.mapping.enable_attention_dp,
+                max_num_tokens=model_config.max_num_tokens or 0,
+                max_seq_len=model_config.max_seq_len,
+            )
             self.engram_layer_ids = engram_config.layer_ids
             # Store engram config and per-layer vocab sizes on the pretrained config so
             # DeepseekV4DecoderLayer can read them directly from model_config without extra params.
-            config.engram_config = engram_config
-            config.engram_vocab_sizes_by_layer = {
+            setattr(config, "engram_config", engram_config)
+            engram_vocab_sizes_by_layer = {
                 layer_id: [
                     x
                     for y in self.engram_hash_provider.vocab_size_across_layers[layer_id]
@@ -3755,6 +3782,7 @@ class DeepseekV4Model(DecoderModel):
                 ]
                 for layer_id in engram_config.layer_ids
             }
+            setattr(config, "engram_vocab_sizes_by_layer", engram_vocab_sizes_by_layer)
 
         self.layers = nn.ModuleList(
             [
@@ -4181,6 +4209,20 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     logits_processor_cls = DeepseekV4LogitsProcessor
     weight_loader_cls = DeepseekV4WeightLoader
 
+    supports_prompt_embeds = True
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Engram configs stay refused until they are validated with embedding rows."""
+        if self.model.use_engram:
+            return "Engram has not been validated with prompt_embeds"
+        return None
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Hash routing reads ids; embedding rows route on their placeholder id."""
+        return {"orig_input_ids": input_ids}
+
     @classmethod
     def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:
         """Validated with the DSpark draft embedded in the target checkpoint."""
@@ -4228,6 +4270,14 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
         fully-'auto' path to that combination.
         """
         return "PYTHON"
+
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the flattened mHC hidden width passed to MTP."""
+        hidden_size = getattr(pretrained_config, "hidden_size", None)
+        if hidden_size is None:
+            return None
+        return hidden_size * getattr(pretrained_config, "hc_mult", 1)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         model_config = _normalize_deepseek_v4_nvfp4_mixed_precision_config(model_config)
@@ -4286,11 +4336,12 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
             model_config.spec_config is not None
             and model_config.spec_config.spec_dec_mode.is_mtp_one_model()
         ):
-            self.model_nextn = model_config.spec_config.num_nextn_predict_layers
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            self.model_nextn = mtp_config.num_nextn_predict_layers
             ckpt_nextn = self.config.num_nextn_predict_layers
             self.num_hidden_layers = self.config.num_hidden_layers
             assert ckpt_nextn > 0, "There is not MTP modules in the checkpoint."
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers
@@ -4455,7 +4506,7 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
-        # The MTP and draft layers share the target's MegaMoE launch workspaces. A DSpark draft
+        # MegaMoE shares workspaces only for matching layouts and combine formats. A DSpark draft
         # decided for its stages at its own load, which comes first; the target follows it.
         draft = getattr(self, "draft_model", None)
         draft_layers = getattr(draft, "mtp_layers", None) or []

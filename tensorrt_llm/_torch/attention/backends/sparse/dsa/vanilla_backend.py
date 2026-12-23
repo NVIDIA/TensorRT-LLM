@@ -34,8 +34,7 @@ Shapes and coordinates use this notation throughout:
 
 import math
 import os
-from dataclasses import replace
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn as nn
@@ -69,7 +68,11 @@ from .indexer import (
     _select_indexer_compress_ratio,
 )
 from .metadata import DSAtrtllmAttentionMetadata
-from .params import DSAParams
+from .params import DSABackendForwardArgs, DSAParams
+
+if TYPE_CHECKING:
+    from .backend import _PageIndexProvider
+    from .cache_manager import DSACacheManager, DSACacheManagerV2
 
 
 class DSAVanillaEmbedding(RotaryEmbedding):
@@ -963,7 +966,7 @@ class DSAVanillaIndexer(nn.Module):
         # for the write-side slot mappings: head width and K dtype from the
         # cache manager, block size and scale granularity from the metadata.
         # Reading them from anywhere else lets the two drift apart silently.
-        manager = metadata.kv_cache_manager
+        manager: "DSACacheManager | DSACacheManagerV2" = metadata.kv_cache_manager
         head_dim = manager.index_head_dim
         data_bytes_per_token = head_dim // 2 if getattr(manager, "use_fp4", False) else head_dim
         cache = manager.get_indexer_k_cache_buffers(self.layer_idx)
@@ -1311,13 +1314,22 @@ class DSAVanillaIndexer(nn.Module):
         """
         if metadata.kv_cache_manager is None or getattr(metadata, "slot_mapping_fp8", None) is None:
             return
-        cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+        manager: "DSACacheManager | DSACacheManagerV2" = metadata.kv_cache_manager
+        cache = manager.get_indexer_k_cache_buffers(self.layer_idx)
         flat = cache.reshape(-1)
         num_tokens = k_fp8.shape[0]
 
         data_idx = metadata.slot_mapping_fp8[:num_tokens].to(flat.device)
         data_bytes_per_token = self.head_dim // 2 if self.use_fp4 else self.head_dim
-        flat[_byte_rows(data_idx, data_bytes_per_token)] = k_fp8.view(torch.uint8)
+        k_bytes = k_fp8.view(torch.uint8)
+        if bool((data_idx < 0).any()):
+            valid_data = torch.nonzero(data_idx >= 0, as_tuple=False).squeeze(-1)
+            if valid_data.numel() > 0:
+                flat[_byte_rows(data_idx.index_select(0, valid_data), data_bytes_per_token)] = (
+                    k_bytes.index_select(0, valid_data)
+                )
+        else:
+            flat[_byte_rows(data_idx, data_bytes_per_token)] = k_bytes
 
         scale_idx = metadata.slot_mapping_scale[:num_tokens].to(flat.device)
         if self.use_fp4:
@@ -1329,7 +1341,14 @@ class DSAVanillaIndexer(nn.Module):
             scale_bytes = k_scale.contiguous().view(torch.uint8).view(num_tokens, 4)
         else:
             scale_bytes = k_scale.float().contiguous().view(torch.uint8).view(num_tokens, 4)
-        flat[_byte_rows(scale_idx, 4)] = scale_bytes
+        if bool((scale_idx < 0).any()):
+            valid_scale = torch.nonzero(scale_idx >= 0, as_tuple=False).squeeze(-1)
+            if valid_scale.numel() > 0:
+                flat[_byte_rows(scale_idx.index_select(0, valid_scale), 4)] = (
+                    scale_bytes.index_select(0, valid_scale)
+                )
+        else:
+            flat[_byte_rows(scale_idx, 4)] = scale_bytes
 
     def forward_from_projected(
         self,
@@ -1744,7 +1763,7 @@ class DSAVanillaAttention(VanillaAttention):
            sharing, where that buffer holds per-request MTP selections instead.
         """
         del k
-        sparse_backend_args = forward_args.sparse_backend_args
+        sparse_backend_args: Optional[DSABackendForwardArgs] = forward_args.sparse_backend_args
         if sparse_backend_args is None:
             raise ValueError("DSA Vanilla attention requires sparse_backend_args")
         if sparse_backend_args.topk_indices is not None:
@@ -1809,8 +1828,8 @@ class DSAVanillaAttention(VanillaAttention):
         """
         if topk_indices.dtype != torch.int32:
             raise ValueError(f"DSA top-k indices must have dtype int32, got {topk_indices.dtype}")
-        metadata._ensure_pool_view_cached()
-        manager = metadata.kv_cache_manager
+        metadata._ensure_pool_view_cached(local_layer_idx=layer_idx)
+        manager: "_PageIndexProvider" = metadata.kv_cache_manager
         page_index_scale, layer_offset = manager.get_primary_pool_page_index_params(layer_idx)
         if is_generation:
             block_table = metadata._cached_block_table_gen
@@ -2213,11 +2232,8 @@ class DSAVanillaAttention(VanillaAttention):
         )
 
         local_topk, sparse_attn_indices = self._predict_topk(q, k, metadata, forward_args)
-        forward_args.sparse_runtime_params = replace(
-            forward_args.sparse_runtime_params,
-            sparse_attn_indices=sparse_attn_indices,
-            sparse_attn_offsets=None,
-        )
+        forward_args.sparse_runtime_params.sparse_attn_indices = sparse_attn_indices
+        forward_args.sparse_runtime_params.sparse_attn_offsets = None
         return self._forward_sparse(
             q,
             metadata,

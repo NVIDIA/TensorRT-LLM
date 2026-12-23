@@ -29,7 +29,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from torch import nn
-from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig
+from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 from transformers.activations import ACT2FN
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
@@ -1005,7 +1005,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         self,
         model_path: str,
         config: PretrainedConfig,
-        tokenizer: Optional[AutoTokenizer],
+        tokenizer: Optional[PreTrainedTokenizerBase],
         trust_remote_code: bool = True,
         **kwargs,
     ):
@@ -1016,7 +1016,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
             trust_remote_code=trust_remote_code,
             **kwargs,
         )
-        self._tokenizer = (
+        self._tokenizer: PreTrainedTokenizerBase = (
             tokenizer
             if tokenizer is not None
             else AutoTokenizer.from_pretrained(model_path, trust_remote_code=trust_remote_code)
@@ -1069,7 +1069,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         self._vocab_size = int(getattr(text_config, "vocab_size", 0))
         self._tllm_multimodal_token_id = self._vocab_size + 1
 
-        hf_tok = getattr(self._tokenizer, "tokenizer", self._tokenizer)
+        hf_tok: PreTrainedTokenizerBase = getattr(self._tokenizer, "tokenizer", self._tokenizer)
         special_token_ids: List[int] = []
         for tok in ("<im_start>", "<im_end>", "<patch_start>", "<patch_end>", "<patch_newline>"):
             try:
@@ -1096,7 +1096,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         return self._processor
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -1183,15 +1183,14 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         multimodal_data: Dict[str, Any] = {"image": {}}
         image_dict = multimodal_data["image"]
         image_dict["pixel_values"] = processed["pixel_values"].to(self._dtype)
-        if "patch_pixel_values" in processed:
-            image_dict["patch_pixel_values"] = processed["patch_pixel_values"].to(self._dtype)
-        if "num_patches" in processed:
-            np_val = processed["num_patches"]
+        if (patch_pixels := processed.get("patch_pixel_values")) is not None:
+            image_dict["patch_pixel_values"] = patch_pixels.to(self._dtype)
+        if (np_val := processed.get("num_patches")) is not None:
             image_dict["num_patches"] = (
                 np_val.tolist() if isinstance(np_val, torch.Tensor) else list(np_val)
             )
-        if "patch_newline_mask" in processed:
-            image_dict["patch_newline_mask"] = processed["patch_newline_mask"]
+        if (newline_mask := processed.get("patch_newline_mask")) is not None:
+            image_dict["patch_newline_mask"] = newline_mask
 
         return input_ids.to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
 

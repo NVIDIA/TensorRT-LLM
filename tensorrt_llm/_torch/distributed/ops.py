@@ -18,7 +18,8 @@ import os
 import platform
 import threading
 import typing
-from typing import Any, Dict, List, Optional, Protocol, Tuple, TypedDict, Union
+from typing import (Any, Dict, List, Optional, Protocol, Tuple, TypedDict,
+                    Union, overload)
 
 import torch
 from torch import nn
@@ -701,16 +702,14 @@ def get_output_info(input: torch.Tensor, dim: int) -> List[int]:
 
 
 def filter_valid_input(
-        input_list: List[torch.Tensor]
-) -> Tuple[List[torch.Tensor], List[bool]]:
-    func_valid = lambda x: x is not None
-    valid_list = list(map(func_valid, input_list))
-    input_list = list(filter(func_valid, input_list))
-    return input_list, valid_list
+    input_list: typing.Sequence[torch.Tensor | None]
+) -> tuple[list[torch.Tensor], list[bool]]:
+    valid_list = [item is not None for item in input_list]
+    return [item for item in input_list if item is not None], valid_list
 
 
 def restore_full_output(valid_outputs: List[torch.Tensor],
-                        valid_list: List[bool]) -> List[torch.Tensor]:
+                        valid_list: List[bool]) -> list[torch.Tensor | None]:
     idx = 0
     full_outputs = []
     for v in valid_list:
@@ -719,14 +718,17 @@ def restore_full_output(valid_outputs: List[torch.Tensor],
     return full_outputs
 
 
+_AllGatherInput = torch.Tensor | list[torch.Tensor] | list[torch.Tensor | None]
+
+
 def _allgather(
-    input: Union[torch.Tensor, List[torch.Tensor]],
+    input: _AllGatherInput,
     group: List[int],
     rank: int,
     group_name: Optional[str] = None,
     dim: int = -1,
     sizes: Optional[List[int]] = None,
-) -> Union[torch.Tensor, List[torch.Tensor]]:
+) -> _AllGatherInput:
     '''
     Performs a collective all-gather across the given parallel group, for the given rank.
 
@@ -803,12 +805,36 @@ def _allgather(
     return output
 
 
+@overload
+def allgather(input: torch.Tensor,
+              mapping: Mapping,
+              dim: int = -1,
+              sizes: Optional[List[int]] = None) -> torch.Tensor:
+    ...
+
+
+@overload
+def allgather(input: List[torch.Tensor],
+              mapping: Mapping,
+              dim: int = -1,
+              sizes: Optional[List[int]] = None) -> List[torch.Tensor]:
+    ...
+
+
+@overload
+def allgather(input: list[torch.Tensor | None],
+              mapping: Mapping,
+              dim: int = -1,
+              sizes: Optional[List[int]] = None) -> list[torch.Tensor | None]:
+    ...
+
+
 def allgather(
-    input: Union[torch.Tensor, List[torch.Tensor]],
+    input: _AllGatherInput,
     mapping: Mapping,
     dim: int = -1,
     sizes: Optional[List[int]] = None,
-) -> Union[torch.Tensor, List[torch.Tensor]]:
+) -> _AllGatherInput:
     '''
     Add an operation that performs a collective all-gather across the TP group.
 
@@ -827,7 +853,7 @@ def allgather(
     https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/group.html.
 
     Args:
-        input (Union[Tensor, List[Tensor]]): The input tensor or tensor list.
+        input: A tensor or a list of tensors. The output preserves any None slots.
         mapping (Mapping): The parallel mapping.
         dim (int): Gather along given dimension. By default -1.
         sizes(Optional[List[int]]): An optional list indicating 'input.shape[dim]' in all ranks. By default None.
@@ -1293,7 +1319,8 @@ class MNNVLAllReduce(nn.Module):
             # MPI communicators here are duplicates this module owns, so they have to be freed
             # while the pre-checkpoint runtime is still valid. A ProcessGroup belongs to c10d and
             # outlives us; dropping the reference is all that is needed.
-            if not mpi_disabled():
+            if not mpi_disabled() and not isinstance(
+                    comm, torch.distributed.ProcessGroup):
                 comm.Free()
             workspace["comm"] = None
 

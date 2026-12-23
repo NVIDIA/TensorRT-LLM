@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .metadata import CSA2PrimsTSMainBank
 
 __all__ = [
+    "clear_retired_main_arenas",
     "decode_main_bank",
     "decode_main_records",
     "dedup_main_records",
@@ -422,6 +423,7 @@ def decode_main_bank(
 
 _RECORDS_CACHE_KEY = "csa2_prims_ts_main_records"
 _RETIRED_RECORDS_CACHE_KEY = "csa2_prims_ts_main_records_retired"
+_CAPTURED_RECORDS_CACHE_KEY = "csa2_prims_ts_main_records_captured"
 _OFFSETS_CACHE_KEY = "csa2_prims_ts_main_records_offsets"
 # A selection bank holds one row per MAIN selection of a generation tile (rows x 512), so
 # it scales with the largest tile; tiles beyond this bound keep decoding inside the kernel.
@@ -433,8 +435,25 @@ def main_records_rows_limit() -> int:
     return _MAX_RECORDS_BYTES // _BANK_ROW_BYTES
 
 
+def _capture_flag_key(tag: str, device: torch.device) -> tuple[str, torch.device]:
+    return (tag, device)
+
+
+def _mark_arena_captured(
+    arenas: dict, storage_key: tuple[str, torch.device], flag_tag: str, tensor: torch.Tensor
+) -> None:
+    current = arenas.get(storage_key)
+    if current is not None and current.data_ptr() == tensor.data_ptr():
+        arenas[_capture_flag_key(flag_tag, tensor.device)] = True
+
+
 def main_records_storage(
-    arenas: dict, device: torch.device, rows: int, capacity: int = 0
+    arenas: dict,
+    device: torch.device,
+    rows: int,
+    capacity: int = 0,
+    *,
+    mark_captured: bool | None = None,
 ) -> torch.Tensor:
     """Return a UINT8[rows,512] view of the device's retained selection bank.
 
@@ -443,24 +462,35 @@ def main_records_storage(
     ``capacity`` rows (the selections of the largest tile its plans serve), at least
     :func:`main_bank_reserved_rows` rows and at most :func:`main_records_rows_limit`, so CUDA
     Graphs that captured it never see it move. A larger tile replaces it with a larger
-    allocation and retains the previous one for the graphs that captured it.
+    allocation and retains the previous one only if a CUDA Graph captured it (released
+    by :func:`clear_retired_main_arenas` after graphs are cleared).
     """
     if not 0 < rows <= main_records_rows_limit():
         raise ValueError("CSA2 PrimTS selection bank rows exceed its reserved capacity")
     key = (_RECORDS_CACHE_KEY, device)
+    captured_key = _capture_flag_key(_CAPTURED_RECORDS_CACHE_KEY, device)
     storage = arenas.get(key)
     if storage is None or storage.shape[0] < rows:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "CSA2 PrimTS selection bank cannot be allocated during CUDA Graph capture"
             )
-        if storage is not None:
+        if storage is not None and arenas.get(captured_key, False):
             arenas.setdefault((_RETIRED_RECORDS_CACHE_KEY, device), []).append(storage)
+        elif storage is not None:
+            from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+            with release_guard():
+                arenas.pop(key, None)
+                del storage
         capacity = min(max(capacity, rows, main_bank_reserved_rows()), main_records_rows_limit())
         storage = torch.empty((capacity, _BANK_ROW_BYTES), device=device, dtype=torch.uint8)
         arenas[key] = storage
+        arenas[captured_key] = False
         # The direct decode reads no offsets; any INT64 vector stands in.
         arenas[(_OFFSETS_CACHE_KEY, device)] = torch.zeros(1, device=device, dtype=torch.int64)
+    if mark_captured if mark_captured is not None else torch.cuda.is_current_stream_capturing():
+        arenas[captured_key] = True
     return storage[:rows]
 
 
@@ -471,6 +501,7 @@ def decode_main_records(
     arenas: dict,
     *,
     scale_exponent: int = 0,
+    mark_captured: bool | None = None,
 ) -> None:
     """Decode MAIN pool rows ``records[r, c]`` into bank rows ``r * width + c`` on the current stream.
 
@@ -509,6 +540,10 @@ def decode_main_records(
         raise ValueError("CSA2 MAIN selection bank must be contiguous aligned CUDA UINT8[rows,512]")
     if rows == 0:
         return
+    if mark_captured if mark_captured is not None else torch.cuda.is_current_stream_capturing():
+        _mark_arena_captured(
+            arenas, (_RECORDS_CACHE_KEY, bank.device), _CAPTURED_RECORDS_CACHE_KEY, bank
+        )
     offsets = arenas[(_OFFSETS_CACHE_KEY, bank.device)]
     readable = main_pool.shape[0] > 0 and main_pool.stride(0) % 8 == 0
     _compiled(torch.int32, 1, False, readable, True, scale_exponent)(
@@ -518,6 +553,7 @@ def decode_main_records(
 
 _OWNERS_CACHE_KEY = "csa2_prims_ts_main_record_owners"
 _RETIRED_OWNERS_CACHE_KEY = "csa2_prims_ts_main_record_owners_retired"
+_CAPTURED_OWNERS_CACHE_KEY = "csa2_prims_ts_main_record_owners_captured"
 _EPOCH_CACHE_KEY = "csa2_prims_ts_main_record_epoch"
 _OWNER_BLOCK = 1024
 # An owner slot keeps the selection in its low OWNER_SELECTION_BITS and the epoch above them.
@@ -530,13 +566,49 @@ OWNER_SELECTION_LIMIT = 1 << OWNER_SELECTION_BITS
 _RESERVED_OWNER_BYTES = 256 << 20
 
 
+def clear_retired_main_arenas(arenas: dict) -> None:
+    """Release retired selection-bank and owner-slot allocations after CUDA graphs are cleared.
+
+    Synchronizes each CUDA device with non-empty retired arenas before dropping references so
+    asynchronously queued graph replays finish before PyTorch's caching allocator reuses them.
+    """
+    from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+    retired_devices: set[torch.device] = {
+        key[1]
+        for key in list(arenas.keys())
+        if isinstance(key, tuple)
+        and len(key) >= 2
+        and key[0] in (_RETIRED_RECORDS_CACHE_KEY, _RETIRED_OWNERS_CACHE_KEY)
+        and isinstance(key[1], torch.device)
+        and key[1].type == "cuda"
+        and arenas.get(key)
+    }
+
+    for device in retired_devices:
+        torch.cuda.synchronize(device)
+
+    with release_guard():
+        for key in list(arenas.keys()):
+            if isinstance(key, tuple) and key:
+                tag = key[0]
+                if tag in (_RETIRED_RECORDS_CACHE_KEY, _RETIRED_OWNERS_CACHE_KEY):
+                    arenas.pop(key, None)
+                elif tag in (_CAPTURED_RECORDS_CACHE_KEY, _CAPTURED_OWNERS_CACHE_KEY):
+                    arenas[key] = False
+
+
 def main_record_owners_reserved_rows() -> int:
     """MAIN pool rows whose owner slots the PrimTS workspace reservation covers."""
     return _RESERVED_OWNER_BYTES // 8
 
 
 def main_record_owners(
-    arenas: dict, device: torch.device, pool_rows: int
+    arenas: dict,
+    device: torch.device,
+    pool_rows: int,
+    *,
+    mark_captured: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the device's INT64 per-MAIN-pool-row owner slots and its INT64[1] epoch.
 
@@ -547,24 +619,35 @@ def main_record_owners(
     allocated zero-filled outside CUDA Graph capture and only grow; the fill completes
     before this returns, since compaction may claim on a stream that does not wait for it.
     A larger pool replaces the owner slots with a larger allocation and retains the previous
-    one for the CUDA Graphs that captured it. A replay claims and reads those old slots with
-    its own epoch, while eager calls use the new ones.
+    one only if a CUDA Graph captured it (released by :func:`clear_retired_main_arenas`
+    after graphs are cleared). A replay claims and reads those old slots with its own epoch,
+    while eager calls use the new ones.
     """
     key = (_OWNERS_CACHE_KEY, device)
+    captured_key = (_CAPTURED_OWNERS_CACHE_KEY, device)
     owners = arenas.get(key)
     if owners is None or owners.shape[0] < pool_rows:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "CSA2 PrimTS MAIN record owners cannot be allocated during CUDA Graph capture"
             )
-        if owners is not None:
+        if owners is not None and arenas.get(captured_key, False):
             arenas.setdefault((_RETIRED_OWNERS_CACHE_KEY, device), []).append(owners)
+        elif owners is not None:
+            from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+            with release_guard():
+                arenas.pop(key, None)
+                del owners
         owners = torch.zeros((max(pool_rows, 1),), device=device, dtype=torch.int64)
         arenas[key] = owners
+        arenas[captured_key] = False
         arenas.setdefault(
             (_EPOCH_CACHE_KEY, device), torch.zeros((1,), device=device, dtype=torch.int64)
         )
         torch.cuda.current_stream(device).synchronize()
+    if mark_captured if mark_captured is not None else torch.cuda.is_current_stream_capturing():
+        arenas[captured_key] = True
     return owners, arenas[(_EPOCH_CACHE_KEY, device)]
 
 
@@ -745,6 +828,8 @@ def dedup_main_records(
     claimed: bool = False,
     *,
     scale_exponent: int = 0,
+    claims: tuple[torch.Tensor, torch.Tensor] | None = None,
+    mark_captured: bool | None = None,
 ) -> None:
     """Decode each MAIN row a generation tile selects once, on the current stream.
 
@@ -795,7 +880,23 @@ def dedup_main_records(
             f"CSA2 MAIN selections exceed the {OWNER_SELECTION_BITS}-bit owner selection field"
         )
     pool_rows = int(main_pool.shape[0])
-    owners, epoch = main_record_owners(arenas, main_pool.device, pool_rows)
+    capturing = (
+        mark_captured if mark_captured is not None else torch.cuda.is_current_stream_capturing()
+    )
+    if capturing:
+        _mark_arena_captured(
+            arenas, (_RECORDS_CACHE_KEY, bank.device), _CAPTURED_RECORDS_CACHE_KEY, bank
+        )
+    if claims is not None:
+        owners, epoch = claims
+        if capturing:
+            _mark_arena_captured(
+                arenas, (_OWNERS_CACHE_KEY, main_pool.device), _CAPTURED_OWNERS_CACHE_KEY, owners
+            )
+    else:
+        owners, epoch = main_record_owners(
+            arenas, main_pool.device, pool_rows, mark_captured=capturing
+        )
     flat = records.view(-1)
     if not claimed:
         grid = ((count + _OWNER_BLOCK - 1) // _OWNER_BLOCK, 1, 1)

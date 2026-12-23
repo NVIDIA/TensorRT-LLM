@@ -13,11 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import os
 import re
+import shlex
+import subprocess
+import sys
+import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+import tomllib
 
 pytestmark = pytest.mark.cpu_only
 
@@ -33,6 +41,93 @@ DRY_RUN_DB = (
 def _function_body(source: str, name: str, next_name: str) -> str:
     start = source.index(f"def {name}")
     return source[start : source.index(f"def {next_name}", start + len(name))]
+
+
+def _extract_groovy_sh_steps(body: str) -> list[str]:
+    """Extract literal sh triple-quoted and double-quoted scripts in order."""
+    steps: list[str] = []
+    pattern = re.compile(r'\bsh\s+"""(.*?)"""|\bsh\s+"((?:\\.|[^"\\])*)"', re.DOTALL)
+    for match in pattern.finditer(body):
+        if match.group(1) is not None:
+            script = match.group(1).replace("\\\n", "").replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            script = match.group(2).replace('\\"', '"').replace("\\\\", "\\")
+        steps.append(script)
+    return steps
+
+
+def _run_agent_flow_pytest_steps(
+    test_source: str,
+    stage_name: str = "CPU-AgentFlow-UnitTest",
+) -> tuple[int, ET.Element]:
+    body = _function_body(L0_TEST, "runLLMAgentFlowTest", "generateTimeoutTestResultXml")
+    all_steps = _extract_groovy_sh_steps(body)
+    pytest_idx = next((i for i, step in enumerate(all_steps) if "python3 -m pytest" in step), None)
+    if pytest_idx is None:
+        raise AssertionError("runLLMAgentFlowTest has no pytest sh step")
+    steps = all_steps[pytest_idx:]
+    agent_flow_pyproject = tomllib.loads(
+        (REPO_ROOT / "agent-flow" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    addopts = agent_flow_pyproject["tool"]["pytest"]["ini_options"]["addopts"]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        agent_flow_root = tmp / "agent-flow"
+        tests_dir = agent_flow_root / "tests"
+        tests_dir.mkdir(parents=True)
+        (agent_flow_root / "pyproject.toml").write_text(
+            f"[tool.pytest.ini_options]\naddopts = {json.dumps(addopts)}\n",
+            encoding="utf-8",
+        )
+        (tests_dir / "test_sample.py").write_text(test_source, encoding="utf-8")
+
+        workspace = tmp / "workspace"
+        stage_dir = workspace / stage_name
+        stage_dir.mkdir(parents=True)
+
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        python3_shim = bin_dir / "python3"
+        python3_shim.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n',
+            encoding="utf-8",
+        )
+        python3_shim.chmod(0o755)
+        env = os.environ.copy()
+        env.pop("PYTEST_ADDOPTS", None)
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+
+        exit_code = 0
+        last_stderr = ""
+        for step in steps:
+            rendered = (
+                step.replace("${agentFlowRoot}", str(agent_flow_root))
+                .replace("${WORKSPACE}", str(workspace))
+                .replace("${stageName}", stage_name)
+                .replace("${deselect}", "")
+            )
+            if "${" in rendered or r"\$" in rendered:
+                raise AssertionError(f"Unmodeled Groovy expansion in sh step:\n{rendered}")
+            proc = subprocess.run(
+                ["bash", "-e", "-c", rendered],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            exit_code = proc.returncode
+            last_stderr = proc.stderr
+            if exit_code != 0:
+                break
+
+        xml_path = stage_dir / "results.xml"
+        if not xml_path.is_file():
+            raise AssertionError(
+                f"Expected {xml_path} to be created (exit {exit_code}); stderr:\n{last_stderr}"
+            )
+        return exit_code, ET.parse(xml_path).getroot()
 
 
 class InfraDryRunPipelineTest(unittest.TestCase):
@@ -269,6 +364,54 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertIn("pinPlan.pin_upload_required", audit)
         self.assertIn("trtllm_utils.uploadArtifacts(", audit)
         self.assertNotIn("curl --noproxy", audit)
+
+    def test_cbts_coverage_checks_job_switch_and_target_before_preparing_artifacts(self) -> None:
+        audit = _function_body(L0_PARENT, "_cbtsCoverageAudit", "_cbtsPrNumber")
+
+        switch = audit.index("env.CBTS_DISABLE_COVERAGE_SELECTION")
+        disabled = audit.index("return _cbtsCoverageDecline(", switch)
+        self.assertLess(disabled, audit.index("readJSON("))
+        self.assertIn("readJSON(text: env.gitlabTriggerPhrase, returnPojo: true)", audit)
+        self.assertIn(".get('target_branch') : null", audit)
+        self.assertIn("env.gitlabTargetBranch ?: (env.gitlabBranch ?: botTargetBranch)", audit)
+        self.assertNotIn("globalVars[TARGET_BRANCH]", audit)
+        gate = audit.index('if (targetBranch != "main")')
+        decline = audit.index(
+            'return _cbtsCoverageDecline("Tier 2 supports PRs that target main only")', gate
+        )
+        self.assertLess(decline, audit.index("def prHead"))
+        self.assertLess(decline, audit.index("trtllm_utils.writeArtifactoryNetrc("))
+        self.assertLess(decline, audit.index("--resolve-pin"))
+
+    def test_agent_flow_junit_suite_name_on_passing_run(self) -> None:
+        exit_code, root = _run_agent_flow_pytest_steps("def test_pass():\n    assert True\n")
+        suite = root.find("testsuite")
+        self.assertEqual(exit_code, 0)
+        self.assertIsNotNone(suite)
+        assert suite is not None
+        self.assertEqual(suite.get("name"), "CPU-AgentFlow-UnitTest")
+        self.assertEqual(suite.get("tests"), "1")
+        self.assertEqual(suite.get("failures"), "0")
+        self.assertEqual(suite.get("errors"), "0")
+
+    def test_agent_flow_junit_suite_name_preserved_on_test_failure(self) -> None:
+        exit_code, root = _run_agent_flow_pytest_steps("def test_fail():\n    assert False\n")
+        suite = root.find("testsuite")
+        self.assertEqual(exit_code, 1)
+        self.assertIsNotNone(suite)
+        assert suite is not None
+        self.assertEqual(suite.get("name"), "CPU-AgentFlow-UnitTest")
+        self.assertEqual(suite.get("tests"), "1")
+        self.assertEqual(suite.get("failures"), "1")
+
+    def test_agent_flow_junit_suite_name_preserved_on_collection_error(self) -> None:
+        exit_code, root = _run_agent_flow_pytest_steps('raise RuntimeError("boom")\n')
+        suite = root.find("testsuite")
+        self.assertEqual(exit_code, 2)
+        self.assertIsNotNone(suite)
+        assert suite is not None
+        self.assertEqual(suite.get("name"), "CPU-AgentFlow-UnitTest")
+        self.assertEqual(suite.get("errors"), "1")
 
 
 if __name__ == "__main__":

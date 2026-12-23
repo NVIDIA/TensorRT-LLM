@@ -47,6 +47,7 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 
 FA4_TILE_MN = (64, 128)
@@ -519,8 +520,9 @@ def allocate_split_workspace(
     """Partial-state buffers of a split call (``fa4_paged_generation_split``) of one shape:
     ``(q_rep, split_out, split_lse, last_out, last_lse)``.
 
-    The call writes them, so a caller owns its workspace (one per executor and shape, shared by
-    the layers of a forward) and never shares it with another executor running concurrently.
+    The call writes them, so each executor owns its workspace (or slices views
+    from a per-manager high-water backing, never shared across concurrent
+    executors).
     """
     n = rows * splits
     # Normal (not inference) tensors: the buffers outlive the call that creates them.
@@ -556,8 +558,9 @@ def fa4_paged_generation_split(
         q: [rows * q_len, heads, head_dim] (rotary embedding applied).
         out: [rows * q_len, heads, head_dim] output.
         tables: ``split_tables(page_table, kv_lens, q_len, splits, tokens_per_block)``.
-        workspace: the caller's ``allocate_split_workspace(rows, splits, q_len, heads,
-            head_dim, ...)``.
+        workspace: 5-tensor partial-state workspace matching
+            ``allocate_split_workspace(rows, splits, q_len, heads, head_dim, ...)``
+            (dedicated or sliced from a per-manager high-water backing).
         lse: optional [rows, heads, q_len] float32 output, the natural-log LSE (FA4's layout).
     """
     fwd = fa4_forward()
@@ -648,7 +651,7 @@ def page_layout(metadata: "TrtllmAttentionMetadata", layer_idx: int) -> tuple[in
     V2 entries are base page indices that the device-side copy multiplies by the
     pool's index scale, and ``get_buffers`` folds K and V into one page.
     """
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     pool_index = int(manager.layer_to_pool_mapping_dict[manager.layer_offsets[layer_idx]])
     return pool_index, manager.get_layer_page_index_scale(layer_idx), int(manager.kv_factor)
 

@@ -65,6 +65,7 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.perf_metrics import (
     _PERF_METRICS_HEADER_BUDGET_BYTES,
     CTX_CHUNK_METRICS_HEADER,
+    ENGINE_CLOCK_SYNC_HEADER,
     RETURN_METRICS_HEADER,
     SERVER_TIMING_HEADER,
     SSE_METRICS_EVENT,
@@ -73,6 +74,7 @@ from tensorrt_llm.serve.perf_metrics import (
     ClientMetricsCollector,
     adjusted_clock_from_headers,
     build_metrics_record_from_headers,
+    clock_sync_error_bound_from_headers,
 )
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
@@ -910,9 +912,13 @@ class OpenAIHttpClient(OpenAIClient):
                 ) as http_response:
                     response_started = True
                     response_clock = AdjustedSteadyClock()
+                    http_clock_error_bound_s: Optional[float] = None
                     if self._request_perf_metrics:
                         destination_time = get_steady_clock_now_in_seconds()
                         response_clock = adjusted_clock_from_headers(
+                            http_response.headers, start_time, destination_time
+                        )
+                        http_clock_error_bound_s = clock_sync_error_bound_from_headers(
                             http_response.headers, start_time, destination_time
                         )
                     content_type = http_response.headers.get("Content-Type", "")
@@ -931,6 +937,7 @@ class OpenAIHttpClient(OpenAIClient):
                             role,
                             request_id=request_id,
                             adjusted_clock=response_clock,
+                            http_error_bound_s=http_clock_error_bound_s,
                         )
                         if hooks and response_metrics:
                             hooks.on_perf_metrics(
@@ -976,6 +983,7 @@ class OpenAIHttpClient(OpenAIClient):
                                 hooks,
                                 req_id,
                                 response_clock,
+                                http_clock_error_bound_s,
                             )
                         ) as response_generator:
                             async for line in response_generator:
@@ -1085,6 +1093,7 @@ class OpenAIHttpClient(OpenAIClient):
         hooks: Optional[ResponseHooks] = None,
         req_id: Optional[int] = None,
         response_clock: Optional[AdjustedSteadyClock] = None,
+        http_clock_error_bound_s: Optional[float] = None,
     ) -> AsyncGenerator[Any, None]:
         assert request.stream, "Request is not streaming"
         assert "text/event-stream" in http_response.headers.get("Content-Type", ""), (
@@ -1166,6 +1175,7 @@ class OpenAIHttpClient(OpenAIClient):
                         START_END_TIME_HEADER,
                         STEP_METRICS_HEADER,
                         CTX_CHUNK_METRICS_HEADER,
+                        ENGINE_CLOCK_SYNC_HEADER,
                     ):
                         if header in headers and not isinstance(headers[header], str):
                             raise TypeError(f"perf metrics header {header} must be a string")
@@ -1173,6 +1183,7 @@ class OpenAIHttpClient(OpenAIClient):
                         headers,
                         _metrics_phase(self._role),
                         adjusted_clock=response_clock,
+                        http_error_bound_s=http_clock_error_bound_s,
                     )
                 except (TypeError, ValueError) as error:
                     logger.warning("Ignoring malformed perf metrics event: %s", error)

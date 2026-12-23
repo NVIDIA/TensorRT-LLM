@@ -7,7 +7,7 @@ from __future__ import annotations
 import functools
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Tuple
+from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Protocol, Tuple
 
 import numpy as np
 import torch
@@ -54,6 +54,26 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.speculative.interface import SpecMetadata
     from tensorrt_llm._torch.speculative.spec_tree_manager import SpecTreeManager
 
+    from ..offload import SparseOffloadCacheMixin
+    from .backend import _PageIndexProvider
+    from .cache_manager import DSACacheManagerV2
+
+    class _IndexerFormat(Protocol):
+        index_head_dim: int
+        use_fp4: bool
+
+    class _IndexerPages(Protocol):
+        indexer_k_cache_page_scale: int
+
+        def get_pool_block_indices(
+            self,
+            num_seqs: int,
+            *,
+            request_ids: Optional[List[int]],
+            num_contexts: int,
+            beam_width: int,
+        ) -> torch.Tensor: ...
+
 
 @functools.lru_cache(maxsize=1)
 def _fused_dsa_meta_enabled() -> bool:
@@ -80,6 +100,9 @@ def build_req_idx_per_token(seq_lens: torch.Tensor, num_tokens: int) -> torch.Te
 @dataclass(init=False)
 class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     """Attention metadata for DSA (Dense Sparse Attention) with indexer state."""
+
+    if TYPE_CHECKING:
+        _inline_scale_pool: tuple[int, torch.Tensor]
 
     # Sparse attention redirects the selected rows of the mixed-precision high pool itself.
     mixed_precision_block_offsets_redirect: ClassVar[bool] = False
@@ -230,7 +253,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # Initialized here as plain instance attributes (not class-level
         # annotations) to stay invisible to dataclass/torch.compile introspection.
         self._pool_cache_valid = False
-        self._cached_kv_mgr_id = 0
+        self._cached_pool_key = None
         self._cached_pool_view = None
         self._cached_num_pool_tokens = 0
         self._cached_tokens_per_block = 0
@@ -356,7 +379,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_start_event = torch.cuda.Event()
         self.sparse_offload_write_event = torch.cuda.Event()
         self.sparse_offload_fetch_event = torch.cuda.Event()
-        manager = self.kv_cache_manager
+        manager: "DSACacheManagerV2" = self.kv_cache_manager
         layers = get_sparse_offload_metadata_layers(self)
         local_layers = manager.pp_layers
         indexer_mask = manager.indexer_k_cache_local_layer_mask
@@ -413,7 +436,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._validate_ragged_verification()
         if self.sparse_offload_state is not None:
             self._validate_dsa_sparse_offload_batch()
-            self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
+            manager: "SparseOffloadCacheMixin" = self.kv_cache_manager
+            manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
         self._invalidate_pool_view_cache()
 
@@ -455,7 +479,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         Indexer.prepare(metadata=self)
 
         if self.sparse_offload_state is not None:
-            self.kv_cache_manager.prepare_sparse_offload(
+            manager = self.kv_cache_manager
+            manager.prepare_sparse_offload(
                 self.sparse_offload_state, self.request_ids, beam_width=self.beam_width
             )
 
@@ -747,8 +772,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 self.token_positions_cuda[: self.num_tokens] = global_positions.to(torch.int32)
             # Honor MXFP4 indexer K cache layout (½ byte per value vs FP8's
             # 1 byte) when the cache manager exposes a use_fp4 flag.
-            index_head_dim = self.kv_cache_manager.index_head_dim
-            use_fp4 = getattr(self.kv_cache_manager, "use_fp4", False)
+            indexer: "_IndexerFormat" = self.kv_cache_manager
+            index_head_dim = indexer.index_head_dim
+            use_fp4 = getattr(indexer, "use_fp4", False)
             data_bytes_per_token = index_head_dim // 2 if use_fp4 else index_head_dim
             fp8_indices, scale_indices = _compute_slot_mappings(
                 global_positions,
@@ -874,8 +900,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             f"fused DSA metadata expects num_seqs ({num_seqs}) == "
             f"num_generations ({self.num_generations})"
         )
-        index_head_dim = self.kv_cache_manager.index_head_dim
-        use_fp4 = getattr(self.kv_cache_manager, "use_fp4", False)
+        indexer: "_IndexerFormat" = self.kv_cache_manager
+        index_head_dim = indexer.index_head_dim
+        use_fp4 = getattr(indexer, "use_fp4", False)
         data_bytes_per_token = index_head_dim // 2 if use_fp4 else index_head_dim
 
         fused_dsa_decode_metadata(
@@ -1432,7 +1459,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
     def _update_indexer_k_cache_block_offsets(self) -> torch.Tensor:
         """Refresh INDEX_KEY offsets and return their physical pool slots."""
-        cache_manager = self.kv_cache_manager
+        cache_manager: "_IndexerPages" = self.kv_cache_manager
         # Raw block IDs can exceed the primary pool after host-cache offload;
         # the manager resolves their current physical slots.
         pool_indices = cache_manager.get_pool_block_indices(
@@ -1477,7 +1504,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._skipped_topk_groups = {}
         self.nvfp4_mla_context_fp8_scratch = None
 
-    def _ensure_pool_view_cached(self):
+    def _ensure_pool_view_cached(self, local_layer_idx: int | None = None):
         """Compute and cache values used by
         transform_local_topk_and_prepare_pool_view().
 
@@ -1490,16 +1517,40 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         start of every step (prepare() and on_update_kv_lens()), so the boolean
         flag is always cleared before the first per-layer call within a step.
         """
-        if self._pool_cache_valid and self._cached_kv_mgr_id == id(self.kv_cache_manager):
-            return
-
-        pool = self.kv_cache_manager.get_unique_primary_pool()
         kv_cache_manager = self.kv_cache_manager
+        assert kv_cache_manager is not None
+        mgr_id = id(kv_cache_manager)
+        if self._pool_cache_valid and self._cached_pool_key == (mgr_id, None):
+            return
+        get_primary_pool = (
+            getattr(kv_cache_manager, "get_primary_pool", None)
+            if local_layer_idx is not None
+            else None
+        )
+        if not callable(get_primary_pool):
+            # Single-pool cache manager (or caller passing no layer): use the unique primary pool.
+            pool_key = (mgr_id, None)
+            get_unique_primary_pool = getattr(kv_cache_manager, "get_unique_primary_pool", None)
+            if not callable(get_unique_primary_pool):
+                raise AttributeError(
+                    f"{type(kv_cache_manager).__name__} has no get_unique_primary_pool"
+                )
+            pool = get_unique_primary_pool()
+            packed_fp4 = kv_cache_manager.dtype == tensorrt_llm.bindings.DataType.NVFP4
+        else:
+            # A manager with a pool per storage dtype: the layer's pool, which carries its own
+            # dtype (FP4 is packed int8).
+            pool = get_primary_pool(local_layer_idx)
+            pool_key = (mgr_id, pool.data_ptr())
+            if self._pool_cache_valid and self._cached_pool_key == pool_key:
+                return
+            packed_fp4 = pool.dtype == torch.int8
+
         num_blocks, num_layers = pool.shape[:2]
         self._cached_tokens_per_block = kv_cache_manager.tokens_per_block
         head_dim = kv_cache_manager.head_dim
         self._cached_num_pool_tokens = num_blocks * num_layers * self._cached_tokens_per_block
-        if kv_cache_manager.dtype == tensorrt_llm.bindings.DataType.NVFP4:
+        if packed_fp4:
             # FP4 packs two values per byte and therefore cannot use the
             # ordinary [token, head_dim] view. Its gather op reads the raw
             # data/scale pools through their stable host pointers instead.
@@ -1512,7 +1563,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._cached_req_idx_gen = (
             self.req_idx_per_token[self.num_ctx_tokens : self.num_tokens] - self.num_contexts
         )
-        self._cached_kv_mgr_id = id(kv_cache_manager)
+        self._cached_pool_key = pool_key
         self._pool_cache_valid = True
 
     def skip_shared_topk_copy(
@@ -1577,7 +1628,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         stride_factor). Singleton / non-uniform groups fall back to the
         per-layer single-op path (identical to flag-off behavior).
         """
-        kvm = self.kv_cache_manager
+        kvm: "_PageIndexProvider" = self.kv_cache_manager
         if self._group_remap_struct is not None and self._group_remap_struct_kv_id == id(kvm):
             return self._group_remap_struct
 
@@ -1621,6 +1672,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         elif self.block_table is not None:
             device = self.block_table.device
 
+        get_primary_pool = getattr(kvm, "get_primary_pool", None)
         group_active = {}
         group_scale = {}
         group_size = {}
@@ -1630,8 +1682,15 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             params = [kvm.get_primary_pool_page_index_params(m) for m in member_list]
             scale0 = params[0][0]
             uniform_scale = all(p[0] == scale0 for p in params)
+            if len(member_list) >= 2 and uniform_scale and callable(get_primary_pool):
+                pool0_ptr = get_primary_pool(member_list[0]).data_ptr()
+                same_pool = all(
+                    get_primary_pool(m).data_ptr() == pool0_ptr for m in member_list[1:]
+                )
+            else:
+                same_pool = True
             offsets = [int(p[1]) for p in params]
-            active = len(member_list) >= 2 and uniform_scale and device is not None
+            active = len(member_list) >= 2 and uniform_scale and same_pool and device is not None
             group_active[leader] = active
             group_scale[leader] = int(scale0)
             if active:
@@ -1774,7 +1833,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
         if self.expand_for_dsl and self.num_generations > 0:
             next_n = self.gen_token_stride
-            kernel_atoms = (1, 2, 3) if self.kv_cache_manager.use_fp4 else (1, 2, 3, 4)
+            indexer: "_IndexerFormat" = self.kv_cache_manager
+            kernel_atoms = (1, 2, 3) if indexer.use_fp4 else (1, 2, 3, 4)
             gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
             max_ctx = int(gen_kv_lens.max().item()) if gen_kv_lens.numel() else 0
             expand_factor, atom, kernel_split_atoms = _pick_dsl_split(
@@ -1925,7 +1985,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         else:
             self.skip_indexer_for_ctx_reqs = False
 
-        if self.num_generations > 0 and self.enable_indexer_skip:
+        if self.num_generations > 0 and self.enable_indexer_skip and not self.enable_helix:
             # Minus the number of extra KV tokens because when using one-model MTP, the
             # draft layers needs more KV tokens for the next draft forwards.
             self.skip_indexer_for_gen_reqs = (

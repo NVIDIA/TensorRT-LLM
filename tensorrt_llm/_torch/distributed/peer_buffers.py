@@ -133,9 +133,25 @@ class PeerBuffers:
 
         Collective over the TP group: every rank calls it at the same point. ``transport``
         overrides the group's own (IPC within a node, MNNVL across nodes).
+        An exception during automatic probing raises on every rank.
         """
         if transport is None:
-            transport = cls._group_transport(mapping)
+            from .communicator import Distributed
+
+            comm = Distributed.get(mapping)
+            choices = (None, PeerTransport.IPC, PeerTransport.MNNVL)
+            # A failed CUDA probe must still reach the same host collective as its peers.
+            try:
+                status = choices.index(cls._group_transport(mapping))
+            except Exception as exc:
+                logger.warning(f"Peer transport probe failed on rank {mapping.rank}: {exc}")
+                status = -1
+            votes = comm.tp_allgather_int64([status], prefer_cpu=True).reshape(-1)
+            if (votes < 0).any():
+                raise RuntimeError("Peer transport probe failed on at least one TP rank")
+            if status == 0 or (votes != status).any():
+                return None
+            transport = choices[status]
         if transport is PeerTransport.IPC:
             return cls._create_ipc(mapping, nbytes)
         if transport is PeerTransport.MNNVL:

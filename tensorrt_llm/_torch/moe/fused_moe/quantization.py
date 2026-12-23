@@ -30,6 +30,13 @@ from tensorrt_llm._torch.mmap_utils import advise_tensor_pageout
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (TensorParallelMode,
                                                 load_weight_shard)
+from tensorrt_llm._torch.moe.core.cutedsl import weights as cutedsl_weights
+from tensorrt_llm._torch.moe.core.deepgemm_fp8_block_scales import \
+    resmooth_and_transform_fp8_scale
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
+    pack_megamoe_nvfp4_scales, pack_megamoe_nvfp4_weights)
+from tensorrt_llm._torch.moe.core.mega_moe.deepgemm import \
+    pack_deepgemm_megamoe_weights
 from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as trtllm_gen_nvfp4
 from tensorrt_llm._torch.moe.core.trtllm_gen.row_permutation import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
@@ -47,8 +54,6 @@ from tensorrt_llm.quantization.functional import \
 from tensorrt_llm.quantization.utils.fp4_utils import (
     NVFP4_PLUS_SF_VEC_SIZE, NVFP4_SF_VEC_SIZE, e8m0_to_ue5m3, float4_e2m1x2,
     float4_sf_dtype, nvfp4_scaling_vector_size)
-from tensorrt_llm.quantization.utils.fp8_utils import (
-    resmooth_to_fp8_e8m0, transform_sf_into_required_layout)
 
 from .activation import (materialize_activation_params,
                          resolve_activation_support)
@@ -219,39 +224,8 @@ def _slice_logical_tp_shard(module: torch.nn.Module, tensor: torch.Tensor,
     return _pad_tensor_to_shape(shard, tuple(dst_shape)).to(device)
 
 
-def interleave_linear_and_gate(x: torch.Tensor,
-                               group_size: int = 64,
-                               dim: int = -1) -> torch.Tensor:
-    sizes = x.size()
-    dim = dim % x.dim()
-    assert sizes[dim] % (group_size * 2) == 0
-    prev_sizes = sizes[:dim]
-    post_sizes = sizes[dim + 1:]
-    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size,
-               *post_sizes)
-    x = x.transpose(dim, dim + 1).contiguous().view(*sizes)
-    return x
-
-
-def interleave_gate_and_linear(x: torch.Tensor,
-                               group_size: int = 16,
-                               dim: int = -1) -> torch.Tensor:
-    """Interleave a ``[linear | gate]`` FC1 tensor into ``[gate, linear]`` groups.
-
-    Same input contract as ``interleave_linear_and_gate`` (the two halves of
-    ``dim`` are the linear/up and gate projections), but every group of
-    ``group_size`` rows leads with the gate half. ``group_size=16`` is the FC1
-    B / block-scale row order the Rubin (SM107) NVFP4 CuTe DSL kernels read.
-    """
-    sizes = x.size()
-    dim = dim % x.dim()
-    assert sizes[dim] % (group_size * 2) == 0
-    prev_sizes = sizes[:dim]
-    post_sizes = sizes[dim + 1:]
-    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size,
-               *post_sizes)
-    x = x.flip(dim).transpose(dim, dim + 1).contiguous().view(*sizes)
-    return x
+interleave_linear_and_gate = cutedsl_weights.interleave_linear_and_gate
+interleave_gate_and_linear = cutedsl_weights.interleave_gate_and_linear
 
 
 class EplbSupportStatus(Enum):
@@ -1604,23 +1578,6 @@ class DeepSeekFP8BlockScalesFusedMoEMethod(FusedMoEMethodBase):
             delattr(module, 'local_shared_w2_scale_tensors')
         if weight_fns:
             module.register_all_parameter_slot_and_to_fix_weight_fns(weight_fns)
-
-
-def resmooth_and_transform_fp8_scale(
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Resmooth weight/scale to FP8 E8M0 and transform scale to required layout for MoE."""
-    resmoothed_weight, resmoothed_scale = resmooth_to_fp8_e8m0(
-        weight, weight_scale)
-    transformed_scale = transform_sf_into_required_layout(
-        resmoothed_scale,
-        mn=weight.shape[1],
-        k=weight.shape[2],
-        recipe=(1, 128, 128),
-        num_groups=weight.shape[0],
-        is_sfa=False)
-    return resmoothed_weight, transformed_scale
 
 
 class DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm(
@@ -4121,9 +4078,7 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         Blackwell kernels consume ``[up64, gate64]`` groups. Weights and their
         block scales go through the same permutation.
         """
-        if get_sm_version() == 107:
-            return interleave_gate_and_linear(x, group_size=16, dim=0)
-        return interleave_linear_and_gate(x, group_size=64, dim=0)
+        return cutedsl_weights.pack_nvfp4_fc1_rows(x, sm=get_sm_version())
 
     @staticmethod
     def _interleave_w3_w1_weight(dst_w3_w1_weight: torch.Tensor):
@@ -4385,12 +4340,13 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
             w2_alpha_b12x = w2_w_scale_2.to(torch.float32).contiguous()
             fc2_input_scale_b12x = None
         else:
-            w1_alpha_b12x = ((1.0 / module.fc31_input_scale).expand(
+            fc31_input_scale: torch.Tensor = module.fc31_input_scale
+            fc2_input_scale: torch.Tensor = module.fc2_input_scale
+            w1_alpha_b12x = ((1.0 / fc31_input_scale).expand(
                 module.num_experts).to(torch.float32).contiguous())
-            w2_alpha_b12x = ((1.0 / module.fc2_input_scale).expand(
+            w2_alpha_b12x = ((1.0 / fc2_input_scale).expand(
                 module.num_experts).to(torch.float32).contiguous())
-            fc2_input_scale_b12x = (1.0 / module.fc2_input_scale).to(
-                torch.float32)
+            fc2_input_scale_b12x = (1.0 / fc2_input_scale).to(torch.float32)
 
         # TRT-LLM packs 16 FP4 values per int64. flashinfer's internal
         # ``view(torch.float4_e2m1fn_x2)`` requires byte-contiguous storage
@@ -5431,169 +5387,8 @@ class NVFP4MegaMoECuteDslMethod(NVFP4FusedMoEMethod):
     # -----------------------------------------------------------------
     # MegaMoE-format weight builders
     # -----------------------------------------------------------------
-    @staticmethod
-    def _build_mega_sf(raw_sf: torch.Tensor, *, num_slots: int,
-                       gate_up_interleave_intermediate: Optional[int],
-                       n_pairs: Optional[int], expand_intermediate: int,
-                       flat_size: int) -> torch.Tensor:
-        """Build a flattened, blocked-swizzled NVFP4 SF tensor per slot.
-
-        ``gate_up_interleave_intermediate`` and ``n_pairs`` are non-None
-        for the FC1 path (16-atom gate/up interleave is applied first),
-        and None for the FC2 path (no gate/up). The result is padded
-        along the last axis to ``flat_size`` so the registered Parameter
-        shape matches.
-        """
-        device = raw_sf.device
-        # Multi-node EPLB can leave this rank with zero shared-load
-        # experts (``len(local_shared_load_expert_ids) == 0``), so
-        # short-circuit before stacking the per-slot scales.
-        if num_slots == 0:
-            return torch.empty((0, flat_size), dtype=torch.uint8, device=device)
-        sf_cols = raw_sf.shape[-1]  # int32 units
-        if gate_up_interleave_intermediate is not None:
-            # FC1: interleave gate/up at 16-atom granularity along M.
-            inter = gate_up_interleave_intermediate
-            up_sf = raw_sf[:, :inter, :].contiguous()
-            gate_sf = raw_sf[:, inter:, :].contiguous()
-            gate_p = gate_sf.view(num_slots, n_pairs, 16, sf_cols)
-            up_p = up_sf.view(num_slots, n_pairs, 16, sf_cols)
-            interleaved = torch.stack([gate_p, up_p], dim=2).contiguous()
-            raw_sf = interleaved.view(num_slots, expand_intermediate, sf_cols)
-        per_slot: List[torch.Tensor] = []
-        for slot_idx in range(num_slots):
-            sf = raw_sf[slot_idx].view(torch.uint8)
-            rows, cols = sf.shape
-            padded = F.pad(sf, (0, -cols % 4, 0, -rows % 128))
-            # The kernel consumes 128x4 blocks in 32x4x4 atom order.
-            blocked = padded.view((rows + 127) // 128, 4, 32, (cols + 3) // 4,
-                                  4)
-            per_slot.append(blocked.permute(0, 3, 2, 1, 4).reshape(-1))
-        stacked = torch.stack(per_slot, dim=0).contiguous()
-        if stacked.shape[-1] == flat_size:
-            return stacked
-        # Pad zero on the tail so the output shape matches the
-        # registered Parameter shape.
-        out = torch.zeros((num_slots, flat_size),
-                          dtype=stacked.dtype,
-                          device=device)
-        out[:, :stacked.shape[-1]] = stacked
-        return out
-
-    def _build_mega_format_buffers(
-        self,
-        raw_w3_w1: torch.Tensor,
-        raw_w3_w1_sf: torch.Tensor,
-        raw_w2: torch.Tensor,
-        raw_w2_sf: torch.Tensor,
-        *,
-        num_slots: int,
-        intermediate: int,
-        hidden: int,
-        expand_intermediate: int,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pure helper: run the MegaMoE-format transform pipeline.
-
-        Returns four fresh contiguous tensors on the same device as
-        the inputs (any device, any slot count):
-
-        * ``mega_fc1`` ``(num_slots, expand_intermediate, hidden//2)``
-          uint8 with the 16-atom gate/up interleave along expand_intermediate
-          (K = hidden//2 innermost). The kernel-input prep transposes the
-          last two dims to a K-major ``(slots, hidden//2, expand_intermediate)``
-          VIEW before the kernel call.
-        * ``mega_fc1_sf`` ``(num_slots, fc1_sf_flat_size)`` uint8 --
-          16-atom interleave + per-slot ``to_blocked`` swizzle, padded.
-        * ``mega_fc2`` ``(num_slots, hidden, intermediate//2)`` uint8,
-          byte-equivalent clone of ``raw_w2`` (transposed to a view at
-          kernel-input prep).
-        * ``mega_fc2_sf`` ``(num_slots, fc2_sf_flat_size)`` uint8 --
-          per-slot ``to_blocked`` swizzle, padded.
-
-        Reads only its arguments (no module access); the routed path
-        passes ``module.w3_w1_weight.data`` etc., the EPLB staging
-        path passes ``module.local_shared_w3_w1_tensors`` etc.
-        """
-        bundle = self._live_weight_bundle_layout(hidden, intermediate,
-                                                 expand_intermediate)
-        planes = {plane.name: plane for plane in bundle.planes}
-
-        def storage(name: str):
-            view = planes[name].storage
-            if view is None:
-                raise RuntimeError(
-                    f"canonical live-weight plane {name!r} has no storage view")
-            return view
-
-        if intermediate % 16 != 0:
-            raise ValueError(
-                f"MegaMoE NVFP4 FC1 transform requires intermediate % 16 == 0"
-                f" (Fc1GateUpInterleave); got intermediate={intermediate}.")
-        expand_intermediate = bundle.expand_intermediate
-        assert expand_intermediate is not None
-        h_bytes = storage("mega_fc1_weight").shape[1]
-        n_pairs = intermediate // 16
-
-        # The parent NVFP4 layout stores raw weight tensors as int64
-        # (16 NVFP4 packed per int64 along the K axis); the MegaMoE
-        # kernel boundary works in uint8 (hidden // 2), so re-view
-        # before slicing if needed.
-        if raw_w3_w1.dtype != torch.uint8:
-            raw_w3_w1 = raw_w3_w1.view(torch.uint8).contiguous()
-        if raw_w2.dtype != torch.uint8:
-            raw_w2 = raw_w2.view(torch.uint8).contiguous()
-
-        # ----- FC1 weight: 16-atom gate/up interleave along M -----
-        # raw_w3_w1 is (num_slots, expand_intermediate, hidden//2) with
-        # [w3 | w1] cat'd along M. Per design: gate = w1, up = w3.
-        # Result pairs gate/up at 16-atom granularity along M:
-        #   [gate[0:16], up[0:16], gate[16:32], up[16:32], ...]
-        up_part = raw_w3_w1[:, :intermediate, :].contiguous()
-        gate_part = raw_w3_w1[:, intermediate:, :].contiguous()
-        gate_p = gate_part.view(num_slots, n_pairs, 16, h_bytes)
-        up_p = up_part.view(num_slots, n_pairs, 16, h_bytes)
-        interleaved = torch.stack([gate_p, up_p], dim=2).contiguous()
-        # Store the natural ``(slots, expand_intermediate, hidden//2)`` layout
-        # (K = hidden//2 innermost / stride-1). The kernel-input prep in
-        # ``mega_moe_cute_dsl`` presents it to the kernel as a ``.transpose(1,
-        # 2)`` view ``(slots, hidden//2, expand_intermediate)`` so the kernel
-        # sees K-major with K stride-1 -- WITHOUT materializing a contiguous
-        # copy (which would move K off the innermost axis and corrupt the GEMM).
-        fc1_storage_shape = (num_slots, *storage("mega_fc1_weight").shape)
-        mega_fc1 = interleaved.view(fc1_storage_shape).contiguous()
-
-        # ----- FC2 weight: byte-equivalent clone -----
-        # ``raw_w2`` is ``(slots, hidden, intermediate//2)`` (N, K_bytes) with
-        # K = intermediate//2 innermost; the kernel-input prep transposes the
-        # last two dims to expose K-major as a view (see fc1 note above).
-        fc2_storage_shape = (num_slots, *storage("mega_fc2_weight").shape)
-        if tuple(raw_w2.shape) != fc2_storage_shape:
-            raise ValueError(
-                "raw FC2 weight does not match canonical storage shape: "
-                f"got {tuple(raw_w2.shape)}, expected {fc2_storage_shape}")
-        mega_fc2 = raw_w2.detach().clone().contiguous()
-
-        # ----- FC1 weight SF: same 16-atom interleave + to_blocked -----
-        mega_fc1_sf = self._build_mega_sf(
-            raw_w3_w1_sf,
-            num_slots=num_slots,
-            gate_up_interleave_intermediate=intermediate,
-            n_pairs=n_pairs,
-            expand_intermediate=expand_intermediate,
-            flat_size=storage("mega_fc1_weight_sf").elements_per_slot,
-        )
-
-        # ----- FC2 weight SF: per-slot to_blocked only (no gate/up) -----
-        mega_fc2_sf = self._build_mega_sf(
-            raw_w2_sf,
-            num_slots=num_slots,
-            gate_up_interleave_intermediate=None,
-            n_pairs=None,
-            expand_intermediate=expand_intermediate,
-            flat_size=storage("mega_fc2_weight_sf").elements_per_slot,
-        )
-
-        return mega_fc1, mega_fc1_sf, mega_fc2, mega_fc2_sf
+    _build_mega_sf = staticmethod(pack_megamoe_nvfp4_scales)
+    _build_mega_format_buffers = staticmethod(pack_megamoe_nvfp4_weights)
 
     def _build_mega_format_weights(self, module: torch.nn.Module):
         """Build the routed-slot MegaMoE-format Parameter buffers.
@@ -5629,21 +5424,20 @@ class NVFP4MegaMoECuteDslMethod(NVFP4FusedMoEMethod):
         # itself is deliberately NOT modified: its 16-atom gate/up interleave is
         # exactly the kind of layout code where an error is silent.
         n_slots = module.expert_size_per_partition
+        pack_weights = self._build_mega_format_buffers
         for lo in range(0, n_slots, self.MEGA_FORMAT_SLOT_CHUNK):
             hi = min(lo + self.MEGA_FORMAT_SLOT_CHUNK, n_slots)
-            mega_fc1, mega_fc1_sf, mega_fc2, mega_fc2_sf = (
-                self._build_mega_format_buffers(
-                    raw_w3_w1=_on_cuda(module.w3_w1_weight.data[lo:hi]),
-                    raw_w3_w1_sf=_on_cuda(
-                        module.w3_w1_weight_scale.data[lo:hi]),
-                    raw_w2=_on_cuda(module.w2_weight.data[lo:hi]),
-                    raw_w2_sf=_on_cuda(module.w2_weight_scale.data[lo:hi]),
-                    num_slots=hi - lo,
-                    intermediate=module.intermediate_size_per_partition,
-                    hidden=module.hidden_size,
-                    expand_intermediate=module.
-                    expand_intermediate_size_per_partition,
-                ))
+            mega_fc1, mega_fc1_sf, mega_fc2, mega_fc2_sf = (pack_weights(
+                raw_w3_w1=_on_cuda(module.w3_w1_weight.data[lo:hi]),
+                raw_w3_w1_sf=_on_cuda(module.w3_w1_weight_scale.data[lo:hi]),
+                raw_w2=_on_cuda(module.w2_weight.data[lo:hi]),
+                raw_w2_sf=_on_cuda(module.w2_weight_scale.data[lo:hi]),
+                num_slots=hi - lo,
+                intermediate=module.intermediate_size_per_partition,
+                hidden=module.hidden_size,
+                expand_intermediate=module.
+                expand_intermediate_size_per_partition,
+            ))
             module.mega_fc1_weight.data[lo:hi].copy_(mega_fc1,
                                                      non_blocking=True)
             module.mega_fc1_weight_sf.data[lo:hi].copy_(mega_fc1_sf,
@@ -8244,16 +8038,6 @@ def _import_deep_gemm():
     return _dg
 
 
-def _ue8m0_uint8_to_fp32(sf_uint8: torch.Tensor) -> torch.Tensor:
-    """Convert UE8M0 stored as uint8 to fp32 with matching numeric value.
-
-    Shifting left by 23 places each uint8 scale into the IEEE-754 fp32
-    exponent field; the final view reinterprets those bits as fp32.
-    """
-    assert sf_uint8.dtype == torch.uint8
-    return (sf_uint8.to(torch.int32) << 23).contiguous().view(torch.float32)
-
-
 class W4A8MXFP4MXFP8MegaMoEDeepGemmMethod(FusedMoEMethodBase):
     """Weight lifecycle for DeepGEMM MegaMoE W4A8_MXFP4_MXFP8 weights.
 
@@ -8613,46 +8397,15 @@ class W4A8MXFP4MXFP8MegaMoEDeepGemmMethod(FusedMoEMethodBase):
         *,
         device: torch.device,
     ):
-        # ``module._dg`` is the DeepGEMM module cached by ``MegaMoEDeepGemm.__init__``.
-        # Calling ``_import_deep_gemm()`` here would re-run the ``hasattr`` /
-        # ``inspect.signature`` API checks for every layer.
-        dg = module._dg
-        expert_count = w3_w1_weight.shape[0]
-        hidden_size = module.hidden_size
-        intermediate_size = module.intermediate_size
-
-        w3_w1_weight = w3_w1_weight.to(device=device,
-                                       non_blocking=True).contiguous()
-        w3_w1_weight_scale = w3_w1_weight_scale.to(
-            device=device, non_blocking=True).contiguous()
-        w2_weight = w2_weight.to(device=device, non_blocking=True).contiguous()
-        w2_weight_scale = w2_weight_scale.to(device=device,
-                                             non_blocking=True).contiguous()
-
-        l1_sf_fp32 = _ue8m0_uint8_to_fp32(w3_w1_weight_scale)
-        l1_sf = dg.transform_sf_into_required_layout(
-            l1_sf_fp32,
-            mn=intermediate_size * 2,
-            k=hidden_size,
-            recipe=(1, 1, 32),
-            num_groups=expert_count,
-            is_sfa=False,
-        )
-
-        l2_sf_fp32 = _ue8m0_uint8_to_fp32(w2_weight_scale)
-        l2_sf = dg.transform_sf_into_required_layout(
-            l2_sf_fp32,
-            mn=hidden_size,
-            k=intermediate_size,
-            recipe=(1, 1, 32),
-            num_groups=expert_count,
-            is_sfa=False,
-        )
-
-        l1_weight = w3_w1_weight.view(torch.int8)
-        l2_weight = w2_weight.view(torch.int8)
-        return dg.transform_weights_for_mega_moe((l1_weight, l1_sf),
-                                                 (l2_weight, l2_sf))
+        return pack_deepgemm_megamoe_weights(
+            w3_w1_weight,
+            w3_w1_weight_scale,
+            w2_weight,
+            w2_weight_scale,
+            hidden=module.hidden_size,
+            intermediate=module.intermediate_size,
+            deep_gemm=module._dg,
+            device=device)
 
     def transform_weights(self, module: torch.nn.Module) -> None:
         """Transform loaded MXFP4 weights into DG-native form.

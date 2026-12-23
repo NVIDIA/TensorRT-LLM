@@ -56,6 +56,8 @@ def gates() -> SimpleNamespace:
             "print_first_fatal_log_context",
         },
         "stress_test/disaggregated/test_multinode.py": {
+            "_generation_counters",
+            "_check_kv_progress",
             "_check_aiperf_request_counts",
             "_check_accuracy",
             "_Workload",
@@ -96,6 +98,50 @@ def test_recovered_autotuner_oom_is_not_fatal(
     assert "at line 2" in caplog.records[0].message
 
 
+def test_generation_counters(gates: SimpleNamespace, tmp_path: Path) -> None:
+    metrics = tmp_path / "metrics"
+    metrics.write_text(
+        "# TYPE trtllm_request_success_total counter\n"
+        'trtllm_request_success_total{finish_reason="stop"} 2\n'
+        'trtllm_request_success_total{finish_reason="length"} 510\n'
+        "# TYPE trtllm_kv_cache_transfer_bytes_total counter\n"
+        'trtllm_kv_cache_transfer_bytes_total{model="mistral"} 4.096e+03\n'
+    )
+    assert gates._generation_counters(metrics.as_uri()) == (512, 4096)
+    metrics.write_text("trtllm_request_success_total 512\n")
+    assert gates._generation_counters(metrics.as_uri()) == (512, 0)
+    metrics.write_text("")
+    with pytest.raises(AssertionError, match="Missing trtllm_request_success_total"):
+        gates._generation_counters(metrics.as_uri())
+
+
+def test_kv_progress(gates: SimpleNamespace) -> None:
+    # Two warmups, an idle startup interval, then 50,000 successful requests.
+    samples = [(2, 100), (2, 100), (514, 200), (1026, 300), (49666, 400), (50002, 500)]
+    gates._check_kv_progress(samples, 50000, 50000)
+    for index in (2, 3, 5):
+        stalled = samples.copy()
+        stalled[index] = samples[index][0], samples[index - 1][1]
+        with pytest.raises(AssertionError, match="No KV bytes"):
+            gates._check_kv_progress(stalled, 50000, 50000)
+    with pytest.raises(AssertionError, match="decreased"):
+        gates._check_kv_progress([*samples, (50002, 0)], 50000, 50000)
+    with pytest.raises(AssertionError, match="covered"):
+        gates._check_kv_progress(samples[:-1], 50000, 50000)
+    with pytest.raises(AssertionError, match="Insufficient"):
+        gates._check_kv_progress([samples[0], samples[-1], samples[-1]], 50000, 50000)
+
+
+def test_kv_progress_with_cancellations(gates: SimpleNamespace) -> None:
+    for completed in (44900, 44901, 50000):
+        gates._check_kv_progress([(0, 0), (100, 200), (completed, 300)], 44900, 50000)
+    for completed in (44899, 50001):
+        with pytest.raises(AssertionError, match="covered"):
+            gates._check_kv_progress([(0, 0), (100, 200), (completed, 300)], 44900, 50000)
+    with pytest.raises(AssertionError, match="No KV bytes"):
+        gates._check_kv_progress([(0, 0), (100, 200), (44900, 200)], 44900, 50000)
+
+
 @pytest.fixture
 def minimax_workload(gates: SimpleNamespace):
     return gates._StressConfig.from_yaml(_CONFIG_DIR / "minimax_m31_flash_1p1d_dep4.yaml").stress
@@ -132,7 +178,7 @@ def test_request_coverage(
         ):
             stream.write((json.dumps({"metrics": {}, "error": error}) + "\n") * count)
     if failure is None:
-        gates._check_aiperf_request_counts(tmp_path, minimax_workload)
+        assert gates._check_aiperf_request_counts(tmp_path, minimax_workload) == successful
     else:
         with pytest.raises(AssertionError, match=failure):
             gates._check_aiperf_request_counts(tmp_path, minimax_workload)
@@ -379,17 +425,29 @@ def test_multinode_stress_yaml(
 ) -> None:
     config = gates._StressConfig.from_yaml(path)
     assert config.accuracy.max_retries == 0
+    assert config.generation_config["return_perf_metrics"] is True
     for overrides in (config.context_config, config.generation_config):
-        serve_config_validator.validate({**config.worker_config, **overrides})
+        worker = {**config.worker_config, **overrides}
+        serve_config_validator.validate(worker)
+        assert worker["kv_cache_config"]["enable_block_reuse"] is False
     source = ast.parse((path.parent.parent / "test_multinode.py").read_text())
     case = next(
         node
         for node in source.body
         if isinstance(node, ast.FunctionDef) and node.name == f"test_{path.stem}"
     )
+    module_marks = next(
+        node.value.elts
+        for node in source.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "pytestmark"
+        and isinstance(node.value, ast.List)
+    )
+    # Match pytest's get_closest_marker precedence for per-case overrides.
     timeout = next(
         ast.literal_eval(marker.args[0])
-        for marker in case.decorator_list
+        for marker in [*case.decorator_list, *module_marks]
         if isinstance(marker, ast.Call)
         and isinstance(marker.func, ast.Attribute)
         and marker.func.attr == "timeout"

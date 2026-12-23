@@ -26,7 +26,13 @@ forward:
   group's largest token count, `comm/allgather`, route and run this rank's experts over
   the gathered set, `comm/reducescatter` back.
 
-Under EPLB (`moe_config.load_balancer`, attention DP at dep4 and dep8) every routed MoE layer
+* **Wide expert parallelism** (attention DP with pure expert parallelism over 16 or more
+  ranks, on multi-node NVLink). The routed experts exchange tokens rather than gather them:
+  each rank routes its own tokens, and `comm/moe_alltoall` sends them to the ranks whose
+  slot windows hold their experts and sums what those ranks computed back, in rounds every
+  rank runs (`_experts_alltoall`). The trunk sends NVFP4 rows, the MTP layer bf16 rows.
+
+Under EPLB (`moe_config.load_balancer`, attention DP from dep4 to dep36) every routed MoE layer
 registers with the engine's load balancer, its experts are loaded by slot rather than by a
 contiguous expert window (weights.py), and `_experts` routes the router's expert ids to slot ids
 before the runner, which then works in slots. Under online EPLB the balancer also moves experts
@@ -45,7 +51,9 @@ un-normalized output -- what the worker feeds back as the next draft step's hidd
 is the residual the second slot returns.
 """
 
+import functools
 import math
+import os
 from typing import Callable, NamedTuple, cast
 
 import torch
@@ -54,6 +62,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.weights.mla import MlaAttentionWeights
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import (
@@ -83,6 +92,14 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import (
     mnnvl_allreduce,
     mnnvl_workspace_args,
 )
+from tensorrt_llm._torch.modeling_v2.catalog.comm.moe_alltoall import (
+    alltoall_rounds,
+    moe_alltoall_combine,
+    moe_alltoall_combine_rows,
+    moe_alltoall_dispatch,
+    moe_alltoall_gathered_statistic,
+    moe_alltoall_workspace,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
@@ -91,6 +108,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
     EplbLayer,
     EplbLayers,
     Rows,
+    TokenView,
     eplb_call,
     rows_within,
 )
@@ -101,15 +119,31 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.weight_layout.attention.mla import (
+    assert_mla_attention_weights_match_layout,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutlass import (
+    assert_cutlass_unquantized_weights_match_layout,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.gated_mlp import (
+    assert_nvfp4_gated_mlp_weights_match_layout,
+    assert_unquantized_gated_mlp_weights_match_layout,
+)
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
     assert_trtllm_gen_nvfp4_weights_match_layout,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.moe.core.cutlass.unquantized import CutlassUnquantizedMoEWeights
+from tensorrt_llm._torch.moe.core.gated_mlp import Nvfp4GatedMlpWeights, UnquantizedGatedMlpWeights
 from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
+from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..routing import ALLTOALL_MIN_EP, _multi_node_nvlink
 from . import weights as _weights
 from .ops.moe.fused_moe import fused_moe
 
@@ -238,6 +272,52 @@ _MTP_EMBED_BLOCK_FIRST = True
 # through routing, quantization and the expert GEMMs, so the chunks re-joined are the whole
 # call.
 _MOE_MAX_T = 8192
+# The rows a rank receives from the alltoall, at most ep_size * max_num_tokens, are run this
+# many a call. At this geometry the runner is certified up to the rows a rank receives at
+# dep32 (32 ranks sending 8192 each), bitwise equal to the same rows run 8192 at a time; the
+# runner's buffers grow with the rows of a call, and the engine sizes the KV cache after them.
+_ALLTOALL_MAX_T = 4 * 8192
+# The MTP layer's bf16 `fused_moe` is certified to 8192 rows a call.
+_MTP_MAX_T = 8192
+
+
+def _moe_alltoall(mapping: Mapping) -> bool:
+    """Whether the routed experts exchange tokens with an alltoall: attention DP with pure
+    expert parallelism over `ALLTOALL_MIN_EP` or more ranks, on multi-node NVLink
+    (`_multi_node_nvlink`). Every
+    other layout gathers every rank's tokens.
+
+    Each rank probes its own NVLink, and ranks that disagreed would split between the
+    alltoall and the gather, whose collectives then wait on each other. So the ranks agree
+    first: the alltoall only if every rank reaches the others over multi-node NVLink, the
+    gather on every rank otherwise. Routing already requires the fabric on every rank where
+    a layout needs the alltoall (wide layouts, and EPLB from `ALLTOALL_MIN_EP` on); this
+    keeps the layouts that can also gather, as dep16 without EPLB, on one exchange, and
+    gathers on every rank where `TRTLLM_FORCE_COMM_METHOD=ALLGATHER` asks for it (routing
+    declines the variable where the layout needs the alltoall). A collective: every rank of
+    the layout calls it."""
+    if not (
+        bool(mapping.enable_attention_dp)
+        and mapping.moe_tp_size == 1
+        and mapping.moe_ep_size == mapping.world_size >= ALLTOALL_MIN_EP
+    ):
+        return False
+    forced_allgather = os.environ.get("TRTLLM_FORCE_COMM_METHOD", "").upper() == "ALLGATHER"
+    local = not forced_allgather and _multi_node_nvlink()
+    every = _every_rank(mapping, local)
+    if local and not every:
+        logger.warning(
+            "modeling_v2: some ranks lack multi-node NVLink or forced ALLGATHER, so every rank "
+            "gathers the routed experts' tokens instead of exchanging them with an alltoall"
+        )
+    return every
+
+
+def _every_rank(mapping: Mapping, ok: bool) -> bool:
+    """Whether every rank reports `ok` (a collective: every rank calls it)."""
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    return all(Distributed.get(mapping).allgather(bool(ok)))
 
 
 def _yarn_mscale(factor: float, mscale: float) -> float:
@@ -362,18 +442,27 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
         self.dims = _weights.MODEL_WEIGHTS.dims(self)
         self.w = _weights.MODEL_WEIGHTS.declare(self.dims)
 
+        # Wide expert parallelism exchanges the routed experts' tokens with an alltoall; its
+        # communicators are built with the weights (`post_load_weights`).
+        self.use_moe_alltoall = _moe_alltoall(m)
+        self.alltoall: _Alltoall | None = None
+
         # Under EPLB every routed MoE layer registers with the engine's load
         # balancer, in the order the layers run: the trunk's, then the MTP
-        # layer's, which runs once per draft step.
+        # layer's, which runs once per draft step. Under an alltoall each rank
+        # counts its own tokens' experts.
         assert self.dims.eplb in (None, "static", "online"), (
             f"{self.dims.eplb} EPLB is not implemented"
         )
         self.eplb = EplbLayers()
         self.eplb_layers: dict[int, EplbLayer] = {}
         if self.dims.eplb is not None:
+            view = TokenView.ALLTOALL if self.use_moe_alltoall else TokenView.GATHERED
             for i, slots in self.dims.slots.items():
                 repeat = model_config.spec_config.max_draft_len if i == self.dims.num_layers else 1
-                self.eplb_layers[i] = self.eplb.register(slots, cfg.num_experts_per_tok, repeat)
+                self.eplb_layers[i] = self.eplb.register(
+                    slots, cfg.num_experts_per_tok, repeat, view=view
+                )
 
         self._rope: dict | None = None
         self._rope_positions = 0
@@ -455,6 +544,8 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
         self._rope = self._rope_tables(device, self._rope_positions)
         self._side_stream = torch.cuda.Stream(device=device)
         self._residual_norm = _residual_norm(self)
+        if self.use_moe_alltoall and self.alltoall is None:
+            self.alltoall = _alltoall_communicators(self)
         if self.dims.mtp_enabled:
             self._mtp = _mtp_views(self)
         layer_weights = _layer_views(self)
@@ -565,56 +656,76 @@ class _DpRows(NamedTuple):
     `pad`: the rows this rank pads its block with, up to the largest per-rank count, so
     the collectives run in their uniform form. `tokens`: the rows of the gathered set
     that are tokens, as `(start, stop)` ranges, or None when no rank pads -- what an
-    online EPLB statistic counts, padding left out.
+    online EPLB statistic counts, padding left out. `counts`: every rank's row count, in
+    rank order, from which an alltoall plans its rounds; None without attention DP.
     """
 
     pad: int
     tokens: Rows | None
+    counts: tuple[int, ...] | None = None
 
     @classmethod
     def of(cls, counts: list[int], rows: int) -> "_DpRows":
         """This rank holding `rows` of a group whose ranks hold `counts`."""
         block = max(counts)
         if min(counts) == block:
-            return cls(0, None)
-        return cls(block - rows, tuple((r * block, r * block + n) for r, n in enumerate(counts)))
+            return cls(0, None, tuple(counts))
+        tokens = tuple((r * block, r * block + n) for r, n in enumerate(counts))
+        return cls(block - rows, tokens, tuple(counts))
 
 
 #: Without attention DP: every rank holds every token and nothing is padded.
 _NO_DP = _DpRows(0, None)
 
 
+class _Alltoall(NamedTuple):
+    """The alltoall communicators of wide expert parallelism (`comm/moe_alltoall`), one per
+    payload: the trunk's NVFP4 rows, and the MTP layer's bf16 rows when it runs."""
+
+    trunk: NVLinkOneSided
+    mtp: NVLinkOneSided | None
+
+
+def _alltoall_communicators(core: "DeepseekV3DefaultModelingV2") -> _Alltoall:
+    """Build the alltoall communicators, collective over the EP group. A round sends at most
+    the engine's `max_num_tokens` rows a rank, so a forward is one round, as the built-in
+    MoE's is; a rank receives up to `ep_size` times that, which the runner takes `_ALLTOALL_MAX_T`
+    rows a call. Under online EPLB the last dispatch of a forward carries every rank's
+    histogram of the router's 256 experts."""
+    cfg = core.model_config.pretrained_config
+    d = core.dims
+
+    def build(payload: str) -> NVLinkOneSided:
+        return moe_alltoall_workspace(
+            core.model_config.mapping,
+            num_slots=d.num_slots,
+            top_k=cfg.num_experts_per_tok,
+            max_tokens_per_rank=core.model_config.max_num_tokens,
+            hidden_size=d.hidden,
+            payload=payload,
+            eplb_num_experts=d.num_experts if d.eplb == "online" else None,
+        )
+
+    return _Alltoall(build("NVFP4"), build("BF16") if d.mtp_enabled else None)
+
+
 class _LayerWeights(NamedTuple):
     """One layer's weights at this rank's share, as the views the ops read.
 
-    GEMM operands are `.t()` views; `k_b` / `v_b_t` are the two halves of this rank's
-    `kv_b` in the shapes the absorbed-q and expand BMMs take; `norm_next` is the *next*
-    layer's input norm (the final norm on the last layer). The MoE fields are None on the
-    dense layers. The per-slot scales are views of this rank's slot weights, which online
-    EPLB rewrites when it moves an expert, so they follow the slots rather than the load-time
-    placement in `dims.slots`. `eplb` is the layer's handle in the engine's load balancer
-    under EPLB, None otherwise.
+    `attn` bundles the MLA projection `.t()` views and the `k_b` / `v_b_t`
+    absorption views; `mlp` bundles the NVFP4 dense/shared-expert SwiGLU
+    operands; `norm_next` is the *next* layer's input norm (the final norm on
+    the last layer). The MoE fields are None on the dense layers. The per-slot
+    scales are views of this rank's slot weights, which online EPLB rewrites
+    when it moves an expert, so they follow the slots rather than the load-time
+    placement in `dims.slots`. `eplb` is the layer's handle in the engine's load
+    balancer under EPLB, None otherwise.
     """
 
-    qa: torch.Tensor
-    q_norm: torch.Tensor
-    qb: torch.Tensor
-    kva: torch.Tensor
-    kv_norm: torch.Tensor
-    kvb: torch.Tensor
-    k_b: torch.Tensor
-    v_b_t: torch.Tensor
-    o: torch.Tensor
+    attn: MlaAttentionWeights
     norm2: torch.Tensor
     norm_next: torch.Tensor
-    mlp_gu_gscale: torch.Tensor
-    mlp_gu_w: torch.Tensor
-    mlp_gu_s: torch.Tensor
-    mlp_gu_alpha: torch.Tensor
-    mlp_dn_gscale: torch.Tensor
-    mlp_dn_w: torch.Tensor
-    mlp_dn_s: torch.Tensor
-    mlp_dn_alpha: torch.Tensor
+    mlp: Nvfp4GatedMlpWeights
     router: torch.Tensor | None
     router_bias: torch.Tensor | None
     moe: TrtllmGenNvfp4Weights | None
@@ -625,17 +736,9 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
     """Every layer's `_LayerWeights`, read off the realized weights."""
     d = core.dims
     w = core.w
-    hn = d.heads * d.nope
 
     layer_weights = []
     for i in range(d.num_layers):
-        kvb = w[f"l{i}_kvb"]
-        # The checkpoint stores reciprocals (`input_scale` = 1/g_act, `weight_scale_2` =
-        # 1/g_w), so the quantizer's global scale is 1/input_scale and the GEMM alpha is
-        # their product — no further reciprocal anywhere. Per-tensor scalars, so the same on
-        # every rank whatever slice of the MLP it holds.
-        isc1 = w[f"l{i}_mlp_isc1"]
-        isc2 = w[f"l{i}_mlp_isc2"]
         router = router_bias = moe = eplb = None
         if i >= d.dense_layers:
             # One quantization of the hidden states feeds every expert on every rank, so the
@@ -651,25 +754,10 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
             moe = _weights.MODEL_WEIGHTS.moe_weights(core, i)
         layer_weights.append(
             _LayerWeights(
-                qa=w[f"l{i}_qa"].t(),
-                q_norm=w[f"l{i}_q_norm"],
-                qb=w[f"l{i}_qb"].t(),
-                kva=w[f"l{i}_kva"].t(),
-                kv_norm=w[f"l{i}_kv_norm"],
-                kvb=kvb.t(),
-                k_b=kvb[:hn].reshape(d.heads, d.nope, d.kv_lora),
-                v_b_t=torch.transpose(kvb[hn:].reshape(d.heads, d.v_dim, d.kv_lora), 1, 2),
-                o=w[f"l{i}_o"].t(),
+                attn=_weights.MODEL_WEIGHTS.attn_weights(core, i),
                 norm2=w[f"l{i}_norm2"],
                 norm_next=w[f"l{i + 1}_norm1"] if i + 1 < d.num_layers else w["final_norm"],
-                mlp_gu_gscale=(1.0 / isc1).contiguous(),
-                mlp_gu_w=w[f"l{i}_mlp_gu_w"],
-                mlp_gu_s=w[f"l{i}_mlp_gu_s"],
-                mlp_gu_alpha=(isc1 * w[f"l{i}_mlp_ws2_1"]).contiguous(),
-                mlp_dn_gscale=(1.0 / isc2).contiguous(),
-                mlp_dn_w=w[f"l{i}_mlp_dn_w"],
-                mlp_dn_s=w[f"l{i}_mlp_dn_s"],
-                mlp_dn_alpha=(isc2 * w[f"l{i}_mlp_ws2_2"]).contiguous(),
+                mlp=_weights.MODEL_WEIGHTS.mlp_weights(core, i),
                 router=router,
                 router_bias=router_bias,
                 moe=moe,
@@ -679,15 +767,15 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
     return layer_weights
 
 
-def _dense_mlp(x: torch.Tensor, L: _LayerWeights, dt) -> torch.Tensor:
+def _dense_mlp(x: torch.Tensor, mlp: Nvfp4GatedMlpWeights, dt) -> torch.Tensor:
     """One NVFP4 SwiGLU MLP over this rank's tokens, used for both the dense layers' MLP and
     every MoE layer's shared expert. Under attention TP it is this rank's slice of the
     intermediate, and the result a partial sum."""
-    xq, xsf = fp4_quantize(x, L.mlp_gu_gscale, _SF_VEC, False, _SF_SWIZZLED)
-    gu = nvfp4_gemm(xq, L.mlp_gu_w, xsf, L.mlp_gu_s, L.mlp_gu_alpha, dt)
+    xq, xsf = fp4_quantize(x, mlp.fc1_input_quant_scale, _SF_VEC, False, _SF_SWIZZLED)
+    gu = nvfp4_gemm(xq, mlp.fc1_weight, xsf, mlp.fc1_weight_scale, mlp.fc1_alpha, dt)
     act = flashinfer_silu_and_mul(gu)
-    aq, asf = fp4_quantize(act, L.mlp_dn_gscale, _SF_VEC, False, _SF_SWIZZLED)
-    return nvfp4_gemm(aq, L.mlp_dn_w, asf, L.mlp_dn_s, L.mlp_dn_alpha, dt)
+    aq, asf = fp4_quantize(act, mlp.fc2_input_quant_scale, _SF_VEC, False, _SF_SWIZZLED)
+    return nvfp4_gemm(aq, mlp.fc2_weight, asf, mlp.fc2_weight_scale, mlp.fc2_alpha, dt)
 
 
 def _experts(
@@ -709,7 +797,6 @@ def _experts(
     row), and the layer goes back to the balancer once its last chunk has run; the
     forward's stream joins the balancer's at the end of the step."""
     cfg = core.model_config.pretrained_config
-    d = core.dims
     moe_weights = L.moe
     assert moe_weights is not None and moe_weights.input_quant_scale is not None
     if L.eplb is not None:
@@ -731,54 +818,156 @@ def _experts(
         last = k == len(chunks) - 1
         with eplb_call(L.eplb, topk_ids, rows=rows, last=last) as (slot_ids, _):
             xq, xsf = fp4_quantize(chunk, moe_weights.input_quant_scale, _SF_VEC, False, _SF_LINEAR)
-            parts.append(
-                trtllm_gen_nvfp4_moe(
-                    xq,
-                    xsf.view(torch.float8_e4m3fn),
-                    moe_weights,
-                    d.num_slots,
-                    d.slot_offset,
-                    cfg.num_experts_per_tok,
-                    _ACT_TYPE_SWIGLU,
-                    _ROUTING_METHOD_INERT,
-                    slot_ids,
-                    topk_w,
-                )[0]
-            )
+            parts.append(_trunk_runner(core, L, xq, xsf, slot_ids, topk_w))
     if L.eplb is not None:
         L.eplb.release()
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
 
 
+def _trunk_runner(
+    core: DeepseekV3DefaultModelingV2,
+    L: _LayerWeights,
+    xq: torch.Tensor,
+    xsf: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """This rank's slots of a trunk layer over NVFP4 rows `xq` with their linear scales
+    `xsf`: each row finalized to its weighted sum over the slots this rank holds, `[rows,
+    hidden]` bf16, written into `out` when given. `topk_ids` are global slot ids; the ones
+    outside this rank's window, and `INVALID_SLOT`, add nothing."""
+    cfg = core.model_config.pretrained_config
+    d = core.dims
+    moe_weights = L.moe
+    assert moe_weights is not None
+    rows = trtllm_gen_nvfp4_moe(
+        xq,
+        xsf.reshape(-1).view(torch.float8_e4m3fn),
+        moe_weights,
+        d.num_slots,
+        d.slot_offset,
+        cfg.num_experts_per_tok,
+        _ACT_TYPE_SWIGLU,
+        _ROUTING_METHOD_INERT,
+        topk_ids,
+        topk_w,
+        output=out,
+    )[0]
+    return rows if out is None else out
+
+
+def _received_in_runner_calls(
+    run: Callable[..., torch.Tensor], cap: int, out: torch.Tensor, *received: torch.Tensor
+) -> torch.Tensor:
+    """`run` over the rows an alltoall dispatch received, at most `cap` rows a call,
+    each call writing its rows of `out`, the combine's rows in the communicator's workspace
+    (`moe_alltoall_combine_rows`). Every received row is independent."""
+    for s in range(0, received[0].shape[0], cap):
+        run(*(t[s : s + cap] for t in received), out=out[s : s + cap])
+    return out
+
+
+def _experts_alltoall(
+    core: DeepseekV3DefaultModelingV2,
+    L: _LayerWeights,
+    x: torch.Tensor,
+    counts: tuple[int, ...],
+) -> torch.Tensor:
+    """The routed experts of a trunk layer over this rank's own tokens `x` under wide expert
+    parallelism: their routed output, whole.
+
+    Each rank routes its own tokens -- under EPLB to slots, counting their experts -- and
+    quantizes them to NVFP4; `moe_alltoall_dispatch` sends them to the ranks whose slot
+    windows hold their slots, each rank runs its slots over what it received
+    (`_trunk_runner`), writing the rows the combine reads in the communicator's workspace, and
+    `moe_alltoall_combine` sums the results back onto the tokens.
+    `counts` is every rank's token count: the rounds (`alltoall_rounds`) send at most the
+    communicator's capacity a rank, and every rank runs every round, its own tokens or none.
+    Under EPLB a token's experts spread over their replicas by rank. Under online EPLB the
+    layer starts waiting for the balancer before the first router, the last round's dispatch
+    carries this rank's histogram, and the layer goes back to the balancer once its last
+    round has run."""
+    cfg = core.model_config.pretrained_config
+    moe_weights = L.moe
+    assert moe_weights is not None and moe_weights.input_quant_scale is not None
+    a2a = core.alltoall.trunk
+    cap = a2a.max_num_tokens_per_rank
+    rounds = alltoall_rounds(counts, cap)
+    if L.eplb is not None:
+        L.eplb.prepare()
+    outs = []
+    for r, sizes in enumerate(rounds):
+        chunk = x[r * cap : r * cap + sizes[core.rank]]
+        if chunk.shape[0]:
+            topk_w, topk_ids = noaux_tc_op(
+                cublas_mm(chunk, L.router),
+                L.router_bias,
+                cfg.n_group,
+                cfg.topk_group,
+                cfg.num_experts_per_tok,
+                float(cfg.routed_scaling_factor),
+            )
+            xq, xsf = fp4_quantize(chunk, moe_weights.input_quant_scale, _SF_VEC, False, _SF_LINEAR)
+            xsf = xsf.view(chunk.shape[0], -1)
+        else:
+            topk_w, topk_ids = _no_routes(chunk, cfg.num_experts_per_tok, chunk.dtype)
+            xq = chunk.new_empty((0, chunk.shape[1] // 2), dtype=torch.uint8)
+            xsf = chunk.new_empty((0, chunk.shape[1] // _SF_VEC), dtype=torch.uint8)
+        last = r == len(rounds) - 1
+        with eplb_call(L.eplb, topk_ids, last=last, offset_by_ep_rank=True) as (slot_ids, _):
+            if not max(sizes):
+                # No rank holds a row, which the exchange refuses: every rank skips it alike,
+                # and an online layer completes an empty statistic on release.
+                outs.append(chunk)
+                continue
+            statistic = L.eplb.local_statistic() if L.eplb is not None else None
+            rq, rsf, rids, rw = moe_alltoall_dispatch(
+                a2a, xq, xsf, slot_ids, topk_w, sizes, statistic
+            )
+            if statistic is not None:
+                L.eplb.gathered(moe_alltoall_gathered_statistic(a2a))
+            run = functools.partial(_trunk_runner, core, L)
+            rows = moe_alltoall_combine_rows(a2a, max(sizes), chunk.shape[1])
+            outs.append(
+                moe_alltoall_combine(
+                    a2a, _received_in_runner_calls(run, _ALLTOALL_MAX_T, rows, rq, rsf, rids, rw)
+                )
+            )
+    if L.eplb is not None:
+        L.eplb.release()
+    return outs[0] if len(outs) == 1 else torch.cat(outs, 0)
+
+
+def _no_routes(
+    chunk: torch.Tensor, top_k: int, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The router's `(topk_weights, topk_ids)` of a round in which this rank has no tokens."""
+    return (
+        chunk.new_empty((0, top_k), dtype=dtype),
+        chunk.new_empty((0, top_k), dtype=torch.int32),
+    )
+
+
 class _MtpWeights(NamedTuple):
     """The MTP layer's weights at this rank's share, as the views the ops read.
 
-    The attention fields are a trunk layer's, at layer `num_hidden_layers`; the experts
-    (`fc1`, `fc2`) and the shared expert (`sh_gu`, `sh_dn`) are bf16, `enorm`, `hnorm`,
-    `eh` and `head_norm` are the module's own. `eplb` is the layer's handle in the engine's
-    load balancer under EPLB, None otherwise.
+    `attn` bundles a trunk layer's MLA views at layer `num_hidden_layers`; `moe`
+    and `shared` bundle the bf16 routed experts and shared expert, and `enorm`,
+    `hnorm`, `eh` and `head_norm` are the module's own. `eplb` is the layer's
+    handle in the engine's load balancer under EPLB, None otherwise.
     """
 
     enorm: torch.Tensor
     hnorm: torch.Tensor
     eh: torch.Tensor
     norm1: torch.Tensor
-    qa: torch.Tensor
-    q_norm: torch.Tensor
-    qb: torch.Tensor
-    kva: torch.Tensor
-    kv_norm: torch.Tensor
-    kvb: torch.Tensor
-    k_b: torch.Tensor
-    v_b_t: torch.Tensor
-    o: torch.Tensor
+    attn: MlaAttentionWeights
     norm2: torch.Tensor
     router: torch.Tensor
     router_bias: torch.Tensor
-    fc1: torch.Tensor
-    fc2: torch.Tensor
-    sh_gu: torch.Tensor
-    sh_dn: torch.Tensor
+    moe: CutlassUnquantizedMoEWeights
+    shared: UnquantizedGatedMlpWeights
     head_norm: torch.Tensor
     eplb: EplbLayer | None
 
@@ -789,39 +978,33 @@ def _mtp_views(core: DeepseekV3DefaultModelingV2) -> _MtpWeights:
     d = core.dims
     w = core.w
     j = d.num_layers
-    hn = d.heads * d.nope
-    kvb = w[f"l{j}_kvb"]
     return _MtpWeights(
         enorm=w[f"l{j}_enorm"],
         hnorm=w[f"l{j}_hnorm"],
         eh=w[f"l{j}_eh"].t(),
         norm1=w[f"l{j}_norm1"],
-        qa=w[f"l{j}_qa"].t(),
-        q_norm=w[f"l{j}_q_norm"],
-        qb=w[f"l{j}_qb"].t(),
-        kva=w[f"l{j}_kva"].t(),
-        kv_norm=w[f"l{j}_kv_norm"],
-        kvb=kvb.t(),
-        k_b=kvb[:hn].reshape(d.heads, d.nope, d.kv_lora),
-        v_b_t=torch.transpose(kvb[hn:].reshape(d.heads, d.v_dim, d.kv_lora), 1, 2),
-        o=w[f"l{j}_o"].t(),
+        attn=_weights.MODEL_WEIGHTS.attn_weights(core, j),
         norm2=w[f"l{j}_norm2"],
         router=w[f"l{j}_router"].t(),
         router_bias=w[f"l{j}_router_bias"],
-        fc1=w[f"l{j}_fc1"],
-        fc2=w[f"l{j}_fc2"],
-        sh_gu=w[f"l{j}_sh_gu"].t(),
-        sh_dn=w[f"l{j}_sh_dn"].t(),
+        moe=_weights.MODEL_WEIGHTS.mtp_moe_weights(core, j),
+        shared=_weights.MODEL_WEIGHTS.mtp_shared_weights(core, j),
         head_norm=w[f"l{j}_head_norm"],
         eplb=core.eplb_layers.get(j),
     )
 
 
-def _mtp_shared(x: torch.Tensor, M: _MtpWeights) -> torch.Tensor:
+def _mtp_shared(x: torch.Tensor, shared: UnquantizedGatedMlpWeights) -> torch.Tensor:
     """The MTP layer's shared expert: one bf16 SwiGLU MLP over this rank's tokens. Under
     attention TP it is this rank's slice of the intermediate, and the result a partial
     sum."""
-    return cublas_mm(flashinfer_silu_and_mul(cublas_mm(x, M.sh_gu)), M.sh_dn)
+    return cublas_mm(flashinfer_silu_and_mul(cublas_mm(x, shared.fc1_weight)), shared.fc2_weight)
+
+
+def _mtp_max_t(core: DeepseekV3DefaultModelingV2) -> int:
+    """Return the row cap for one MTP `fused_moe` call."""
+    limit = getattr(core.model_config, "moe_max_num_tokens", None)
+    return min(_MTP_MAX_T, limit) if limit else _MTP_MAX_T
 
 
 def _mtp_experts(
@@ -831,7 +1014,7 @@ def _mtp_experts(
     tokens: Rows | None = None,
 ) -> torch.Tensor:
     """Route and run this rank's bf16 MTP experts -- its expert slots at its moe_tp slice
-    of the intermediate -- over `x`, at most `_MOE_MAX_T` rows a call. The result is this
+    of the intermediate -- over `x`, at most `_MTP_MAX_T` rows a call. The result is this
     rank's partial sum, the trunk's `_experts` at a different dtype, and under EPLB routed
     to slots the same way. It runs once per draft step, so under online EPLB the layer
     goes back to the balancer after the last of them, when the step's scope ends, not
@@ -845,11 +1028,11 @@ def _mtp_experts(
     indices gives structurally. Its `tp_size` / `tp_rank` only decide which rank adds the
     FC2 bias, and there is none: the moe_tp split is in the weights' shapes alone."""
     cfg = core.model_config.pretrained_config
-    d = core.dims
+    mtp_cap = _mtp_max_t(core)
     if M.eplb is not None:
         M.eplb.prepare()
     parts = []
-    for k, chunk in enumerate(torch.split(x, _MOE_MAX_T, 0)):
+    for k, chunk in enumerate(torch.split(x, mtp_cap, 0)):
         topk_w, topk_ids = noaux_tc_op(
             cublas_mm(chunk, M.router, None, torch.float32),
             M.router_bias,
@@ -858,28 +1041,108 @@ def _mtp_experts(
             cfg.num_experts_per_tok,
             float(cfg.routed_scaling_factor),
         )
-        start = k * _MOE_MAX_T
+        start = k * mtp_cap
         rows = rows_within(tokens, start, start + chunk.shape[0])
         with eplb_call(M.eplb, topk_ids, rows=rows) as (slot_ids, _):
-            parts.append(
-                fused_moe(
-                    input=chunk,
-                    token_selected_experts=slot_ids,
-                    token_final_scales=topk_w,
-                    fc1_expert_weights=M.fc1,
-                    fc1_expert_biases=None,
-                    fc2_expert_weights=M.fc2,
-                    fc2_expert_biases=None,
-                    output_dtype=chunk.dtype,
-                    quant_scales=[],
-                    tp_size=d.moe_tp,
-                    tp_rank=d.moe_tp_rank,
-                    ep_size=d.moe_ep,
-                    ep_rank=d.moe_ep_rank,
-                    activation_type=_FUSED_MOE_ACT_SWIGLU,
-                )[0]
-            )
+            parts.append(_mtp_runner(core, M, chunk, slot_ids, topk_w))
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
+
+
+def _mtp_runner(
+    core: DeepseekV3DefaultModelingV2,
+    M: _MtpWeights,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    alltoall: bool = False,
+    tuner_num_tokens: int | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """This rank's slots of the MTP layer over bf16 rows `x`, each row finalized to its
+    weighted sum over the slots this rank holds. `topk_ids` are global slot ids, `topk_w`
+    fp32. `alltoall`: the rows are what an alltoall dispatch received, whose combine reads
+    back only the rows that hold a token for this rank, so the kernel leaves the others
+    unwritten rather than zeroing them; `tuner_num_tokens` is then the round's tokens over
+    every rank, which the kernel's tactic is cached by, as it is for the rows before the
+    dispatch. With `out` the rows are written into it, which is returned."""
+    d = core.dims
+    top_k = core.model_config.pretrained_config.num_experts_per_tok
+    result = fused_moe(
+        input=x,
+        token_selected_experts=topk_ids,
+        token_final_scales=topk_w,
+        fc1_expert_weights=None,
+        fc1_expert_biases=None,
+        fc2_expert_weights=None,
+        fc2_expert_biases=None,
+        output_dtype=x.dtype,
+        quant_scales=[],
+        tp_size=d.moe_tp,
+        tp_rank=d.moe_tp_rank,
+        ep_size=d.moe_ep,
+        ep_rank=d.moe_ep_rank,
+        enable_alltoall=alltoall,
+        tuner_num_tokens=tuner_num_tokens if alltoall else None,
+        tuner_top_k=top_k if alltoall else None,
+        activation_type=_FUSED_MOE_ACT_SWIGLU,
+        out_tensor=out,
+        weights=M.moe,
+    )
+    return out if out is not None else result[0]
+
+
+def _mtp_experts_alltoall(
+    core: DeepseekV3DefaultModelingV2,
+    M: _MtpWeights,
+    x: torch.Tensor,
+    counts: tuple[int, ...],
+) -> torch.Tensor:
+    """The MTP layer's routed experts over this rank's own tokens `x` under wide expert
+    parallelism: `_experts_alltoall` with bf16 rows, the MTP layer's fp32 routing weights and
+    its bf16 experts (`_mtp_runner`). Each draft step is one pass over the layer; under
+    online EPLB the dispatch after the last draft step's last round carries this rank's
+    histogram, and the layer goes back to the balancer when the step's scope ends."""
+    cfg = core.model_config.pretrained_config
+    a2a = core.alltoall.mtp
+    cap = a2a.max_num_tokens_per_rank
+    rounds = alltoall_rounds(counts, cap)
+    if M.eplb is not None:
+        M.eplb.prepare()
+    outs = []
+    for r, sizes in enumerate(rounds):
+        chunk = x[r * cap : r * cap + sizes[core.rank]]
+        if chunk.shape[0]:
+            topk_w, topk_ids = noaux_tc_op(
+                cublas_mm(chunk, M.router, None, torch.float32),
+                M.router_bias,
+                cfg.n_group,
+                cfg.topk_group,
+                cfg.num_experts_per_tok,
+                float(cfg.routed_scaling_factor),
+            )
+        else:
+            topk_w, topk_ids = _no_routes(chunk, cfg.num_experts_per_tok, torch.float32)
+        last = r == len(rounds) - 1
+        with eplb_call(M.eplb, topk_ids, last=last, offset_by_ep_rank=True) as (slot_ids, _):
+            if not max(sizes):
+                outs.append(chunk)
+                continue
+            statistic = M.eplb.local_statistic() if M.eplb is not None else None
+            rx, _, rids, rw = moe_alltoall_dispatch(
+                a2a, chunk, None, slot_ids, topk_w, sizes, statistic
+            )
+            if statistic is not None:
+                M.eplb.gathered(moe_alltoall_gathered_statistic(a2a))
+            run = functools.partial(
+                _mtp_runner, core, M, alltoall=True, tuner_num_tokens=sum(sizes)
+            )
+            rows = moe_alltoall_combine_rows(a2a, max(sizes), chunk.shape[1])
+            outs.append(
+                moe_alltoall_combine(
+                    a2a, _received_in_runner_calls(run, _mtp_max_t(core), rows, rx, rids, rw)
+                )
+            )
+    return outs[0] if len(outs) == 1 else torch.cat(outs, 0)
 
 
 #: The expert call a routed block wraps: `(core, weights, x, tokens) -> this rank's partial
@@ -929,9 +1192,36 @@ RoutedBlock = Callable[
 ]
 
 
+def _routed_alltoall(
+    core: DeepseekV3DefaultModelingV2,
+    experts: Experts,
+    weights: tuple,
+    o: torch.Tensor,
+    dp_rows: _DpRows,
+) -> torch.Tensor:
+    """Wide expert parallelism: each rank holds its own tokens, and the expert call exchanges
+    them with the ranks that hold their slots (`_experts_alltoall`, `_mtp_experts_alltoall`),
+    so the result is the routed output of this rank's tokens, whole, with nothing padded."""
+    assert dp_rows.counts[core.rank] == o.shape[0], (
+        f"rank {core.rank} holds {o.shape[0]} rows but the count list says "
+        f"{dp_rows.counts[core.rank]} ({dp_rows.counts}); the other ranks would size this "
+        "rank's rows in the alltoall from the list"
+    )
+    return _ALLTOALL_EXPERTS[experts](core, weights, o, dp_rows.counts)
+
+
+#: The expert call `_routed_alltoall` runs in place of each expert call a block is given.
+_ALLTOALL_EXPERTS: dict[Callable, Callable] = {
+    _experts: _experts_alltoall,
+    _mtp_experts: _mtp_experts_alltoall,
+}
+
+
 def _routed_block(core: DeepseekV3DefaultModelingV2) -> RoutedBlock:
     """The routed-expert block this layout runs, chosen once per target. The trunk layers
     and the MTP layer share it: only the expert call inside the round trip differs."""
+    if core.use_moe_alltoall:
+        return _routed_alltoall
     return _routed_attention_dp if core.dp_size > 1 else _routed_on_every_token
 
 
@@ -941,6 +1231,30 @@ def _static_or_online_eplb(feature: MoeLoadBalancer) -> bool:
     also hands the balancer host copies of its experts, binds its slot weights and hands every
     layer back once per forward (`catalog/moe/eplb.py`)."""
     return feature.mode in ("static", "online")
+
+
+def _validate_core_weight_contracts(
+    core: DeepseekV3DefaultModelingV2, layer_weights: list[_LayerWeights]
+) -> None:
+    """Verify every trunk and MTP Attention, MLP, and MoE bundle against its layout contract."""
+    d = core.dims
+    for layer in layer_weights:
+        assert_mla_attention_weights_match_layout(layer.attn, d.attn_layout)
+        assert_nvfp4_gated_mlp_weights_match_layout(layer.mlp, d.mlp_layout)
+        if layer.moe is not None:
+            assert_trtllm_gen_nvfp4_weights_match_layout(layer.moe, d.moe_launch_layout)
+            assert layer.moe.local_num_experts == d.local_slots, (
+                f"layer.moe.local_num_experts ({layer.moe.local_num_experts}) "
+                f"must equal d.local_slots ({d.local_slots})"
+            )
+    if core._mtp is not None:
+        assert_mla_attention_weights_match_layout(core._mtp.attn, d.attn_layout)
+        assert_unquantized_gated_mlp_weights_match_layout(core._mtp.shared, d.mtp_shared_layout)
+        assert_cutlass_unquantized_weights_match_layout(core._mtp.moe, d.mtp_moe_launch_layout)
+        assert core._mtp.moe.local_num_experts == d.local_slots, (
+            f"core._mtp.moe.local_num_experts ({core._mtp.moe.local_num_experts}) "
+            f"must equal d.local_slots ({d.local_slots})"
+        )
 
 
 @MoeLoadBalancer.supported(when=_static_or_online_eplb)
@@ -977,11 +1291,7 @@ class PrefillTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
-        for layer in self._layer_weights:
-            if layer.moe is not None:
-                assert_trtllm_gen_nvfp4_weights_match_layout(
-                    layer.moe, self.core.dims.moe_launch_layout
-                )
+        _validate_core_weight_contracts(self.core, self._layer_weights)
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
@@ -1071,10 +1381,13 @@ class PrefillTarget:
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
         for i, L in enumerate(self._layer_weights):
-            q = cublas_mm(flashinfer_rmsnorm(cublas_mm(x, L.qa), L.q_norm, eps), L.qb)
-            kva = cublas_mm(x, L.kva)
+            q = cublas_mm(
+                flashinfer_rmsnorm(cublas_mm(x, L.attn.q_a_proj), L.attn.q_a_layernorm, eps),
+                L.attn.q_b_proj,
+            )
+            kva = cublas_mm(x, L.attn.kv_a_proj_with_mqa)
             ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
-            ckv = flashinfer_rmsnorm(ckv_raw, L.kv_norm, eps)
+            ckv = flashinfer_rmsnorm(ckv_raw, L.attn.kv_a_layernorm, eps)
             latent = torch.cat([ckv, k_pe], -1)
             q_ctx, q_gen = torch.split(q, [tc, gen], 0)
             latent_ctx, latent_gen = torch.split(latent, [tc, gen], 0)
@@ -1129,7 +1442,7 @@ class PrefillTarget:
                 latent_arg = latent_ctx
             # The context FMHA hard-codes V's row stride as the full packed [k_nope | v]
             # width and reads the column block, so V must stay this split view.
-            kv = cublas_mm(ckv_full, L.kvb)
+            kv = cublas_mm(ckv_full, L.attn.kv_b_proj)
             k_nope, v_view = torch.split(kv, [heads * nope, heads * v_dim], -1)
             k_nope_dst.copy_(torch.reshape(k_nope, [tkv, heads, nope]))
             if k_pe_full is not None:
@@ -1171,7 +1484,9 @@ class PrefillTarget:
                 # Over an fp8 pool `mla_rope_generation` reads this half to build the quantized
                 # query, so this BMM must be issued first on the same stream; overlapping them
                 # is a silent race (they only write disjoint halves on a bf16 pool).
-                fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=L.k_b, out=fq_nope_t)
+                fq_nope_t = bmm_out(
+                    a=torch.transpose(q_nope, 0, 1), b=L.attn.k_b_proj_trans, out=fq_nope_t
+                )
                 fused_q = mla_rope_generation(
                     fused_q=fused_q,
                     q_pe=q_pe,
@@ -1243,18 +1558,18 @@ class PrefillTarget:
                     **rope,
                     **call,
                 )
-                attn_gen_t = bmm_out(a=lat_out_t, b=L.v_b_t, out=attn_gen_t)
+                attn_gen_t = bmm_out(a=lat_out_t, b=L.attn.v_b_proj_trans, out=attn_gen_t)
 
-            o = cublas_mm(attn_out, L.o)
+            o = cublas_mm(attn_out, L.attn.o_proj)
             o, residual = self._residual_norm(o, residual, L.norm2)
             if L.router is None:
-                mlp_out = _dense_mlp(o, L, dt)
+                mlp_out = _dense_mlp(o, L.mlp, dt)
             else:
                 side = core._side_stream
                 main = torch.cuda.current_stream()
                 side.wait_stream(main)
                 with torch.cuda.stream(side):
-                    shared = _dense_mlp(o, L, dt)
+                    shared = _dense_mlp(o, L.mlp, dt)
                 routed = self._routed(core, _experts, L, o, dp_rows)
                 main.wait_stream(side)
                 mlp_out = torch.add(routed, shared)
@@ -1327,10 +1642,13 @@ class PrefillTarget:
         xn = flashinfer_rmsnorm(x, M.norm1, eps)
         attn_out = torch.empty([rows, heads * v_dim], dtype=dt, device=dev)
         attn_ctx, attn_gen = torch.split(attn_out, [tc, gen], 0)
-        q = cublas_mm(flashinfer_rmsnorm(cublas_mm(xn, M.qa), M.q_norm, eps), M.qb)
-        kva = cublas_mm(xn, M.kva)
+        q = cublas_mm(
+            flashinfer_rmsnorm(cublas_mm(xn, M.attn.q_a_proj), M.attn.q_a_layernorm, eps),
+            M.attn.q_b_proj,
+        )
+        kva = cublas_mm(xn, M.attn.kv_a_proj_with_mqa)
         ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
-        ckv = flashinfer_rmsnorm(ckv_raw, M.kv_norm, eps)
+        ckv = flashinfer_rmsnorm(ckv_raw, M.attn.kv_a_layernorm, eps)
         latent = torch.cat([ckv, k_pe], -1)
         q_ctx, q_gen = torch.split(q, [tc, gen], 0)
         latent_ctx, latent_gen = torch.split(latent, [tc, gen], 0)
@@ -1386,7 +1704,7 @@ class PrefillTarget:
         tkv = ctx_kv_tokens
         # The context FMHA hard-codes V's row stride as the full packed [k_nope | v]
         # width and reads the column block, so V must stay this split view.
-        kv = cublas_mm(ckv_full, M.kvb)
+        kv = cublas_mm(ckv_full, M.attn.kv_b_proj)
         k_nope, v_view = torch.split(kv, [heads * nope, heads * v_dim], -1)
         k = torch.empty([tkv, heads, qk_dim], dtype=dt, device=dev)
         k_nope_dst, k_pe_dst = torch.split(k, [nope, rope_dim], -1)
@@ -1430,7 +1748,9 @@ class PrefillTarget:
             fq_nope_t = torch.transpose(fq_nope, 0, 1)
             # Over an fp8 pool `mla_rope_generation` reads this half to build the quantized
             # query, so this BMM must be issued first on the same stream.
-            fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=M.k_b, out=fq_nope_t)
+            fq_nope_t = bmm_out(
+                a=torch.transpose(q_nope, 0, 1), b=M.attn.k_b_proj_trans, out=fq_nope_t
+            )
             cu_q = torch.empty([gen + 1], dtype=torch.int32, device=dev)
             cu_kv = torch.empty([gen + 1], dtype=torch.int32, device=dev)
             counter = torch.empty([1], dtype=torch.uint32, device=dev)
@@ -1511,7 +1831,7 @@ class PrefillTarget:
             )
             lat_out_t = torch.transpose(torch.reshape(lat_out, [gen, heads, kv_lora]), 0, 1)
             attn_gen_t = torch.transpose(torch.reshape(attn_gen, [gen, heads, v_dim]), 0, 1)
-            attn_gen_t = bmm_out(a=lat_out_t, b=M.v_b_t, out=attn_gen_t)
+            attn_gen_t = bmm_out(a=lat_out_t, b=M.attn.v_b_proj_trans, out=attn_gen_t)
 
         return _mtp_tail(self, M, attn_out, residual, dp_rows)
 
@@ -1555,11 +1875,7 @@ class DecodeTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
-        for layer in self._layer_weights:
-            if layer.moe is not None:
-                assert_trtllm_gen_nvfp4_weights_match_layout(
-                    layer.moe, self.core.dims.moe_launch_layout
-                )
+        _validate_core_weight_contracts(self.core, self._layer_weights)
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
@@ -1646,10 +1962,13 @@ class DecodeTarget:
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
         for i, L in enumerate(self._layer_weights):
-            q = cublas_mm(flashinfer_rmsnorm(cublas_mm(x, L.qa), L.q_norm, eps), L.qb)
-            kva = cublas_mm(x, L.kva)
+            q = cublas_mm(
+                flashinfer_rmsnorm(cublas_mm(x, L.attn.q_a_proj), L.attn.q_a_layernorm, eps),
+                L.attn.q_b_proj,
+            )
+            kva = cublas_mm(x, L.attn.kv_a_proj_with_mqa)
             ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
-            ckv = flashinfer_rmsnorm(ckv_raw, L.kv_norm, eps)
+            ckv = flashinfer_rmsnorm(ckv_raw, L.attn.kv_a_layernorm, eps)
             latent = torch.cat([ckv, k_pe], -1)
 
             q3 = torch.reshape(q, [gen, heads, qk_dim])
@@ -1657,7 +1976,9 @@ class DecodeTarget:
             # Over an fp8 pool `mla_rope_generation` reads this half to build the quantized
             # query, so this BMM must be issued first on the same stream; overlapping them
             # is a silent race (they only write disjoint halves on a bf16 pool).
-            fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=L.k_b, out=fq_nope_t)
+            fq_nope_t = bmm_out(
+                a=torch.transpose(q_nope, 0, 1), b=L.attn.k_b_proj_trans, out=fq_nope_t
+            )
             fused_q = mla_rope_generation(
                 fused_q=fused_q,
                 q_pe=q_pe,
@@ -1729,18 +2050,18 @@ class DecodeTarget:
                 **rope,
                 **call,
             )
-            attn_gen_t = bmm_out(a=lat_out_t, b=L.v_b_t, out=attn_gen_t)
+            attn_gen_t = bmm_out(a=lat_out_t, b=L.attn.v_b_proj_trans, out=attn_gen_t)
 
-            o = cublas_mm(attn_out, L.o)
+            o = cublas_mm(attn_out, L.attn.o_proj)
             o, residual = self._residual_norm(o, residual, L.norm2)
             if L.router is None:
-                mlp_out = _dense_mlp(o, L, dt)
+                mlp_out = _dense_mlp(o, L.mlp, dt)
             else:
                 side = core._side_stream
                 main = torch.cuda.current_stream()
                 side.wait_stream(main)
                 with torch.cuda.stream(side):
-                    shared = _dense_mlp(o, L, dt)
+                    shared = _dense_mlp(o, L.mlp, dt)
                 routed = self._routed(core, _experts, L, o, dp_rows)
                 main.wait_stream(side)
                 mlp_out = torch.add(routed, shared)
@@ -1805,10 +2126,13 @@ class DecodeTarget:
         xn = flashinfer_rmsnorm(x, M.norm1, eps)
         attn_out = torch.empty([rows, heads * v_dim], dtype=dt, device=dev)
         attn_gen = attn_out
-        q = cublas_mm(flashinfer_rmsnorm(cublas_mm(xn, M.qa), M.q_norm, eps), M.qb)
-        kva = cublas_mm(xn, M.kva)
+        q = cublas_mm(
+            flashinfer_rmsnorm(cublas_mm(xn, M.attn.q_a_proj), M.attn.q_a_layernorm, eps),
+            M.attn.q_b_proj,
+        )
+        kva = cublas_mm(xn, M.attn.kv_a_proj_with_mqa)
         ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
-        ckv = flashinfer_rmsnorm(ckv_raw, M.kv_norm, eps)
+        ckv = flashinfer_rmsnorm(ckv_raw, M.attn.kv_a_layernorm, eps)
         latent = torch.cat([ckv, k_pe], -1)
 
         q3 = torch.reshape(q, [gen, heads, qk_dim])
@@ -1818,7 +2142,7 @@ class DecodeTarget:
         fq_nope_t = torch.transpose(fq_nope, 0, 1)
         # Over an fp8 pool `mla_rope_generation` reads this half to build the quantized
         # query, so this BMM must be issued first on the same stream.
-        fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=M.k_b, out=fq_nope_t)
+        fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=M.attn.k_b_proj_trans, out=fq_nope_t)
         cu_q = torch.empty([gen + 1], dtype=torch.int32, device=dev)
         cu_kv = torch.empty([gen + 1], dtype=torch.int32, device=dev)
         counter = torch.empty([1], dtype=torch.uint32, device=dev)
@@ -1899,7 +2223,7 @@ class DecodeTarget:
         )
         lat_out_t = torch.transpose(torch.reshape(lat_out, [gen, heads, kv_lora]), 0, 1)
         attn_gen_t = torch.transpose(torch.reshape(attn_gen, [gen, heads, v_dim]), 0, 1)
-        attn_gen_t = bmm_out(a=lat_out_t, b=M.v_b_t, out=attn_gen_t)
+        attn_gen_t = bmm_out(a=lat_out_t, b=M.attn.v_b_proj_trans, out=attn_gen_t)
 
         return _mtp_tail(self, M, attn_out, residual, dp_rows)
 
@@ -1921,9 +2245,9 @@ def _mtp_tail(
     the norm itself. The shared expert runs before the routed one on the main stream, as
     the module's only MLP call per draft step."""
     core = target.core
-    o = cublas_mm(attn_out, M.o)
+    o = cublas_mm(attn_out, M.attn.o_proj)
     o, residual = target._residual_norm(o, residual, M.norm2)
-    shared = _mtp_shared(o, M)
+    shared = _mtp_shared(o, M.shared)
     routed = target._routed(core, _mtp_experts, M, o, dp_rows)
     _, residual = target._residual_norm(torch.add(routed, shared), residual, M.head_norm)
     return residual
