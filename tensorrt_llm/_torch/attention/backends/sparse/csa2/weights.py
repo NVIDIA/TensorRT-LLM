@@ -7,6 +7,7 @@ from torch import nn
 
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.quantization.utils import fp8_utils
+from tensorrt_llm.quantization.utils.fp8_block_scales import block_scale_values, ue8m0_codes
 
 _NATIVE_LINEARS = frozenset(("wq_a", "wq_b", "wkv", "index_wq_b", "o_b_proj"))
 
@@ -22,15 +23,12 @@ def expand_mxfp8_scales(scales: torch.Tensor, shape: tuple[int, int], block: int
     expected = tuple((dim + block - 1) // block for dim in shape)
     if tuple(scales.shape) != expected:
         raise ValueError(f"CSA2 FP8 scale geometry {tuple(scales.shape)} != {expected}")
-    values = torch.exp2(scales.float() - 127) if scales.dtype == torch.uint8 else scales.float()
-    if not bool((torch.isfinite(values) & (values > 0)).all()):
-        raise ValueError("CSA2 MXFP8 scales must be finite positive powers of two")
-    exponents = torch.log2(values)
-    if not bool(
-        ((exponents == exponents.round()) & (exponents >= -127) & (exponents <= 127)).all()
-    ):
-        raise ValueError("CSA2 MXFP8 cannot exactly represent non-UE8M0 checkpoint scales")
-    encoded = (exponents + 127).to(torch.uint8)
+    try:
+        encoded = ue8m0_codes(
+            scales if scales.dtype in (torch.uint8, torch.float8_e8m0fnu) else scales.float()
+        )
+    except ValueError as exc:
+        raise ValueError("CSA2 MXFP8 cannot exactly represent checkpoint scales") from exc
     return (
         encoded.repeat_interleave(block, 0)[: shape[0]]
         .repeat_interleave(block // 32, 1)[:, : shape[1] // 32]
@@ -105,29 +103,21 @@ def load_attention_weights(
                         raise ValueError(
                             "CSA2 fused grouped FP8 requires 128-aligned group dimensions"
                         )
-                    values = (
-                        torch.exp2(scales.float() - 127)
-                        if scales.dtype == torch.uint8
-                        else scales.float()
-                    )
+                    values = block_scale_values(scales)
                     if not bool((torch.isfinite(values) & (values > 0)).all()):
                         raise ValueError("CSA2 grouped FP8 scales must be finite and positive")
                     grouped_scales = values.reshape(num_groups, o_lora_rank // 128, -1)
                     groups_local = num_groups // tp_size
                     grouped_scales = (
                         grouped_scales.narrow(0, tp_rank * groups_local, groups_local)
-                        .to(parameter.device)
+                        .to(parameter.device, copy=True)
                         .contiguous()
                     )
                     grouped_block128 = True
                 else:
                     row_scales = expand_mxfp8_scales(scales, tuple(tensor.shape), block)
             else:
-                values = (
-                    torch.exp2(scales.float() - 127)
-                    if scales.dtype == torch.uint8
-                    else scales.float()
-                )
+                values = block_scale_values(scales)
                 tensor = (
                     tensor.float()
                     * values.repeat_interleave(block, 0).repeat_interleave(block, 1)[
@@ -176,14 +166,13 @@ def load_attention_weights(
                 raise RuntimeError(
                     "CSA2 native projections cannot use the dequantized MXFP8 fallback"
                 )
-            value = torch.ops.trtllm.block_scale_interleave(
-                row_scales.to(parameter.device).contiguous()
-            )
+            rows = row_scales.to(parameter.device).contiguous()
+            value = torch.ops.trtllm.block_scale_interleave(rows)
             if value.numel() != linear.weight_scale.numel():
                 raise ValueError(
                     "CSA2 native weight-scale allocation does not match checkpoint geometry"
                 )
-            native_scales[owner_name] = value.reshape_as(linear.weight_scale)
+            native_scales[owner_name] = value.reshape_as(linear.weight_scale), rows
     if native:
         existing_scale = getattr(module, "o_a_proj_scale", None)
         if existing_scale is not None:
@@ -224,8 +213,12 @@ def load_attention_weights(
         for name, parameter in module.named_parameters():
             if name in prepared:
                 parameter.copy_(prepared[name])
-        for name, scales in native_scales.items():
-            module.get_submodule(name).weight_scale.copy_(scales)
+        for name, (scales, rows) in native_scales.items():
+            linear = module.get_submodule(name)
+            linear.weight_scale.copy_(scales)
+            # The draft's captured small-M GEMMs use the unswizzled scales.
+            if linear._lowm_scale_lin is not None:
+                linear._lowm_scale_lin.copy_(rows)
         if native:
             if grouped_block128 and get_sm_version() == 120:
                 # The SM120 FP8 block-scaling BMM reads packed UE8M0 scales.
@@ -241,7 +234,6 @@ def load_attention_weights(
                     num_groups=weight.shape[0],
                     is_sfa=False,
                 )
-            existing_scale = getattr(module, "o_a_proj_scale", None)
             if (
                 existing_scale is not None
                 and existing_scale.shape == grouped_scales.shape

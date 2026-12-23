@@ -7,6 +7,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
 modeling = importlib.import_module(
     "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling"
 )
@@ -40,6 +42,16 @@ def test_released_checkpoint_replays_from_layer_20_over_140_rows():
     assert modeling._replay_policy(_cfg(), _mc()) == (20, 140)
 
 
+@pytest.mark.cpu_only
+def test_embedded_draft_captures_across_the_replay_boundary():
+    spec = NS(
+        spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+        draft_is_embedded_in_target=True,
+        target_layer_ids=[0, 20, 39],
+    )
+    assert modeling._replay_policy(_cfg(), _mc(spec=spec)) == (20, 140)
+
+
 def test_window_follows_the_env_and_must_exceed_the_sliding_window(monkeypatch):
     monkeypatch.setenv("TRTLLM_V41_BOUNDED_REPLAY_TOKENS", "200")
     assert modeling._replay_policy(_cfg(), _mc()) == (20, 200)
@@ -57,7 +69,14 @@ def test_switch_off(monkeypatch):
     "cfg,mc",
     [
         (_cfg(), _mc(pp=2)),
-        (_cfg(), _mc(spec=object())),  # speculative workers keep full prefill
+        (
+            _cfg(),
+            _mc(
+                spec=NS(
+                    spec_dec_mode=SpeculativeDecodingMode.DSPARK, draft_is_embedded_in_target=False
+                )
+            ),
+        ),
         (_cfg(kv_source_layer_ids=[]), _mc()),
         (_cfg(kv_source_layer_ids=[2, 8, 14, 18]), _mc()),  # the last source is pooled (ratio 2)
         (_cfg(engram_layer_ids=[1, 24]), _mc()),  # an engram layer in the decoder half

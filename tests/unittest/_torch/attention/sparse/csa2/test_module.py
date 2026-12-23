@@ -1105,6 +1105,8 @@ def test_native_mxfp8_projection_checkpoint_and_atomic_load(monkeypatch, q_lora_
     weights["wkv.weight"] = torch.zeros_like(weights["wkv.weight"])
     model.load_hf_weights(weights)
     assert not bool(model._fused_qkv_weight[q_lora_rank:].view(torch.uint8).any())
+    graph.replay()
+    torch.testing.assert_close(outputs[2], torch.zeros_like(outputs[2]), atol=0, rtol=0)
 
 
 @skip_pre_blackwell
@@ -1277,7 +1279,12 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
         model._o_a_mxfp8_scale = None
     # Without a TP reduction O-B takes the latent quantized by the O-A epilogue.
     model.o_b_proj.reduce_output = path != "mxfp8_latent"
-    names = ("mxfp8_mxfp8_gemm", "fused_inv_rope_fp8_quant_vllm_port", "cute_dsl_fp8_bmm_blackwell")
+    bmm_op = (
+        "cute_dsl_fp8_bmm_rubin"
+        if torch.cuda.get_device_capability() == (10, 7)
+        else "cute_dsl_fp8_bmm_blackwell"
+    )
+    names = ("mxfp8_mxfp8_gemm", "fused_inv_rope_fp8_quant_vllm_port", bmm_op)
     calls = []
     for name in names:
         original = getattr(torch.ops.trtllm, name)
@@ -1293,10 +1300,10 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
         model._project_output(values.clone(), positions)
     if path in ("small_m", "mxfp8", "mxfp8_latent"):
         assert "fused_inv_rope_fp8_quant_vllm_port" not in calls
-        assert "cute_dsl_fp8_bmm_blackwell" not in calls
+        assert bmm_op not in calls
     elif block == 128:
         assert "fused_inv_rope_fp8_quant_vllm_port" in calls
-        assert "cute_dsl_fp8_bmm_blackwell" in calls
+        assert bmm_op in calls
         # The fused context kernel's FP8 projection input replaces the separate quantizer exactly.
         prequantized = torch.ops.trtllm.fused_inv_rope_fp8_quant_vllm_port(
             values,

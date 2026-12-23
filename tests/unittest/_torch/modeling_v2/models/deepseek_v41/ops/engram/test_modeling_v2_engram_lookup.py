@@ -27,15 +27,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_looku
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_packed import (
     engram_lookup_packed,
     engram_packed_projection,
+    engram_packed_to_mxfp8,
 )
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10),
     reason="the engram lookup is a Blackwell (sm_10x) kernel",
 )
-_SM103 = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="SM103 kernels",
+_PACKED = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="SM103 or SM107 packed Engram kernels",
 )
 
 DIM, BLOCK = 128, 32
@@ -138,7 +139,7 @@ def _table(rows, dim, gen, mxfp4=False):
     return weight, scale
 
 
-@_SM103
+@_PACKED
 @pytest.mark.parametrize(
     "cell", engram_lookup_packed.CELLS, ids=[c.why[:44] for c in engram_lookup_packed.CELLS]
 )
@@ -171,7 +172,7 @@ def test_lookup_cells(cell, certifying):  # noqa: F811
     )  # the row padding is not written
 
 
-@_SM103
+@_PACKED
 @pytest.mark.parametrize(
     "cell", engram_packed_projection.CELLS, ids=[c.why[:44] for c in engram_packed_projection.CELLS]
 )
@@ -206,3 +207,16 @@ def test_projection_cells(cell, certifying):  # noqa: F811
     ref = engram_packed_projection.reference(rows, weight, scale, None, alpha)
     assert got.shape == (s["m"], s["n"]) and got.dtype == torch.bfloat16
     assert _rel(got, ref) < 1e-2, _rel(got, ref)
+
+    if s["m"] == 9500 and torch.cuda.get_device_capability() == (10, 7):
+        # MV2-EXCEPTION(unit-test): changing alpha rank used to reuse an incompatible GEMM signature.
+        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+            cute_dsl_mxfp8_prefill_gemm_rubin,
+        )
+
+        values, codes = engram_packed_to_mxfp8(rows, k)
+        swizzled = mxfp8_swizzled_scales(scale)
+        for factor in (alpha, alpha.view(())):
+            result = cute_dsl_mxfp8_prefill_gemm_rubin(values, weight, codes, swizzled, factor)
+            assert result is not None
+            torch.testing.assert_close(result, got, atol=0, rtol=0)

@@ -1604,10 +1604,6 @@ class ModelConfig(Generic[TConfig]):
             "modules_to_not_convert":
             hf_quant_config.get("modules_to_not_convert"),
         }
-        if block_size != (128, 128):
-            logger.info("DeepSeek-V4.1: grouped output and shared-expert FP8 "
-                        "weights are requantized from "
-                        f"{list(block_size)} to [128, 128] at load.")
         return ModelConfig.load_hf_quant_config(as_128, 'TRTLLM')[0]
 
     @staticmethod

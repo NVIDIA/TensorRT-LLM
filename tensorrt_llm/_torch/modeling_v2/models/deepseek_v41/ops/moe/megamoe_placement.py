@@ -26,7 +26,7 @@ misses makes the controller refuse to move the layer instead of moving it partia
 from __future__ import annotations
 
 import weakref
-from typing import Callable, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -56,10 +56,15 @@ def megamoe_placement_controller():
 class _SlotView:
     """The weights owner the controller sees: per-slot tensors by its names, the rest by the layer's own names."""
 
-    def __init__(self, layer: torch.nn.Module, on_change: Callable[[List[int]], None]):
+    def __init__(
+        self,
+        layer: torch.nn.Module,
+        on_change: Callable[[List[int]], None],
+        slot_names: Mapping[str, str],
+    ):
         self._layer = weakref.ref(layer)
         self._on_change = on_change
-        self._attr_of = dict(SLOT_NAMES)
+        self._attr_of = dict(slot_names)
 
     def __getattr__(self, name: str):
         attr = self.__dict__.get("_attr_of", {}).get(name)
@@ -110,6 +115,8 @@ def megamoe_placement_register(
     assignments: Sequence[int],
     on_change: Callable[[List[int]], None],
     controller=None,
+    *,
+    slot_names: Optional[Mapping[str, str]] = None,
 ) -> Optional[MegaMoePlacement]:
     """Register `layer` (slot -> expert `assignments`, `slots_per_rank` slots per EP rank) with the engine's warmup
     placement controller (`controller`, default: this build's), or return None when there is none or it keeps the
@@ -119,7 +126,9 @@ def megamoe_placement_register(
     target rewrites its slot table in place and keeps `new` as its assignment."""
     from tensorrt_llm._torch.moe.fused_moe.moe_warmup_placement import _SLOT_PARAM_NAMES
 
-    missing = sorted(set(SLOT_NAMES) - set(_SLOT_PARAM_NAMES))
+    if slot_names is None:
+        slot_names = SLOT_NAMES
+    missing = sorted(set(slot_names) - set(_SLOT_PARAM_NAMES))
     if missing:
         raise RuntimeError(
             f"the engine's warmup placement no longer moves {missing}; update SLOT_NAMES"
@@ -127,7 +136,7 @@ def megamoe_placement_register(
     controller = controller if controller is not None else megamoe_placement_controller()
     if controller is None:
         return None
-    view = _SlotView(layer, on_change)
+    view = _SlotView(layer, on_change, slot_names)
     index = controller.register_layer(
         view, _StaticTable(), num_experts, top_k, slots_per_rank, list(assignments)
     )

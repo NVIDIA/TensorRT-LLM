@@ -6226,7 +6226,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         output_dtype: torch.dtype = torch.bfloat16,
         use_tvm_ffi: bool = True,
     ) -> None:
-        batch_size, m, k = mat_a.shape[0], mat_a.shape[1], mat_a.shape[2]
+        batch_size, m = mat_a.shape[0], mat_a.shape[1]
         n = mat_b.shape[1]
         assert output.dtype == torch.bfloat16, "CuTe DSL fp8 bmm output dtype must be bf16"
         assert output.shape == (batch_size, m,
@@ -11011,7 +11011,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         output: torch.Tensor,
         use_tvm_ffi: bool = True,
     ) -> None:
-        batch_size, m, k = mat_a.shape[0], mat_a.shape[1], mat_a.shape[2]
+        batch_size, m = mat_a.shape[0], mat_a.shape[1]
         n = mat_b.shape[1]
         assert output.dtype == torch.bfloat16, "CuTe DSL bf16 bmm output dtype must be bf16"
         assert output.shape == (
@@ -11145,7 +11145,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         mat_b: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
-        batch_size, m, k = mat_a.shape[0], mat_a.shape[1], mat_a.shape[2]
+        batch_size, m = mat_a.shape[0], mat_a.shape[1]
         n = mat_b.shape[1]
         _check_bf16_bmm_fp8out_args(output)
         assert output.shape == (batch_size, m, n)
@@ -11482,7 +11482,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         output: torch.Tensor,
         use_tvm_ffi: bool = True,
     ) -> None:
-        m, k = mat_a.shape[0], mat_a.shape[1]
+        m = mat_a.shape[0]
         n = mat_b.shape[0]
         assert output.dtype in (torch.bfloat16, torch.float32), \
             "CuTe DSL bf16 gemm output dtype must be bf16 or fp32"
@@ -13151,7 +13151,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         output: torch.Tensor,
         use_tvm_ffi: bool = True,
     ) -> None:
-        batch_size, m, k = mat_a.shape[0], mat_a.shape[1], mat_a.shape[2]
+        batch_size, m = mat_a.shape[0], mat_a.shape[1]
         n = mat_b.shape[1]
         assert output.dtype == torch.bfloat16, "CuTe DSL bf16 bmm output dtype must be bf16"
         assert output.shape == (
@@ -13539,7 +13539,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         output: torch.Tensor,
         use_tvm_ffi: bool = True,
     ) -> None:
-        m, k = mat_a.shape[0], mat_a.shape[1]
+        m = mat_a.shape[0]
         n = mat_b.shape[0]
         assert output.dtype in (torch.bfloat16, torch.float32), \
             "CuTe DSL bf16 gemm output dtype must be bf16 or fp32"
@@ -17061,13 +17061,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     max_active_preferred_clusters = get_max_activate_clusters(
                         preferred_cluster_shape_mn[0] *
                         preferred_cluster_shape_mn[1])
+                # A scalar and a one-element vector have different DLPack signatures.
                 cache_key = (kernel_variant, sf_vec_size, mma_tiler_mnk,
                              mma_inst_shape, preferred_cluster_shape_mn,
                              cluster_shape_mn, swap_ab, use_prefetch,
                              raster_order, scheduler_mode, split_k,
                              swizzle_size, fp32_partials,
                              locality_domain_half_gemm, self.use_tvm_ffi,
-                             max_active_preferred_clusters, max_active_clusters)
+                             max_active_preferred_clusters, max_active_clusters,
+                             alpha_tensor.dim())
                 alpha_cute_tensor = cute.runtime.from_dlpack(alpha_tensor)
 
                 # get stream

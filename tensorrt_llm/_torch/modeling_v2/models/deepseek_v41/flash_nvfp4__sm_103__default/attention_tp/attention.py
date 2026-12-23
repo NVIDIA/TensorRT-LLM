@@ -26,7 +26,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16
     csa2_bf16_lowm_proj,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compressor import (
-    csa2_compressor_project,
     csa2_owner_slots,
     owner_slot_descriptors,
 )
@@ -56,6 +55,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_replay_compression import (
+    csa2_replay_compress,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
     csa2_direct_decode,
@@ -166,6 +168,7 @@ class StepCtx:
     # [nreq] int64: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
     # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
     hist_end: Optional[torch.Tensor] = None
+    hist_rows: Optional[Tuple[int, ...]] = None  # Host copy of hist_end for replay planning.
 
 
 def _unpublished_history(
@@ -766,9 +769,10 @@ class _Attention(nn.Module):
         else:
             src = csa2_bf16_lowm_proj(x, self.c_wkv)
             state, starts, ends, cu_comp = (None,) * 4, plan["ends"], plan["ends"], plan["cu_seq"]
-        lat, k_raw = csa2_compressor_project(
+        lat, k_raw = csa2_replay_compress(
+            ctx,
             src,
-            *state,
+            state,
             ends,
             starts,
             plan["cu_seq"],

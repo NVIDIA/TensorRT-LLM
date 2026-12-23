@@ -110,7 +110,7 @@ class Csa2SparseContextOAInput(OpWrapper):
     None); `bmm1` `[2]` is `q_dequant * kv_dequant * softmax_scale` and its log2(e) multiple, `bmm2` `[1]` the bank's
     dequant scale (all three from `csa2_shared_stage`)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep2: 8 groups of 8 heads, 300 queries of 192 keys",
@@ -119,6 +119,10 @@ class Csa2SparseContextOAInput(OpWrapper):
         Cell(
             why="dep2: a 2051-query chunk (scale rows padded), 640 key slots",
             spec=dict(n=2051, rows=6000, keys=640, groups=8),
+        ),
+        Cell(
+            why="SM107 E4M3 queries with partial contiguous and scattered key blocks",
+            spec=dict(n=4099, rows=2048, keys=256, groups=8, token_major=True),
         ),
     )
     note = """
@@ -132,9 +136,32 @@ class Csa2SparseContextOAInput(OpWrapper):
         n = q.shape[0]
         width = HEADS // groups * HEAD_DIM
         data = torch.empty(groups, n, width, dtype=torch.float8_e4m3fn, device=q.device)
-        scale = torch.empty(
-            groups, width // 128, (n + 3) // 4 * 4, dtype=torch.float32, device=q.device
-        )
+        padded = (n + 3) // 4 * 4
+        if (
+            n >= 4096
+            and groups == 8
+            and q.dtype == torch.float8_e4m3fn
+            and q_scale is None
+            and pos.dtype == torch.int32
+            and indices.shape[1] > 0
+            and indices.shape[1] % 4 == 0
+            and torch.cuda.get_device_capability(q.device) == (10, 7)
+            and all(
+                t.is_contiguous() and t.data_ptr() % 16 == 0
+                for t in (q, bank, indices, lens, bmm1, bmm2, sink, pos, cos_sin)
+            )
+        ):
+            from tensorrt_llm._torch.kernels.rubin.sparse_context_sm107 import sparse_context_sm107
+
+            # Each token writes its 32 scales together. O-A consumes the transposed view directly.
+            scale = torch.empty(
+                groups, padded, width // 128, dtype=torch.float32, device=q.device
+            ).transpose(1, 2)
+            sparse_context_sm107(
+                q, bank, indices, lens, bmm1, bmm2, sink, data, scale, pos, cos_sin
+            )
+            return data, scale
+        scale = torch.empty(groups, width // 128, padded, dtype=torch.float32, device=q.device)
         torch.ops.trtllm.csa2_sparse_context(
             bank, q, q_scale, indices, lens, bmm1, bmm2, sink, data, scale, pos, cos_sin
         )

@@ -44,6 +44,7 @@ def _outer(core):
     outer = object.__new__(modeling.ModelingV2DeepseekV41FlashNvfp4Sm103Dep2)
     nn.Module.__init__(outer)
     outer.model = core
+    outer.spec_worker = None
     outer.lm_head = None
     outer.logits_processor = NS(
         forward=lambda out, head, md, ctx_logits: ("logits", out, ctx_logits)
@@ -84,3 +85,50 @@ def test_a_failed_forward_leaves_the_replay_unconsumed():
         )
     assert not reqs[0].py_ced_replay.consumed and reqs[0].py_ced_replay.num_tokens == 4
     assert core._recovery is None  # the failed step's plan is not left for the next forward
+
+
+@pytest.mark.cpu_only
+def test_draft_capture_preserves_original_rows_and_ignores_graph_padding():
+    """A compacted decoder pass writes only its live suffix into the full prompt buffer."""
+    spec = object.__new__(modeling.DSparkSpecMetadata)
+    spec._capture_layer_set = frozenset({20})
+    spec._layer_to_idx = {20: 0}
+    spec.hidden_size = 2
+    spec.captured_hidden_states = torch.full((5, 2), -1.0)
+    positions = torch.arange(5, dtype=torch.int32)
+    ctx = modeling._LayerContext(
+        pos=positions,
+        rid=torch.zeros(5, dtype=torch.long),
+        cs=positions,
+        ce=positions,
+        segs=[(0, 5, 0, 5)],
+        kvm=None,
+        rope={},
+        nreq=1,
+        spec_metadata=spec,
+    )
+    plan = NS(
+        replays_local_tokens=True,
+        rows=torch.tensor([3, 4]),
+        replay_seq_lens=torch.tensor([2]),
+        swa_floors=[3],
+    )
+    core = _core()
+    metadata = NS(seq_lens=[5], num_contexts=1, decoder_replay_plan=plan)
+    core(metadata, spec_metadata=spec)
+    assert spec.context_capture_lens == (2,)
+    layer = NS(
+        layer_idx=20, publish_global=lambda *args: None, attn=lambda h, ctx, out: out.copy_(h)
+    )
+    residual = torch.arange(20, dtype=torch.float32).view(5, 2, 2)
+    kept, _, compact, _ = core._enter_decoder(layer, residual, residual[:, 0], ctx, plan)
+    padded = torch.cat((kept, torch.zeros_like(kept)))
+    live = NS(rows=2, ctx=compact)
+    modeling._Layer._attn_live(layer, torch.zeros(4, 2), padded, live)
+    expected = torch.full((5, 2), -1.0)
+    expected[3:] = residual[3:].mean(dim=1)
+    torch.testing.assert_close(spec.captured_hidden_states, expected)
+
+    metadata.decoder_replay_plan = None
+    core(metadata, spec_metadata=spec)
+    assert spec.context_capture_lens is None

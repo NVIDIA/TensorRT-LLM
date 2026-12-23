@@ -7,7 +7,7 @@
   over the dequantized weights. Weights are requantized from random bf16 with `requantize_block128`; the gate is a
   relative RMS error of 6%: from the context chunk on both activations are quantized to FP8 E4M3 per 1x128 block
   (3 mantissa bits) and the reference keeps them exact; measured 4.2-4.4%. The prequantized form must also be bitwise
-  the one that quantizes the input itself. The block-128 requantization of power-of-two-scaled E4M3 values is exact.
+  the one that quantizes the input itself. The K32 tests use different exponents within each 128-column tile.
 * `megamoe_pack_shared_expert` (the MegaMoE kernel's fused shared expert): the MXFP8 weight packing keeps every
   dequantized weight, and is bitwise the engine's packing of a 128-block shared expert (a changed memory layout).
 """
@@ -33,7 +33,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.shared_expert_f
     requantize_block128,
     shared_expert_fp8_deep_gemm,
     shared_expert_fp8_deep_gemm_prequant,
+    shared_expert_k32,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.shared_expert import K32SharedExpert
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 _SM103 = pytest.mark.skipif(
@@ -82,8 +84,40 @@ def test_shared_expert_fp8_cells(op, cell, certifying):  # noqa: F811
     assert _rel(y, ref) < 0.06, _rel(y, ref)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 K32 shared expert",
+)
+@pytest.mark.parametrize(
+    "cell", shared_expert_k32.CELLS, ids=[c.why for c in shared_expert_k32.CELLS]
+)
+def test_shared_expert_k32(cell, certifying):  # noqa: F811
+    certifying(shared_expert_k32)
+    gen = gen_for(cell)
+    rows, hidden, width = cell.spec["m"], 5120, cell.spec["inter"]
+    expert = K32SharedExpert(hidden, width, 10.0).to(DEV)
+    weights = {}
+    for name in ("w1", "w3", "w2"):
+        n, k = (hidden, width) if name == "w2" else (width, hidden)
+        weights[name + ".weight"] = torch.randn(n, k, device=DEV, generator=gen).to(E4M3)
+        weights[name + ".scale"] = torch.randint(
+            118, 123, (n // 32, k // 32), generator=gen, device=DEV, dtype=torch.uint8
+        )
+    expert.load(weights, "", DEV)
+    x = torch.randn(rows, hidden, generator=gen, device=DEV).bfloat16()
+    y = expert(x)
+    if cell.spec["fp8"]:
+        _, _, a, sf = nvfp4_fp8_quantize(x, torch.ones(1, device=DEV))
+        assert torch.equal(expert.forward_fp8(a, sf), y)
+    ref = shared_expert_k32.reference(
+        x, expert.w13, expert.sf13, expert.w2, expert.sf2, expert.limit
+    )
+    assert y.shape == ref.shape == (rows, hidden) and y.dtype == torch.bfloat16
+    assert _rel(y, ref) < 0.06, _rel(y, ref)
+
+
 def test_requant_keeps_pow2_scaled_e4m3_exactly():
-    """A weight that is E4M3 times power-of-two 32x32 scales (the checkpoint's form) requantizes without loss."""
+    """The block-128 conversion is exact when all rescaled E4M3 values stay normal."""
     gen = torch.Generator(device=DEV).manual_seed(3)
     # normal-range E4M3 codes (|q| in [1, 448]) and block exponents within 2**4 of each other: rescaling to the coarser
     # tile's scale keeps every value in E4M3's normal range, where it is exact

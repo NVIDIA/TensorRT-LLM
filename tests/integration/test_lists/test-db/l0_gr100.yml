@@ -13,6 +13,13 @@ l0_gr100:
       stage: post_merge
       backend: pytorch
   tests:
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_lookup.py -k "projection_cells or lookup_cells" TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_replay_compression.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_o_projection.py -k K32 TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_sparse_context_sm107.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_shared_expert_fp8.py -k shared_expert_k32 TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2/ops/moe/test_modeling_v2_route_slots.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_cute_dsl_moe_nvfp4.py TIMEOUT (10)
   - unittest/_torch/modeling_v2/models/minimax_m3/test_shared_kernel_contracts.py
   # MiniMax-M3 family code shared with MiniMax-M3.1-Flash.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_step_hooks_gpu.py
@@ -136,6 +143,7 @@ l0_gr100:
   - unittest/_torch/attention/sparse/csa2/test_backend.py -k "prims_ts"
   - unittest/_torch/attention/sparse/csa2/test_module.py -k "prims_ts"
   - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py TIMEOUT (90)
+  - unittest/_torch/modules/test_gated_mlp.py::test_sm107_k32_shared_expert_refit
   - unittest/_torch/modules/test_mxfp8_linear.py::test_sm107_mxfp8_prefill_linear_matches_reference
   - unittest/_torch/modules/test_mxfp8_linear.py::test_sm107_mxfp8_o_b_loaded_tactic_graph
   - unittest/_torch/attention/sparse/csa2/test_block_select.py::test_block_select_matches_topk_decode

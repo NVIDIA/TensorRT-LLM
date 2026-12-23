@@ -31,6 +31,7 @@ from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.quantization.utils.fp8_block_scales import block_scale_values
 
 from ..attention.backends.sparse.csa2.ced import prepare_ced_global_kv
 from ..attention.backends.sparse.csa2.decoder_replay import (
@@ -3589,7 +3590,7 @@ _V41_NATIVE_FP8_STEM_TAILS = (
     ".attn.wo_b",
 )
 
-# The fused grouped output and shared-expert GEMMs still require block-128 scales.
+# Only consumers that require block-128 weights need these conversions.
 _V41_REQUANT_STEM_TAILS = (
     ".attn.wo_a",
     ".ffn.shared_experts.w1",
@@ -3955,6 +3956,7 @@ def _remap_deepseek_v41_checkpoint_keys(
     keep_mtp_layers: int = 0,
     load_vision_bias: bool = False,
     quantization_config: Optional[Dict[str, Any]] = None,
+    native_k32: bool = False,
     context_only_split: int | None = None,
     context_only_precompute: bool = False,
     routed_moe_scale_names: Optional[Dict[int, str]] = None,
@@ -3965,10 +3967,9 @@ def _remap_deepseek_v41_checkpoint_keys(
     it: the attention / FFN / MTP / compressor renames are identical, so the only
     V4.1-specific work is what the pre-pass does.
 
-    1. **Preserve native FP8 pairs.** CSA2 Linear projections keep their
-       checkpoint weights and block-32 scales. Only grouped ``wo_a`` and shared
-       experts in ``_V41_REQUANT_STEM_TAILS`` need block-128 requantization for
-       their current kernels. Routed experts and Engram retain their own policies.
+    1. **Preserve native FP8 pairs.** CSA2 projections keep their checkpoint weights
+       and scales. Only block-128 consumers require conversion of ``wo_a`` and the
+       shared experts. Routed experts and Engram retain their own policies.
 
     2. **Rename the engram sub-modules** (``embed``/``wkv``/``q_weight``/``k_weight``).
        V4's ``_rename_layer_subkey`` falls through with ``return rest`` for
@@ -4031,9 +4032,13 @@ def _remap_deepseek_v41_checkpoint_keys(
         if stem.endswith((".engram.wkv", *_V41_NATIVE_FP8_STEM_TAILS)):
             continue
         if stem.endswith(_V41_REQUANT_STEM_TAILS):
+            if native_k32:
+                if layout.stored_block != (32, 32):
+                    raise ValueError(f"{stem}: native K32 requires 32x32 checkpoint blocks")
+                continue
             requant_stems.add(stem)
-        else:
-            dequant_stems.add(stem)
+            continue
+        dequant_stems.add(stem)
 
     # Convert each weight/scale pair once, releasing it after both keys are emitted.
     requant_pairs: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
@@ -4138,7 +4143,7 @@ def _dequantize_block32(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tens
     s = scale[:] if not isinstance(scale, torch.Tensor) else scale
     y = weight_dequant(
         x.contiguous().cuda(),
-        s.float().contiguous().cuda(),
+        block_scale_values(s).contiguous().cuda(),
         block_size=_V41_FP8_BLOCK_SIZE,
     )
     return y.to(torch.bfloat16).cpu()

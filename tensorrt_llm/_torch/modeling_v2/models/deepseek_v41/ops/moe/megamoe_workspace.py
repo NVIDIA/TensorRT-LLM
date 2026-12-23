@@ -21,17 +21,18 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _LADDER = (256, 1024, 4096)
+_SM107_LADDER = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
 
 
 class MegaMoeTokenBuckets(OpWrapper):
     """The `max_tokens_per_rank` ladder: one compiled kernel and one symmetric buffer per rung.
 
-    Rungs of `(256, 1024, 4096)` below `max_num_tokens`, then `max_num_tokens` itself (4096 when it
-    is 0). Every EP rank must derive the same ladder from the same inputs: a rank on another rung
+    Use all architecture-specific rungs below the cap, then the cap itself (4096 when unset).
+    Every EP rank must derive the same ladder from the same inputs: a rank on another rung
     launches a differently sized kernel and the NVLink barrier never completes.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep32 (max_num_tokens 150): a single rung",
@@ -53,25 +54,40 @@ class MegaMoeTokenBuckets(OpWrapper):
             why="unset (0) means the full ladder",
             spec=dict(max_num_tokens=0, expected=(256, 1024, 4096)),
         ),
+        Cell(
+            why="SM107 cap between decode buckets",
+            spec=dict(sm_version=107, max_num_tokens=320, expected=(32, 64, 128, 192, 256, 320)),
+        ),
+        Cell(
+            why="SM107 last decode bucket",
+            spec=dict(
+                sm_version=107,
+                max_num_tokens=1024,
+                expected=(32, 64, 128, 192, 256, 384, 512, 1024),
+            ),
+        ),
     )
     note = "V2 keeps the coarse engine ladder. The finer SM103 Flash ladder requires V1 provider sizing."
 
     def __call__(self, max_num_tokens: int, sm_version: int = 103) -> List[int]:
         full = int(max_num_tokens) if int(max_num_tokens) > 0 else 4096
-        return sorted({b for b in _LADDER if b < full} | {full})
+        ladder = _SM107_LADDER if sm_version == 107 else _LADDER
+        return [b for b in ladder if b < full] + [full]
 
     def reference(self, max_num_tokens: int, sm_version: int = 103) -> List[int]:
         """The rungs below the cap, then the cap, written out rung by rung."""
         full = max_num_tokens if max_num_tokens > 0 else 4096
         rungs = []
+        if sm_version == 107:
+            rungs.extend(size for size in (32, 64, 128, 192, 384, 512) if size < full)
         for rung in (256, 1024, 4096):
             if rung < full:
                 rungs.append(rung)
-        return rungs + [full]
+        return sorted(rungs) + [full]
 
     def is_valid(self, max_num_tokens: int, sm_version: int = 103) -> None:
         assert max_num_tokens >= 0, "a negative cap is read as unset"
-        assert sm_version == 103, "the ladder is certified for sm_103 (the argument is not read)"
+        assert sm_version in (103, 107)
 
 
 megamoe_token_buckets = MegaMoeTokenBuckets()
@@ -193,10 +209,19 @@ def megamoe_symm_regions(
     return provider.get_regions()
 
 
+def megamoe_index_dtype(device: torch.device | str | int) -> torch.dtype:
+    """Match the index type in the MegaMoE launch descriptor."""
+    if torch.device(device).type != "cuda":
+        return torch.int64
+    return torch.int32 if torch.cuda.get_device_capability(device) == (10, 7) else torch.int64
+
+
 def megamoe_topk_idx_buffer(max_tokens_per_rank: int, num_topk: int, device="cuda") -> torch.Tensor:
-    """The rank-local expert-slot buffer `[max_T, top_k]` int64, all -1 (an idle row).
+    """The rank-local expert-slot buffer `[max_T, top_k]`, all -1 (an idle row).
 
     Plain device memory, not symmetric: peers never read it. Rows past the live token count must
     stay -1 (the dispatch skips them), which `megamoe_stage_inputs` maintains.
     """
-    return torch.full((max_tokens_per_rank, num_topk), -1, dtype=torch.int64, device=device)
+    return torch.full(
+        (max_tokens_per_rank, num_topk), -1, dtype=megamoe_index_dtype(device), device=device
+    )

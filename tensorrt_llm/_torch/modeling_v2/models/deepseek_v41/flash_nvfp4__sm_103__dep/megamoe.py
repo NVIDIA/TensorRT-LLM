@@ -74,11 +74,11 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_workspa
     megamoe_token_buckets,
     megamoe_topk_idx_buffer,
 )
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 BACKEND = "MEGAMOE_CUTEDSL"
 _SF_VEC = 16  # NVFP4 activation scale group
-_SM_VERSION = 103
 
 
 @dataclass(frozen=True)
@@ -105,7 +105,7 @@ class MegaMoeConfig:
         return self.num_slots // self.ep_size
 
 
-def resolve_megamoe_config(model_config, cfg) -> Optional[MegaMoeConfig]:
+def resolve_megamoe_config(model_config, cfg, *, sm_version: int = 103) -> Optional[MegaMoeConfig]:
     """The MegaMoE deployment of this engine, or None when the backend is not `MEGAMOE_CUTEDSL`.
 
     Raises `NoTarget` (on every rank alike, so `modeling_v2: auto` falls back to the built-in model) for a layout the
@@ -143,7 +143,7 @@ def resolve_megamoe_config(model_config, cfg) -> Optional[MegaMoeConfig]:
             "this target implements "
             f"the static placement and the warmup placement (warmup_placement), not the online balancer"
         )
-    combine = megamoe_combine_format(model_config, cfg)
+    combine = megamoe_combine_format(model_config, cfg, sm_version=sm_version)
     hidden, inter = cfg.hidden_size, cfg.moe_intermediate_size
     fused = bool(getattr(model_config, "megamoe_fuse_shared_expert", False))
     if fused and combine != "bf16":
@@ -153,6 +153,8 @@ def resolve_megamoe_config(model_config, cfg) -> Optional[MegaMoeConfig]:
         # The stock backend's own conditions (`fused_shared_expert_count`) plus what the packing needs; a shared
         # expert that cannot be fused is refused (routing declines it first, `limits._megamoe_refused`), not run apart.
         why = []
+        if sm_version == 107:
+            why.append("SM107 requires a separate shared expert")
         if getattr(cfg, "n_shared_experts", 0) != 1:
             why.append("not exactly one shared expert")
         if hidden % 512 or (2 * inter) % 512:
@@ -213,7 +215,7 @@ class MegaMoeBuild:
     def __init__(self, mc: MegaMoeConfig, mapping, device):
         self.mc = mc
         pg = megamoe_ep_process_group(mapping)
-        self.buckets = megamoe_token_buckets(mc.max_tokens, _SM_VERSION)
+        self.buckets = megamoe_token_buckets(mc.max_tokens, get_sm_version())
         self.regions, self.idx, self.x8 = {}, {}, {}
         # Collective and ordered: every rank walks the same buckets in the same order.
         for b in self.buckets:

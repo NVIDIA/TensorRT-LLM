@@ -74,7 +74,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_stor
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_slots import (
     csa2_swa_slots,
 )
+from tensorrt_llm._utils import get_sm_version
 
+from ..fp8_weights import grouped_o_a_parameters
 from ..swa_tables import swa_table_static
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
@@ -415,11 +417,9 @@ class _Attention(nn.Module):
         )
         # wq_a | wkv as one weight (and scale), built at load (`prep_projections`)
         self.w_qkv = None
-        # grouped o_a: E4M3 with 128x128 power-of-two block scales (the engine's O-A kernels' layout)
         od = self.n_heads * self.hd // self.o_groups
-        self.wo_a, self.wo_a_scale = (
-            buf(self.gl * self.o_rank, od, dtype=fp8),
-            buf(self.gl * self.o_rank // 128, od // 128, dtype=torch.float32),
+        self.wo_a, self.wo_a_scale = grouped_o_a_parameters(
+            self.gl * self.o_rank, od, native_k32=get_sm_version() == 107
         )
         self.wo_b, self.wo_b_s = (
             buf(self.dim, self.gl * self.o_rank, dtype=fp8),
@@ -463,9 +463,15 @@ class _Attention(nn.Module):
         od = self.wo_a.shape[1]
         self.o_a_w, self.o_a_sf = (
             self.wo_a.view(self.gl, self.o_rank, od),
-            self.wo_a_scale.view(self.gl, self.o_rank // 128, od // 128),
+            self.wo_a_scale.unflatten(0, (self.gl, -1)),
         )
         self.o_a_mx = csa2_o_a_mxfp8_scales(self.o_a_sf)
+        if self.gl == 8 and get_sm_version() == 107:
+            from tensorrt_llm._torch.kernels.rubin.sparse_context_sm107 import (
+                prepare_sparse_context,
+            )
+
+            prepare_sparse_context(self.wq_a.device)
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
 
@@ -882,5 +888,13 @@ class _Attention(nn.Module):
             q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink, pos, rope_q, self.gl
         )
         return csa2_o_projection_fp8_in(
-            data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha, out
+            data,
+            scale,
+            self.o_a_w,
+            self.o_a_sf,
+            self.wo_b,
+            self.sw["o_b"],
+            self.alpha,
+            out,
+            wo_a_mx=self.o_a_mx,
         )

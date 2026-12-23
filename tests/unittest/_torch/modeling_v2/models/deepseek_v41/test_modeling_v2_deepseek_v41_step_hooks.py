@@ -90,10 +90,33 @@ def test_target_declares_the_builtin_hooks(name, spec):
         except NoTarget as error:
             pytest.skip(str(error))
     cls = getattr(importlib.import_module(f"{_PKG}.{module}.modeling"), cls_name)
-    # The property reads only `spec_config`; a bare stand-in avoids building the model.
-    stub = SimpleNamespace(spec_config=object() if spec else None)
+    mapping = SimpleNamespace(pp_size=1)
+    stub = SimpleNamespace(
+        spec_config=object() if spec else None,
+        model=SimpleNamespace(mapping=mapping, attn_mapping=mapping),
+    )
     hooks = cls.runtime_hooks.fget(stub)
-    expected = SPEC_STEP_HOOKS if spec and name not in ("dep2", "cep2", "tp4") else STEP_HOOKS
+    expected = SPEC_STEP_HOOKS if spec and name not in ("cep2", "tp4") else STEP_HOOKS
     assert hooks == expected
     assert not hooks.native_generation_admission
     assert runtime_hooks_of(SimpleNamespace(runtime_hooks=hooks)) is hooks
+
+
+@pytest.mark.parametrize("spec", [False, True])
+def test_tep8_replicas_merge_tuned_tactics(spec):
+    """Only TP replicas require matching tactics across groups."""
+    import dataclasses
+
+    module, cls_name = _TARGETS["tep8"]
+    cls = getattr(importlib.import_module(f"{_PKG}.{module}.modeling"), cls_name)
+    mapping = SimpleNamespace(pp_size=1)
+    plain = SimpleNamespace(mapping=mapping, attn_mapping=mapping)
+    replicas = SimpleNamespace(mapping=mapping, attn_mapping=SimpleNamespace(pp_size=2))
+    expected = SPEC_STEP_HOOKS if spec else STEP_HOOKS
+    for core, want in (
+        (plain, expected),
+        (replicas, dataclasses.replace(expected, merge_tuned_tactics_across_ranks=True)),
+    ):
+        stub = SimpleNamespace(spec_config=object() if spec else None, model=core)
+        assert cls.runtime_hooks.fget(stub) == want
+        assert cls.tp_replicas.fget(stub) == (2 if core is replicas else 1)

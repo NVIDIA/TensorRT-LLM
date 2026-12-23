@@ -1792,8 +1792,9 @@ class ModelingV2Core(DecoderModel):
 
     def _step_ctx(self, step: "_Step", attn_metadata, segs, paged: bool) -> StepCtx:
         # a context step's Encoder recovery: per request its Global end and the floor of its SWA reads
-        hist_end = floor = None
+        hist_end = floor = hist_rows = None
         if not paged and self._recovery is not None:
+            hist_rows = tuple(int(v) for v in self._recovery[0])
             hist_end, floor = (
                 maybe_pin_memory(torch.tensor(v, dtype=torch.int64)).to(
                     step.positions.device, non_blocking=True
@@ -1807,7 +1808,7 @@ class ModelingV2Core(DecoderModel):
             nreq=step.nreq, paged=paged, uniform=step.uniform,
             graph=bool(getattr(attn_metadata, 'is_cuda_graph', False)) or step.capturing,
             rows=None if step.uniform or not paged else tuple(b - a for a, b in step.bounds),
-            floor=floor, hist_end=hist_end,
+            floor=floor, hist_end=hist_end, hist_rows=hist_rows,
         )  # fmt: skip
 
 

@@ -16,8 +16,10 @@ from ..distributed import AllReduceParams
 from ..model_config import ModelConfig
 from ..peft.lora.layer import LoraLayer, LoraModuleType
 from ..utils import Fp4QuantizedTensor
-from .linear import (Linear, TensorParallelMode, WeightMode,
-                     WeightsLoadingConfig, is_static_nvfp4_input_eligible)
+from .linear import (FP8BlockScalesK32LinearMethod, Linear, TensorParallelMode,
+                     WeightMode, WeightsLoadingConfig,
+                     _fp8_block_scales_uses_cute_dsl_sm107,
+                     is_static_nvfp4_input_eligible)
 from .swiglu import swiglu, swiglu_2in
 
 
@@ -371,9 +373,11 @@ class GatedMLP(nn.Module):
                 and self.down_proj.has_fp8_block_scales):
             return False
         if get_sm_version() == 107:
-            return (IS_CUTLASS_DSL_RUBIN_AVAILABLE
-                    and (self.down_proj.use_cute_dsl_blockscaling_mm
-                         or self.down_proj.disable_deep_gemm))
+            if (self.down_proj.use_cute_dsl_blockscaling_mm
+                    or self.down_proj.disable_deep_gemm):
+                return IS_CUTLASS_DSL_RUBIN_AVAILABLE
+            return isinstance(self.down_proj, Linear) and isinstance(
+                self.down_proj.quant_method, FP8BlockScalesK32LinearMethod)
         return (is_sm_100f() and not self.down_proj.use_cute_dsl_blockscaling_mm
                 and not self.down_proj.disable_deep_gemm)
 
@@ -501,7 +505,9 @@ class GatedMLP(nn.Module):
                 if h1.dim() > 2:
                     fused_output_shape = h1.shape[:-1]
                     h1 = h1.reshape(-1, h1.shape[-1])
-                use_r128c4_layout = get_sm_version() == 107
+                # The down projection can use DeepGEMM even on SM107.
+                use_r128c4_layout = _fp8_block_scales_uses_cute_dsl_sm107(
+                    self.down_proj)
                 h2 = torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(
                     h1, self.swiglu_limit, use_r128c4_layout)
             elif self._can_fuse_swiglu_nvfp4_quant():

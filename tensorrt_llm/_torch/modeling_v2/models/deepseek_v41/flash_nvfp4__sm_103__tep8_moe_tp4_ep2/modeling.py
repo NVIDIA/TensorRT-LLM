@@ -197,7 +197,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import is_in_br
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.utils import AuxStreamType, decode_stream_priority
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
 from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, opt_into_small_m_gemm, text_model_config
@@ -225,6 +225,7 @@ from ..ops.moe.dsv4_route_tables import (
     table_permutation,
 )
 from ..ops.moe.shared_expert_lowm import shared_expert_lowm, shared_expert_lowm_serves
+from ..shared_expert import K32SharedExpert
 from ..swa_tables import engine_swa_tables
 from . import weights as _weights
 from .attention import StepCtx, _Attention
@@ -733,7 +734,9 @@ class _HcState:
 
 
 class _Layer(nn.Module):
-    def __init__(self, model_config: ModelConfig, layer_idx: int, aux_stream_dict, engram_slot):
+    def __init__(
+        self, model_config: ModelConfig, layer_idx: int, aux_stream_dict, engram_slot, attn_mapping
+    ):
         super().__init__()
         cfg = model_config.pretrained_config
         self.layer_idx = layer_idx
@@ -745,7 +748,7 @@ class _Layer(nn.Module):
         self.norm_eps = cfg.rms_norm_eps
         self.topk = cfg.num_experts_per_tok
 
-        self.attn = _Attention(cfg, layer_idx, self.mapping)
+        self.attn = _Attention(cfg, layer_idx, attn_mapping)
         sparse = getattr(model_config, "sparse_attention_config", None)
         self.attn.heuristic_topk = bool(getattr(sparse, "enable_heuristic_topk", False))
         self.attn.prefill_self_sampling = bool(getattr(sparse, "use_self_sampling_topk", True))
@@ -781,14 +784,17 @@ class _Layer(nn.Module):
                 self.mapping.moe_tp_size,
             ),
         )
-        self.tp = self.mapping.tp_size
-        self.shared = _SharedExpert(self.dim, cfg.moe_intermediate_size, cfg.swiglu_limit, self.tp)
-        self.engram = _Engram(cfg, self.mapping, engram_slot) if engram_slot is not None else None
+        self.tp = attn_mapping.tp_size
+        self.count_shared = attn_mapping.pp_rank == 0
+        expert = K32SharedExpert if get_sm_version() == 107 else _SharedExpert
+        self.shared = expert(self.dim, cfg.moe_intermediate_size, cfg.swiglu_limit, self.tp)
+        self.engram = _Engram(cfg, attn_mapping, engram_slot) if engram_slot is not None else None
         # Attention and the FFN hand back partial sums over the tensor-parallel group; this layer reduces
         # them with the engine's all-reduce (multi-node NVLink one-/two-shot kernels, not NCCL).
         self.attn.side_stream = (aux_stream_dict or {}).get(AuxStreamType.Attention)
         self.attn.weights_stream = (aux_stream_dict or {}).get("csa2_index_weights")
         self.lamport = None
+        self.attn_lamport = None
         self._coeff_stream = (aux_stream_dict or {}).get(AuxStreamType.MhcCoefficients)
         self._fma = None  # {"attn" | "ffn": (weight, ticket)} of the one-launch coefficients, built by `post_load`
         self._events = {
@@ -799,8 +805,17 @@ class _Layer(nn.Module):
             self.mapping, model_config.allreduce_strategy, torch.bfloat16
         )
 
-    def post_load(self, lamport) -> None:
-        self.shared.post_load()
+        self.attn_allreduce = (
+            self.allreduce
+            if attn_mapping is self.mapping
+            else engine_allreduce_create(
+                attn_mapping, model_config.allreduce_strategy, torch.bfloat16
+            )
+        )
+
+    def post_load(self, lamport, attn_lamport) -> None:
+        if isinstance(self.shared, _SharedExpert):
+            self.shared.post_load()
         self.attn.post_load()
         if hc_boundary.supported(self.dim):
             for n in ("attn", "ffn"):
@@ -808,6 +823,7 @@ class _Layer(nn.Module):
             torch.cuda.current_stream().synchronize()
         # the split boundaries' one-shot all-reduce (`ModelingV2Core.post_load`)
         self.lamport = lamport
+        self.attn_lamport = attn_lamport
         # Under attention TP every rank computes the same residual stream (replicated), so boundaries of up to 8 rows
         # take their coefficients in one CUDA-core launch (the built-in `mHC._fma_coefficients_ready`): its TF32-rounded
         # weight and an arrival ticket per boundary.
@@ -872,6 +888,9 @@ class _Layer(nn.Module):
             routed = self.moe(x, all_rank_num_tokens, image)
         if done is not None:
             torch.cuda.current_stream().wait_event(done)
+        # Both replicas run the same tuning collectives. The MoE group sums one shared contribution.
+        if not self.count_shared:
+            shared.zero_()
         if unfinalized:
             n = x.shape[0]
             return moe_unfinalized(shared, fc2, scales.view(n, -1), perm.view(n, -1))
@@ -1001,7 +1020,8 @@ class _Layer(nn.Module):
         norm = self.attn_norm if which == "attn" else self.ffn_norm
         if x_prev is None:
             return hc_post_collapse_norm(None, residual, None, None, pre_mix, norm, self.norm_eps)
-        if partial and self.lamport is not None:
+        workspace = self.lamport if which == "attn" else self.attn_lamport
+        if partial and workspace is not None:
             return hc_allreduce_post_collapse_norm(
                 x_prev,
                 residual,
@@ -1010,7 +1030,7 @@ class _Layer(nn.Module):
                 pre_mix,
                 norm,
                 self.norm_eps,
-                self.lamport,
+                workspace,
                 nvfp4_scale=nvfp4_scale,
             )
         out = hc_post_collapse_norm(
@@ -1064,6 +1084,7 @@ class _Layer(nn.Module):
         residual, pre_mix = st.residual, st.pre_mix
         split = self._split(residual.shape[0])
         lamport = self.lamport if split else None
+        unfinalized = lamport is not None and image is None
         deferred = st.deferred
         if self.engram is not None:
             if deferred:  # the engram reads and rewrites the materialized stream
@@ -1143,21 +1164,21 @@ class _Layer(nn.Module):
         f_event = None
         if split:
             torch.cuda.current_stream().wait_event(a_event)
-            if lamport is None:
-                x_attn = self._reduce(x_attn)
+            if self.attn_lamport is None:
+                x_attn = engine_allreduce(self.attn_allreduce, x_attn)
             # the routed experts' NVFP4 rows come from the boundary's launch where the routing then only routes (stock)
             scale = (
                 self.moe.g1
-                if lamport is not None and self.moe.boundary_quantizes(residual.shape[0])
+                if unfinalized and self.moe.boundary_quantizes(residual.shape[0])
                 else None
             )
             residual, h, *xq = self._split_boundary(
-                "ffn", x_attn, lamport is not None, residual, a_post, a_comb, a_pre, scale
+                "ffn", x_attn, self.attn_lamport is not None, residual, a_post, a_comb, a_pre, scale
             )
             xq = xq[0] if xq else None
             f_pre, f_post, f_comb, f_event = self._coefficients("ffn", residual)
         else:
-            x_attn = self._reduce(x_attn)
+            x_attn = engine_allreduce(self.attn_allreduce, x_attn)
             if (
                 a_event is not None
             ):  # the attention boundary's comb is finished on the coefficient stream
@@ -1165,7 +1186,6 @@ class _Layer(nn.Module):
             residual, f_pre, f_post, f_comb, h, f_event = self._boundary(
                 "ffn", x_attn, residual, a_post, a_comb, a_pre
             )
-        unfinalized = lamport is not None and image is None
         x = self._ffn(
             h, attn_metadata.all_rank_num_tokens, unfinalized, xq if split else None, image
         )
@@ -1211,6 +1231,11 @@ class ModelingV2Core(DecoderModel):
         cfg = model_config.pretrained_config
         self.cfg = cfg
         self.mapping = model_config.mapping
+        self.attn_mapping = (
+            self.mapping.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)
+            if self.mapping.tp_size == 16
+            else self.mapping
+        )
         self.hc = cfg.hc_mult
         self.norm_eps = cfg.rms_norm_eps
         # The checkpoint directory (engram's tokenizer, the node-shared table key), as stock reads it: the path the
@@ -1233,7 +1258,7 @@ class ModelingV2Core(DecoderModel):
         slots = {lid: i for i, lid in enumerate(cfg.engram_layer_ids)}
         self.layers = nn.ModuleList(
             [
-                _Layer(model_config, i, self.aux_stream_dict, slots.get(i))
+                _Layer(model_config, i, self.aux_stream_dict, slots.get(i), self.attn_mapping)
                 for i in range(cfg.num_hidden_layers)
             ]
         )
@@ -1311,20 +1336,31 @@ class ModelingV2Core(DecoderModel):
         # during a CUDA-graph capture; collective over the group.
         lamport = hc_lamport_workspace(self.mapping, self.model_config.allreduce_strategy)
         # The peer-memory all-gather of the Engram shards at decode sizes; collective.
-        self.ll_gather = ll_allgather_workspace(self.mapping)
-        if lamport is None or self.ll_gather is None:
+        self.ll_gather = ll_allgather_workspace(self.attn_mapping)
+        attn_lamport = (
+            lamport
+            if self.attn_mapping is self.mapping
+            else hc_lamport_workspace(self.attn_mapping, self.model_config.allreduce_strategy)
+        )
+        ready = attn_lamport is not None and self.ll_gather is not None
+        if self.attn_mapping is not self.mapping:
+            from tensorrt_llm._torch.distributed.communicator import Distributed
+
+            # Both replicas must enter the next MoE collective or decline the target together.
+            ready = all(Distributed.get(self.mapping).tp_allgather(ready, small_payload=True))
+        if not ready:
             # MV2-EXCEPTION(routing): whether the TP group has peer memory (IPC inside a node, MNNVL across the trays of
             # GB300 NVL72) is known only when the group sets its buffers up collectively, here at load (routing runs
             # without the GPUs and does not probe them; `limits.tep8_refused` declines the all-reduce strategies that
             # never get the workspace), so it is declined at load; auto still falls back to V1
             raise NoTarget(
-                "the deepseek_v41 tep8 target does not implement: a tensor-parallel group without peer memory "
-                f"(Lamport workspace {'missing' if lamport is None else 'set up'}, Engram all-gather "
+                "at least one attention group has no peer memory "
+                f"(attention Lamport workspace {'missing' if attn_lamport is None else 'set up'}, Engram all-gather "
                 f"{'missing' if self.ll_gather is None else 'set up'}; the split boundaries and the Engram gathers run "
                 "on IPC or MNNVL peer memory)"
             )
         for layer in self.layers:
-            layer.post_load(lamport)
+            layer.post_load(lamport, attn_lamport)
             if layer.engram is not None:
                 layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner
         logger.info(
@@ -1910,8 +1946,9 @@ class ModelingV2Core(DecoderModel):
 
     def _step_ctx(self, step: "_Step", attn_metadata, segs, paged: bool) -> StepCtx:
         # a context step's Encoder recovery: per request its Global end and the floor of its SWA reads
-        hist_end = floor = None
+        hist_end = floor = hist_rows = None
         if not paged and self._recovery is not None:
+            hist_rows = tuple(int(v) for v in self._recovery[0])
             hist_end, floor = (
                 maybe_pin_memory(torch.tensor(v, dtype=torch.int64)).to(
                     step.positions.device, non_blocking=True
@@ -1924,7 +1961,7 @@ class ModelingV2Core(DecoderModel):
             kvm=KvPools(attn_metadata.kv_cache_manager, swa), rope=self.rope,
             nreq=step.nreq, paged=paged, uniform=step.uniform,
             rows=None if step.uniform or not paged else tuple(b - a for a, b in step.bounds),
-            floor=floor, hist_end=hist_end,
+            floor=floor, hist_end=hist_end, hist_rows=hist_rows,
         )  # fmt: skip
 
 
@@ -2005,6 +2042,11 @@ class DecodeTarget:
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 
+def _tp_replicas(core: ModelingV2Core) -> int:
+    """The split maps attention replicas to pipeline coordinates without splitting layers."""
+    return 1 if core.attn_mapping is core.mapping else core.attn_mapping.pp_size
+
+
 class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     SpecDecOneEngineForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
@@ -2013,8 +2055,16 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
-        """The built-in model's step-loop hooks (`step_hooks`), the speculative set when DSpark runs."""
-        return step_hooks(getattr(self, "spec_config", None))
+        """Use the same tuned kernels on replicas so their draft acceptance stays aligned."""
+        hooks = step_hooks(self.spec_config)
+        if _tp_replicas(self.model) > 1:
+            hooks = dataclasses.replace(hooks, merge_tuned_tactics_across_ranks=True)
+        return hooks
+
+    @property
+    def tp_replicas(self) -> int:
+        """The identical attention replicas the TP group runs (`ModelingV2Core.attn_mapping`); 1 for a plain group."""
+        return _tp_replicas(self.model)
 
     def __init__(self, model_config: ModelConfig):
         # what routing declines (`limits.tep8_refused`), for a construction routing did not see: `auto` then falls back
@@ -2027,11 +2077,13 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         assert cfg is not None
         # The inherited shell builds the DSpark draft model and its worker from
         # `speculative_config`; the draft stages live in the same checkpoint (`mtp.*`).
+        core = ModelingV2Core(model_config)
         super().__init__(
-            ModelingV2Core(model_config),
+            core,
             model_config,
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
+            shell_mapping=core.attn_mapping if core.attn_mapping is not core.mapping else None,
         )
         opt_into_small_m_gemm(self)
 

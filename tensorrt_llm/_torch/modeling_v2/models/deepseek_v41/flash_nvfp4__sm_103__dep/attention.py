@@ -32,7 +32,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_chun
     csa2_chunk_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compressor import (
-    csa2_compressor_project,
     csa2_owner_slots,
     owner_slot_descriptors,
 )
@@ -67,6 +66,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_quer
     csa2_query_gemm_rope,
     csa2_query_gemm_rope_prewarm,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_replay_compression import (
+    csa2_replay_compress,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
     csa2_rms_norm_mxfp8,
 )
@@ -99,8 +101,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_
 )
 from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture_active
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
 
+from ..fp8_weights import grouped_o_a_parameters
 from ..swa_tables import swa_table_static
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
@@ -220,6 +223,7 @@ class StepCtx:
     # [nreq] int32: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
     # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
     hist_end: Optional[torch.Tensor] = None
+    hist_rows: Optional[Tuple[int, ...]] = None  # Host copy of hist_end for replay planning.
 
 
 def _unpublished_history(
@@ -598,6 +602,7 @@ def _mixed_tiles(ctx: StepCtx) -> Tuple[StepCtx, StepCtx]:
             cache={},
             floor=None if fl is None else fl[:nc],
             hist_end=None if ctx.hist_end is None else ctx.hist_end[:r0],
+            hist_rows=None if ctx.hist_rows is None else ctx.hist_rows[:r0],
             **tile,
         )
         g = replace(
@@ -615,6 +620,7 @@ def _mixed_tiles(ctx: StepCtx) -> Tuple[StepCtx, StepCtx]:
             cache={},
             floor=None if fl is None else fl[nc:].contiguous(),
             hist_end=None,
+            hist_rows=None,
             **tile,
         )
         hit = ctx.cache[key] = (c, g)
@@ -736,11 +742,9 @@ class _Attention(nn.Module):
             buf(self.hd, self.dim // 32, dtype=torch.uint8),
         )
         self.w_qkv = None  # wq_a | wkv as one weight (and scale), built on first use
-        # grouped o_a: E4M3 with 128x128 power-of-two block scales (the engine's O-A kernels' layout)
         od = self.n_heads * self.hd // self.o_groups
-        self.wo_a, self.wo_a_scale = (
-            buf(self.gl * self.o_rank, od, dtype=fp8),
-            buf(self.gl * self.o_rank // 128, od // 128, dtype=torch.float32),
+        self.wo_a, self.wo_a_scale = grouped_o_a_parameters(
+            self.gl * self.o_rank, od, native_k32=get_sm_version() == 107
         )
         self.wo_b, self.wo_b_s = (
             buf(self.dim, self.gl * self.o_rank, dtype=fp8),
@@ -793,7 +797,7 @@ class _Attention(nn.Module):
         od = self.wo_a.shape[1]
         self.o_a_w, self.o_a_sf = (
             self.wo_a.view(self.gl, self.o_rank, od),
-            self.wo_a_scale.view(self.gl, self.o_rank // 128, od // 128),
+            self.wo_a_scale.unflatten(0, (self.gl, -1)),
         )
         self.o_a_mx = csa2_o_a_mxfp8_scales(self.o_a_sf)
 
@@ -1093,9 +1097,10 @@ class _Attention(nn.Module):
             )
         else:
             state, starts, ends, cu_comp = (None,) * 4, plan["ends"], plan["ends"], plan["cu_seq"]
-        lat, k_raw = csa2_compressor_project(
+        lat, k_raw = csa2_replay_compress(
+            ctx,
             src,
-            *state,
+            state,
             ends,
             starts,
             plan["cu_seq"],
@@ -1565,5 +1570,12 @@ class _Attention(nn.Module):
             q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink, pos, rope_q, self.gl
         )
         return csa2_o_projection_fp8_in(
-            data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha
+            data,
+            scale,
+            self.o_a_w,
+            self.o_a_sf,
+            self.wo_b,
+            self.sw["o_b"],
+            self.alpha,
+            wo_a_mx=self.o_a_mx,
         )

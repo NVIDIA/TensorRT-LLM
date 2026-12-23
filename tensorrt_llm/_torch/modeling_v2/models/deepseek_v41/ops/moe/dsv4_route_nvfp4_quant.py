@@ -10,6 +10,8 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
+from .megamoe_workspace import megamoe_index_dtype
+
 _SF_VEC = 16
 
 
@@ -33,7 +35,7 @@ class Dsv4RouteNvfp4Quant(OpWrapper):
     `[S, n, E]`, see `dsv4_router_logits(partials=True)`): the launch routes on their sum, s = 0..S-1.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="one row (a one-token step)",
@@ -129,6 +131,17 @@ class Dsv4RouteNvfp4Quant(OpWrapper):
         counters=None,
     ) -> None:
         assert weights_dtype in (torch.bfloat16, torch.float32)
+        if staged is not None:
+            slots, weights, data, scales = staged
+            rows = slots.shape[0]
+            assert slots.dtype == megamoe_index_dtype(x.device)
+            assert slots.shape == weights.shape == (rows, top_k)
+            assert weights.dtype == weights_dtype
+            assert data.dtype == scales.dtype == torch.uint8
+            assert data.shape == (rows, x.shape[1] // 2)
+            assert x.shape[1] % 64 == 0, "staged NVFP4 scale rows must contain whole 32-bit words"
+            assert scales.shape == (rows, x.shape[1] // _SF_VEC)
+            assert all(t.is_contiguous() and t.device == x.device for t in staged)
         if counters is not None:
             hist, flag, bound, mask, _ = counters
             assert hist.dtype == flag.dtype == bound.dtype == torch.int32 and hist.is_contiguous()

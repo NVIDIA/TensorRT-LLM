@@ -5,15 +5,11 @@
 Every rank is handed the whole checkpoint dict; this file says which checkpoint tensor fills which
 parameter and what is done to it on the way in.
 
-* attention (`loaders.load_attention`): the E4M3 projections as stored, their 32x32 UE8M0 block scales expanded to
-  per-row 1x32 scales (exactly); the grouped `wo_a` requantized to 128x128 power-of-two blocks (`load_o_a`); this
-  rank's heads and groups under tensor parallelism; norms, attention sinks, compressor and indexer weights copied;
+* attention: this rank's E4M3 heads and groups with per-row K32 codes, except for block-128 O-A on SM103;
 * norms, HC parameters, router, embedding: copied; the head (`loaders.load_head`) sliced per TP rank;
 * engram: the table rows as stored (FP8 or MXFP4 with their scales), this rank's row range only, in pinned host
   memory (see `_Engram.load`); the projection dequantized to bf16;
-* shared expert: as stock, block-32 FP8 dequantized and requantized to 128x128 power-of-two tiles, the tiles'
-  UE8M0 exponents expanded to one per row per 32 (exactly), the rows of the intermediate width stock's decode path
-  gives this rank (gate and up rows fused);
+* shared expert: the full shard and this rank's decode piece, with checkpoint scales on SM107;
 * routed experts: this rank's NVFP4 experts (its expert window and its quarter of the intermediate width) in the
   TRTLLM fp4 runner's layout with the layer's activation scales (`loaders.load_experts`).
 
@@ -35,6 +31,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table
 from tensorrt_llm.logger import logger
 
 from ..loaders import BLOCK, dequant_block32, load_attention, load_experts, release_consumed
+from ..shared_expert import K32SharedExpert
 
 _TILE_K = 32  # the MoE runner's intermediate alignment (stock's NVFP4 TRTLLM-Gen `weight_alignment`): 576 stays 576
 
@@ -61,10 +58,13 @@ def load(core, weights: dict) -> None:
         layer.moe.gate_bias.data.copy_(weights[p + "ffn.gate.bias"])
         if layer.moe.gate_bias_vl is not None:
             layer.moe.gate_bias_vl.data.copy_(weights[p + "ffn.gate.bias_vl"])
-        # shared expert: stock's 128x128-requantized FP8 with per-row 1x32 scales, this rank's rows of the intermediate
-        # width (w1 then w3 rows into `w13`; w2 by columns)
         load_shared_expert(
-            layer.shared, weights, p + "ffn.shared_experts.", dev, layer.tp, core.mapping.tp_rank
+            layer.shared,
+            weights,
+            p + "ffn.shared_experts.",
+            dev,
+            layer.tp,
+            core.attn_mapping.tp_rank,
         )
         load_experts(layer.moe, weights, p + "ffn.experts.", dev)
         load_attention(layer.attn, weights, p + "attn.", dev)
@@ -76,16 +76,10 @@ def load(core, weights: dict) -> None:
 
 
 def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: int) -> None:
-    """`se.w13` / `se.w13_s` = this rank's w1 rows then w3 rows, `se.w2` / `se.w2_s` the same rows of w2 as columns,
-    with stock's bytes: E4M3 with per-row 1x32 UE8M0 scales, zero padding (unit scales) up to `se.part_p`.
-
-    As stock's loader (`_V41_REQUANT_STEM_TAILS` / `_requantize_dense_stem`), each projection's checkpoint 32x32 blocks
-    are dequantized to bf16 and requantized to 128x128 power-of-two tiles before anything is split; the per-row scales
-    are those tiles' exponents (stock's `_block128_codes`). The rows are the ones stock's decode path gives this rank
-    (`full_tp_shared_expert_weights`): its TP shard is one of `gcd(inter / 128, tp)` (rank % that), and within the shard
-    the `rank // that`-th of the equal pieces its replicas split it into. `se.g13` / `se.g2` take the whole shard with
-    the tiles' fp32 multipliers (`g13_s` / `g2_s`), as stock's
-    `GatedMLP` holds it (gate rows then up rows; w2 by columns)."""
+    """Load this rank's shared expert shard and its smaller piece for BF16 decode."""
+    if isinstance(se, K32SharedExpert):
+        se.load(weights, prefix, device, rank)
+        return
     pp, part = se.part_p, se.part
     inter = part * tp
     shards = math.gcd(inter // _REQUANT_TILE, tp)

@@ -17,6 +17,8 @@ from tensorrt_llm._torch.moe.core.mega_moe.workspace import (
     SUPPORTED_COMBINE_FORMATS as _COMBINE_FORMATS,
 )
 
+from .megamoe_workspace import megamoe_index_dtype
+
 
 def _swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
     return torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
@@ -72,7 +74,7 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
 
     - `activation` `[max_T, H/2]` u8 and `activation_sf` `[max_T, H/16]` u8: the bucket's **symmetric**
       regions (`megamoe_symm_regions`), written by `megamoe_stage_inputs`;
-    - `topk_slots` `[max_T, K]` **int64**, local, rows past `num_tokens` are -1; `topk_weights` `[max_T, K]` f32,
+    - `topk_slots` `[max_T, K]` int32 on SM107 or int64 on SM103. Padded rows hold -1. `topk_weights` `[max_T, K]` f32,
       symmetric, rows past `num_tokens` are 0;
     - `fc1_weight` `[S, 2I, H/2]`, `fc2_weight` `[S, H, I/2]` u8 and their scale atoms (`megamoe_pack_experts`);
       `fc1_alpha`, `fc2_alpha`, `fc1_norm_const` `[S]` f32 (`megamoe_expert_scalars`);
@@ -101,7 +103,7 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
     selects the wire format at load time and sizes the symmetric workspace for that format.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="EP4, one copy per expert (32 slots per rank), bf16 combine: busy, short, idle and single-row ranks",
@@ -113,18 +115,38 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         ),
         Cell(
             why="EP4, replicated placement with the FP8 shared expert fused in (the deployed layer)",
-            spec=dict(world=4, slots=34, bucket=256, rows=_ROWS, shared=True, combine="bf16"),
+            spec=dict(
+                world=4,
+                slots=34,
+                bucket=256,
+                rows=_ROWS,
+                shared=True,
+                combine="bf16",
+                arch=Arch.SM_103,
+            ),
         ),
         Cell(
             why="EP4, replicated placement, 32e4m3xe8m0 combine wire format",
             spec=dict(
-                world=4, slots=34, bucket=256, rows=_ROWS, shared=False, combine="32e4m3xe8m0"
+                world=4,
+                slots=34,
+                bucket=256,
+                rows=_ROWS,
+                shared=False,
+                combine="32e4m3xe8m0",
+                arch=Arch.SM_103,
             ),
         ),
         Cell(
             why="EP4, replicated placement, 16e2m1xbf16 combine wire format",
             spec=dict(
-                world=4, slots=34, bucket=256, rows=_ROWS, shared=False, combine="16e2m1xbf16"
+                world=4,
+                slots=34,
+                bucket=256,
+                rows=_ROWS,
+                shared=False,
+                combine="16e2m1xbf16",
+                arch=Arch.SM_103,
             ),
         ),
     )
@@ -308,7 +330,12 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         assert topk_slots.shape == (max_tokens_per_rank, top_k), (
             "topk_slots must be the bucket buffer"
         )
-        assert topk_slots.dtype == torch.int64, "sm_103 reads int64 slot ids"
+        index_dtype = megamoe_index_dtype(activation.device)
+        assert topk_slots.dtype == index_dtype, f"MegaMoE reads {index_dtype} slot ids"
+        if index_dtype == torch.int32:
+            assert combine_format == "bf16" and shared_intermediate_size is None, (
+                "SM107 uses BF16 combine and a separate shared expert"
+            )
         assert (
             topk_weights.shape == (max_tokens_per_rank, top_k)
             and topk_weights.dtype == torch.float32

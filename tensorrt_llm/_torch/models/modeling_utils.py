@@ -24,6 +24,7 @@ from tensorrt_llm._errors import (ConfigInputError, ModelLoadError,
 from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
 from tensorrt_llm._utils import local_mpi_rank
 from tensorrt_llm.checkpoint_format import CheckpointFormat
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
 from ...logger import logger
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     # classes for type checking only.
     from .checkpoints.base_config_loader import BaseConfigLoader
     from .checkpoints.base_weight_loader import BaseWeightLoader
+    from .checkpoints.base_weight_mapper import BaseWeightMapper
 
 
 @contextlib.contextmanager
@@ -779,8 +781,13 @@ class DecoderModelForCausalLM(nn.Module,
 
         return quant_config
 
-    def __init__(self, model: TModel, *, config: ModelConfig[TConfig],
-                 hidden_size: int, vocab_size: int):
+    def __init__(self,
+                 model: TModel,
+                 *,
+                 config: ModelConfig[TConfig],
+                 hidden_size: int,
+                 vocab_size: int,
+                 head_mapping: Mapping | None = None):
         super().__init__()
         self.model_config = config
         self.model = model
@@ -796,8 +803,10 @@ class DecoderModelForCausalLM(nn.Module,
         # the TP group shares requests, so it stays vocab-parallel. A tied LM
         # head shares the embedding weight, so it keeps the embedding layout.
         tied = getattr(config.pretrained_config, "tie_word_embeddings", False)
-        lm_head_mapping = (config.mapping
-                           if tied else config.mapping.mapping_for_full_rows())
+        if head_mapping is None:
+            head_mapping = config.mapping
+        lm_head_mapping = (head_mapping
+                           if tied else head_mapping.mapping_for_full_rows())
 
         if lm_head_mapping.enable_attention_dp and not lm_head_mapping.enable_lm_head_tp_in_adp:
             self.lm_head = LMHead(
@@ -840,11 +849,11 @@ class DecoderModelForCausalLM(nn.Module,
 
             if weight is not None:
                 with torch.no_grad():
-                    if config.mapping.tp_size > 1:
+                    if head_mapping.tp_size > 1:
                         weight = split_matrix_tp(
                             weight,
-                            config.mapping.tp_size,
-                            config.mapping.tp_rank,
+                            head_mapping.tp_size,
+                            head_mapping.tp_rank,
                             dim=0)  # split by vocabulary dimension
                     x = weight.to(self.lm_head.dtype).cuda()
                     self.lm_head.weight.data.copy_(x)

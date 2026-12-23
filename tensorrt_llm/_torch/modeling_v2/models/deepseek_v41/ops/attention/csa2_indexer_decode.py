@@ -167,27 +167,69 @@ def _selfsampling_fits(logits: torch.Tensor, k: int) -> bool:
     )
 
 
+def stable_topk_(scores: torch.Tensor, out: torch.Tensor, row_starts, row_ends) -> torch.Tensor:
+    """The selection identical attention replicas (`limits.replica_deterministic_select`) take where the engine's
+    exact radix kernels would run (their picks among tied scores may differ between calls): per row the
+    `k = out.shape[1]` largest of the columns `[row_starts, row_ends)`, ties to the smaller column, unordered, -1 past
+    the row's columns. The same picked values as the radix kernels (Tier B: only the choice among exactly equal scores
+    is fixed). Writes and returns `out` (int32 `[rows, k]`); picks are row-relative to `row_starts`.
+    Each column's key is one int64: the score's bits in its float order (-0 and +0 equal) above the complement of the
+    column, so no two keys of a row are equal and `torch.topk` of the keys has one answer. Columns outside the row get
+    the least key (an inside -inf score still ranks above them). Rows go in chunks so the keys stay bounded."""
+    rows, cols = scores.shape
+    k = out.shape[1]
+    take = min(k, cols)
+    col = torch.arange(cols, device=scores.device, dtype=torch.int64).view(1, -1)
+    low = (1 << 32) - 1 - col  # among equal scores the smaller column has the larger key
+    lane = torch.arange(take, device=scores.device).view(1, -1)
+    least = torch.iinfo(torch.int64).min
+    out.fill_(-1)
+    if take == 0:
+        return out
+    step = max(1, (1 << 23) // max(cols, 1))  # ~8M keys per chunk
+    for a in range(0, rows, step):
+        b = min(a + step, rows)
+        lo = row_starts[a:b].long().view(-1, 1)
+        hi = row_ends[a:b].long().view(-1, 1)
+        inside = (col >= lo) & (col < hi)
+        bits = (scores[a:b].float() + 0.0).view(torch.int32).long()  # (+ 0.0: -0 -> +0)
+        ordered = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits)  # monotone in the float's order
+        key = torch.where(inside, ordered * (1 << 32) + low, least)
+        picks = (torch.topk(key, take, dim=1, sorted=True).indices - lo).to(torch.int32)
+        n = (hi - lo).clamp(min=0, max=take)
+        out[a:b, :take] = torch.where(lane < n, picks, torch.full_like(picks, -1))
+    return out
+
+
 _SELF_SAMPLING_PREFILL_MIN_COLUMNS = (
     8192  # the engine's: narrower prefill scores take its exact radix TopK
 )
-_PREFILL_TOPK: dict = {}  # (top_k, heuristic) -> (the engine's context TopK, its narrow exact TopK or None)
+# (top_k, heuristic, deterministic) -> (the engine's context TopK, its narrow exact TopK or None)
+_PREFILL_TOPK: dict = {}
 
 
 def _engine_prefill_topk(
-    logits: torch.Tensor, c_len: torch.Tensor, top_k: int, heuristic: bool = True
+    logits: torch.Tensor,
+    c_len: torch.Tensor,
+    top_k: int,
+    heuristic: bool = True,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """The engine's context-row selection (`CSA2Indexer.select_prepared_scores(is_prefill=True)` with the TopK modules
     its indexer configures): scores narrower than 8192 columns on the exact CuTe-DSL radix prefill kernel, wider ones on
     the self-sampling GVR prefill engine (`use_self_sampling_gvr`: a 512/1024/2048-pick indexer on SM100/103/107) when
     `heuristic` (`enable_heuristic_topk`), else on the exact radix kernel too.
     Row `r` selects among its leading `c_len[r]` columns. Returns
-    `[rows, top_k]` column picks (unordered, -1 padded)."""
+    `[rows, top_k]` column picks (unordered, -1 padded). `deterministic`: the GVR engine's deterministic build (the
+    keys tied at the k-th score admitted lowest column first), as identical attention replicas need
+    (`limits.replica_deterministic_select`); where an exact radix kernel would run instead (narrow scores, or no
+    GVR), the stable top-k (`stable_topk_`)."""
     from tensorrt_llm._torch.attention.backends.sparse.params import use_self_sampling_gvr
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
     from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
     from tensorrt_llm._utils import get_sm_version
 
-    sel = _PREFILL_TOPK.get((top_k, heuristic))
+    sel = _PREFILL_TOPK.get((top_k, heuristic, deterministic))
     if sel is None:
         sm = get_sm_version()
         exact = (
@@ -204,8 +246,12 @@ def _engine_prefill_topk(
             sm_version=sm,
             is_prefill=True,
         )
-        main = TopK(top_k, prefill_implementation=TopKImplementation.CUTE_DSL_GVR if gvr else exact)
-        sel = _PREFILL_TOPK[(top_k, heuristic)] = (
+        main = TopK(
+            top_k,
+            prefill_implementation=TopKImplementation.CUTE_DSL_GVR if gvr else exact,
+            gvr_deterministic=gvr and deterministic,
+        )
+        sel = _PREFILL_TOPK[(top_k, heuristic, deterministic)] = (
             main,
             TopK(top_k, prefill_implementation=exact) if gvr else None,
         )
@@ -230,9 +276,11 @@ def _engine_prefill_topk(
         )
     out = torch.full((scores.shape[0], top_k), -1, dtype=torch.int32, device=scores.device)
     zeros = torch.zeros(scores.shape[0], dtype=torch.int32, device=scores.device)
-    selector(
-        scores, out, is_prefill=True, row_starts=zeros, row_ends=c_len.to(torch.int32).contiguous()
-    )
+    ends = c_len.to(torch.int32).contiguous()
+    if deterministic and not selector.gvr_deterministic:
+        # the exact radix kernel would run: its picks among tied scores may differ between calls
+        return stable_topk_(scores, out, zeros, ends)
+    selector(scores, out, is_prefill=True, row_starts=zeros, row_ends=ends)
     return out
 
 
@@ -335,6 +383,15 @@ class Csa2IndexerTopkDecode(OpWrapper):
     and a source's candidates in the same format, come from `csa2_block_select` over the kernel's block maxima, exact
     (lowest-column ties); else the selection below runs on the split logits. A consumer's decode rows (`cand_in`, not
     `prefill_select`) above 64 rows select with `csa2_sparse_logits_topk`, as the engine's.
+
+    `deterministic` (identical attention replicas, `limits.replica_deterministic_select`): the self-sampling GVR engine
+    runs its deterministic build (the keys tied at the k-th score admitted lowest column first, a fixed output order;
+    no PDL and no fused finalize, which the deterministic build does not compile), so two replicas holding the same
+    scores pick the same keys. Where an exact radix kernel would select instead, the stable top-k (`stable_topk_`,
+    ties to the smaller column) does; the block selection is not taken (its tie order is not part of its contract), and
+    a candidate source's publication and a consumer's selection take the same rule (`publish_candidates` /
+    `consume_candidates` `deterministic`). The all-tie cells of the replica test
+    (`test_modeling_v2_tep8_replica_select`) gate every path a replica step takes on bit-equal picks across calls.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -358,6 +415,18 @@ class Csa2IndexerTopkDecode(OpWrapper):
         Cell(
             why="candidate source then consumer: 24 requests of two rows, 40 blocks of 8 keys",
             spec=dict(ratio=1, nreq=24, rows=2, cand=True),
+        ),
+        Cell(
+            why="TP16 attention replicas: deterministic selection, one request of six rows (the LL decode)",
+            spec=dict(ratio=1, nreq=1, rows=6, cand=False, deterministic=True),
+        ),
+        Cell(
+            why="TP16 attention replicas: deterministic selection, ratio 2, one request of six rows",
+            spec=dict(ratio=2, nreq=1, rows=6, cand=False, deterministic=True),
+        ),
+        Cell(
+            why="TP16 attention replicas: deterministic candidate source then consumer, 24 requests of two rows",
+            spec=dict(ratio=1, nreq=24, rows=2, cand=True, deterministic=True),
         ),
     )
     note = """
@@ -402,6 +471,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         prefill_select: bool = False,
         tp_chain: bool = False,
         masked_blocks: Optional[torch.Tensor] = None,
+        deterministic: bool = False,
     ) -> tuple:
         from tensorrt_llm import deep_gemm  # noqa: F401  (availability)
 
@@ -424,7 +494,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
 
             return consume_candidates(
                 q, w, rid, index_pool, table, ratio, topk, cand_in, clen_i32, blocks, cand_sched,
-                decode=not prefill_select,
+                decode=not prefill_select, deterministic=deterministic,
             ), None  # fmt: skip
         rpr = (
             rows_per_request
@@ -442,7 +512,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
             and split_row_heads(rpr, heads, n // rpr, width, topk, publish_k, w.device) == heads
         )
         block_max = None
-        if split and block_select_rows(n, width, topk, publish_k, w.device):
+        if split and not deterministic and block_select_rows(n, width, topk, publish_k, w.device):
             block_max = torch.empty(n, -(-width // 256) * 8, dtype=torch.float32, device=w.device)
         logits = _logits(
             q,
@@ -475,7 +545,15 @@ class Csa2IndexerTopkDecode(OpWrapper):
 
             if publish_stream is None:
                 cands = publish_candidates(
-                    logits, table, rid, ratio, clen_i32, *want_cand, valid, cand_decode_topk
+                    logits,
+                    table,
+                    rid,
+                    ratio,
+                    clen_i32,
+                    *want_cand,
+                    valid,
+                    cand_decode_topk,
+                    deterministic,
                 )
             else:
                 # Only later consumer layers read the candidates (as the engine's source layer): publish them on
@@ -485,7 +563,15 @@ class Csa2IndexerTopkDecode(OpWrapper):
                 with torch.cuda.stream(publish_stream):
                     publish_stream.wait_event(ready)
                     cands = publish_candidates(
-                        logits, table, rid, ratio, clen_i32, *want_cand, valid, cand_decode_topk
+                        logits,
+                        table,
+                        rid,
+                        ratio,
+                        clen_i32,
+                        *want_cand,
+                        valid,
+                        cand_decode_topk,
+                        deterministic,
                     )
                     publish_done.record()
                 for t in (logits, clen_i32, *((valid,) if valid is not None else ())):
@@ -496,7 +582,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         if prefill_select:
             # context rows select as the engine's context indexer (`_run_packed_group` -> `select_prepared_scores` with
             # `is_prefill`): its kernels, its picks on tied scores
-            picks = _engine_prefill_topk(logits, clen_i32, topk, heuristic)
+            picks = _engine_prefill_topk(logits, clen_i32, topk, heuristic, deterministic)
             if valid is None:
                 return _sorted_valid(picks, clen_i32.long())[:, :k].contiguous(), cands
             from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
@@ -544,6 +630,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
                     compress_ratio=ratio,
                     max_seq_len=width * ratio,
                     wide_cta_rows=True,
+                    deterministic=deterministic,
                 )
             else:
                 selfsampling_topk_run_varlen(
@@ -554,10 +641,14 @@ class Csa2IndexerTopkDecode(OpWrapper):
                     compress_ratio=1,
                     max_seq_len=width,
                     wide_cta_rows=True,
+                    deterministic=deterministic,
                     **launch,
                 )
             if fold is not None and fold["done"]:
                 return out, cands
+        elif deterministic:
+            # the multi-CTA radix kernel would run: its picks among tied scores may differ between calls
+            stable_topk_(logits, out, torch.zeros_like(clen_i32), clen_i32)
         else:
             torch.ops.trtllm.cute_dsl_indexer_topk_decode(
                 logits, clen_i32, out, k, 1, wide_fp32_rows=True, split_long_rows=True
@@ -597,6 +688,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         prefill_select: bool = False,
         tp_chain: bool = False,
         masked_blocks: Optional[torch.Tensor] = None,
+        deterministic: bool = False,
     ):
         """The dense per-request oracle `csa2_indexer_topk` (segments rebuilt from `rid` on the host).
 
@@ -650,6 +742,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         prefill_select: bool = False,
         tp_chain: bool = False,
         masked_blocks: Optional[torch.Tensor] = None,
+        deterministic: bool = False,
     ) -> None:
         _is_valid_queries(
             q, w, pos, rid, index_pool, table, ratio, topk, bf16_weights=cand_in is not None
@@ -694,7 +787,8 @@ class Csa2IndexerTopkPrefill(OpWrapper):
     agree. Eager only (a tile loop and host sizes: no CUDA graph). `desc` (optional) is the rows' descriptors
     (`csa2_indexer_descriptors`, built once per owner and step): the page gathers are not redone per layer and the
     picks are finalized in one launch. `heuristic` is the engine's `enable_heuristic_topk`: wide rows select on the
-    self-sampling GVR engine when set, on the exact radix kernel otherwise (exact either way, up to ties). A caller
+    self-sampling GVR engine when set, on the exact radix kernel otherwise (exact either way, up to ties; with
+    `deterministic`, as the decode form, ties are admitted lowest column first). A caller
     should hand only the table columns the step's spans reach (the engine's tables are `max_seq_len / 128` columns
     wide; every per-row gather is that wide).
     """
@@ -717,6 +811,10 @@ class Csa2IndexerTopkPrefill(OpWrapper):
             why="dep2 context step: the step's descriptors, ratio 2",
             spec=dict(ratio=2, hist=1500, n=400, tile=256, desc=True),
         ),
+        Cell(
+            why="TP16 attention replicas: a deterministic context chunk, ratio 1, the step's descriptors",
+            spec=dict(ratio=1, hist=900, n=600, tile=256, desc=True, deterministic=True),
+        ),
     )
     note = "Same bands as `csa2_indexer_topk_decode`, candidate source and consumer included."
 
@@ -737,6 +835,7 @@ class Csa2IndexerTopkPrefill(OpWrapper):
         desc: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         heuristic: bool = True,
         logits_budget: int | None = None,
+        deterministic: bool = False,
     ) -> tuple:
         n = w.shape[0]
         if cand_in is None and logits_budget is not None:
@@ -763,6 +862,7 @@ class Csa2IndexerTopkPrefill(OpWrapper):
                 da,
                 heuristic,
                 prefill_select=True,
+                deterministic=deterministic,
             )
             outs.append(o)
             cands.append(c)
@@ -788,6 +888,7 @@ class Csa2IndexerTopkPrefill(OpWrapper):
         desc: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         heuristic: bool = True,
         logits_budget: int | None = None,
+        deterministic: bool = False,
     ) -> torch.Tensor:
         """`csa2_indexer_topk_decode.reference` over the whole chunk (tiling and `desc` do not change the result)."""
         return csa2_indexer_topk_decode.reference(
@@ -811,6 +912,7 @@ class Csa2IndexerTopkPrefill(OpWrapper):
         desc: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         heuristic: bool = True,
         logits_budget: int | None = None,
+        deterministic: bool = False,
     ) -> None:
         # a candidate consumer takes bf16 head weights, as the decode form
         _is_valid_queries(

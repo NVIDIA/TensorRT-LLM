@@ -205,7 +205,7 @@ def test_compress_masks_the_owner_slots_of_a_replay(monkeypatch, target, ratio):
     monkeypatch.setattr(att, "_pool", lambda ctx, layer, role: None)
     monkeypatch.setattr(att, "_table", lambda ctx, layer, role: None)
     monkeypatch.setattr(att, "csa2_bf16_lowm_proj", lambda x, w: x)
-    monkeypatch.setattr(att, "csa2_compressor_project", lambda *a: ("lat", "k"))
+    monkeypatch.setattr(att, "csa2_replay_compress", lambda *a: ("lat", "k"))
     layer = NS(layer=3, sources=(3,), ratios={3: ratio}, ratio=ratio, c_wkv=None, c_wkvg=0, c_wkvg_bf16=0, c_norm=None,
                eps=None, i_wk=None)  # fmt: skip
     ctx = NS(hist_end=torch.tensor([5, 0], dtype=torch.int32, device=DEV))

@@ -76,6 +76,14 @@ def _model_config(rank=0, backend="MEGAMOE_CUTEDSL", balancer="default", fuse=Tr
     )  # fmt: skip
 
 
+def test_sm107_uses_a_separate_shared_expert():
+    with pytest.raises(NoTarget, match="separate shared expert"):
+        mega.resolve_megamoe_config(_model_config(fuse=True), CFG, sm_version=107)
+    mc = mega.resolve_megamoe_config(_model_config(fuse=False), CFG, sm_version=107)
+    assert not mc.fused_shared
+    assert mc.combine_format == "bf16"
+
+
 def test_the_deployment_numbers():
     """Only `moe_config.backend: MEGAMOE_CUTEDSL` selects the path; its numbers are the deployment's."""
     for backend in ("TRTLLM", "CUTEDSL", "CUTLASS", "AUTO"):

@@ -83,15 +83,19 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     ratio = s["ratio"]
     want = (8, 40) if s["cand"] else None
     args = (q, w, pos, rid, pool, table, ratio, TOPK, mp)
-    got, cand = csa2_indexer_topk_decode(*args, None, want)
+    det = dict(deterministic=True) if s.get("deterministic") else {}
+    got, cand = csa2_indexer_topk_decode(*args, None, want, **det)
     ref, ref_masks = csa2_indexer_topk_decode.reference(*args, None, want)
     # the owner's per-step descriptors (as the targets pass them) give the same picks and candidates
     desc = csa2_indexer_descriptors(
         table, rid.long().contiguous(), ((pos.long() + 1) // ratio).contiguous(), ratio
     )
     with validating(csa2_indexer_topk_decode):
-        got_d, cand_d = csa2_indexer_topk_decode(*args, None, want, desc)
+        got_d, cand_d = csa2_indexer_topk_decode(*args, None, want, desc, **det)
     assert torch.equal(got_d, got)
+    if det:  # the TP replicas' build: the same bits on a repeated call, the heuristic (GVR) engine included
+        again, _ = csa2_indexer_topk_decode(*args, None, want, desc, True, **det)
+        assert torch.equal(again, csa2_indexer_topk_decode(*args, None, want, desc, True, **det)[0])
     if s["cand"]:
         assert all(torch.equal(a, b) for a, b in zip(cand_d, cand))
     k = min(got.shape[1], ref.shape[1])
@@ -146,8 +150,11 @@ def test_prefill_certified_cells(cell, certifying):  # noqa: F811
         table = table[:, : -(-(hist + n) // 128)]
         desc = csa2_indexer_descriptors(table, rid, ((pos.long() + 1) // ratio).contiguous(), ratio)
     args = (q, w, pos, rid, pool, table, ratio, TOPK, mp)
+    det = dict(deterministic=True) if s.get("deterministic") else {}
     with validating(csa2_indexer_topk_prefill):
-        got, cand = csa2_indexer_topk_prefill(*args, None, want, tile, desc)
+        got, cand = csa2_indexer_topk_prefill(*args, None, want, tile, desc, **det)
+    if det:
+        assert torch.equal(got, csa2_indexer_topk_prefill(*args, None, want, tile, desc, **det)[0])
     ref, _ = csa2_indexer_topk_prefill.reference(*args, None, want, tile, desc)
     k = min(got.shape[1], ref.shape[1])
     assert overlap(got[:, :k], ref[:, :k]) > 0.97

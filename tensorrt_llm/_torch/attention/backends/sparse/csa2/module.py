@@ -236,7 +236,7 @@ class DeepseekV41Attention(nn.Module):
         if num_heads % num_groups or head_dim <= rope_head_dim:
             raise ValueError("Invalid CSA2 head/group geometry")
         mapping = mapping or Mapping()
-        if mapping.pp_size != 1 or mapping.cp_size != 1:
+        if mapping.has_pp() or mapping.cp_size != 1:
             raise ValueError(
                 "CSA2 source state requires colocated layers; PP/CP transfer is not implemented"
             )

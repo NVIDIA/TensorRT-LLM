@@ -96,6 +96,7 @@ from tensorrt_llm.functional import PositionEmbeddingType, RopeEmbeddingUtils
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.utils.fp8_block_scales import block_scale_values, ue8m0_codes
 
 from ..._utils import get_sm_version, is_blackwell_datacenter
 from ...models.modeling_utils import QuantConfig
@@ -1138,16 +1139,15 @@ def _stage0_table_enabled() -> bool:
 
 def _ue8m0_row_scales(scale: torch.Tensor, rows: int, block: int) -> Optional[torch.Tensor]:
     """Square ``block``x``block`` UE8M0 checkpoint scales as exact per-row 1x32 exponents, or None
-    when an FP32 scale is not a positive normal power of two."""
-    if scale.dtype == torch.float8_e8m0fnu:
-        exponents = scale.view(torch.uint8)
+    when an FP32 multiplier cannot be encoded exactly."""
+    if scale.dtype in (torch.float8_e8m0fnu, torch.uint8):
+        exponents = ue8m0_codes(scale)
     else:
-        bits = scale.float().view(torch.int32)
-        # A power of two keeps only the FP32 exponent field, which has the UE8M0 bias.
-        exponents = bits >> 23
-        if not bool(torch.all(((bits & 0x7FFFFF) == 0) & (exponents > 0) & (exponents < 255))):
+        # Inexact multipliers require the BF16 path instead of a rounded MXFP8 projection.
+        try:
+            exponents = ue8m0_codes(scale.float())
+        except ValueError:
             return None
-        exponents = exponents.to(torch.uint8)
     return exponents.repeat_interleave(block, 0)[:rows].repeat_interleave(block // 32, 1)
 
 
@@ -1193,7 +1193,7 @@ def dspark_mxfp8_projections(
     max_rows: int,
 ) -> Optional[DSparkMXFP8Projections]:
     """One stage's MXFP8 operands for up to ``max_rows`` rows: the native projections of its CSA2
-    module ``attn``, and ``wo_a`` from its checkpoint pair, which the module holds requantized.
+    module ``attn`` and the original checkpoint weight and scales for ``wo_a``.
     None when ``wo_a``'s scales are not exact powers of two."""
     weight, scale = wo_a
     wo_a_rows = _ue8m0_row_scales(scale, weight.shape[0], block)
@@ -2697,6 +2697,7 @@ class DSv4DSparkDraftModel(nn.Module):
         """
         from ..modules.low_m_gemm import lowm_fp8_supported, mxfp8_linear_scale
 
+        refit = self._tp_attention_ready
         self._tp_attention_ready = False
         if not self.uses_lagged_pre or not IS_CUTLASS_DSL_AVAILABLE or not lowm_fp8_supported():
             return
@@ -2726,20 +2727,32 @@ class DSv4DSparkDraftModel(nn.Module):
                 )
             ):
                 return
-            fused_scale = torch.cat((mxfp8_linear_scale(attn.wq_a), mxfp8_linear_scale(attn.wkv)))
+            # Captured TP steps read these linear scales, not the swizzled parameters.
+            fused_scale = torch.cat(
+                (mxfp8_linear_scale(attn.wq_a), mxfp8_linear_scale(attn.wkv)),
+                out=stage._dspark_tp_qkv[1] if refit else None,
+            )
             mxfp8_linear_scale(attn.wq_b)
             mxfp8_linear_scale(attn.o_b_proj)
             stage._dspark_tp_qkv = (fused_weight, fused_scale, attn.wq_a.weight.shape[0])
             groups, o_rank, group_k = attn.o_a_proj.shape
             # 128x128-block FP32 scales, or each group's swizzled 32-column UE8M0 scales.
-            stage._dspark_tp_wo_a_scale = (
-                attn.o_a_proj_scale.view(groups * o_rank // 128, group_k // 128)
-                if attn._o_a_fp8_block128
-                else unswizzle_sf(attn.o_a_proj_scale, o_rank, group_k, 32)
-            )
+            if attn._o_a_fp8_block128:
+                stage._dspark_tp_wo_a_scale = attn.o_a_proj_scale.view(
+                    groups * o_rank // 128, group_k // 128
+                )
+            else:
+                rows = unswizzle_sf(attn.o_a_proj_scale, o_rank, group_k, 32)
+                if refit:
+                    stage._dspark_tp_wo_a_scale.copy_(rows)
+                else:
+                    stage._dspark_tp_wo_a_scale = rows
             has_fused_allreduce &= stage._mhc_fused_allreduce() is not None
         device = self.mtp_layers[0].input_layernorm.weight.device
-        self._tp_row_positions = torch.arange(_TP_ATTN_ROW_LIMIT, dtype=torch.int32, device=device)
+        if not refit:
+            self._tp_row_positions = torch.arange(
+                _TP_ATTN_ROW_LIMIT, dtype=torch.int32, device=device
+            )
         self._tp_attention_ready = True
         if (
             self._stage0_table is None
@@ -2896,7 +2909,7 @@ class DSv4DSparkDraftModel(nn.Module):
         """Dequantize a block-scaled FP8 checkpoint weight to BF16."""
         weight = weight_fp8.float()
         output_features, input_features = weight.shape
-        scale = scale.float()
+        scale = block_scale_values(scale)
         scale = scale.repeat_interleave(block, 0)[:output_features]
         scale = scale.repeat_interleave(block, 1)[:, :input_features]
         return (weight * scale).to(torch.bfloat16)
@@ -2911,8 +2924,6 @@ class DSv4DSparkDraftModel(nn.Module):
         """
         from ..modules.low_m_gemm import lowm_fp8_supported
 
-        self._backfill_wkv_fp8 = None
-        self._main_proj_shard = None
         block = self.checkpoint_fp8_block_size
         if (
             not self.uses_lagged_pre
@@ -2922,9 +2933,19 @@ class DSv4DSparkDraftModel(nn.Module):
             or src["mtp.0.attn.wkv.weight"].dtype != torch.float8_e4m3fn
             or src["mtp.0.attn.wkv.weight"].shape[1] % block
         ):
+            if self._backfill_wkv_fp8 is not None or self._main_proj_shard is not None:
+                raise ValueError("DSpark refit changed the FP8 projection layout")
             return
         dev = self._backfill_wkv_weight.device
+        previous = self._main_proj_shard
+        self._main_proj_shard = None
         self._cache_main_proj_shard(src, block, dev)
+        if previous is not None:
+            if self._main_proj_shard is None or self._main_proj_shard[2:] != previous[2:]:
+                raise ValueError("DSpark refit changed the main projection shard")
+            previous[0].copy_(self._main_proj_shard[0])
+            previous[1].copy_(self._main_proj_shard[1])
+            self._main_proj_shard = previous
 
         def native(key: str) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
             weight = src[f"{key}.weight"].to(dev)
@@ -2933,10 +2954,13 @@ class DSv4DSparkDraftModel(nn.Module):
 
         wkv = [native(f"mtp.{s}.attn.wkv") for s in range(len(self.mtp_layers))]
         if all(sc is not None for _, sc in wkv):
+            cached = self._backfill_wkv_fp8
             self._backfill_wkv_fp8 = (
-                torch.cat([w for w, _ in wkv]),
-                torch.cat([sc for _, sc in wkv]),
+                torch.cat([w for w, _ in wkv], out=cached[0] if cached else None),
+                torch.cat([sc for _, sc in wkv], out=cached[1] if cached else None),
             )
+        elif self._backfill_wkv_fp8 is not None:
+            raise ValueError("DSpark refit requires exact UE8M0 KV scales")
         if self._main_proj_shard is not None and self.prep_fork_allreduce is None:
             # Collective over the TP group; every rank loads in step.
             self.prep_fork_allreduce = _private_allreduce(
@@ -3102,14 +3126,16 @@ class DSv4DSparkDraftModel(nn.Module):
     def _pack_backfill_wkv_weights(self) -> None:
         """Share one loaded projection, and stack the K/V norms, across the backfill stages."""
         weights = [stage._dspark_attn["wkv"] for stage in self.mtp_layers]
-        packed = torch.cat(weights, dim=0)
-        # Stage attention and backfill share storage.
-        for stage, weight in zip(self.mtp_layers, packed.split(weights[0].shape[0], dim=0)):
-            stage._dspark_attn["wkv"] = weight
-        self._backfill_wkv_weight = packed
+        self._backfill_wkv_weight = torch.cat(weights, dim=0, out=self._backfill_wkv_weight)
         self._backfill_kv_norm_weight = torch.stack(
-            [stage._dspark_attn["kv_norm_w"] for stage in self.mtp_layers]
+            [stage._dspark_attn["kv_norm_w"] for stage in self.mtp_layers],
+            out=self._backfill_kv_norm_weight,
         )
+        # Stage attention and backfill share storage.
+        views = self._backfill_wkv_weight.split(weights[0].shape[0], dim=0)
+        for stage, weight, norm in zip(self.mtp_layers, views, self._backfill_kv_norm_weight):
+            stage._dspark_attn["wkv"] = weight
+            stage._dspark_attn["kv_norm_w"] = norm
 
     def _dspark_freqs_table(self, device: torch.device) -> torch.Tensor:
         """Return the plain-RoPE table cached for ``(device, cap)``.
@@ -4406,9 +4432,11 @@ class DSv4DSparkDraftModel(nn.Module):
                 return self._block_dequant(weight, scale, block=self.checkpoint_fp8_block_size)
 
             stage._dspark_context_wkv_slice = None
-            stage._dspark_attn = _DSparkAttentionWeights(
+            attn = _DSparkAttentionWeights(
                 wq_a=dequant("wq_a"),
-                q_norm_w=weights[f"{prefix}q_norm.weight"].to(device=device, dtype=torch.bfloat16),
+                q_norm_w=weights[f"{prefix}q_norm.weight"].to(
+                    device=device, dtype=torch.bfloat16, copy=True
+                ),
                 wq_b=dequant("wq_b"),
                 wkv=dequant("wkv"),
                 kv_norm_w=weights[f"{prefix}kv_norm.weight"].to(
@@ -4416,7 +4444,9 @@ class DSv4DSparkDraftModel(nn.Module):
                 ),
                 wo_a=dequant("wo_a"),
                 wo_b=dequant("wo_b"),
-                attn_sink=weights[f"{prefix}attn_sink"].to(device=device, dtype=torch.float32),
+                attn_sink=weights[f"{prefix}attn_sink"].to(
+                    device=device, dtype=torch.float32, copy=True
+                ),
                 qkv_proj=None,
                 o_a_proj=None,
                 o_a_scale=None,
@@ -4425,6 +4455,11 @@ class DSv4DSparkDraftModel(nn.Module):
                 use_fused_qkv_input_projection=False,
                 use_fused_q_input_projection=False,
             )
+            if self._backfill_wkv_weight is not None:
+                # The stacked KV tensors below own the remaining two views.
+                for key in ("wq_a", "q_norm_w", "wq_b", "wo_a", "wo_b", "attn_sink"):
+                    attn[key] = stage._dspark_attn[key].copy_(attn[key])
+            stage._dspark_attn = attn
         self._context_wkv_fp8 = None
         self._pack_backfill_wkv_weights()
         self._cache_fp8_prep_weights(weights)

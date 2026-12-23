@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The shared expert of the deepseek_v41 targets, as the built-in model runs it: the checkpoint's block-32 E4M3
-weights requantized to 128x128 FP8 tiles (stock's requantization) on stock's SM100 DeepGEMM FP8 block-scale kernels,
-and its loader."""
+"""Shared experts with native K32 scales or the SM103 block-128 layout."""
+
+import math
 
 import torch
 from torch import nn
@@ -12,9 +12,83 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.shared_expert_f
     requantize_block128,
     shared_expert_fp8_deep_gemm,
     shared_expert_fp8_deep_gemm_prequant,
+    shared_expert_k32,
 )
+from tensorrt_llm.quantization.utils.fp8_block_scales import k32_shared_piece, pack_k32_scales
 
+from .fp8_weights import BLOCK, checkpoint_projection
 from .loaders import dequant_block32
+from .ops.moe.shared_expert_lowm import shared_expert_lowm, shared_expert_lowm_serves
+
+
+class K32SharedExpert(nn.Module):
+    """Keep one DeepGEMM shard and, under TP, the rank's smaller BF16 decode piece."""
+
+    def __init__(self, dim: int, inter: int, limit: float, tp: int = 1) -> None:
+        super().__init__()
+        if tp < 1 or dim % 128 or inter % 128 or inter % (BLOCK * tp):
+            raise ValueError("Shared expert dimensions must fit the K128 GEMMs and K32 TP split")
+        self.limit = limit
+        self.tp = tp
+        self.shards = math.gcd(inter // 128, tp)
+        self.replicas = tp // self.shards
+        width = inter // self.shards
+
+        def projection(n: int, k: int) -> tuple[nn.Parameter, nn.Parameter]:
+            weight = torch.empty(n, k, dtype=torch.float8_e4m3fn)
+            sf = torch.empty_strided((n, k // 128), (1, n), dtype=torch.int32)
+            return nn.Parameter(weight, requires_grad=False), nn.Parameter(sf, requires_grad=False)
+
+        self.w13, self.sf13 = projection(2 * width, dim)
+        self.w2, self.sf2 = projection(dim, width)
+        self.piece = None
+
+    @torch.no_grad()
+    def load(self, weights: dict, prefix: str, device, rank: int = 0) -> None:
+        """Load the two row shards and the corresponding columns of the down projection."""
+        if not 0 <= rank < self.tp:
+            raise ValueError(f"Invalid shared expert rank {rank} for TP{self.tp}")
+        hidden, width = self.w2.shape
+        start = rank % self.shards * width
+        rows = slice(start, start + width)
+        blocks = slice(start // BLOCK, (start + width) // BLOCK)
+        for half, name in enumerate(("w1", "w3")):
+            w, codes = checkpoint_projection(weights, prefix + name, device)
+            if w.shape != (width * self.shards, hidden):
+                raise ValueError(f"{prefix}{name}: unexpected shape {w.shape}")
+            dst = slice(half * width, (half + 1) * width)
+            self.w13[dst].copy_(w[rows])
+            self.sf13[dst].copy_(pack_k32_scales(codes[blocks]))
+        w, codes = checkpoint_projection(weights, prefix + "w2", device)
+        if w.shape != (hidden, width * self.shards):
+            raise ValueError(f"{prefix}w2: unexpected shape {w.shape}")
+        self.w2.copy_(w[:, rows])
+        self.sf2.copy_(pack_k32_scales(codes[:, blocks]))
+        if self.tp > 1:
+            piece = k32_shared_piece(
+                self.w13, self.sf13, self.w2, self.sf2, rank // self.shards, self.replicas
+            )
+            if self.piece is None:
+                self.piece = piece
+            else:
+                # A captured graph still reads the original buffers.
+                for cached, source in zip(self.piece, piece):
+                    cached.copy_(source)
+
+    def forward_fp8(self, a: torch.Tensor, a_sf: torch.Tensor) -> torch.Tensor:
+        return shared_expert_k32(a, self.w13, self.sf13, self.w2, self.sf2, self.limit, a_sf)
+
+    def forward(self, x: torch.Tensor, fp8_1x128=None) -> torch.Tensor:
+        if fp8_1x128 is not None:
+            y = self.forward_fp8(*fp8_1x128)
+        elif self.piece is not None and shared_expert_lowm_serves(x):
+            return shared_expert_lowm(x, *self.piece, self.limit)
+        else:
+            y = shared_expert_k32(x, self.w13, self.sf13, self.w2, self.sf2, self.limit)
+        # The TP all-reduce sums every replica of a full shard, but each decode piece only once.
+        if self.replicas != 1:
+            y *= 1.0 / self.replicas
+        return y
 
 
 class SharedExpertFp8(nn.Module):
@@ -54,9 +128,13 @@ class SharedExpertFp8(nn.Module):
         )
 
 
-def load_shared_expert_fp8(shared: SharedExpertFp8, weights: dict, prefix: str, device) -> None:
-    """Fill `shared` from `<prefix>shared_experts.{w1,w2,w3}.{weight,scale}`: block-32 FP8 dequantized, then
-    requantized to 128x128 FP8 tiles (`w1 | w3` stacked as the gate-up GEMM), as stock's loader does."""
+def load_shared_expert_fp8(
+    shared: SharedExpertFp8 | K32SharedExpert, weights: dict, prefix: str, device
+) -> None:
+    """Load the replicated expert from the checkpoint's gate, up and down projections."""
+    if isinstance(shared, K32SharedExpert):
+        shared.load(weights, prefix + "shared_experts.", device)
+        return
     sh = {
         w: dequant_block32(
             weights[prefix + f"shared_experts.{w}.weight"].to(device),

@@ -50,6 +50,13 @@ def test_mpi_rank_offset_survives_derived_mappings() -> None:
     assert mapping.prev_pp_rank() == 5
     assert Mapping.from_dict(mapping.to_dict()) == mapping
     assert mapping.split_tp(2).tp_group == [7]
+    replica = MpiTopology(world_size=4, rank=7, mpi_rank_offset=4,
+                          tp_size=4).split_tp_replicas(2,
+                                                       moe_tp_size=2,
+                                                       moe_ep_size=1)
+    assert replica.tp_group == [6, 7]
+    assert Mapping.from_dict(replica.to_dict()) == replica
+
     mapping.rank = 5
     assert mapping.prev_pp_rank() == 7
     with pytest.raises(ValueError, match="between 4 and 7"):
@@ -191,6 +198,69 @@ def test_split_tp_with_context_parallel_needs_one_rank_per_group():
         mapping.split_tp(1)
     with pytest.raises(ValueError, match="must divide"):
         mapping.split_tp(3)
+
+
+def test_split_tp_replicas_keep_all_layers_and_local_collectives() -> None:
+    for rank in range(16):
+        model = Mapping(world_size=16,
+                        rank=rank,
+                        gpus_per_node=4,
+                        tp_size=16,
+                        moe_tp_size=4,
+                        moe_ep_size=4)
+        group = model.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)
+        replica, local = divmod(rank, 8)
+        base = replica * 8
+        assert (group.world_size, group.rank, group.gpus_per_node) == (16, rank,
+                                                                       4)
+        assert (group.pp_rank, group.tp_rank) == (replica, local)
+        assert group.tp_group == list(range(base, base + 8))
+        assert group.moe_tp_group == list(range(base + rank % 2, base + 8, 2))
+        assert group.moe_ep_group == [rank // 2 * 2, rank // 2 * 2 + 1]
+        assert not group.has_pp() and not group.has_cp()
+        assert group.is_first_pp_rank() and group.is_last_pp_rank()
+        assert not group.is_second_last_pp_rank()
+        assert group.prev_pp_rank() == group.next_pp_rank() == rank
+        assert group.pp_layers(43) == list(range(43))
+        assert all(group.pp_rank_of_layer(i, 43) == replica for i in range(43))
+        assert model.tp_group == list(range(16)) and model.moe_ep_size == 4
+
+        fields = group.to_dict()
+        restored = Mapping.from_dict(fields)
+        assert fields == group.to_dict()
+        assert restored == group and hash(restored) == hash(group)
+        assert restored.tp_group == group.tp_group and not restored.has_pp()
+
+
+def test_tp_replicas_are_distinct_from_a_pipeline() -> None:
+    model = Mapping(world_size=16, rank=11, tp_size=16)
+    group = model.split_tp_replicas(2, moe_tp_size=8, moe_ep_size=1)
+    pipeline = Mapping(world_size=16, rank=11, tp_size=8, pp_size=2)
+    split = model.split_tp(2)
+    assert split == pipeline and split.has_pp()
+    assert split.to_dict() == pipeline.to_dict()
+    assert '_tp_replica' not in pipeline.to_dict()
+    assert split.pp_layers(4) == [2, 3]
+    assert len({group, pipeline, split}) == 2
+    assert Mapping.from_dict(pipeline.to_dict()).has_pp()
+
+
+def test_tp_replicas_reject_incompatible_layouts() -> None:
+    for mapping in (Mapping(world_size=8, tp_size=4, pp_size=2),
+                    Mapping(world_size=8, tp_size=4, cp_size=2)):
+        with pytest.raises(ValueError, match="without PP, CP"):
+            mapping.split_tp_replicas(2, moe_tp_size=2, moe_ep_size=1)
+    model = Mapping(world_size=16, tp_size=16)
+    with pytest.raises(ValueError, match="divide"):
+        model.split_tp_replicas(3, moe_tp_size=4, moe_ep_size=2)
+    with pytest.raises(ValueError, match="moe_world_size"):
+        model.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=4)
+    group = model.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)
+    with pytest.raises(ValueError, match="replica layout"):
+        Mapping.from_dict(dict(group.to_dict(), pp_partition=[2, 2]))
+    with patch("tensorrt_llm.mapping.mpi_disabled", return_value=True):
+        with pytest.raises(NotImplementedError, match="MPI"):
+            Mapping.from_dict(group.to_dict())
 
 
 # Each caller below used to build its own sub-mapping. These are the old

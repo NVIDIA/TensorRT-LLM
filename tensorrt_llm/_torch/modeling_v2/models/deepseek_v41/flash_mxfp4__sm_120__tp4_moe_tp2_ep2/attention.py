@@ -24,7 +24,6 @@ from torch import nn
 
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compressor import (
-    csa2_compressor_project,
     csa2_owner_slots,
     owner_slot_descriptors,
 )
@@ -33,6 +32,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (
     csa2_q_norm,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_replay_compression import (
+    csa2_replay_compress,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
     csa2_rope_inplace,
@@ -139,9 +141,7 @@ class StepCtx:
     # [nreq] int64: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
     # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
     hist_end: Optional[torch.Tensor] = None
-    # `hist_end` on the host (one int per request row), set with it: the ratio-2 owners' compression batch of the step
-    # (`_replay_compression_batch`) is built from it without a device read
-    hist_rows: Optional[Tuple[int, ...]] = None
+    hist_rows: Optional[Tuple[int, ...]] = None  # Host copy of hist_end for replay planning.
 
 
 def _unpublished_history(
@@ -159,55 +159,6 @@ def _unpublished_history(
     out = torch.arange(addr.shape[0], device=addr.device)
     req = torch.searchsorted(cu_out[1:].long(), out, right=True).clamp_max(hist_end.shape[0] - 1)
     return torch.where(first.long() + ratio > hist_end.long()[req], addr, -1)
-
-
-def _replay_compression_batch(ctx: "StepCtx", ratio: int) -> Optional[tuple]:
-    """A context step with an unconsumed Encoder replay (`ctx.hist_rows`): the ratio-`ratio` compression batch of the
-    owners from each request's group of its Global end on, as stock's encoder replay prepares it
-    (`CSA2TrtllmMetadata._prepare_owner_tables`: owner start `min(end, max(start, hist_end - hist_end % ratio))`). The
-    replay's historical rows lie below the Global claim, where the compressor-state pools hold no page (the state
-    layer's two-token window ends at the claim; the converted table holds BAD_PAGE_INDEX there), so they must neither
-    read nor write compressor state; their groups are in the cache already (`_unpublished_history`). None when no
-    request's batch moves (no replay, or its start already at or past the group).
-
-    -> `(rows int64 [m]` the step rows the batch reads, `starts`, `cu_seq`, `cu_comp` int32, `out int64 [g]` the plan's
-    output row of each of the batch's groups (request-major, as `_owner_plan`'s `cu_comp`), `max_outputs)`."""
-    if getattr(ctx, "hist_rows", None) is None or ctx.paged:
-        return None
-
-    def make():
-        rows, starts, cu_seq, cu_comp, out, base, moved = [], [], [0], [0], [], 0, False
-        for t0, t1, r, span in ctx.segs:
-            start, h = span - (t1 - t0), int(ctx.hist_rows[r])
-            first = start if h <= 0 else min(span, max(start, h - h % ratio))
-            moved |= first != start
-            rows.extend(range(t0 + first - start, t1))
-            starts.append(first)
-            cu_seq.append(cu_seq[-1] + span - first)
-            groups = span // ratio - first // ratio
-            cu_comp.append(cu_comp[-1] + groups)
-            lead = (
-                base + first // ratio - start // ratio
-            )  # the plan's row of the batch's first group
-            out.extend(range(lead, lead + groups))
-            base += span // ratio - start // ratio
-        if not moved:
-            return None
-        dev = ctx.pos.device
-
-        def up(values, dtype):
-            return maybe_pin_memory(torch.tensor(values, dtype=dtype)).to(dev, non_blocking=True)
-
-        return (
-            up(rows, torch.int64),
-            up(starts, torch.int32),
-            up(cu_seq, torch.int32),
-            up(cu_comp, torch.int32),
-            up(out, torch.int64),
-            max(1, max(b - a for a, b in zip(cu_comp, cu_comp[1:]))),
-        )
-
-    return _per_rows(ctx, ("replay_batch", ratio), make)
 
 
 def _swa_plan(ctx: StepCtx, ratios) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -684,43 +635,20 @@ class _Attention(nn.Module):
         else:
             src = F.linear(x, self.c_wkv)
             state, starts, ends, cu_comp = (None,) * 4, plan["ends"], plan["ends"], plan["cu_seq"]
-        replay = _replay_compression_batch(ctx, 2) if self.ratio == 2 else None
-        if replay is not None:
-            # An Encoder replay step: compress from each request's Global-end group on (stock's owner start), so the
-            # historical rows read and write no compressor state; their output rows stay zero (and unpublished)
-            rows, r_starts, r_cu_seq, r_cu_comp, out, r_max = replay
-            lat = src.new_zeros(src.shape[0], self.c_norm.shape[0])
-            k_raw = src.new_zeros(src.shape[0], self.i_wk.shape[0])
-            if rows.numel():
-                r_lat, r_k = csa2_compressor_project(
-                    src.index_select(0, rows),
-                    *state,
-                    ends,
-                    r_starts,
-                    r_cu_seq,
-                    r_cu_comp,
-                    r_max,
-                    self.c_norm,
-                    self.eps,
-                    self.i_wk,
-                    self.ratio,
-                )
-                lat.index_copy_(0, out, r_lat[: out.shape[0]])
-                k_raw.index_copy_(0, out, r_k[: out.shape[0]])
-        else:
-            lat, k_raw = csa2_compressor_project(
-                src,
-                *state,
-                ends,
-                starts,
-                plan["cu_seq"],
-                cu_comp,
-                plan["max_outputs"],
-                self.c_norm,
-                self.eps,
-                self.i_wk,
-                self.ratio,
-            )
+        lat, k_raw = csa2_replay_compress(
+            ctx,
+            src,
+            state,
+            ends,
+            starts,
+            plan["cu_seq"],
+            cu_comp,
+            plan["max_outputs"],
+            self.c_norm,
+            self.eps,
+            self.i_wk,
+            self.ratio,
+        )
         if ctx.hist_end is not None:  # an Encoder replay's historical groups publish nothing
             slots = _unpublished_history(slots, first, cu_comp, ctx.hist_end, self.ratio)
         return lat, k_raw, slots, first

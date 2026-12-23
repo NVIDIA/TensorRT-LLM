@@ -55,6 +55,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.utils.fp8_block_scales import k32_shared_piece, pack_k32_scales
 
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMetadata
@@ -77,7 +78,12 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
 from ..modules.engram import Engram, EngramConfig, EngramHashProvider
 from ..modules.gated_mlp import GatedMLP
-from ..modules.linear import Linear, TensorParallelMode, WeightsLoadingConfig
+from ..modules.linear import (
+    FP8BlockScalesK32LinearMethod,
+    Linear,
+    TensorParallelMode,
+    WeightsLoadingConfig,
+)
 from ..modules.mhc.hyper_connection import HCHead, HCState, mHC
 from ..modules.multi_stream_utils import (
     do_multi_stream,
@@ -2083,8 +2089,24 @@ def full_tp_shared_expert_weights(shared_experts: GatedMLP, piece: int, pieces: 
     """FP8 weights with per-row UE8M0 scales of piece ``piece`` of ``pieces`` of this rank's
     shared-expert shard: ``(w13 [2P, H], s13 [2P, H/32], w2 [H, P], s2 [H, P/32])``, the piece's
     intermediate zero-padded to P, a multiple of the small-M kernel's 64-wide K step. None
-    without the projections' FP32 block scales or for a piece off the 32-column scale grid."""
+    without compatible scales or for a piece off the 32-column scale grid."""
     gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
+    if (
+        isinstance(gate_up, Linear)
+        and isinstance(down, Linear)
+        and isinstance(gate_up.quant_method, FP8BlockScalesK32LinearMethod)
+        and isinstance(down.quant_method, FP8BlockScalesK32LinearMethod)
+    ):
+        if down.weight.shape[1] % (32 * pieces):
+            return None
+        return k32_shared_piece(
+            gate_up.weight,
+            pack_k32_scales(gate_up.weight_scale),
+            down.weight,
+            pack_k32_scales(down.weight_scale),
+            piece,
+            pieces,
+        )
     gate_up_blocks = getattr(gate_up, "weight_scale_block128", None)
     down_blocks = getattr(down, "weight_scale_block128", None)
     inter = down.weight.shape[1]
@@ -2304,8 +2326,7 @@ class DeepseekV4MoE(nn.Module):
             gate_up_quant_config == down_quant_config
             and gate_up_quant_config is not model_config.quant_config
         ):
-            shared_model_config = copy.copy(model_config)
-            shared_model_config.quant_config = gate_up_quant_config
+            shared_model_config = model_config.copy_with(quant_config=gate_up_quant_config)
 
         quantized_block_sizes = [
             quant_config.group_size
@@ -2317,6 +2338,13 @@ class DeepseekV4MoE(nn.Module):
             )
         ]
         block_size = max(quantized_block_sizes, default=1)
+        # The down projection still quantizes activations in groups of 128.
+        if (
+            down_quant_config is not None
+            and down_quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            and down_quant_config.group_size == 32
+        ):
+            block_size = max(block_size, 128)
         shared_tp_size, self.shared_output_scale = self._compute_shared_expert_tp_size(
             shared_expert_intermediate_size, block_size
         )
@@ -2581,12 +2609,19 @@ class DeepseekV4MoE(nn.Module):
                 proj.process_weights_after_loading()
             if hasattr(proj, "transform_weights"):
                 proj.transform_weights()
+        self.cache_derived_state()
+
+    @torch.no_grad()
+    def cache_derived_state(self) -> None:
+        """Update the decode shard in place after a target refit or a direct draft load."""
+        if self._full_tp_shared_weights is None or self._full_tp_shared_piece is None:
+            return
         with torch.inference_mode(False):
             refreshed = full_tp_shared_expert_weights(
                 self.shared_experts, *self._full_tp_shared_piece
             )
         if refreshed is None:
-            return
+            raise ValueError("The refit changed the shared expert decode layout")
         cached = self._full_tp_shared_weights
         if all(
             not old.is_inference()

@@ -9,16 +9,15 @@ forward). The engine's decode path (`csa2/projection.py`) is reproduced here:
   given O-B's per-row scales (`wo_b_scale`) and weights the low-M kernel streams well (a target with one or two groups
   per rank), run two low-M warp-MMA launches: the grouped O-A rotating the tails back as it loads
   (`fp8_grouped_lowm`, bf16 latent) and O-B (`mxfp8_lowm_linear`); exact FP8 weights, no quantized latent;
-* else at most 16 rows run one Triton launch that rotates the
-tails back as it loads, multiplies by the 128x128-block FP8
-  O-A weight (`inverse_rope_block128_small_m`) and writes the latent already as MXFP8 for O-B;
+* other small steps use the low-M O-A with K32 codes or the block-128 Triton kernel.
+  Both paths quantize the latent to MXFP8 for O-B;
 * more rows quantize the rotated output to MXFP8 in one launch (`inverse_rope_mxfp8`) and run the grouped CuTe-DSL MXFP8
   GEMM (`grouped_output_mxfp8`), again with an MXFP8 latent;
 * O-B is the autotuned / dense MXFP8 GEMM of `csa2_mxfp8_linear` over the already quantized latent.
   `native_eager` (tep8): outside decode graphs O-B is stock's native autotuned projection GEMM at every row count
   (`native_mxfp8_gemm`), as `csa2_mxfp8_linear(native_eager=True)`.
 
-O-A is the checkpoint's grouped `wo_a` requantized to 128x128 power-of-two blocks (the engine's loader does the same).
+SM107 uses the checkpoint's E4M3 bytes and K32 codes. SM103 uses block-128 scales.
 """
 
 from __future__ import annotations
@@ -26,10 +25,21 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm.quantization.utils.fp8_block_scales import ue8m0_codes
 
-from .csa2_mxfp8_linear import SMALL_M_ROWS, _dequant, _lowm_fits, _quantized_gemm
+from .csa2_mxfp8_linear import (
+    SMALL_M_ROWS,
+    _dequant,
+    _lowm_fits,
+    _quantized_gemm,
+    mxfp8_swizzled_scales,
+)
 from .csa2_rope import csa2_rope_tail
+
+if IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+    from tensorrt_llm._torch.kernels.rubin.grouped_oa_native_n256 import grouped_output_native_mxfp8
 
 _BLOCK = 128
 _HEAD_DIM = 512
@@ -48,13 +58,39 @@ def _nan_row(device: torch.device, columns: int) -> torch.Tensor:
 
 
 def csa2_o_a_mxfp8_scales(block_scale: torch.Tensor) -> torch.Tensor:
-    """The fp32 `[G, R/128, D/128]` power-of-two block scales -> the CUTLASS-swizzled UE8M0 scales of the grouped MXFP8
-    GEMM `[G, R*D/32]` (a setup helper: scale metadata only, the E4M3 weight bytes are untouched)."""
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import mxfp8_weight_scale
+    """Swizzle K32 row codes or exact block-128 multipliers to UE8M0 [G, R*D/32]."""
+    groups, rows, blocks = block_scale.shape
+    codes = block_scale.flatten(0, 1)
+    if codes.dtype == torch.float32:
+        codes = ue8m0_codes(codes).repeat_interleave(_BLOCK, 0).repeat_interleave(4, 1)
+    elif codes.dtype != torch.uint8 or rows % 128 or blocks % 4:
+        raise ValueError("Each O-A group must fill complete 128x4 UE8M0 scale tiles")
+    return mxfp8_swizzled_scales(codes).view(groups, -1)
 
-    out = mxfp8_weight_scale(block_scale)
-    assert out is not None, "the O-A block scales must be exact powers of two"
-    return out
+
+def _dequant_o_a(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    if scale.dtype == torch.uint8:
+        return _dequant(weight.flatten(0, 1), scale.flatten(0, 1)).view_as(weight)
+    return weight.float() * scale.repeat_interleave(_BLOCK, 1).repeat_interleave(_BLOCK, 2)
+
+
+def _check_o_a_scales(
+    weight: torch.Tensor, scale: torch.Tensor, swizzled: torch.Tensor | None
+) -> None:
+    groups, rank, depth = weight.shape
+    if scale.dtype == torch.uint8:
+        assert scale.shape == (groups, rank, depth // 32)
+        assert swizzled is not None
+    else:
+        assert scale.dtype == torch.float32 and scale.shape == (
+            groups,
+            rank // _BLOCK,
+            depth // _BLOCK,
+        )
+    assert scale.is_contiguous() and scale.device == weight.device
+    if swizzled is not None:
+        assert swizzled.dtype == torch.uint8 and swizzled.shape == (groups, rank * depth // 32)
+        assert swizzled.is_contiguous() and swizzled.device == weight.device
 
 
 def requantize_block128(weight: torch.Tensor):
@@ -73,17 +109,27 @@ def requantize_block128(weight: torch.Tensor):
 
 
 class Csa2OProjection(OpWrapper):
-    """`out = (inverse_rope(att) grouped@ wo_a) @ wo_b.T`, bf16 `[M, N]`.
+    """Apply inverse RoPE and grouped E4M3 O-A, then O-B. Return BF16 [M,N].
+    O-A takes K32 codes [G,R,D/32] or FP32 blocks [G,R/128,D/128] and their swizzled UE8M0 form."""
 
-    `att` bf16 `[M, G*D]` (unit column stride), `pos` int32 `[M]`, `cos_sin` the engine's fp32 `[P, 64]` table (all cos,
-    then all sin), `wo_a` E4M3 `[G, R, D]` with fp32 block scales `wo_a_scale` `[G, R/128, D/128]` and `wo_a_mx` their
-    swizzled UE8M0 form (`csa2_o_a_mxfp8_scales`), `wo_b` E4M3 `[N, G*R]` with its swizzled scales `wo_b_sw` and `alpha`
-    fp32 `[1]`. `wo_b_scale` (optional) is `wo_b`'s per-row 1x32 UE8M0
-    scales `[N, G*R/32]`: with it small steps take the low-M pair.
-    """
-
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
+        Cell(
+            why="K32 TP decode with a BF16 latent",
+            spec=dict(m=6, g=1, r=1024, d=4096, n=5120, k32=True, lowm=True, graph=True),
+        ),
+        Cell(
+            why="K32 small step with a quantized latent",
+            spec=dict(m=16, g=8, r=1024, d=4096, n=5120, k32=True),
+        ),
+        Cell(
+            why="K32 grouped decode with a partial tile",
+            spec=dict(m=255, g=8, r=1024, d=4096, n=5120, k32=True),
+        ),
+        Cell(
+            why="K32 decode with a rotated MXFP8 input",
+            spec=dict(m=1020, g=8, r=1024, d=4096, n=5120, k32=True, prequantized=True),
+        ),
         Cell(
             why="dep8 decode, six rows: the small-M O-A launch",
             spec=dict(m=6, g=8, r=1024, d=4096, n=5120),
@@ -138,7 +184,7 @@ class Csa2OProjection(OpWrapper):
     note = """
     The latent between O-A and O-B is quantized to MXFP8 (a 3-bit mantissa) and the activation of the large steps too,
     so the gate is a relative RMS error of 3% (5% above 16 rows, where the activation is quantized as well) against the
-    unquantized product with the same (requantized) weights. The low-M pair keeps
+    unquantized product with the same weights. The low-M pair keeps
     a bf16 latent (exact FP8 weights, fp32 accumulation): its gate is 1%.
     """
 
@@ -189,21 +235,24 @@ class Csa2OProjection(OpWrapper):
                 got[0], got[1], wo_b, wo_b_sw, alpha, out, native_eager=native_eager
             )
         m = att.shape[0]
-        if (
+        lowm_pair = (
             wo_b_scale is not None
             and _lowm_fits(m, g * r, d, wo_a)
             and _lowm_fits(m, wo_b.shape[0], g * r, wo_b)
-        ):
+        )
+        if lowm_pair or (wo_a_scale.dtype == torch.uint8 and m <= SMALL_M_ROWS):
             from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
 
             latent = fp8_grouped_lowm(
                 att if att.is_contiguous() else att.contiguous(), wo_a.view(g * r, d),
-                wo_a_scale.view(g * r // _BLOCK, d // _BLOCK), r,
+                wo_a_scale.flatten(0, 1), r,
                 inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
             )  # fmt: skip
-            y = mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
-            return y if out is None else out.copy_(y)
-        if m <= SMALL_M_ROWS:
+            if lowm_pair:
+                y = mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
+                return y if out is None else out.copy_(y)
+            data, scales = torch.ops.trtllm.mxfp8_quantize(latent, True)
+        elif m <= SMALL_M_ROWS:
             data, scales = inverse_rope_block128_small_m(
                 att, pos, cos_sin, wo_a, wo_a_scale, name="csa2_o_a", quantize_output=True
             )
@@ -236,14 +285,23 @@ class Csa2OProjection(OpWrapper):
     ) -> torch.Tensor:
         """fp32 product of the inverse-rotated output with the dequantized O-A (block scales) and O-B weights
         (`wo_b_scale` the per-row 1x32 UE8M0 scales of `wo_b`; the test passes them)."""
-        m = att.shape[0]
         g, r, d = wo_a.shape
-        table = torch.stack([cos_sin[:, :32], cos_sin[:, 32:]], dim=-1)  # [P, 32, 2] (cos, sin)
-        x = att.view(m, g * d // _HEAD_DIM, _HEAD_DIM)
-        x = csa2_rope_tail.reference(x, table, pos, 64, True).reshape(m, g, d).float()
-        w = wo_a.float() * wo_a_scale.repeat_interleave(_BLOCK, 1).repeat_interleave(_BLOCK, 2)
-        latent = torch.einsum("mgd,grd->mgr", x, w).reshape(m, g * r)
-        return (latent @ _dequant(wo_b, wo_b_scale).t()).to(torch.bfloat16)
+        if att_mxfp8 is None:
+            m = att.shape[0]
+            table = torch.stack([cos_sin[:, :32], cos_sin[:, 32:]], dim=-1)
+            x = att.view(m, g * d // _HEAD_DIM, _HEAD_DIM)
+            x = csa2_rope_tail.reference(x, table, pos, 64, True).reshape(m, g, d).float()
+        else:
+            data, scales = att_mxfp8
+            m = data.shape[1]
+            # Each group has its own 128-row padding. The decode epilogue already applied RoPE.
+            tiles = scales.view(g, -1, d // 128, 32, 4, 4)
+            codes = tiles.permute(0, 1, 4, 3, 2, 5).reshape(g, -1, d // 32)[:, :m]
+            x = _dequant(data.flatten(0, 1), codes.flatten(0, 1)).view(g, m, d).transpose(0, 1)
+        w = _dequant_o_a(wo_a, wo_a_scale)
+        with true_fp32_matmul():
+            latent = torch.einsum("mgd,grd->mgr", x, w).reshape(m, g * r)
+            return (latent @ _dequant(wo_b, wo_b_scale).t()).to(torch.bfloat16)
 
     def is_valid(
         self,
@@ -281,7 +339,7 @@ class Csa2OProjection(OpWrapper):
         else:
             assert att.dtype == torch.bfloat16 and att.stride(-1) == 1 and att.shape[1] == g * d
             m = att.shape[0]
-        assert d % _HEAD_DIM == 0
+        assert m > 0 and d % _HEAD_DIM == 0
         assert pos.dtype == torch.int32 and pos.shape == (m,) and pos.is_contiguous()
         assert cos_sin.dtype == torch.float32 and cos_sin.is_contiguous() and cos_sin.shape[1] == 64
         assert (
@@ -290,12 +348,7 @@ class Csa2OProjection(OpWrapper):
             and r % _BLOCK == 0
             and d % _BLOCK == 0
         )
-        assert wo_a_scale.dtype == torch.float32 and wo_a_scale.shape == (
-            g,
-            r // _BLOCK,
-            d // _BLOCK,
-        )
-        assert wo_a_mx.dtype == torch.uint8 and wo_a_mx.numel() == g * r * d // 32
+        _check_o_a_scales(wo_a, wo_a_scale, wo_a_mx)
         assert (
             wo_b.dtype == torch.float8_e4m3fn
             and wo_b.shape[1] == g * r
@@ -304,16 +357,19 @@ class Csa2OProjection(OpWrapper):
 
 
 class Csa2OProjectionFp8In(OpWrapper):
-    """`out = (dequant(data, scale) grouped@ wo_a) @ wo_b.T`, bf16 `[M, N]`, from an O-A input that is already rotated
-    back and quantized (`csa2_sparse_context_o_a_input`: E4M3 `data [G, M, D]`, fp32 per row and 128 channels `scale
-    [G, D/128, pad4(M)]`), as stock's `_project_prequantized_output`: the grouped block-128 FP8 O-A GEMM writes the
-    latent as MXFP8 for O-B (`grouped_output_block128_mxfp8`), then O-B as in `csa2_o_projection`. `wo_a` E4M3
-    `[G, R, D]` with fp32 128x128 block scales `wo_a_scale`, `wo_b` E4M3
-    `[N, G*R]` with its swizzled scales `wo_b_sw`, `alpha` fp32 `[1]`.
-    """
+    """Project rotated E4M3 [G,M,D] with FP32 1x128 input scales and an MXFP8 latent.
+    O-A uses swizzled K32 codes on SM107 and block-128 multipliers on SM103."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
+        Cell(
+            why="K32 context with padded FP32 scale rows",
+            spec=dict(m=129, g=8, r=1024, d=4096, n=5120, k32=True),
+        ),
+        Cell(
+            why="K32 context with token-major scales",
+            spec=dict(m=1023, g=8, r=1024, d=4096, n=5120, k32=True, token_major=True),
+        ),
         Cell(why="dep2 context step of 300 rows", spec=dict(m=300, g=8, r=1024, d=4096, n=5120)),
         Cell(
             why="dep2 context chunk of 4097 rows (scale rows padded)",
@@ -326,47 +382,61 @@ class Csa2OProjectionFp8In(OpWrapper):
     )
 
     def __call__(
-        self, data, scale, wo_a, wo_a_scale, wo_b, wo_b_sw, alpha, out=None
+        self, data, scale, wo_a, wo_a_scale, wo_b, wo_b_sw, alpha, out=None, *, wo_a_mx=None
     ) -> torch.Tensor:
         """`out`: a contiguous bf16 `[M, N]` that receives the result (returned), as stock's `out` of the O-B GEMM."""
         from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
             grouped_output_block128_mxfp8,
         )
 
-        latent, latent_scale = grouped_output_block128_mxfp8(data, scale, wo_a, wo_a_scale)
+        if wo_a_scale.dtype == torch.uint8:
+            if not IS_CUTLASS_DSL_RUBIN_AVAILABLE or wo_a_mx is None:
+                raise ValueError("K32 O-A needs the Rubin CuTe DSL and swizzled weight scales")
+            latent, latent_scale = grouped_output_native_mxfp8(data, scale, wo_a, wo_a_mx)
+        else:
+            latent, latent_scale = grouped_output_block128_mxfp8(data, scale, wo_a, wo_a_scale)
         return _quantized_gemm(latent, latent_scale, wo_b, wo_b_sw, alpha, out)
 
     def reference(
-        self, data, scale, wo_a, wo_a_scale, wo_b, wo_b_sw, alpha, wo_b_scale=None, out=None
+        self,
+        data,
+        scale,
+        wo_a,
+        wo_a_scale,
+        wo_b,
+        wo_b_sw,
+        alpha,
+        out=None,
+        *,
+        wo_a_mx=None,
+        wo_b_scale=None,
     ) -> torch.Tensor:
-        """fp32 product of the dequantized input with the dequantized O-A (block scales) and O-B weights (`wo_b_scale`
-        the per-row 1x32 UE8M0 scales of `wo_b`; the test passes them)."""
+        """Compute both projections in FP32 from the unswizzled weight scales."""
         g, m, d = data.shape
         x = data.float() * scale[:, :, :m].permute(0, 2, 1).repeat_interleave(_BLOCK, 2)
-        w = wo_a.float() * wo_a_scale.repeat_interleave(_BLOCK, 1).repeat_interleave(_BLOCK, 2)
-        latent = torch.einsum("gmd,grd->mgr", x, w).reshape(m, -1)
-        return (latent @ _dequant(wo_b, wo_b_scale).t()).to(torch.bfloat16)
+        w = _dequant_o_a(wo_a, wo_a_scale)
+        with true_fp32_matmul():
+            latent = torch.einsum("gmd,grd->mgr", x, w).reshape(m, -1)
+            return (latent @ _dequant(wo_b, wo_b_scale).t()).to(torch.bfloat16)
 
     def is_valid(
-        self, data, scale, wo_a, wo_a_scale, wo_b, wo_b_sw, alpha, wo_b_scale=None, out=None
+        self, data, scale, wo_a, wo_a_scale, wo_b, wo_b_sw, alpha, out=None, *, wo_a_mx=None
     ) -> None:
         g, m, d = data.shape
         r = wo_a.shape[1]
         assert data.dtype == torch.float8_e4m3fn and data.is_contiguous() and m > 0
-        assert (
-            scale.dtype == torch.float32
-            and scale.is_contiguous()
-            and scale.shape == (g, d // _BLOCK, (m + 3) // 4 * 4)
+        scale_rows = (m + 3) // 4 * 4
+        assert scale.dtype == torch.float32 and scale.shape == (g, d // _BLOCK, scale_rows)
+        assert scale.is_contiguous() or (
+            wo_a_scale.dtype == torch.uint8
+            and d % 512 == 0
+            and scale.stride() == (scale_rows * (d // _BLOCK), 1, d // _BLOCK)
         )
         assert (
             wo_a.dtype == torch.float8_e4m3fn and wo_a.shape == (g, r, d) and wo_a.is_contiguous()
         )
-        assert wo_a_scale.dtype == torch.float32 and wo_a_scale.shape == (
-            g,
-            r // _BLOCK,
-            d // _BLOCK,
-        )
-        assert wo_a_scale.is_contiguous() and r % _BLOCK == 0 and d % _BLOCK == 0
+        _check_o_a_scales(wo_a, wo_a_scale, wo_a_mx)
+        assert r % (256 if wo_a_scale.dtype == torch.uint8 else _BLOCK) == 0 and d % _BLOCK == 0
         assert (
             wo_b.dtype == torch.float8_e4m3fn
             and wo_b.shape[1] == g * r
