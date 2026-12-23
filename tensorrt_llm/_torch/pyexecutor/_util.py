@@ -331,17 +331,19 @@ def is_disagg_enabled(
 
 def get_kv_cache_bounce_reserve_bytes(
         cache_transceiver_config: Optional[CacheTransceiverConfig]) -> int:
-    """Device bytes to reserve for the Python NIXL transfer-agent bounce buffer.
+    """Device bytes to reserve for the C++ NIXL transfer-agent bounce buffer.
 
-    ``create_kv_cache_transceiver`` allocates the C++ ``BounceArena`` and
-    ``ExecPool`` device scratch after KV cache sizing completes, so reserving
-    their footprint keeps ``kv_cache_bounce_size_mb`` from oversubscribing GPU
-    memory. Returns 0 when bounce is disabled or the C++ transceiver is used.
+    On sizing paths without a profiling run (unprofiled ``configure_kv_cache_capacity``
+    and disaggregated Helix), ``create_kv_cache_transceiver`` allocates the C++
+    ``BounceArena`` and ``ExecPool`` device scratch after KV cache sizing completes,
+    so reserving their footprint keeps ``kv_cache_bounce_size_mb`` from
+    oversubscribing GPU memory. Returns 0 when disagg is disabled, bounce is off,
+    backend/runtime is not ``("NIXL", "PYTHON")``, or the pure-Python transfer agent
+    is selected.
     """
     if not is_disagg_enabled(cache_transceiver_config):
         return 0
-    bounce_mb = int(
-        getattr(cache_transceiver_config, "kv_cache_bounce_size_mb", 0) or 0)
+    bounce_mb = cache_transceiver_config.kv_cache_bounce_size_mb
     if bounce_mb <= 0:
         return 0
     backend, runtime = _resolve_disagg_transceiver_route(
@@ -354,9 +356,8 @@ def get_kv_cache_bounce_reserve_bytes(
         return 0
     from ..disaggregation.nixl.bounce_knobs import estimate_bounce_device_bytes
 
-    bounce_params = getattr(cache_transceiver_config, "agent_bounce_params",
-                            None)
-    return estimate_bounce_device_bytes(bounce_mb, bounce_params)
+    return estimate_bounce_device_bytes(
+        bounce_mb, cache_transceiver_config.agent_bounce_params)
 
 
 def _require_python_nixl(model: str,
@@ -2444,11 +2445,13 @@ class KvCacheCreator:
         if budget_bytes <= 0:
             raise ValueError(
                 "Helix CP: fraction-based KV sizing found no usable free "
-                "memory; set kv_cache_config.max_tokens or "
-                "max_gpu_total_bytes.")
+                f"memory (free_mem={free_mem} B, "
+                f"bounce_reserve={bounce_reserve} B); set "
+                "kv_cache_config.max_tokens or max_gpu_total_bytes.")
         logger.warning(
             "Helix CP: sizing the KV cache without profiling as fraction "
-            f"{fraction} of free memory -> "
+            f"{fraction} of (free_mem={free_mem} B - "
+            f"bounce_reserve={bounce_reserve} B) -> "
             f"max_gpu_total_bytes={budget_bytes} (rank-local byte cap; the "
             "manager min-syncs across ranks and converts to global tokens). "
             "Set kv_cache_config.max_tokens or max_gpu_total_bytes to "
@@ -2589,6 +2592,18 @@ class KvCacheCreator:
             peak_memory = total_used_bytes
             allocated_bytes = 0
             activation_bytes = 0
+            # No profiling run: create_kv_cache_transceiver() allocates the
+            # bounce buffer after KV cache sizing, so reserve it here (on the
+            # profiled path the sizing executor's transceiver already holds the
+            # bounce arena during mem_get_info(), so extra_cost includes it).
+            bounce_reserve = get_kv_cache_bounce_reserve_bytes(
+                self._cache_transceiver_config)
+            peak_memory += bounce_reserve
+            if bounce_reserve:
+                logger.info(
+                    f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
+                    "transfer-agent bounce buffer allocated after KV cache sizing."
+                )
 
         multimodal_encoder_memory_reserve = (
             self._get_multimodal_encoder_memory_reserve(
@@ -2633,14 +2648,6 @@ class KvCacheCreator:
                 f"Reserving {penalty_workspace_reserve / GB:.2f} GiB for the penalty "
                 "workspace of the overlap-headroom seats, which is allocated on "
                 "the first penalized request.")
-
-        bounce_reserve = get_kv_cache_bounce_reserve_bytes(
-            self._cache_transceiver_config)
-        peak_memory += bounce_reserve
-        if bounce_reserve:
-            logger.info(
-                f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
-                "transfer-agent bounce buffer allocated after KV cache sizing.")
 
         # calculate max memory from peak memory and free gpu memory fraction
         before_fraction, fraction_budget = self._cal_max_memory(
@@ -6671,8 +6678,9 @@ def create_py_executor_resources(
         fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
         bounce_knobs.set_model_scatter_on_order_stream(
             transfer_hooks.bounce_scatter_on_order_stream)
-    # Disaggregated serving's KV transfer buffers are allocated in C++ with
-    # no size exposed to Python; the memory monitor names them by measuring.
+    # Disaggregated serving's KV transfer buffers are allocated in C++ (C++ NIXL
+    # bounce buffers also register their sizes directly with NixlBounceProvider);
+    # the startup region names any remaining non-torch delta by measuring.
     with monitor_startup.region(monitor_names.REGION_KV_TRANSFER_BUFFERS,
                                 per_executor=True):
         kv_cache_transceiver = create_kv_cache_transceiver(

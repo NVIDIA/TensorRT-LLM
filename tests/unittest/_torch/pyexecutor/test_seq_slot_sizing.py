@@ -1056,11 +1056,11 @@ def test_kv_cache_bounce_reserve_matches_route_and_exec_pool_knobs(monkeypatch):
         kv_cache_bounce_size_mb=256,
         agent_bounce_params={
             "use_zero_copy_arguments": "0",
-            "max_chunk_size": "32MB",
+            "max_chunk_size": "16MB",
             "copy_stream_count": "4",
         },
     )
-    expected_scratch = 4 * ((32 << 20) // 256) * 20
+    expected_scratch = 4 * ((16 << 20) // 256) * 20
     assert get_kv_cache_bounce_reserve_bytes(cfg_scratch) == (256 << 20) + expected_scratch
 
     # Env vars apply when not overridden by agent_bounce_params, and max_chunk clamps to arena.

@@ -521,6 +521,9 @@ class TestNixlTransferAgent:
             "notify_sync_message",
             "get_notified_sync_messages",
             "check_remote_descs",
+            "bounce_arena_bytes",
+            "bounce_exec_device_bytes",
+            "bounce_device_id",
         ]
         for method in required_methods:
             assert hasattr(tab.NixlTransferAgent, method), f"Missing method: {method}"

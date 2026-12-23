@@ -259,6 +259,7 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
     assert resizes == [(100, 54)]
 
 
+@pytest.mark.cpu_only
 def test_helix_quota_fallback_sets_rank_local_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fraction sizing must set max_gpu_total_bytes (rank-local byte cap),
     not max_tokens, which the manager inflates by 1/max_util_for_resume."""
@@ -266,9 +267,17 @@ def test_helix_quota_fallback_sets_rank_local_bytes(monkeypatch: pytest.MonkeyPa
 
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 
-    def creator(max_gpu_total_bytes, max_tokens, *, is_disagg=False, fraction=0.5):
+    def creator(
+        max_gpu_total_bytes,
+        max_tokens,
+        *,
+        is_disagg=False,
+        fraction=0.5,
+        cache_transceiver_config=None,
+    ):
         return SimpleNamespace(
             _is_disagg=is_disagg,
+            _cache_transceiver_config=cache_transceiver_config,
             _mapping=SimpleNamespace(cp_size=4),
             _kv_cache_config=SimpleNamespace(
                 max_gpu_total_bytes=max_gpu_total_bytes,

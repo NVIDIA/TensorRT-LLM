@@ -73,6 +73,10 @@ def effective_agent_bounce_params(params) -> dict:
     return merged
 
 
+# Sizing constants mirrored from C++ bounce implementation (keep in sync):
+# - BounceConfig::maxChunkSizeBytes / copyStreamCount (cpp/.../bounce/BounceConfig.h)
+# - NixlTransferAgent::maybeInitBounce clamps & maxDescs = max(1024, chunk / 256) (cpp/.../transferAgent.cpp)
+# - ExecPool::ExecPool per-descriptor scratch entry = 2 * uint64 + uint32 = 20B (cpp/.../bounce/ExecPool.cpp)
 _DEFAULT_MAX_CHUNK_SIZE_BYTES = 32 << 20
 _DEFAULT_COPY_STREAM_COUNT = 8
 _MAX_COPY_STREAM_COUNT = 64

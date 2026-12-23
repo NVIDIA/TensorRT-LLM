@@ -610,8 +610,8 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     size(skip_est=True)
     assert startup.render_plan_lines(startup.memory_plan(), device_used=624, kv_capacity=100) == []
 
-    # When Python NIXL bounce is configured, configure_kv_cache_capacity deducts
-    # the bounce buffer before applying free_gpu_memory_fraction.
+    # Profiled sizing already includes the temporary transceiver's bounce arena in
+    # extra_cost, so skip_est=False must NOT double-deduct bounce_reserve.
     from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 
     bounce_cfg = CacheTransceiverConfig(
@@ -625,15 +625,40 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         return_value=23,
     ) as mock_bounce:
         size(skip_est=False, cache_transceiver_config=bounce_cfg)
-    mock_bounce.assert_called_once_with(bounce_cfg)
+    mock_bounce.assert_not_called()
     bounce_plan = startup.memory_plan()
     assert bounce_plan is not None and bounce_plan.budget is not None
-    assert bounce_plan.budget.before_fraction == detail.before_fraction - 23
-    assert (
-        bounce_plan.non_kv_peak
-        == 1024 - bounce_plan.budget.before_fraction + indexer + bounce_plan.budget.context_mla
-    )
-    assert any(", other " in line for line in bounce_plan.budget.render())
+    assert bounce_plan.budget.before_fraction == detail.before_fraction
+
+    # Unprofiled sizing (skip_est=True) runs before create_kv_cache_transceiver(),
+    # so it must add the bounce reserve to peak_memory passed to _cal_max_memory.
+    seen_peaks: list[int] = []
+    orig_cal_max_memory = KvCacheCreator._cal_max_memory
+
+    def _spy_cal_max_memory(self_creator, peak_memory, total_gpu_memory, fraction, allocated_bytes):
+        seen_peaks.append(peak_memory)
+        return orig_cal_max_memory(
+            self_creator, peak_memory, total_gpu_memory, fraction, allocated_bytes
+        )
+
+    with (
+        patch.object(KvCacheCreator, "_cal_max_memory", _spy_cal_max_memory),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_bounce_reserve_bytes",
+            return_value=0,
+        ),
+    ):
+        size(skip_est=True, cache_transceiver_config=bounce_cfg)
+    with (
+        patch.object(KvCacheCreator, "_cal_max_memory", _spy_cal_max_memory),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_bounce_reserve_bytes",
+            return_value=23,
+        ) as mock_unprofiled_bounce,
+    ):
+        size(skip_est=True, cache_transceiver_config=bounce_cfg)
+    mock_unprofiled_bounce.assert_called_once_with(bounce_cfg)
+    assert len(seen_peaks) == 2 and seen_peaks[1] - seen_peaks[0] == 23
 
 
 @pytest.mark.cpu_only
