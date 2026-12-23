@@ -157,7 +157,10 @@ void waitForDiskFileIo(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
 //! Managed DiskSlotPool callers coordinate cross-stream access through page ready-events and retire/drain files
 //! through DiskSlotPool::destroy(). Callers passing raw unregistered file descriptors directly to copyDiskToDisk(),
 //! copyDiskToHost(), or copyHostToDisk() must order conflicting reads/writes to the same (fd, pos) across CUDA
-//! streams themselves and call waitForDiskIo() before closing or reusing the descriptor.
+//! streams themselves. Before closing or reusing a raw descriptor, the caller must: (1) stop submitting new disk
+//! copies targeting that descriptor, (2) synchronize or drain every CUDA stream that may still have queued host
+//! callbacks for it (including safe draining after CUDA stream errors), (3) call waitForDiskIo() to finish all
+//! pieces already queued in the worker pool, and only then (4) close or reuse the descriptor.
 CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
