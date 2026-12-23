@@ -220,33 +220,30 @@ class PagedVerifyPartials(_Geometry):
         tma_args = (ring, kv_tmap, block_table, req, kv_head, seq_len, num_tiles, first_tile)
         dequant_args = (ring, lane, num_tiles, first_tile, seq_len)
 
-        if warp == Int32(TMA_K_WARP):
+        if warp >= Int32(IDLE_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            self._tma_loop(*tma_args, k_mbars, 0)
-        elif warp == Int32(TMA_V_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            self._tma_loop(*tma_args, v_mbars, 1)
-        elif warp == Int32(MMA_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            P.tmem_alloc(s_tmem_base.iterator)
-            cute.arch.relinquish_tmem_alloc_permit()
-            P.fence_before_thread_sync()
-            cute.arch.barrier_arrive(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
-            tbase = s_tmem_base[0]
-            cute.arch.mbarrier_wait(q_full_mbar, 0)
-            P.fence_after_thread_sync()
-            qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
-            pv_mbars = (v_full_mbar, v_empty_mbar, p_lo_full_mbar, p_hi_full_mbar, o_done_mbar)
-            self._issue_qk(k_smem, tbase, Int32(0), *qk_mbars)
-            for i in range(num_tiles - 1):
-                self._issue_qk(k_smem, tbase, i + 1, *qk_mbars)
-                self._issue_pv(v_smem, tbase, i, *pv_mbars)
-            self._issue_pv(v_smem, tbase, num_tiles - 1, *pv_mbars)
-            cute.arch.mbarrier_wait(o_read_mbar, 0)
-            P.fence_after_thread_sync()
-            P.tmem_dealloc()
-        elif warp == Int32(IDLE_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
+            if warp == Int32(TMA_K_WARP):
+                self._tma_loop(*tma_args, k_mbars, 0)
+            elif warp == Int32(TMA_V_WARP):
+                self._tma_loop(*tma_args, v_mbars, 1)
+            elif warp == Int32(MMA_WARP):
+                P.tmem_alloc(s_tmem_base.iterator)
+                cute.arch.relinquish_tmem_alloc_permit()
+                P.fence_before_thread_sync()
+                cute.arch.barrier_arrive(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
+                tbase = s_tmem_base[0]
+                cute.arch.mbarrier_wait(q_full_mbar, 0)
+                P.fence_after_thread_sync()
+                qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
+                pv_mbars = (v_full_mbar, v_empty_mbar, p_lo_full_mbar, p_hi_full_mbar, o_done_mbar)
+                self._issue_qk(k_smem, tbase, Int32(0), *qk_mbars)
+                for i in range(num_tiles - 1):
+                    self._issue_qk(k_smem, tbase, i + 1, *qk_mbars)
+                    self._issue_pv(v_smem, tbase, i, *pv_mbars)
+                self._issue_pv(v_smem, tbase, num_tiles - 1, *pv_mbars)
+                cute.arch.mbarrier_wait(o_read_mbar, 0)
+                P.fence_after_thread_sync()
+                P.tmem_dealloc()
         elif warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
             dw = warp - Int32(SOFTMAX_WARPS + DEQUANT_WARPS)

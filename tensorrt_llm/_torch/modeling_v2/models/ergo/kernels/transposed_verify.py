@@ -187,25 +187,22 @@ class TransposedVerifyKernel(PagedGlobalAttentionKernel):
             vbar=vbar,
         )
         sched = (table, a, b, u0, u1, pt, na, meta[6])
-        if warp == Int32(W_TMAK):
+        if warp >= Int32(W_TMAK):
             cute.arch.setmaxregister_decrease(REG_OTHER)
-            self._tma_loop(kv_tmap, ring, ring, tab, tab_s_req, Int32(0), sched, bars, 0)
-        elif warp == Int32(W_TMAV):
-            cute.arch.setmaxregister_decrease(REG_OTHER)
-            self._tma_loop(kv_tmap, ring, ring, tab, tab_s_req, tab_s_kv, sched, bars, 1)
-        elif warp == Int32(W_MMA):
-            cute.arch.setmaxregister_decrease(REG_OTHER)
-            if const_expr(self.pdl):
-                cute.arch.griddepcontrol_wait()
-            P.tmem_alloc(s_tmem_base.iterator)
-            cute.arch.relinquish_tmem_alloc_permit()
-            P.fence_before_thread_sync()
-            cute.arch.barrier_arrive(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
-            cute.arch.sync_warp()
-            P.fence_after_thread_sync()
-            self._mma_lookahead(q_base, p_base, s_tmem_base[0], sched, bars)
-        elif warp == Int32(W_SCHED):
-            cute.arch.setmaxregister_decrease(REG_OTHER)
+            if warp == Int32(W_TMAK):
+                self._tma_loop(kv_tmap, ring, ring, tab, tab_s_req, Int32(0), sched, bars, 0)
+            elif warp == Int32(W_TMAV):
+                self._tma_loop(kv_tmap, ring, ring, tab, tab_s_req, tab_s_kv, sched, bars, 1)
+            elif warp == Int32(W_MMA):
+                if const_expr(self.pdl):
+                    cute.arch.griddepcontrol_wait()
+                P.tmem_alloc(s_tmem_base.iterator)
+                cute.arch.relinquish_tmem_alloc_permit()
+                P.fence_before_thread_sync()
+                cute.arch.barrier_arrive(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
+                cute.arch.sync_warp()
+                P.fence_after_thread_sync()
+                self._mma_lookahead(q_base, p_base, s_tmem_base[0], sched, bars)
         elif warp >= Int32(W_VDQ0):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
             cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
