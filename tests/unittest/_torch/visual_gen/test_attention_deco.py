@@ -822,15 +822,18 @@ def test_deco_zero_rank_skips_sampling(
         )
 
 
-def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> None:
-    """A second stream can use the priority table while its first tagged Gram is still in flight."""
+@pytest.mark.parametrize("shared_tags", [False, True], ids=["cloned-tags", "shared-tags"])
+def test_deco_gram_priority_is_ready_across_streams(
+    require_deco_kernels, shared_tags: bool
+) -> None:
+    """A second stream can use the priority table or cached row order while still in flight."""
     device = require_deco_kernels()
     seq_len = 4096
     tags = torch.arange(seq_len, dtype=torch.int32, device=device) % 3
     q, k, _ = _random_qkv(1, seq_len, 1, device)
 
-    # Equal tags in another tensor get their own row order, so both calls read the table.
-    consumer_tags = tags.clone()
+    # Shared tags exercise the row-order cache hit's wait_event; cloned tags re-read the table.
+    consumer_tags = tags if shared_tags else tags.clone()
 
     def grams(tags: torch.Tensor) -> torch.Tensor:
         return deco_attention.modality_grams(
@@ -849,7 +852,7 @@ def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> Non
     deco_attention.inputs._row_orders.clear()
 
     with torch.cuda.stream(producer):
-        # The delay keeps the producer's table in flight when the consumer asks for it.
+        # The delay keeps the producer's table/order in flight when the consumer asks for it.
         torch.cuda._sleep(400_000_000)
         before_table = producer.record_event()
         first = grams(tags)
@@ -860,6 +863,13 @@ def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> Non
     producer.synchronize()
     assert table_started
     assert torch.equal(first, expected) and torch.equal(other, expected)
+
+    if shared_tags:
+        # In-place mutation advances the version counter and invalidates the cached row order.
+        mutated = tags.clone()
+        grams(mutated)
+        mutated[:512] = 1
+        assert torch.equal(grams(mutated), grams(mutated.clone()))
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
