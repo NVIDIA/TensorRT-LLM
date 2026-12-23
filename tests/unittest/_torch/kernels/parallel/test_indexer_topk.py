@@ -456,6 +456,42 @@ def test_indexer_topk_decode(batch_size, next_n, index_topk, num_tokens, compres
     _run_indexer_topk_decode_check(batch_size, next_n, index_topk, num_tokens, compress_ratio)
 
 
+def _with_column_stride(logits, stride):
+    """Return a view of a copy of `logits` with stride(1) == `stride`.
+
+    The skipped columns hold a value larger than all scores. A kernel that
+    ignores the stride then selects incorrect columns.
+    """
+    num_rows, num_columns = logits.shape
+    storage = torch.full((num_rows, num_columns * stride), 2.0, device="cuda")
+    storage[:, ::stride] = logits
+    return storage[:, ::stride]
+
+
+# One row always uses the maximum number of blocks. The first case has
+# no more than index_topk columns in each block. The second case has more.
+@pytest.mark.parametrize("index_topk, num_tokens", [(2048, 4096), (512, 8192)])
+def test_indexer_topk_decode_column_stride(index_topk, num_tokens):
+    """Verify that a row split across blocks supports logits with stride(1) != 1."""
+    logits, seq_lens, row_starts, row_ends = _build_decode_inputs(1, 1, index_topk, num_tokens, 1)
+    radix_aux_indices, radix_aux_logits = _build_radix_aux_buffers(1, index_topk)
+    indices = torch.empty((1, index_topk), dtype=torch.int32, device="cuda")
+
+    torch.ops.trtllm.indexer_topk_decode(
+        _with_column_stride(logits, 2),
+        seq_lens,
+        indices,
+        1,
+        index_topk,
+        radix_aux_indices=radix_aux_indices,
+        radix_aux_logits=radix_aux_logits,
+    )
+
+    assert indices.min() >= 0 and indices.max() < num_tokens
+    expected = logits.topk(index_topk, dim=-1).indices
+    assert compare_top_k_results(logits, indices, expected, row_starts, row_ends, index_topk)
+
+
 # Regression coverage for the SM-saturation heuristic in indexerTopK decode.
 # Exercises the multi-block split path that was newly enabled for small batches
 # and moderate numColumns (commits 1c88ecd58, 38f9b59b2):
@@ -822,6 +858,22 @@ def _run_indexer_topk_prefill_check(batch_size, index_topk, num_tokens):
 def test_indexer_topk_prefill(batch_size, index_topk, num_tokens):
     """Verify indexer_topk_prefill output matches torch.topk for variable-length rows."""
     _run_indexer_topk_prefill_check(batch_size, index_topk, num_tokens)
+
+
+def test_indexer_topk_prefill_column_stride():
+    """Verify prefill with stride(1) != 1 and rows that do not start at column 0."""
+    index_topk = 128
+    row_starts = torch.tensor([0, 300], dtype=torch.int32, device="cuda")
+    row_ends = torch.tensor([4096, 4000], dtype=torch.int32, device="cuda")
+    logits = create_random_logits(row_starts, row_ends, torch.float32, 42)
+    indices = torch.empty((2, index_topk), dtype=torch.int32, device="cuda")
+
+    torch.ops.trtllm.indexer_topk_prefill(
+        _with_column_stride(logits, 2), row_starts, row_ends, indices, index_topk
+    )
+
+    expected = logits.topk(index_topk, dim=-1).indices - row_starts[:, None]
+    assert compare_top_k_results(logits, indices, expected, row_starts, row_ends, index_topk)
 
 
 # ============================================================================
