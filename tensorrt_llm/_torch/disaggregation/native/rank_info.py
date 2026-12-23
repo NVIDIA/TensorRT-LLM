@@ -15,7 +15,7 @@
 
 from dataclasses import asdict, dataclass, fields
 from operator import index
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import msgpack
 
@@ -26,6 +26,9 @@ from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_
 from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_size_in_bytes
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
@@ -185,19 +188,23 @@ class RankInfo:
         # Explicit draft layers (layer specs) ride the target's pages and
         # requests; folded MTP/Eagle layers travel as ordinary layers.
         get_draft_view = getattr(kvm, "get_draft_kv_cache_view", None)
-        shares_draft_layers = get_draft_view is not None and get_draft_view() is kvm
-        draft_layer_ids = kvm.draft_layer_ids if shares_draft_layers else ()
-        ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
-        if ignored_roles:
-            draft_layer_ids = tuple(
-                layer
-                for layer in draft_layer_ids
-                if not ignored_roles.issuperset(kvm.get_layer_buffer_roles(layer))
-            )
+        draft_view: Optional["KVCacheManagerV2"] = (
+            get_draft_view() if get_draft_view is not None else None
+        )
+        draft_layer_ids: tuple[int, ...] = ()
         draft_kv_dtype = None
-        if draft_layer_ids:
-            dtype = kvm.get_layer_dtype(draft_layer_ids[0])
-            draft_kv_dtype = getattr(dtype, "name", str(dtype))
+        if draft_view is kvm:
+            draft_layer_ids = draft_view.draft_layer_ids
+            ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
+            if ignored_roles:
+                draft_layer_ids = tuple(
+                    layer
+                    for layer in draft_layer_ids
+                    if not ignored_roles.issuperset(draft_view.get_layer_buffer_roles(layer))
+                )
+            if draft_layer_ids:
+                dtype = draft_view.get_layer_dtype(draft_layer_ids[0])
+                draft_kv_dtype = getattr(dtype, "name", str(dtype))
         dkv = get_dkv_layout(kvm)
         if dkv is not None and (dkv.size, dkv.rank) != (tp_size, tp_rank):
             raise ValueError(

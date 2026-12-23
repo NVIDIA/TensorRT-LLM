@@ -412,27 +412,57 @@ def test_fc1_only_args_drop_exactly_the_fc2_arguments(prerouted):
 
 
 def test_fp4_moe_fake_refuses_the_lamport_output():
-    """The ops' fake fails closed with a Lamport buffer: whether the rows come back in it depends on the kernel the
-    host picks per call, which a trace cannot know."""
+    """Reject runtime-dependent FC2 layouts before tracing either NVFP4 op."""
     import inspect
 
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _fp4_block_scale_moe_fake
+    from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_nvfp4 import TrtllmTrtllmGenNvfp4Impl
+    from tensorrt_llm._torch.utils import Fp4QuantizedTensor, torch_compiling
+
+    packed = torch.empty((4, 64), dtype=torch.uint8, device="meta")
+    scales = torch.empty((4, 8), dtype=torch.uint8, device="meta")
+    logits = torch.empty((4, 8), device="meta")
+    backend = TrtllmTrtllmGenNvfp4Impl.__new__(TrtllmTrtllmGenNvfp4Impl)
+    layer = ConfigurableMoE.__new__(ConfigurableMoE)
+    torch.nn.Module.__init__(layer)
+    layer.backend = backend
+    layer.register_to_config = True
+    layer._enable_perfect_router = False
+    ctx = MoERunContext(
+        token_selected_experts=None,
+        token_final_scales=None,
+        x=packed,
+        x_sf=scales,
+        do_finalize=False,
+    )
+    with torch_compiling(False):
+        assert backend.supports_unfinalized_output()
+    with torch_compiling(True):
+        assert not backend.supports_unfinalized_output()
+        with pytest.raises(NotImplementedError, match="runtime tactic"):
+            backend.run_moe(ctx)
+        with pytest.raises(NotImplementedError, match="runtime tactic"):
+            layer(Fp4QuantizedTensor(packed, scales, False), logits, do_finalize=False)
 
     params = inspect.signature(_fp4_block_scale_moe_fake).parameters
     kwargs = {name: None for name, p in params.items() if p.default is inspect.Parameter.empty}
     kwargs.update(
-        hidden_states=torch.empty((4, 64), dtype=torch.uint8, device="meta"),
+        hidden_states=packed,
         num_experts=8,
         top_k=2,
         do_finalize=False,
         lamport_fc2_out=torch.empty((16, 128), dtype=torch.bfloat16, device="meta"),
     )
-    with pytest.raises(NotImplementedError, match="eager-only"):
+    with pytest.raises(NotImplementedError, match="Lamport FC2"):
         _fp4_block_scale_moe_fake(**kwargs)
     kwargs["lamport_fc2_out"] = None
-    assert (
-        len(_fp4_block_scale_moe_fake(**kwargs)) == 3
-    )  # rows, top-k weights, expanded -> permuted
+    with pytest.raises(NotImplementedError, match="packed NVFP4"):
+        _fp4_block_scale_moe_fake(**kwargs)
+    kwargs["do_finalize"] = True
+    (output,) = _fp4_block_scale_moe_fake(**kwargs)
+    assert output.shape == (4, 128)
 
 
 def test_both_fp4_ops_trace_through_the_one_fake():

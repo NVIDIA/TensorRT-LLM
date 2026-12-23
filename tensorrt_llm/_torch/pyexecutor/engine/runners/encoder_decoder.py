@@ -1316,6 +1316,8 @@ def _get_max_encoder_output_len(
 class EncoderDecoderRunner(DecoderRunner):
     """Run an encoder-decoder model: the encoder stage, then the decoder."""
 
+    _config: EncoderDecoderRunnerConfig
+
     # Cross-attention state is per sequence and none of these paths carries it.
     _context_warmups_supported = False
     _context_graph_promotion_supported = False

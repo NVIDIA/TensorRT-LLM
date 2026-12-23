@@ -83,6 +83,7 @@ __all__ = [
 
 if TYPE_CHECKING:
     from .configurable_moe import ConfigurableMoE
+    from .per_layer_dynamic_eplb.layer import PerLayerDynamicMoeLayerLoadBalancer
 
 
 def _num_rows(t: Union[torch.Tensor, RouterLogitPartials]) -> int:
@@ -493,6 +494,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
         ):
             all_rank_num_tokens_padded = [max(1, n) for n in all_rank_num_tokens]
             if x.shape[0] == 0:
+                if isinstance(x, Fp4QuantizedTensor):
+                    raise ValueError("Cannot pad an empty rank with prequantized FP4 input.")
                 x = x.new_zeros((1, x.shape[1]))
                 router_logits = router_logits.new_zeros((1, router_logits.shape[1]))
                 if input_ids is not None:
@@ -876,6 +879,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
             # apply_router_weight_on_input: fuse top-k weight onto x
             if moe.apply_router_weight_on_input:
                 input_ready_event = _wait_input_ready(input_ready_event)
+                if isinstance(x, Fp4QuantizedTensor):
+                    raise ValueError("Cannot apply router weights to prequantized FP4 input.")
                 assert x.dtype != torch.float8_e4m3fn, (
                     "Current workaround for apply_router_weight_on_input does not support fp8 input"
                 )
@@ -1270,6 +1275,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
             all_rank_num_tokens_list = [None] * num_chunks
             chunk_size_list = moe.split_chunk(x.shape[0], num_chunks)
 
+        if isinstance(x, Fp4QuantizedTensor):
+            raise ValueError("Cannot split prequantized FP4 input across MoE chunks.")
         x_list = x.split(chunk_size_list)
         router_logits_list = router_logits.split(chunk_size_list)
         input_ids_list = (
@@ -2120,7 +2127,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         if uses_replica_plan:
             token_selected_experts = _record_routes(moe, token_selected_experts, moe.num_experts)
             token_selected_slots = moe._load_balancer_route(token_selected_experts, moe.use_dp)
-            replica_plan = moe.layer_load_balancer.require_replica_plan()
+            planner: "PerLayerDynamicMoeLayerLoadBalancer" = moe.layer_load_balancer
+            replica_plan = planner.require_replica_plan()
         else:
             if moe.layer_load_balancer and num_tokens > 0:
                 if fused_result is None or not fused_result.routes_counted:

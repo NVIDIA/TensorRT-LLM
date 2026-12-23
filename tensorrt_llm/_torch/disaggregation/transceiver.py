@@ -624,8 +624,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._exchange_rank_info()
         logger.info(f"KvCacheTransceiverV2 setup: rank={rank} complete")
 
-        self._send_sessions: Dict[int, TxSessionBase] = {}
-        self._recv_sessions: Dict[int, RxSessionBase] = {}
+        self._send_sessions: Dict[int, TxSession] = {}
+        self._recv_sessions: Dict[int, RxSession] = {}
         self._send_reqs = {}
         self._recv_reqs = {}
         self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
@@ -1815,7 +1815,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Selected destinations that do not yet have a send session."""
         return set()
 
-    def _get_or_create_send_session(self, req: LlmRequest) -> Optional[TxSessionBase]:
+    def _get_or_create_send_session(self, req: LlmRequest) -> Optional[TxSession]:
         self._ever_had_send_session = True
         rid = get_unique_rid(req)
         assert rid is not None
@@ -1831,7 +1831,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._prefilling_rids.discard(rid)
         return self._send_sessions[rid]
 
-    def _finalize_send(self, req: LlmRequest, session: TxSessionBase):
+    def _finalize_send(self, req: LlmRequest, session: TxSession):
         """Pack aux and set context phase params. Call after the last slice."""
         rid = get_unique_rid(req)
         assert rid is not None
@@ -2172,7 +2172,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return PeerFetch(self._transfer_worker, req)
 
     @staticmethod
-    def _legacy_session(fetches: PeerFetch):
+    def _legacy_session(fetches: PeerFetch) -> RxSession:
         """The native session under the adapter, for the sweep that retires it and for the
         auxiliary buffer.
 

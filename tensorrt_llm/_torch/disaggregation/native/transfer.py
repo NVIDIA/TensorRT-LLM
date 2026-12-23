@@ -137,7 +137,10 @@ from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
-    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
+    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import (
+        BindingsNixlTransferAgent,
+        BindingsNixlTransferStatus,
+    )
 
 AttentionTypeCpp = tensorrt_llm.bindings.internal.batch_manager.AttentionType
 LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
@@ -208,7 +211,7 @@ class OlderReleaseRequestError(ValueError):
 class _DestinationDrainUnproven(RuntimeError):
     """A failed bounce write may still have a remote scatter."""
 
-    def __init__(self, detail: Optional[str], status: TransferStatus) -> None:
+    def __init__(self, detail: Optional[str], status: BindingsNixlTransferStatus) -> None:
         super().__init__(detail)
         self.status = status
 
@@ -410,7 +413,7 @@ class _TransferGroupStatus:
 
 @dataclass
 class WriteMeta:
-    task: Union[SendTaskBase, "KVRecvTask"]
+    task: KVSendTask | AuxSendTask
     expected_transfers: int
     peer_name: str
     peer_rank: int
@@ -806,7 +809,7 @@ def _withdraw_kv_write_locked(session: Optional["TxSession"], task: "SendTaskBas
 
 
 def _retire_unreleased_statuses(
-    statuses: list[tuple[TransferStatus, "SendTaskBase", int, threading.Event]],
+    statuses: list[tuple[BindingsNixlTransferStatus, "SendTaskBase", int, threading.Event]],
 ) -> None:
     """Return the in-flight reservations of handles whose agent was shut down."""
     for _status, task, _peer_rank, retired in statuses:
@@ -822,7 +825,7 @@ class _PendingSettlement:
     initial_report: Optional[list[bytes]]
     backend_done: bool = False
     report_error_logged: bool = False
-    bounce_status: Optional[TransferStatus] = None
+    bounce_status: Optional[BindingsNixlTransferStatus] = None
     session: Optional["TxSession"] = None
 
 
@@ -978,6 +981,8 @@ class _ResultDealer(ZMQMessenger):
 
 
 class Sender(SenderBase):
+    _fence_unless_receiving: Callable[[Callable[[], None]], bool]
+
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
     # RecvReqInfo that never gets consumed.  Entries older than this
@@ -1075,7 +1080,7 @@ class Sender(SenderBase):
             and getattr(agent, "supports_handle_retirement", False) is True
         )
         self._unreleased_statuses: list[
-            tuple[TransferStatus, SendTaskBase, int, threading.Event]
+            tuple[BindingsNixlTransferStatus, SendTaskBase, int, threading.Event]
         ] = []
         self._ownership_poisoned: Optional[Exception] = None
         self._ownership_poison_lock = (
@@ -2015,11 +2020,12 @@ class Sender(SenderBase):
         """Retain native roots and report fatal expiry through the captured executor handler."""
         callback = self._recovery_fatal_callback
         assert callback is not None
+        agent = cast("BindingsNixlTransferAgent", self._agent)
         callback(
             QuiescenceFatalEvent(
                 request_id=request_id,
                 direction="send",
-                reason=f"NIXL agent {self._agent.name}, generation={generation}: recovery timed out",
+                reason=f"NIXL agent {agent.name}, generation={generation}: recovery timed out",
                 started_at=started_at,
                 deadline=started_at + self._retirement_timeout_s,
                 expired_at=time.monotonic(),
@@ -2130,11 +2136,14 @@ class Sender(SenderBase):
                         if (
                             member.op == TransferOp.WRITE
                             and getattr(self._agent, "bounce_enabled", False) is True
-                            and not status.wait_for_bounce_scatter_drain(0)
                         ):
-                            raise _DestinationDrainUnproven(detail, status)
+                            bounce_status = cast("BindingsNixlTransferStatus", status)
+                            if not bounce_status.wait_for_bounce_scatter_drain(0):
+                                raise _DestinationDrainUnproven(detail, bounce_status)
                         if getattr(status, "in_progress", False) is True:
-                            raise _DestinationDrainUnproven(detail, status)
+                            raise _DestinationDrainUnproven(
+                                detail, cast("BindingsNixlTransferStatus", status)
+                            )
                         return False, detail
                 return True, None
             finally:
@@ -2148,7 +2157,7 @@ class Sender(SenderBase):
         def submit() -> TransferStatus | _TransferGroupStatus:
             if group_status is None:
                 return self._agent.submit_transfer_requests(request)
-            for member in request.requests:
+            for member in requests:
                 group_status.statuses.append(self._agent.submit_transfer_requests(member))
             group_status.submission_complete = True
             return group_status
@@ -2356,7 +2365,7 @@ class Sender(SenderBase):
         write_meta: WriteMeta,
         initial_report: Optional[list[bytes]],
         *,
-        bounce_status: Optional[TransferStatus] = None,
+        bounce_status: Optional[BindingsNixlTransferStatus] = None,
         session: Optional["TxSession"] = None,
     ) -> None:
         thread_idx = hash((write_meta.unique_rid, write_meta.peer_rank)) % self._num_threads
@@ -2426,9 +2435,9 @@ class Sender(SenderBase):
                 continue
             with meta.task.lock:
                 if meta.meta_type == WriteMetaType.AUX:
-                    meta.task._transfer_count += 1
+                    cast(AuxSendTask, meta.task)._transfer_count += 1
                 else:
-                    meta.task.transferred_count += 1
+                    cast(KVSendTask, meta.task).transferred_count += 1
             del pending_transfers[key]
 
     @staticmethod
@@ -4141,6 +4150,8 @@ class TxSession(TxSessionBase):
     cancelled_by_peer: bool = False
     """Only meaningful once the session is CANCELLED."""
 
+    _failure_cancel_notified: bool
+
     _routed_cancelled: bool = False
 
     def __init__(
@@ -5235,7 +5246,7 @@ class Receiver(ReceiverBase):
         if getattr(self, "_ownership_poisoned", None) is None:
             self._ownership_poisoned = error
 
-    def setup_session(self, rx_session: RxSessionBase):
+    def setup_session(self, rx_session: RxSession):
         release_admission = None
         if getattr(rx_session, "_enforce_physical_ownership", False):
             release_admission = self._acquire_ownership_admission()
@@ -6202,6 +6213,8 @@ class Receiver(ReceiverBase):
 class RxSession(RxSessionBase):
     cancelled_by_peer: bool = False
     """Only meaningful once the session is CANCELLED."""
+
+    _failure_cancel_notified: bool
 
     def __init__(
         self,

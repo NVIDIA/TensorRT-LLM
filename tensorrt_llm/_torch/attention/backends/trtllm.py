@@ -1088,8 +1088,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         if not self.locality_domain_enabled:
             return
 
-        num_locality_domains = (self.kv_cache_manager.num_locality_domains
-                                if self.kv_cache_manager is not None else 2)
+        locality_manager: Optional[KVCacheManagerV2] = self.kv_cache_manager
+        num_locality_domains = (locality_manager.num_locality_domains
+                                if locality_manager is not None else 2)
         if (not self.is_cuda_graph and
             (self.locality_domain_workspaces is None
              or len(self.locality_domain_workspaces) != num_locality_domains)):
@@ -1147,7 +1148,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 or self.request_ids is None):
             return
 
-        num_locality_domains = self.kv_cache_manager.num_locality_domains
+        locality_manager: KVCacheManagerV2 = self.kv_cache_manager
+        num_locality_domains = locality_manager.num_locality_domains
         sequence_lengths = self.seq_lens[:self.num_seqs].tolist()
 
         per_locality_domain_ctx_reqs = [0] * num_locality_domains
@@ -1172,7 +1174,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 locality_domain_id = locality_domain_from_splits(
                     old_ctx_req_splits, req_idx)
                 if locality_domain_id is None:
-                    locality_domain_id = self.kv_cache_manager.get_locality_domain(
+                    locality_domain_id = locality_manager.get_locality_domain(
                         request_id)
                 per_locality_domain_ctx_reqs[locality_domain_id] += 1
                 per_locality_domain_ctx_tokens[
@@ -1182,7 +1184,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 locality_domain_id = locality_domain_from_splits(
                     old_gen_req_splits, gen_req_idx)
                 if locality_domain_id is None:
-                    locality_domain_id = self.kv_cache_manager.get_locality_domain(
+                    locality_domain_id = locality_manager.get_locality_domain(
                         request_id)
                 per_locality_domain_gen_reqs[locality_domain_id] += 1
                 per_locality_domain_gen_tokens[
@@ -1396,7 +1398,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 or self.kv_cache_manager is None):
             return None
 
-        num_locality_domains = self.kv_cache_manager.num_locality_domains
+        locality_manager: KVCacheManagerV2 = self.kv_cache_manager
+        num_locality_domains = locality_manager.num_locality_domains
         buffers = getattr(self, buffer_attr, None)
         if buffers is None:
             buffers = [
@@ -2337,7 +2340,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             # Build per-locality-domain block offsets for fork-join attention.
             if self.locality_domain_enabled:
                 self._ensure_locality_domain_workspaces()
-                num_locality_domains = self.kv_cache_manager.num_locality_domains
+                locality_manager: KVCacheManagerV2 = self.kv_cache_manager
+                num_locality_domains = locality_manager.num_locality_domains
 
                 if not hasattr(self, '_locality_domain_host_total_kv_lens_buf'):
                     self._locality_domain_host_total_kv_lens_buf = [
@@ -2519,7 +2523,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     def _fill_mixed_precision_high_block_tables(self) -> None:
         """Refresh the high page tables; dense attention also points held blocks at the high layer's blocks."""
         num_seqs = self.num_seqs
-        for manager, high_table, low_offsets, block_offsets in (
+        for cache_manager, high_table, low_offsets, block_offsets in (
             (self.kv_cache_manager, self.mixed_precision_high_block_table,
              self.mixed_precision_low_block_offsets,
              self.kv_cache_block_offsets),
@@ -2530,6 +2534,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         ):
             if high_table is None:
                 continue
+            manager: KVCacheManagerV2 = cache_manager
             # All layers share one mixed-precision high pool, so one table serves them all.
             self._fill_mixed_precision_high_block_table(
                 manager,
@@ -2601,7 +2606,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
     def _layer_takes_mixed_precision(self, layer_idx: int) -> bool:
         """Whether this attention layer has a mixed-precision high layer in the current manager."""
-        manager = self.kv_cache_manager
+        manager: KVCacheManagerV2 = self.kv_cache_manager
         return manager.layer_offsets[
             layer_idx] in manager.mixed_precision_high_layers
 
@@ -3214,7 +3219,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     def _ensure_locality_domain_spec_bl_tree_masks(self) -> None:
         if not self.locality_domain_enabled or self.kv_cache_manager is None:
             return
-        num_locality_domains = self.kv_cache_manager.num_locality_domains
+        locality_manager: KVCacheManagerV2 = self.kv_cache_manager
+        num_locality_domains = locality_manager.num_locality_domains
         if num_locality_domains <= 1 or self.spec_decoding_bl_tree_mask is None:
             return
         masks = self.locality_domain_spec_decoding_bl_tree_masks
@@ -4010,7 +4016,8 @@ def _prepare_locality_domain_mla_gen_state_from_full(
     mla_bmm2_scale: Optional[torch.Tensor],
     total_gen_tokens: int,
 ) -> None:
-    num_locality_domains = metadata.kv_cache_manager.num_locality_domains
+    locality_manager: KVCacheManagerV2 = metadata.kv_cache_manager
+    num_locality_domains = locality_manager.num_locality_domains
     metadata.locality_domain_mla_gen_state = [None] * num_locality_domains
     counters = (
         fmha_scheduler_counter.new_zeros((num_locality_domains, ) +

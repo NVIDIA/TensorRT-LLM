@@ -83,7 +83,7 @@ def _nvml_gpu_fields() -> dict:
             try:
                 if pynvml.nvmlDeviceGetMigMode(handle)[0] != 0:
                     return {}
-            except pynvml.NVMLError_NotSupported:
+            except pynvml.nvmlExceptionClass(pynvml.NVML_ERROR_NOT_SUPPORTED):
                 pass
         name = pynvml.nvmlDeviceGetName(handles[0])
         if isinstance(name, bytes):

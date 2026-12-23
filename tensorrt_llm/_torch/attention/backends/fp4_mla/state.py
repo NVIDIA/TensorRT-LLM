@@ -13,6 +13,8 @@ from .config import FP4_MLA_KV_GLOBAL_SCALE, FP4_MLA_Q_GLOBAL_SCALE, HP_BLOCK_SI
 from .metadata import configure_fp4_mla_device_page_table, populate_fp4_mla_append_metadata
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
+
     from ....memory_buffer_utils import Buffers
     from ..trtllm import TrtllmAttentionMetadata
     from .cache_update import _Fp4MlaContextScatterPlan
@@ -121,8 +123,9 @@ class Fp4MlaState:
 
     @classmethod
     def create(cls, metadata: TrtllmAttentionMetadata, buffers: Buffers | None) -> Fp4MlaState:
-        manager = metadata.kv_cache_manager
+        manager: Fp4MlaLayoutHooks = metadata.kv_cache_manager
         layout = manager.fp4_mla_layout
+        assert layout is not None
         hp_ring_size = layout.fp4_mla_hp_pool_size
         if hp_ring_size < HP_BLOCK_SIZE:
             raise RuntimeError(

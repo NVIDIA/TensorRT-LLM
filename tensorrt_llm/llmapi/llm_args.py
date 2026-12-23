@@ -2881,9 +2881,7 @@ class MoeConfig(StrictBaseModel):
             request = _moe_tactic_request(self.tactic, "moe_config.tactic")
             if not any(impl_cls.capabilities.supports_per_layer_dynamic_eplb
                        for impl_cls in request.impls):
-                matched = [
-                    impl_cls.descriptor.impl_id for impl_cls in request.impls
-                ]
+                matched = request.impl_ids()
                 raise ValueError(
                     "per-layer dynamic EPLB requires a moe_config.tactic that "
                     "matches an implementation consuming per-layer dynamic "
@@ -2929,9 +2927,7 @@ class MoeConfig(StrictBaseModel):
             request = _moe_tactic_request(self.tactic, "moe_config.tactic")
             if not any(impl_cls.capabilities.supports_adaptive_eplb
                        for impl_cls in request.impls):
-                matched = [
-                    impl_cls.descriptor.impl_id for impl_cls in request.impls
-                ]
+                matched = request.impl_ids()
                 raise ValueError(
                     f"moe_config.tactic={self.tactic!r} matches {matched}, none "
                     f"of which supports adaptive EPLB; {why}. Use a tactic "
@@ -3129,6 +3125,25 @@ class AttentionDpConfig(StrictBaseModel):
             "prompt minus the conversation's previous prompt (all of it for a "
             "first turn). Existing conversation->rank pins are unaffected. Only "
             "used when kv_cache_routing_conversation_affinity is True.")
+    kv_cache_routing_cached_token_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        status="prototype",
+        description="Fraction of cached or already processed prompt tokens "
+        "to add to pending prefill work. Only used with conversation affinity "
+        "and 'least_prefill' placement in the generic attention-DP router. "
+        "Model-specific routers such as Kimi K3.1 ignore it. Zero disables "
+        "weighting. Conversation pins and uncached estimates stay unchanged.")
+    kv_cache_routing_cached_token_threshold: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "Only used with a positive kv_cache_routing_cached_token_weight "
+        "in the generic 'least_prefill' conversation router. Weight a prompt "
+        "only when its total length exceeds this threshold in tokens. Zero "
+        "includes all nonempty prompts.")
     kv_cache_routing_home_wait_rounds: Optional[PositiveInt] = Field(
         default=None,
         description=
@@ -3194,6 +3209,19 @@ class AttentionDpConfig(StrictBaseModel):
                 raise ValueError(
                     "attention_dp_config.timeout_iters must be greater or equal to 0 when enable_balance is true"
                 )
+        if self.kv_cache_routing_cached_token_weight:
+            if (not self.kv_cache_routing_conversation_affinity
+                    or self.kv_cache_routing_new_conv_placement
+                    != "least_prefill"):
+                logger.warning_once(
+                    "kv_cache_routing_cached_token_weight requires conversation "
+                    "affinity and 'least_prefill' placement.",
+                    key="attention_dp_config.cached_token_weight")
+        elif self.kv_cache_routing_cached_token_threshold:
+            logger.warning_once(
+                "kv_cache_routing_cached_token_threshold has no effect when "
+                "kv_cache_routing_cached_token_weight is zero.",
+                key="attention_dp_config.cached_token_threshold")
         if (self.kv_cache_routing_home_wait_rounds is not None
                 and not self.kv_cache_routing_conversation_affinity):
             raise ValueError(
@@ -3403,6 +3431,13 @@ RejectionSampleMethod = Literal["standard", "block"]
 
 
 class DecodingBaseConfig(StrictBaseModel):
+    if TYPE_CHECKING:
+
+        # Each concrete config defines its own discriminator field.
+        @property
+        def decoding_type(self) -> str:
+            ...
+
     max_draft_len: Optional[NonNegativeInt] = Field(
         default=None, description="The maximum number of draft tokens.")
 
@@ -6608,6 +6643,24 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "TTFT under load at the cost of fairness). Only the KV cache "
             "manager V2 scheduler supports 'shortest_uncached_first'."),
         status="prototype")
+
+    context_demote_uncached_tokens: Optional[NonNegativeInt] = Field(
+        default=None,
+        status="prototype",
+        description="With chunked V2 prefill, demote requests whose estimated "
+        "uncached token count exceeds this threshold. Estimates come from "
+        "attention DP with conversation affinity or active work-aware routing, "
+        "or from the prefix probe on disaggregated context workers without "
+        "attention DP. Requests without estimates are not demoted but can wait behind "
+        "an earlier started prefill. Zero disables demotion. None uses "
+        "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS (default 0).")
+
+    context_demote_max_iters: Optional[NonNegativeInt] = Field(
+        default=None,
+        status="prototype",
+        description="Maximum scheduling iterations to demote a long prefill "
+        "before restoring its arrival order. Zero sets no limit. "
+        "None uses TLLM_V2_CTX_DEMOTE_MAX_ITERS (default 0).")
 
     context_starvation_iterations: Optional[PositiveInt] = Field(
         default=None,
@@ -11266,7 +11319,7 @@ class TorchLlmArgs(BaseLlmArgs):
             derive_dflash_ctx_memory_budget_bytes,
             estimate_checkpoint_weight_bytes, validate_dflash_ctx_buffer_budget)
 
-        spec_cfg = spec_config if spec_config is not None else self.speculative_config
+        spec_cfg: DFlashDecodingConfig = spec_config if spec_config is not None else self.speculative_config
 
         # Token budget: max_batch_size * (1 + max_draft_len) must fit
         # max_num_tokens or the config corrupts memory at engine init. Under
@@ -11476,10 +11529,12 @@ class TorchLlmArgs(BaseLlmArgs):
                 _DYNAMIC_TREE_REJECTION_MAX_TOPK = 32
                 rs_dynamic_tree_active = getattr(self.speculative_config,
                                                  "use_dynamic_tree", False)
-                rs_dynamic_tree_topk_unsupported = (
-                    rs_dynamic_tree_active
-                    and (self.speculative_config.dynamic_tree_max_topK
-                         or 0) > _DYNAMIC_TREE_REJECTION_MAX_TOPK)
+                tree_topk = None
+                if rs_dynamic_tree_active:
+                    tree_config: EagleDecodingConfig | MTPDecodingConfig = self.speculative_config
+                    tree_topk = tree_config.dynamic_tree_max_topK
+                rs_dynamic_tree_topk_unsupported = ((
+                    tree_topk or 0) > _DYNAMIC_TREE_REJECTION_MAX_TOPK)
                 mtp_unsupported_combo = (
                     rs_sa_active or rs_dynamic_tree_topk_unsupported
                     or (is_new_rejection_method and
@@ -11504,7 +11559,7 @@ class TorchLlmArgs(BaseLlmArgs):
                         if rs_dynamic_tree_topk_unsupported:
                             reasons.append(
                                 "dynamic_tree_max_topK="
-                                f"{self.speculative_config.dynamic_tree_max_topK}"
+                                f"{tree_topk}"
                                 " exceeds the dynamic-tree rejection kernel limit "
                                 f"of {_DYNAMIC_TREE_REJECTION_MAX_TOPK} tried "
                                 "siblings per level")
@@ -11666,9 +11721,11 @@ class TorchLlmArgs(BaseLlmArgs):
         # An embedded DSpark draft samples temperature-only target tokens without PP:
         # from vocabulary shards (TP > 1 or ADP with enable_lm_head_tp_in_adp) or from a
         # replicated BF16 head via the fused Blackwell Gumbel-Max epilogue.
-        dspark_temperature = (spec_config.spec_dec_mode.is_dspark()
-                              and spec_config.draft_is_embedded_in_target
-                              and self.pipeline_parallel_size == 1)
+        dspark_temperature = False
+        if spec_config.spec_dec_mode.is_dspark():
+            dspark_config: DSparkDecodingConfig = spec_config
+            dspark_temperature = (dspark_config.draft_is_embedded_in_target
+                                  and self.pipeline_parallel_size == 1)
         # Batches never select temperature_only with rejection sampling,
         # penalties or a watermark.
         if (spec_config.use_rejection_sampling or spec_config.enable_penalty
@@ -11835,10 +11892,11 @@ class TorchLlmArgs(BaseLlmArgs):
                                      or self.gms_config.mode != "auto"
                                      or self.gms_config.tag != "weights")
         if gms_config_is_non_default and self.load_format != LoadFormat.GMS:
+            load_format: LoadFormat = self.load_format
             logger.warning(
                 "gms_config is set but load_format is '%s', not 'GMS'. "
                 "The GMS config will be ignored. Set load_format='GMS' to "
-                "enable GPU Memory Service.", self.load_format.name)
+                "enable GPU Memory Service.", load_format.name)
         return self
 
     @model_validator(mode="after")

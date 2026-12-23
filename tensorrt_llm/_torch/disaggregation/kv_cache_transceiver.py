@@ -19,7 +19,7 @@ from tensorrt_llm.mapping import Mapping
 from ..pyexecutor.config_utils import resolve_cache_transceiver_config
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ..pyexecutor.kv_cache.mamba_cache_manager import (
-    BaseMambaCacheManager, CppMambaHybridCacheManager,
+    BaseMambaCacheManager, CppMambaHybridCacheManager, MambaCacheManager,
     MambaHybridCacheManagerV2, MixedMambaHybridCacheManager)
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import KVCacheManager
@@ -682,13 +682,15 @@ class KvCacheTransceiver(ABC):
 
 class BindKvCacheTransceiver(KvCacheTransceiver):
 
-    def __init__(self,
-                 mapping: Mapping,
-                 dist: Distributed,
-                 kv_cache_manager: KVCacheManager,
-                 attention_type: AttentionTypeCpp,
-                 cache_transceiver_config: CacheTransceiverConfig,
-                 mamba_cache_manager: Optional[BaseMambaCacheManager] = None):
+    def __init__(
+        self,
+        mapping: Mapping,
+        dist: Distributed,
+        kv_cache_manager: KVCacheManager,
+        attention_type: AttentionTypeCpp,
+        cache_transceiver_config: CacheTransceiverConfig,
+        mamba_cache_manager: Optional[MambaCacheManager
+                                      | CppMambaHybridCacheManager] = None):
         logger.warning_once(
             "The C++ cache transceiver "
             "(cache_transceiver_config.transceiver_runtime='CPP' or None) is "
@@ -754,7 +756,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 rnn_layer_num_per_pp_rank = dist.pp_allgather(
                     mamba_cache_manager.local_num_mamba_layers)
             else:
-                # MixedMambaHybridCacheManager with PythonMambaCacheManager.
+                # The standalone manager holds its layer offsets in the Python implementation.
                 rnn_layer_num_per_pp_rank = dist.pp_allgather(
                     len(mamba_cache_manager._impl.mamba_layer_offsets))
                 logger.info(

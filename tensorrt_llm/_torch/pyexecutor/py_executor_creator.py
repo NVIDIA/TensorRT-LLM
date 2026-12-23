@@ -1213,8 +1213,10 @@ def _create_py_executor(
     # The MSA kernels require a page size of 128; the Triton reference uses TRT-LLM's default
     # of 32.
     m3_sparse_config = llm_args.sparse_attention_config
+    uses_msa = False
     if is_minimax_m3(m3_sparse_config):
-        tokens_per_block = 128 if m3_sparse_config.implementation == "msa" else 32
+        uses_msa = m3_sparse_config.implementation == "msa"
+        tokens_per_block = 128 if uses_msa else 32
         kv_cache_config.tokens_per_block = tokens_per_block
 
     spec_config = llm_args.speculative_config
@@ -1308,7 +1310,7 @@ def _create_py_executor(
         # MUST equal the global max_batch_size to avoid OOB; we populate it
         # here as the single source of truth.
         if hasattr(spec_config, '_max_batch_size'):
-            spec_config._max_batch_size = max_batch_size
+            setattr(spec_config, '_max_batch_size', max_batch_size)
 
         # WAR for https://nvbugs/5807902 (Eagle3 disagg RMSNorm crash, closed
         # will-not-fix). Keep the blanket disable; carve out only the standalone
@@ -1324,7 +1326,7 @@ def _create_py_executor(
             spec_config._allow_separate_draft_kv_cache = False
         # The triton reference backend runs multi-token verify through its
         # prefill builder, which cannot be CUDA-graph captured.
-        if (is_m3_eagle3 and m3_sparse_config.implementation != "msa"
+        if (is_m3_eagle3 and not uses_msa
                 and llm_args.cuda_graph_config is not None):
             raise ValueError(
                 "MiniMax-M3 Eagle3 on the triton reference backend does not "
@@ -1364,13 +1366,13 @@ def _create_py_executor(
         if moe_tactic is not None:
             from tensorrt_llm._torch.moe.fused_moe.moe_resolution import \
                 moe_impl_request
-            impls = moe_impl_request(tactic=moe_tactic).impls
+            request = moe_impl_request(tactic=moe_tactic)
             if not any(impl_cls.capabilities.supports_dwdp
-                       for impl_cls in impls):
+                       for impl_cls in request.impls):
                 raise ValueError(
                     "DWDP requires a MoE implementation that supports it, but "
                     f"moe_config.tactic={moe_tactic!r} matches "
-                    f"{[impl_cls.descriptor.impl_id for impl_cls in impls]}, "
+                    f"{request.impl_ids()}, "
                     "none of which does. Name a CuteDSL NVFP4 implementation, "
                     "for example 'cutedsl.grouped_gemm.nvfp4'.")
         elif llm_args.moe_config.backend.upper() not in ("CUTEDSL",

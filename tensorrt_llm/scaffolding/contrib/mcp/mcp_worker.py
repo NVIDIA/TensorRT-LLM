@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import asyncio
 import json
 from typing import List
@@ -52,6 +54,6 @@ class MCPWorker(Worker):
             if loop.is_running():
                 asyncio.run_coroutine_threadsafe(mcp_client.cleanup(), loop)
             else:
-                loop.run_until_complete(self.mcp_client.cleanup())
+                loop.run_until_complete(mcp_client.cleanup())
 
     task_handlers = {MCPListTask: list_handler, MCPCallTask: call_handler}

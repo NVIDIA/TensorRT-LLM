@@ -2015,6 +2015,19 @@ _GIB = 1 << 30
             "attention_dp_config",
             {
                 "kv_cache_routing_conversation_affinity": True,
+                "kv_cache_routing_new_conv_placement": "least_prefill",
+                "kv_cache_routing_cached_token_weight": 0.01,
+                "kv_cache_routing_cached_token_threshold": 24576,
+            },
+            True,
+        ),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_weight": -0.1}, False),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_weight": 1.01}, False),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_threshold": -1}, False),
+        (
+            "attention_dp_config",
+            {
+                "kv_cache_routing_conversation_affinity": True,
                 "kv_cache_routing_home_wait_rounds": 4,
             },
             True,
@@ -2049,6 +2062,19 @@ _GIB = 1 << 30
             )
         ),
         # SchedulerConfig
+        ("scheduler_config", {"context_demote_uncached_tokens": None}, True),
+        (
+            "scheduler_config",
+            {"context_demote_uncached_tokens": 0, "context_demote_max_iters": 0},
+            True,
+        ),
+        (
+            "scheduler_config",
+            {"context_demote_uncached_tokens": 24576, "context_demote_max_iters": 24},
+            True,
+        ),
+        ("scheduler_config", {"context_demote_uncached_tokens": -1}, False),
+        ("scheduler_config", {"context_demote_max_iters": -1}, False),
         (
             "scheduler_config",
             {"waiting_queue_policy": "priority", "waiting_queue_max_wait_s": 30},
