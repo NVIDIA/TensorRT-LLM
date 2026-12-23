@@ -1217,6 +1217,11 @@ def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypa
         sampler_mod, "PenaltyHandler", lambda **kw: orig_penalty(**{**kw, "device": "cpu"})
     )
     monkeypatch.setattr(sampler_mod, "_SeedManager", _CpuSeedManager)
+    monkeypatch.setattr(
+        sampler_mod.TorchSampler,
+        "_async_worker_init",
+        lambda self, enable_async_worker: setattr(self, "_enable_async_worker", False),
+    )
 
     for is_sampling_rank in (True, False):
         sampler = sampler_mod.TorchSampler(
