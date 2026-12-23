@@ -61,6 +61,26 @@ def mod() -> ModuleType:
             [2],
             id="attribute_call",
         ),
+        pytest.param(
+            "import mpi4py.futures\nexecutor = mpi4py.futures.MPIPoolExecutor(2)\n",
+            [2],
+            id="qualified_module_call",
+        ),
+        pytest.param(
+            "from mpi4py import futures\nexecutor = futures.pool.MPIPoolExecutor(2)\n",
+            [2],
+            id="from_mpi4py_futures_pool_call",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "def run_mp() -> None:\n"
+            "    from multiprocessing import Pool\n"
+            "    Pool(2)\n"
+            "def run_mpi() -> None:\n"
+            "    Pool(2)\n",
+            [6],
+            id="local_shadow_does_not_suppress_outer_mpi_alias",
+        ),
     ],
 )
 def test_check_file_rejects_direct_mpi_pool_executor_calls(
@@ -86,6 +106,22 @@ def test_check_file_rejects_direct_mpi_pool_executor_calls(
             "def make_pool() -> MPIPoolExecutor:\n"
             "    return create_mpi_pool_executor(2)\n",
             id="annotation_and_factory",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "def run_mp() -> None:\n"
+            "    from multiprocessing import Pool\n"
+            "    with Pool(2):\n"
+            "        pass\n",
+            id="local_multiprocessing_pool_shadows_alias",
+        ),
+        pytest.param(
+            "class FakeModule:\n"
+            "    @staticmethod\n"
+            "    def MPIPoolExecutor(n: int) -> int:\n"
+            "        return n\n"
+            "FakeModule.MPIPoolExecutor(2)\n",
+            id="non_mpi4py_attribute_allowed",
         ),
         pytest.param(
             'DOC = "MPIPoolExecutor(2)"\n# MPIPoolExecutor(2)\n',

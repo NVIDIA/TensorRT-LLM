@@ -456,11 +456,22 @@ def test_mpi_pool_session_sets_comm_when_multi_device_disabled(
         def shutdown(self, wait: bool = True) -> None:
             pass
 
+    orig_start_mpi_pool = MpiPoolSession._start_mpi_pool
+    comm_before_start = None
+
+    def checked_start_mpi_pool(self: MpiPoolSession) -> None:
+        nonlocal comm_before_start
+        comm_before_start = self.get_comm()
+        orig_start_mpi_pool(self)
+
     monkeypatch.setattr(mpi_session, "ENABLE_MULTI_DEVICE", False)
     monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakePoolExecutor)
+    monkeypatch.setattr(MpiPoolSession, "_start_mpi_pool",
+                        checked_start_mpi_pool)
 
     session = MpiPoolSession(n_workers=1)
     try:
+        assert comm_before_start is MPI.COMM_WORLD
         assert session.get_comm() is MPI.COMM_WORLD
     finally:
         session.shutdown()
