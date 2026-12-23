@@ -932,6 +932,12 @@ def test_adp_vocab_parallel_head_preserves_nvml_fallback_and_propagates_cuda_err
 
 def test_sibling_kimi_helix16_mnnvl_serves_gates_multicast(monkeypatch):
     """Kimi-K3 helix16 mnnvl_serves delegates to MNNVLAllReduce.is_mnnvl and respects multicast."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.dspark import (
+        worker as kimi_dspark_worker,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_spec import (
+        vocab_parallel as kimi_vp,
+    )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1 import (
         modeling as kimi_h16,
     )
@@ -981,6 +987,102 @@ def test_sibling_kimi_helix16_mnnvl_serves_gates_multicast(monkeypatch):
         )
         == [True] * 16
     )
+
+    # All three Kimi-K3 _PairExchange paths (vocab_parallel, helix16, and the routed Helix8
+    # DSpark worker's K3VocabParallelHead binding) fall back to NCCL when multicast is
+    # unsupported or when an optional capability probe errors on one rank, while propagating
+    # eligibility-vote collective transport aborts.
+    monkeypatch.setattr(dist_ops.MNNVLAllReduce, "__init__", lambda self, *a, **kw: None)
+    monkeypatch.setattr(kimi_dspark_worker.TpAllReduce, "__init__", lambda self, *a, **kw: None)
+
+    def _helix8_head_backend(m: Mapping) -> str:
+        lm_head = SimpleNamespace(mapping=m, out_features=16384)
+        return kimi_dspark_worker.K3VocabParallelHead(lm_head, 16384 * m.tp_size).exchange.backend
+
+    for tp, gpn, get_backend in (
+        (2, 1, lambda m: kimi_vp._PairExchange(m).backend),
+        (2, 1, lambda m: kimi_h16._PairExchange(m).backend),
+        (8, 4, _helix8_head_backend),
+    ):
+        parent_ex = FullWorldMpiParent(tp)
+        monkeypatch.setattr(dist_ops, "mpi_comm", lambda p=parent_ex: p)
+        tp_maps = [Mapping(world_size=tp, rank=r, gpus_per_node=gpn, tp_size=tp) for r in range(tp)]
+
+        monkeypatch.setattr(
+            dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: False
+        )
+        assert (
+            run_ranks(
+                [
+                    lambda r=r, p=parent_ex, fn=get_backend, ms=tp_maps: (p.set_rank(r), fn(ms[r]))[
+                        1
+                    ]
+                    for r in range(tp)
+                ],
+                on_error=parent_ex.abort,
+            )
+            == ["nccl"] * tp
+        )
+
+        monkeypatch.setattr(
+            dist_ops,
+            "mcast_device_supported",
+            lambda device_idx, use_fabric_handle=False, p=parent_ex: (
+                (_ for _ in ()).throw(RuntimeError("rank 0 CUDA query error"))
+                if p.Get_rank() == 0
+                else True
+            ),
+        )
+        assert (
+            run_ranks(
+                [
+                    lambda r=r, p=parent_ex, fn=get_backend, ms=tp_maps: (p.set_rank(r), fn(ms[r]))[
+                        1
+                    ]
+                    for r in range(tp)
+                ],
+                on_error=parent_ex.abort,
+            )
+            == ["nccl"] * tp
+        )
+
+        monkeypatch.setattr(
+            dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: True
+        )
+        assert (
+            run_ranks(
+                [
+                    lambda r=r, p=parent_ex, fn=get_backend, ms=tp_maps: (p.set_rank(r), fn(ms[r]))[
+                        1
+                    ]
+                    for r in range(tp)
+                ],
+                on_error=parent_ex.abort,
+            )
+            == ["mnnvl"] * tp
+        )
+
+        orig_allreduce = parent_ex.allreduce
+
+        def _abort_r0(value: int, p=parent_ex, orig=orig_allreduce) -> int:
+            if p.Get_rank() == 0:
+                p.abort()
+                raise RuntimeError("MPI transport failed")
+            return orig(value)
+
+        monkeypatch.setattr(parent_ex, "allreduce", _abort_r0)
+        _, transport_errs = run_ranks(
+            [
+                lambda r=r, p=parent_ex, fn=get_backend, ms=tp_maps: (p.set_rank(r), fn(ms[r]))[1]
+                for r in range(tp)
+            ],
+            on_error=parent_ex.abort,
+            allow_errors=True,
+        )
+        assert isinstance(transport_errs[0], RuntimeError) and "MPI transport failed" in str(
+            transport_errs[0]
+        )
+        assert all(isinstance(err, Exception) for err in transport_errs), transport_errs
 
 
 def test_glm52_sm107_low_latency_gates_multicast_workspaces(monkeypatch):

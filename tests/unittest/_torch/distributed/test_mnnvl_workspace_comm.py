@@ -499,6 +499,7 @@ def test_allreduce_auto_falls_back_on_coordinated_mcast_probe_error(monkeypatch)
     assert isinstance(transport_errs[0], RuntimeError) and "transport error" in str(
         transport_errs[0]
     )
+    assert all(isinstance(err, Exception) for err in transport_errs), transport_errs
 
     # Outside-capture precondition must still propagate under AUTO without calling the probe.
     capture_parent = FullWorldMpiParent(2)

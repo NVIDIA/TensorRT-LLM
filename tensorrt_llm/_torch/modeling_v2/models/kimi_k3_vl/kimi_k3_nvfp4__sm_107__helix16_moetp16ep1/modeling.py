@@ -4926,7 +4926,14 @@ class _PairExchange:
         self.tp_rank = mapping.tp_rank
         self._mnnvl = None
         if self.tp_size > 1:
-            if MNNVLAllReduce.is_mnnvl(mapping, torch.float32):
+            from tensorrt_llm._torch.distributed.ops import _AUTO_PROBE_ERROR_FALLBACK
+
+            token = _AUTO_PROBE_ERROR_FALLBACK.set(True)
+            try:
+                use_mnnvl = MNNVLAllReduce.is_mnnvl(mapping, torch.float32)
+            finally:
+                _AUTO_PROBE_ERROR_FALLBACK.reset(token)
+            if use_mnnvl:
                 try:
                     self._mnnvl = MNNVLAllReduce(mapping, torch.float32)
                 except (RuntimeError, ValueError) as e:

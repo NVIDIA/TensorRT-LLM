@@ -324,22 +324,60 @@ def test_deployment_workspace_ownership_and_lifecycle(monkeypatch):
         )
 
     monkeypatch.setattr(dist_ops, "_make_mnnvl_mcast_buffer", _second_bucket_fill_fail)
-    init_fail_stores = [{}, {}]
-    _, init_errs = run_ranks(
-        [
-            lambda r=r, m=full_ranks[r], s=init_fail_stores[r]: (
-                full_parent.set_rank(r),
-                tp2_mc.get_workspace(m, 6144, store=s, mc_supported=True),
-            )[1]
-            for r in (0, 1)
-        ],
-        on_error=full_parent.abort,
-        allow_errors=True,
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2.kernels import (
+        m3_mc_allreduce as flash_tp2_mc,
     )
-    assert isinstance(init_errs[0], RuntimeError) and "uc.fill_ failure" in str(init_errs[0])
-    assert isinstance(init_errs[1], RuntimeError) and "another rank" in str(init_errs[1])
-    assert init_fail_stores == [{}, {}]
-    assert full_parent.create_group_calls == 0
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (
+        m3_mc_allreduce as flash_tp4_mc,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8.kernels import (
+        m3_mc_allreduce as flash_tp8_mc,
+    )
+
+    for mod, tp, parent, ranks in (
+        (tp2_mc, 2, full_parent, full_ranks),
+        (flash_tp2_mc, 2, full_parent, full_ranks),
+        (
+            flash_tp4_mc,
+            4,
+            FullWorldMpiParent(4),
+            [Mapping(world_size=4, rank=r, gpus_per_node=4, tp_size=4) for r in range(4)],
+        ),
+        (
+            flash_tp8_mc,
+            8,
+            FullWorldMpiParent(8),
+            [Mapping(world_size=8, rank=r, gpus_per_node=8, tp_size=8) for r in range(8)],
+        ),
+    ):
+        r0_bucket_allocs = 0
+        monkeypatch.setattr(dist_ops, "mpi_comm", lambda p=parent: p)
+        init_fail_stores = [{} for _ in range(tp)]
+        _, init_errs = run_ranks(
+            [
+                lambda r=r, m=ranks[r], s=init_fail_stores[r], p=parent, fn=mod.get_workspace: (
+                    p.set_rank(r),
+                    fn(m, 6144, store=s, mc_supported=True),
+                )[1]
+                for r in range(tp)
+            ],
+            on_error=parent.abort,
+            allow_errors=True,
+        )
+        assert isinstance(init_errs[0], RuntimeError) and "uc.fill_ failure" in str(init_errs[0])
+        assert all(
+            isinstance(err, RuntimeError) and "another rank" in str(err) for err in init_errs[1:]
+        ), init_errs
+        assert init_fail_stores == [{} for _ in range(tp)]
+        assert parent.create_group_calls == 0
+        assert (
+            run_ranks(
+                [lambda r=r, p=parent: (p.set_rank(r), p.allreduce(1))[1] for r in range(tp)],
+                on_error=parent.abort,
+            )
+            == [tp] * tp
+        )
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: full_parent)
     monkeypatch.setattr(dist_ops, "_make_mnnvl_mcast_buffer", _fake_make_buffer)
 
     # Cross-node cold lookup forwards use_fabric_handle=True: multicast supported on both ranks but
