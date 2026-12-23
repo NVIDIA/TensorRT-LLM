@@ -344,6 +344,7 @@ class ADPRouter(ABC):
         kv_balanced_admission_planner=None,
         cuda_graph_batch_sizes: Optional[Sequence[int]] = None,
         kv_connector_manager: Optional["KvCacheConnectorManager"] = None,
+        prefer_cached_prefix: bool = False,
     ) -> "ADPRouter":
         """Factory method to create the appropriate ADP router.
 
@@ -372,6 +373,8 @@ class ADPRouter(ABC):
                 prompts to storage every rank loads from
                 (`KvCacheConnectorManager.shares_prefixes_across_ranks`). A
                 conversation's earlier prompt is then restorable on any rank.
+            prefer_cached_prefix: Give ranks with long prefix matches first access
+                to their free slots before balancing the remaining requests.
 
         Returns:
             A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
@@ -465,6 +468,7 @@ class ADPRouter(ABC):
                 cold_start_warmup=attention_dp_config.kv_cache_routing_cold_start_warmup,
                 async_transfer_manager=async_transfer_manager,
                 account_for_in_transfer=attention_dp_config.kv_cache_routing_account_for_in_transfer,
+                prefer_cached_prefix=prefer_cached_prefix,
             )
 
         if attention_dp_config is not None and attention_dp_config.enable_work_aware_routing:
@@ -1138,8 +1142,10 @@ class KVCacheAwareADPRouter(ADPRouter):
         cold_start_warmup: bool = False,
         async_transfer_manager=None,
         account_for_in_transfer: bool = False,
+        prefer_cached_prefix: bool = False,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
+        self.prefer_cached_prefix = prefer_cached_prefix
         self.kv_cache_manager = kv_cache_manager
         self.load_balance_weight = load_balance_weight
         self.match_rate_threshold = match_rate_threshold
@@ -1268,6 +1274,34 @@ class KVCacheAwareADPRouter(ADPRouter):
         matches = self._all_ranks_prefix_matches
         return matches[rank].get(req_id, 0) if rank < len(matches) else 0
 
+    def _cached_prefix_rank(
+        self,
+        item: RequestQueueItem,
+        active_requests: list[int],
+        active_tokens: list[float],
+        capacity: int,
+    ) -> Optional[int]:
+        """Balance outstanding work among ranks close to the longest prefix."""
+        if _has_child_requests(item):
+            return None
+        matches = [self._match_len(r, item.id) for r in range(len(active_requests))]
+        # Skip short shared headers. Allow a small amount of recomputation
+        # when another replica with a similar prefix has less queued work.
+        min_prefix_tokens = 1024
+        match_tolerance = 4096
+        threshold = max(min_prefix_tokens, max(matches) - match_tolerance)
+        min_match = self.match_rate_threshold * _item_num_input_tokens(item)
+        # Rotate equal-cost choices deterministically on every rank.
+        return min(
+            (
+                r
+                for r, match in enumerate(matches)
+                if match >= threshold and match > min_match and active_requests[r] < capacity
+            ),
+            key=lambda r: (active_tokens[r] - matches[r], (r - item.id) % len(matches)),
+            default=None,
+        )
+
     def route_requests(
         self,
         all_rank_states: list[RankState],
@@ -1327,6 +1361,27 @@ class KVCacheAwareADPRouter(ADPRouter):
             return (self._prefix_fingerprint(tokens), -len(tokens))
 
         remaining_unscheduled = sorted(remaining_unscheduled, key=_sort_key)
+
+        if self.prefer_cached_prefix:
+            # A fair-share cap can hide the only copy of a long prefix. Reserve real
+            # slots first, then include the busiest rank in the padding bound below.
+            unplaced = []
+            for item in remaining_unscheduled:
+                owner = self._cached_prefix_rank(
+                    item,
+                    all_ranks_num_active_requests,
+                    all_ranks_num_active_tokens,
+                    max_num_active_requests,
+                )
+                if owner is None:
+                    unplaced.append(item)
+                    continue
+                all_ranks_new_requests[owner].append(item)
+                all_ranks_num_active_requests[owner] += 1
+                all_ranks_num_active_tokens[owner] += max(
+                    _item_num_input_tokens(item) - self._match_len(owner, item.id), 0
+                )
+            remaining_unscheduled = unplaced
 
         # Loose cap at fair_share_multiplier * ceil(total / tp_size): safety
         # net against runaway concentration, still loose enough that cache

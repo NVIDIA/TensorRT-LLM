@@ -2336,6 +2336,8 @@ class PyExecutor:
         """
         router_hooks = runtime_hooks_of(model_engine.model)
         router_hook_kwargs = {}
+        if router_hooks.prefer_cached_prefix:
+            router_hook_kwargs["prefer_cached_prefix"] = True
         if router_hooks.kv_balanced_admission_planner is not None:
             router_hook_kwargs[
                 "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner

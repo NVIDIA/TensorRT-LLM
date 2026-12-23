@@ -1758,6 +1758,15 @@ class ModelingV2ErgoPagedAttentionDP(ModelingV2ErgoMxfp4Sm103Paged):
     """Disaggregated worker with a complete set of global KV heads on each DP rank."""
 
     step_targets = (_StagedTarget,)
+    runtime_hooks = DEFAULT_RUNTIME_HOOKS
+
+    def __init__(self, model_config: ModelConfig) -> None:
+        super().__init__(model_config)
+        # The paged DP layout admits DEP8 context and DEP16 generation workers.
+        if model_config.mapping.world_size == 8:
+            self.runtime_hooks = replace(
+                self.runtime_hooks, prefer_cached_prefix=True, retain_prefix_windows=True
+            )
 
     @staticmethod
     def _build_decoder(model_config: ModelConfig) -> _StagedCore:

@@ -881,7 +881,7 @@ def _kept_generation_capacity(
 
 
 def _swa_endpoint_priority(
-    prompt_length: int, tokens_per_block: int, rewind_tokens: int
+    prompt_length: int, tokens_per_block: int, rewind_tokens: int, *, rewind_priority: int = 70
 ) -> Callable[[int, object], int]:
     """Assign page priorities around a fixed reusable prompt endpoint.
 
@@ -895,13 +895,100 @@ def _swa_endpoint_priority(
             return 35
         first_protected_token = max(0, prompt_length - rewind_tokens - life_cycle.window_size)
         block_start = ordinal * tokens_per_block
-        if ordinal < life_cycle.num_sink_blocks or (
-            block_start < prompt_length and block_start + tokens_per_block > first_protected_token
-        ):
+        if ordinal < life_cycle.num_sink_blocks:
+            return 70
+        if block_start < prompt_length and block_start + tokens_per_block > first_protected_token:
+            # The committed window's drop plan excludes the extra pages for rewind.
+            if ordinal < (prompt_length + 1 - life_cycle.window_size) // tokens_per_block:
+                return rewind_priority
             return 70
         return 0
 
     return priority
+
+
+@dataclass(slots=True)
+class _PrefixWindow:
+    handle: PlannedDropHandle
+    keys: tuple[bytes, ...]
+    parent: int | None
+    child: int | None = None
+
+
+class _PrefixWindowRetention:
+    """Keep the last two committed windows on each continuing prefix.
+
+    Radix keys already include the reuse scope. Index the complete blocks in the
+    rewind margin so a short edit at a turn boundary can still find its parent.
+    Each branch owns its own native plan, including references to shared pages.
+    """
+
+    # Bound metadata for idle branches even when their pages have been evicted.
+    _MAX_WINDOWS = 4096
+
+    def __init__(self, block_size: int, rewind_tokens: int) -> None:
+        self._block_size = block_size
+        # Bound the number of native key lookups even for a large rewind margin.
+        self._rewind_blocks = min(math.ceil(rewind_tokens / block_size), 32)
+        self._windows: OrderedDict[int, _PrefixWindow] = OrderedDict()
+        self._index: dict[bytes, dict[int, int]] = {}
+        self._sequence = 0
+
+    def retain(self, cache: _KVCache, reused: int) -> None:
+        block = self._block_size
+        end = cache.num_committed_tokens
+        last = end // block
+        if last < 2:
+            return
+        handle = cache.plan_committed_block_drop()
+        if handle is None:
+            return
+        parent = None
+        if reused >= 2 * block:
+            key = cache._get_committed_prefix_key(reused // block * block)
+            if key is not None and (matches := self._index.get(key)):
+                # Prefer the nearest endpoint, then the newest one for identical retries.
+                parent = min(matches, key=lambda i: (abs(matches[i] - reused), -i))
+
+        keys = []
+        self._sequence += 1
+        for n in range(last, max(1, last - self._rewind_blocks - 1), -1):
+            key = cache._get_committed_prefix_key(n * block)
+            if key is not None:
+                self._index.setdefault(key, {})[self._sequence] = end
+                keys.append(key)
+        self._windows[self._sequence] = _PrefixWindow(handle, tuple(keys), parent)
+
+        # Register the new plan before releasing any pages shared with the old one.
+        if parent is not None:
+            # A fork starts a separate history. Extending the old branch later
+            # must not release the common window retained by the new branch.
+            anchor = self._windows[parent]
+            if anchor.child is not None:
+                self._windows[anchor.child].parent = None
+            anchor.child = self._sequence
+            previous = anchor.parent
+            if previous is not None:
+                self._drop(previous)
+        if len(self._windows) > self._MAX_WINDOWS:
+            self._drop(next(iter(self._windows)))
+
+    def _drop(self, seq: int) -> None:
+        window = self._windows.pop(seq)
+        if window.child is not None:
+            self._windows[window.child].parent = None
+        for key in window.keys:
+            matches = self._index[key]
+            del matches[seq]
+            if not matches:
+                del self._index[key]
+        window.handle.drop()
+
+    def clear(self) -> None:
+        for window in self._windows.values():
+            window.handle.drop()
+        self._windows.clear()
+        self._index.clear()
 
 
 _TOKEN_WORD_BYTES = 8
@@ -3219,7 +3306,23 @@ class KVCacheManagerV2(BaseResourceManager):
     # views per manager invalidate estimation-sized views.
     pool_generation: int = 0
 
+    _prefix_windows: _PrefixWindowRetention | None = None
     _context_cache_policy: Optional[ContextCachePolicy] = None
+
+    def enable_prefix_window_retention(self) -> None:
+        """Limit stale windows on a context worker that publishes its prompt."""
+        if (
+            self.enable_block_reuse
+            and self._can_publish_block_reuse
+            and self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
+            and self._swa_endpoint_rewind > 0
+            and not self.is_draft
+            and not self._has_cp_helix
+            and self._prefix_windows is None
+        ):
+            self._prefix_windows = _PrefixWindowRetention(
+                self.tokens_per_block, self._swa_endpoint_rewind
+            )
 
     @property
     def context_cache_policy(self) -> Optional[ContextCachePolicy]:
@@ -14507,6 +14610,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # its plan, which mutates manager state.
         if self.conversation_manager is not None:
             self.conversation_manager.clear()
+        if self._prefix_windows is not None:
+            self._prefix_windows.clear()
         if self._waiter_snapshot_points is not None:
             self._waiter_snapshot_points.clear()
         self.impl.shutdown()
@@ -15095,6 +15200,13 @@ class KVCacheManagerV2(BaseResourceManager):
             if req.context_remaining_length == 0:
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(req, kv_cache)
+                if (
+                    self._prefix_windows is not None
+                    and not self.is_estimating_kv_cache
+                    and should_block_reuse
+                    and req.is_context_only_request
+                ):
+                    self._prefix_windows.retain(kv_cache, req.prepopulated_prompt_len)
                 # Scratch blocks are only for prefill chunks. Disable them at
                 # the context/generation boundary so generation uses normal KV
                 # pages before the first generation allocation.
@@ -15722,7 +15834,10 @@ class KVCacheManagerV2(BaseResourceManager):
             and expected_prompt_length is not None
         ):
             priority_kwargs["custom_priority_callback"] = _swa_endpoint_priority(
-                expected_prompt_length, self.tokens_per_block, self._swa_endpoint_rewind
+                expected_prompt_length,
+                self.tokens_per_block,
+                self._swa_endpoint_rewind,
+                rewind_priority=50 if self._prefix_windows is not None else 70,
             )
         if custom_priority_callback is not None and not is_dummy:
             swa_priority = priority_kwargs.get("custom_priority_callback")
@@ -16086,6 +16201,8 @@ class KVCacheManagerV2(BaseResourceManager):
             on_cleared()
         if self.conversation_manager is not None:
             self.conversation_manager.clear()
+        if self._prefix_windows is not None:
+            self._prefix_windows.clear()
 
     def forward_hot_reload_keep_cache_support(self) -> Optional[str]:
         """Return None when a hot reload can keep this manager's prefix cache, else why not."""

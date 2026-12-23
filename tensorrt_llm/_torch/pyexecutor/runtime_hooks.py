@@ -462,6 +462,10 @@ class RuntimeHooks:
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
+    # Prefer a cached prefix over the soft request quota when routing prefill work.
+    prefer_cached_prefix: bool = field(default=False, kw_only=True)
+    # Release stale sliding windows when later prefills extend the same prefix.
+    retain_prefix_windows: bool = field(default=False, kw_only=True)
     # A subclass of the KV cache manager class the engine resolves for the model's own KV cache; the
     # engine builds this subclass instead (KvCacheCreator rejects a class that is not a subclass). A
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
