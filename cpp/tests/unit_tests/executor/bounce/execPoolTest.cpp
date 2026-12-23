@@ -38,6 +38,7 @@ TEST(ExecPool, AcquireReleaseExhaustion)
     b::ExecPool pool(/*count=*/3, /*maxDescsPerChunk=*/64, /*dev=*/0);
     EXPECT_EQ(pool.size(), 3u);
     EXPECT_EQ(pool.freeCount(), 3u);
+    EXPECT_EQ(pool.deviceScratchBytes(), 3u * 64u * (2u * sizeof(std::uint64_t) + sizeof(std::uint32_t)));
 
     std::vector<b::ExecCtx*> held;
     std::set<std::uint32_t> ids;
@@ -80,6 +81,7 @@ TEST(ExecPool, ZeroCopyArgumentsSkipDeviceScratch)
     // allocated — but scratchBytes still sizes the plan capacity. (AcquireReleaseExhaustion covers
     // the non-zero-copy scratch != nullptr case.)
     b::ExecPool pool(1, 64, 0, /*useZeroCopyArguments=*/true);
+    EXPECT_EQ(pool.deviceScratchBytes(), 0u);
     auto* c = pool.tryAcquire();
     ASSERT_NE(c, nullptr);
     EXPECT_EQ(c->scratch, nullptr);
