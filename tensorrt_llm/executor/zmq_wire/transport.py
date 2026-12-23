@@ -95,7 +95,7 @@ def get_zmq_wire_mode(override: Optional[str] = None) -> str:
     runs on the frontend in wire mode.
     Only the rank-0 worker's ZeroMQ IPC result queues use the wire; RPC and Ray workers do not.
     """
-    raw = os.environ.get(_ZMQ_WIRE_MODE_ENV_VAR, "off") if override is None else override
+    raw = os.environ.get(_ZMQ_WIRE_MODE_ENV_VAR, "strict") if override is None else override
     key = str(raw).strip().lower()
     if key not in _MODE_MAP:
         raise ValueError(

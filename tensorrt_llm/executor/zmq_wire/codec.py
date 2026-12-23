@@ -722,6 +722,8 @@ class DecodedRequest:
     # Raw protobuf message preserved for zero-loss inspection / digest computation
     raw_proto: pb.request_pb2.Request | None = None
     prompt_tail_omitted_tokens: int = 0
+    # Precomputed prompt embeddings (PromptEmbeds with rows or identity-only); None when unset
+    prompt_embeds: Optional[object] = None
 
 
 @dataclasses.dataclass(slots=True)
@@ -2164,10 +2166,6 @@ def uncarried_field_reason(req: object) -> Optional[str]:
     """Return why the request sets a field serve_engine.v1 cannot carry, if any."""
     if getattr(req, "prompt_adapter_request", None) is not None:
         return "its prompt_adapter_request is deprecated and unsupported by the PyTorch engine"
-    # Rows or identity-only (a generation-only disagg request): the frame would carry
-    # only the placeholder ids.
-    if getattr(req, "prompt_embeds", None) is not None:
-        return "its prompt_embeds has no serve_engine.v1 field"
     mm_params = getattr(req, "multimodal_params", None)
     if mm_params is not None and not isinstance(mm_params, Mapping):
         if getattr(mm_params, "media", None):
@@ -2299,11 +2297,27 @@ def _encode_requests_into(
         dp = getattr(req, "disaggregated_params", None)
         tail = getattr(req, "_prompt_tail_tokens", 0)
         omitted = len(prompt_tokens) - tail if 0 < tail < len(prompt_tokens) else 0
+        req_pe = getattr(req, "prompt_embeds", None)
+        dp_pe = getattr(dp, "prompt_embeds", None) if dp is not None else None
+        if omitted and (req_pe is not None or dp_pe is not None):
+            raise ValueError("Prompt-tail omission is not supported with prompt_embeds")
+        full_prompt_len = len(prompt_tokens)
         if omitted:
             prompt_tokens = prompt_tokens[omitted:]
         phase, disagg_msg = disagg_codec.encode_request_disagg(
             dp, prompt_tail_omitted_tokens=omitted
         )
+        signed_ho = getattr(dp, "signed_handoff", None) if dp is not None else None
+        handoff_pe = None
+        if phase == pb.common_pb2.PHASE_GENERATION_ONLY and isinstance(
+            signed_ho, pb.disagg_pb2.SignedHandoff
+        ):
+            handoff_pe = disagg_codec.decode_handoff(signed_ho)["prompt_embeds"]
+            if handoff_pe is not None:
+                if omitted:
+                    raise ValueError("Prompt-tail omission is not supported with prompt_embeds")
+                if int(handoff_pe.positions[-1]) >= full_prompt_len:
+                    raise ValueError("SignedHandoff prompt_embeds positions exceed prompt length")
 
         pb_req = batch.requests.add()
         pb_req.handle = handle
@@ -2316,6 +2330,81 @@ def _encode_requests_into(
         pb_req.streaming = bool(getattr(req, "streaming", False))
         if disagg_msg is not None:
             pb_req.disagg.CopyFrom(disagg_msg)
+
+        if req_pe is not None or dp_pe is not None:
+            from .prompt_embeds_codec import (
+                encode_prompt_embeds,
+                prompt_embeds_identity_equal,
+                validate_native_prompt_embeds,
+            )
+
+            validated_dp_pe = (
+                validate_native_prompt_embeds(
+                    dp_pe, require_identity_only=True, prompt_len=full_prompt_len
+                )
+                if dp_pe is not None
+                else None
+            )
+            validated_req_pe = (
+                validate_native_prompt_embeds(req_pe, prompt_len=full_prompt_len)
+                if req_pe is not None
+                else None
+            )
+            if (
+                validated_req_pe is not None
+                and validated_dp_pe is not None
+                and not prompt_embeds_identity_equal(validated_req_pe, validated_dp_pe)
+            ):
+                raise ValueError(
+                    "Request.prompt_embeds and disaggregated_params.prompt_embeds identities "
+                    "do not match"
+                )
+            if handoff_pe is not None:
+                if validated_dp_pe is not None and not prompt_embeds_identity_equal(
+                    validated_dp_pe, handoff_pe
+                ):
+                    raise ValueError(
+                        "disaggregated_params.prompt_embeds does not match SignedHandoff"
+                    )
+                if validated_req_pe is not None and not prompt_embeds_identity_equal(
+                    validated_req_pe, handoff_pe
+                ):
+                    raise ValueError("Request.prompt_embeds does not match SignedHandoff")
+            is_gen_first = (
+                disagg_msg is not None
+                and disagg_msg.schedule_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+            )
+            wire_pe = None
+            if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+                if isinstance(signed_ho, pb.disagg_pb2.SignedHandoff):
+                    if handoff_pe is None:
+                        wire_pe = (
+                            validated_req_pe if validated_req_pe is not None else validated_dp_pe
+                        )
+                elif is_gen_first:
+                    wire_pe = validated_req_pe if validated_req_pe is not None else validated_dp_pe
+                elif validated_dp_pe is None:
+                    wire_pe = validated_req_pe
+                # Context-first with dp_pe and no pre-existing SignedHandoff already carries
+                # the identity in KvHandoff.prompt_embeds (field 23).
+            else:
+                wire_pe = validated_req_pe
+            if wire_pe is not None:
+                pb_req.prompt_embeds.CopyFrom(
+                    encode_prompt_embeds(
+                        wire_pe,
+                        phase=phase,
+                        prompt_len=full_prompt_len,
+                        encode_tensor=lambda t: encode_tensor_ref(
+                            t,
+                            delivery_pref=delivery_pref,
+                            max_inline_bytes=max_inline_bytes,
+                            blob_store=blob_store,
+                            session_id=session_id,
+                            handle=handle,
+                        ),
+                    )
+                )
 
         q_age = getattr(req, "queue_age_us", None)
         if q_age is None:
@@ -2750,9 +2839,6 @@ def decode_request_proto(
     """Decode one request_pb2.Request into a DecodedRequest."""
     from . import disagg_codec
 
-    if not req.HasField("handle"):
-        raise ValueError("Request missing required handle")
-
     decoded_handles: dict[int, tuple[pb.common_pb2.ExternalTensorHandle, dict]] = {}
 
     def decode_handle(value: pb.common_pb2.ExternalTensorHandle) -> dict:
@@ -2766,121 +2852,171 @@ def decode_request_proto(
             raise ValueError("Conflicting descriptors for the same request export index")
         return descriptor
 
-    disagg = disagg_codec.decode_request_disagg(
-        req, prefer_torch=prefer_torch, decode_handle=decode_handle
-    )
-    sampling = _decode_sampling_params(req.sampling)
-    stop = _decode_stop_params(req.stop)
-    output = _decode_output_options(req.output)
-    guided = _decode_guided(req.guided) if req.HasField("guided") else None
-    lora = None
-    if req.HasField("lora"):
-        lora = {
-            "adapter_id": int(req.lora.adapter_id),
-            "name": req.lora.name,
-            "path": req.lora.path if req.lora.HasField("path") else None,
-            "format": _PROTO_TO_LORA_FORMAT_STR.get(req.lora.format, "hf"),
-        }
-    sched = None
-    if req.HasField("sched"):
-        s = req.sched
-        sched = {
-            "priority": float(s.priority) if s.HasField("priority") else None,
-            "attention_dp_rank": (
-                int(s.attention_dp_rank) if s.HasField("attention_dp_rank") else None
-            ),
-            "attention_dp_relax": (
-                bool(s.attention_dp_relax) if s.HasField("attention_dp_relax") else None
-            ),
-            "agent_hierarchy": [(n.agent_type, int(n.node_id)) for n in s.agent_hierarchy],
-            "subagent_affinity_id": (
-                s.subagent_affinity_id if s.HasField("subagent_affinity_id") else None
-            ),
-            "conversation_id": s.conversation_id if s.HasField("conversation_id") else None,
-        }
-    trace = None
-    if req.HasField("trace"):
-        trace = {
-            "traceparent": req.trace.traceparent,
-            "tracestate": req.trace.tracestate,
-        }
-    kv = None
-    if req.HasField("kv"):
-        kv = {
-            "cache_salt": req.kv.cache_salt if req.kv.HasField("cache_salt") else None,
-            "retention": None,
-            "hints": None,
-        }
-        if req.kv.HasField("retention"):
-            r = req.kv.retention
-            kv["retention"] = {
-                "ranges": [
-                    {
-                        "token_start": int(tr.token_start),
-                        "token_end": int(tr.token_end) if tr.HasField("token_end") else None,
-                        "priority": int(tr.priority),
-                        "duration_ms": (
-                            int(tr.duration_ms) if tr.HasField("duration_ms") else None
-                        ),
-                    }
-                    for tr in r.ranges
-                ],
-                "decode_priority": int(r.decode_priority),
-                "decode_duration_ms": (
-                    int(r.decode_duration_ms) if r.HasField("decode_duration_ms") else None
-                ),
-                "transfer_mode": int(r.transfer_mode),
-                "directory": r.directory if r.HasField("directory") else None,
-            }
-        if req.kv.HasField("hints"):
-            h = req.kv.hints
-
-            def _decode_json_object(raw: bytes, field_name: str) -> dict[str, object]:
-                parsed = json.loads(raw.decode("utf-8"))
-                if not isinstance(parsed, dict):
-                    raise ValueError(
-                        f"kv.hints.{field_name} must decode to a JSON object, got "
-                        f"{type(parsed).__name__}"
-                    )
-                return parsed
-
-            kv["hints"] = {
-                "protocol_version": h.protocol_version,
-                "message_id": h.message_id,
-                "extra_fields": (
-                    _decode_json_object(h.extra_fields, "extra_fields")
-                    if h.HasField("extra_fields")
-                    else None
-                ),
-                "actions": [
-                    {
-                        "action_id": a.action_id,
-                        "action_type": a.action_type,
-                        "action_version": a.action_version,
-                        "payload": _decode_json_object(a.payload, "actions[].payload")
-                        if a.payload
-                        else {},
-                        "extra_fields": (
-                            _decode_json_object(a.extra_fields, "actions[].extra_fields")
-                            if a.HasField("extra_fields")
-                            else None
-                        ),
-                    }
-                    for a in h.actions
-                ],
-            }
-    mm = (
-        _decode_multimodal(
-            req.mm,
-            blob_store=blob_store,
-            session_id=session_id,
-            unlink_shm=unlink_shm,
-            prefer_torch=prefer_torch,
-            decode_handle=decode_handle,
+    try:
+        if not req.HasField("handle"):
+            raise ValueError("Request missing required handle")
+        disagg = disagg_codec.decode_request_disagg(
+            req, prefer_torch=prefer_torch, decode_handle=decode_handle
         )
-        if req.HasField("mm")
-        else None
-    )
+        sampling = _decode_sampling_params(req.sampling)
+        stop = _decode_stop_params(req.stop)
+        output = _decode_output_options(req.output)
+        guided = _decode_guided(req.guided) if req.HasField("guided") else None
+        lora = None
+        if req.HasField("lora"):
+            lora = {
+                "adapter_id": int(req.lora.adapter_id),
+                "name": req.lora.name,
+                "path": req.lora.path if req.lora.HasField("path") else None,
+                "format": _PROTO_TO_LORA_FORMAT_STR.get(req.lora.format, "hf"),
+            }
+        sched = None
+        if req.HasField("sched"):
+            s = req.sched
+            sched = {
+                "priority": float(s.priority) if s.HasField("priority") else None,
+                "attention_dp_rank": (
+                    int(s.attention_dp_rank) if s.HasField("attention_dp_rank") else None
+                ),
+                "attention_dp_relax": (
+                    bool(s.attention_dp_relax) if s.HasField("attention_dp_relax") else None
+                ),
+                "agent_hierarchy": [(n.agent_type, int(n.node_id)) for n in s.agent_hierarchy],
+                "subagent_affinity_id": (
+                    s.subagent_affinity_id if s.HasField("subagent_affinity_id") else None
+                ),
+                "conversation_id": s.conversation_id if s.HasField("conversation_id") else None,
+            }
+        trace = None
+        if req.HasField("trace"):
+            trace = {
+                "traceparent": req.trace.traceparent,
+                "tracestate": req.trace.tracestate,
+            }
+        kv = None
+        if req.HasField("kv"):
+            kv = {
+                "cache_salt": req.kv.cache_salt if req.kv.HasField("cache_salt") else None,
+                "retention": None,
+                "hints": None,
+            }
+            if req.kv.HasField("retention"):
+                r = req.kv.retention
+                kv["retention"] = {
+                    "ranges": [
+                        {
+                            "token_start": int(tr.token_start),
+                            "token_end": int(tr.token_end) if tr.HasField("token_end") else None,
+                            "priority": int(tr.priority),
+                            "duration_ms": (
+                                int(tr.duration_ms) if tr.HasField("duration_ms") else None
+                            ),
+                        }
+                        for tr in r.ranges
+                    ],
+                    "decode_priority": int(r.decode_priority),
+                    "decode_duration_ms": (
+                        int(r.decode_duration_ms) if r.HasField("decode_duration_ms") else None
+                    ),
+                    "transfer_mode": int(r.transfer_mode),
+                    "directory": r.directory if r.HasField("directory") else None,
+                }
+            if req.kv.HasField("hints"):
+                h = req.kv.hints
+
+                def _decode_json_object(raw: bytes, field_name: str) -> dict[str, object]:
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise ValueError(
+                            f"kv.hints.{field_name} must decode to a JSON object, got "
+                            f"{type(parsed).__name__}"
+                        )
+                    return parsed
+
+                kv["hints"] = {
+                    "protocol_version": h.protocol_version,
+                    "message_id": h.message_id,
+                    "extra_fields": (
+                        _decode_json_object(h.extra_fields, "extra_fields")
+                        if h.HasField("extra_fields")
+                        else None
+                    ),
+                    "actions": [
+                        {
+                            "action_id": a.action_id,
+                            "action_type": a.action_type,
+                            "action_version": a.action_version,
+                            "payload": _decode_json_object(a.payload, "actions[].payload")
+                            if a.payload
+                            else {},
+                            "extra_fields": (
+                                _decode_json_object(a.extra_fields, "actions[].extra_fields")
+                                if a.HasField("extra_fields")
+                                else None
+                            ),
+                        }
+                        for a in h.actions
+                    ],
+                }
+        mm = (
+            _decode_multimodal(
+                req.mm,
+                blob_store=blob_store,
+                session_id=session_id,
+                unlink_shm=unlink_shm,
+                prefer_torch=prefer_torch,
+                decode_handle=decode_handle,
+            )
+            if req.HasField("mm")
+            else None
+        )
+
+        handoff_pe = disagg.get("prompt_embeds") if disagg is not None else None
+        has_req_pe = req.HasField("prompt_embeds")
+        omitted = req.disagg.prompt_tail_omitted_tokens
+        if omitted and (has_req_pe or handoff_pe is not None):
+            raise ValueError("Prompt-tail omission is not supported with prompt_embeds")
+        full_prompt_len = len(req.prompt_tokens) + omitted
+        prompt_embeds = None
+        if has_req_pe:
+            from .prompt_embeds_codec import decode_prompt_embeds
+
+            def _decode_pe_tensor(ref: pb.common_pb2.TensorRef) -> object:
+                return decode_tensor_ref(
+                    ref,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                    unlink_shm=unlink_shm,
+                    prefer_torch=True,
+                )
+
+            prompt_embeds = decode_prompt_embeds(
+                req.prompt_embeds,
+                phase=int(req.phase),
+                prompt_len=full_prompt_len,
+                decode_tensor=_decode_pe_tensor,
+            )
+        if handoff_pe is not None:
+            if int(handoff_pe.positions[-1]) >= full_prompt_len:
+                raise ValueError(
+                    f"KvHandoff.prompt_embeds position {int(handoff_pe.positions[-1])} "
+                    f"out of bounds for prompt length {full_prompt_len}"
+                )
+            if prompt_embeds is not None:
+                from .prompt_embeds_codec import prompt_embeds_identity_equal
+
+                if not prompt_embeds_identity_equal(prompt_embeds, handoff_pe):
+                    raise ValueError(
+                        "Request.prompt_embeds and KvHandoff.prompt_embeds identities do not match"
+                    )
+                if prompt_embeds.embeds is None:
+                    prompt_embeds = handoff_pe
+            else:
+                prompt_embeds = handoff_pe
+    except Exception:
+        if unlink_shm:
+            unlink_untracked_shm(shm_locations_in(req))
+        raise
 
     return DecodedRequest(
         handle=int(req.handle),
@@ -2902,7 +3038,8 @@ def decode_request_proto(
         disagg=disagg,
         arrival_time_ns=int(req.arrival_time_ns) if req.HasField("arrival_time_ns") else None,
         raw_proto=req,
-        prompt_tail_omitted_tokens=req.disagg.prompt_tail_omitted_tokens,
+        prompt_tail_omitted_tokens=omitted,
+        prompt_embeds=prompt_embeds,
     )
 
 
@@ -4105,6 +4242,7 @@ def _build_frame_rows(
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
     effective_max_tokens_by_client: Optional[Mapping[int, int | tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
+    prompt_embeds_by_client: Optional[Mapping[int, object]] = None,
 ) -> list[wc.FrameRow]:
     from tensorrt_llm.executor.utils import ErrorResponse, RequestRejectedError
 
@@ -4621,7 +4759,16 @@ def _build_frame_rows(
                             "that cannot be aligned across all beams"
                         )
                 _ensure_extra().handoff.CopyFrom(
-                    disagg_codec.encode_result_handoff(res, handle, handoff_lps)
+                    disagg_codec.encode_result_handoff(
+                        res,
+                        handle,
+                        handoff_lps,
+                        prompt_embeds=(
+                            prompt_embeds_by_client.get(handle)
+                            if prompt_embeds_by_client is not None
+                            else None
+                        ),
+                    )
                 )
 
             # FinalInfo on SEQ_FINAL
@@ -4872,6 +5019,7 @@ def encode_step_responses_bytes(
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
     effective_max_tokens_by_client: Optional[Mapping[int, int | tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
+    prompt_embeds_by_client: Optional[Mapping[int, object]] = None,
     backend: str | None = None,
 ) -> bytes:
     """Encode step responses directly into serialized ServerMessage{frame} bytes.
@@ -4887,6 +5035,7 @@ def encode_step_responses_bytes(
         and not lora_set_changed
         and not beam_cids
         and not effective_max_tokens_by_client
+        and not prompt_embeds_by_client
     ):
         native = _native.resolve(backend)
         encode_step_fast = getattr(native, "encode_step_fast", None) if native is not None else None
@@ -4939,6 +5088,7 @@ def encode_step_responses_bytes(
             prompt_len_by_client=prompt_len_by_client,
             effective_max_tokens_by_client=effective_max_tokens_by_client,
             prior_token_counts=prior_token_counts,
+            prompt_embeds_by_client=prompt_embeds_by_client,
         )
         out = wc.encode_frame_bytes(
             frame_rows,
@@ -4993,6 +5143,7 @@ def encode_step_responses(
     streaming_cids: Optional[Collection[int]] = None,
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
+    prompt_embeds_by_client: Optional[Mapping[int, object]] = None,
 ) -> pb.session_pb2.ServerMessage:
     """Encode step responses (LlmResponse / ZmqStepResponse / dict) into ServerMessage(frame=...).
 
@@ -5022,6 +5173,7 @@ def encode_step_responses(
             streaming_cids=streaming_cids,
             prompt_len_by_client=prompt_len_by_client,
             prior_token_counts=prior_token_counts,
+            prompt_embeds_by_client=prompt_embeds_by_client,
         )
         frame = wc.encode_frame(
             frame_rows,

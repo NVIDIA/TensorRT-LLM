@@ -874,6 +874,35 @@ def proxy_send_request(
                         f"Request {request.id} uses Whisper token suppression fields that require protocol v1.4 "
                         f"(engine supports v1.{peer_protocol_minor})"
                     )
+                uses_prompt_embeds = (
+                    wire_request.HasField("prompt_embeds")
+                    or getattr(request, "prompt_embeds", None) is not None
+                    or getattr(
+                        getattr(request, "disaggregated_params", None),
+                        "prompt_embeds",
+                        None,
+                    )
+                    is not None
+                )
+                if (
+                    not uses_prompt_embeds
+                    and wire_request.HasField("disagg")
+                    and wire_request.disagg.HasField("handoff")
+                ):
+                    from ...executor.zmq_wire.disagg_codec import signed_handoff_has_prompt_embeds
+
+                    uses_prompt_embeds = signed_handoff_has_prompt_embeds(
+                        wire_request.disagg.handoff
+                    )
+                if (
+                    peer_protocol_minor is not None
+                    and peer_protocol_minor < 5
+                    and uses_prompt_embeds
+                ):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses prompt_embeds which requires protocol v1.5 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
                 wire_request.accepts_external_tensor_results = not legacy_multimodal
                 if pre_send_check is not None:
                     pre_send_check()

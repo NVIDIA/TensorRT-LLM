@@ -183,7 +183,7 @@ def test_control_round_trip(
     assert isinstance(info, control_pb2.GetInfoResponse)
     stats_after = get_global_wire_stats()
     assert stats_after["control_frames_sent"] >= 2 and stats_after["control_frames_recv"] >= 2
-    assert (info.server.version.major, info.server.version.minor) == (1, 4)
+    assert (info.server.version.major, info.server.version.minor) == (1, 5)
     assert info.server.host_build == info.capabilities.model.engine_build
     assert info.server.host_build
     assert info.capabilities.model.vocab_size == 256
@@ -1302,7 +1302,7 @@ def test_proxy_control_and_admin(
     proxy = _proxy("strict", key)
     proxy._connect_control(addr, key)
     try:
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 4
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 5
         assert proxy._engine_max_seq_len == worker.max_seq_len
         assert proxy.get_kv_cache_capacity() == worker.get_kv_cache_capacity()
         load = proxy.get_kv_cache_load()
@@ -2449,7 +2449,7 @@ def test_attached_frontend_installs_pool_and_control(
     try:
         assert proxy._frontend_postproc_pool is not None
         assert proxy.num_postprocess_workers == 2
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 4
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 5
         with ThreadPoolExecutor(max_workers=2) as calls:
             capacity = calls.submit(proxy.get_kv_cache_capacity)
             state = calls.submit(proxy.get_data_transceiver_state)
@@ -3404,3 +3404,1221 @@ def test_control_get_load_reports_single_worker_active_requests() -> None:
     assert load.queued_requests == 0
     assert load.per_dp_rank[0].running_requests == 1
     assert load.kv_blocks_used == 4 and load.kv_blocks_total == 16
+
+
+@pytest.mark.parametrize("mode", ["auto", "strict"])
+def test_proxy_handshake_guards_v15_prompt_embeds_and_pagination(mode: str) -> None:
+    """Peer minor < 5 rejects prompt_embeds and uses unpaginated GET_ITERATION_STATS."""
+    import torch
+
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        get_global_wire_stats,
+        reset_global_wire_stats,
+    )
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
+
+    class _CaptureQueue:
+        def __init__(self, key: bytes) -> None:
+            self.hmac_key = key
+            self.items: list[bytes] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            self.items.append(raw)
+
+    key = os.urandom(32)
+    q = _CaptureQueue(key)
+    token_ids, embeds = build_prompt_embeds(None, torch.ones(2, 4))
+    req = GenerationRequest(token_ids, SamplingParams(max_tokens=4), prompt_embeds=embeds).set_id(1)
+    dp_req = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=4),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[1],
+            ctx_request_id=1,
+            opaque_state=b"op",
+            prompt_embeds=embeds.identity_only(),
+        ),
+    ).set_id(2)
+
+    reset_global_wire_stats()
+    for r in (req, dp_req):
+        if mode == "strict":
+            with pytest.raises(StrictProtoWireError, match=r"v1\.5"):
+                proxy_send_request(q, r, mode=mode, peer_protocol_minor=4)
+        else:
+            assert proxy_send_request(q, r, mode=mode, peer_protocol_minor=4) is False
+            assert q.items == []
+    if mode == "auto":
+        assert get_global_wire_stats()["pickle_fallbacks"] == 2
+
+    # Plain request still succeeds against a v1.4 peer.
+    plain = GenerationRequest([1, 2], SamplingParams(max_tokens=4)).set_id(3)
+    assert proxy_send_request(q, plain, mode=mode, peer_protocol_minor=4) is True
+    assert len(q.items) == 1 and isinstance(q.items[0], bytes)
+
+    # Legacy v1.4 peer does not send max_count on GET_ITERATION_STATS.
+    seen_reqs: list[control_pb2.GetIterationStatsRequest] = []
+
+    class _StubControlClient:
+        def call(self, method: ControlMethod, req_msg: object, timeout: float = 1.0) -> object:
+            assert method == ControlMethod.GET_ITERATION_STATS
+            assert isinstance(req_msg, control_pb2.GetIterationStatsRequest)
+            seen_reqs.append(req_msg)
+            return control_pb2.GetIterationStatsResponse(stats=[stats_pb2.IterationStats(iter=7)])
+
+        def close(self) -> None:
+            pass
+
+    proxy = _proxy(mode, key)
+    proxy._proto_control_client = _StubControlClient()
+    proxy.peer_protocol_minor = 4
+    rows = proxy.get_stats(timeout=1.0)
+    assert [r["iter"] for r in rows] == [7]
+    assert len(seen_reqs) == 1
+    assert seen_reqs[0].consume is True and seen_reqs[0].max_count == 0
+
+
+def test_control_stats_lazy_conversion_history_and_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lazy _StatsEntry converts only requested rows while preserving history, tail, ADP, and since_iter."""
+    from tensorrt_llm.executor.zmq_wire import control as control_mod
+
+    # 1. Lazy conversion complexity: 10,000 rows, first page max_count=512 converts only 512 rows.
+    convert_calls = 0
+    orig_convert = control_mod.iteration_stats_from_native
+
+    def _counting_convert(row: dict) -> stats_pb2.IterationStats:
+        nonlocal convert_calls
+        convert_calls += 1
+        return orig_convert(row)
+
+    monkeypatch.setattr(control_mod, "iteration_stats_from_native", _counting_convert)
+
+    worker = _Worker()
+    worker.llm_args.iter_stats_max_iterations = 1000
+    worker.engine.max_stats_len = -1
+    worker.stats = [{"iter": i} for i in range(10_000)]
+    server = ZmqControlServer(worker, get_unique_ipc_addr(), os.urandom(32))
+
+    first = server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=512)
+    )
+    assert len(first.stats) == 512
+    assert convert_calls == 512
+    assert first.HasField("remaining_count") and first.remaining_count == 9488
+
+    # 2. History ahead of consumption + shared materialization.
+    convert_calls = 0
+    worker2 = _Worker()
+    worker2.llm_args.iter_stats_max_iterations = 3
+    worker2.engine.max_stats_len = -1
+    worker2.stats = [{"iter": i} for i in range(10)]
+    server2 = ZmqControlServer(worker2, get_unique_ipc_addr(), os.urandom(32))
+
+    page1 = server2._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=2)
+    )
+    assert [s.iter for s in page1.stats] == [0, 1]
+    assert page1.remaining_count == 8
+    assert convert_calls == 2
+
+    # History peek sees latest 3 rows [7, 8, 9] immediately even before consuming [2..9].
+    peek_resp = server2._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [s.iter for s in peek_resp.stats] == [7, 8, 9]
+    assert convert_calls == 5  # +3 for [7, 8, 9]
+
+    # Consuming remaining 8 rows only converts [2..6] (5 rows); [7, 8, 9] reuse materialized protos!
+    rest = server2._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=8)
+    )
+    assert [s.iter for s in rest.stats] == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert rest.remaining_count == 0
+    assert convert_calls == 10
+
+    # 3. Partial tail protection across history-only polls & new native batches, plus ADP siblings.
+    worker3 = _Worker()
+    worker3.llm_args.iter_stats_max_iterations = 4
+    worker3.engine.max_stats_len = 2
+    worker3.stats = [
+        {"iter": 1, "attentionDpRank": 0},
+        {"iter": 1, "attentionDpRank": 1},
+        {"iter": 2, "attentionDpRank": 0},
+        {"iter": 2, "attentionDpRank": 1},
+        {"iter": 3, "attentionDpRank": 0},
+    ]
+    server3 = ZmqControlServer(worker3, get_unique_ipc_addr(), os.urandom(32))
+    p1 = server3._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=2)
+    )
+    assert [(s.iter, s.rank) for s in p1.stats] == [(1, 0), (1, 1)]
+    assert p1.remaining_count == 3
+
+    # Inject new rows and perform history-only poll; pinned tail must NOT be evicted.
+    worker3.stats = [{"iter": i, "attentionDpRank": 0} for i in range(4, 12)]
+    hist = server3._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [s.iter for s in hist.stats] == [8, 9, 10, 11]
+
+    p2 = server3._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=2)
+    )
+    assert [(s.iter, s.rank) for s in p2.stats] == [(2, 0), (2, 1)]
+    assert p2.remaining_count == 1
+    p3 = server3._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=1)
+    )
+    assert [(s.iter, s.rank) for s in p3.stats] == [(3, 0)]
+    assert p3.remaining_count == 0
+
+    # 4. since_iter skips large ineligible prefix without materializing it, preserves ADP siblings,
+    #    and fetches again when buffered eligible < max_count.
+    convert_calls = 0
+    worker4 = _Worker()
+    worker4.llm_args.iter_stats_max_iterations = 100
+    worker4.engine.max_stats_len = -1
+    worker4.stats = [{"iter": i, "attentionDpRank": 0} for i in range(50)] + [
+        {"iter": 50, "attentionDpRank": 0},
+        {"iter": 50, "attentionDpRank": 1},
+    ]
+    server4 = ZmqControlServer(worker4, get_unique_ipc_addr(), os.urandom(32))
+    r_since = server4._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, since_iter=49, max_count=1)
+    )
+    assert [(s.iter, s.rank) for s in r_since.stats] == [(50, 0)]
+    assert not r_since.HasField("remaining_count")
+    assert convert_calls == 1
+
+    # Add a new row; next request asks max_count=2 while only 1 eligible is buffered -> fetches!
+    worker4.stats = [{"iter": 51, "attentionDpRank": 0}]
+    r_since2 = server4._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, since_iter=49, max_count=2)
+    )
+    assert [(s.iter, s.rank) for s in r_since2.stats] == [(50, 1), (51, 0)]
+
+
+def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proxy paginates a finite snapshot without looping on continuous producers and honors timeouts."""
+    import time
+
+    key = os.urandom(32)
+
+    # 1. Continuous producer: worker appends fresh rows on every drain; proxy stops at initial snapshot.
+    worker = _Worker()
+    worker.llm_args.iter_stats_max_iterations = 100
+    worker.engine.max_stats_len = -1
+    next_iter = 0
+
+    def _producing_fetch() -> list[dict]:
+        nonlocal next_iter
+        if next_iter == 0:
+            batch = [{"iter": i} for i in range(1200)]
+            next_iter = 1200
+            return batch
+        batch = [{"iter": next_iter}]
+        next_iter += 1
+        return batch
+
+    worker.fetch_stats = _producing_fetch
+    addr = get_unique_ipc_addr()
+    server = ZmqControlServer(worker, addr, key)
+    server.start()
+    proxy = _proxy("strict", key)
+    try:
+        proxy._connect_control(addr, key)
+        rows = proxy.get_stats(timeout=2.0)
+        assert [r["iter"] for r in rows] == list(range(1200))
+        # Exact 3 pages (512 + 512 + 176): no extra drain happened for the final partial page!
+        assert next_iter == 1200
+
+        # Next call fetches the next batch cleanly.
+        rows2 = proxy.get_stats(timeout=0)
+        assert [r["iter"] for r in rows2] == [1200]
+        rows3 = proxy.get_stats(timeout=None)
+        assert [r["iter"] for r in rows3] == [1201]
+    finally:
+        proxy.shutdown()
+        server.close()
+
+    # 2. Empty queue respects timeout=0 / timeout=None (1 poll) and raises TimeoutError on hung page.
+    calls: list[tuple[int, float]] = []
+
+    class _TimeoutStubClient:
+        def __init__(self, fail_on_call: int | None = None) -> None:
+            self._n = 0
+            self._fail_on_call = fail_on_call
+
+        def call(self, method: ControlMethod, req_msg: object, timeout: float = 1.0) -> object:
+            self._n += 1
+            calls.append((req_msg.max_count, timeout))
+            if self._fail_on_call == self._n:
+                raise TimeoutError("Control RPC GET_ITERATION_STATS timed out")
+            if self._fail_on_call == 2 and self._n == 1:
+                return control_pb2.GetIterationStatsResponse(
+                    stats=[stats_pb2.IterationStats(iter=0)],
+                    remaining_count=10,
+                )
+            return control_pb2.GetIterationStatsResponse(stats=[], remaining_count=0)
+
+        def close(self) -> None:
+            pass
+
+    proxy2 = _proxy("strict", key)
+    proxy2.peer_protocol_minor = 5
+    proxy2._proto_control_client = _TimeoutStubClient()
+    assert proxy2.get_stats(timeout=0) == []
+    assert proxy2.get_stats(timeout=None) == []
+    assert len(calls) == 2
+
+    # Mid-drain failure on page 4 delivers pages 1-3 immediately (zero client row buffering)
+    # and replays only page 4's consume_token on the next call.
+    class _RecoveringPage4TimeoutStubClient:
+        def __init__(self) -> None:
+            self._n = 0
+            self.tokens: list[int] = []
+
+        def call(self, method: ControlMethod, req_msg: object, timeout: float = 1.0) -> object:
+            self._n += 1
+            self.tokens.append(int(req_msg.consume_token))
+            if self._n == 1:
+                return control_pb2.GetIterationStatsResponse(
+                    stats=[stats_pb2.IterationStats(iter=10), stats_pb2.IterationStats(iter=11)],
+                    remaining_count=6,
+                )
+            if self._n == 2:
+                return control_pb2.GetIterationStatsResponse(
+                    stats=[stats_pb2.IterationStats(iter=12), stats_pb2.IterationStats(iter=13)],
+                    remaining_count=4,
+                )
+            if self._n == 3:
+                return control_pb2.GetIterationStatsResponse(
+                    stats=[stats_pb2.IterationStats(iter=14), stats_pb2.IterationStats(iter=15)],
+                    remaining_count=2,
+                )
+            if self._n == 4:
+                raise TimeoutError("Control RPC GET_ITERATION_STATS timed out")
+            if self._n == 5:
+                return control_pb2.GetIterationStatsResponse(
+                    stats=[stats_pb2.IterationStats(iter=16), stats_pb2.IterationStats(iter=17)],
+                    remaining_count=0,
+                )
+            return control_pb2.GetIterationStatsResponse(stats=[], remaining_count=0)
+
+        def close(self) -> None:
+            pass
+
+    proxy2._ITERATION_STATS_PAGE_SIZE = 2
+    stub_p4 = _RecoveringPage4TimeoutStubClient()
+    proxy2._proto_control_client = stub_p4
+    first_chunk = proxy2.get_stats(timeout=2.0)
+    assert [r["iter"] for r in first_chunk] == [10, 11, 12, 13, 14, 15]
+    assert not hasattr(proxy2, "_pending_control_stats")
+    second_chunk = proxy2.get_stats(timeout=2.0)
+    assert [r["iter"] for r in second_chunk] == [16, 17]
+    assert stub_p4.tokens[3] == stub_p4.tokens[4]
+    proxy2._ITERATION_STATS_PAGE_SIZE = 512
+
+    # Unified timeout budget across lock acquisition + all pages:
+    # (a) Contended lock with timeout=0 returns [] immediately without blocking for holder.
+    holder_acquired = threading.Event()
+    release_holder = threading.Event()
+
+    def _hold_lock() -> None:
+        assert proxy2._control_stats_lock.acquire()
+        try:
+            holder_acquired.set()
+            release_holder.wait(timeout=2.0)
+        finally:
+            proxy2._control_stats_lock.release()
+
+    holder_t = threading.Thread(target=_hold_lock)
+    holder_t.start()
+    try:
+        assert holder_acquired.wait(timeout=5.0)
+        assert proxy2.get_stats(timeout=0) == []
+        # Holder still owns _control_stats_lock -> timeout=0 returned immediately without waiting.
+        assert not release_holder.is_set()
+        assert not proxy2._control_stats_lock.acquire(blocking=False)
+    finally:
+        release_holder.set()
+        holder_t.join(timeout=5.0)
+
+    # (b) Real ZMQ server + client: server consumes page 2 then holds reply past client timeout;
+    #     retry replays the exact same consume_token and recovers ALL rows with zero data loss.
+    slow_worker = _Worker()
+    slow_worker.llm_args.iter_stats_max_iterations = 100
+    slow_worker.stats = [{"iter": i} for i in (1, 2, 3, 4)]
+    slow_addr = get_unique_ipc_addr()
+    slow_server = ZmqControlServer(slow_worker, slow_addr, key)
+    orig_send = slow_server._send
+    delayed_once = {"done": False}
+    send_count = {"n": 0}
+    page2_intercepted = threading.Event()
+    release_page2 = threading.Event()
+
+    def _delayed_page2_send(socket: object, identity: bytes, reply: bytes) -> None:
+        send_count["n"] += 1
+        # Call 1 = GET_INFO, Call 2 = page 1 ([1, 2]), Call 3 = page 2 ([3, 4] already consumed!)
+        if send_count["n"] == 3 and not delayed_once["done"]:
+            delayed_once["done"] = True
+            page2_intercepted.set()
+            assert release_page2.wait(timeout=5.0)
+        orig_send(socket, identity, reply)
+
+    slow_server._send = _delayed_page2_send  # type: ignore[method-assign]
+    slow_server.start()
+    real_proxy = _proxy("strict", key)
+    real_proxy._ITERATION_STATS_PAGE_SIZE = 2
+    real_proxy._ITERATION_STATS_RPC_HEADROOM_S = 0.25
+    try:
+        real_proxy._connect_control(slow_addr, key)
+        # Page 1 ([1, 2]) is delivered immediately while page 2 ([3, 4]) times out after server pop.
+        delivered_p1 = real_proxy.get_stats(timeout=0.05)
+        assert [r["iter"] for r in delivered_p1] == [1, 2]
+        assert page2_intercepted.wait(timeout=5.0)
+        release_page2.set()
+        # Retry with sufficient budget replays page 2's consume_token -> [3, 4] intact!
+        real_proxy._ITERATION_STATS_RPC_HEADROOM_S = 1.0
+        recovered_real = real_proxy.get_stats(timeout=1.0)
+        assert [r["iter"] for r in recovered_real] == [3, 4]
+        assert real_proxy.get_stats(timeout=0.0) == []
+    finally:
+        release_page2.set()
+        if real_proxy._proto_control_client is not None:
+            real_proxy._proto_control_client.close()
+        if real_proxy._proto_admin_client is not None:
+            real_proxy._proto_admin_client.close()
+        slow_server.close()
+
+    # (c) Repeated consecutive failures after page 1 buffer ZERO rows and always replay page 2's token.
+    class _AlwaysFailPage2Client:
+        def __init__(self) -> None:
+            self._n = 0
+            self.tokens: list[int] = []
+
+        def call(self, method: ControlMethod, req_msg: object, timeout: float = 1.0) -> object:
+            self._n += 1
+            self.tokens.append(int(req_msg.consume_token))
+            if self._n == 1:
+                return control_pb2.GetIterationStatsResponse(
+                    stats=[stats_pb2.IterationStats(iter=1), stats_pb2.IterationStats(iter=2)],
+                    remaining_count=10,
+                )
+            raise TimeoutError("Control RPC GET_ITERATION_STATS timed out")
+
+        def close(self) -> None:
+            pass
+
+    proxy_bounded = _proxy("strict", key)
+    proxy_bounded.peer_protocol_minor = 5
+    proxy_bounded._ITERATION_STATS_PAGE_SIZE = 2
+    stub_fail = _AlwaysFailPage2Client()
+    proxy_bounded._proto_control_client = stub_fail
+    # First call delivers page 1 immediately and records only page 2's token.
+    assert [r["iter"] for r in proxy_bounded.get_stats(timeout=0.5)] == [1, 2]
+    for _ in range(10):
+        with pytest.raises(TimeoutError, match="timed out"):
+            proxy_bounded.get_stats(timeout=0.5)
+        assert not hasattr(proxy_bounded, "_pending_control_stats")
+    # Every retry re-sent the exact same in-flight page-2 consume_token.
+    assert len(set(stub_fail.tokens[1:])) == 1
+
+    # (c2) Server replay cache never silently evicts unacknowledged non-empty pages, ignores
+    #      empty responses, and rejects the 33rd concurrent unacknowledged client before popping.
+    cap_worker = _Worker()
+    cap_worker.llm_args.iter_stats_max_iterations = 200
+    cap_worker.stats = [{"iter": i} for i in range(40)]
+    cap_server = ZmqControlServer(cap_worker, get_unique_ipc_addr(), key)
+    resp_a = cap_server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=1),
+        client_id=b"client-a",
+    )
+    assert [s.iter for s in resp_a.stats] == [0, 1]
+    for idx in range(31):
+        r = cap_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=10 + idx),
+            client_id=f"other-{idx}".encode(),
+        )
+        assert len(r.stats) == 1
+    # 33rd distinct client is rejected BEFORE popping remaining stats [33..39].
+    with pytest.raises(RuntimeError, match="replay cache full"):
+        cap_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=999),
+            client_id=b"overflow-client",
+        )
+    # Client A's unacknowledged page is still replayable with zero data loss.
+    replayed_a = cap_server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=1),
+        client_id=b"client-a",
+    )
+    assert [s.iter for s in replayed_a.stats] == [0, 1]
+    # Once client-a advances past token=1 and drains empty, its slot is released; empty responses
+    # never consume cache slots.
+    cap_server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=100, consume_token=2),
+        client_id=b"client-a",
+    )
+    empty_a = cap_server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=10, consume_token=3),
+        client_id=b"client-a",
+    )
+    assert list(empty_a.stats) == []
+    assert b"client-a" not in cap_server._last_consume_by_client
+
+    # (c3) Departed clients release replay slots (both clean close() and abrupt TTL expiry) while
+    #      a live client's pending failed page still replays intact with zero data loss.
+    dep_worker = _Worker()
+    dep_worker.llm_args.iter_stats_max_iterations = 200
+    dep_worker.stats = [{"iter": i} for i in range(100)]
+    dep_addr = get_unique_ipc_addr()
+    dep_server = ZmqControlServer(dep_worker, dep_addr, key)
+    dep_orig_send = dep_server._send
+    dep_intercepted = threading.Event()
+    dep_release = threading.Event()
+    live_client = ZmqControlClient(dep_addr, key, timeout=1.0)
+    dep_send_n = {"n": 0}
+
+    def _dep_intercept_live_p2(socket: object, identity: bytes, reply: bytes) -> None:
+        dep_send_n["n"] += 1
+        # Call 1 = live client page 1 ([0, 1]), Call 2 = live client page 2 ([2, 3] held!).
+        if dep_send_n["n"] == 2:
+            dep_intercepted.set()
+            assert dep_release.wait(timeout=5.0)
+        dep_orig_send(socket, identity, reply)
+
+    dep_server._send = _dep_intercept_live_p2  # type: ignore[method-assign]
+    dep_server.start()
+    try:
+        r_live_p1 = live_client.call(
+            ControlMethod.GET_ITERATION_STATS,
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=101),
+            timeout=1.0,
+        )
+        assert [s.iter for s in r_live_p1.stats] == [0, 1]
+        # Live client's page 2 times out after the server pops [2, 3] into its replay cache.
+        with pytest.raises(TimeoutError):
+            live_client.call(
+                ControlMethod.GET_ITERATION_STATS,
+                control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=102),
+                timeout=0.25,
+            )
+        assert dep_intercepted.wait(timeout=5.0)
+        dep_release.set()
+
+        # 36 distinct short-lived clients each drain non-empty rows and depart cleanly via close().
+        for idx in range(36):
+            short_client = ZmqControlClient(dep_addr, key, timeout=1.0)
+            try:
+                r_short = short_client.call(
+                    ControlMethod.GET_ITERATION_STATS,
+                    control_pb2.GetIterationStatsRequest(
+                        consume=True, max_count=1, consume_token=200 + idx
+                    ),
+                    timeout=1.0,
+                )
+                assert len(r_short.stats) == 1
+            finally:
+                short_client.close()
+
+        # Only the live client's pending slot remains; departed clients did not block capacity.
+        wait_deadline = time.monotonic() + 2.0
+        while len(dep_server._last_consume_by_client) != 1 and time.monotonic() < wait_deadline:
+            time.sleep(0.01)
+        assert len(dep_server._last_consume_by_client) == 1
+        # Live client retries its failed page 2 token and recovers [2, 3] with zero data loss!
+        replayed_live = live_client.call(
+            ControlMethod.GET_ITERATION_STATS,
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=102),
+            timeout=1.0,
+        )
+        assert [s.iter for s in replayed_live.stats] == [2, 3]
+    finally:
+        dep_release.set()
+        live_client.close()
+        dep_server.close()
+
+    # Abruptly crashed clients (no close()) expire past replay_cache_ttl_s only under capacity
+    # pressure: idle live clients still replay past TTL when un-evicted, read-only consume=False
+    # queries (even with consume_token set) preserve history & replay slots, and any token actually
+    # evicted under TTL capacity pressure raises RequestError rather than silently popping new rows.
+    import tensorrt_llm.executor.zmq_wire.control as control_module
+
+    ttl_clock = [1000.0]
+    with monkeypatch.context() as mp:
+        mp.setattr(control_module.time, "monotonic", lambda: ttl_clock[0])
+        ttl_worker = _Worker()
+        ttl_worker.llm_args.iter_stats_max_iterations = 200
+        ttl_worker.stats = [{"iter": i} for i in range(60)]
+        ttl_server = ZmqControlServer(
+            ttl_worker, get_unique_ipc_addr(), key, replay_cache_ttl_s=30.0
+        )
+        live_resp = ttl_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=77),
+            client_id=b"live-client",
+        )
+        assert [s.iter for s in live_resp.stats] == [0, 1]
+        # Read-only history queries (with or without consume_token) never clear pending replay
+        # and still return history rows.
+        for ro_req in (
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=2, consume_token=77),
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=2, consume_token=0),
+        ):
+            ro_resp = ttl_server._get_iteration_stats(ro_req, client_id=b"live-client")
+            assert [s.iter for s in ro_resp.stats] == [0, 1]
+        # Silent idle live client past TTL still replays intact when cache is not full.
+        ttl_clock[0] = 1100.0
+        idle_replay = ttl_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=77),
+            client_id=b"live-client",
+        )
+        assert [s.iter for s in idle_replay.stats] == [0, 1]
+
+        # Fill remaining 31 slots with crashed clients at t=1100s.
+        for idx in range(31):
+            ttl_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(
+                    consume=True, max_count=1, consume_token=500 + idx
+                ),
+                client_id=f"crashed-{idx}".encode(),
+            )
+        # Live client refreshes liveness via another control RPC at t=1120s; crashed clients go silent.
+        ttl_clock[0] = 1120.0
+        ttl_server._dispatch(
+            ControlMethod.HEALTH, control_pb2.HealthRequest(), client_id=b"live-client"
+        )
+        # At t=1135s, crashed clients (age 35s >= 30s) expire under capacity pressure while
+        # live-client (age 15s < 30s) stays intact!
+        ttl_clock[0] = 1135.0
+        new_resp = ttl_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=900),
+            client_id=b"fresh-client",
+        )
+        assert [s.iter for s in new_resp.stats] == [33]
+        assert b"live-client" in ttl_server._last_consume_by_client
+        live_replay = ttl_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=77),
+            client_id=b"live-client",
+        )
+        assert [s.iter for s in live_replay.stats] == [0, 1]
+        # An evicted crashed client waking up and retrying its expired token fails loudly with
+        # RequestError WITHOUT consuming row [34]!
+        with pytest.raises(RequestError, match="replay token expired"):
+            ttl_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=500),
+                client_id=b"crashed-0",
+            )
+        next_fresh = ttl_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=901),
+            client_id=b"fresh-client-2",
+        )
+        assert [s.iter for s in next_fresh.stats] == [34]
+
+        # Tombstone capacity regression: tombstones are strictly bounded and NEVER silently dropped.
+        # Once _MAX_EXPIRED_TOMBSTONES is reached, pruning stops (fail-closed) rather than dropping
+        # tombstones and risking silent data loss on a later retry from any client.
+        overflow_worker = _Worker()
+        overflow_worker.llm_args.iter_stats_max_iterations = 1200
+        overflow_worker.stats = [{"iter": i} for i in range(1100)]
+        overflow_server = ZmqControlServer(
+            overflow_worker, get_unique_ipc_addr(), key, replay_cache_ttl_s=30.0
+        )
+        ttl_clock[0] = 2000.0
+        max_tombstones = overflow_server._MAX_EXPIRED_TOMBSTONES
+        max_active = overflow_server._MAX_REPLAY_CLIENTS
+        r_first = overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=1),
+            client_id=b"overflow-0",
+        )
+        assert [s.iter for s in r_first.stats] == [0]
+        for idx in range(1, max_tombstones + max_active):
+            if idx % max_active == 0:
+                ttl_clock[0] += 35.0
+            overflow_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(
+                    consume=True, max_count=1, consume_token=idx + 1
+                ),
+                client_id=f"overflow-{idx}".encode(),
+            )
+        assert len(overflow_server._expired_consume_tokens) == max_tombstones
+        assert b"overflow-0" in overflow_server._expired_consume_tokens
+        # Further unclosed crashed clients fail closed instead of dropping tombstones.
+        ttl_clock[0] += 35.0
+        with pytest.raises(RuntimeError, match="replay cache full"):
+            overflow_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=9999),
+                client_id=b"overflow-extra",
+            )
+        # Earliest evicted client retrying its exact token STILL raises RequestError without
+        # popping row [max_tombstones + max_active]!
+        with pytest.raises(RequestError, match="replay token expired"):
+            overflow_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=1),
+                client_id=b"overflow-0",
+            )
+        # Next unread row was NOT silently consumed by either the full-cache failure or the retry.
+        r_untokenized = overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1),
+            client_id=b"untokenized-reader",
+        )
+        assert [s.iter for s in r_untokenized.stats] == [max_tombstones + max_active]
+
+    # Backward compatibility: client close() against an older server that replies
+    # ERROR_CODE_UNSUPPORTED with matching method & call_id exits immediately without raising.
+    old_worker = _Worker()
+    old_worker.llm_args.iter_stats_max_iterations = 100
+    old_worker.stats = [{"iter": 1}]
+    old_addr = get_unique_ipc_addr()
+    old_server = ZmqControlServer(old_worker, old_addr, key)
+    orig_reply = old_server._reply
+    legacy_unsupported_methods: list[int] = []
+
+    def _legacy_reply(
+        method: int, call_id: int, payload: bytes, *, client_id: bytes = b""
+    ) -> bytes:
+        if method == control_module._METHOD_RELEASE_STATS_REPLAY:
+            legacy_unsupported_methods.append(method)
+            body = control_module._error(
+                common_pb2.ERROR_CODE_UNSUPPORTED,
+                f"Unknown ControlService method {method}",
+                field="control",
+            )
+            return control_module.pack_raw_frame(
+                control_module.ChannelTag.CONTROL_MESSAGE,
+                method,
+                control_module._CALL_ID.pack(call_id) + body,
+                key,
+            )
+        return orig_reply(method, call_id, payload, client_id=client_id)
+
+    old_server._reply = _legacy_reply  # type: ignore[method-assign]
+    old_server.start()
+    legacy_client = ZmqControlClient(old_addr, key, timeout=1.0)
+    try:
+        r_old = legacy_client.call(
+            ControlMethod.GET_ITERATION_STATS,
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=1),
+            timeout=1.0,
+        )
+        assert [s.iter for s in r_old.stats] == [1]
+    finally:
+        close_t0 = time.monotonic()
+        legacy_client.close()
+        close_elapsed = time.monotonic() - close_t0
+        old_server.close()
+    assert control_module._METHOD_RELEASE_STATS_REPLAY in legacy_unsupported_methods
+    assert close_elapsed < 0.2, (
+        f"Expected immediate close on matching ERROR_CODE_UNSUPPORTED reply, took {close_elapsed:.3f}s"
+    )
+
+    # (d) Multi-page RPCs with FULL pages share ONE shrinking rpc_deadline and stop when budget ends.
+    import tensorrt_llm.llmapi.engine_client.proxy as proxy_module
+
+    page_timeouts: list[float] = []
+    virtual_now = [100.0]
+
+    class _SlowPagesStubClient:
+        def __init__(self) -> None:
+            self._n = 0
+
+        def call(self, method: ControlMethod, req_msg: object, timeout: float = 1.0) -> object:
+            self._n += 1
+            page_timeouts.append(timeout)
+            virtual_now[0] += 0.04
+            base = (self._n - 1) * 2
+            return control_pb2.GetIterationStatsResponse(
+                stats=[
+                    stats_pb2.IterationStats(iter=base + 1),
+                    stats_pb2.IterationStats(iter=base + 2),
+                ],
+                remaining_count=20,
+            )
+
+        def close(self) -> None:
+            pass
+
+    proxy3 = _proxy("strict", key)
+    proxy3.peer_protocol_minor = 5
+    proxy3._ITERATION_STATS_PAGE_SIZE = 2
+    proxy3._ITERATION_STATS_RPC_HEADROOM_S = 0.09
+    proxy3._proto_control_client = _SlowPagesStubClient()
+    with monkeypatch.context() as mp:
+        mp.setattr(proxy_module.time, "monotonic", lambda: virtual_now[0])
+        bounded_rows = proxy3.get_stats(timeout=0.02)
+    # Budget = 0.02 + 0.09 = 0.11s -> 3 pages at timeouts [0.11, 0.07, 0.03], then budget exhausted.
+    assert [r["iter"] for r in bounded_rows] == [1, 2, 3, 4, 5, 6]
+    assert page_timeouts == pytest.approx([0.11, 0.07, 0.03])
+    assert all(b < a for a, b in zip(page_timeouts, page_timeouts[1:]))
+
+    # Concurrent get_stats() calls on the same proxy are serialized by _control_stats_lock.
+    in_flight = 0
+    max_concurrent = 0
+    first_in_call = threading.Event()
+    second_contending = threading.Event()
+    release_first = threading.Event()
+
+    class _TrackingLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            if first_in_call.is_set() and self._inner.locked():
+                second_contending.set()
+            return self._inner.acquire(blocking=blocking, timeout=timeout)
+
+        def release(self) -> None:
+            self._inner.release()
+
+    class _ConcurrentStubClient:
+        def call(self, method: ControlMethod, req_msg: object, timeout: float = 1.0) -> object:
+            nonlocal in_flight, max_concurrent
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            try:
+                if req_msg.max_count == 512:
+                    if not first_in_call.is_set():
+                        first_in_call.set()
+                        assert release_first.wait(timeout=5.0)
+                    return control_pb2.GetIterationStatsResponse(
+                        stats=[stats_pb2.IterationStats(iter=1)],
+                        remaining_count=1,
+                    )
+                return control_pb2.GetIterationStatsResponse(
+                    stats=[stats_pb2.IterationStats(iter=2)],
+                    remaining_count=0,
+                )
+            finally:
+                in_flight -= 1
+
+        def close(self) -> None:
+            pass
+
+    proxy2._control_stats_lock = _TrackingLock()  # type: ignore[assignment]
+    proxy2._proto_control_client = _ConcurrentStubClient()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            f1 = pool.submit(proxy2.get_stats, 1.0)
+            assert first_in_call.wait(timeout=5.0)
+            f2 = pool.submit(proxy2.get_stats, 1.0)
+            assert second_contending.wait(timeout=5.0)
+            assert in_flight == 1
+            release_first.set()
+            assert [r["iter"] for r in f1.result(timeout=5.0)] == [1, 2]
+            assert [r["iter"] for r in f2.result(timeout=5.0)] == [1, 2]
+        finally:
+            release_first.set()
+    assert max_concurrent == 1
+
+
+def test_control_stats_malformed_entry_quarantine_preserves_valid_rows_and_history() -> None:
+    """Malformed stats entries are quarantined without losing earlier page rows or poisoning history."""
+    key = os.urandom(32)
+    for label, rows, page_size, expected_valid in (
+        ("first_page", [{"iter": -1}, {"iter": 2}, {"iter": 3}], 2, [2, 3]),
+        ("middle_page", [{"iter": 1}, {"iter": 2}, {"iter": -1}, {"iter": 4}], 2, [1, 2, 4]),
+        ("last_page", [{"iter": 1}, {"iter": 2}, {"iter": 3}, {"iter": -1}], 2, [1, 2, 3]),
+    ):
+        worker = _Worker()
+        worker.llm_args.iter_stats_max_iterations = 100
+        worker.stats = list(rows)
+        server = ZmqControlServer(worker, get_unique_ipc_addr(), key)
+
+        collected: list[int] = []
+        saw_error = False
+        for _ in range(6):
+            try:
+                resp = server._get_iteration_stats(
+                    control_pb2.GetIterationStatsRequest(consume=True, max_count=page_size)
+                )
+            except ValueError:
+                saw_error = True
+                continue
+            if not resp.stats:
+                break
+            collected.extend(s.iter for s in resp.stats)
+        assert saw_error, f"{label}: expected ValueError for malformed row"
+        assert collected == expected_valid, f"{label}: valid rows must not be lost"
+
+        # History query succeeds cleanly after quarantine (never permanently poisoned).
+        hist = server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+        )
+        assert [s.iter for s in hist.stats] == expected_valid
+
+    # Native non-destructive peek path (engine.stats_lock + engine.stats) quarantines BOTH
+    # middle and head bad rows without duplicating history on subsequent peeks.
+    for rows_case, expected_case in (
+        ([{"iter": 1}, {"iter": -1}, {"iter": 3}], [1, 3]),
+        ([{"iter": -1}, {"iter": 2}, {"iter": 3}], [2, 3]),
+    ):
+        peek_worker = _Worker()
+        peek_worker.llm_args.iter_stats_max_iterations = 100
+        peek_worker.engine.stats_lock = threading.Lock()
+        peek_worker.engine.stats = list(rows_case)
+        peek_worker.stats = peek_worker.engine.stats
+        peek_server = ZmqControlServer(peek_worker, get_unique_ipc_addr(), key)
+        with pytest.raises(ValueError):
+            peek_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+            )
+        for _ in range(2):
+            peek_ok = peek_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+            )
+            assert [s.iter for s in peek_ok.stats] == expected_case
+        consumed_ok = peek_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=10)
+        )
+        assert [s.iter for s in consumed_ok.stats] == expected_case
+
+    # Copy-returning peeker with a malformed per_rank_dict head row quarantines cleanly on peek
+    # and never loses valid subsequent rows on destructive drain.
+    from tensorrt_llm.executor.base_worker import BaseWorker
+
+    copy_worker = _Worker()
+    copy_worker._stats_serializer = BaseWorker._stats_serializer
+    copy_worker.llm_args.iter_stats_max_iterations = 100
+    copy_rows = [
+        ("per_rank_dict", {"iter": "bad"}),
+        ("per_rank_dict", {"iter": 2}),
+        ("per_rank_dict", {"iter": 3}),
+    ]
+    copy_worker.engine.peek_latest_iteration_stats = lambda: [
+        (tag, dict(payload)) for tag, payload in copy_rows
+    ]
+    copy_worker.stats = list(copy_rows)
+    copy_server = ZmqControlServer(copy_worker, get_unique_ipc_addr(), key)
+    with pytest.raises(TypeError):
+        copy_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+        )
+    peek_copy = copy_server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+    )
+    assert [s.iter for s in peek_copy.stats] == [2, 3]
+    consume_copy = copy_server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=10)
+    )
+    assert [s.iter for s in consume_copy.stats] == [2, 3]
+
+    # Direct destructive consume after an earlier clean peek with a malformed head in the new batch
+    # raises once, quarantines the bad head, and preserves all valid drained rows.
+    direct_worker = _Worker()
+    direct_worker._stats_serializer = BaseWorker._stats_serializer
+    direct_worker.llm_args.iter_stats_max_iterations = 100
+    direct_state = {
+        "rows": [("per_rank_dict", {"iter": 1})],
+    }
+    direct_worker.engine.peek_latest_iteration_stats = lambda: [
+        (tag, dict(payload)) for tag, payload in direct_state["rows"]
+    ]
+    direct_server = ZmqControlServer(direct_worker, get_unique_ipc_addr(), key)
+    first_peek = direct_server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+    )
+    assert [s.iter for s in first_peek.stats] == [1]
+    direct_worker.stats = [
+        ("per_rank_dict", {"iter": "bad"}),
+        ("per_rank_dict", {"iter": 2}),
+        ("per_rank_dict", {"iter": 3}),
+    ]
+    with pytest.raises(TypeError):
+        direct_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=10)
+        )
+    recovered_direct = direct_server._get_iteration_stats(
+        control_pb2.GetIterationStatsRequest(consume=True, max_count=10)
+    )
+    assert [s.iter for s in recovered_direct.stats] == [2, 3]
+
+    # Evicted head with unvisited malformed row promoted to head must not duplicate overlapping rows.
+    evict_worker = _Worker()
+    evict_worker._stats_serializer = BaseWorker._stats_serializer
+    evict_worker.llm_args.iter_stats_max_iterations = 100
+    evict_rows = [("per_rank_dict", {"iter": v}) for v in (1, "bad", 3)]
+    evict_worker.engine.peek_latest_iteration_stats = lambda: [
+        (tag, dict(payload)) for tag, payload in evict_rows
+    ]
+    evict_server = ZmqControlServer(evict_worker, get_unique_ipc_addr(), key)
+    assert [
+        s.iter
+        for s in evict_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=1)
+        ).stats
+    ] == [1]
+    evict_rows.pop(0)
+    evict_rows.append(("per_rank_dict", {"iter": 4}))
+    with pytest.raises(TypeError):
+        evict_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+        )
+    for _ in range(2):
+        assert [
+            s.iter
+            for s in evict_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+            ).stats
+        ] == [1, 3, 4]
+
+    # Type-strict quarantine matching: float 1.0 must NEVER quarantine valid int 1, while NaN matches.
+    type_worker = _Worker()
+    type_worker._stats_serializer = BaseWorker._stats_serializer
+    type_worker.llm_args.iter_stats_max_iterations = 100
+    type_rows: list[tuple[str, dict]] = [("per_rank_dict", {"iter": 1.0})]
+    type_worker.engine.peek_latest_iteration_stats = lambda: [
+        (tag, dict(payload)) for tag, payload in type_rows
+    ]
+    type_worker.fetch_stats = lambda: list(type_rows)
+    type_server = ZmqControlServer(type_worker, get_unique_ipc_addr(), key)
+    with pytest.raises(TypeError):
+        type_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+        )
+    type_rows[:] = [("per_rank_dict", {"iter": 1}), ("per_rank_dict", {"iter": 2})]
+    assert [
+        s.iter
+        for s in type_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+        ).stats
+    ] == [1, 2]
+    assert [
+        s.iter
+        for s in type_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=10, consume_token=1)
+        ).stats
+    ] == [1, 2]
+
+    # When the only overlapping row between prev and current is unconvertible,
+    # structural suffix-prefix matching must prevent double-promoting it and evicting valid history.
+    bad_overlap_worker = _Worker()
+    bad_overlap_worker._stats_serializer = BaseWorker._stats_serializer
+    bad_overlap_worker.llm_args.iter_stats_max_iterations = 5
+    bad_overlap_rows: list[tuple[str, dict]] = [
+        ("per_rank_dict", {"iter": v}) for v in (1, 2, "bad")
+    ]
+    bad_overlap_worker.engine.peek_latest_iteration_stats = lambda: [
+        (tag, dict(payload)) for tag, payload in bad_overlap_rows
+    ]
+    bad_overlap_worker.fetch_stats = lambda: (
+        [bad_overlap_rows.pop(0) for _ in range(len(bad_overlap_rows))]
+    )
+    bad_overlap_server = ZmqControlServer(bad_overlap_worker, get_unique_ipc_addr(), key)
+    assert [
+        s.iter
+        for s in bad_overlap_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=1)
+        ).stats
+    ] == [1]
+    bad_overlap_rows[:] = [("per_rank_dict", {"iter": v}) for v in ("bad", 4, 5)]
+    with pytest.raises(TypeError):
+        bad_overlap_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=10)
+        )
+    assert [
+        s.iter
+        for s in bad_overlap_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=10)
+        ).stats
+    ] == [4, 5]
+    assert [
+        s.iter
+        for s in bad_overlap_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False, max_count=10)
+        ).stats
+    ] == [1, 2, 4, 5]
+
+
+def test_control_stats_codec_differential_fidelity() -> None:
+    """Optimized control_stats codec matches reference descriptor-walk codec byte-for-byte."""
+    import json
+    import math
+    from datetime import datetime
+
+    from google.protobuf.descriptor import FieldDescriptor
+
+    from tensorrt_llm.executor.zmq_wire.control_stats import (
+        _ENUM_PREFIX,
+        _NATIVE_STATS_NAMES,
+        iteration_stats_from_native,
+        iteration_stats_to_native,
+    )
+
+    def _ref_native_name(msg: object, field: FieldDescriptor) -> str:
+        return _NATIVE_STATS_NAMES.get(msg.DESCRIPTOR.name, {}).get(field.name, field.json_name)
+
+    def _ref_encode_fields(msg: object, row: dict) -> dict:
+        extras = row.copy()
+        for field in msg.DESCRIPTOR.fields:
+            key = _ref_native_name(msg, field)
+            value = row.get(key)
+            if value is None:
+                continue
+            if field.message_type is not None:
+                child = getattr(msg, field.name)
+                if field.is_repeated:
+                    remainder = [_ref_encode_fields(child.add(), item) for item in value]
+                else:
+                    child.SetInParent()
+                    remainder = _ref_encode_fields(child, value)
+                if any(remainder):
+                    extras[key] = remainder
+                    continue
+            else:
+                if field.enum_type is not None and isinstance(value, str):
+                    enum_value = field.enum_type.values_by_name.get(
+                        _ENUM_PREFIX[field.name] + value.upper()
+                    )
+                    if enum_value is None:
+                        continue
+                    value = enum_value.number
+                setattr(msg, field.name, value)
+                if not field.has_presence and value == field.default_value:
+                    continue
+            extras.pop(key)
+        return extras
+
+    def _ref_from_native(row: dict) -> stats_pb2.IterationStats:
+        msg = stats_pb2.IterationStats()
+        extras = _ref_encode_fields(msg, row)
+        timestamp = row.get("timestamp")
+        if timestamp:
+            try:
+                try:
+                    dt = datetime.fromisoformat(timestamp)
+                except ValueError:
+                    dt = datetime.strptime(timestamp, "%m-%d-%Y %H:%M:%S.%f")
+                msg.wall_time_unix_ms = int(dt.timestamp() * 1000)
+            except (ValueError, OverflowError, OSError):
+                pass
+        if "rank" not in row and row.get("attentionDpRank") is not None:
+            msg.rank = row["attentionDpRank"]
+        kv_stats = extras.pop("kvIterStats", None)
+        if kv_stats is not None:
+            msg.kv_iter_stats_json = json.dumps(
+                kv_stats, separators=(",", ":"), sort_keys=True
+            ).encode()
+        if extras:
+            msg.native_extra_json = json.dumps(
+                extras, separators=(",", ":"), sort_keys=True
+            ).encode()
+        return msg
+
+    class _IntSub(int):
+        pass
+
+    class _FloatSub(float):
+        pass
+
+    samples = [
+        {
+            "iter": 0,
+            "timestamp": "12-04-2026 07:05:01.123456",
+            "iterLatencyMS": 0.0,
+            "numActiveRequests": 0,
+            "numQueuedRequests": 0,
+            "attentionDpRank": 0,
+            "kvCacheStats": {"maxNumBlocks": 100, "freeNumBlocks": 0, "usedNumBlocks": 100},
+            "inflightBatchingStats": {},
+            "specDecodingStats": {"numDraftTokens": 0, "acceptanceLength": 1.5},
+            "schedulerMode": "overlap",
+            "requestStats": [
+                {
+                    "id": 42,
+                    "stage": "GENERATION_IN_PROGRESS",
+                    "numGeneratedTokens": 0,
+                    "scheduled": True,
+                    "paused": False,
+                    "customExtra": {"k": [1, 2]},
+                }
+            ],
+            "kvIterStats": {"32": {"alloc": 4}},
+            "unknownScalar": "hello",
+        },
+        {
+            "iter": 9,
+            "timestamp": "2026-12-04T07:05:01.654321+00:00",
+            "rank": 2,
+            "schedulerMode": "non_overlap",
+            "requestStats": [{"id": 7, "stage": "CONTEXT_IN_PROGRESS"}],
+        },
+        {
+            "iter": 10,
+            "timestamp": "not-a-timestamp",
+            "attentionDpRank": 3,
+        },
+        # Edge cases: -0.0, pre-epoch negative timestamp, missing fractional seconds,
+        # empty repeated, None values, and scalar subclasses.
+        {
+            "iter": _IntSub(0),
+            "timestamp": "12-04-1960 07:05:01.123",
+            "iterLatencyMS": -0.0,
+            "hostStepTimeMS": _FloatSub(0.0),
+            "numActiveRequests": None,
+            "requestStats": [],
+        },
+        {
+            "iter": 11,
+            "timestamp": "12-04-2026 07:05:01",
+            "iterLatencyMS": 0,
+        },
+    ]
+
+    def _ref_decode_fields(msg: object, extras: dict) -> dict:
+        row = extras.copy()
+        for field, value in msg.ListFields():
+            key = _ref_native_name(msg, field)
+            if field.type == FieldDescriptor.TYPE_MESSAGE:
+                if field.is_repeated:
+                    extra_items = row.get(key)
+                    if extra_items is None:
+                        row[key] = [_ref_decode_fields(item, {}) for item in value]
+                    else:
+                        row[key] = [
+                            _ref_decode_fields(item, extra)
+                            for item, extra in zip(value, extra_items)
+                        ]
+                else:
+                    row[key] = _ref_decode_fields(value, row.get(key, {}))
+            elif field.enum_type is not None:
+                enum_val = field.enum_type.values_by_number.get(value)
+                if enum_val is not None:
+                    short = enum_val.name.removeprefix(_ENUM_PREFIX[field.name])
+                    row.setdefault(key, short if field.name == "stage" else short.lower())
+            elif field.type != FieldDescriptor.TYPE_BYTES:
+                row.setdefault(key, value)
+        return row
+
+    def _ref_to_native(msg: stats_pb2.IterationStats) -> dict:
+        extras = json.loads(msg.native_extra_json) if msg.HasField("native_extra_json") else {}
+        row = _ref_decode_fields(msg, extras)
+        if msg.HasField("kv_iter_stats_json"):
+            row["kvIterStats"] = json.loads(msg.kv_iter_stats_json)
+        if "attentionDpRank" in row:
+            row.pop("rank", None)
+        return row
+
+    for row in samples:
+        expected_proto = _ref_from_native(row)
+        actual_proto = iteration_stats_from_native(row)
+        assert actual_proto.SerializeToString(
+            deterministic=True
+        ) == expected_proto.SerializeToString(deterministic=True)
+        assert actual_proto.wall_time_unix_ms == expected_proto.wall_time_unix_ms
+        if isinstance(row.get("iterLatencyMS"), float):
+            assert math.copysign(1.0, actual_proto.iter_latency_ms) == math.copysign(
+                1.0, expected_proto.iter_latency_ms
+            )
+        decoded = iteration_stats_to_native(actual_proto)
+        expected_decoded = _ref_to_native(expected_proto)
+        assert decoded == expected_decoded
+        for key, expected in row.items():
+            if expected is None or expected == []:
+                continue
+            assert key in decoded, f"missing key {key!r}"
+
+    # Non-string truthy timestamp preserves reference TypeError.
+    with pytest.raises(TypeError):
+        iteration_stats_from_native({"iter": 12, "timestamp": 123})

@@ -120,12 +120,22 @@ def _row_digests(embeds: torch.Tensor) -> bytes:
     return bytes(out)
 
 
-def _digest(embeds: torch.Tensor, positions: torch.Tensor, row_digests: bytes) -> str:
+def _identity_digest(
+    dtype: torch.dtype,
+    hidden_size: int,
+    positions: torch.Tensor,
+    row_digests: bytes,
+) -> str:
     h = hashlib.sha256()
-    h.update(f"v{PROMPT_EMBEDS_IDENTITY_VERSION}|{embeds.dtype}|{tuple(embeds.shape)}|".encode())
+    shape = (int(positions.numel()), int(hidden_size))
+    h.update(f"v{PROMPT_EMBEDS_IDENTITY_VERSION}|{dtype}|{shape}|".encode())
     h.update(positions.numpy().tobytes())
     h.update(row_digests)
     return h.hexdigest()
+
+
+def _digest(embeds: torch.Tensor, positions: torch.Tensor, row_digests: bytes) -> str:
+    return _identity_digest(embeds.dtype, int(embeds.shape[1]), positions, row_digests)
 
 
 def value_range(embeds: torch.Tensor) -> tuple[float, float]:

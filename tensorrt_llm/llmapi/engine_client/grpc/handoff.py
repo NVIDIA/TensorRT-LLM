@@ -335,6 +335,8 @@ def _parse_handoff_readonly(
             and (signed.mac or signed.key_id)
         ):
             raise fail("GENERATION_FIRST SignedHandoff must not carry mac or key_id.")
+        if kv.HasField("prompt_embeds"):
+            raise fail("KvHandoff.prompt_embeds is unsupported on this engine gRPC client.")
     except DecodeError as exc:
         raise fail("Malformed SignedHandoff/KvHandoff protobuf payload.") from exc
     return signed, kv

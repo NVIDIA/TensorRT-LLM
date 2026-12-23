@@ -12,14 +12,14 @@ import sys
 import time
 import uuid
 from base64 import b64decode, b64encode
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Event, Lock, Thread, current_thread
+from threading import Event, Lock, Thread, current_thread, local
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -195,6 +195,7 @@ _METHOD_TYPES = {
         control_pb2.GetRuntimeMetadataResponse,
     ),
 }
+_METHOD_RELEASE_STATS_REPLAY = 10
 _CALL_ID = struct.Struct("!Q")
 _OK = b"\x00"
 _ERROR = b"\x01"
@@ -289,6 +290,7 @@ class ZmqControlClient:
         self._completion_thread: Thread | None = None
         self._socket: zmq.Socket | None = None
         self._call_id = 0
+        self._has_stats_replay = False
         self._timed_out_stop_profile_ids: set[int] = set()
         self._timed_out_start_profile_ids: set[int] = set()
         self._late_stop_profile_error: str | None = None
@@ -326,6 +328,17 @@ class ZmqControlClient:
             if method == ControlMethod.ADMIN and isinstance(request, control_pb2.AdminRequest)
             else None
         )
+        stats_consume_mode: str | None = None
+        if (
+            method == ControlMethod.GET_ITERATION_STATS
+            and isinstance(request, control_pb2.GetIterationStatsRequest)
+            and request.consume
+        ):
+            stats_consume_mode = (
+                "tokenized"
+                if request.HasField("consume_token") and request.consume_token
+                else "untokenized"
+            )
         return self._executor.submit(
             self._call,
             method,
@@ -334,6 +347,7 @@ class ZmqControlClient:
             deadline,
             admin_command,
             handoff,
+            stats_consume_mode,
         )
 
     def _deadline(self, timeout: float | None) -> float:
@@ -423,6 +437,7 @@ class ZmqControlClient:
         deadline: float,
         admin_command: str | None = None,
         handoff: _CallHandoff | None = None,
+        stats_consume_mode: str | None = None,
     ) -> Message:
         if self._socket is None:
             socket = _open_socket(zmq.DEALER)
@@ -441,6 +456,8 @@ class ZmqControlClient:
             ChannelTag.CONTROL_MESSAGE, method, _CALL_ID.pack(call_id) + payload, self._hmac_key
         )
         self._poll(socket, zmq.POLLOUT, method, deadline)
+        if stats_consume_mode == "tokenized":
+            self._has_stats_replay = True
         socket.send(raw, flags=zmq.DONTWAIT)
         _bump_stat("control_frames_sent")
 
@@ -461,6 +478,12 @@ class ZmqControlClient:
                 status, body = reply[:1], reply[1:]
                 if status == _OK:
                     response = response_type.FromString(body)
+                    if stats_consume_mode == "untokenized" or (
+                        stats_consume_mode == "tokenized"
+                        and isinstance(response, control_pb2.GetIterationStatsResponse)
+                        and not response.stats
+                    ):
+                        self._has_stats_replay = False
                     if admin_command == "start_profile":
                         self._timed_out_stop_profile_ids.clear()
                         self._late_stop_profile_error = None
@@ -498,10 +521,48 @@ class ZmqControlClient:
                 self._timed_out_start_profile_ids.add(call_id)
             raise
 
+    def _release_stats_replay_on_close(self, socket: zmq.Socket) -> None:
+        self._has_stats_replay = False
+        try:
+            if not (socket.poll(0, zmq.POLLOUT) & zmq.POLLOUT):
+                return
+            self._call_id += 1
+            call_id = self._call_id
+            raw = pack_raw_frame(
+                ChannelTag.CONTROL_MESSAGE,
+                _METHOD_RELEASE_STATS_REPLAY,
+                _CALL_ID.pack(call_id),
+                self._hmac_key,
+            )
+            socket.send(raw, flags=zmq.DONTWAIT)
+            _bump_stat("control_frames_sent")
+            deadline = time.monotonic() + 0.25
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not (
+                    socket.poll(math.ceil(remaining * 1000), zmq.POLLIN) & zmq.POLLIN
+                ):
+                    return
+                parts = socket.recv_multipart(flags=zmq.DONTWAIT)
+                if len(parts) != 1:
+                    continue
+                try:
+                    reply_method, reply_id, _ = _unpack_control(parts[0], self._hmac_key)
+                except (FrameAuthError, FrameFormatError):
+                    continue
+                _bump_stat("control_frames_recv")
+                if reply_method == _METHOD_RELEASE_STATS_REPLAY and reply_id == call_id:
+                    return
+        except zmq.ZMQError:
+            return
+
     def _close_socket(self) -> None:
         if self._socket is not None:
-            self._socket.close()
+            socket = self._socket
             self._socket = None
+            if self._has_stats_replay:
+                self._release_stats_replay_on_close(socket)
+            socket.close()
 
     def close(self) -> None:
         with self._lock:
@@ -534,6 +595,23 @@ def _is_per_rank_dict_entry(entry: object) -> bool:
         and entry[0] == "per_rank_dict"
         and isinstance(entry[1], dict)
     )
+
+
+def _strict_value_equal(a: object, b: object) -> bool:
+    """Type-preserving structural equality so e.g. float 1.0 never matches int 1."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, float) and math.isnan(a) and math.isnan(b):
+        return True
+    if isinstance(a, dict):
+        if len(a) != len(b) or a.keys() != b.keys():
+            return False
+        return all(_strict_value_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_strict_value_equal(x, y) for x, y in zip(a, b))
+    return bool(a == b)
 
 
 def _peek_native_stats(worker: object) -> tuple[list[object], int, list[object], bool] | None:
@@ -822,8 +900,18 @@ def _generation_capabilities(worker: BaseWorker, caps: capabilities_pb2.Capabili
 class ZmqControlServer:
     """Rank-zero ControlService adapter and its ROUTER socket owner."""
 
+    _MAX_REPLAY_CLIENTS = 32
+    _REPLAY_CACHE_TTL_S = 60.0
+    _MAX_EXPIRED_TOMBSTONES = 1024
+
     def __init__(
-        self, worker: BaseWorker, addr: str, hmac_key: bytes, *, drain_timeout: float = 60.0
+        self,
+        worker: BaseWorker,
+        addr: str,
+        hmac_key: bytes,
+        *,
+        drain_timeout: float = 60.0,
+        replay_cache_ttl_s: float = _REPLAY_CACHE_TTL_S,
     ) -> None:
         self._worker = worker
         self._metadata = None
@@ -864,13 +952,21 @@ class ZmqControlServer:
         self._stats_all_ranks_tp = (
             tp_size if adp_enabled and tp_size > 1 and gather_all_ranks else 1
         )
-        self._stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
-        self._last_peeked_stats: list[tuple[object, stats_pb2.IterationStats]] = []
+        self._stats: deque[_StatsEntry] = deque(maxlen=maxlen)
+        self._last_peeked_stats: list[tuple[object, _StatsEntry]] = []
         self._last_peeked_exact_raw: bool = True
         # Native retention is per rank. A pull can contain more rows than the
         # history window, and a partial consume must retain the unread tail.
-        self._partial_consume_tail: deque[stats_pb2.IterationStats] = deque()
-        self._unread_stats: deque[stats_pb2.IterationStats] = deque()
+        self._partial_consume_tail: deque[_StatsEntry] = deque()
+        self._unread_stats: deque[_StatsEntry] = deque()
+        self._quarantined_raws: deque[object] = deque(maxlen=max(64, maxlen or 256))
+        # Per-client last consumed page replay cache (bounded by 1 page/client, max 32 clients).
+        self._replay_cache_ttl_s = replay_cache_ttl_s
+        self._last_consume_by_client: OrderedDict[
+            bytes, tuple[int, control_pb2.GetIterationStatsResponse, float]
+        ] = OrderedDict()
+        self._expired_consume_tokens: OrderedDict[bytes, int] = OrderedDict()
+        self._dispatch_client_id = local()
         self._ipc_path: Path | None = None
         self._kv_events: deque[tuple[stats_pb2.KvEvent, bool]] = deque()
         self._kv_event_next_id: dict[int | None, int] = {}
@@ -889,6 +985,8 @@ class ZmqControlServer:
         if self._admin_thread.ident is not None:
             self._admin_requests.put(None)
             self._join_for_shutdown(self._admin_thread)
+        self._last_consume_by_client.clear()
+        self._expired_consume_tokens.clear()
         ipc_path, self._ipc_path = self._ipc_path, None
         if ipc_path is not None:
             try:
@@ -942,14 +1040,17 @@ class ZmqControlServer:
                 continue
             _bump_stat("control_frames_recv")
             if method == ControlMethod.ADMIN:
+                self._touch_replay_client(identity)
                 self._admin_requests.put((identity, call_id, payload))
             else:
-                self._send(socket, identity, self._reply(method, call_id, payload))
+                self._send(
+                    socket, identity, self._reply(method, call_id, payload, client_id=identity)
+                )
 
     def _serve_admin(self) -> None:
         while (item := self._admin_requests.get()) is not None and not self._stop.is_set():
             identity, call_id, payload = item
-            reply = self._reply(ControlMethod.ADMIN, call_id, payload)
+            reply = self._reply(ControlMethod.ADMIN, call_id, payload, client_id=identity)
             self._admin_replies.put((identity, reply))
 
     @staticmethod
@@ -960,13 +1061,25 @@ class ZmqControlServer:
         except zmq.Again:
             logger.debug("Control reply dropped because the client queue is full")
 
-    def _reply(self, method: int, call_id: int, payload: bytes) -> bytes:
+    def _reply(self, method: int, call_id: int, payload: bytes, *, client_id: bytes = b"") -> bytes:
+        if method == _METHOD_RELEASE_STATS_REPLAY:
+            if client_id:
+                self._last_consume_by_client.pop(client_id, None)
+                self._expired_consume_tokens.pop(client_id, None)
+            return pack_raw_frame(
+                ChannelTag.CONTROL_MESSAGE, method, _CALL_ID.pack(call_id) + _OK, self._hmac_key
+            )
         try:
             if method not in _METHOD_TYPES:
                 raise NotImplementedError(f"Unknown ControlService method {method}")
             request_type, _ = _METHOD_TYPES[ControlMethod(method)]
             request = request_type.FromString(payload)
-            reply = self._dispatch(ControlMethod(method), request)
+            prev_client_id = getattr(self._dispatch_client_id, "value", b"")
+            self._dispatch_client_id.value = client_id
+            try:
+                reply = self._dispatch(ControlMethod(method), request)
+            finally:
+                self._dispatch_client_id.value = prev_client_id
         except RequestError as exc:
             body = _error(common_pb2.ERROR_CODE_FAILED_PRECONDITION, str(exc))
         except NotImplementedError as exc:
@@ -983,7 +1096,17 @@ class ZmqControlServer:
             ChannelTag.CONTROL_MESSAGE, method, _CALL_ID.pack(call_id) + body, self._hmac_key
         )
 
-    def _dispatch(self, method: ControlMethod, request: Message) -> Message:
+    def _dispatch(
+        self, method: ControlMethod, request: Message, *, client_id: bytes | None = None
+    ) -> Message:
+        active_client_id = (
+            getattr(self._dispatch_client_id, "value", b"") if client_id is None else client_id
+        )
+        if active_client_id and method not in (
+            ControlMethod.GET_ITERATION_STATS,
+            ControlMethod.ADMIN,
+        ):
+            self._touch_replay_client(active_client_id)
         if method == ControlMethod.GET_INFO:
             return self._get_info()
         if method == ControlMethod.HEALTH:
@@ -993,7 +1116,7 @@ class ZmqControlServer:
         if method == ControlMethod.GET_KV_CAPACITY:
             return self._get_capacity()
         if method == ControlMethod.GET_ITERATION_STATS:
-            return self._get_iteration_stats(request)
+            return self._get_iteration_stats(request, client_id=active_client_id)
         if method == ControlMethod.GET_KV_EVENTS:
             return self._get_kv_events(request)
         if method == ControlMethod.GET_TRANSCEIVER_STATE:
@@ -1144,7 +1267,7 @@ class ZmqControlServer:
     def _get_load(self) -> control_pb2.LoadInfo:
         return read_load_info_proto(self._worker, fallback_to_engine_counts=False)
 
-    def _trim_unread_stats(self, latest_batch: list[stats_pb2.IterationStats]) -> None:
+    def _trim_unread_stats(self, latest_batch: list[_StatsEntry]) -> None:
         if not latest_batch or self._unread_stats_maxlen is None:
             return
         # Mirror native PyExecutor FIFO capacity (from worker.engine.max_stats_len,
@@ -1165,9 +1288,10 @@ class ZmqControlServer:
     def _promote_evicted_peeked_stats(
         self,
         raw_current: list[object],
-        current: list[stats_pb2.IterationStats],
+        current: list[_StatsEntry],
         *,
         exact_raw: bool,
+        serializer: Callable[[object], str],
     ) -> None:
         """Move rows evicted from the front of the native buffer into _stats."""
         prev = self._last_peeked_stats
@@ -1183,50 +1307,184 @@ class ZmqControlServer:
                 return
         # When either side came from a legacy peek/drain that did not preserve
         # pre-overlay engine.stats identities, fall back to (iter, rank) if an
-        # observation overlay tuple is present.
+        # observation overlay tuple is present. If the head of current is
+        # unconvertible, anchor on the first convertible entry instead of
+        # promoting the entire previous snapshot and duplicating overlapping rows.
         if not (self._last_peeked_exact_raw and exact_raw):
-            first_wrapped = _is_per_rank_dict_entry(first_raw)
-            first_key = (current[0].iter, current[0].rank)
-            for idx, (prev_raw, row) in enumerate(prev):
-                if (first_wrapped or _is_per_rank_dict_entry(prev_raw)) and (
-                    row.iter,
-                    row.rank,
-                ) == first_key:
-                    self._stats.extend(prev_row for _, prev_row in prev[:idx])
+            for cur_idx, cur_entry in enumerate(current):
+                try:
+                    cur_key = cur_entry.iter_and_rank(serializer)
+                except Exception:
+                    continue
+                cur_wrapped = _is_per_rank_dict_entry(raw_current[cur_idx])
+                for idx, (prev_raw, row) in enumerate(prev):
+                    if cur_wrapped or _is_per_rank_dict_entry(prev_raw):
+                        try:
+                            row_key = row.iter_and_rank(serializer)
+                        except Exception:
+                            continue
+                        if row_key == cur_key:
+                            evicted_end = max(0, idx - cur_idx)
+                            self._stats.extend(prev_row for _, prev_row in prev[:evicted_end])
+                            return
+                break
+            max_overlap = min(len(prev), len(raw_current))
+            for overlap in range(max_overlap, 0, -1):
+                if all(
+                    _strict_value_equal(prev[len(prev) - overlap + i][0], raw_current[i])
+                    for i in range(overlap)
+                ):
+                    self._stats.extend(prev_row for _, prev_row in prev[: len(prev) - overlap])
                     return
         self._stats.extend(row for _, row in prev)
 
+    def _is_quarantined_raw(self, raw_obj: object, *, exact_raw: bool) -> bool:
+        if not self._quarantined_raws:
+            return False
+        if exact_raw:
+            return any(q is raw_obj for q in self._quarantined_raws)
+        return any(_strict_value_equal(q, raw_obj) for q in self._quarantined_raws)
+
+    def _quarantine_bad_stats_entry(self, bad: _StatsEntry) -> None:
+        """Drop an unconvertible stats entry from all buffers so it cannot poison future polls."""
+        self._stats = deque((e for e in self._stats if e is not bad), maxlen=self._stats.maxlen)
+        self._partial_consume_tail = deque(e for e in self._partial_consume_tail if e is not bad)
+        self._unread_stats = deque(e for e in self._unread_stats if e is not bad)
+        if self._last_peeked_stats:
+            self._last_peeked_stats = [
+                pair for pair in self._last_peeked_stats if pair[1] is not bad
+            ]
+        raw_ref = bad.raw_ref
+        if raw_ref is not None and not any(q is raw_ref for q in self._quarantined_raws):
+            self._quarantined_raws.append(raw_ref)
+
+    def _materialize_or_quarantine(
+        self, entry: _StatsEntry, serializer: Callable[[object], str]
+    ) -> stats_pb2.IterationStats:
+        try:
+            return entry.materialize(serializer)
+        except Exception:
+            self._quarantine_bad_stats_entry(entry)
+            raise
+
+    def _iter_num_or_quarantine(
+        self, entry: _StatsEntry, serializer: Callable[[object], str]
+    ) -> int:
+        try:
+            return entry.iter_num(serializer)
+        except Exception:
+            self._quarantine_bad_stats_entry(entry)
+            raise
+
+    def _touch_replay_client(self, client_id: bytes, now: float | None = None) -> None:
+        entry = self._last_consume_by_client.get(client_id)
+        if entry is not None:
+            ts = time.monotonic() if now is None else now
+            self._last_consume_by_client[client_id] = (entry[0], entry[1], ts)
+            self._last_consume_by_client.move_to_end(client_id)
+
+    def _prune_expired_replays(self, now: float) -> None:
+        ttl = self._replay_cache_ttl_s
+        while (
+            self._last_consume_by_client
+            and len(self._expired_consume_tokens) < self._MAX_EXPIRED_TOMBSTONES
+        ):
+            oldest_id, (token, _, cached_at) = next(iter(self._last_consume_by_client.items()))
+            if now - cached_at < ttl:
+                break
+            self._last_consume_by_client.pop(oldest_id, None)
+            self._expired_consume_tokens[oldest_id] = token
+            self._expired_consume_tokens.move_to_end(oldest_id)
+
     def _get_iteration_stats(
-        self, request: control_pb2.GetIterationStatsRequest
+        self, request: control_pb2.GetIterationStatsRequest, *, client_id: bytes = b""
     ) -> control_pb2.GetIterationStatsResponse:
+        now = time.monotonic()
+        if not request.consume and client_id:
+            self._touch_replay_client(client_id, now)
         worker = self._worker
+        serializer = worker._stats_serializer
         has_since = request.HasField("since_iter")
         since_iter = request.since_iter if has_since else None
+        consume_token = (
+            int(request.consume_token)
+            if request.consume and request.HasField("consume_token") and request.consume_token
+            else None
+        )
+        if request.consume:
+            # Check active replay hits before any TTL pruning so an idle live client
+            # always recovers its cached page when capacity is not exhausted.
+            cached = self._last_consume_by_client.get(client_id)
+            if consume_token is not None and cached is not None and cached[0] == consume_token:
+                self._last_consume_by_client[client_id] = (cached[0], cached[1], now)
+                self._last_consume_by_client.move_to_end(client_id)
+                return cached[1]
+            # Fail loudly without popping new rows if this exact token was previously
+            # evicted under TTL capacity pressure. Tombstones are never dropped silently,
+            # so any evicted client retrying its token always receives RequestError.
+            expired_token = self._expired_consume_tokens.get(client_id)
+            if consume_token is not None and expired_token == consume_token:
+                raise RequestError(
+                    "Control stats replay token expired; previously consumed page is no longer cached"
+                )
+            # Client advanced past its previous token (or sent un-tokenized consume);
+            # release its acknowledged slot and any stale tombstone immediately.
+            if cached is not None:
+                self._last_consume_by_client.pop(client_id, None)
+            if expired_token is not None:
+                self._expired_consume_tokens.pop(client_id, None)
+            if (
+                consume_token is not None
+                and len(self._last_consume_by_client) >= self._MAX_REPLAY_CLIENTS
+            ):
+                self._prune_expired_replays(now)
+            if (
+                consume_token is not None
+                and len(self._last_consume_by_client) >= self._MAX_REPLAY_CLIENTS
+            ):
+                raise RuntimeError(
+                    "Control stats replay cache full; retry after active clients acknowledge"
+                )
 
-        def _eligible(row: stats_pb2.IterationStats) -> bool:
-            return since_iter is None or row.iter > since_iter
+        def _eligible(entry: _StatsEntry) -> bool:
+            return (
+                since_iter is None or self._iter_num_or_quarantine(entry, serializer) > since_iter
+            )
 
         if not request.consume:
             peeked = _peek_native_stats(worker)
             if peeked is not None:
                 peeked_rows, hb_tail, raw_entries, exact_raw = peeked
-                pending = [
-                    iteration_stats_from_native(_as_dict(row, worker._stats_serializer))
-                    for row in peeked_rows
-                ]
-                self._promote_evicted_peeked_stats(raw_entries, pending, exact_raw=exact_raw)
-                # Exclude replaceable idle-heartbeat tail rows from promotion tracking
-                # so replacing them in-place never promotes stale heartbeats into _stats.
-                paired = list(zip(raw_entries, pending))
-                self._last_peeked_stats = paired[:-hb_tail] if hb_tail > 0 else paired
+                # Filter out quarantined rows BEFORE eviction promotion and tracking so
+                # a poisoned head entry never triggers repeated promotion of _last_peeked_stats.
+                track_cutoff = len(peeked_rows) - hb_tail if hb_tail > 0 else len(peeked_rows)
+                visible_raws: list[object] = []
+                visible_pending: list[_StatsEntry] = []
+                tracked: list[tuple[object, _StatsEntry]] = []
+                for idx, (row, raw_obj) in enumerate(zip(peeked_rows, raw_entries)):
+                    if self._is_quarantined_raw(raw_obj, exact_raw=exact_raw):
+                        continue
+                    entry = _make_stats_entry(row, raw_ref=raw_obj)
+                    visible_raws.append(raw_obj)
+                    visible_pending.append(entry)
+                    if idx < track_cutoff:
+                        tracked.append((raw_obj, entry))
+                self._promote_evicted_peeked_stats(
+                    visible_raws, visible_pending, exact_raw=exact_raw, serializer=serializer
+                )
+                self._last_peeked_stats = tracked
                 self._last_peeked_exact_raw = exact_raw
-                history: deque[stats_pb2.IterationStats] = deque(
-                    (*self._stats, *pending), maxlen=self._stats.maxlen
+                history: deque[_StatsEntry] = deque(
+                    (*self._stats, *visible_pending), maxlen=self._stats.maxlen
                 )
-                selected = [row for row in history if _eligible(row)]
-                return control_pb2.GetIterationStatsResponse(
-                    stats=selected[: request.max_count or None]
-                )
+                limit = request.max_count or None
+                selected: list[stats_pb2.IterationStats] = []
+                for entry in history:
+                    if limit is not None and len(selected) >= limit:
+                        break
+                    if _eligible(entry):
+                        selected.append(self._materialize_or_quarantine(entry, serializer))
+                return control_pb2.GetIterationStatsResponse(stats=selected)
 
         if request.consume and request.max_count:
             if since_iter is None:
@@ -1236,8 +1494,8 @@ class ZmqControlServer:
             else:
                 eligible_buffered = 0
                 for queue in (self._partial_consume_tail, self._unread_stats):
-                    for row in queue:
-                        if row.iter > since_iter:
+                    for entry in queue:
+                        if self._iter_num_or_quarantine(entry, serializer) > since_iter:
                             eligible_buffered += 1
                             if eligible_buffered >= request.max_count:
                                 break
@@ -1247,41 +1505,97 @@ class ZmqControlServer:
         else:
             should_fetch = True
 
-        stats: list[stats_pb2.IterationStats] = []
+        entries: list[_StatsEntry] = []
         if should_fetch:
             rows, raw_entries, exact_raw = _drain_native_stats(worker)
-            stats = [
-                iteration_stats_from_native(_as_dict(row, worker._stats_serializer)) for row in rows
-            ]
-            self._promote_evicted_peeked_stats(raw_entries, stats, exact_raw=exact_raw)
+            # Filter out quarantined rows BEFORE eviction promotion so a poisoned head
+            # never breaks _promote_evicted_peeked_stats or leaks back into _stats/_unread_stats.
+            visible_raws = []
+            if self._quarantined_raws:
+                drained_quarantined: list[object] = []
+                for row, raw_obj in zip(rows, raw_entries):
+                    if self._is_quarantined_raw(raw_obj, exact_raw=exact_raw):
+                        drained_quarantined.append(raw_obj)
+                    else:
+                        visible_raws.append(raw_obj)
+                        entries.append(_make_stats_entry(row, raw_ref=raw_obj))
+                if drained_quarantined:
+                    self._quarantined_raws = deque(
+                        (
+                            q
+                            for q in self._quarantined_raws
+                            if not any(
+                                (q is d if exact_raw else _strict_value_equal(q, d))
+                                for d in drained_quarantined
+                            )
+                        ),
+                        maxlen=self._quarantined_raws.maxlen,
+                    )
+            else:
+                visible_raws = raw_entries
+                entries = [
+                    _make_stats_entry(row, raw_ref=raw_obj)
+                    for row, raw_obj in zip(rows, raw_entries)
+                ]
+            self._promote_evicted_peeked_stats(
+                visible_raws, entries, exact_raw=exact_raw, serializer=serializer
+            )
             self._last_peeked_stats = []
             self._last_peeked_exact_raw = True
-            self._stats.extend(stats)
-            self._unread_stats.extend(stats)
-            self._trim_unread_stats(stats)
+            self._stats.extend(entries)
+            self._unread_stats.extend(entries)
+            self._trim_unread_stats(entries)
         if not request.consume:
-            selected = [row for row in self._stats if _eligible(row)]
-            return control_pb2.GetIterationStatsResponse(
-                stats=selected[: request.max_count or None]
-            )
+            limit = request.max_count or None
+            selected = []
+            for entry in list(self._stats):
+                if limit is not None and len(selected) >= limit:
+                    break
+                if _eligible(entry):
+                    selected.append(self._materialize_or_quarantine(entry, serializer))
+            return control_pb2.GetIterationStatsResponse(stats=selected)
         out: list[stats_pb2.IterationStats] = []
         limit = request.max_count or None
-        while (limit is None or len(out) < limit) and self._partial_consume_tail:
-            row = self._partial_consume_tail.popleft()
-            if _eligible(row):
-                out.append(row)
+        tail_consumed = 0
+        for entry in self._partial_consume_tail:
+            if limit is not None and len(out) >= limit:
+                break
+            if _eligible(entry):
+                out.append(self._materialize_or_quarantine(entry, serializer))
+            tail_consumed += 1
+        unread_consumed = 0
         pulled_from_unread = False
-        while (limit is None or len(out) < limit) and self._unread_stats:
+        for entry in self._unread_stats:
+            if limit is not None and len(out) >= limit:
+                break
             pulled_from_unread = True
-            row = self._unread_stats.popleft()
-            if _eligible(row):
-                out.append(row)
+            if _eligible(entry):
+                out.append(self._materialize_or_quarantine(entry, serializer))
+            unread_consumed += 1
+        for _ in range(tail_consumed):
+            self._partial_consume_tail.popleft()
+        for _ in range(unread_consumed):
+            self._unread_stats.popleft()
         if request.max_count and pulled_from_unread and self._unread_stats:
             # Pin only the remaining tail of the unread batch actually being
             # consumed; leave untouched history-staged rows under bounded trim.
-            self._partial_consume_tail.extend(self._unread_stats)
-            self._unread_stats.clear()
-        return control_pb2.GetIterationStatsResponse(stats=out)
+            if not self._partial_consume_tail:
+                self._partial_consume_tail, self._unread_stats = (
+                    self._unread_stats,
+                    self._partial_consume_tail,
+                )
+            else:
+                self._partial_consume_tail.extend(self._unread_stats)
+                self._unread_stats.clear()
+        response = control_pb2.GetIterationStatsResponse(stats=out)
+        if request.max_count and not has_since:
+            response.remaining_count = len(self._partial_consume_tail)
+        if consume_token is not None and out:
+            self._last_consume_by_client[client_id] = (consume_token, response, time.monotonic())
+            self._last_consume_by_client.move_to_end(client_id)
+        else:
+            self._last_consume_by_client.pop(client_id, None)
+        return response
 
     def _get_kv_events(self, request: control_pb2.GetKvEventsRequest) -> stats_pb2.KvEventBatch:
         worker = self._worker
@@ -1349,7 +1663,105 @@ def _error(code: int, message: str, **fields: str) -> bytes:
     return _ERROR + common_pb2.ErrorInfo(code=code, message=message, **fields).SerializeToString()
 
 
+def _is_default_stats_serializer(serializer: Callable[[object], str]) -> bool:
+    from ..base_worker import BaseWorker
+
+    default_fn = BaseWorker._stats_serializer
+    return serializer is default_fn or getattr(serializer, "__func__", None) is default_fn
+
+
+def _peek_native_iter(row: object) -> int | None:
+    if isinstance(row, dict):
+        it = row.get("iter")
+        if isinstance(it, int) and not isinstance(it, bool):
+            return it
+        return None
+    if _is_per_rank_dict_entry(row):
+        return _peek_native_iter(row[1])
+    if isinstance(row, tuple) and row:
+        it = getattr(row[0], "iter", None)
+        if isinstance(it, int) and not isinstance(it, bool):
+            return it
+    return None
+
+
+def _peek_native_iter_and_rank(row: object) -> tuple[int, int] | None:
+    if isinstance(row, dict):
+        it = row.get("iter")
+        if not isinstance(it, int) or isinstance(it, bool):
+            return None
+        rank = row.get("rank")
+        if rank is None:
+            rank = row.get("attentionDpRank")
+        if rank is None:
+            return (it, 0)
+        if isinstance(rank, int) and not isinstance(rank, bool):
+            return (it, rank)
+        return None
+    if _is_per_rank_dict_entry(row):
+        return _peek_native_iter_and_rank(row[1])
+    if isinstance(row, tuple) and row:
+        it = getattr(row[0], "iter", None)
+        if not isinstance(it, int) or isinstance(it, bool):
+            return None
+        adp = row[3] if len(row) > 3 else None
+        if adp is None:
+            return (it, 0)
+        if isinstance(adp, int) and not isinstance(adp, bool):
+            return (it, adp)
+    return None
+
+
+@dataclass(slots=True, eq=False)
+class _StatsEntry:
+    native: object | None
+    proto: stats_pb2.IterationStats | None = None
+    raw_ref: object | None = None
+
+    def materialize(self, serializer: Callable[[object], str]) -> stats_pb2.IterationStats:
+        if self.proto is None:
+            row = _as_dict(self.native, serializer)
+            self.proto = iteration_stats_from_native(row)
+            self.native = None
+            self.raw_ref = None
+        return self.proto
+
+    def iter_num(self, serializer: Callable[[object], str]) -> int:
+        if self.proto is not None:
+            return self.proto.iter
+        it = _peek_native_iter(self.native)
+        if it is not None:
+            return it
+        return self.materialize(serializer).iter
+
+    def iter_and_rank(self, serializer: Callable[[object], str]) -> tuple[int, int]:
+        if self.proto is not None:
+            return (self.proto.iter, self.proto.rank)
+        pair = _peek_native_iter_and_rank(self.native)
+        if pair is not None:
+            return pair
+        proto = self.materialize(serializer)
+        return (proto.iter, proto.rank)
+
+
+def _make_stats_entry(row: object, *, raw_ref: object | None = None) -> _StatsEntry:
+    if isinstance(row, dict):
+        return _StatsEntry(row.copy(), raw_ref=raw_ref)
+    if _is_per_rank_dict_entry(row):
+        return _StatsEntry((row[0], row[1].copy()), raw_ref=raw_ref)
+    return _StatsEntry(row, raw_ref=raw_ref)
+
+
 def _as_dict(row: object, serializer: Callable[[object], str]) -> dict:
     if isinstance(row, dict):
         return row
-    return json.loads(row if isinstance(row, str) else serializer(row))
+    if isinstance(row, str):
+        return json.loads(row)
+    if _is_default_stats_serializer(serializer):
+        if _is_per_rank_dict_entry(row):
+            return row[1]
+        if isinstance(row, tuple):
+            from ..._torch.pyexecutor.iteration_stats import IterationStatsRecord
+
+            return IterationStatsRecord.from_tuple(row).to_dict()
+    return json.loads(serializer(row))

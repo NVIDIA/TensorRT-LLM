@@ -33,6 +33,7 @@ from _zmq_wire_test_helpers import (  # noqa: E402
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+from tensorrt_llm.disaggregated_params import DisaggregatedParams as _BaseDisaggregatedParams
 from tensorrt_llm.executor.zmq_wire import (
     RawTensor,
     StrictProtoWireError,
@@ -3900,3 +3901,465 @@ def test_single_row_context_done_beam_slices_tokens_and_gates_logprobs_on_sampli
     assert n2_result.context_phase_params.first_gen_tokens == [101, 102, 103, 104]
     assert n2_result.first_gen_log_probs is not None
     assert len(n2_result.first_gen_log_probs) == 4
+
+
+class _SignedHandoffDisaggParams(_BaseDisaggregatedParams):
+    """Picklable DisaggregatedParams carrying a pre-built SignedHandoff for fallback tests."""
+
+    def __init__(self, *, signed_handoff: object, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.signed_handoff = signed_handoff
+
+
+def test_disagg_prompt_embeds_context_handoff_and_generation_roundtrip() -> None:
+    """Disaggregated context_only -> handoff -> generation_only preserves prompt_embeds cleanly."""
+    import torch
+
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire import disagg_codec
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        decode_request_proto,
+        encode_generation_requests,
+    )
+    from tensorrt_llm.executor.zmq_wire.prompt_embeds_codec import encode_prompt_embeds_identity
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        _reconstruct_generation_request,
+        reset_worker_wire_state,
+        worker_publish_responses,
+    )
+    from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds, build_prompt_embeds
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    rows = torch.tensor([[0.25, -0.5, 1.5, 0.75], [2.0, -1.0, 0.5, 0.25]], dtype=torch.bfloat16)
+    token_ids, embeds = build_prompt_embeds([10, 0, 20, 0], rows, [False, True, False, True])
+    identity = embeds.identity_only()
+    _, other_embeds = build_prompt_embeds([10, 0, 20, 0], rows + 1.0, [False, True, False, True])
+    other_identity = other_embeds.identity_only()
+
+    # 1. context_only request carries rows in Request.prompt_embeds, NOT in KvHandoff.
+    ctx_dp = DisaggregatedParams(request_type="context_only")
+    ctx_req = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=1),
+        disaggregated_params=ctx_dp,
+        prompt_embeds=embeds,
+    ).set_id(1201)
+    ctx_cmsg = encode_generation_requests([ctx_req])
+    ctx_proto = ctx_cmsg.submit_batch.requests[0]
+    assert ctx_proto.HasField("prompt_embeds")
+    assert ctx_proto.prompt_embeds.HasField("embeds")
+    assert not ctx_proto.disagg.HasField("handoff")
+
+    class _Lane:
+        def __init__(self, key: bytes) -> None:
+            self.hmac_key = key
+            self.sent: list[bytes] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+    key = os.urandom(32)
+    lane = _Lane(key)
+    worker = _fake_worker(result_queue=lane)
+    reset_worker_wire_state(worker)
+    rebuilt_ctx = _reconstruct_generation_request(decode_request_proto(ctx_proto), worker=worker)
+    assert rebuilt_ctx.prompt_embeds is not None
+    assert torch.equal(rebuilt_ctx.prompt_embeds.embeds, embeds.embeds)
+
+    # 2. Worker publishes CONTEXT_DONE; KvHandoff carries identity (field 23) without rows.
+    assert (
+        worker_publish_responses(
+            worker,
+            [ZmqStepResponse(1201, 1201, result=_context_result())],
+            mode="strict",
+        )
+        is True
+    )
+    (dec_ctx,) = proxy_decode_raw_frame(lane.sent[0], key)
+    dec_res = require_step_result(dec_ctx)
+    assert isinstance(dec_res.context_phase_params, ZmqContextPhaseParams)
+    assert dec_res.context_phase_params.prompt_embeds is not None
+    assert dec_res.context_phase_params.prompt_embeds.embeds is None
+    assert dec_res.context_phase_params.prompt_embeds.digest == identity.digest
+
+    # GenerationResult without local request prompt_embeds recovers wire identity.
+    gen_res_wire_only = GenerationResult(
+        GenerationRequest(token_ids, SamplingParams(max_tokens=1)).set_id(1201),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+    )
+    gen_res_wire_only._handle_response(dec_ctx)
+    assert gen_res_wire_only.disaggregated_params.prompt_embeds is not None
+    assert gen_res_wire_only.disaggregated_params.prompt_embeds.digest == identity.digest
+
+    # GenerationResult with matching local request prompt_embeds succeeds via result().
+    gen_res_match = GenerationResult(
+        GenerationRequest(token_ids, SamplingParams(max_tokens=1), prompt_embeds=identity).set_id(
+            1201
+        ),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+    )
+    gen_res_match.queue.put(dec_ctx)
+    matched = gen_res_match.result(timeout=1.0)
+    assert matched.disaggregated_params is not None
+    assert matched.disaggregated_params.prompt_embeds is not None
+    assert matched.disaggregated_params.prompt_embeds.digest == identity.digest
+
+    # GenerationResult with conflicting local request prompt_embeds records a sticky terminal error
+    # so repeated result() calls also fail after is_final sets _done=True.
+    gen_res_conflict = GenerationResult(
+        GenerationRequest(
+            token_ids, SamplingParams(max_tokens=1), prompt_embeds=other_identity
+        ).set_id(1201),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+    )
+    gen_res_conflict.queue.put(dec_ctx)
+    with pytest.raises(ValueError, match="does not match"):
+        gen_res_conflict.result(timeout=1.0)
+    with pytest.raises(ValueError, match="does not match"):
+        gen_res_conflict.result(timeout=1.0)
+
+    # 3. Context-first generation_only with both req.prompt_embeds and dp.prompt_embeds sends
+    #    identity ONCE in KvHandoff.prompt_embeds (omitting Request.prompt_embeds).
+    gen_dp = DisaggregatedParams(
+        request_type="generation_only",
+        first_gen_tokens=[42],
+        ctx_request_id=1201,
+        opaque_state=b"opaque-state",
+        prompt_embeds=identity,
+    )
+    gen_req = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=4),
+        disaggregated_params=gen_dp,
+        prompt_embeds=identity,
+    ).set_id(1202)
+    gen_cmsg = encode_generation_requests([gen_req])
+    gen_proto = gen_cmsg.submit_batch.requests[0]
+    assert not gen_proto.HasField("prompt_embeds")
+    assert gen_proto.disagg.HasField("handoff")
+    ho = disagg_codec.decode_handoff(gen_proto.disagg.handoff)
+    assert ho["prompt_embeds"] is not None
+    assert ho["prompt_embeds"].digest == identity.digest
+
+    rebuilt_gen = _reconstruct_generation_request(decode_request_proto(gen_proto))
+    assert rebuilt_gen.prompt_embeds is not None
+    assert rebuilt_gen.disaggregated_params.prompt_embeds is rebuilt_gen.prompt_embeds
+    assert rebuilt_gen.prompt_embeds.digest == identity.digest
+    assert rebuilt_gen.prompt_embeds.embeds is None
+    assert rebuilt_gen.prompt_embeds.prefillable is False
+
+    # 4. dp-only (req.prompt_embeds is None) still restores req.prompt_embeds on the worker.
+    gen_dp_only = GenerationRequest(
+        token_ids, SamplingParams(max_tokens=4), disaggregated_params=gen_dp
+    ).set_id(1203)
+    rebuilt_dp_only = _reconstruct_generation_request(
+        decode_request_proto(encode_generation_requests([gen_dp_only]).submit_batch.requests[0])
+    )
+    assert rebuilt_dp_only.prompt_embeds is rebuilt_dp_only.disaggregated_params.prompt_embeds
+    assert rebuilt_dp_only.prompt_embeds.digest == identity.digest
+
+    # 5. req-only identity (dp.prompt_embeds is None) rides in Request.prompt_embeds.
+    gen_req_only_dp = DisaggregatedParams(
+        request_type="generation_only",
+        first_gen_tokens=[42],
+        ctx_request_id=1201,
+        opaque_state=b"opaque-state",
+    )
+    gen_req_only = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=4),
+        disaggregated_params=gen_req_only_dp,
+        prompt_embeds=identity,
+    ).set_id(1204)
+    gen_req_only_proto = encode_generation_requests([gen_req_only]).submit_batch.requests[0]
+    assert gen_req_only_proto.HasField("prompt_embeds")
+    assert not gen_req_only_proto.prompt_embeds.HasField("embeds")
+    rebuilt_req_only = _reconstruct_generation_request(decode_request_proto(gen_req_only_proto))
+    assert rebuilt_req_only.prompt_embeds is not None
+    assert rebuilt_req_only.prompt_embeds.digest == identity.digest
+
+    # 6. Conflicting req.prompt_embeds vs dp.prompt_embeds is rejected.
+    conflict_req = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=4),
+        disaggregated_params=gen_dp,
+        prompt_embeds=other_identity,
+    ).set_id(1205)
+    with pytest.raises(ValueError, match="do not match"):
+        encode_generation_requests([conflict_req])
+
+    # 7. Generation-first keeps rows in Request.prompt_embeds and NEVER puts field 23 in KvHandoff.
+    gf_dp = DisaggregatedParams(
+        request_type="generation_only",
+        schedule_style="generation_first",
+        ctx_request_id=1206,
+        opaque_state=b"gf-opaque",
+    )
+    gf_req = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=4),
+        disaggregated_params=gf_dp,
+        prompt_embeds=embeds,
+    ).set_id(1206)
+    gf_proto = encode_generation_requests([gf_req]).submit_batch.requests[0]
+    assert gf_proto.HasField("prompt_embeds") and gf_proto.prompt_embeds.HasField("embeds")
+    assert disagg_codec.decode_handoff(gf_proto.disagg.handoff)["prompt_embeds"] is None
+    rebuilt_gf = _reconstruct_generation_request(decode_request_proto(gf_proto))
+    assert rebuilt_gf.prompt_embeds is not None and rebuilt_gf.prompt_embeds.embeds is not None
+    assert torch.equal(rebuilt_gf.prompt_embeds.embeds, embeds.embeds)
+
+    # Generation-first handoff with field 23 is rejected on decode.
+    bad_gf_kv = pb.disagg_pb2.KvHandoff(
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+        opaque_state=b"gf-opaque",
+        prompt_embeds=encode_prompt_embeds_identity(identity),
+    )
+    bad_gf_signed = pb.disagg_pb2.SignedHandoff(handoff_bytes=bad_gf_kv.SerializeToString())
+    with pytest.raises(ValueError, match="GENERATION_FIRST"):
+        disagg_codec.decode_handoff(bad_gf_signed)
+
+    # 8. Pre-existing SignedHandoff is forwarded byte-identically (request_digest preserved),
+    #    MAC/key_id remains rejected, missing field 23 is supplemented via Request.prompt_embeds.
+    base_kv = pb.disagg_pb2.KvHandoff(
+        ctx_engine_request_id=1207,
+        first_gen_tokens=[42],
+        opaque_state=b"opaque-1207",
+        request_digest=b"\xab" * 32,
+        digest_version=1,
+    )
+    orig_signed = pb.disagg_pb2.SignedHandoff(
+        handoff_bytes=base_kv.SerializeToString(),
+    )
+    dp_signed = types.SimpleNamespace(
+        request_type="generation_only",
+        first_gen_tokens=[42],
+        ctx_request_id=1207,
+        opaque_state=b"opaque-1207",
+        prompt_embeds=identity,
+        signed_handoff=orig_signed,
+    )
+    req_signed = GenerationRequest(
+        token_ids, SamplingParams(max_tokens=4), disaggregated_params=dp_signed
+    ).set_id(1207)
+    signed_proto = encode_generation_requests([req_signed]).submit_batch.requests[0]
+    assert signed_proto.disagg.handoff.SerializeToString() == orig_signed.SerializeToString()
+    assert signed_proto.HasField("prompt_embeds")
+    assert not signed_proto.prompt_embeds.HasField("embeds")
+    rebuilt_signed = _reconstruct_generation_request(decode_request_proto(signed_proto))
+    assert rebuilt_signed.prompt_embeds is not None
+    assert rebuilt_signed.prompt_embeds.digest == identity.digest
+
+    # SignedHandoff with mac set remains rejected.
+    mac_signed = pb.disagg_pb2.SignedHandoff(
+        handoff_bytes=base_kv.SerializeToString(),
+        mac=b"\x01" * 32,
+    )
+    with pytest.raises(disagg_codec.DisaggNotSupportedError, match="MAC"):
+        disagg_codec.decode_handoff(mac_signed)
+
+    # SignedHandoff containing mismatched prompt_embeds is rejected.
+    kv_with_other = pb.disagg_pb2.KvHandoff(
+        ctx_engine_request_id=1208,
+        first_gen_tokens=[42],
+        opaque_state=b"opaque-1208",
+        prompt_embeds=encode_prompt_embeds_identity(other_identity),
+    )
+    dp_signed_conflict = types.SimpleNamespace(
+        request_type="generation_only",
+        first_gen_tokens=[42],
+        ctx_request_id=1208,
+        opaque_state=b"opaque-1208",
+        prompt_embeds=identity,
+        signed_handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_with_other.SerializeToString()),
+    )
+    with pytest.raises(ValueError, match="SignedHandoff"):
+        encode_generation_requests(
+            [
+                GenerationRequest(
+                    token_ids, SamplingParams(max_tokens=4), disaggregated_params=dp_signed_conflict
+                ).set_id(1208)
+            ]
+        )
+    assert isinstance(rebuilt_signed.prompt_embeds, PromptEmbeds)
+
+    # 9. SignedHandoff-only generation request (no Request.prompt_embeds, no dp.prompt_embeds):
+    #    - Rejected against v1.4 peer in strict mode and falls back to pickle in auto mode;
+    #    - Enforces prompt-tail omission and position bounds checks on encode.
+    kv_only = pb.disagg_pb2.KvHandoff(
+        ctx_engine_request_id=1209,
+        first_gen_tokens=[42],
+        opaque_state=b"opaque-1209",
+        prompt_embeds=encode_prompt_embeds_identity(identity),
+    )
+    signed_only = pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_only.SerializeToString())
+    dp_signed_only = types.SimpleNamespace(
+        request_type="generation_only",
+        first_gen_tokens=[42],
+        ctx_request_id=1209,
+        opaque_state=b"opaque-1209",
+        signed_handoff=signed_only,
+    )
+    req_signed_only = GenerationRequest(
+        token_ids, SamplingParams(max_tokens=4), disaggregated_params=dp_signed_only
+    ).set_id(1209)
+
+    from tensorrt_llm.executor.zmq_wire.transport import StrictProtoWireError
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
+
+    class _SendQueue:
+        def __init__(self, hmac_key: bytes) -> None:
+            self.hmac_key = hmac_key
+            self.sent: list[bytes] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+    v14_q = _SendQueue(key)
+    with pytest.raises(StrictProtoWireError, match="v1.5"):
+        proxy_send_request(v14_q, req_signed_only, mode="strict", peer_protocol_minor=4)
+    assert v14_q.sent == []
+    assert proxy_send_request(v14_q, req_signed_only, mode="auto", peer_protocol_minor=4) is False
+    assert v14_q.sent == []
+
+    # Real proxy._send_request() auto fallback populates prompt_embeds on the legacy pickled copy.
+    import pickle
+
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+
+    class _FallbackQueue:
+        def __init__(self, hmac_key: bytes) -> None:
+            self.hmac_key = hmac_key
+            self.put_items: list[object] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            raise AssertionError("v1.4 peer should not receive v1.5 wire frame")
+
+        def put(self, item: object) -> None:
+            self.put_items.append(pickle.loads(pickle.dumps(item, pickle.HIGHEST_PROTOCOL)))
+
+    dp_sub = _SignedHandoffDisaggParams(
+        request_type="generation_only",
+        first_gen_tokens=[42],
+        ctx_request_id=1209,
+        opaque_state=b"opaque-1209",
+        signed_handoff=signed_only,
+    )
+    req_fallback = GenerationRequest(
+        token_ids, SamplingParams(max_tokens=4), disaggregated_params=dp_sub
+    ).set_id(1209)
+    fb_proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
+    fb_queue = _FallbackQueue(key)
+    fb_proxy.request_queue = fb_queue  # type: ignore[assignment]
+    fb_proxy._request_sender = None
+    fb_proxy._frontend_id = 0
+    fb_proxy._wire_session_key = key
+    fb_proxy.peer_protocol_minor = 4
+    fb_proxy._frontend_postproc_pool = None
+    fb_proxy._serve_engine_wire_mode = "strict"
+    with pytest.raises(StrictProtoWireError, match="v1.5"):
+        fb_proxy._send_request(req_fallback)
+    assert fb_queue.put_items == []
+
+    fb_proxy._serve_engine_wire_mode = "auto"
+    assert fb_proxy._send_request(req_fallback) is True
+    assert len(fb_queue.put_items) == 1
+    sent_legacy = fb_queue.put_items[0]
+    assert sent_legacy.prompt_embeds is not None
+    assert sent_legacy.prompt_embeds.digest == identity.digest
+    assert sent_legacy.disaggregated_params.prompt_embeds is not None
+    assert sent_legacy.disaggregated_params.prompt_embeds.digest == identity.digest
+    # Original caller request is not mutated.
+    assert req_fallback.prompt_embeds is None
+    assert dp_sub.prompt_embeds is None
+
+    # DP-only generation_only request (no Request.prompt_embeds, no signed_handoff) also populates
+    # request.prompt_embeds on auto fallback to v1.4 pickle peer.
+    dp_only_fb = DisaggregatedParams(
+        request_type="generation_only",
+        first_gen_tokens=[42],
+        ctx_request_id=1214,
+        opaque_state=b"opaque-1214",
+        prompt_embeds=identity,
+    )
+    req_dp_only_fb = GenerationRequest(
+        token_ids, SamplingParams(max_tokens=4), disaggregated_params=dp_only_fb
+    ).set_id(1214)
+    fb_proxy._serve_engine_wire_mode = "strict"
+    with pytest.raises(StrictProtoWireError, match="v1.5"):
+        fb_proxy._send_request(req_dp_only_fb)
+    assert len(fb_queue.put_items) == 1
+    fb_proxy._serve_engine_wire_mode = "auto"
+    assert fb_proxy._send_request(req_dp_only_fb) is True
+    assert len(fb_queue.put_items) == 2
+    sent_dp_legacy = fb_queue.put_items[1]
+    assert sent_dp_legacy.prompt_embeds is not None
+    assert sent_dp_legacy.prompt_embeds.digest == identity.digest
+    assert req_dp_only_fb.prompt_embeds is None
+
+    # Prompt-tail omission on SignedHandoff-only request rejected on encode.
+    req_signed_tail = GenerationRequest(
+        token_ids, SamplingParams(max_tokens=4), disaggregated_params=dp_signed_only
+    ).set_id(1210)
+    req_signed_tail._prompt_tail_tokens = 1
+    with pytest.raises(ValueError, match="Prompt-tail"):
+        encode_generation_requests([req_signed_tail])
+
+    # Out-of-bounds positions inside SignedHandoff-only request rejected on encode.
+    req_signed_oob = GenerationRequest(
+        [10, 11], SamplingParams(max_tokens=4), disaggregated_params=dp_signed_only
+    ).set_id(1211)
+    with pytest.raises(ValueError, match="positions exceed prompt length"):
+        encode_generation_requests([req_signed_oob])
+
+    # 10. encode_result_handoff with pre-existing res.signed_handoff attaches missing identity,
+    #     rejects conflicting identity, and rejects MAC-signed handoffs.
+    res_with_unsigned = types.SimpleNamespace(signed_handoff=orig_signed)
+    attached = disagg_codec.encode_result_handoff(
+        res_with_unsigned, handle=1212, prompt_embeds=identity
+    )
+    decoded_attached = disagg_codec.decode_handoff(attached)
+    assert decoded_attached["prompt_embeds"] is not None
+    assert decoded_attached["prompt_embeds"].digest == identity.digest
+    assert decoded_attached["opaque_state"] == b"opaque-1207"
+    attached_kv = pb.disagg_pb2.KvHandoff()
+    attached_kv.ParseFromString(attached.handoff_bytes)
+    attached_kv.ClearField("prompt_embeds")
+    assert attached_kv == base_kv
+
+    # Matching existing identity is preserved without error.
+    same_attached = disagg_codec.encode_result_handoff(
+        types.SimpleNamespace(signed_handoff=attached), handle=1212, prompt_embeds=identity
+    )
+    assert same_attached.SerializeToString() == attached.SerializeToString()
+
+    # Conflicting identity on existing SignedHandoff raises ValueError.
+    with pytest.raises(ValueError, match="does not match"):
+        disagg_codec.encode_result_handoff(
+            types.SimpleNamespace(signed_handoff=attached),
+            handle=1212,
+            prompt_embeds=other_identity,
+        )
+
+    # MAC-signed handoff refuses prompt_embeds attachment.
+    with pytest.raises(disagg_codec.DisaggNotSupportedError, match="MAC"):
+        disagg_codec.encode_result_handoff(
+            types.SimpleNamespace(signed_handoff=mac_signed),
+            handle=1212,
+            prompt_embeds=identity,
+        )
+
+    # GENERATION_FIRST SignedHandoff refuses prompt_embeds attachment (matches decode_handoff).
+    gf_kv = pb.disagg_pb2.KvHandoff(
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+        opaque_state=b"gf-1213",
+    )
+    gf_signed = pb.disagg_pb2.SignedHandoff(handoff_bytes=gf_kv.SerializeToString())
+    with pytest.raises(ValueError, match="GENERATION_FIRST"):
+        disagg_codec.encode_result_handoff(
+            types.SimpleNamespace(signed_handoff=gf_signed),
+            handle=1213,
+            prompt_embeds=identity,
+        )
