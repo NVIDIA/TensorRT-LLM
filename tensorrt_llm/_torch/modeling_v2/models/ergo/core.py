@@ -134,7 +134,7 @@ from .ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum
 from .ops.gemm.ergo_decode_projection import DecodeProjectionPlan, ergo_decode_projection
 from .ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from .ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
-from .ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_replica_router
+from .ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_balanced_slots, ergo_replica_router
 from .ops.moe.ergo_router import DOT_ROWS, ergo_prefill_router, ergo_router, ergo_router_logits
 from .ops.residual.ergo_gated_residual import (
     PERSISTENT_JOIN_MIN_ROWS,
@@ -157,6 +157,8 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, TorchLlmArgs
 
     from .kernels.collective_residual_plan import CollectiveResidualPlan
+    from .kernels.replica_router import BalancedSlotPlan
+    from .kernels.routed_experts import DecodeExpertPlan
     from .kernels.small_projection import SharedProjectionPlan
     from .paged_attention import PagedGlobalAttention as AggregateGlobalAttention
 
@@ -685,6 +687,7 @@ class LayerTarget:
     _bind_context_batch = False
     _use_prefill_experts = False
     _pdl_join_rows = range(0)
+    _balance_rows = range(0)
     _verify_rows = range(0)
 
     def __init__(
@@ -721,6 +724,7 @@ class LayerTarget:
         self._decode_expert_plan = None
         self._dp_verify_experts: Callable[..., torch.Tensor] | None = None
         self._replica_plan = None
+        self._balance_plan: tuple[BalancedSlotPlan, DecodeExpertPlan] | None = None
         self._router_plan = None
         self._router_logits: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor] = (
             ergo_router_logits
@@ -747,7 +751,7 @@ class LayerTarget:
             self._decode_expert_plan = DecodeExpertPlan.build(
                 device, d.local_experts, enable_pdl=self._enable_pdl
             )
-            if d.replica_offset is not None:
+            if d.replica_offset is not None and not self._balance_rows:
                 from .kernels.replica_router import ReplicaRouterPlan
 
                 self._replica_plan = DecodeExpertPlan.build(
@@ -760,8 +764,9 @@ class LayerTarget:
                 from .kernels.collective_residual_plan import CollectiveResidualPlan
 
                 offset = 0 if self._replica_plan is not None else d.expert_offset
+                local = d.local_slots if self._replica_plan is not None else d.local_experts
                 self._collective = CollectiveResidualPlan.build(
-                    mapping, cfg.rms_norm_eps, offset, d.local_slots, enable_pdl=self._enable_pdl
+                    mapping, cfg.rms_norm_eps, offset, local, enable_pdl=self._enable_pdl
                 )
                 self._collective_rows = self._collective.max_tokens
                 if self._replica_plan is not None:
@@ -1264,6 +1269,11 @@ class LayerTarget:
                 # The next use of this private stream waits on the main stream,
                 # including the consumers of these temporary routing tensors.
                 main.wait_stream(router_stream)
+        if self._balance_plan is not None and captured and route_rows in self._balance_rows:
+            assignment, plan = self._balance_plan
+            ids = ergo_balanced_slots(ids, self._expert_rank, assignment)
+            expert, ones = L.slots, self._slot_ones
+            offset, local = 0, d.local_slots
         if expert is None:
             raise ValueError("A routed layer requires expert weights on every rank")
         if collective is not None:

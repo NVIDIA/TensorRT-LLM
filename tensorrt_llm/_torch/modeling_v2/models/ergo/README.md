@@ -308,9 +308,14 @@ left neighbor in the ring. Each window contains 32 experts at EP8 or 16
 at EP16. If you specify `initial_global_assignments`, all 63 layers must
 match this order.
 
-For decode steps of up to 36 rows, ranks select the same copy of each expert
-using the step's route counts. Prefill and larger decode steps use the
-original owners. With `FORCE_DETERMINISTIC=1`, repeat the same batch for
+Aggregate decode selects a copy of each expert for steps of up to 36 rows.
+On paged TP8 generation workers, replicas apply to captured verification
+batches of five to ten requests with PDL enabled. Each rank uses the same
+route counts to move whole experts to the next rank. A move is useful only
+when the resulting assignment reduces the maximum number of expert tiles
+on any rank. All other steps, including prefill, use the original owners.
+
+With `FORCE_DETERMINISTIC=1`, repeat the same batch for
 reproducibility. Changing the batch can change kernel selection, replica
 routing and BF16 rounding. Greedy output can therefore change with the other
 requests in the batch.

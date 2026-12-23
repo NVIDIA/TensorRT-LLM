@@ -132,13 +132,11 @@ def _validate_paged_worker(
         or args.kv_cache_compression_config is not None
         or cache.use_kv_cache_manager_v2 is False
         or cache.tokens_per_block != PAGE
-        or config.moe_load_balancer is not None
-        or args.moe_config.load_balancer is not None
         or config.sparse_attention_config is not None
     ):
         raise NoTarget(
             "Paged Ergo requires TRTLLM attention and "
-            "native 32-token V2 pages without compression, sparse attention or expert replicas"
+            "native 32-token V2 pages without compression or sparse attention"
         )
     if (
         spec is None

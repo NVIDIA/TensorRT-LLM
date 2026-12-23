@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Single-CTA top-8 router and replica lookup for small Ergo decode batches.
+"""Single-CTA top-8 routing and replica lookup for Ergo decode batches.
 
 Each token warp picks experts in descending score order, with the lower ID
 breaking ties. A final warp balances routes between adjacent owners while
@@ -490,6 +490,51 @@ def _sum_top8(p: Float32) -> Float32:
     return add_rn(total, shfl_xor_f32(total, 2))
 
 
+def _ring_flow(pr: list[Int32], um: Int32, lane: Int32, ro: Int32) -> tuple[Int32, Int32]:
+    """Return the tile budget that owner ro can hand off and the peak load before moving."""
+    R = len(pr)
+    LGR = R.bit_length() - 1
+    zero = Int32(0)
+    tot = pr[0]
+    pm = pr[0]
+    for k in range(1, R):
+        tot = tot + pr[k]
+        pm = max_i32(pm, pr[k])
+    lo = max_i32(shr_s32(tot + (R - 1), Int32(LGR)), um)  # (total + R - 1) // R, total >= 0
+    cg = lane % NCAND  # this lane's candidate (lanes 8.. repeat lanes 0..7)
+    num = (pm - lo - 4) * (cg - 3)
+    q4 = shr_s32(
+        num + (shr_s32(num, Int32(31)) & 3), Int32(2)
+    )  # C-style num / 4 (rounds toward zero)
+    lc = sel_i32(lt_i32(cg, Int32(4)), lo + cg, lo + 4 + q4)
+    lc = min_i32(lc, max_i32(pm, lo))
+    # RANKS Jacobi sweeps from zero, out = max(0, d[r] + out[r - 1]), d = P - L, in closed form: after n
+    # sweeps out[r] = max(0, max over m = 1..n of the sum of d over the m ranks ending at r); n = RANKS by
+    # log2(RANKS) doublings of (window sum, best prefix). Integers: the same values as the sweeps.
+    sm = [pr[k] - lc for k in range(R)]
+    bm = [pr[k] - lc for k in range(R)]
+    wnd = 1
+    for _st in range(LGR):
+        bm = [max_i32(bm[k], sm[k] + bm[(k - wnd) % R]) for k in range(R)]
+        sm = [sm[k] + sm[(k - wnd) % R] for k in range(R)]
+        wnd *= 2
+    fl = [max_i32(bm[k], zero) for k in range(R)]
+    bad = lt_i32(pr[0], fl[0])
+    for k in range(1, R):
+        bad = bad | lt_i32(pr[k], fl[k])
+    idx = sel_i32(bad, Int32(NCAND), cg)
+    for dd in range(3):
+        idx = min_i32(idx, shfl_xor_i32(idx, 1 << dd))
+    found = lt_i32(idx, Int32(NCAND))
+    src = min_i32(idx, Int32(NCAND - 1))
+    outr = zero
+    for k in range(R):
+        sk = shfl_idx_i32(fl[k], src)
+        outr = sel_i32(eq_i32(ro, Int32(k)), sk, outr)
+    outr = sel_i32(found, outr, zero)
+    return outr, pm
+
+
 class _ReplicaRouter:
     """One CTA with interleaved token warps and one placement warp."""
 
@@ -500,7 +545,6 @@ class _ReplicaRouter:
         self.warps = warps
         self.le = EXPERTS // ranks  # experts a rank (16 at TEP16)
         self.lpr = self.le // 8  # lanes a rank in the placement warp (2 at TEP16, 4 at TEP8)
-        self.lg_r = ranks.bit_length() - 1
 
     @cute.jit
     def __call__(
@@ -547,7 +591,6 @@ class _ReplicaRouter:
         R: cutlass.Constexpr = self.ranks
         LE: cutlass.Constexpr = self.le
         LPR: cutlass.Constexpr = self.lpr
-        LGR: cutlass.Constexpr = self.lg_r
         zero = Int32(0)
         smem = SmemAllocator()
         buf = smem.allocate(SMEM_BYTES, 128)
@@ -653,44 +696,8 @@ class _ReplicaRouter:
             um = umx
             for dd in cutlass.range_constexpr(5):
                 um = max_i32(um, shfl_xor_i32(um, 16 >> dd))
-            tot = pr[0]
-            pm = pr[0]
-            for k in cutlass.range_constexpr(1, R):
-                tot = tot + pr[k]
-                pm = max_i32(pm, pr[k])
-            lo = max_i32(shr_s32(tot + (R - 1), Int32(LGR)), um)  # (total + R - 1) // R, total >= 0
-            cg = lane % NCAND  # this lane's candidate (lanes 8.. repeat lanes 0..7)
-            num = (pm - lo - 4) * (cg - 3)
-            q4 = shr_s32(
-                num + (shr_s32(num, Int32(31)) & 3), Int32(2)
-            )  # C-style num / 4 (rounds toward zero)
-            lc = sel_i32(lt_i32(cg, Int32(4)), lo + cg, lo + 4 + q4)
-            lc = min_i32(lc, max_i32(pm, lo))
-            # RANKS Jacobi sweeps from zero, out = max(0, d[r] + out[r - 1]), d = P - L, in closed form: after n
-            # sweeps out[r] = max(0, max over m = 1..n of the sum of d over the m ranks ending at r); n = RANKS by
-            # log2(RANKS) doublings of (window sum, best prefix). Integers: the same values as the sweeps.
-            sm = [pr[k] - lc for k in range(R)]
-            bm = [pr[k] - lc for k in range(R)]
-            wnd = 1
-            for _st in cutlass.range_constexpr(LGR):
-                bm = [max_i32(bm[k], sm[k] + bm[(k - wnd) % R]) for k in range(R)]
-                sm = [sm[k] + sm[(k - wnd) % R] for k in range(R)]
-                wnd *= 2
-            fl = [max_i32(bm[k], zero) for k in range(R)]
-            bad = lt_i32(pr[0], fl[0])
-            for k in cutlass.range_constexpr(1, R):
-                bad = bad | lt_i32(pr[k], fl[k])
-            idx = sel_i32(bad, Int32(NCAND), cg)
-            for dd in cutlass.range_constexpr(3):
-                idx = min_i32(idx, shfl_xor_i32(idx, 1 << dd))
-            found = lt_i32(idx, Int32(NCAND))
-            ro = lane // LPR  # owner rank of this lane's 8 experts
-            src = min_i32(idx, Int32(NCAND - 1))
-            outr = zero
-            for k in cutlass.range_constexpr(R):
-                sk = shfl_idx_i32(fl[k], src)
-                outr = sel_i32(eq_i32(ro, Int32(k)), sk, outr)
-            outr = sel_i32(found, outr, zero)
+            ro = lane // LPR
+            outr, _ = _ring_flow(pr, um, lane, ro)
             hpos = lane % LPR
             ex = zero
             for dl in cutlass.range_constexpr(1, LPR):
@@ -779,3 +786,134 @@ class ReplicaRouterPlan:
             stream,
         )
         return slots, weights
+
+
+@dsl_user_op
+def _load_id(addr, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(
+            T.i32(),
+            [_l(addr, loc, ip)],
+            "ld.global.cg.s32 $0, [$1];",
+            "=r,l,~{memory}",
+            True,
+            loc,
+            ip,
+        )
+    )
+
+
+class _BalancedSlots:
+    """One CTA per verification batch. Every rank computes the same eight transfer masks."""
+
+    @cute.jit
+    def __call__(
+        self, ids: Int64, out: Int64, routes: Int32, rank: Int32, tile: Int32, stream: cuda.CUstream
+    ) -> None:
+        self.kernel(ids, out, routes, rank, tile).launch(
+            grid=(1, 1, 1), block=(768, 1, 1), smem=SMEM_BYTES, stream=stream, use_pdl=True
+        )
+
+    @cute.kernel
+    def kernel(self, ids: Int64, out: Int64, routes: Int32, rank: Int32, tile: Int32) -> None:
+        t, _, _ = cute.arch.thread_idx()
+        tid = Int32(t)
+        lane, warp = tid % 32, tid // 32
+        zero = Int32(0)
+        smem = SmemAllocator()
+        # 256 histogram entries, followed by each owner's total, maximum and mask.
+        buf = smem.allocate(4 * (EXPERTS + 24), 128)
+        counts = Int32(buf.toint())
+        totals = counts + 4 * EXPERTS
+        peaks = totals + 32
+        masks = peaks + 32
+        if tid < EXPERTS:
+            st_s_s32(counts + 4 * tid, zero)
+        griddep_wait()
+        griddep_launch()
+        cute.arch.sync_threads()
+        expert = zero
+        if tid < routes:
+            expert = _load_id(ids + Int64(tid) * 4)
+            if (expert >= 0) & (expert < EXPERTS):
+                red_add_shared(counts + 4 * expert, 1)
+        cute.arch.sync_threads()
+
+        # Warp r owns 32 experts. Round each expert's route count up to whole tiles.
+        if tid < EXPERTS:
+            units = (ld_s_s32(counts + 4 * tid) + tile - 1) // tile
+            st_s_s32(counts + 4 * tid, units)
+            total, peak = units, units
+            for k in cutlass.range_constexpr(5):
+                total = total + shfl_xor_i32(total, 1 << k)
+                peak = max_i32(peak, shfl_xor_i32(peak, 1 << k))
+            if lane == 0:
+                st_s_s32(totals + 4 * warp, total)
+                st_s_s32(peaks + 4 * warp, peak)
+        cute.arch.sync_threads()
+
+        if warp == 0:
+            loads = [ld_s_s32(totals + 4 * r) for r in range(8)]
+            largest = zero
+            for r in cutlass.range_constexpr(8):
+                largest = max_i32(largest, ld_s_s32(peaks + 4 * r))
+            budget, old_peak = _ring_flow(loads, largest, lane, lane)
+            mask, moved = zero, zero
+            if lane < 8:
+                # First fit in descending local ID order. Skip an expert that does not fit.
+                for i in cutlass.range_constexpr(32):
+                    j = 31 - i
+                    cost = ld_s_s32(counts + 4 * (32 * lane + j))
+                    take = lt_i32(zero, cost) & (1 - lt_i32(budget, cost))
+                    bit = Int32(-2147483648) if i == 0 else Int32(1 << j)
+                    mask = mask | sel_i32(take, bit, zero)
+                    budget = budget - take * cost
+                    moved = moved + take * cost
+            incoming = shfl_idx_i32(moved, (lane + 7) % 8)
+            new_peak = zero
+            if lane < 8:
+                new_peak = ld_s_s32(totals + 4 * lane) - moved + incoming
+            for k in cutlass.range_constexpr(5):
+                new_peak = max_i32(new_peak, shfl_xor_i32(new_peak, 1 << k))
+            if lane < 8:
+                # All lanes discard their transfers if the realized peak did not improve.
+                st_s_s32(masks + 4 * lane, sel_i32(lt_i32(new_peak, old_peak), mask, zero))
+        cute.arch.sync_threads()
+
+        if tid < routes:
+            slot = Int32(SENTINEL)
+            if (expert >= 0) & (expert < EXPERTS):
+                owner, local = expert // 32, expert % 32
+                transfer = shr_s32(ld_s_s32(masks + 4 * owner), local) & 1
+                if (owner + transfer) % 8 == rank:
+                    slot = local + transfer * 32
+            st_g_s32(out + Int64(tid) * 4, slot)
+
+
+@dataclass(frozen=True)
+class BalancedSlotPlan:
+    """Compile once per paged TP8 decoder before graph capture."""
+
+    launch: Callable
+
+    @classmethod
+    def build(cls, device: torch.device) -> "BalancedSlotPlan":
+        with torch.cuda.device(device):
+            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            return cls(
+                cute.compile(
+                    _BalancedSlots(), Int64(0), Int64(0), Int32(1), Int32(0), Int32(8), stream
+                )
+            )
+
+    def run(self, ids: torch.Tensor, rank: int) -> torch.Tensor:
+        slots = torch.empty_like(ids)
+        self.launch(
+            Int64(ids.data_ptr()),
+            Int64(slots.data_ptr()),
+            Int32(ids.numel()),
+            Int32(rank),
+            Int32(8 if ids.shape[0] <= 64 else 16),
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        )
+        return slots
