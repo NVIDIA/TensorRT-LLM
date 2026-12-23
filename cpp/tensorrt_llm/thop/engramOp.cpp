@@ -43,7 +43,7 @@ bool engramSm103Supported()
 void engramAdpHashExchange(at::Tensor const& h0, at::Tensor const& h1, int64_t stride0, int64_t stride1,
     at::Tensor& counts, at::Tensor& state, at::Tensor& ticket, at::Tensor const& peers, int64_t flagsByteBase,
     int64_t count, int64_t rank, int64_t grid, int64_t nranks, int64_t numLayers, int64_t capacity, int64_t heads,
-    int64_t sleepNs, std::optional<at::Tensor> const& gathered, int64_t maxCount)
+    int64_t sleepNs, std::optional<at::Tensor> const& gathered, int64_t maxCount, bool cudaRlx)
 {
     TORCH_CHECK(
         h0.is_cuda() && h1.is_cuda() && counts.is_cuda() && state.is_cuda() && ticket.is_cuda() && peers.is_cuda(),
@@ -104,6 +104,7 @@ void engramAdpHashExchange(at::Tensor const& h0, at::Tensor const& h1, int64_t s
     params.capacity = static_cast<int32_t>(capacity);
     params.heads = static_cast<int32_t>(heads);
     params.sleepNs = static_cast<int32_t>(sleepNs);
+    params.cudaRlx = cudaRlx;
 
     ek::runAdpHashExchange(params, at::cuda::getCurrentCUDAStream(h0.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -113,7 +114,7 @@ void engramAdpOwnerPush(at::Tensor const& weight, at::Tensor const& scale, at::T
     at::Tensor const& counts, at::Tensor const& state, at::Tensor& ticket, at::Tensor const& peers,
     int64_t rowsByteBase, int64_t flagsByteBase, int64_t maxCount, int64_t numRows, int64_t grid, int64_t rank,
     int64_t nranks, int64_t layer, int64_t numLayers, int64_t capacity, int64_t heads, int64_t localHeads,
-    int64_t headStart, int64_t dim, int64_t rpt, bool mxfp4)
+    int64_t headStart, int64_t dim, int64_t rpt, bool mxfp4, bool cudaRlx)
 {
     TORCH_CHECK(weight.is_cuda() && scale.is_cuda() && offsets.is_cuda() && counts.is_cuda() && state.is_cuda()
             && ticket.is_cuda() && peers.is_cuda(),
@@ -152,13 +153,15 @@ void engramAdpOwnerPush(at::Tensor const& weight, at::Tensor const& scale, at::T
     params.dim = static_cast<int32_t>(dim);
     params.rpt = static_cast<int32_t>(rpt);
     params.mxfp4 = mxfp4;
+    params.cudaRlx = cudaRlx;
 
     ek::runAdpOwnerPush(params, at::cuda::getCurrentCUDAStream(offsets.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 at::Tensor engramAdpReceiveWait(at::Tensor const& state, at::Tensor const& peers, int64_t localRowsPtr,
-    int64_t flagsByteBase, int64_t localCount, int64_t cols, int64_t rank, int64_t nranks, int64_t sleepNs)
+    int64_t flagsByteBase, int64_t localCount, int64_t cols, int64_t rank, int64_t nranks, int64_t sleepNs,
+    bool cudaRlx)
 {
     TORCH_CHECK(state.is_cuda() && peers.is_cuda(), "engram_adp_receive_wait: tensors must be on CUDA");
     TORCH_CHECK(state.scalar_type() == at::kInt && peers.scalar_type() == at::kLong,
@@ -179,6 +182,7 @@ at::Tensor engramAdpReceiveWait(at::Tensor const& state, at::Tensor const& peers
     params.rank = static_cast<int32_t>(rank);
     params.nranks = static_cast<int32_t>(nranks);
     params.sleepNs = static_cast<int32_t>(sleepNs);
+    params.cudaRlx = cudaRlx;
 
     ek::runAdpReceiveWait(params, at::cuda::getCurrentCUDAStream(state.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -191,7 +195,9 @@ void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Ten
     std::optional<at::Tensor> const& kv, at::Tensor const& gateNormProd, at::Tensor const& preMix,
     at::Tensor const& normWeight, at::Tensor& residualOut, std::optional<at::Tensor> const& yBf16,
     std::optional<at::Tensor> const& yFp8, std::optional<at::Tensor> const& ySf,
-    std::optional<at::Tensor> const& tokenMask, double engramEps, double normEps, int64_t validRows)
+    std::optional<at::Tensor> const& tokenMask, double engramEps, double normEps, int64_t validRows,
+    std::optional<at::Tensor> const& packed, std::optional<at::Tensor> const& scales,
+    std::optional<at::Tensor> const& experts, int64_t numExperts)
 {
     TORCH_CHECK(hiddenIn.is_cuda() && hiddenIn.scalar_type() == at::kBFloat16 && hiddenIn.is_contiguous()
             && hiddenIn.dim() == 3 && hiddenIn.size(1) == ek::kEngramHcMult
@@ -297,6 +303,33 @@ void engramFusedGateCollapseNorm(std::optional<at::Tensor> const& xPrev, at::Ten
 
     c10::cuda::CUDAGuard const deviceGuard(hiddenIn.device());
     ek::FusedEngramGateCollapseNormParams params{};
+    if (packed || scales || experts)
+    {
+        auto valid = [&](std::optional<at::Tensor> const& t, at::ScalarType type)
+        {
+            return t && t->device() == dev && t->scalar_type() == type && t->is_contiguous()
+                && (reinterpret_cast<uintptr_t>(t->data_ptr()) & 15U) == 0U;
+        };
+        TORCH_CHECK(hasPost, "engram_fused_gate_collapse_norm: packed inputs require x_prev, post_mix and comb_mix");
+        constexpr int slots = ek::kEngramFoldSlots;
+        constexpr int blocks = ek::kEngramHiddenSize / ek::kEngramFoldBlockSize;
+        TORCH_CHECK(valid(packed, at::kByte)
+                && packed->sizes() == at::IntArrayRef({batchSize, slots, ek::kEngramHiddenSize / 2}),
+            "engram_fused_gate_collapse_norm: packed must be 16B-aligned contiguous CUDA uint8 [B, 6, 2560] on "
+            "hidden_in device");
+        TORCH_CHECK(valid(scales, at::kBFloat16) && scales->sizes() == at::IntArrayRef({batchSize, slots, blocks}),
+            "engram_fused_gate_collapse_norm: scales must be 16B-aligned contiguous CUDA BF16 [B, 6, 320] on hidden_in "
+            "device");
+        TORCH_CHECK(valid(experts, at::kLong) && experts->sizes() == at::IntArrayRef({batchSize, slots}),
+            "engram_fused_gate_collapse_norm: experts must be 16B-aligned contiguous CUDA int64 [B, 6] on hidden_in "
+            "device");
+        TORCH_CHECK(numExperts > 0 && numExperts <= INT32_MAX,
+            "engram_fused_gate_collapse_norm: num_experts must be a positive int32");
+        params.packed = packed->data_ptr<uint8_t>();
+        params.scales = reinterpret_cast<__nv_bfloat16 const*>(scales->data_ptr());
+        params.experts = experts->data_ptr<int64_t>();
+        params.numExperts = static_cast<int32_t>(numExperts);
+    }
     params.xPrev = hasPost ? reinterpret_cast<__nv_bfloat16 const*>(xPrev->data_ptr()) : nullptr;
     params.hiddenIn = reinterpret_cast<__nv_bfloat16 const*>(hiddenIn.data_ptr());
     params.postMixPrev = hasPost ? postMix->data_ptr<float>() : nullptr;
@@ -506,7 +539,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "Tensor(a!) counts, Tensor(b!) state, Tensor(c!) ticket, Tensor peers, "
         "int flags_byte_base, int count, int rank, int grid, "
         "int nranks, int num_layers, int capacity, int heads, int sleep_ns=128, "
-        "Tensor(d!)? gathered=None, int max_count=0) -> ()");
+        "Tensor(d!)? gathered=None, int max_count=0, bool cuda_rlx=False) -> ()");
     m.def(
         "engram_adp_owner_push("
         "Tensor weight, Tensor scale, Tensor offsets, Tensor counts, "
@@ -514,18 +547,20 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "int rows_byte_base, int flags_byte_base, int max_count, int num_rows, "
         "int grid, int rank, int nranks, int layer, int num_layers, "
         "int capacity, int heads, int local_heads, int head_start, "
-        "int dim, int rpt, bool mxfp4) -> ()");
+        "int dim, int rpt, bool mxfp4, bool cuda_rlx=False) -> ()");
     m.def(
         "engram_adp_receive_wait("
         "Tensor state, Tensor peers, int local_rows_ptr, int flags_byte_base, "
-        "int local_count, int cols, int rank, int nranks, int sleep_ns=64) -> Tensor");
+        "int local_count, int cols, int rank, int nranks, int sleep_ns=64, bool cuda_rlx=False) -> Tensor");
     m.def(
+        // With packed inputs, x_prev must contain only the shared expert output.
         "engram_fused_gate_collapse_norm("
         "Tensor? x_prev, Tensor hidden_in, Tensor? post_mix, Tensor? comb_mix, "
         "Tensor? kv, Tensor gate_norm_prod, Tensor pre_mix, Tensor norm_weight, "
         "Tensor(a!) residual_out, Tensor(b!)? y_bf16=None, Tensor(c!)? y_fp8=None, "
         "Tensor(d!)? y_sf=None, Tensor? token_mask=None, "
-        "float engram_eps=1e-5, float norm_eps=1e-6, int valid_rows=-1) -> ()");
+        "float engram_eps=1e-5, float norm_eps=1e-6, int valid_rows=-1, Tensor? packed=None, "
+        "Tensor? scales=None, Tensor? experts=None, int num_experts=0) -> ()");
     m.def(
         "engram_gate_sm103("
         "Tensor hidden, Tensor kv, Tensor weight_prod, Tensor(a!) output, "

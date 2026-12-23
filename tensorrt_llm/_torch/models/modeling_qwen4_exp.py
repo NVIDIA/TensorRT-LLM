@@ -1165,6 +1165,8 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
 
     # The GDN layers' Mamba metadata, whichever cache manager serves the model.
     mamba_metadata_cls = GDNMambaMetadata
+    # The context path resets the GDN state for a fresh request.
+    resets_recurrent_state_in_context = True
 
     supports_prompt_embeds = True
 
