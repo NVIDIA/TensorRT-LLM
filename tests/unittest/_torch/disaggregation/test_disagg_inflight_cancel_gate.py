@@ -674,7 +674,7 @@ def test_cpp_capability_is_config_scoped(
         impl=object(),
     )
 
-    transceiver = BindKvCacheTransceiver(Mock(), dist, kv_cache_manager, Mock(), config)
+    transceiver = BindKvCacheTransceiver(Mock(cp_size=1), dist, kv_cache_manager, Mock(), config)
 
     assert transceiver.consumes_transfer_buffer
     assert transceiver.supports_inflight_request_cancellation() is expected
