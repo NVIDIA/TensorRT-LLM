@@ -2606,9 +2606,9 @@ class DeepseekV41Attention(nn.Module):
         output_mxfp8 = None
         if (
             not self._small_m(q.shape[0])
+            and (native_mxfp8 or getattr(self, "_o_a_mxfp8_scale", None) is not None)
             and not self.inverse_rotary_emb.is_neox
             and positions.dtype == torch.int32
-            and (native_mxfp8 or getattr(self, "_o_a_mxfp8_scale", None) is not None)
             and (
                 native_mxfp8
                 or (
