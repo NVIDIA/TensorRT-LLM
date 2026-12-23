@@ -574,6 +574,64 @@ class FlashAttention4(AttentionOpWrapper):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
         return _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between, two_cta)
 
+    def split_key_available(self) -> bool:
+        """Whether ``split_key_forward`` can run in this process."""
+        return _flash_attn_fwd is not None
+
+    @torch.compiler.disable
+    def split_key_forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        softmax_scale: float,
+        seqused_k: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        num_splits: int = _FA4_TAIL_KEY_SPLITS,
+        two_cta: bool = False,
+    ) -> torch.Tensor:
+        """Run a non-causal split-key FA4 call, optionally writing into ``out``.
+
+        Used for short tail query blocks. Splitting keys across idle SMs avoids a partial
+        trailing scheduling round.
+
+        Args:
+            q: Query tensor with shape ``[B, Sq, H, D]`` in FP16 or BF16.
+            k: Key tensor with shape ``[B, Sk, H, D]`` matching ``q.dtype``.
+            v: Value tensor with shape ``[B, Sk, H, D]`` matching ``q.dtype``.
+            softmax_scale: Attention logit scale factor.
+            seqused_k: Optional int32 valid key lengths per batch item.
+            out: Optional preallocated output tensor with shape ``[B, Sq, H, D]``.
+            num_splits: Number of split-key partitions across SMs.
+            two_cta: Whether to enable FA4's 2-CTA forward policy.
+
+        Returns:
+            Attention output tensor with shape ``[B, Sq, H, D]`` in ``q.dtype``.
+        """
+        if (
+            q.dtype not in (torch.float16, torch.bfloat16)
+            or q.dtype != k.dtype
+            or q.dtype != v.dtype
+        ):
+            raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
+        if _flash_attn_fwd is None:
+            raise ImportError(
+                f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
+            ) from _flash_attn_fwd_import_error
+        with _fa4_forward_policy(two_cta):
+            output, _ = _call_fa4(
+                q,
+                k,
+                v,
+                softmax_scale,
+                False,
+                seqused_k,
+                out=out,
+                num_splits=num_splits,
+            )
+            return output
+
     def two_cta_forward_available(self) -> bool:
         """Whether a ``two_cta=True`` call can lift FA4's 2-CTA forward in this process.
 

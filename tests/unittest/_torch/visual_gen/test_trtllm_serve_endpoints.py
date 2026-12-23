@@ -1151,6 +1151,7 @@ class TestImageEdit:
         model: str = "Qwen/Qwen-Image-Layered",
         should_fail: bool = False,
         supports_image_edit: bool = True,
+        ref_slot_specs: Optional[dict] = None,
     ) -> MockVisualGen:
         from tensorrt_llm._torch.visual_gen.pipeline import RefSlotSpec, RoleSpec
 
@@ -1162,11 +1163,15 @@ class TestImageEdit:
             supports_image_edit=supports_image_edit,
             # Edit pipelines take joint conditioning images, not a first frame;
             # mirrors Qwen-Image-Edit's own slot declaration.
-            ref_slot_specs={
-                "image_reference": RefSlotSpec(
-                    modality="image", roles=[RoleSpec(role="reference", min=1, max=None)]
-                ),
-            },
+            ref_slot_specs=(
+                ref_slot_specs
+                if ref_slot_specs is not None
+                else {
+                    "image_reference": RefSlotSpec(
+                        modality="image", roles=[RoleSpec(role="reference", min=1, max=None)]
+                    ),
+                }
+            ),
         )
 
     def _client(
@@ -1398,33 +1403,78 @@ class TestImageEdit:
         assert "extra_params" in resp.json()["message"]
         assert gen.last_params is None
 
-    def test_image_edit_rejects_empty_image_list(self, tmp_path, monkeypatch):
-        """Empty image lists fail request validation before pipeline dispatch."""
+    @pytest.mark.parametrize(
+        ("extra_fields", "expected_message"),
+        [
+            ({"image": []}, "image"),
+            ({"image_reference": []}, "image_reference"),
+            ({}, "exactly one of 'image' or 'image_reference'"),
+            (
+                {
+                    "image": _b64_white_png_1x1(),
+                    "image_reference": {"content": _b64_white_png_1x1(), "format": "base64"},
+                },
+                "exactly one of 'image' or 'image_reference'",
+            ),
+        ],
+        ids=["empty-image", "empty-image-reference", "missing-both", "both-set"],
+    )
+    def test_image_edit_rejects_invalid_input_image_selection(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        extra_fields: dict[str, Any],
+        expected_message: str,
+    ) -> None:
+        """Missing, empty, or dual input image fields fail request validation."""
         client, gen = self._client(tmp_path, monkeypatch)
 
         resp = client.post(
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": [],
+                **extra_fields,
                 "response_format": "b64_json",
             },
         )
 
         assert resp.status_code == 422
-        _assert_llm_envelope(resp.json(), code=422, message_contains="image")
+        _assert_llm_envelope(resp.json(), code=422, message_contains=expected_message)
         assert gen.last_params is None
         assert list(tmp_path.iterdir()) == []
 
-    def test_image_edit_rejects_non_image_base64_input(self, tmp_path, monkeypatch):
-        """Decoded image-edit bytes must be a supported image before disk write."""
-        client, gen = self._client(tmp_path, monkeypatch)
+    @pytest.mark.parametrize(
+        "source",
+        ["image-base64", "image_reference-base64", "image_reference-path"],
+    )
+    def test_image_edit_rejects_non_image_input(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+    ) -> None:
+        """Image-edit bytes must be a valid PNG/JPEG image for every input form."""
+        output_dir = tmp_path / "out"
+        output_dir.mkdir()
+        client, gen = self._client(output_dir, monkeypatch)
+        encoded = base64.b64encode(b"not an image").decode("utf-8")
+        if source == "image-base64":
+            input_fields: dict[str, Any] = {"image": encoded}
+        elif source == "image_reference-base64":
+            input_fields = {"image_reference": {"content": encoded, "format": "base64"}}
+        else:
+            input_dir = tmp_path / "in"
+            input_dir.mkdir()
+            bad_file = input_dir / "bad.bin"
+            bad_file.write_bytes(b"not an image")
+            monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(input_dir))
+            input_fields = {"image_reference": {"content": str(bad_file), "format": "path"}}
 
         resp = client.post(
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": base64.b64encode(b"not an image").decode("utf-8"),
+                **input_fields,
                 "response_format": "b64_json",
             },
         )
@@ -1436,7 +1486,7 @@ class TestImageEdit:
             message_contains="image edit input is not a PNG/JPEG image",
         )
         assert gen.last_params is None
-        assert list(tmp_path.iterdir()) == []
+        assert list(output_dir.iterdir()) == []
 
     def test_image_edit_rejects_non_image_upload_input(self, tmp_path, monkeypatch):
         """Multipart image-edit bytes are sniffed before materialization."""
@@ -1478,15 +1528,21 @@ class TestImageEdit:
         assert "mask input is not supported" in resp.json()["message"]
         assert gen.last_params is None
 
-    def test_image_edit_rejects_too_many_input_images(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("field", ["image", "image_reference"])
+    def test_image_edit_rejects_too_many_input_images(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+    ) -> None:
         """Input image count is capped before files are materialized."""
         client, gen = self._client(tmp_path, monkeypatch)
+        item: Any = _b64_white_png_1x1()
+        if field == "image_reference":
+            item = {"content": item, "format": "base64"}
 
         resp = client.post(
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": [_b64_white_png_1x1()] * 17,
+                field: [item] * 17,
                 "response_format": "b64_json",
             },
         )
@@ -1544,7 +1600,25 @@ class TestImageEdit:
         assert gen.last_params is None
         assert list(tmp_path.iterdir()) == []
 
-    def test_image_edit_rejects_oversized_base64_image_before_decode(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("image", "A" * 13),
+            ("image_reference", {"content": "A" * 13, "format": "base64"}),
+            (
+                "image_reference",
+                {"content": f"data:image/png;base64,{'A' * 13}", "format": "base64"},
+            ),
+        ],
+        ids=["image", "image_reference-raw", "image_reference-data-uri"],
+    )
+    def test_image_edit_rejects_oversized_base64_image_before_decode(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        field: str,
+        value: Any,
+    ) -> None:
         """Base64 image size is capped before allocating decoded bytes."""
         from tensorrt_llm.serve.api.visual_gen import utils as visual_gen_utils
 
@@ -1560,7 +1634,7 @@ class TestImageEdit:
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": "A" * 13,
+                field: value,
                 "response_format": "b64_json",
             },
         )
@@ -1613,6 +1687,231 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 400
+        assert gen.last_params is None
+
+    @pytest.mark.parametrize("reference_kind", ["path", "base64", "data-uri"])
+    def test_image_edit_reference_reaches_the_engine_as_its_bytes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        reference_kind: str,
+    ) -> None:
+        """Each supported ``image_reference`` form resolves to bytes and preserves role."""
+        from tensorrt_llm.serve.api.visual_gen.protocol import ImageEditRequest
+        from tensorrt_llm.serve.api.visual_gen.utils import request_reads_files
+
+        png = _write_reference_png(tmp_path)
+        raw_b64 = base64.b64encode(png.read_bytes()).decode("utf-8")
+        ref_item = {
+            "path": {"content": str(png), "format": "path", "role": "reference"},
+            "base64": {"content": raw_b64, "format": "base64", "role": "reference"},
+            "data-uri": {
+                "content": f"data:image/png;base64,{raw_b64}",
+                "format": "base64",
+                "role": "reference",
+            },
+        }[reference_kind]
+        assert request_reads_files(
+            ImageEditRequest(prompt="split layers", image_reference=ref_item)
+        ) is (reference_kind == "path")
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": ref_item,
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert gen.last_route_params is not None
+        assert gen.last_route_params.image_reference is not None
+        assert gen.last_route_params.image_reference[0].format == "bytes"
+        assert gen.last_route_params.image_reference[0].role == "reference"
+        assert gen.last_ref_bytes["image_reference"] == [png.read_bytes()]
+
+    def test_image_edit_rejects_non_base64_data_uri_reference(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``image_reference`` data URIs must declare ``;base64``."""
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": {"content": "data:image/png,abc", "format": "base64"},
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "only base64 data: URIs" in resp.json()["message"]
+        assert gen.last_params is None
+
+    @pytest.mark.parametrize("with_path_prefix", [False, True], ids=["single-url", "path-then-url"])
+    def test_image_edit_rejects_url_image_reference_before_io(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        with_path_prefix: bool,
+    ) -> None:
+        """``format='url'`` is rejected with HTTP 400 without fetching URLs or reading paths."""
+        from tensorrt_llm.serve.api.visual_gen import utils as visual_gen_utils
+        from tensorrt_llm.serve.api.visual_gen.protocol import ImageEditRequest
+
+        png = _write_reference_png(tmp_path)
+        url_item = {"content": "https://example.com/ref.png", "format": "url"}
+        image_ref: Any = (
+            [{"content": str(png), "format": "path"}, url_item] if with_path_prefix else url_item
+        )
+        if not with_path_prefix:
+            assert (
+                visual_gen_utils.request_reads_files(
+                    ImageEditRequest(prompt="split layers", image_reference=url_item)
+                )
+                is False
+            )
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            "tensorrt_llm.visual_gen.params._safe_request_get",
+            lambda *args, **kwargs: pytest.fail("URL fetch must not run for image edits"),
+        )
+        monkeypatch.setattr(
+            visual_gen_utils,
+            "read_allowed_local_media",
+            lambda *args, **kwargs: pytest.fail("path read must not run when url is present"),
+        )
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": image_ref,
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "format='url'" in resp.json()["message"]
+        assert gen.last_params is None
+
+    def test_image_edit_path_reference_is_refused_without_an_input_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", raising=False)
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": {
+                    "content": str(_write_reference_png(tmp_path)),
+                    "format": "path",
+                },
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "Local media paths are not accepted" in resp.json()["message"]
+        assert gen.last_params is None
+
+    def test_image_edit_path_reference_enforces_byte_limits(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Path references enforce both the per-image cap (before reading) and total cap."""
+        from tensorrt_llm.inputs import media_io
+        from tensorrt_llm.serve.api.visual_gen import utils as visual_gen_utils
+
+        png = _write_reference_png(tmp_path)
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        client, gen = self._client(tmp_path, monkeypatch)
+        path_item = {"content": str(png), "format": "path"}
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(visual_gen_utils, "IMAGE_EDIT_MAX_IMAGE_BYTES", 8)
+            ctx.setattr(
+                media_io,
+                "_read_open_media",
+                lambda *args, **kwargs: pytest.fail("oversized path file was read"),
+            )
+            resp = client.post(
+                "/v1/images/edits",
+                json={
+                    "prompt": "split layers",
+                    "image_reference": path_item,
+                    "response_format": "b64_json",
+                },
+            )
+        assert resp.status_code == 400, resp.text
+        assert "maximum allowed size of 8 bytes" in resp.json()["message"]
+        assert gen.last_params is None
+
+        monkeypatch.setattr(
+            visual_gen_utils, "IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES", 2 * png.stat().st_size - 1
+        )
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": [path_item, path_item],
+                "response_format": "b64_json",
+            },
+        )
+        assert resp.status_code == 400, resp.text
+        assert "total byte limit" in resp.json()["message"]
+        assert gen.last_params is None
+
+    def test_image_edit_rejects_excess_refs_against_pipeline_slot_spec_before_reading(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Pipeline ``ref_slot_specs`` caps reject excess edit images before disk reads."""
+        from tensorrt_llm._torch.visual_gen.pipeline import RefSlotSpec, RoleSpec
+        from tensorrt_llm.serve.api.visual_gen import utils as visual_gen_utils
+
+        png = _write_reference_png(tmp_path)
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            visual_gen_utils,
+            "read_allowed_local_media",
+            lambda *args, **kwargs: pytest.fail("path read must not run past slot max"),
+        )
+        client, gen = self._client(
+            tmp_path,
+            monkeypatch,
+            ref_slot_specs={
+                "image_reference": RefSlotSpec(
+                    modality="image", roles=[RoleSpec(role="reference", min=1, max=1)]
+                ),
+            },
+        )
+        path_item = {"content": str(png), "format": "path"}
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": [path_item, path_item],
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "accepts at most 1 references, got 2" in resp.json()["message"]
         assert gen.last_params is None
 
     async def _probe_health_during_edit(

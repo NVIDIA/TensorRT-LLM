@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -566,6 +566,14 @@ class GlmImageTransformerBlock(torch.nn.Module):
         return hidden_states, encoder_hidden_states
 
 
+if TYPE_CHECKING:
+
+    class _GlmImageConfig(Protocol):
+        patch_size: int
+        in_channels: int
+        num_train_timesteps: int
+
+
 class GlmImageTransformer2DModel(BaseDiffusionModel):
     def __init__(self, model_config: DiffusionModelConfig) -> None:
         super().__init__(model_config)
@@ -601,7 +609,7 @@ class GlmImageTransformer2DModel(BaseDiffusionModel):
         pooled_projection_dim = 2 * 2 * condition_dim
         inner_dim = num_attention_heads * attention_head_dim
 
-        self.config = type(
+        self.config: "_GlmImageConfig" = type(
             "Config",
             (),
             {

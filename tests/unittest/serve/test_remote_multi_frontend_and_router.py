@@ -1,0 +1,673 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU unit tests for remote multi-frontend serving, router plugins, and timeout alignment."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from tensorrt_llm.commands import serve as serve_mod
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.llmapi.disagg_utils import (
+    RouterConfig,
+    ServerRole,
+    extract_disagg_cfg,
+    extract_router_config,
+)
+from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+from tensorrt_llm.serve._frontend_processes import (
+    _init_multi_frontend_mode,
+    _spawn_attached_frontends,
+)
+from tensorrt_llm.serve.router import (
+    ConversationRouter,
+    PooledLoadBalancingRouter,
+    RoundRobinRouter,
+    Router,
+    create_router,
+    get_registered_routers,
+    register_router,
+    unregister_router,
+)
+
+pytestmark = pytest.mark.cpu_only
+
+# ---------------------------------------------------------------------------
+# Remote multi-frontend detection, spawning, UDS & Prometheus isolation
+# ---------------------------------------------------------------------------
+
+
+def test_init_multi_frontend_mode_detects_remote_attached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "127.0.0.1:50051")
+    monkeypatch.delenv("TLLM_REMOTE_FRONTEND_ATTACHED", raising=False)
+
+    launcher_mode = _init_multi_frontend_mode({"num_serve_frontends": 4}, enabled=True)
+    assert launcher_mode.num_frontends == 4
+    assert launcher_mode.is_attached_frontend is False
+    assert launcher_mode.is_launcher is True
+
+    monkeypatch.setenv("TLLM_REMOTE_FRONTEND_ATTACHED", "1")
+    attached_mode = _init_multi_frontend_mode({"num_serve_frontends": 4}, enabled=True)
+    assert attached_mode.num_frontends == 4
+    assert attached_mode.is_attached_frontend is True
+    assert attached_mode.is_launcher is False
+
+    # Without TLLM_ENGINE_ENDPOINT, TLLM_REMOTE_FRONTEND_ATTACHED alone must not trigger attach.
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+    local_mode = _init_multi_frontend_mode({"num_serve_frontends": 4}, enabled=True)
+    assert local_mode.is_attached_frontend is False
+    assert local_mode.is_launcher is True
+
+
+def test_spawn_attached_frontends_remote_grpc_propagates_env_without_ipc_attach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned: list[tuple[list[str], dict[str, str], tuple[int, ...]]] = []
+
+    class _FakeChild:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def poll(self) -> int | None:
+            return None
+
+    def _fake_popen(
+        argv: list[str],
+        *,
+        env: dict[str, str],
+        pass_fds: list[int],
+    ) -> _FakeChild:
+        spawned.append((list(argv), dict(env), tuple(pass_fds)))
+        ready_fd = int(env["TLLM_FRONTEND_READY_FD"])
+        os.write(ready_fd, b"R")
+        return _FakeChild(pid=1000 + len(spawned))
+
+    monkeypatch.setattr("tensorrt_llm.serve._frontend_processes.subprocess.Popen", _fake_popen)
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "127.0.0.1:50051")
+    monkeypatch.setenv("TLLM_EXECUTOR_ATTACH_INFO", "should-be-stripped")
+
+    fake_executor = SimpleNamespace(
+        is_external_grpc_engine=True,
+        endpoint="127.0.0.1:50051",
+    )
+    fake_llm = SimpleNamespace(
+        _executor=fake_executor,
+        input_processor=SimpleNamespace(runs_without_gpu=True),
+        args=SimpleNamespace(gpus_per_node=1),
+    )
+
+    children = _spawn_attached_frontends(
+        fake_llm,
+        3,
+        extra_env={"TLLM_SERVE_LAUNCHER_UDS": "/tmp/launcher.sock"},
+    )
+    assert len(children) == 2
+    assert len(spawned) == 2
+
+    for idx, (argv, env, pass_fds) in enumerate(spawned, start=1):
+        assert "--gpus_per_node" in argv
+        assert env["TLLM_ENGINE_ENDPOINT"] == "127.0.0.1:50051"
+        assert env["TLLM_REMOTE_FRONTEND_ATTACHED"] == "1"
+        assert env["TLLM_EXECUTOR_FRONTEND_ID"] == str(idx)
+        assert env["TLLM_DISABLE_MPI"] == "1"
+        assert env["TLLM_SERVE_LAUNCHER_UDS"] == "/tmp/launcher.sock"
+        assert "TLLM_EXECUTOR_ATTACH_INFO" not in env
+        assert env["CUDA_VISIBLE_DEVICES"] == ""
+        assert len(pass_fds) == 1
+
+
+def test_listen_on_launcher_uds_and_prometheus_dir_for_remote_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", "unused")
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+    fake_llm = SimpleNamespace(
+        _executor=SimpleNamespace(_multi_frontend_ipc_dir=str(tmp_path)),
+        args=SimpleNamespace(return_perf_metrics=True, perf_metrics_output_dir=None),
+    )
+    sock, uds_path = serve_mod._listen_on_launcher_uds(fake_llm)
+    try:
+        assert Path(uds_path).parent == tmp_path
+        assert Path(uds_path).exists()
+        serve_mod._share_prometheus_multiproc_dir(fake_llm, os.path.dirname(uds_path))
+        prom_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        assert prom_dir is not None
+        assert Path(prom_dir).parent == tmp_path
+        # Second call is a no-op (single shared directory across launcher and attached frontends).
+        serve_mod._share_prometheus_multiproc_dir(fake_llm, os.path.dirname(uds_path))
+        assert os.environ.get("PROMETHEUS_MULTIPROC_DIR") == prom_dir
+    finally:
+        sock.close()
+
+
+# ---------------------------------------------------------------------------
+# Custom router plugin registration, module:Class loader, strict ConversationRouter
+# ---------------------------------------------------------------------------
+
+
+class _DemoCustomRouter(RoundRobinRouter):
+    def __init__(
+        self,
+        server_role: ServerRole,
+        servers: list[str],
+        metadata_server_cfg: object = None,
+        metadata_server: object = None,
+        *,
+        custom_weight: float = 1.0,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(server_role, servers, metadata_server_cfg, metadata_server, **kwargs)
+        self.custom_weight = custom_weight
+
+
+class _DemoCustomConversationRouter(ConversationRouter):
+    def __init__(
+        self,
+        server_role: ServerRole,
+        servers: list[str] | None = None,
+        metadata_server_cfg: object = None,
+        metadata_server: object = None,
+        *,
+        custom_flag: bool = False,
+        active_kv_ttl_s: float = 0.0,
+        server_preparation_func: object = None,
+        disagg_node_id: int = 0,
+    ) -> None:
+        super().__init__(
+            server_role=server_role,
+            servers=servers,
+            metadata_server_cfg=metadata_server_cfg,
+            metadata_server=metadata_server,
+            active_kv_ttl_s=active_kv_ttl_s,
+            server_preparation_func=server_preparation_func,
+            disagg_node_id=disagg_node_id,
+        )
+        self.custom_flag = custom_flag
+
+
+class _AbstractBrokenRouter(Router):
+    pass
+
+
+def test_register_and_create_custom_router_by_name() -> None:
+    name = "unit_test_custom_rr"
+    unregister_router(name)
+    try:
+        returned = register_router(name, _DemoCustomRouter)
+        assert returned is _DemoCustomRouter
+        assert get_registered_routers()[name] is _DemoCustomRouter
+
+        # Duplicate registration without overwrite fails.
+        with pytest.raises(ValueError, match="already registered"):
+            register_router(name, _DemoCustomRouter)
+
+        # Overwrite succeeds.
+        register_router(name, _DemoCustomRouter, overwrite=True)
+
+        router = create_router(
+            RouterConfig(type="UNIT_TEST_CUSTOM_RR", args={"custom_weight": 2.5}),
+            ["http://s0:8000", "http://s1:8000"],
+        )
+        assert isinstance(router, _DemoCustomRouter)
+        assert router.custom_weight == 2.5
+    finally:
+        unregister_router(name)
+    assert name not in get_registered_routers()
+
+
+def test_register_router_rejects_builtin_override_and_invalid_classes() -> None:
+    for builtin_name in ("round_robin", "load_balancing", "kv_cache_aware", "conversation"):
+        with pytest.raises(ValueError, match="Cannot override built-in"):
+            register_router(builtin_name, _DemoCustomRouter)
+
+    with pytest.raises(ValueError, match="must not contain ':'"):
+        register_router("pkg:cls", _DemoCustomRouter)
+
+    with pytest.raises(ValueError, match="non-empty string"):
+        register_router("   ", _DemoCustomRouter)
+
+    bad_classes: tuple[object, ...] = (Router, _AbstractBrokenRouter, dict, "not-a-class")
+    for bad_cls in bad_classes:
+        with pytest.raises(ValueError, match="concrete subclass of Router"):
+            register_router("bad_router_unit_test", bad_cls)
+
+
+def test_create_router_loads_external_module_plugin_and_preserves_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod_name = "_unit_test_router_plugin_mod"
+    fake_mod = types.ModuleType(mod_name)
+    setattr(fake_mod, "MixedCaseRouter", _DemoCustomRouter)
+    setattr(fake_mod, "MixedCaseConvRouter", _DemoCustomConversationRouter)
+    setattr(fake_mod, "NotARouter", object)
+    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+
+    # extract_router_config preserves mixed-case plugin specs while lowercasing built-ins.
+    cfg = extract_router_config(
+        {"router": {"type": f"{mod_name}:MixedCaseRouter", "custom_weight": 3.0}}
+    )
+    assert cfg.type == f"{mod_name}:MixedCaseRouter"
+    router = create_router(cfg, ["http://s0:8000"])
+    assert isinstance(router, _DemoCustomRouter)
+    assert router.custom_weight == 3.0
+
+    # Custom subclass of ConversationRouter may use active_kv_ttl_s.
+    conv_cfg = RouterConfig(
+        type=f"{mod_name}:MixedCaseConvRouter",
+        args={"custom_flag": True, "active_kv_ttl_s": 5.0},
+    )
+    conv_router = create_router(conv_cfg, ["http://s0:8000"])
+    assert isinstance(conv_router, _DemoCustomConversationRouter)
+    assert conv_router.custom_flag is True
+
+    # Invalid plugin specs and non-Router classes are rejected cleanly.
+    for bad_spec in (
+        "nonexistent_module_xyz_123:Cls",
+        f"{mod_name}:MissingClass",
+        f"{mod_name}:NotARouter",
+        ":MissingModule",
+        f"{mod_name}:",
+        "bad-mod.name:Cls",
+        "unregistered_router_name",
+    ):
+        with pytest.raises(ValueError):
+            create_router(RouterConfig(type=bad_spec), ["http://s0:8000"])
+
+
+def test_conversation_router_rejects_unknown_kwargs_and_accepts_extracted_config() -> None:
+    bad_kwargs: dict[str, object] = {"unknown_typo_option": True}
+    with pytest.raises(TypeError):
+        ConversationRouter(
+            server_role=ServerRole.CONTEXT,
+            servers=["http://ctx0:8000"],
+            **bad_kwargs,
+        )
+
+    with pytest.raises(TypeError):
+        create_router(
+            RouterConfig(type="conversation", args={"late_bind": True}),
+            ["http://ctx0:8000"],
+        )
+
+    # Valid server_cfg with max_batch_size/max_num_tokens extracts cleanly for conversation router.
+    disagg_cfg = extract_disagg_cfg(
+        context_servers={
+            "max_batch_size": 128,
+            "max_num_tokens": 8192,
+            "enable_tokenization_cache": True,
+            "kv_cache_config": {"tokens_per_block": 64},
+            "router": {"type": "Conversation", "active_kv_ttl_s": 10.0},
+        }
+    )
+    router = create_router(disagg_cfg.ctx_router_config, ["http://ctx0:8000"])
+    assert isinstance(router, ConversationRouter)
+
+
+# ---------------------------------------------------------------------------
+# 4-state kv_transfer_timeout_ms alignment (missing / None / 0 / positive)
+# ---------------------------------------------------------------------------
+
+
+def test_capability_cache_disagg_kv_transfer_timeout_ms_states() -> None:
+    # State 1: non-disagg engine -> None (omitted from /server_info)
+    non_disagg = CapabilityCache(pb.capabilities_pb2.Capabilities())
+    assert non_disagg.disagg_kv_transfer_timeout_ms is None
+
+    # State 3: disagg engine with proto3 uint32 default 0 -> 0 (explicitly unspecified)
+    disagg_zero = pb.capabilities_pb2.Capabilities()
+    disagg_zero.disagg.transfer_backend = "nixl"
+    disagg_zero.disagg.phases.append(pb.common_pb2.PHASE_CONTEXT_ONLY)
+    assert CapabilityCache(disagg_zero).disagg_kv_transfer_timeout_ms == 0
+
+    # State 4: disagg engine with positive timeout -> positive int
+    disagg_pos = pb.capabilities_pb2.Capabilities()
+    disagg_pos.disagg.transfer_backend = "nixl"
+    disagg_pos.disagg.phases.append(pb.common_pb2.PHASE_CONTEXT_ONLY)
+    disagg_pos.disagg.kv_transfer_timeout_ms = 45000
+    assert CapabilityCache(disagg_pos).disagg_kv_transfer_timeout_ms == 45000
+
+
+@pytest.mark.parametrize(
+    ("infos", "configured_ms", "expected_s"),
+    [
+        # State 1 (missing) with None configured
+        ({"s0": {}}, None, None),
+        # State 3 (0): proto3 unspecified -> conservatively fall back to configured
+        ({"s0": {"kv_transfer_timeout_ms": 0}}, 60000.0, 60.0),
+        ({"s0": {"kv_transfer_timeout_ms": 0}}, None, None),
+        # Mixed {0, None}: 0 is unspecified, do NOT assume unbounded
+        (
+            {"s0": {"kv_transfer_timeout_ms": 0}, "s1": {"kv_transfer_timeout_ms": None}},
+            30000.0,
+            30.0,
+        ),
+        # State 4 (positive): smallest positive bound wins across mixed positive values
+        (
+            {"s0": {"kv_transfer_timeout_ms": 40000}, "s1": {"kv_transfer_timeout_ms": 12000}},
+            60000.0,
+            12.0,
+        ),
+    ],
+)
+def test_pooled_router_refresh_kv_timeout_four_states(
+    infos: dict[str, dict[str, object]],
+    configured_ms: float | None,
+    expected_s: float | None,
+) -> None:
+    ctx_router = RoundRobinRouter(ServerRole.CONTEXT, list(infos.keys()))
+    ctx_router._server_info.update(infos)
+    gen_router = PooledLoadBalancingRouter(
+        server_role=ServerRole.GENERATION,
+        servers=["http://gen0:8000"],
+        max_requests_per_server=2,
+        kv_transfer_timeout_ms=configured_ms,
+    )
+    gen_router.set_context_router(ctx_router)
+    gen_router._refresh_kv_timeout()
+    assert gen_router._pool.kv_transfer_timeout_s == expected_s
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -100, True, float("inf"), float("nan")])
+def test_pooled_router_rejects_invalid_configured_kv_timeout(bad_timeout: object) -> None:
+    bad_kwargs: dict[str, object] = {"kv_transfer_timeout_ms": bad_timeout}
+    with pytest.raises(ValueError, match="kv_transfer_timeout_ms"):
+        PooledLoadBalancingRouter(
+            server_role=ServerRole.GENERATION,
+            servers=["http://gen0:8000"],
+            max_requests_per_server=1,
+            **bad_kwargs,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Periodic /server_info refresh for expiring GENERATION_FIRST tickets
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error() -> None:
+    router = RoundRobinRouter(ServerRole.CONTEXT, ["http://ctx0:8000", "http://ctx1:8000"])
+    router._prepared_ready_servers = {"http://ctx0:8000", "http://ctx1:8000"}
+    router._health_check_timeout = None
+    router._server_info = {
+        "http://ctx0:8000": {
+            "disaggregated_params": {"encoded_opaque_state": "ticket-v1"},
+            "kv_transfer_timeout_ms": 30000,
+        },
+        "http://ctx1:8000": {"disaggregated_params": {"encoded_opaque_state": "ticket-old"}},
+    }
+    seen_timeouts: list[float | None] = []
+
+    async def _fake_fetch(server: str, timeout: float | None) -> object:
+        # Refresh must not hold router._lock while awaiting HTTP I/O.
+        assert not router._lock.locked()
+        seen_timeouts.append(timeout)
+        if server == "http://ctx0:8000":
+            return {"disaggregated_params": {"encoded_opaque_state": "ticket-v2"}}
+        raise RuntimeError("transient error")
+
+    router._fetch_server_info = AsyncMock(side_effect=_fake_fetch)
+    await router.refresh_server_infos()
+    assert all(t is not None and t > 0 for t in seen_timeouts)
+    assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
+        "encoded_opaque_state": "ticket-v2"
+    }
+    # Missing kv_transfer_timeout_ms preserves the cached timeout.
+    assert router.server_infos()["http://ctx0:8000"]["kv_transfer_timeout_ms"] == 30000
+    # Failed refresh preserves the last known snapshot.
+    assert router.server_infos()["http://ctx1:8000"]["disaggregated_params"] == {
+        "encoded_opaque_state": "ticket-old"
+    }
+
+    # Empty disaggregated_params (e.g. during remote engine reconnect) keeps the cached ticket,
+    # while a present kv_transfer_timeout_ms updates in place.
+    router._fetch_server_info = AsyncMock(
+        return_value={"disaggregated_params": {}, "kv_transfer_timeout_ms": 15000}
+    )
+    await router.refresh_server_infos()
+    assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
+        "encoded_opaque_state": "ticket-v2"
+    }
+    assert router.server_infos()["http://ctx0:8000"]["kv_transfer_timeout_ms"] == 15000
+
+    # Non-dict JSON payloads are ignored rather than corrupting _server_info.
+    router._fetch_server_info = AsyncMock(return_value=["not-a-dict"])
+    await router.refresh_server_infos()
+    assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
+        "encoded_opaque_state": "ticket-v2"
+    }
+
+
+@pytest.mark.asyncio
+async def test_router_monitor_refreshes_context_server_prepared_with_empty_disagg_params() -> None:
+    import asyncio
+
+    class _FakeMetadataServer:
+        def get(self, key: str) -> dict[str, str]:
+            del key
+            return {"server_type": "context"}
+
+    router = RoundRobinRouter(
+        ServerRole.CONTEXT,
+        ["http://ctx0:8000"],
+        metadata_server=_FakeMetadataServer(),  # type: ignore[arg-type]
+    )
+    router.fetch_live_servers = AsyncMock(return_value={"k0": "http://ctx0:8000"})  # type: ignore[method-assign]
+    router.check_servers_health = AsyncMock(return_value=["http://ctx0:8000"])  # type: ignore[method-assign]
+    router._health_check_timeout = 1.0
+    router._fetch_server_info = AsyncMock(
+        side_effect=[
+            {"disaggregated_params": {}},
+            {"disaggregated_params": {"encoded_opaque_state": "ticket-after-reconnect"}},
+        ]
+    )
+    await router.prepare_servers()
+    assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {}
+
+    original_sleep = asyncio.sleep
+
+    async def _stop_after_one_poll(_delay: float) -> None:
+        await original_sleep(0)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        # Patch asyncio.sleep inside router module to run exactly one monitor poll.
+        from tensorrt_llm.serve import router as router_mod
+
+        saved_sleep = router_mod.asyncio.sleep
+        router_mod.asyncio.sleep = _stop_after_one_poll  # type: ignore[assignment]
+        try:
+            await router._monitor_servers(poll_interval=0.01)
+        finally:
+            router_mod.asyncio.sleep = saved_sleep
+
+    assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
+        "encoded_opaque_state": "ticket-after-reconnect"
+    }
+
+
+@pytest.mark.asyncio
+async def test_router_refresh_ignores_stale_response_after_server_readded() -> None:
+    import asyncio
+
+    router = RoundRobinRouter(ServerRole.CONTEXT, [])
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def _fetch(server: str, timeout: float | None) -> dict[str, object]:
+        nonlocal calls
+        del server, timeout
+        calls += 1
+        if calls == 1:
+            return {"disaggregated_params": {"encoded_opaque_state": "ticket-reg1"}}
+        if calls == 2:
+            entered.set()
+            await release.wait()
+            return {"disaggregated_params": {"encoded_opaque_state": "stale-reg1-refresh"}}
+        return {"disaggregated_params": {"encoded_opaque_state": "ticket-reg2"}}
+
+    router._fetch_server_info = AsyncMock(side_effect=_fetch)
+    assert await router.add_server("http://ctx0:8000") is True
+    assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
+        "encoded_opaque_state": "ticket-reg1"
+    }
+
+    refresh_task = asyncio.create_task(router.refresh_server_infos())
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    # Remove and re-add the same server while the older refresh is still awaiting HTTP I/O.
+    await router.remove_server("http://ctx0:8000")
+    assert await router.add_server("http://ctx0:8000") is True
+    assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
+        "encoded_opaque_state": "ticket-reg2"
+    }
+
+    release.set()
+    await asyncio.wait_for(refresh_task, timeout=2.0)
+    # Stale refresh from registration 1 must NOT overwrite registration 2's snapshot.
+    assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
+        "encoded_opaque_state": "ticket-reg2"
+    }
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_ignores_use_tokens_for_chat_and_generation_requests() -> None:
+    from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, CompletionRequest
+    from tensorrt_llm.serve.openai_protocol import (
+        DisaggregatedParams as ProtocolDisaggregatedParams,
+    )
+
+    servers = ["http://s0:8000", "http://s1:8000"]
+    router = ConversationRouter(server_role=None, servers=servers, use_tokens=True)  # type: ignore[arg-type]
+    requests = [
+        ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "user", "content": "hello world"}],
+            disaggregated_params=ProtocolDisaggregatedParams(request_type="context_only"),
+        ),
+        CompletionRequest(
+            model="m",
+            prompt="hello world",
+            disaggregated_params=ProtocolDisaggregatedParams(
+                request_type="generation_only", ctx_request_id=1
+            ),
+        ),
+        ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "user", "content": "hello world"}],
+            disaggregated_params=ProtocolDisaggregatedParams(
+                request_type="generation_only", ctx_request_id=2
+            ),
+        ),
+    ]
+    for req in requests:
+        selected, _info = await router.get_next_server(req)
+        assert selected in servers
+        await router.finish_request(req)
+
+
+def test_extract_router_config_strips_builtin_whitespace() -> None:
+    cfg = extract_router_config(
+        {
+            "kv_cache_config": {"tokens_per_block": 64},
+            "enable_tokenization_cache": True,
+            "router": {"type": " conversation "},
+        }
+    )
+    assert cfg.type == "conversation"
+    assert cfg.args["tokens_per_block"] == 64
+    assert cfg.args["enable_tokenization_cache"] is True
+
+
+def test_custom_router_plugin_rejects_dunder_and_skips_builtin_server_defaults() -> None:
+    for bad_spec in ("__builtins__:dict", "tensorrt_llm.__init__:Router", "os:__name__"):
+        with pytest.raises(ValueError, match="Invalid custom router plugin spec"):
+            create_router(RouterConfig(type=bad_spec), ["http://ctx0:8000"])
+
+    # Custom routers do not receive built-in server-level batching/KV defaults from server_cfg.
+    disagg_cfg = extract_disagg_cfg(
+        context_servers={
+            "max_batch_size": 128,
+            "max_num_tokens": 8192,
+            "enable_tokenization_cache": True,
+            "kv_cache_config": {"tokens_per_block": 64},
+            "router": {"type": "my_custom_pkg.mod:MyRouter", "custom_flag": True},
+        }
+    )
+    assert disagg_cfg.ctx_router_config is not None
+    assert disagg_cfg.ctx_router_config.args == {"custom_flag": True}
+
+
+@pytest.mark.asyncio
+async def test_router_overlapping_prepare_preserves_success_when_later_attempt_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = RoundRobinRouter(ServerRole.CONTEXT, ["http://ctx0:8000"])
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    calls = 0
+
+    async def _fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        nonlocal calls
+        del timeout
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            await release_first.wait()
+            return {"disaggregated_params": {"ctx_info_endpoint": "nvlink://r0", "ticket": "t1"}}
+        raise RuntimeError(f"transient failure for {server}")
+
+    monkeypatch.setattr(router, "_fetch_server_info", _fetch)
+    task1 = asyncio.create_task(router._prepare_server("http://ctx0:8000"))
+    await first_started.wait()
+    task2 = asyncio.create_task(router._prepare_server("http://ctx0:8000"))
+    await task2
+    release_first.set()
+    await task1
+
+    assert "http://ctx0:8000" in router.prepared_servers
+    assert router._server_info["http://ctx0:8000"] == {
+        "disaggregated_params": {"ctx_info_endpoint": "nvlink://r0", "ticket": "t1"}
+    }
+
+    # A slower overlapping prepare must not overwrite server_info populated by an earlier completion.
+    router2 = RoundRobinRouter(ServerRole.CONTEXT, ["http://ctx1:8000"])
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+    calls2 = 0
+
+    async def _fetch2(server: str, timeout: float | None = None) -> dict[str, object]:
+        nonlocal calls2
+        del server, timeout
+        calls2 += 1
+        if calls2 == 1:
+            slow_started.set()
+            await release_slow.wait()
+            return {"disaggregated_params": {}}
+        return {"disaggregated_params": {"ctx_info_endpoint": "nvlink://r1", "ticket": "fresh"}}
+
+    monkeypatch.setattr(router2, "_fetch_server_info", _fetch2)
+    slow_task = asyncio.create_task(router2._prepare_server("http://ctx1:8000"))
+    await slow_started.wait()
+    fast_task = asyncio.create_task(router2._prepare_server("http://ctx1:8000"))
+    await fast_task
+    release_slow.set()
+    await slow_task
+
+    assert "http://ctx1:8000" in router2.prepared_servers
+    assert router2._server_info["http://ctx1:8000"] == {
+        "disaggregated_params": {"ctx_info_endpoint": "nvlink://r1", "ticket": "fresh"}
+    }

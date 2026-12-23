@@ -87,13 +87,13 @@ def node_gpu_numa_nodes() -> list[int]:
             pynvml.nvmlShutdown()
 
 
-def _set_access(address: int, size: int, device: int, flags) -> tuple:
-    """Give ``device`` and the host ``flags`` access to a mapped range; returns the CUDA result."""
+def _set_access(address: int, size: int, device: int, flags, *, host: bool = True) -> tuple:
+    """Set GPU access. Only local mappings also grant access to the host."""
     access = []
-    for location_type, location_id in (
-        (cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, device),
-        (cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST, 0),
-    ):
+    locations = [(cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, device)]
+    if host:
+        locations.append((cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST, 0))
+    for location_type, location_id in locations:
         descriptor = cuda.CUmemAccessDesc()
         descriptor.location.type = location_type
         descriptor.location.id = location_id
@@ -103,23 +103,42 @@ def _set_access(address: int, size: int, device: int, flags) -> tuple:
 
 
 def _release(device: int, address: int, size: int, handle) -> None:
-    torch.cuda.synchronize(device)
-    _check(cuda.cuMemUnmap(address, size), "cuMemUnmap")
-    _check(cuda.cuMemRelease(handle), "cuMemRelease")
-    _check(cuda.cuMemAddressFree(address, size), "cuMemAddressFree")
+    # A failed synchronization leaves outstanding GPU accesses possible.
+    # Keep the mapping until process exit in that case.
+    try:
+        torch.cuda.synchronize(device)
+    except RuntimeError as error:
+        logger.warning(f"Engram: retaining CUDA mapping after synchronization failed ({error})")
+        return
+    with ExitStack() as cleanup:
+        cleanup.callback(lambda: _check(cuda.cuMemAddressFree(address, size), "cuMemAddressFree"))
+        cleanup.callback(lambda: _check(cuda.cuMemRelease(handle), "cuMemRelease"))
+        _check(cuda.cuMemUnmap(address, size), "cuMemUnmap")
 
 
 class HostNumaMem:
     """A CUDA VMM mapping of page-locked host memory on ``numa_node``, shared by ``device``
     and the host at one address; other processes can map ``shareable`` memory via ``export_fd``."""
 
-    def __init__(self, size: int, device: int, numa_node: int, shareable: bool = False) -> None:
+    def __init__(
+        self,
+        size: int,
+        device: int,
+        numa_node: int,
+        shareable: bool = False,
+        *,
+        fabric: bool = False,
+    ) -> None:
         self.numa_node = numa_node
         properties = cuda.CUmemAllocationProp()
         properties.type = cuda.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
         properties.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
         properties.location.id = numa_node
-        if shareable:
+        if fabric:
+            properties.requestedHandleTypes = int(_POSIX_FD) | int(
+                cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+            )
+        elif shareable:
             properties.requestedHandleTypes = _POSIX_FD
         self.granularity = _check(
             cuda.cuMemGetAllocationGranularity(
@@ -161,7 +180,7 @@ class HostNumaMem:
             self._handle = handle
             finalizer = weakref.finalize(self, _release, device, self.address, self.size, handle)
             # Process exit reclaims the mapping; releasing it then would race driver teardown.
-            finalizer.atexit = False
+            setattr(finalizer, "atexit", False)
             cleanup.pop_all()
 
     def export_fd(self) -> int:
@@ -172,6 +191,18 @@ class HostNumaMem:
                 "cuMemExportToShareableHandle",
             )
         )
+
+    def export_fabric(self) -> bytes:
+        """Export a CUDA fabric handle for another node in this NVLink domain."""
+        kind = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        exported = _check(
+            cuda.cuMemExportToShareableHandle(self._handle, kind, 0),
+            "cuMemExportToShareableHandle",
+        )
+        data = bytes(exported.data)
+        if len(data) != 64:
+            raise ValueError("Expected a 64-byte CUDA fabric handle")
+        return data
 
 
 def evict_numa_node_page_cache(node: int, lock_fd: int) -> bool:
@@ -222,16 +253,25 @@ def _eviction_lock(mode: int):
         yield lock.fileno(), waited
 
 
-def host_numa_mem(size: int, device: int, numa_node: int, shareable: bool = False) -> HostNumaMem:
-    """``HostNumaMem``, retried after evicting the node's page cache if the node is out of memory,
+def host_numa_mem(
+    size: int, device: int, numa_node: int, shareable: bool = False, *, fabric: bool = False
+) -> HostNumaMem:
+    """Only local allocations may evict the node's page cache and retry on OOM,
     unless ``TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0``."""
+
+    def allocate() -> HostNumaMem:
+        return HostNumaMem(size, device, numa_node, shareable=shareable, fabric=fabric)
+
     if os.environ.get(_EVICT_ENV, "1").lower() in ("0", "false"):
-        return HostNumaMem(size, device, numa_node, shareable=shareable)
+        return allocate()
     try:
         # Shared: wait out an eviction in progress, whose child this allocation could push into the OOM killer.
         with _eviction_lock(fcntl.LOCK_SH):
-            return HostNumaMem(size, device, numa_node, shareable=shareable)
+            return allocate()
     except HostNumaOutOfMemoryError as error:
+        # Try the smaller per-rank allocation before considering page-cache eviction.
+        if fabric:
+            raise
         # cuMemCreate needs 2 MiB blocks, which a node full of page cache often cannot provide.
         with _eviction_lock(fcntl.LOCK_EX) as taken:
             if taken is None:
@@ -240,7 +280,7 @@ def host_numa_mem(size: int, device: int, numa_node: int, shareable: bool = Fals
             if waited:
                 # The process that held the lock may have evicted this node already.
                 with contextlib.suppress(HostNumaOutOfMemoryError):
-                    return HostNumaMem(size, device, numa_node, shareable=shareable)
+                    return allocate()
             logger.warning(
                 f"Engram: {error}; evicting the page cache of NUMA node {numa_node}, which every "
                 f"process on the node loses ({_EVICT_ENV}=0 turns this off)"
@@ -248,14 +288,17 @@ def host_numa_mem(size: int, device: int, numa_node: int, shareable: bool = Fals
             if not evict_numa_node_page_cache(numa_node, lock_fd):
                 raise
             logger.info(f"Engram: evicted page cache on NUMA node {numa_node}, retrying")
-            return HostNumaMem(size, device, numa_node, shareable=shareable)
+            return allocate()
 
 
-class ImportedHostMem:
-    """Memory another process exported with ``HostNumaMem.export_fd``, mapped read-only for
-    ``device`` and the host; the mapping keeps it alive after the exporter exits."""
+class _ImportedMem:
+    """A borrowed CUDA allocation. The caller retains ownership of the input descriptor."""
 
-    def __init__(self, fd: int, size: int, granularity: int, device: int) -> None:
+    def __init__(self, source: int | bytes, size: int, granularity: int, device: int) -> None:
+        fabric = isinstance(source, bytes)
+        if fabric and len(source) != 64:
+            raise ValueError("Expected a 64-byte CUDA fabric handle")
+        kind = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC if fabric else _POSIX_FD
         self.size = size
         with ExitStack() as cleanup:
             self.address = int(
@@ -265,21 +308,34 @@ class ImportedHostMem:
                 lambda: _check(cuda.cuMemAddressFree(self.address, size), "cuMemAddressFree")
             )
             handle = _check(
-                cuda.cuMemImportFromShareableHandle(fd, _POSIX_FD),
+                cuda.cuMemImportFromShareableHandle(bytearray(source) if fabric else source, kind),
                 "cuMemImportFromShareableHandle",
             )
             cleanup.callback(lambda: _check(cuda.cuMemRelease(handle), "cuMemRelease"))
             _check(cuda.cuMemMap(self.address, size, 0, handle, 0), "cuMemMap")
             cleanup.callback(lambda: _check(cuda.cuMemUnmap(self.address, size), "cuMemUnmap"))
+            flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ
             _check(
-                _set_access(
-                    self.address, size, device, cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ
-                ),
-                "cuMemSetAccess",
+                _set_access(self.address, size, device, flags, host=not fabric), "cuMemSetAccess"
             )
             finalizer = weakref.finalize(self, _release, device, self.address, size, handle)
-            finalizer.atexit = False
+            setattr(finalizer, "atexit", False)
             cleanup.pop_all()
+
+
+class ImportedHostMem(_ImportedMem):
+    """Memory another process exported with ``HostNumaMem.export_fd``, mapped read-only for
+    ``device`` and the host; the mapping keeps it alive after the exporter exits."""
+
+    def __init__(self, fd: int, size: int, granularity: int, device: int) -> None:
+        super().__init__(fd, size, granularity, device)
+
+
+class ImportedFabricMem(_ImportedMem):
+    """Map an exported host allocation for read-only access by one GPU."""
+
+    def __init__(self, fabric_handle: bytes, size: int, granularity: int, device: int) -> None:
+        super().__init__(fabric_handle, size, granularity, device)
 
 
 def _unregister(mapping: mmap.mmap, addresses: list[int]) -> None:
@@ -361,7 +417,7 @@ class HostRegisteredMem:
             finalizer = weakref.finalize(
                 self, _release_registered, device, mapping, addresses, self._fd
             )
-            finalizer.atexit = False
+            setattr(finalizer, "atexit", False)
             cleanup.pop_all()
 
     def export_fd(self) -> int:

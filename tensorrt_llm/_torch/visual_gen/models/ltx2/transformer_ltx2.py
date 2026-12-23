@@ -542,7 +542,8 @@ class LTX2Attention(Attention):
             return self.to_v(kv_src).view(Bk, Sk, KV, D)
 
         issue_order = ("v", "q", "k") if self_attn else ("q", "k", "v")
-        out_4d = self.attn.forward_async(
+        ulysses: UlyssesAttention = self.attn
+        out_4d = ulysses.forward_async(
             compute_q, compute_k, compute_v, issue_order=issue_order, timestep=timestep
         )
 

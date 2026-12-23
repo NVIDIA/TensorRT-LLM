@@ -954,6 +954,7 @@ MoeLoadBalancer::MoeLoadBalancer(int epRank, int epSize, int layerUpdatesPerIter
     , mDeadRankMask(epSize, 0)
     , mLayerUpdatesPerIter{layerUpdatesPerIter}
 {
+    TLLM_CHECK_WITH_INFO(layerUpdatesPerIter >= 0, "layer_updates_per_iter must be non-negative");
     TLLM_CUDA_CHECK(cudaGetDevice(&mCudaDeviceId));
     // create a non-blocking stream for compute and update, not needed anymore for CPU copy engine.
     TLLM_CUDA_CHECK(cudaStreamCreateWithFlags(&mStream, cudaStreamNonBlocking));

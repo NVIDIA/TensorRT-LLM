@@ -57,7 +57,7 @@ from .cuda_graph_runner import (
     wrap_blocks_with_cuda_graphs,
 )
 from .mapping import _VisualGenAutotuneDist
-from .modules.vae.parallel_vae_interface import ParallelVAEFactory
+from .modules.vae.parallel_vae_interface import ParallelVAEFactory, ParallelVAEResolutionError
 from .offloading import OffloadPipelineStage, PipelineOffloader, transformer_component_offload_name
 from .profiler import VisualGenProfiler
 from .quantization.transformer_quant_dispatcher import (
@@ -1062,6 +1062,22 @@ class BasePipeline(nn.Module):
                     f"({h_mul}x{w_mul}) for {self.__class__.__name__}."
                 )
 
+    def validate_parallel_vae_resolution(
+        self, height: int, width: int, *, latent: bool = False
+    ) -> None:
+        """Check the effective VAE spatial extent on every pipeline rank."""
+        if not getattr(self, "_parallel_vae_enabled", False):
+            return
+        parallel = self.pipeline_config.parallel
+        ParallelVAEFactory.validate_resolution(
+            self.vae,
+            height,
+            width,
+            parallel.parallel_vae_split_dim,
+            parallel.parallel_vae_size,
+            latent=latent,
+        )
+
     def resolve_warmup_plan(self) -> Tuple[List[Tuple[int, int, int]], int]:
         """Resolve warmup shapes and steps from config or model defaults.
 
@@ -1152,13 +1168,14 @@ class BasePipeline(nn.Module):
     def classify_request_failure(self, exc: BaseException) -> Optional[str]:
         """Failure class for the response channel, or ``None`` if unknown.
 
-        Opt-in per pipeline: a pipeline that knows which of its failures are
-        caused by the request's own content returns ``"client"`` or
-        ``"capacity"`` for those. The default leaves every failure
-        unclassified, because the exception's built-in type alone does not say
-        whose fault it was -- a ``ValueError`` is just as likely to be an
-        internal invariant as a rejected input.
+        A parallel VAE resolution error is a request error on every pipeline.
+        Subclasses may classify additional known failures as ``"client"`` or
+        ``"capacity"``. Other failures stay unclassified: a ``ValueError``
+        alone does not establish whether the request or an internal invariant
+        caused it.
         """
+        if isinstance(exc, ParallelVAEResolutionError):
+            return "client"
         return None
 
     def infer(self, req: "DiffusionRequest"):

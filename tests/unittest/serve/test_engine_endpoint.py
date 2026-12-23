@@ -291,20 +291,6 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_grpc.exit_code != 0
     assert "TLLM_ENGINE_ENDPOINT cannot be combined with --grpc" in res_grpc.output
 
-    res_oe_load = runner.invoke(
-        serve_mod.serve,
-        [
-            str(tmp_path),
-            "--grpc",
-            "--grpc-protocol",
-            "openengine",
-            "--openengine-enable-load-metrics",
-        ],
-        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
-    )
-    assert res_oe_load.exit_code != 0
-    assert "--openengine-enable-load-metrics" in res_oe_load.output
-
     res_hook = runner.invoke(
         serve_mod.serve,
         [str(tmp_path), "--post_processor_hook", "my.mod:hook"],
@@ -364,6 +350,45 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert llm_args_quoted["num_serve_frontends"] == 1
     assert llm_args_quoted["num_postprocess_workers"] == 0
     assert llm_args_quoted["max_beam_width"] == 1
+
+    # Multi-frontend (>1) and postprocess workers (>0) are accepted for TLLM_ENGINE_ENDPOINT,
+    # while non-positive frontend counts or negative postproc counts are rejected cleanly.
+    multi_yaml = tmp_path / "multi_ok.yaml"
+    multi_yaml.write_text(
+        "num_serve_frontends: 4\nnum_postprocess_workers: 2\n",
+        encoding="utf-8",
+    )
+    captured.clear()
+    res_multi_ok = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(multi_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_multi_ok.exit_code == 0, res_multi_ok.output
+    llm_args_multi = captured["llm_args"]
+    assert isinstance(llm_args_multi, dict)
+    assert llm_args_multi["num_serve_frontends"] == 4
+    assert llm_args_multi["num_postprocess_workers"] == 2
+
+    bad_fe_yaml = tmp_path / "bad_fe.yaml"
+    bad_fe_yaml.write_text("num_serve_frontends: 0\n", encoding="utf-8")
+    res_bad_fe = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_fe_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_fe.exit_code != 0
+    assert "num_serve_frontends >= 1" in res_bad_fe.output
+
+    bad_pp_neg_yaml = tmp_path / "bad_pp_neg.yaml"
+    bad_pp_neg_yaml.write_text("num_postprocess_workers: -1\n", encoding="utf-8")
+    res_bad_pp_neg = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_pp_neg_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_pp_neg.exit_code != 0
+    assert "non-negative num_postprocess_workers" in res_bad_pp_neg.output
 
     bad_yaml = tmp_path / "malformed_int.yaml"
     bad_yaml.write_text('num_postprocess_workers: "abc"\n', encoding="utf-8")
@@ -1499,21 +1524,24 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
         GenerationExecutorGrpcProxy, "_compute_local_tokenizer_fingerprint", _check_thread
     )
     with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):
-        # Verify GenerationExecutor.create() dispatches on TLLM_ENGINE_ENDPOINT and rejects
-        # postproc workers.
+        # Verify GenerationExecutor.create() dispatches on TLLM_ENGINE_ENDPOINT and supports
+        # FrontendPostprocPool when num_postprocess_workers > 0.
         monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
-        with pytest.raises(ValueError, match="num_postprocess_workers"):
-            GenerationExecutor.create(
-                tokenizer=tok,
-                postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
-            )
+        created_pp = GenerationExecutor.create(
+            tokenizer=tok,
+            postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
+            is_llm_executor=True,
+        )
+        assert isinstance(created_pp, GenerationExecutorGrpcProxy)
+        assert created_pp.enable_postprocess_parallel is True
+        created_pp.shutdown()
 
         created = GenerationExecutor.create(
             tokenizer=tok,
             is_llm_executor=True,
         )
         assert isinstance(created, GenerationExecutorGrpcProxy)
-        assert checked_threads == [True]
+        assert checked_threads == [True, True]
         created.shutdown()
         monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
 
