@@ -192,11 +192,19 @@ def _serve_command(model: str, config_path: str) -> str:
 
 def build_curated_rows(yaml_path: Path) -> list[CuratedRow]:
     """Parse curated recipe YAML and return CuratedRow entries for JSON serialization."""
-    curated_list = CuratedRecipeList.from_yaml(Path(yaml_path))
+    lookup = Path(yaml_path).resolve()
+    curated_list = CuratedRecipeList.from_yaml(lookup)
+    # The checkout supplying the lookup can differ from the installed database module.
+    repo_root = lookup.parents[3] if lookup.match("examples/configs/curated/*") else REPO_ROOT
     rows: list[CuratedRow] = []
     for entry in curated_list:
         # These recipes need setup beyond the selector's one-line command.
-        if entry.disagg or entry.recipe_page:
+        if entry.recipe_page:
+            for path in (entry.recipe_page, entry.config_path):
+                if not (repo_root / path).is_file():
+                    raise ValueError(f"Missing recipe file: {path}")
+            continue
+        if entry.disagg:
             continue
         model_display_name, model_url = _model_display_and_url(entry.model)
         config_path = entry.config_path
