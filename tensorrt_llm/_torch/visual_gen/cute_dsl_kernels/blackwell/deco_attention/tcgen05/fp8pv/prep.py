@@ -496,8 +496,8 @@ def run(
     free = min(nsm, max(nsm - eig_ctas, V_SMALL_PASS_MIN_SMS))
     v_sms = free if eig_ctas < nsm and B * SK * H * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
     v_grid = min(V_CTAS_PER_SM * v_sms, B * ((SK + V_BLOCK - 1) // V_BLOCK))
-    # a V scan on SMs that also hold eigensolver CTAs takes its work from the counter of the call (v_pass.py)
-    v_counted = int(eig_ctas > 0 and v_sms + min(eig_ctas, nsm) > nsm)
+    # a V scan beside an eigensolver launch takes its work from the counter of the call (v_pass.py)
+    v_counted = int(eig_ctas > 0)
     qgrid = min(nsm, BH * (NB + NBK))
     egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * max(NB, NBK))
     q_sfv = buffers["q_sfv"] if qk == "nvfp4" else gmax
