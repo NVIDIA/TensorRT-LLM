@@ -5,9 +5,12 @@ import functools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager, nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import MultistepDecodeGraph
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
@@ -699,6 +702,14 @@ class ModelEngine:
         """See ``DecoderRunner.replays_final_windows_only``."""
         return isinstance(self._runner, DecoderRunner) and self._runner.replays_final_windows_only()
 
+    def prepare_multistep_decode(
+        self, request: LlmRequest, outputs: dict[str, Any], followups: int
+    ) -> "MultistepDecodeGraph | None":
+        """Ask the decoder to bind the current replay to the follow-up graph."""
+        if isinstance(self._runner, DecoderRunner):
+            return self._runner.prepare_multistep_decode(request, outputs, followups)
+        return None
+
     @property
     def cuda_graph_runner(self) -> CUDAGraphRunner | None:
         # PyExecutor suspends the padding dummies around a KV pool rebalance.
@@ -1194,17 +1205,24 @@ class ModelEngine:
             )
 
     def release_executor_resources(self, *, release_model_owned_graphs: bool) -> None:
-        """Release CUDA graphs and attention metadata bound to the executor's
-        resource managers, before those managers shut down.
+        """Release CUDA graphs and metadata bound to the executor's resource managers.
 
-        ``release_model_owned_graphs`` also clears graphs captured inside the
-        model's own modules; the KV cache estimation shutdown keeps them.
+        Always clears ``attn_metadata`` on the decoder runner. When
+        ``release_model_owned_graphs`` is True (terminal teardown), also clears
+        model-owned graphs, ``spec_metadata``, and spec-worker context buffers;
+        KV-cache estimation passes False so ``spec_metadata`` stays available
+        for the context-KV-only drafter reserve calculation.
         """
         if release_model_owned_graphs:
             self._release_model_owned_cuda_graphs()
         self._release_cuda_graphs()
         if isinstance(self._runner, DecoderRunner):
             self._runner.attn_metadata = None
+            if release_model_owned_graphs:
+                self._runner.spec_metadata = None
+                spec_worker = self._get_spec_worker()
+                if spec_worker is not None:
+                    spec_worker.release_ctx_buffers()
 
     def unwrap_compiled_model_for_refit(self) -> None:
         """Release compiled state before refit.

@@ -32,9 +32,8 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, normalize_disagg_role,
-                                 prefer_pinned, str_dtype_to_binding,
-                                 torch_dtype_to_str)
+                                 is_sm_100f, prefer_pinned,
+                                 str_dtype_to_binding, torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -92,8 +91,9 @@ from ..speculative.spec_sampler_base import (
     SpecSampler, model_target_logprobs_unsupported_reason)
 from ..virtual_memory import preserve_contents
 from . import config_utils
-from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
-                           extract_mamba_kv_cache_params,
+from .config_utils import MambaKVCacheParams, _is_sliding_attention_layer
+from .config_utils import disagg_role as _disagg_role
+from .config_utils import (extract_mamba_kv_cache_params,
                            get_layer_attention_window, is_decode_only,
                            is_kimi_linear, is_mla, resolve_vocab_size,
                            uses_vswa_kv_cache_layout)
@@ -1452,6 +1452,8 @@ class KvCacheCreator:
             kv_cache_config.remote_cache_config is not None,
             "defer_generation_only_release":
             kv_cache_config.defer_generation_only_release,
+            "disagg_gen_prealloc_tokens":
+            kv_cache_config.disagg_gen_prealloc_tokens > 0,
         }
         for field, is_set in used_fields.items():
             if is_set and not self._is_kv_cache_manager_v2:
@@ -1473,6 +1475,12 @@ class KvCacheCreator:
                 "without a cache transceiver: only the generation-only "
                 "requests of a disaggregated generation server are released "
                 "late.")
+        if (kv_cache_config.disagg_gen_prealloc_tokens > 0
+                and not self._is_disagg):
+            logger.warning(
+                "kv_cache_config.disagg_gen_prealloc_tokens has no effect "
+                "without a cache transceiver: only disaggregated generation "
+                "servers preallocate tokens on admission.")
 
     @property
     def _is_agg_helix(self) -> bool:
@@ -2889,6 +2897,7 @@ class KvCacheCreator:
                     f"{os.environ['TRTLLM_DISAGG_SHARED_DRAFT_KV']} resolved to a "
                     f"separate draft KV cache, because {self._dflash_unify_blocker()}."
                 )
+        hooks = runtime_hooks_of(self._model_engine.model)
         kv_cache_manager = _create_kv_cache_manager(
             model_engine=self._model_engine,
             kv_cache_manager_cls=kv_cache_manager_cls,
@@ -2898,8 +2907,8 @@ class KvCacheCreator:
             max_seq_len=self._max_seq_len,
             max_batch_size=self._max_batch_size,
             gen_preemption_headroom=self._gen_preemption_headroom,
-            gen_completion_reservation=runtime_hooks_of(
-                self._model_engine.model).disagg_gen_completion_reservation,
+            gen_completion_reservation=hooks.disagg_gen_completion_reservation,
+            numa_local_pinned_buffers=hooks.numa_local_pinned_buffers,
             spec_config=self._speculative_config,
             sparse_attention_config=self._sparse_attention_config,
             max_num_tokens=self._max_num_tokens,
@@ -4128,6 +4137,8 @@ class KvCacheCreator:
                 f"(target pool uses {self._tokens_per_block}).")
         draft_kv_cache_manager = _create_kv_cache_manager(
             model_engine=None,
+            numa_local_pinned_buffers=runtime_hooks_of(
+                self._model_engine.model).numa_local_pinned_buffers,
             max_cuda_graph_batch_size=self._model_engine.
             max_cuda_graph_batch_size,
             kv_cache_manager_cls=draft_kv_cache_manager_cls,
@@ -4876,8 +4887,17 @@ class KvCacheCreator:
             # configured cold-page provider against the unstripped config so estimation's
             # stripped offload budgets do not suppress a tier-dependent codec factory.
             if not self._cold_page_codec_provider_built:
-                self._cold_page_codec_provider = model_codec(
+                provider = model_codec(
                     getattr(self, "_kv_cache_config", None) or kv_cache_config)
+                if (isinstance(provider, KVCacheCompressionManager) and
+                        not provider.cold_page_codec_supports_disagg_generation
+                        and self._is_disagg
+                        and _disagg_role(self._llm_args) == "generation"):
+                    logger.warning(
+                        f"Skipping {provider.config.algorithm} cold-page codec on a "
+                        "disaggregated generation worker")
+                    provider = None
+                self._cold_page_codec_provider = provider
                 self._cold_page_codec_provider_built = True
             return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":
@@ -5068,6 +5088,13 @@ class KvCacheCreator:
         remote_config = self._kv_cache_config.remote_cache_config
         if (remote_config is None or remote_config.donor is None
                 or self._remote_donor is not None):
+            return
+        from .kv_cache.kv_cache_manager_v2 import (_donor_ranks,
+                                                   _donor_skipped_for_rank)
+        if _donor_skipped_for_rank(self._mapping, remote_config):
+            logger.info(f"KVCM2 remote donor: skipping early donation on rank "
+                        f"{self._mapping.rank} (not in donor.ranks="
+                        f"{sorted(_donor_ranks(remote_config) or ())})")
             return
         from .kv_cache.remote_donor import start_donation
         kv_config = self._kv_cache_config
@@ -5363,6 +5390,7 @@ def _create_kv_cache_manager(
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
+        numa_local_pinned_buffers: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5544,6 +5572,8 @@ def _create_kv_cache_manager(
         manager_extra_kwargs[
             "gen_completion_reservation"] = gen_completion_reservation
         manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict
+        if numa_local_pinned_buffers:
+            manager_extra_kwargs["numa_local_pinned_buffers"] = True
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine
@@ -6111,15 +6141,6 @@ def validate_seq_slot_pool_covers_admission(max_num_sequences: int,
         "shortfall means one of them was re-derived from max_batch_size.")
 
 
-def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
-    overrides = llm_args.env_overrides if llm_args is not None else None
-    role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
-    if role is None:
-        role = os.environ.get("TRTLLM_DISAGG_ROLE")
-    return "context" if normalize_disagg_role(
-        role) == "context" else "generation"
-
-
 def create_py_executor_resources(
     *,
     dist,
@@ -6417,6 +6438,12 @@ def create_py_executor_resources(
         enable_prefix_aware_scheduling = (
             scheduler_config.enable_prefix_aware_scheduling
             if scheduler_config is not None else True)
+        # Admission-time connector queries, or None when off. The executor
+        # checks the connector, the overlap scheduler and attention DP once the
+        # connector is bound.
+        kv_connector_config = getattr(llm_args, "kv_connector_config", None)
+        admission = (kv_connector_config.admission_query
+                     if kv_connector_config is not None else None)
         scheduler = KVCacheV2Scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
@@ -6461,6 +6488,7 @@ def create_py_executor_resources(
             context_demotion_probe=(is_disagg
                                     and _disagg_role(llm_args) == "context"
                                     and not mapping.enable_attention_dp),
+            connector_admission=admission,
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
@@ -6724,6 +6752,7 @@ def create_torch_sampler_args(
     enable_async_worker: bool,
     enable_speculative_beam_history_d2h: bool,
     max_num_sequences: int,
+    share_beam_search_state: bool,
     watermark_config=None,
 ):
     # The sampler's per-slot state is indexed by sequence slots, so it must
@@ -6743,6 +6772,7 @@ def create_torch_sampler_args(
         enable_async_worker=enable_async_worker,
         enable_speculative_beam_history_d2h=enable_speculative_beam_history_d2h,
         watermark_config=watermark_config,
+        share_beam_search_state=share_beam_search_state,
     )
 
 
@@ -6776,6 +6806,9 @@ def instantiate_sampler(
         enable_speculative_beam_history_d2h,
         max_num_sequences=max_num_sequences,
         watermark_config=getattr(llm_args, "watermark_config", None),
+        # Only the last pipeline-parallel rank samples; the others need its
+        # beam-search state.
+        share_beam_search_state=mapping.pp_size > 1,
     )
     if engine.spec_config is not None and engine.spec_config.spec_dec_mode.has_spec_decoder(
     ):

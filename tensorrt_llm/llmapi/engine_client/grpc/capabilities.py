@@ -359,6 +359,12 @@ class CapabilityCache:
         return bool(self._caps.sched.queue_age)
 
     @property
+    def supports_subagent_affinity(self) -> bool:
+        """Whether the scheduler accepts subagent affinity hints on the wire."""
+        caps = self._caps
+        return bool(caps.HasField("sched") and caps.sched.subagent_affinity)
+
+    @property
     def disagg(self) -> pb.capabilities_pb2.DisaggCapabilities:
         return self._caps.disagg
 
@@ -395,6 +401,27 @@ class CapabilityCache:
     @property
     def supports_disagg_queue_age(self) -> bool:
         return bool(self._caps.disagg.queue_age)
+
+    @property
+    def disagg_kv_transfer_timeout_ms(self) -> int | None:
+        """Return ``disagg.kv_transfer_timeout_ms`` (0 when proto3 unset) or ``None`` if non-disagg."""
+        if not self.supports_disagg:
+            return None
+        return int(self._caps.disagg.kv_transfer_timeout_ms)
+
+    def supports_disagg_request_type(self, request_type: str) -> bool:
+        """Return whether this engine supports a disaggregated ``request_type``."""
+        if request_type == "context_and_generation":
+            if not self.disagg_phases:
+                return True
+            return int(pb.common_pb2.PHASE_AGGREGATED) in self.disagg_phases
+        if not self.supports_disagg:
+            return False
+        if request_type == "context_only":
+            return int(pb.common_pb2.PHASE_CONTEXT_ONLY) in self.disagg_phases
+        if request_type == "generation_only":
+            return int(pb.common_pb2.PHASE_GENERATION_ONLY) in self.disagg_phases
+        return False
 
     @property
     def disagg_rendezvous_tickets(self) -> tuple[pb.disagg_pb2.RendezvousTicket, ...]:

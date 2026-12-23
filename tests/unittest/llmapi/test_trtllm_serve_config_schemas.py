@@ -937,6 +937,7 @@ _DECO_FIELD_CASES = [
     ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
     ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
     ({"basis": "separate", "qk_smoothing": True}, True),
+    ({"qk_smoothing": False}, True),
     ({"basis": "unknown"}, False),
     ({"qk_smoothing": "yes"}, False),
     ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),
@@ -1808,6 +1809,12 @@ _GIB = 1 << 30
             for remote, valid in (
                 ({"level": {"size": _GIB}}, True),
                 ({"donor": {"size": _GIB}}, True),
+                ({"donor": {"size": _GIB, "ranks": None}}, True),
+                ({"donor": {"size": _GIB, "ranks": [0, 2, 4, 6]}}, True),
+                ({"donor": {"size": _GIB, "ranks": []}}, False),
+                ({"donor": {"size": _GIB, "ranks": [1, 1]}}, False),
+                ({"donor": {"size": _GIB, "ranks": [-1]}}, False),
+                ({"donor": {"size": _GIB, "ranks": [True]}}, False),
                 ({}, False),
                 ({"donor": {"size": 1}}, False),
                 ({"level": {"size": 0}}, False),
@@ -1918,6 +1925,15 @@ _GIB = 1 << 30
             {"defer_generation_only_release": True, "use_kv_cache_manager_v2": False},
             False,
         ),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 0}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 96}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": -1}, False),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": True}, False),
+        (
+            "kv_cache_config",
+            {"disagg_gen_prealloc_tokens": 96, "use_kv_cache_manager_v2": False},
+            False,
+        ),
         # BlockReuseConfig
         (
             "kv_cache_config",
@@ -1954,6 +1970,25 @@ _GIB = 1 << 30
                 "kv_cache_routing_strict_conversation_affinity": True,
             },
             False,
+        ),
+        ("attention_dp_config", {"enable_work_aware_routing": True}, True),
+        (
+            "attention_dp_config",
+            {"enable_work_aware_routing": True, "enable_kv_cache_aware_routing": False},
+            True,
+        ),
+        (
+            "attention_dp_config",
+            {"enable_work_aware_routing": False, "kv_cache_routing_conversation_affinity": True},
+            True,
+        ),
+        *(
+            ("attention_dp_config", {"enable_work_aware_routing": True, other: True}, False)
+            for other in (
+                "enable_kv_cache_aware_routing",
+                "kv_cache_routing_conversation_affinity",
+                "enable_kv_balanced_admission",
+            )
         ),
         # SchedulerConfig
         (
@@ -2024,7 +2059,7 @@ _GIB = 1 << 30
 def test_cross_field_rules_match_runtime(
     schemas: dict[str, dict], section: str, config: dict, valid: bool
 ) -> None:
-    """Both schemas accept the remote cache, home-wait and waiting-queue options exactly when the models do."""
+    """Both schemas accept remote cache, attention-DP routing and waiting-queue options exactly when the models do."""
     from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, KvCacheConfig, SchedulerConfig
 
     model = {
@@ -3534,6 +3569,14 @@ _STANDALONE_LAUNCH = {
     "tensor_parallel_size": 4,
     "enable_attention_dp": True,
 }
+_ULYSSES_STANDALONE_LAUNCH = {
+    "dwdp_config": _DENSE_ONLY,
+    "cuda_graph_config": None,
+    "tensor_parallel_size": 1,
+    "context_parallel_size": 8,
+    "cp_config": {"cp_type": "ULYSSES"},
+    "enable_attention_dp": False,
+}
 
 
 @pytest.mark.parametrize(
@@ -3558,6 +3601,84 @@ _STANDALONE_LAUNCH = {
         ({**_STANDALONE_LAUNCH, "cuda_graph_config": {}}, "cuda_graph_config=None"),
         ({**_STANDALONE_LAUNCH, "lora_config": {}}, "lora_config=None"),
         ({**_STANDALONE_LAUNCH, "pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
+        (_ULYSSES_STANDALONE_LAUNCH, None),
+        ({**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {}}, None),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "enable_attention_dp": True},
+            "enable_attention_dp=False with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "tensor_parallel_size": 2},
+            "tensor_parallel_size=1 with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {"cp_type": "HELIX"}},
+            "cp_config.cp_type=ULYSSES",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": None},
+            "cp_config.cp_type",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                    "context_kv_only": True,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                    "context_kv_only": False,
+                },
+            },
+            "context_kv_only",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                },
+            },
+            "context_kv_only",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DFlash",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                },
+            },
+            "speculative_config=None or a DSpark drafter",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "MTP",
+                    "num_nextn_predict_layers": 1,
+                },
+            },
+            "speculative_config=None or a DSpark drafter",
+        ),
+        (
+            {**_STANDALONE_LAUNCH, "context_parallel_size": 0},
+            "context_parallel_size >= 1",
+        ),
     ],
 )
 def test_dwdp_launch_rules_match_runtime(
@@ -3606,3 +3727,28 @@ def test_dwdp_launch_rules_leave_unset_fields_to_runtime(
         TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         assert Draft202012Validator(schemas[filename]).is_valid(launch), filename
+
+
+def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict]) -> None:
+    """A disagg worker inheriting top-level Ulysses CP is not rejected by the attention-DP rule."""
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    disagg_ulysses = {
+        "context_parallel_size": 8,
+        "cp_config": {"cp_type": "ULYSSES"},
+        "context_servers": {
+            "dwdp_config": _DENSE_ONLY,
+            "cuda_graph_config": None,
+            "tensor_parallel_size": 1,
+            "enable_attention_dp": False,
+        },
+    }
+    assert validator.is_valid(disagg_ulysses)
+    assert not validator.is_valid(
+        {
+            **disagg_ulysses,
+            "context_servers": {
+                **disagg_ulysses["context_servers"],
+                "context_parallel_size": 1,
+            },
+        }
+    )

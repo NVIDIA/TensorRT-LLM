@@ -345,12 +345,14 @@ class EngineRequestError(EngineClientError, _BaseRequestError):
         field: str | None = None,
         engine_fatal: bool = False,
         http_status: HTTPStatus | None = None,
+        accepted: bool = True,
     ) -> None:
         self.code = int(code)
         self.retry_scope = int(retry_scope)
         self.field = field
         self.engine_message = message
         self.engine_fatal = bool(engine_fatal)
+        self.accepted = bool(accepted)
         self.http_status = (
             http_status if http_status is not None else error_code_to_http_status(code)
         )
@@ -512,6 +514,7 @@ def error_info_to_exception(
         retry_scope=retry_scope,
         field=field_name,
         engine_fatal=engine_fatal,
+        accepted=accepted,
     )
 
 
