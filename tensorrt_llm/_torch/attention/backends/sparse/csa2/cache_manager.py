@@ -183,6 +183,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
     from .....pyexecutor.llm_request import LlmRequest
+    from ..dsa.throwaway_topk import ThrowawayPrefillTopK
 
 
 def _get_replay_capture_window(
@@ -346,6 +347,8 @@ class CSA2CacheManager(KVCacheManagerV2):
     SWA belongs to the uncompressed family regardless of the layer's GLOBAL ratio.
     """
 
+    # Full layers on the model stream share one prewarmed workspace per cache.
+    throwaway_topk: ThrowawayPrefillTopK | None = None
     _changed_uploader: HostUploader | None = None
 
     # Page-table conversions since take_page_table_stats, and the full builds' host time (s).
@@ -362,6 +365,7 @@ class CSA2CacheManager(KVCacheManagerV2):
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     requires_embedded_dspark_kv_match = True
     describes_own_target_layers = True
+    _supports_defer_decode_resize = True
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:

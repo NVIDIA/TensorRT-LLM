@@ -531,8 +531,8 @@ class Mapping(MappingBase):
     """Map process ranks to parallel groups.
 
     With Helix and attention DP, set ``helix_adp_local_tp`` to shard recurrent
-    state across the local CP group. Cache transfer does not support this
-    layout when TP exceeds one.
+    state across the local CP group. When TP exceeds one, use the Python
+    transceiver to transfer this state.
 
     A node with 8 GPUs, tp_size = 4, cp_size = 1, pp_size = 2
 

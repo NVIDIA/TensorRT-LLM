@@ -290,6 +290,40 @@ def test_local_preconditions_name_every_failure(gloo_world, monkeypatch):
     assert "is not importable (no symmetric memory in this build)" in reasons[0]
 
 
+def test_nccl_backend_reasons_accepts_process_group_nccl2(monkeypatch):
+    class _FakeNCCL:
+        pass
+
+    class _FakeNCCL2:
+        pass
+
+    class _FakeGloo:
+        pass
+
+    class _FakeGroup:
+        def __init__(self, backend):
+            self._backend = backend
+
+        def _get_backend(self, device):
+            del device
+            return self._backend
+
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(dist, "ProcessGroupNCCL", _FakeNCCL, raising=False)
+    monkeypatch.setattr(dist, "ProcessGroupNCCL2", _FakeNCCL2, raising=False)
+
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL()), device) == []
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL2()), device) == []
+    reasons = symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeGloo()), device)
+    assert len(reasons) == 1
+    assert "_FakeGloo" in reasons[0] and "ProcessGroupNCCL" in reasons[0]
+
+    # Older PyTorch builds expose only ProcessGroupNCCL.
+    monkeypatch.setattr(dist, "ProcessGroupNCCL2", None, raising=False)
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL()), device) == []
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL2()), device)
+
+
 def test_capture_is_read_from_the_current_cuda_stream(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)

@@ -663,7 +663,7 @@ def rocket_paged_kt_cache_bmm_kernel(
     dim_mask = dim_indices < head_dim
 
     q_indices = q_base + q_head_offsets[:, None] * q_stride_2 + dim_indices[None, :] * q_stride_3
-    q_values = tl.load(q_ptr + q_indices, mask=q_head_mask[:, None] & dim_mask[None, :])
+    q_values = tl.load(q_ptr + q_indices, mask=q_head_mask[:, None] & dim_mask[None, :], other=0.0)
 
     dim_pos_values = tl.sum(q_values, axis=0) > 0
     dim_pos_values = tl.broadcast_to(dim_pos_values[None, :], (KT_BLOCK_SIZE, DIM_BLOCK_SIZE))
