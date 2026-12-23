@@ -236,9 +236,10 @@ The 45-minute timeout includes a cleanup reserve. The test checks the protocol m
 and requires at least 95 correct answers, as specified in `test_nvfp4_serving_gsm8k.py`.
 The minimum mean DFlash acceptance length is 4.75 tokens per verification step.
 See `tests/integration/defs/accuracy/references/acceptance_length.yaml` for this threshold.
-The test reads the speculative counters from each of the 100 scored replies and computes
-`1 + sum(accepted draft tokens) / sum(verification steps)`. Warmup and retried failures
-are excluded. A scored reply without valid counters fails the acceptance check. Results go to
+The test computes `1 + sum(accepted draft tokens) / sum(verification steps)` across scored replies.
+It excludes warmup and failed attempts. A normal one-token stop can finish before drafting starts.
+Such replies without counters count toward accuracy only. All other scored replies require valid
+counters. The test requires at least one measured verification step. Results go to
 `<--output-dir>/nvfp4_serving_gsm8k_first100`.
 
 ## Comparing results

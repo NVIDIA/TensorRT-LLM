@@ -532,14 +532,19 @@ def test_completed_run_score_threshold(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "second,expected",
+    "second,completion,expected",
     [
-        ({"num_spec_steps": 3, "total_accepted_draft_tokens": 0}, 2.0),
-        (None, None),
-        ({"num_spec_steps": 0, "total_accepted_draft_tokens": 0}, None),
+        ({"num_spec_steps": 3, "total_accepted_draft_tokens": 0}, 300, 2.0),
+        (None, 1, 5.0),
+        (None, 2, None),
+        (None, True, None),
+        ({"num_spec_steps": 0, "total_accepted_draft_tokens": 0}, 1, None),
+        ("invalid", 1, None),
     ],
 )
-def test_dflash_acceptance_length_counts_only_completed_scored_requests(tmp_path, second, expected):
+def test_dflash_acceptance_length_counts_only_completed_scored_requests(
+    tmp_path, second, completion, expected
+):
     problems = [_problem(0), _problem(1)]
     ledger = _ledger(tmp_path / "ledger.jsonl", problems)
     failed = _record(problems[0], status=records.ERROR)
@@ -548,11 +553,11 @@ def test_dflash_acceptance_length_counts_only_completed_scored_requests(tmp_path
         "total_accepted_draft_tokens": 70,
     }
     ledger.append(failed)
-    for problem, stats in zip(
-        problems, [{"num_spec_steps": 1, "total_accepted_draft_tokens": 4}, second]
-    ):
-        payload = json.loads(_payload())
-        payload["choices"][0]["speculative_decoding"] = stats
+    first = {"num_spec_steps": 1, "total_accepted_draft_tokens": 4}
+    for problem, stats, tokens in zip(problems, [first, second], [300, completion]):
+        payload = json.loads(_payload(completion=tokens))
+        if stats is not None:
+            payload["choices"][0]["speculative_decoding"] = stats
         status, error, fields = records.interpret_reply(200, json.dumps(payload))
         assert status == records.OK and error is None
         ledger.append(
@@ -572,10 +577,20 @@ def test_dflash_acceptance_length_counts_only_completed_scored_requests(tmp_path
     summary = records.summarize(ledger.load(), problems, protocol.PROTOCOL_ID)
     assert records.verdict(summary, 2)["passed"]
     if expected is None:
-        with pytest.raises(ValueError, match="missing valid DFlash counters"):
+        with pytest.raises(ValueError, match=f"missing valid DFlash counters.*{problems[1].id}"):
             records.measured_acceptance_length(summary)
     else:
         assert records.measured_acceptance_length(summary) == expected
+
+
+def test_dflash_acceptance_length_requires_a_measured_step():
+    problem = _problem(0)
+    reply = _record(problem)
+    reply["completion_tokens"] = 1
+    state = records.LedgerState(completed={problem.id: reply})
+    summary = records.summarize(state, [problem], protocol.PROTOCOL_ID)
+    with pytest.raises(ValueError, match="no DFlash verification steps"):
+        records.measured_acceptance_length(summary)
 
 
 def test_reasoning_only_reply_is_a_visible_parse_failure():

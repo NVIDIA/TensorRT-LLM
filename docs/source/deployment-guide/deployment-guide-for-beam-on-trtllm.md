@@ -344,8 +344,10 @@ The test requires **at least 95 correct answers** and a mean DFlash acceptance l
 of **at least 4.75** tokens per verification step across those same replies.
 
 The test counts a completed reply with an empty final answer or no parseable number as incorrect.
-Missing replies, execution errors, timeouts, truncated replies or missing speculative decoding
-counters fail the test.
+Missing replies, execution errors, timeouts and truncated replies fail the test.
+A reply that stops normally after one token can omit speculative decoding counters.
+It still counts toward accuracy. The acceptance check requires valid counters for all other
+replies and at least one measured verification step overall.
 
 The manual commands above report accuracy. Only the QA test checks both thresholds.
 
