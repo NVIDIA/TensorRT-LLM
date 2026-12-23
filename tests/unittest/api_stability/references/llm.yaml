@@ -250,6 +250,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      enable_tokenization_cache_split_encode:
+        annotation: bool
+        default: False
+        status: prototype
       prompt_token_cache_config:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.PromptTokenCacheConfig]
         default: null
@@ -278,6 +282,10 @@ methods:
         annotation: bool
         default: False
         status: beta
+      executor_runtime_config:
+        annotation: Optional[tensorrt_llm.llmapi.llm_args.ExecutorRuntimeConfig]
+        default: null
+        status: prototype
       enable_client_io_during_gpu_wait:
         annotation: bool
         default: False

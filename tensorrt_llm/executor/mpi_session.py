@@ -1055,8 +1055,11 @@ class MpiPoolSession(MpiSession):
         mpi4py leaves the futures pending forever in that case.
         """
         pool = self.mpi_pool
+        if pool is None:
+            return None
         thread = getattr(getattr(pool, '_pool', None), 'thread', None)
-        if thread is None or thread.is_alive() or pool._shutdown:
+        if thread is None or thread.is_alive() or getattr(
+                pool, '_shutdown', False):
             return None
         return RuntimeError(
             "MPI pool manager thread died (worker spawn failed?)")
@@ -1091,6 +1094,11 @@ class MpiPoolSession(MpiSession):
             key: value
             for key, value in os.environ.items() if _is_forwarded_env(key)
         }
+        # Drop parent-managed per-worker local cache paths so each spawned MPI
+        # worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping
+        # explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.
+        from tensorrt_llm._local_cache import strip_managed_env
+        strip_managed_env(env)
         workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
         # Apply explicit worker overrides after removing the parent's generated settings.
         _clear_inherited_flashinfer_ccache(env)

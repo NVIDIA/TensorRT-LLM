@@ -214,8 +214,11 @@ preparation rotates the 128 head channels of Q and K with a fixed sign-randomize
 basis rows the directions that hold most of the energy of Q and K, and appends r_q + r_k compensation channels: the
 rounding residual of one operand, projected on the directions of its term, against the projection of the other
 operand. The QK is then one block-scaled product over 192 or 256 channels in NVFP4 and over 128, 160 or 192 channels
-in MXFP8. With `qk_smoothing=True` the preparation first subtracts the sampled K channel mean and equalizes the
-per-channel RMS of Q and K with a factor clamped to [1/32, 32].
+in MXFP8. Standalone `prepare` defaults to `qk_smoothing=False`; VisualGen's `DeCoQuantAttentionConfig` defaults to
+`qk_smoothing=True`. With `qk_smoothing=True`, preparation draws up to 512 stratified valid rows on chip and moves the
+sampled K mean toward zero, at most to the sampled midrange (`0` when their signs differ). It then equalizes the
+per-channel token-normalized peaks of Q and K within `[1/32, 32]`. A supplied K Gram whose uncentered trace is below
+`MIN_GRAM_TRACE` still counts as zero.
 
 The attention runs the online softmax over tiles of 128 keys. It forms P without an exponential instruction: a fused
 multiply-add puts the scaled score on the subnormal grid of FP32, and a hardware conversion rounds it to E4M3 or

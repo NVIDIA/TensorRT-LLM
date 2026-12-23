@@ -224,12 +224,12 @@ def test_mtp_checkpoint_type_selects_draft_model_constructor(
     pretrained_config = PretrainedConfig(architectures=["TargetModel"], num_hidden_layers=52)
     model_config = ModelConfig(
         spec_config=spec_config,
+        moe_backend="MEGAMOE_CUTEDSL",
         pretrained_config=pretrained_config,
     )
     update_spec_config_from_model_config(spec_config, pretrained_config, target_model_cls)
 
     external_draft_model = object()
-    replacement_mtp_heads = object()
     monkeypatch.setattr(
         modeling_speculative.AutoModelForCausalLM,
         "from_config",
@@ -238,7 +238,7 @@ def test_mtp_checkpoint_type_selects_draft_model_constructor(
     monkeypatch.setattr(
         modeling_speculative,
         "MTPForCausalLM",
-        lambda *args, **kwargs: replacement_mtp_heads,
+        lambda cfg, *_: cfg,
     )
 
     draft_config = object() if expected_checkpoint_type == "external_draft_model" else None
@@ -255,7 +255,34 @@ def test_mtp_checkpoint_type_selects_draft_model_constructor(
         assert spec_config.uses_replacement_heads is (
             expected_checkpoint_type == "head_replacement"
         )
-        assert draft_model is replacement_mtp_heads
+        assert draft_model.is_speculative_draft and not model_config.is_speculative_draft
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", ["llama3", "mistral_large3", "mtp"])
+def test_draft_loader_marks_speculative_config(arch, monkeypatch):
+    from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import MistralConfigLoader
+
+    config = PretrainedConfig(architectures=["TargetModel"], num_hidden_layers=52)
+    if arch == "mtp":
+        spec = MTPDecodingConfig(max_draft_len=1, speculative_model="draft")
+        update_spec_config_from_model_config(spec, config, _ExternalDraftModelTarget)
+    else:
+        spec = Eagle3DecodingConfig(
+            max_draft_len=1, speculative_model="draft", eagle3_model_arch=arch
+        )
+    target = ModelConfig(spec_config=spec, pretrained_config=config, mapping=Mapping())
+    base = modeling_speculative.DecoderModelForCausalLM
+    monkeypatch.setattr(base, "__init__", lambda self, *a, **kw: nn.Module.__init__(self))
+
+    def load(*args, **kwargs):
+        assert kwargs["is_speculative_draft"] is True
+        raise StopIteration
+
+    monkeypatch.setattr(MistralConfigLoader, "load", load)
+    monkeypatch.setattr(ModelConfig, "from_pretrained", load)
+    with pytest.raises(StopIteration):
+        modeling_speculative.SpecDecOneEngineForCausalLM(nn.Module(), target, 16, 32)
 
 
 def test_speculative_model_equal_to_target_keeps_embedded_mtp(tmp_path):

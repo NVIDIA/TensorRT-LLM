@@ -476,12 +476,12 @@ class VideoDecoder(nn.Module):
         splitters = [DEFAULT_SPLIT_OPERATION] * len(latent.shape)
         mappers = [DEFAULT_MAPPING_OPERATION] * len(latent.shape)
         if tiling_config is not None and tiling_config.spatial_config is not None:
-            cfg = tiling_config.spatial_config
+            spatial_cfg = tiling_config.spatial_config
             long_side = max(latent.shape[3], latent.shape[4])
 
             def enable_on_axis(axis_idx: int, factor: int) -> None:
-                size = cfg.tile_size_in_pixels // factor
-                overlap = cfg.tile_overlap_in_pixels // factor
+                size = spatial_cfg.tile_size_in_pixels // factor
+                overlap = spatial_cfg.tile_overlap_in_pixels // factor
                 axis_length = latent.shape[axis_idx]
                 lower_threshold = max(2, overlap + 1)
                 tile_size = max(lower_threshold, round(size * axis_length / long_side))

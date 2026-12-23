@@ -43,7 +43,6 @@ from torch.cuda import device_count
 
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
-from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._torch.mmap_utils import \
     RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _RELEASE_CHECKPOINT_PAGE_CACHE_ENV
@@ -87,7 +86,6 @@ from tensorrt_llm.llmapi.reasoning.registry import REASONING_PARSERS
 from tensorrt_llm.llmapi.reasoning.resolvers import DEEPSEEK_R1_ONLY_MODEL_TYPES
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
-from tensorrt_llm.media.encoding import _x264_preset
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
@@ -100,7 +98,6 @@ from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
                                                MultiFrontendServing)
 from tensorrt_llm.serve.parsers.tool.registry import (TOOL_PARSERS,
                                                       resolve_auto_tool_parser)
-from tensorrt_llm.serve.visual_gen_utils import check_path_response_policy
 from tensorrt_llm.tools.importlib_utils import import_custom_module_from_dir
 from tensorrt_llm.usage import TerminalOutcome, apply_usage_session_config
 from tensorrt_llm.usage import config as _telemetry_config
@@ -490,12 +487,12 @@ def _listen_on_launcher_uds(llm: PyTorchLLM) -> tuple[socket.socket, str]:
     It lives in the multi-frontend ipc dir, which is private to the user and
     removed, socket file included, when the executor proxy shuts down.
     """
-    # Only the classic IPC proxy has the attribute.
+    # Populated by the classic IPC or external gRPC executor proxy in launcher mode.
     ipc_dir = getattr(llm._executor, "_multi_frontend_ipc_dir", None)
     if not ipc_dir:
         raise ValueError(
-            "num_serve_frontends > 1 requires the classic IPC executor "
-            "proxy in multi-frontend mode")
+            "num_serve_frontends > 1 requires the classic IPC or external gRPC "
+            "executor proxy in multi-frontend mode")
     path = os.path.join(ipc_dir, LAUNCHER_UDS_NAME)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -1309,10 +1306,21 @@ def launch_visual_gen_server(
         port: Server port.
         model: Model path or HuggingFace Hub model ID.
         visual_gen_args: Optional validated VisualGenArgs for model configuration.
-        metadata_server_cfg: Optional metadata server configuration.
+        metadata_server_cfg: Unsupported for standalone VisualGen serving;
+            passing a non-``None`` value raises ``ValueError``.
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
+    from tensorrt_llm import _visual_gen_work_log as work_log
+    from tensorrt_llm.media.encoding import _x264_preset
+    from tensorrt_llm.serve.api.visual_gen.utils import \
+        check_path_response_policy
+
+    if metadata_server_cfg is not None:
+        raise ValueError(
+            "--metadata_server_config_file is not supported for VisualGen serving."
+        )
+
     # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
     _x264_preset()
@@ -1356,13 +1364,14 @@ def launch_visual_gen_server(
             logger.info("Ulysses size: "
                         f"{visual_gen_model.args.parallel_config.ulysses_size}")
 
-            server = OpenAIServer(generator=visual_gen_model,
-                                  model=model,
-                                  server_role=ServerRole.VISUAL_GEN,
-                                  metadata_server_cfg=metadata_server_cfg,
-                                  tool_parser=None,
-                                  media_load_workers=media_load_workers)
-            _apply_fastapi_middlewares(server.app, middleware)
+            from tensorrt_llm.serve.api.visual_gen.server import (
+                VisualGenServer, apply_user_middlewares)
+
+            server = VisualGenServer(generator=visual_gen_model,
+                                     model=model,
+                                     metadata_server_cfg=metadata_server_cfg,
+                                     media_load_workers=media_load_workers)
+            apply_user_middlewares(server.app, middleware)
             uvloop.run(server(host, port, sockets=[s]))
         except _VisualGenStartupTermination as e:
             if visual_gen_model is not None:
@@ -1633,7 +1642,7 @@ def _validate_parser_choice(value: str, choices: list[str],
     default=None,
     help="Server role for disaggregated serving. "
     "CONTEXT=prefill (prompt processing), GENERATION=decode (token generation), "
-    "MM_ENCODER=multimodal encoder, VISUAL_GEN=visual generation. "
+    "MM_ENCODER=multimodal encoder. "
     "Required when using service registry.",
     status="prototype")
 @stability_option("--otlp_traces_endpoint",
@@ -1897,7 +1906,6 @@ def serve(
         conflicting = {
             "--grpc (--grpc-protocol smg)": grpc
             and grpc_protocol != "openengine",
-            "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
             "--visual_gen_args": visual_gen_args,
@@ -2269,19 +2277,20 @@ def serve(
                     "num_serve_frontends",
                     llm_args.get("num_serve_frontends"),
                     default=1)
-                if coerced_frontends != 1:
+                if coerced_frontends < 1:
                     raise click.UsageError(
-                        "TLLM_ENGINE_ENDPOINT currently supports only num_serve_frontends=1"
-                    )
-            updated_llm_args = {**llm_args, "num_serve_frontends": 1}
+                        "TLLM_ENGINE_ENDPOINT requires num_serve_frontends >= 1, "
+                        f"got {coerced_frontends}")
+                updated_llm_args = {
+                    **llm_args,
+                    "num_serve_frontends": coerced_frontends,
+                }
+            else:
+                updated_llm_args = {**llm_args, "num_serve_frontends": 1}
             postprocess_workers = _coerce_external_engine_int(
                 "num_postprocess_workers",
                 llm_args.get("num_postprocess_workers"),
                 default=0)
-            if postprocess_workers > 0:
-                raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does not "
-                    "support num_postprocess_workers > 0")
             if postprocess_workers < 0:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT requires non-negative "
@@ -2341,11 +2350,20 @@ def serve(
                 server_role is not None
             ), "server_role is required when metadata_server_cfg or disagg_cluster_config is provided"
         if server_role is not None:
+            valid_roles = [
+                role.name for role in ServerRole
+                if role is not ServerRole.VISUAL_GEN
+            ]
             try:
                 server_role = ServerRole[server_role.upper()]
             except KeyError:
-                raise ValueError(f"Invalid server role: {server_role}. " \
-                                f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+                raise ValueError(f"Invalid server role: {server_role}. "
+                                 f"Must be one of: {', '.join(valid_roles)}")
+            if server_role is ServerRole.VISUAL_GEN:
+                raise ValueError(
+                    "ServerRole.VISUAL_GEN is served by VisualGenServer; omit "
+                    "--server_role VISUAL_GEN when serving an LLM or launch a "
+                    "VisualGen model.")
         _apply_default_checkpoint_page_cache_release(llm_args,
                                                      default_value="auto")
         if grpc:
@@ -2358,6 +2376,8 @@ def serve(
 
             # gRPC mode: launch gRPC server instead of OpenAI HTTP server
             # Check for unsupported arguments that are silently ignored in gRPC mode
+            allow_remote_openengine_role = (engine_endpoint is not None
+                                            and grpc_protocol == "openengine")
             unsupported_args = {
                 "tool_parser":
                 tool_parser,
@@ -2373,7 +2393,7 @@ def serve(
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
-                server_role,
+                None if allow_remote_openengine_role else server_role,
                 "disagg_cluster_config":
                 disagg_cluster_config,
             }
@@ -2383,6 +2403,17 @@ def serve(
                         f"Argument '{name}' is not supported when running in gRPC mode. "
                         f"The gRPC server is designed for use with external routers that handle "
                         f"these features (e.g., tool parsing, chat templates).")
+            if allow_remote_openengine_role and server_role is not None:
+                role = server_role.name.lower()
+                os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
+                llm_args = {
+                    **llm_args,
+                    "env_overrides": {
+                        **(llm_args.get("env_overrides") or {}),
+                        DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value:
+                        role,
+                    },
+                }
             if internal_disagg_auth_key is not None:
                 _set_rank_info_auth_key(
                     llm_args, internal_disagg_auth_key.encode("utf-8"))
@@ -2471,14 +2502,10 @@ def serve(
         parsed_visual_gen_args = (VisualGenArgs.from_yaml(visual_gen_args)
                                   if visual_gen_args is not None else None)
 
-        metadata_server_cfg = parse_metadata_server_config_file(
-            metadata_server_config_file)
-
         launch_visual_gen_server(host=host,
                                  port=port,
                                  model=model,
                                  visual_gen_args=parsed_visual_gen_args,
-                                 metadata_server_cfg=metadata_server_cfg,
                                  middleware=middleware,
                                  media_load_workers=num_media_load_workers)
 
@@ -2495,6 +2522,10 @@ def serve(
         if engine_endpoint is not None:
             raise click.UsageError(
                 "TLLM_ENGINE_ENDPOINT is not supported by the VisualGen server")
+        if metadata_server_config_file is not None:
+            raise click.UsageError(
+                "--metadata_server_config_file is not supported by the "
+                "VisualGen server")
         _serve_visual_gen()
     else:
         _serve_llm()

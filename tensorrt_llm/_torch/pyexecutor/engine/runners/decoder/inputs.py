@@ -36,6 +36,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
+    DSparkCUDAGraphRunner,
     get_mrope_dummy_seq_slot,
 )
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
@@ -608,11 +609,12 @@ class DecoderInputPreparer:
             )
             from tensorrt_llm.version import __version__ as trtllm_version
 
+            dspark_config: DSparkDecodingConfig = spec_config
             self._dspark_sps_cost_table = load_runtime_sps_cost_table(
                 table_path,
                 graph_batch_sizes=self._config.cuda_graph_batch_sizes,
-                max_draft_len=int(spec_config.max_draft_len),
-                minimum_predicted_gain=float(spec_config.confidence_min_predicted_gain),
+                max_draft_len=int(dspark_config.max_draft_len),
+                minimum_predicted_gain=float(dspark_config.confidence_min_predicted_gain),
                 live_setup=CostTableSetup(
                     gpu=torch.cuda.get_device_name(self._buffers.input_ids_cuda.device),
                     world_size=int(self.mapping.world_size),
@@ -1142,6 +1144,9 @@ class DecoderInputPreparer:
             stage_rng = False
             if self.runtime_hooks.pack_spec_rng_uploads:
                 stage_rng = True
+            numa_local_pinned_buffers = False
+            if self.runtime_hooks.numa_local_pinned_buffers:
+                numa_local_pinned_buffers = True
             graph_widths = ()
             if self._config.steady_decode_prepare and spec_config.draft_len_schedule:
                 mapping = cuda_graph_runner.dynamic_draft_len_mapping or {}
@@ -1166,6 +1171,7 @@ class DecoderInputPreparer:
                 ),
                 steady_decode_prepare=self._config.steady_decode_prepare,
                 stage_rng=stage_rng,
+                numa_local_pinned_buffers=numa_local_pinned_buffers,
             )
 
     @property
@@ -4314,7 +4320,7 @@ class DecoderInputPreparer:
         the remaining low/high rows without publishing output or KV ownership
         for a real request.
         """
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         # Cleared on entry so every early return leaves no stale value: a
         # bucket carried over from a previous step would key into the wrong
         # graph. The padded row count follows the same rule.
@@ -4526,7 +4532,7 @@ class DecoderInputPreparer:
             select_windows_device,
         )
 
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         budget = self._dspark_device_budget
         self._dspark_device_budget = None
         if budget is None or runner.agreed_ragged_bucket is None:
