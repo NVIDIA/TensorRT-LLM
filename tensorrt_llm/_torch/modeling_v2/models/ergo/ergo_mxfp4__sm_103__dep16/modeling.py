@@ -124,10 +124,13 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
         )
         if not all(MnnvlMemory.get_comm(mapping).allgather(ready)):
             return
+        assert self.spec_worker is not None and self.draft_model is not None
         if self.model.comm is not None:
             from ..speculative.ergo_draft_projections import prepare_draft_mlp
+            from ..speculative.ll_logits_ag import bind_dep16_logits
 
             self.spec_worker.block_mlp = prepare_draft_mlp(self.draft_model, mapping)
+            bind_dep16_logits(self)
 
     @classmethod
     def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:

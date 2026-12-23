@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import weakref
 from math import prod
 from typing import TYPE_CHECKING
@@ -24,7 +25,8 @@ import torch
 
 from tensorrt_llm._torch.distributed.ll_exchange import LAMPORT_EMPTY, TPGroupExchange, _PeerBuffers
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, TpMnnvlMemory
-from tensorrt_llm._torch.modules.embedding import LMHead
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
+from tensorrt_llm._torch.modules.embedding import LMHead, _matmul_with_output_dtype
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._utils import mpi_disabled
@@ -167,3 +169,114 @@ def bind_tp16_logits_gather(model: SpecDecOneEngineForCausalLM) -> bool:
     model.logits_processor = draft.logits_processor = owner
     worker.enable_draft_logits_gather_op(owner.gather_draft)
     return True
+
+
+class _AttentionDPLogitsProcessor(LogitsProcessor):
+    """Project uniform DEP16 decode rows on vocabulary shards. Return every rank its full FP32 rows."""
+
+    def __init__(self, head: LMHead, rank: int, *, allow_context_logits_plan: bool) -> None:
+        super().__init__(allow_context_logits_plan=allow_context_logits_plan)
+        self._head = weakref.ref(head)
+        self._rank = rank
+        self._world = list(range(_RANKS))
+        first = rank // 4 * 4
+        self._tray = list(range(first, first + 4))
+
+    def _project_shards(
+        self, hidden_states: torch.Tensor, head: LMHead, group: list[int]
+    ) -> torch.Tensor:
+        """Return the columns in rank order. The projection temporaries need not survive the final transpose."""
+        degree = len(group)
+        part = self._rank - group[0]
+        width = head.out_features // degree
+        weight = head.weight.narrow(0, part * width, width)
+        local = _matmul_with_output_dtype(
+            allgather(hidden_states.contiguous(), None, group), weight, torch.float32
+        )
+        return torch.ops.trtllm.alltoallv_tokens(
+            local, [hidden_states.shape[0]] * degree, group, part
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: Linear,
+        attn_metadata: AttentionMetadata,
+        return_context_logits: bool = False,
+        *,
+        keep_lm_head_dtype: bool = False,
+    ) -> torch.Tensor:
+        head = self._head()
+        n = hidden_states.shape[0]
+        # The graph runner agrees on the padded batch and the draft length across all ranks.
+        if (
+            return_context_logits
+            and head is not None
+            and lm_head is head
+            and attn_metadata is not None
+            and attn_metadata.is_cuda_graph
+            and not attn_metadata.num_contexts
+            and hidden_states.ndim == 2
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < attn_metadata.num_seqs <= 12
+            and n in (attn_metadata.num_seqs * _DRAFT_ROWS, attn_metadata.num_seqs * _TARGET_ROWS)
+            and attn_metadata.all_rank_num_tokens is not None
+            and len(attn_metadata.all_rank_num_tokens) == _RANKS
+            and all(
+                rows == attn_metadata.num_seqs * _TARGET_ROWS
+                for rows in attn_metadata.all_rank_num_tokens
+            )
+        ):
+            # Larger batches send more FP32 logits. Keep those transfers on one tray.
+            group = self._world if attn_metadata.num_seqs <= 4 else self._tray
+            shards = self._project_shards(hidden_states, head, group)
+            return shards.transpose(0, 1).reshape(n, head.out_features)
+        return super().forward(
+            hidden_states,
+            lm_head,
+            attn_metadata,
+            return_context_logits,
+            keep_lm_head_dtype=keep_lm_head_dtype,
+        )
+
+
+def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> None:
+    """Use the same processor for both DSpark projections on every rank."""
+    mapping = model.model_config.mapping
+    head, draft, spec = model.lm_head, model.draft_model, model.spec_config
+    processor = model.logits_processor
+    enabled = (
+        not mpi_disabled()
+        and not os.environ.get("TRTLLM_FORCE_COMM_METHOD")
+        and mapping.world_size == mapping.tp_size == _RANKS
+        and mapping.gpus_per_node == 4
+        and mapping.enable_attention_dp
+        and spec is not None
+        and spec.enable_penalty
+        and spec.use_rejection_sampling
+        and not spec.acceptance_rate_window_size
+        and spec.max_draft_len == _DRAFT_ROWS
+        and draft is not None
+        and draft.logits_processor is processor
+        and draft.draft_lm_head is head
+        and draft.logit_multiplier == 1.0
+        and draft.logit_softcap is None
+        and type(processor) is LogitsProcessor
+        and isinstance(head, LMHead)
+        and head.tp_size == 1
+        and head.lora is None
+        and head.context_logits_workspace is None
+        and head._locality_domain_weight_shards is None
+        and head.bias is None
+        and head.weight.is_cuda
+        and head.weight.is_contiguous()
+        and head.weight.shape == (_RANKS * _SHARD, 8192)
+        and head.weight.dtype == torch.bfloat16
+        and head.output_dtype == torch.float32
+    )
+    if not all(MnnvlMemory.get_comm(mapping).allgather(enabled)):
+        return
+    assert draft is not None
+    model.logits_processor = draft.logits_processor = _AttentionDPLogitsProcessor(
+        head, mapping.rank, allow_context_logits_plan=processor.allow_context_logits_plan
+    )

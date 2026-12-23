@@ -200,7 +200,6 @@ def prepare_draft_mlp(
         return all(
             isinstance(proj, Linear)
             and isinstance(proj.quant_method, UnquantizedLinearMethod)
-            and proj.lora is None
             and proj.tp_size == 1
             and proj.bias is None
             and proj.weight.shape == shape
