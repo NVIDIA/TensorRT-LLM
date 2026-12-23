@@ -187,7 +187,7 @@ across ranks that share the request. Independent attention-DP workers can handle
 After KV writes, call `collect_eviction_requests` with next-step reservations.
 The policy decides when to evict in `should_evict`. On the ordered stream, call
 `prepare_inputs`, select increasing absolute positions and compact. Preserve committed
-history and call `update_cache_lengths` before releasing pages.
+history. Call `self.commit_eviction` after each successful move to update lengths and release unused pages.
 
 TriAttention requires head-major dense KV and rejects the Vanilla backend on both target and draft models.
 It preserves sliding windows. PP needs per-layer decisions.
