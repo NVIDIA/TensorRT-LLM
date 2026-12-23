@@ -6,8 +6,9 @@
 #   - Topology: 1P1D (1 x TP1 ctx + 1 x TP1 gen, 2 serving GPUs; each worker takes one
 #     node in this lane).
 #   - Workload: concurrency 352 over the 256k-capped AgentX corpus (max_seq_len 262144).
-#   - Speculation: both workers enable MTP3 so they build matching draft state; only the
-#     gen worker forces acceptance to 1.32 (total acceptance length 2.32).
+#   - Speculation: both workers enable MTP3 so they build matching draft state;
+#     worker_env_var pins forced acceptance to 1.32 (total acceptance length 2.32) so
+#     ctx_only and e2e match main's AgentX harness exemption (ctx only prefills).
 #   - Both workers run the Modeling V2 ModelCore qwen4_35b_a3b_nvfp4__sm_10x__default
 #     (modeling_v2: require), so a server fails instead of falling back when the
 #     ModelCore stops claiming this deployment. The ModelCore uses batched copy-engine
@@ -57,8 +58,8 @@ environment:
   build_wheel: false
   work_dir: <full_path_to_work_dir>
   client_env_var: AGENTX_MAX_CTX=262144 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=10 AGENTX_TIMEOUT_GRACE=3600 AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
-  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 UCX_TLS=cuda_copy,cuda_ipc,tcp,sm,self
-  gen_worker_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.32 TLLM_GEN_ADMISSION_TTFT_PERCENTILE=90
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 UCX_TLS=cuda_copy,cuda_ipc,tcp,sm,self TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.32
+  gen_worker_env_var: TLLM_GEN_ADMISSION_TTFT_PERCENTILE=90
   server_env_var: TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_DISAGG_SERVER_DISABLE_GC=1
 profiling:
   nsys_on: false
@@ -69,7 +70,6 @@ ctx_router_config:
 gen_router_config:
   type: load_balancing
 server_config_extra:
-  num_workers: 4
   gen_strip_message_history: true
   gen_tokids_ctxbytes: true
   server_keep_alive_timeout: 3600
