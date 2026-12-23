@@ -275,14 +275,13 @@ def check_recipe(quant_config: Any, specs: Mapping[str, Any]) -> dict:
     patterns = q.get("exclude_modules")
     if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
         raise ValueError("exclude_modules must be a list of strings")
-    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.models.modeling_utils import module_name_matches
 
-    excluded = QuantConfig(exclude_modules=patterns).is_module_excluded_from_quantization
     quantized, kept = _module_names(specs)
-    wrongly_excluded = [m for m in quantized if excluded(m)]
+    wrongly_excluded = [m for m in quantized if module_name_matches(m, patterns)]
     if wrongly_excluded:
         raise ValueError(f"exclude_modules excludes quantized experts: {wrongly_excluded[:4]}")
-    not_excluded = [m for m in kept if not excluded(m)]
+    not_excluded = [m for m in kept if not module_name_matches(m, patterns)]
     if not_excluded:
         raise ValueError(f"higher-precision modules are not excluded: {not_excluded[:4]}")
     return {

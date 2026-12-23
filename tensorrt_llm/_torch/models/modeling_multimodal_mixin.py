@@ -930,6 +930,8 @@ class MultimodalModelMixin:
       `get_multimodal_item_partitions`. Undeclared models retain legacy stacked/packed inference.
     """
 
+    dtype: torch.dtype
+
     supports_vision_gpu_normalize: ClassVar[bool] = False
     """Whether the model accepts processor-described raw vision pixels."""
 
@@ -1643,10 +1645,10 @@ class MultimodalModelMixin:
 
         Defaults to `self.llm`, where the multimodal wrappers build it.
         """
-        try:
-            return self.llm
-        except AttributeError:
-            raise NotImplementedError from None
+        llm = getattr(self, "llm", NotImplemented)
+        if llm is NotImplemented:
+            raise NotImplementedError
+        return llm
 
     # Wrappers opt in once ``forward`` applies ``prompt_embeds_overlay`` after
     # multimodal fusion and the ids they pass on handle prompt-embedding rows.

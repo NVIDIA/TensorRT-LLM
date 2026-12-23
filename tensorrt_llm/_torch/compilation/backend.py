@@ -37,7 +37,8 @@ from .nccl_window import (insert_nccl_window_tensor_scopes,
                           lower_nccl_window_tensor_scope_effects)
 from .patterns import MATCHER_SUBSYSTEM
 from .patterns.ar_residual_norm import register_ar_fusions
-from .patterns.residual_add_norm import (register_add_norm,
+from .patterns.residual_add_norm import (mark_add_norm_aliases,
+                                         register_add_norm,
                                          register_add_norm_quant)
 from .piecewise_optimizer import PiecewiseRunner, piecewise_optimizer
 from .recover_pass import recover_pass
@@ -198,6 +199,7 @@ class Backend:
                     passes = self.custom_passes
                 self._provisional_non_ub_passes = None
                 self._ub_passes_provisional = False
+        mark_add_norm_aliases(graph)
         for custom_pass in passes:
             total_match_count = 0
             match_count = custom_pass.apply(graph)

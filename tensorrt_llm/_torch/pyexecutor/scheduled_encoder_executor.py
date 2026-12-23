@@ -49,7 +49,7 @@ from .profiling import ProfileController
 from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import RequestBroadcaster, drain_queued_items, merge_requests_to_llm_requests
 from .scheduler import ScheduledRequests
-from .scheduler.waiting_queue import create_waiting_queue
+from .scheduler.waiting_queue import AgingPriorityWaitingQueue, create_waiting_queue
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -192,6 +192,9 @@ class ScheduledEncoderExecutor:
     A pooling model's runner pairs with ``PoolingCompletion``, a multimodal encoder's
     with ``MultimodalEmbeddingCompletion``.
     """
+
+    if TYPE_CHECKING:
+        _memory_monitor_token: monitor_providers.ExecutorToken
 
     is_generation_model = False
     kv_cache_transceiver = None
@@ -661,7 +664,7 @@ class ScheduledEncoderExecutor:
             with self._hang_detector.pause():
                 items = self._request_queue.get_from_request_queue(timeout)
         items = self._broadcaster.broadcast(items, prefer_cpu=idle)
-        if self._broadcaster.sync_clock:
+        if isinstance(self._waiting_queue, AgingPriorityWaitingQueue):
             self._waiting_queue.set_now(self._broadcaster.rank0_now)
 
         canceled_ids = set()

@@ -29,7 +29,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
-from tensorrt_llm.serve.anthropic_protocol import (
+from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
 )
@@ -303,6 +303,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         # context workers round-robin rather than going through the router,
         # which would charge the pick against KV-cache-aware load accounting.
         self._count_tokens_rr_counter = 0
+        self._models_rr_counter = 0
 
         match self._config.schedule_style:
             case "generation_first":
@@ -319,7 +320,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                 )
 
     async def openai_completion(
-        self, request: UCompletionRequest, hooks: Optional[ResponseHooks] = None
+        self, request: CompletionRequest, hooks: Optional[ResponseHooks] = None
     ) -> UCompletionResponseOrGenerator:
         if not await self.is_ready():
             raise RuntimeError("Cluster is not ready")
@@ -364,10 +365,15 @@ class OpenAIDisaggregatedService(OpenAIService):
         return server
 
     async def get_model(self) -> ModelList:
-        """Report the model as a worker serves it; the proxy holds none."""
-        return await self._ctx_client.get_json(
-            "v1/models", ModelList, await self._next_ctx_server()
-        )
+        """Report a generation worker's model and speculative decoding metadata."""
+        if not await self.is_ready():
+            raise RuntimeError("Cluster is not ready")
+        servers = self._gen_router.servers
+        if not servers:
+            raise RuntimeError("No generation servers are available")
+        server = servers[self._models_rr_counter % len(servers)]
+        self._models_rr_counter += 1
+        return await self._gen_client.get_json("v1/models", ModelList, server)
 
     async def anthropic_count_tokens(
         self, request: AnthropicCountTokensRequest
@@ -684,7 +690,10 @@ class OpenAIDisaggregatedService(OpenAIService):
             elif isinstance(request, (ChatCompletionRequest, ResponsesRequest)):
                 # Relay the base64 token-id string verbatim (no int-list
                 # materialization on the orchestrator loop), else the int array.
-                if ctx_response.prompt_token_ids_b64 is not None:
+                if (
+                    isinstance(ctx_response, (ChatCompletionResponse, ResponsesResponse))
+                    and ctx_response.prompt_token_ids_b64 is not None
+                ):
                     request.prompt_token_ids = None
                     request.prompt_token_ids_b64 = ctx_response.prompt_token_ids_b64
                 else:

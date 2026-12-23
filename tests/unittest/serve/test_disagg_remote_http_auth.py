@@ -38,10 +38,11 @@ from tensorrt_llm.disaggregated_params import DisaggregatedParams as LlmDisaggre
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve import anthropic_adapter, disagg_auth, responses_utils
+from tensorrt_llm.serve import disagg_auth, responses_utils
 from tensorrt_llm.serve import openai_protocol as proto
 from tensorrt_llm.serve import postprocess_handlers as pph
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve.api.anthropic import adapter as anthropic_adapter
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient
 from tensorrt_llm.serve.openai_server import OpenAIServer
 
@@ -659,7 +660,8 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
         }
         val_err = ValidationError.from_exception_data("ChatCompletionRequest", [val_item])
         with patch(
-            "tensorrt_llm.serve.openai_disagg_server.convert_anthropic_request", side_effect=val_err
+            "tensorrt_llm.serve.api.anthropic.serving.convert_anthropic_request",
+            side_effect=val_err,
         ):
             anth_rsp = await server.anthropic_messages(
                 anth_req, Request(scope, receive=_never_disconnect)
@@ -711,7 +713,7 @@ async def test_upstream_loggers_sanitize_opaque_state() -> None:
         raise RuntimeError(f"upstream stream {_B64_HANDOFF} {_RAW_HANDOFF!r}")
         yield b""  # pragma: no cover
 
-    with patch("tensorrt_llm.serve.anthropic_adapter.logger.error") as mock_anth_log:
+    with patch("tensorrt_llm.serve.api.anthropic.adapter.logger.error") as mock_anth_log:
         frames = [
             f
             async for f in anthropic_adapter.reframe_openai_stream(
@@ -744,3 +746,25 @@ async def test_upstream_loggers_sanitize_opaque_state() -> None:
             pass
     assert mock_cli_log.called
     _assert_clean_logs(mock_cli_log)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_serving_redacts_backend_errors() -> None:
+    from tensorrt_llm.serve._base.errors import InvalidRequestError
+    from tensorrt_llm.serve._base.request_context import RequestContext
+    from tensorrt_llm.serve.api.anthropic.serving import AnthropicMessagesServing
+
+    secret_err = InvalidRequestError(f"backend fail {_B64_HANDOFF} {_RAW_HANDOFF!r}")
+    backend = MagicMock()
+    backend.create_chat_completion = AsyncMock(side_effect=secret_err)
+    backend.error_message.side_effect = lambda err: err.message
+    serving = AnthropicMessagesServing(backend)
+    req = AnthropicMessagesRequest(
+        model="m", max_tokens=16, messages=[{"role": "user", "content": "hi"}]
+    )
+
+    rsp = await serving.create_message(req, RequestContext.internal({}))
+    assert rsp.status_code == 400 and _no_handoff_leak(bytes(rsp.body).decode("utf-8"))
+
+    status, payload = await serving.run_batched_message(req)
+    assert status == "errored" and _no_handoff_leak(str(payload["message"]))

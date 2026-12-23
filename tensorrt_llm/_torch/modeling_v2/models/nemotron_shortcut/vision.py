@@ -14,6 +14,10 @@ from transformers.activations import ACT2FN
 
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
+from tensorrt_llm._torch.models.modeling_multimodal_utils import (
+    VisionNormalization,
+    normalize_vision_pixels,
+)
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.inputs.evs import compute_retention_mask
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -272,7 +276,7 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
     max_call_tokens = VISION_CALL_MAX_PATCHES
     supports_encoder_cache = False
     supports_mm_encoder_item_scheduling = False
-    supports_vision_gpu_normalize = False
+    supports_vision_gpu_normalize = True
 
     def __init__(self, config: Any, dtype: torch.dtype = torch.bfloat16) -> None:
         super().__init__()
@@ -331,6 +335,9 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
         self._pos_cache: dict[
             tuple[int, int, torch.device, torch.cuda.Stream | None], torch.Tensor
         ] = {}
+        self._vision_gpu_normalize = False
+        self._vision_normalization: VisionNormalization | None = None
+        self._vision_lut_warmed = False
 
     def set_text_embedding(self, text_embedding: Callable[[torch.Tensor], torch.Tensor]) -> None:
         # A module here must stay unregistered: the decoder already owns its table.
@@ -350,6 +357,23 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
         self, max_num_tokens: int, attention_metadata_capacity: dict[str, int] | None = None
     ) -> None:
         """Each tower call builds encoder-only attention arguments from its frames."""
+        if self._vision_gpu_normalize and self.w["patch"].is_cuda and not self._vision_lut_warmed:
+            normalize_vision_pixels(
+                torch.zeros(
+                    (1, 3, self.patch * self.patch),
+                    dtype=torch.uint8,
+                    device=self.w["patch"].device,
+                ),
+                self._vision_normalization
+                or VisionNormalization(
+                    1.0 / 255.0,
+                    (0.0, 0.0, 0.0),
+                    (1.0, 1.0, 1.0),
+                    torch.bfloat16,
+                    torch.float32,
+                ),
+            )
+            self._vision_lut_warmed = True
 
     def _merge_positions(self, h: int, w: int, device: torch.device) -> torch.Tensor:
         stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
@@ -516,6 +540,8 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
         seq_lens: list[int],
     ) -> torch.Tensor:
         """Return pre-projector features in merge order for a ragged batch."""
+        if patches.dtype != torch.bfloat16:
+            raise ValueError(f"Vision patches must be normalized to bfloat16, got {patches.dtype}.")
         self._validate_grid(grid, seq_lens, len(patches))
         calls = _frame_calls(grid, self.max_call_tokens)
         if len(calls) == 1:
@@ -559,6 +585,15 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
                 patches = metadata.input_partitions[modality]["patches"].select(
                     data["patches"], [index]
                 )
+                if patches.dtype == torch.uint8:
+                    norm = data.get("vision_normalization")
+                    if not isinstance(norm, VisionNormalization):
+                        raise ValueError(
+                            "Raw uint8 vision patches require VisionNormalization metadata."
+                        )
+                    patches = normalize_vision_pixels(
+                        patches.reshape(-1, 3, self.patch * self.patch), norm
+                    ).reshape(patches.shape)
                 if modality == "image":
                     images.append((patches, data["image_sizes"][index]))
                 else:
