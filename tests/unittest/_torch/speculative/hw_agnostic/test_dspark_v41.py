@@ -56,11 +56,45 @@ def test_replica_decisions_use_the_same_draft_and_accepted_length(monkeypatch):
     monkeypatch.setattr(torch.ops.trtllm, "allgather_list", gather)
     tokens = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
     lengths = torch.tensor([1, 1], dtype=torch.int32)
-    accepted, counts = worker._replica_decisions(tokens, lengths)
+    from tensorrt_llm._torch.speculative.interface import logit_edits, penalty_ops
+
+    metadata = SimpleNamespace(
+        enable_penalty=True, batch_slot_ids=torch.arange(2), logit_edit_state=object()
+    )
+    recorded = []
+
+    def record(state, slots, accepted, counts):
+        recorded.append((accepted.clone(), counts.clone()))
+
+    monkeypatch.setattr(penalty_ops, "update_penalty_counts", record)
+    monkeypatch.setattr(logit_edits, "advance_tails", record)
+    accepted, counts = worker._commit_accepted_tokens((tokens, lengths), 2, metadata)
+    assert len(recorded) == 2
+    for history, committed in recorded:
+        assert torch.equal(history, tokens + 2)
+        assert torch.equal(committed, lengths + 2)
     (draft,) = worker._replica_decisions(tokens[:, 1:])
     assert torch.equal(accepted, tokens + 2)
     assert torch.equal(counts, lengths + 2)
     assert torch.equal(draft, accepted[:, 1:])
+
+    # Without drafts, each rank commits one token and must also return it as the next input.
+    def gather_one(values, sizes, ranks):
+        token, count = values
+        return [torch.cat((token + 2, token + 1, token)), count.repeat(3)]
+
+    monkeypatch.setattr(torch.ops.trtllm, "allgather_list", gather_one)
+    worker._execute_guided_decoder_if_present = lambda logits: None
+    worker._edit_target_logits = lambda logits, *args: logits
+    worker._sample_tokens_for_batch = lambda logits, *args: tokens[:, 0]
+    attn = SimpleNamespace(num_contexts=0, num_seqs=2, kv_cache_manager=None)
+    out = worker.skip_drafting(None, None, None, torch.zeros(2, 32), attn, metadata, None)
+    assert torch.equal(out["new_tokens"], tokens[:, :1] + 2)
+    assert torch.equal(out["next_new_tokens"], out["new_tokens"])
+    assert len(recorded) == 4
+    for history, committed in recorded[2:]:
+        assert torch.equal(history, out["new_tokens"])
+        assert torch.equal(committed, lengths)
 
 
 @pytest.mark.parametrize("layer_ids", [None, []])

@@ -1195,6 +1195,8 @@ class ModelingV2Core(DecoderModel):
         self.mapping = model_config.mapping
         self.hc = cfg.hc_mult
         self.norm_eps = cfg.rms_norm_eps
+        self.replica_workspace = None
+        self._replica_tp_lamport = None
         # The checkpoint directory (engram's tokenizer, the node-shared table key), as stock reads it: the path the
         # config was loaded from (`ModelConfig.from_pretrained` fills `_name_or_path` from its checkpoint dir; the
         # composite's travels on the text config, see `text_model_config`); `limits` declines a config without one.
@@ -1276,7 +1278,9 @@ class ModelingV2Core(DecoderModel):
     def post_load(self) -> None:
         # The Lamport workspace of the TP group (one-shot all-reduce inside the boundary kernels): looked up now, not
         # during a CUDA-graph capture; collective over the group.
-        lamport = hc_lamport_workspace(self.mapping, self.model_config.allreduce_strategy)
+        lamport = self._replica_tp_lamport
+        if lamport is None:
+            lamport = hc_lamport_workspace(self.mapping, self.model_config.allreduce_strategy)
         # The peer-memory all-gather of the Engram shards at decode sizes; collective.
         self.ll_gather = ll_allgather_workspace(self.mapping)
         if lamport is None or self.ll_gather is None:
@@ -1290,7 +1294,10 @@ class ModelingV2Core(DecoderModel):
                 f"{'missing' if self.ll_gather is None else 'set up'}; the split boundaries and the Engram gathers run "
                 "on IPC or MNNVL peer memory)"
             )
-        self.replica_workspace = replica_lamport_workspace(self.mapping)
+        # Retained graphs still refer to both pointer tables after a weight refit.
+        if self.mapping.moe_replica_size == 3 and self.replica_workspace is None:
+            self.replica_workspace = replica_lamport_workspace(self.mapping)
+            self._replica_tp_lamport = lamport
         for layer in self.layers:
             layer.post_load(lamport)
             if layer.engram is not None:

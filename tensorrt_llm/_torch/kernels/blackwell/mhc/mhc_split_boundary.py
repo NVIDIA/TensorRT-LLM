@@ -332,6 +332,22 @@ def _st_v4(addr: Int64, w0: Int32, w1: Int32, w2: Int32, w3: Int32, *, loc=None,
 
 
 @dsl_user_op
+def _multicast_v4(
+    addr: Int64, w0: Int32, w1: Int32, w2: Int32, w3: Int32, *, loc=None, ip=None
+) -> None:
+    """Publish the four packed words to every mapping of a multicast address."""
+    _asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [Int32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3)],
+        "multimem.st.relaxed.sys.global.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _prefetch_l2_bulk(addr: Int64, nbytes: Int32, *, loc=None, ip=None) -> None:
     _asm(
         None,
@@ -2217,7 +2233,7 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
             w3 = _bf16x2_neg_zero_to_zero(w3)
             slot = (Int64(rank) * tot + idx) * Int64(16)
             if owner != 0:
-                _st_v4(mcast + data_off + slot, w0, w1, w2, w3)
+                _multicast_v4(mcast + data_off + slot, w0, w1, w2, w3)
         else:
             if w0 == neg0:
                 w0 = Int32(0)

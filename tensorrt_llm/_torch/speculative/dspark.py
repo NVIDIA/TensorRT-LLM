@@ -2070,6 +2070,18 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         )
         return tuple(result[: value.shape[0]] for result, value in zip(gathered, values))
 
+    def _commit_accepted_tokens(
+        self,
+        accepted: tuple[torch.Tensor, torch.Tensor],
+        batch_size: int,
+        spec_metadata: SpecMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Record the same penalty counts and bad-word history on all replicas.
+        if getattr(self.mapping, "moe_replica_size", 1) == 3:
+            tokens, lengths = self._replica_decisions(*accepted)
+            accepted = tokens, lengths
+        return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
+
     def _forward_without_drafting(
         self,
         input_ids,
@@ -2101,8 +2113,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             spec_metadata,
             draft_model,
         )
-        if getattr(self.mapping, "moe_replica_size", 1) == 3:
-            # No drafts: every request commits exactly one sampled token.
+        if (
+            getattr(self.mapping, "moe_replica_size", 1) == 3
+            and getattr(spec_metadata, "enable_penalty", False) is not True
+        ):
+            # With penalties, skip_drafting already synchronized the committed token.
             (tokens,) = self._replica_decisions(outputs["new_tokens"])
             outputs["new_tokens"] = outputs["next_new_tokens"] = tokens
         batch_size = attn_metadata.num_seqs
@@ -2272,12 +2287,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     "Fused target head emitted zero-width logits without fused acceptance"
                 )
             accepted = self.sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
+        elif replicas:
+            # Fused acceptance bypasses the base worker's commit hook.
+            accepted = self._replica_decisions(*accepted[:2])
         accepted_tokens, num_accepted_tokens = accepted[:2]
         prepared = accepted[2:] or None
-        if replicas:
-            accepted_tokens, num_accepted_tokens = self._replica_decisions(
-                accepted_tokens, num_accepted_tokens
-            )
 
         # Assign / reset window slots for context (prefill) requests and seed each
         # request's rolling KV window from its prompt's captured context, so the

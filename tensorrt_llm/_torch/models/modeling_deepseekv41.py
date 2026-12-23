@@ -4890,13 +4890,12 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 layer._replica_workspace = workspace
                 linear = layer.self_attn.o_b_proj
                 # Rebuild after a weight refit, outside CUDA graph capture.
-                linear._lowm_scale_lin = None
                 if (
                     linear.weight.dtype == torch.float8_e4m3fn
                     and linear.weight.shape == (5120, 1024)
                     and linear.weight_scale.dim() == 1
                 ):
-                    mxfp8_linear_scale(linear)
+                    mxfp8_linear_scale(linear, refresh=True)
         self._prepare_engram_adp_exchange()
         self._prepare_engram_ep2_p2p()
         self._prepare_engram_ll_allgather()

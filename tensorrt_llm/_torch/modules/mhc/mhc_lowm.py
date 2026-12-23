@@ -53,7 +53,9 @@ def hc_dkg_obar(
     latent, weight, scales, residual, post, comb, pre, norm, eps, global_scale, lamport
 ):
     """Consume a six-row O-A latent, advancing the same TP8 Lamport state as the split boundary."""
-    table = lamport.prepare(8 * residual.shape[0] * residual.shape[-1] * residual.element_size())
+    if not isinstance(lamport, MnnvlLamportAllReduce) or lamport.nranks != 8:
+        raise ValueError("DKG requires a TP8 MNNVL workspace")
+    local, multicast, flags = lamport.dkg_buffers()
     res, h, quant, sf = torch.ops.trtllm.mhc_dkg_obar_sm103(
         latent,
         weight,
@@ -64,7 +66,9 @@ def hc_dkg_obar(
         pre.view(6, 4),
         norm,
         global_scale.view(1),
-        table,
+        local,
+        multicast,
+        flags,
         eps,
         lamport.rank,
     )
@@ -414,8 +418,8 @@ class MnnvlLamportAllReduce:
 
     It is ``MNNVLAllReduce``'s workspace for the group, so this kernel and the library's MNNVL
     all-reduce kernels advance the same triple buffer and flags. ``table`` holds the local
-    buffer, the multicast buffer and the flags; the kernel reads it at run time, so it stays
-    valid when the workspace is re-created at a larger size (between CUDA graph captures).
+    buffer, the multicast buffer and the flags. A captured graph keeps the same buffers for
+    both the split boundary and DKG when the engine grows its workspace between captures.
     """
 
     mnnvl = True
@@ -427,7 +431,13 @@ class MnnvlLamportAllReduce:
         self.table = None
         self._workspace = None
         self._views = None
+        self._captured_tables = []
         self.prepare(0)
+
+    def dkg_buffers(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the TP group's buffers with room for all eight six-row contributions."""
+        self.prepare(8 * 6 * 5120 * 2)
+        return self._views
 
     def prepare(self, nbytes: int) -> torch.Tensor:
         """The table for a launch writing ``nbytes`` per rank buffer (grows the workspace)."""
@@ -442,6 +452,10 @@ class MnnvlLamportAllReduce:
             local = workspace["uc_buffer"]
             mcast = workspace["handle"].get_mc_buffer(tuple(local.shape), local.dtype, 0)
             flags = workspace["buffer_flags"]
+            if self._workspace is not None and self._workspace["captured"]:
+                # The engine retains the old allocation. Keep its matching table for graph replay.
+                self._captured_tables.append(self.table)
+                self.table = None
             if self.table is None:
                 self.table = torch.zeros((3,), dtype=torch.int64, device=flags.device)
             self.table.copy_(

@@ -577,7 +577,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
         u8_t const* __restrict__ gRes, float const* __restrict__ gPost, float const* __restrict__ gComb,
         float const* __restrict__ gPre, u8_t const* __restrict__ gW, u8_t* __restrict__ gResOut,
         u8_t* __restrict__ gOut, u8_t* __restrict__ gQOut, u8_t* __restrict__ gSfOut,
-        float const* __restrict__ gScalePtr, i64_t const* __restrict__ gTable, float norm_eps, int rank)
+        float const* __restrict__ gScalePtr, u64_t own_ptr, u64_t mcast_ptr, u64_t flags_ptr, float norm_eps, int rank)
 {
     int const tid = threadIdx.x;
     int const bid = blockIdx.x;
@@ -597,10 +597,6 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
         mbarInit(mbar_addr, 1u);
         fenceMbarInitCluster();
     }
-
-    u64_t const own_ptr = (u64_t) gTable[0];
-    u64_t const mcast_ptr = (u64_t) gTable[1];
-    u64_t const flags_ptr = (u64_t) gTable[2];
 
     if (bid < kObCtas)
     {
@@ -846,8 +842,8 @@ __global__ void __launch_bounds__(kBlockThreads, 2) __cluster_dims__(kClusterDim
 
 void launchDkgObarSm103(uint8_t const* latent, uint8_t const* weight, uint8_t const* scales, uint8_t const* residual,
     float const* post, float const* comb, float const* pre, uint8_t const* norm, uint8_t* residualOut, uint8_t* out,
-    uint8_t* quant, uint8_t* sf, float const* globalScale, int64_t const* table, float eps, int rank,
-    cudaStream_t stream)
+    uint8_t* quant, uint8_t* sf, float const* globalScale, float* local, float* multicast, uint32_t* flags, float eps,
+    int rank, cudaStream_t stream)
 {
 #if defined(PLACEHOLDER_KERNELS)
     TLLM_THROW("DKG O-B requires an SM103 build");
@@ -862,7 +858,8 @@ void launchDkgObarSm103(uint8_t const* latent, uint8_t const* weight, uint8_t co
     config.attrs = &attr;
     config.numAttrs = 1;
     TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, dkgObarLamportKernel, latent, weight, scales, residual, post, comb, pre,
-        norm, residualOut, out, quant, sf, globalScale, reinterpret_cast<long long const*>(table), eps, rank));
+        norm, residualOut, out, quant, sf, globalScale, reinterpret_cast<u64_t>(local),
+        reinterpret_cast<u64_t>(multicast), reinterpret_cast<u64_t>(flags), eps, rank));
 #endif
 }
 } // namespace kernels::mhc::sm103

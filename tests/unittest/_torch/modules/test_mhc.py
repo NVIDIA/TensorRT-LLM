@@ -4485,7 +4485,13 @@ def test_sm103_low_m_dense_exact(rows):
     reason="requires SM103",
 )
 def test_sm103_dkg_obar_rejects_invalid_workspace():
-    """Reject an invalid pointer table before a multicast store can be issued."""
+    """Reject undersized buffers before a multicast store can be issued."""
+
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import ReplicaLamportWorkspace, hc_dkg_obar
+
+    workspace = ReplicaLamportWorkspace.__new__(ReplicaLamportWorkspace)
+    with pytest.raises(ValueError, match="TP8 MNNVL"):
+        hc_dkg_obar(None, None, None, None, None, None, None, None, 1e-6, None, workspace)
 
     def tensor(*shape, dtype=torch.bfloat16):
         return torch.empty(shape, dtype=dtype, device="cuda")
@@ -4501,7 +4507,9 @@ def test_sm103_dkg_obar_rejects_invalid_workspace():
             tensor(6, 4, dtype=torch.float32),
             tensor(5120),
             tensor(1, dtype=torch.float32),
-            tensor(2, dtype=torch.int64),
+            tensor(16, dtype=torch.float32),
+            tensor(16, dtype=torch.float32),
+            tensor(9, dtype=torch.uint32),
             1e-6,
             0,
         )
