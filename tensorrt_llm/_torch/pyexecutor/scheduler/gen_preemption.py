@@ -173,7 +173,16 @@ class GenPreemption:
         open_pause = 0.0 if r.paused_t is None else max(0.0, self._now - r.paused_t)
         return r.paused_total + open_pause
 
-    def step(self, active_requests, now, capacity: int, num_active: int, waiting_queue) -> int:
+    def step(
+        self,
+        active_requests,
+        now,
+        capacity: int,
+        num_active: int,
+        waiting_queue,
+        *,
+        retry_paused: bool = False,
+    ) -> int:
         """Track, resume, then pause; returns the admission count (paused
         requests hold no slot)."""
         self._resumed_ids.clear()
@@ -182,7 +191,8 @@ class GenPreemption:
         self.observe(active_requests, now, gen_queue and waiting_queue.target_s is not None)
         num_active -= len(self._paused)
         # Handoff and prefetch slots can admit transfers but cannot run a decode.
-        # Resuming into a full forward must go through the forced-resume deadline.
+        # An empty KV-blocked pass leaves a forward slot unused. Retry a
+        # holder in that slot before admitting another transfer.
         free_slots = capacity - num_active
         if self._paused and free_slots > 0 and capacity > self._forward_capacity:
             receiving = sum(
@@ -193,9 +203,12 @@ class GenPreemption:
                 )
                 for req in active_requests
             )
-            free_slots = min(free_slots, self._forward_capacity - (num_active - receiving))
+            forward_slots = self._forward_capacity - (num_active - receiving)
+            if retry_paused:
+                forward_slots = max(1, forward_slots)
+            free_slots = min(free_slots, forward_slots)
         num_active += self._resume(free_slots)
-        if num_active >= capacity and gen_queue:
+        if num_active >= capacity and gen_queue and not retry_paused:
             victim = self._victim(active_requests, waiting_queue.num_at_risk(self.slack_s))
             if victim is not None:
                 self._pause(victim)

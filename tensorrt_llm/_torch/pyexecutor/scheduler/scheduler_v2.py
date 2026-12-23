@@ -949,6 +949,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._transfer_held_requests: RequestList = []
         self._gen_resumed_ids: frozenset[int] = frozenset()
         self._gen_preemption_enabled = False
+        self.retry_paused_decode = False
 
         # `is True`: a manager without the flag reads as off.
         self._swa_scratch_reuse = (
@@ -2375,6 +2376,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                     k: step for k, step in self._handoff_last_attempt.items() if k in live
                 }
                 self._handoff_last_attempt[key] = self._sched_iter
+
+        if self._gen_preemption_enabled:
+            # The paused holder may fit its current page even when every
+            # unpaused decode needs a new one. Allow one empty pass to retry.
+            retry = bool(blocked and self._gen_paused_ids and not made_progress)
+            first_attempt |= retry and not self.retry_paused_decode
+            self.retry_paused_decode = retry
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
         self._detect_deadlock(

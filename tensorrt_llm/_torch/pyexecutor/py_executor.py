@@ -12692,11 +12692,14 @@ class PyExecutor:
         # ones for at-risk waiting requests.
         preemption = getattr(self, "_gen_preemption", None)
         if preemption is not None:
-            total_num_active_requests = preemption.step(
-                active_requests, self.request_broadcaster.rank0_now,
-                self._get_request_admission_capacity(),
-                total_num_active_requests, waiting_queue)
             scheduler = cast(KVCacheV2Scheduler, self.scheduler)
+            total_num_active_requests = preemption.step(
+                active_requests,
+                self.request_broadcaster.rank0_now,
+                self._get_request_admission_capacity(),
+                total_num_active_requests,
+                waiting_queue,
+                retry_paused=scheduler.retry_paused_decode)
             scheduler.set_gen_paused_ids(preemption.paused_ids,
                                          preemption.resumed_ids)
             if self.dist.rank == 0:

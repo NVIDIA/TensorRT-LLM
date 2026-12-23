@@ -4940,6 +4940,49 @@ class TestGenHandoffSeat:
         assert ids(out.generation_requests) == [0] and not out.kv_blocked_ids
         assert sched._stalled_schedules == 0
 
+    @pytest.mark.parametrize("fits", [True, False])
+    def test_retry_paused_holder_before_failing_blocked_decode(self, fits):
+        from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
+            GenPreemption,
+            GenPreemptionConfig,
+        )
+
+        requests = [make_gen_request(i) for i in range(2)]
+        for req in requests:
+            req.state = LlmRequestState.GENERATION_IN_PROGRESS
+            req.py_decoding_iter = 10
+            req.is_generation_only_request = True
+            req.prompt_len = 10
+            req.get_num_tokens.return_value = 20
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=False,
+            try_allocate_generation_fn=lambda req: fits and req is requests[1],
+        )
+        sched = make_scheduler(
+            mgr, max_batch_size=2, gen_handoff_seat=True, enable_recompute_pause=False
+        )
+        sched._DEADLOCK_STALL_ITERS = 1
+        policy = GenPreemption(GenPreemptionConfig(tpot_budget=0.1), 2, forward_capacity=1)
+        policy.observe(requests, 0.0)
+        policy._pause(requests[1])
+
+        # Cancelling INIT frees an admission slot, but the sole forward slot
+        # still appears occupied until the active decode fails to grow.
+        assert policy.step(requests, 0.01, 2, 2, None) == 1
+        sched.set_gen_paused_ids(policy.paused_ids)
+        out = sched.schedule_request(requests, set())
+        assert not out.failed_requests and out.kv_blocked_ids == {0}
+
+        assert policy.step(requests, 0.02, 2, 2, None, retry_paused=sched.retry_paused_decode) == 2
+        assert policy.resumed_ids == {1} and not policy.forced_resumed_ids
+        sched.set_gen_paused_ids(policy.paused_ids, policy.resumed_ids)
+        out = sched.schedule_request(requests, set())
+        if fits:
+            assert ids(out.generation_requests) == [1] and not out.failed_requests
+        else:
+            assert out.failed_requests and not out.generation_requests
+        assert not sched.retry_paused_decode
+
     @pytest.mark.parametrize("received", [True, False])
     def test_suspension_without_page_reclaim_cannot_mask_a_stall(self, received):
         mgr = make_kv_cache_manager(can_evict=True)
