@@ -1,0 +1,271 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""A six-layer Inkling 2 model with random weights, stepped on one GPU through the engine's own
+request and KV cache objects.
+
+The geometry (`SMALL_TEXT`) keeps every kind of layer the release has, at small sizes: five
+sliding layers with a 64-token window and a global one (layer 5), NVFP4 experts in layers 0-3
+and MXFP8 in 4-5, one 6-layer attention-residual block. `checkpoint_layout` names the checkpoint
+tensors of a geometry; `random_checkpoint` fills them with values of the magnitudes a trained
+checkpoint has, so that a forward stays finite.
+
+`SmallModel` builds the target's shell at TP1/EP1 on the current GPU, loads such a checkpoint
+through the target's own `load_weights`, and keeps an `Inkling2KVCacheManager` beside it.
+`prefill` computes a prompt in the chunks given and `decode` one given token, each through an
+`LlmRequest`, the manager's context and generation calls and `TrtllmAttentionMetadata`, in the
+order the executor makes them without the overlap scheduler. Nothing is sampled: the caller
+gives the tokens.
+
+`assert_logits_agree` compares the logits of the same tokens computed through steps of other
+sizes, which round differently, by statistics that rounding barely moves (`logit_statistics`).
+
+The GPU test modules share the sm_103 gate (`REQUIRES_SM103`), the vocabulary size (`VOCAB`) and a
+module-scoped model (`model_fixture`).
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import tempfile
+from typing import Callable, Iterator, Optional, Sequence
+
+import pytest
+import torch
+from _inkling2_checkpoint import BF16, SMALL_TEXT, random_checkpoint, small_quant_config
+
+from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.configs import Inkling2Config
+from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
+    cache,
+    modeling,
+)
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.bindings import DataType
+from tensorrt_llm.bindings.executor import SamplingConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.mapping import Mapping
+
+WINDOW = SMALL_TEXT["sliding_window_size"]
+TOKENS_PER_BLOCK = 32
+MAX_SEQ_LEN = 1024
+MAX_BATCH_SIZE = 4
+MAX_NUM_TOKENS = 2048
+#: Bounds on `logit_statistics` for the same tokens computed through steps of other sizes. Measured
+#: over three random models, chunked prefills give a mean difference of at most 0.73 and an
+#: agreement of at least 0.89; chunked prefills that lose their convolution windows or KV pages
+#: between chunks give at least 3.6 and at most 0.48 (`test_chunked_prefill.py`).
+MAX_MEAN_DIFFERENCE = 2.0
+MIN_AGREEMENT = 0.75
+#: The unpadded vocabulary: the logits' columns the tests compare.
+VOCAB = SMALL_TEXT["unpadded_vocab_size"]
+#: The target's kernels are certified on sm_103 only.
+REQUIRES_SM103 = pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 103,
+    reason="the target's kernels are certified on sm_103 only",
+)
+
+
+def logit_statistics(actual: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
+    """The mean absolute difference of two `[tokens, vocab]` logits, and the share of tokens whose
+    most likely next token agrees.
+
+    A step's size picks the GEMM, MoE and attention tiles, so tokens computed through steps of
+    other sizes round differently. With random weights, a random router and NVFP4 activations, a
+    rounding difference can send a token to another expert or across an FP4 step, and then the
+    logits of that token, and of the tokens that read it, move by far more than the rounding.
+    These two statistics barely move for a few such tokens.
+    """
+    mean = (actual - expected).abs().mean().item()
+    agreement = (actual.argmax(dim=1) == expected.argmax(dim=1)).float().mean().item()
+    return mean, agreement
+
+
+def assert_logits_agree(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Fail unless the same tokens computed through steps of other sizes agree to rounding:
+    `logit_statistics` within `MAX_MEAN_DIFFERENCE` and `MIN_AGREEMENT`."""
+    mean, agreement = logit_statistics(actual, expected)
+    assert mean <= MAX_MEAN_DIFFERENCE, f"mean logit difference {mean:.3f}"
+    assert agreement >= MIN_AGREEMENT, f"most likely tokens agree for {agreement:.1%}"
+
+
+class SmallModel:
+    """The target's shell on the small geometry at TP1/EP1, its KV cache manager, and requests
+    stepped through them; see the module docstring. Close it (or use it as a context manager) to
+    shut the manager down."""
+
+    _request_ids = itertools.count(1)
+
+    def __init__(self, seed: int = 0):
+        self._dir = tempfile.TemporaryDirectory(prefix="inkling2-small-")
+        with open(os.path.join(self._dir.name, "hf_quant_config.json"), "w") as f:
+            json.dump(small_quant_config(), f)
+        config = Inkling2Config(text_config=dict(SMALL_TEXT))
+        config._name_or_path = self._dir.name
+        config.torch_dtype = BF16
+        self.config = config
+        self.mapping = Mapping(world_size=1, tp_size=1, rank=0, moe_ep_size=1, moe_tp_size=1)
+        self.model_config = ModelConfig(
+            pretrained_config=config, mapping=self.mapping, max_num_tokens=MAX_NUM_TOKENS
+        )
+        with torch.device("cuda"):
+            self.model = modeling.ModelingV2Inkling2SmallNvfp4Sm103Tep4(self.model_config)
+        self.dims = self.model.model.dims
+        self.model.load_weights(random_checkpoint(self.dims, seed))
+        self.model.post_load_weights()
+        self.model.eval()
+        windows = [
+            MAX_SEQ_LEN if self.dims.is_global(layer) else WINDOW
+            for layer in range(self.dims.num_layers)
+        ]
+        self.manager = cache.Inkling2KVCacheManager(
+            KvCacheConfig(
+                max_tokens=MAX_BATCH_SIZE * MAX_SEQ_LEN,
+                max_attention_window=windows,
+                enable_block_reuse=False,
+                enable_swa_scratch_reuse=False,
+                host_cache_size=0,
+            ),
+            CacheTypeCpp.SELF,
+            num_layers=self.dims.num_layers,
+            num_kv_heads=self.dims.num_kv_heads,
+            head_dim=self.dims.head_dim,
+            tokens_per_block=TOKENS_PER_BLOCK,
+            max_seq_len=MAX_SEQ_LEN,
+            max_batch_size=MAX_BATCH_SIZE,
+            mapping=self.mapping,
+            dtype=DataType.BF16,
+            vocab_size=self.dims.vocab_size,
+            pretrained_config=config,
+            disable_overlap_scheduler=True,
+        )
+
+    def __enter__(self) -> "SmallModel":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        torch.cuda.synchronize()
+        self.manager.shutdown()
+        self._dir.cleanup()
+
+    # ------------------------------------------------------------------ requests
+
+    def new_request(self, prompt: Sequence[int], max_new_tokens: int = 16) -> LlmRequest:
+        return LlmRequest(
+            request_id=next(self._request_ids),
+            max_new_tokens=max_new_tokens,
+            input_tokens=list(prompt),
+            sampling_config=SamplingConfig(beam_width=1, top_k=1, temperature=0.0),
+            is_streaming=False,
+            end_id=None,
+            exclude_input_from_output=True,
+        )
+
+    def conv_slot(self, request: LlmRequest) -> int:
+        """The convolution-window slot the request holds."""
+        return int(self.manager.conv_slots([request.py_request_id]).item())
+
+    def release(self, request: LlmRequest) -> None:
+        torch.cuda.synchronize()
+        self.manager.free_resources(request)
+
+    @torch.inference_mode()
+    def prefill(
+        self,
+        request: LlmRequest,
+        chunks: Sequence[int],
+        between_chunks: Optional[Callable[[LlmRequest], None]] = None,
+    ) -> torch.Tensor:
+        """Compute the request's prompt in chunks of the given sizes; every prompt token's logits
+        `[P, vocab]` fp32. `between_chunks` runs after every chunk but the last."""
+        prompt = request.get_tokens(0)
+        assert sum(chunks) == len(prompt), (chunks, len(prompt))
+        logits = []
+        for n in chunks:
+            begin = request.context_current_position
+            batch = ScheduledRequests()
+            if begin + n == len(prompt):
+                batch.context_requests_last_chunk = [request]
+            else:
+                batch.context_requests_chunking = [request]
+            request.context_chunk_size = n
+            if begin == 0:
+                admitted = self.manager.prepare_context(request)
+                assert admitted, "the manager refused the request"
+            resized = self.manager.resize_context(request, n)
+            assert resized, "no KV cache capacity for the chunk"
+            self.manager.prepare_resources(batch)
+            logits.append(self._forward([request], [prompt[begin : begin + n]], [begin], True))
+            request.move_to_next_context_chunk()
+            if request.context_remaining_length == 0:
+                request.state = LlmRequestState.GENERATION_IN_PROGRESS
+            self.manager.update_context_resources(batch)
+            if between_chunks is not None and request.context_remaining_length > 0:
+                between_chunks(request)
+        return torch.cat(logits)
+
+    @torch.inference_mode()
+    def decode(self, requests: Sequence[LlmRequest], tokens: Sequence[int]) -> torch.Tensor:
+        """Consume one given token per request; the next token's logits `[R, vocab]` fp32."""
+        past = []
+        for request, token in zip(requests, tokens):
+            past.append(request.max_beam_num_tokens)
+            request.add_new_token(token, 0)
+            allocated = self.manager.try_allocate_generation(request)
+            assert allocated, "no KV cache capacity"
+        batch = ScheduledRequests()
+        batch.generation_requests = list(requests)
+        self.manager.prepare_resources(batch)
+        logits = self._forward(list(requests), [[t] for t in tokens], past, False)
+        self.manager.update_resources(batch)
+        for request, consumed in zip(requests, past):
+            kv_cache = self.manager.kv_cache_map[request.py_request_id]
+            recorded = kv_cache.resize(None, consumed + 1)
+            assert recorded, "the manager did not record the token"
+        return logits
+
+    def _forward(self, requests, tokens, past, is_context: bool) -> torch.Tensor:
+        lengths = [len(t) for t in tokens]
+        md = TrtllmAttentionMetadata(
+            max_num_requests=MAX_BATCH_SIZE,
+            max_num_tokens=MAX_NUM_TOKENS,
+            kv_cache_manager=self.manager,
+            num_contexts=len(requests) if is_context else 0,
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=list(past)),
+            seq_lens=torch.tensor(lengths, dtype=torch.int),
+            request_ids=[r.py_request_id for r in requests],
+            prompt_lens=[
+                n if is_context else len(r.get_tokens(0)) for r, n in zip(requests, lengths)
+            ],
+            runtime_features=AttentionRuntimeFeatures(),
+        )
+        md.prepare()
+        ids = torch.tensor([t for row in tokens for t in row], dtype=torch.int, device="cuda")
+        positions = torch.tensor(
+            [p + j for p, n in zip(past, lengths) for j in range(n)], dtype=torch.int, device="cuda"
+        ).view(1, -1)
+        logits = self.model.forward(
+            md, input_ids=ids, position_ids=positions, return_context_logits=is_context
+        )
+        return logits.float()
+
+
+def model_fixture(seed: int = 0):
+    """A module-scoped fixture with one `SmallModel`, for a test module to assign to `model`."""
+
+    @pytest.fixture(scope="module")
+    def model() -> Iterator[SmallModel]:
+        with SmallModel(seed=seed) as m:
+            yield m
+
+    return model
