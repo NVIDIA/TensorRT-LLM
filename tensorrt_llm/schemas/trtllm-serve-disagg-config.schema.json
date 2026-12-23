@@ -6187,41 +6187,47 @@
           "title": "Directory",
           "type": "string"
         },
-        "export_tp": {
-          "default": 2,
-          "description": "Number of table shards per generation replica. Match the context table parallelism.",
-          "minimum": 1,
-          "title": "Export Tp",
-          "type": "integer"
-        },
-        "replicas": {
-          "default": 1,
-          "description": "Number of generation replicas that context workers can read.",
-          "maximum": 64,
-          "minimum": 1,
-          "title": "Replicas",
-          "type": "integer"
-        },
-        "role": {
-          "description": "Publish generation tables or import them for context.",
-          "enum": [
-            "gen_export",
-            "ctx_import"
-          ],
-          "title": "Role",
-          "type": "string"
-        },
-        "timeout_s": {
+        "discovery_timeout_s": {
           "default": 60.0,
-          "description": "Maximum wait in seconds per context table. Zero checks once.",
+          "description": "Maximum polling time per context table in seconds. Zero checks once.",
           "maximum": 3600,
           "minimum": 0,
-          "title": "Timeout S",
+          "title": "Discovery Timeout S",
           "type": "number"
+        },
+        "num_export_shards": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Generation shard count. Context workers use their Engram exchange size.",
+          "title": "Num Export Shards"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "gen_export",
+                "ctx_import"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Infer the direction from the server role. Set it explicitly outside serving.",
+          "title": "Role"
         }
       },
       "required": [
-        "role",
         "directory"
       ],
       "title": "EngramFabricConfig",

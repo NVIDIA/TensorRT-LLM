@@ -811,18 +811,13 @@ class DeepseekV41Engram(Engram):
             )
             self.exchange_start = self.tp_rank - self.tp_rank % self.exchange_size
         fabric = self.fabric_config
-        if (
-            fabric is not None
-            and self.mapping is not None
-            and self.exchange_size % fabric.export_tp == 0
-        ):
-            group_size = self.exchange_size // fabric.export_tp
+        if fabric is not None and self.mapping is not None:
+            group_size = self.exchange_size // fabric.shard_count(self.exchange_size)
             if self.mapping.gpus_per_node % group_size:
-                logger.warning(
-                    f"Engram: export group size {group_size} does not divide "
-                    f"gpus_per_node={self.mapping.gpus_per_node}. Loading locally."
+                raise ValueError(
+                    f"Engram export group size {group_size} must divide "
+                    f"gpus_per_node={self.mapping.gpus_per_node}"
                 )
-                fabric = None
         return ShardedFp8MultiHeadEmbedding(
             list_of_N=list_of_N,
             D=D,
@@ -1362,12 +1357,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         fabric = runtime.fabric_sharing if runtime is not None else None
         if fabric is not None:
             role = normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE"))
-            expected = "generation" if fabric.role == "gen_export" else "context"
-            if role is not None and role != expected:
-                raise ValueError(
-                    f"engram_config.fabric_sharing.role={fabric.role} requires "
-                    f"--server_role {expected}, got {role}"
-                )
+            fabric = fabric.for_server(role)
         return DeepseekV41Engram(
             layer_id=layer_idx,
             config=engram_config,

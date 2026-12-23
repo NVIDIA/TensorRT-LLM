@@ -2198,17 +2198,9 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         self, share_key: str, buckets: list[int], config: "EngramFabricConfig"
     ) -> FabricShard | None:
         """Group complete heads without changing any rank's local row offsets."""
-        tp = config.export_tp
-        if (
-            (self.tp_size > 1 and not self.shard_heads)
-            or self.tp_size % tp
-            or (config.role == "ctx_import" and self.tp_size != tp)
-        ):
-            logger.warning(
-                f"Engram {self._share_spec}: incompatible fabric role={config.role}, "
-                f"export_tp={tp}, shard_heads={self.shard_heads}. Loading locally."
-            )
-            return None
+        tp = config.shard_count(self.tp_size)
+        if self.tp_size > 1 and not self.shard_heads:
+            raise ValueError("Engram fabric sharing requires complete heads per rank")
         rank = self.tp_rank // (self.tp_size // tp)
         width = self.num_heads // tp
         start = sum(buckets[: rank * width])
@@ -2245,9 +2237,9 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             nbytes = self._table_bytes()
             logger.info(
                 f"Engram layer {shard.layer} shard {shard.rank}: polling {config.directory} "
-                f"for fabric records (timeout_s={config.timeout_s:g})"
+                f"for fabric records (discovery_timeout_s={config.discovery_timeout_s:g})"
             )
-            for descriptor in shard.candidates(nbytes, config.replicas, config.timeout_s):
+            for descriptor in shard.candidates(nbytes, config.discovery_timeout_s):
                 try:
                     self._fabric_views = self._map_fabric(descriptor, device, weights)
                 except (OSError, RuntimeError, ValueError) as error:
@@ -2302,7 +2294,7 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         rank, tp = self.tp_rank, self.tp_size
         if export is not None:
             assert self._fabric_config is not None
-            rank, tp = export.rank, self._fabric_config.export_tp
+            rank, tp = export.rank, self._fabric_config.shard_count(self.tp_size)
             rows = export.end - export.start
             assert self._share_key is not None
             name = export.node_share_name(self._share_key, self._replica)

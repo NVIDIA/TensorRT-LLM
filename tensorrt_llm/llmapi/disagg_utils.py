@@ -421,6 +421,38 @@ def parse_disagg_config_file(yaml_config_file: str):
         return disagg_server_config
 
 
+def _resolve_engram_sharing(context: dict, generation: dict) -> None:
+    """Resolve the two workers independently after top-level argument inheritance."""
+    from .llm_args import EngramRuntimeConfig
+
+    shards = None
+    for role, worker in (("context", context), ("generation", generation)):
+        runtime = EngramRuntimeConfig.model_validate(
+            worker.get("engram_config") or {})
+        if runtime.fabric_sharing is None:
+            continue
+        fabric = runtime.fabric_sharing.for_server(role)
+        tp = worker.get("tensor_parallel_size", 1)
+        if role == "generation" and shards is not None:
+            if fabric.num_export_shards not in (None, shards):
+                raise ValueError(
+                    "num_export_shards must match the context Engram exchange size"
+                )
+            fabric = fabric.model_copy(update={"num_export_shards": shards})
+        # Attention DP can select a smaller group based on the checkpoint head count.
+        if not worker.get("enable_attention_dp"):
+            shards = fabric.shard_count(tp)
+        elif role == "generation" and (not fabric.num_export_shards
+                                       or tp % fabric.num_export_shards):
+            raise ValueError(
+                "num_export_shards must divide generation tensor_parallel_size")
+        else:
+            shards = fabric.num_export_shards
+        worker["engram_config"] = runtime.model_copy(update={
+            "fabric_sharing": fabric
+        }).model_dump(exclude_none=True)
+
+
 def extract_disagg_cfg(
         hostname: str = 'localhost',
         port: int = 8000,
@@ -474,6 +506,10 @@ def extract_disagg_cfg(
             else:
                 # Inherit the value from the top-level
                 servers[key] = value
+
+    if context_servers.get("engram_config") or generation_servers.get(
+            "engram_config"):
+        _resolve_engram_sharing(context_servers, generation_servers)
 
     ctx_frontend_affinity = None
     ctx_num_frontends = context_servers.get("num_serve_frontends", 1)

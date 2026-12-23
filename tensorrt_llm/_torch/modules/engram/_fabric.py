@@ -116,17 +116,18 @@ class FabricShard:
 
     def node_share_name(self, share_key: str, replica: int) -> str:
         """Keep the full local checkpoint identity for same-node POSIX sharing."""
-        prefix = f"{os.getuid()} {share_key} {self.directory}".encode()
-        return "trtllm-engram-" + hashlib.sha256(prefix + self._key(replica)).hexdigest()
+        prefix = f"{os.getuid()} {share_key} {self.directory} {replica}".encode()
+        return "trtllm-engram-" + hashlib.sha256(prefix + self._key()).hexdigest()
 
-    def _key(self, replica: int) -> bytes:
-        spec = f"v1 {self.identity} {self.rank} {self.start} {self.end} {self.layer} {replica}"
+    def _key(self) -> bytes:
+        # All replicas serve the same rows. Only local owner election depends on the replica.
+        spec = f"v2 {self.identity} {self.rank} {self.start} {self.end} {self.layer}"
         return hashlib.sha256(spec.encode()).digest()
 
     def publish(self, host: HostNumaMem, replica: int) -> None:
         """Publish only a complete table. The allocation owns the descriptor file."""
-        key = self._key(replica)
-        name = f"{key.hex()}.{secrets.token_hex(16)}.fabric"
+        key = self._key()
+        name = f"{key.hex()}.{replica}.{secrets.token_hex(16)}.fabric"
         record = _RECORD.pack(key, host.size, host.granularity, host.export_fabric())
         with _open_directory(self.directory) as fd:
             tmp = f".{name}"
@@ -166,12 +167,11 @@ class FabricShard:
             raise ValueError("Invalid Engram shard or allocation geometry")
         return handle, size, alignment
 
-    def candidates(
-        self, nbytes: int, replicas: int, timeout_s: float
-    ) -> Iterator[tuple[bytes, int, int]]:
+    def candidates(self, nbytes: int, timeout_s: float) -> Iterator[tuple[bytes, int, int]]:
         """Try each published record once, including replacements up to the deadline."""
         reader = socket.gethostname().encode()
-        keys = {self._key(i).hex(): i for i in range(replicas)}
+        key = self._key()
+        prefix = key.hex() + "."
         tried: set[str] = set()
         deadline = time.monotonic() + timeout_s
         while True:
@@ -182,32 +182,27 @@ class FabricShard:
                 names = [
                     name
                     for name in os.listdir(fd)
-                    if name.endswith(".fabric")
-                    and name not in tried
-                    and name.partition(".")[0] in keys
+                    if name.endswith(".fabric") and name not in tried and name.startswith(prefix)
                 ]
                 names.sort(key=lambda name: hashlib.sha256(reader + os.fsencode(name)).digest())
                 for name in names:
-                    key = name.partition(".")[0]
                     try:
-                        descriptor = self._read(fd, name, bytes.fromhex(key), nbytes)
+                        descriptor = self._read(fd, name, key, nbytes)
                     except FileNotFoundError:
                         continue
                     except (OSError, ValueError) as error:
                         logger.warning(
-                            f"Engram layer {self.layer} shard {self.rank}: invalid replica "
-                            f"{keys[key]} in {self.directory} ({error})"
+                            f"Engram layer {self.layer} shard {self.rank}: invalid record "
+                            f"{name} in {self.directory} ({error})"
                         )
                     else:
                         yield descriptor
                     # A restarted owner can publish a new name for the same replica.
                     tried.add(name)
             if last_poll:
-                found = {name.partition(".")[0] for name in tried}
-                missing = sorted(i for key, i in keys.items() if key not in found)
-                if missing:
+                if not tried:
                     raise TimeoutError(
-                        f"Missing Engram replicas {missing} in {self.directory} after {timeout_s}s"
+                        f"No matching Engram records in {self.directory} after {timeout_s}s"
                     )
                 return
             remaining = deadline - time.monotonic()

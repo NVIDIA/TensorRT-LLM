@@ -46,12 +46,12 @@ def test_handle_exchange(
     host = Mock(size=4096, granularity=4096)
     host.export_fabric.return_value = bytes(range(64))
     with pytest.raises(TimeoutError):
-        next(shard.candidates(4095, 1, 0))
+        next(shard.candidates(4095, 0))
     shard.publish(host, 0)
     (path,) = tmp_path.iterdir()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert next(shard.candidates(4095, 1, 0)) == (bytes(range(64)), 4096, 4096)
-    assert not list(shard.candidates(4097, 1, 0))
+    assert next(shard.candidates(4095, 0)) == (bytes(range(64)), 4096, 4096)
+    assert not list(shard.candidates(4097, 0))
     original = path.read_bytes()
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", Mock(side_effect=OSError("disk error")))
@@ -60,17 +60,17 @@ def test_handle_exchange(
     assert list(tmp_path.iterdir()) == [path]
     assert path.read_bytes() == original
     path.write_bytes(original[:-1])
-    assert not list(shard.candidates(4095, 1, 0))
+    assert not list(shard.candidates(4095, 0))
     path.write_bytes(bytes(32) + original[32:])
-    assert not list(shard.candidates(4095, 1, 0))
+    assert not list(shard.candidates(4095, 0))
     path.write_bytes(original)
     replacement = Mock(size=4096, granularity=4096)
     replacement.export_fabric.return_value = bytes(64)
     shard.publish(replacement, 0)
-    assert {entry[0] for entry in shard.candidates(4095, 1, 0)} == {bytes(64), bytes(range(64))}
+    assert {entry[0] for entry in shard.candidates(4095, 0)} == {bytes(64), bytes(range(64))}
     del host
     gc.collect()
-    assert next(shard.candidates(4095, 1, 0))[0] == bytes(64)
+    assert next(shard.candidates(4095, 0))[0] == bytes(64)
     del replacement
     gc.collect()
     assert not list(tmp_path.iterdir())
@@ -91,7 +91,7 @@ def test_fork_preserves_publisher(tmp_path: Path) -> None:
             os._exit(1)
         os._exit(0)
     assert os.waitpid(pid, 0)[1] == 0
-    assert next(shard.candidates(4095, 1, 0))[0] == bytes(64)
+    assert next(shard.candidates(4095, 0))[0] == bytes(64)
     del host
     gc.collect()
     assert not list(tmp_path.iterdir())
@@ -102,19 +102,21 @@ def test_damaged_replica(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
     host = Mock(size=4096, granularity=4096)
     host.export_fabric.return_value = bytes(64)
-    shard.publish(host, 0)
     shard.publish(host, 1)
+    assert next(shard.candidates(4095, 0))[0] == bytes(64)
+    assert shard.node_share_name("model", 0) != shard.node_share_name("model", 1)
+    shard.publish(host, 0)
     read = shard._read
     attempted = []
 
     def damaged_first(fd: int, name: str, key: bytes, nbytes: int) -> tuple[bytes, int, int]:
-        attempted.append(key)
+        attempted.append(name)
         if len(attempted) == 1:
             raise ValueError("truncated record")
         return read(fd, name, key, nbytes)
 
     monkeypatch.setattr(_fabric.FabricShard, "_read", staticmethod(damaged_first))
-    assert next(shard.candidates(4095, 2, 0)) == (bytes(64), 4096, 4096)
+    assert next(shard.candidates(4095, 0)) == (bytes(64), 4096, 4096)
     assert len(set(attempted)) == 2
     del host
     gc.collect()
@@ -133,21 +135,21 @@ def test_refuse_unsafe_handles(tmp_path: Path) -> None:
     shard.publish(host, 0)
     (path,) = folder.iterdir()
     path.chmod(0o644)
-    assert not list(shard.candidates(1, 1, 0))
+    assert not list(shard.candidates(1, 0))
     path.chmod(0o600)
     outside = tmp_path / "outside"
     path.rename(outside)
     path.symlink_to(outside)
-    assert not list(shard.candidates(1, 1, 0))
+    assert not list(shard.candidates(1, 0))
     unsafe = _fabric.FabricShard(str(link / "private"), "checkpoint", 0, 0, 100, 1)
     with pytest.raises(OSError):
         unsafe.publish(host, 0)
     with pytest.raises(NotADirectoryError):
-        next(unsafe.candidates(1, 1, 0))
+        next(unsafe.candidates(1, 0))
     assert path.is_symlink()
     path.unlink()
     os.mkfifo(path, 0o600)
-    assert not list(shard.candidates(1, 1, 0))
+    assert not list(shard.candidates(1, 0))
     folder.chmod(0o755)
     with pytest.raises(PermissionError):
         shard.publish(host, 0)
@@ -192,7 +194,13 @@ def test_staged_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     def shard(
         role: str, tp: int, rank: int, key: str | None, heads: int = 4
     ) -> _fabric.FabricShard | None:
-        config = EngramFabricConfig.model_validate(dict(directory=str(tmp_path), role=role))
+        config = EngramFabricConfig.model_validate(
+            dict(
+                directory=str(tmp_path),
+                role=role,
+                num_export_shards=2 if role == "gen_export" else None,
+            )
+        )
         return module.ShardedFp8MultiHeadEmbedding(
             [131] * heads, 128, tp_size=tp, tp_rank=rank, share_key=key, fabric_config=config
         )._fabric
@@ -200,9 +208,12 @@ def test_staged_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     owner = shard("gen_export", 4, 2, keys[0])
     assert owner is not None and owner == shard("ctx_import", 2, 1, keys[1])
     assert owner != shard("ctx_import", 2, 0, keys[1])
-    assert shard("gen_export", 4, 0, keys[0], 5) is None
-    assert shard("gen_export", 3, 0, keys[0], 6) is None
-    assert shard("ctx_import", 4, 0, keys[1]) is None
+    with pytest.raises(ValueError, match="complete heads"):
+        shard("gen_export", 4, 0, keys[0], 5)
+    with pytest.raises(ValueError, match="num_export_shards"):
+        shard("gen_export", 3, 0, keys[0], 6)
+    ctx = shard("ctx_import", 4, 3, keys[1])
+    assert ctx is not None and (ctx.start, ctx.end) == (393, 524)
     assert shard("ctx_import", 2, 0, "invalid") is None
 
 
@@ -213,7 +224,13 @@ def test_fabric_model_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     runtime = EngramRuntimeConfig.model_validate(
-        {"fabric_sharing": {"directory": str(tmp_path), "role": "gen_export"}}
+        {
+            "fabric_sharing": {
+                "directory": str(tmp_path),
+                "role": "gen_export",
+                "num_export_shards": 2,
+            }
+        }
     )
     args = TorchLlmArgs.model_construct(engram_config=EngramRuntimeConfig())
     _reject_unsupported_model_llm_args(args, object)
@@ -254,9 +271,42 @@ def test_fabric_model_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert table._fabric_config is fabric and table._replica == 1
     assert table._fabric is not None and table.tp_size == 8 and table.tp_rank == 2
     group.mapping.gpus_per_node = 2
-    assert (
-        model.DeepseekV41Engram._make_multi_head_embedding(group, [131] * 24, 128)._fabric is None
+    with pytest.raises(ValueError, match="gpus_per_node"):
+        model.DeepseekV41Engram._make_multi_head_embedding(group, [131] * 24, 128)
+    group.mapping.gpus_per_node = 4
+    group.fabric_config = EngramFabricConfig(directory=str(tmp_path), role="ctx_import")
+    ctx = model.DeepseekV41Engram._make_multi_head_embedding(group, [131] * 24, 128)
+    assert ctx._fabric is not None and ctx._fabric.rank == 2 and ctx._fabric.end == 9 * 131
+
+
+@pytest.mark.cpu_only
+def test_disagg_fabric_roles(tmp_path: Path) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    shared = {"fabric_sharing": {"directory": str(tmp_path)}}
+    cfg = extract_disagg_cfg(
+        engram_config=shared,
+        context_servers={"tensor_parallel_size": 4},
+        generation_servers={"tensor_parallel_size": 8},
     )
+    ctx, gen = [
+        worker.other_args["engram_config"]["fabric_sharing"] for worker in cfg.server_configs
+    ]
+    assert ctx["role"] == "ctx_import" and "num_export_shards" not in ctx
+    assert gen["role"] == "gen_export" and gen["num_export_shards"] == 4
+    assert "role" not in shared["fabric_sharing"]
+    with pytest.raises(ValueError, match="role"):
+        EngramFabricConfig(directory=str(tmp_path)).for_server(None)
+    with pytest.raises(ValueError, match="num_export_shards"):
+        extract_disagg_cfg(
+            context_servers={"tensor_parallel_size": 4, "engram_config": shared},
+            generation_servers={
+                "tensor_parallel_size": 8,
+                "engram_config": {
+                    "fabric_sharing": {"directory": str(tmp_path), "num_export_shards": 2}
+                },
+            },
+        )
 
 
 @pytest.mark.cpu_only
@@ -272,7 +322,7 @@ def test_replica_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(_fabric, "time", clock)
     with patch.object(_fabric, "_open_directory", wraps=_fabric._open_directory) as opener:
         with pytest.raises(TimeoutError):
-            next(shard.candidates(4096, 2, 0.1))
+            next(shard.candidates(4096, 0.1))
         assert opener.call_args_list.count(call(str(tmp_path))) == 2
     clock.sleep.assert_called_once_with(0.1)
 
@@ -292,7 +342,7 @@ def test_restarted_publisher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
     clock.sleep.side_effect = restart
     monkeypatch.setattr(_fabric, "time", clock)
-    records = shard.candidates(4096, 1, 0.1)
+    records = shard.candidates(4096, 0.1)
     # Resume after rejecting a stale handle. The original file still exists.
     assert next(records)[0] == bytes(64)
     assert list(records) == [(bytes(range(64)), 4096, 4096)]
@@ -309,7 +359,9 @@ def test_export_group_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(module.cudart, "cudaSetDevice", lambda device: None)
     monkeypatch.setattr(module, "CUASSERT", lambda result: None)
-    config = EngramFabricConfig.model_validate(dict(directory=str(tmp_path), role="gen_export"))
+    config = EngramFabricConfig.model_validate(
+        dict(directory=str(tmp_path), role="gen_export", num_export_shards=2)
+    )
     attempts = []
 
     def allocate(size: int, device: int, node: int, *, fabric: bool) -> None:
@@ -415,7 +467,12 @@ def _table(directory: Path, role: str | None, rank: int = 0) -> module.ShardedFp
     config = None
     if role is not None:
         config = EngramFabricConfig.model_validate(
-            {"directory": str(directory), "role": role, "timeout_s": 0}
+            {
+                "directory": str(directory),
+                "role": role,
+                "discovery_timeout_s": 0,
+                "num_export_shards": 2 if role == "gen_export" else None,
+            }
         )
     return module.ShardedFp8MultiHeadEmbedding(
         [131, 137, 139, 149],
@@ -562,7 +619,7 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             # A second load must drop the old views even when the import now fails.
             assert ctx._fabric is not None and ctx._fabric_config is not None
             # The preferred replica can have a valid record but an expired handle.
-            descriptor = next(ctx._fabric.candidates(ctx._table_bytes(), 1, 0))
+            descriptor = next(ctx._fabric.candidates(ctx._table_bytes(), 0))
             with monkeypatch.context() as patch:
                 patch.setattr(
                     _fabric.FabricShard, "candidates", Mock(return_value=iter([descriptor] * 2))

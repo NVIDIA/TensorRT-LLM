@@ -477,8 +477,8 @@ Create a new private directory on a shared filesystem for each launch.
 Set its mode to `0700` before either worker starts.
 Use a literal absolute path without symbolic links or environment variables.
 Treat handle files as credentials. Restrict directory access to trusted workers.
-Set `engram_config.fabric_sharing` separately in each worker section.
-The role must agree with `--server_role` when the server sets it.
+Serving infers the direction from the server role. An explicit role must match the server role.
+Outside serving, set `role: gen_export` or `role: ctx_import` in `fabric_sharing`.
 
 For generation TP4 and context TP2, add this block to the generation worker's
 `--config` file.
@@ -486,9 +486,8 @@ For generation TP4 and context TP2, add this block to the generation worker's
 ```yaml
 engram_config:
   fabric_sharing:
-    role: gen_export
     directory: /shared/run-42/engram
-    export_tp: 2
+    num_export_shards: 2
 ```
 
 Use the same directory in the context worker's `--config` file.
@@ -496,30 +495,31 @@ Use the same directory in the context worker's `--config` file.
 ```yaml
 engram_config:
   fabric_sharing:
-    role: ctx_import
     directory: /shared/run-42/engram
-    export_tp: 2
-    replicas: 1
-    timeout_s: 60
+    discovery_timeout_s: 60
 ```
 
-- Set `export_tp` to the context table parallelism on both workers. It defaults to two.
+- Set `num_export_shards` on generation workers to the context table parallelism.
+  Context workers derive the count from their own Engram exchange group.
+  A combined disaggregated configuration can use one top-level `engram_config` block.
+  Without context attention DP, the launcher can infer the generation shard count from the context TP size.
+  With context attention DP, specify the generation shard count. The launcher rejects known layout conflicts before loading weights.
   With attention DP, table parallelism is the Engram exchange group size.
   The context table parallelism must divide the generation table parallelism. Place each group of consecutive generation ranks on one node.
   The ranks share one allocation through POSIX file descriptors.
 - For attention DP, each Engram exchange group supplies one replica.
-  Set `replicas` on context workers to the number of groups (1 to 64).
+  Context workers discover all matching replicas in the directory.
   For example, 24 heads and generation DEP16 give two groups of eight ranks.
   Each owner publishes a separate mode `0600` file after it fills the table.
   Instances on the same node can share one owner. Its record disappears when the owner exits normally.
   An abrupt exit can leave a stale record.
-- Start generation workers first. A context worker waits up to `timeout_s` seconds
+- Start generation workers first. A context worker waits up to `discovery_timeout_s` seconds
   for each Engram table (0 to 3600, default 60). The waits are sequential.
   The two Flash tables can therefore wait up to 120 seconds with the default.
   Zero checks once. This limit applies to polling. Filesystem calls, CUDA calls,
   verification and local loading can take additional time.
   On NFS, prefer the default close-to-open consistency. With `nocto`, allow extra time
-  for directory caching in `timeout_s`. Check the mount's `acdirmax` value (default 60 seconds).
+  for directory caching in `discovery_timeout_s`. Check the mount's `acdirmax` value (default 60 seconds).
   Use a mount with close-to-open consistency if the total exceeds 3600 seconds.
 - The context worker orders available records by its hostname and the record name.
   If only one publisher is ready, all readers can select it. The worker compares every weight
@@ -528,7 +528,7 @@ engram_config:
   and continues polling for new records until it verifies a table or reaches the deadline.
   This includes replacement records from a restarted generation worker.
 - A grouped allocation can fail before the generation worker publishes a handle.
-  The worker then tries per-rank loading. Only the local allocation can trigger
+  The owner tells the entire group to load per-rank tables. Only the local allocation can trigger
   the existing page-cache eviction policy. Set `TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0`
   to disable that policy. If no usable record is available by the deadline,
   the context worker logs a warning and loads locally. Reserve host memory for this case.

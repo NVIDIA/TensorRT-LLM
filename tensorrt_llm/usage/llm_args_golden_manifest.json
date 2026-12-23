@@ -599,28 +599,23 @@
       "path": "encoder_max_num_tokens"
     },
     {
-      "capture_policy": "int",
+      "capture_policy": "float",
       "kind": "value",
-      "path": "engram_config.fabric_sharing.export_tp"
+      "path": "engram_config.fabric_sharing.discovery_timeout_s"
     },
     {
-      "capture_policy": "int",
+      "capture_policy": "int|none",
       "kind": "value",
-      "path": "engram_config.fabric_sharing.replicas"
+      "path": "engram_config.fabric_sharing.num_export_shards"
     },
     {
       "allowed_values": [
         "gen_export",
         "ctx_import"
       ],
-      "capture_policy": "literal",
+      "capture_policy": "literal|none",
       "kind": "categorical",
       "path": "engram_config.fabric_sharing.role"
-    },
-    {
-      "capture_policy": "float",
-      "kind": "value",
-      "path": "engram_config.fabric_sharing.timeout_s"
     },
     {
       "capture_policy": "bool",
