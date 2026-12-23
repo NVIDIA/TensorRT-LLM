@@ -168,15 +168,17 @@ def test_worker_drain_stops_direct_peer_copy_before_pool_release(
     worker._receiver.shutdown.side_effect = lambda: calls.append("receiver")
     agent.stop_direct_peer_copy.side_effect = lambda: calls.append("stop") or False
 
-    with pytest.raises(_FailStop):
-        worker.prepare_shutdown()
-    # The copies stop after the sender stops submitting.
-    assert calls == ["sender", "receiver", "stop"]
-    assert "not proven complete" in fail_stop.call_args.args[0]
-    assert not getattr(worker, "_shutdown_prepared", False)
-    agent.deregister_memory.assert_not_called()
-    agent.shutdown.assert_not_called()
-    agent.stop_direct_peer_copy.side_effect = None  # Let the fixture shut down.
+    try:
+        with pytest.raises(_FailStop):
+            worker.prepare_shutdown()
+        # The copies stop after the sender stops submitting.
+        assert calls == ["sender", "receiver", "stop"]
+        assert "not proven complete" in fail_stop.call_args.args[0]
+        assert not getattr(worker, "_shutdown_prepared", False)
+        agent.deregister_memory.assert_not_called()
+        agent.shutdown.assert_not_called()
+    finally:
+        agent.stop_direct_peer_copy.side_effect = None  # Let the fixture shut down.
 
 
 def test_worker_drain_stops_direct_peer_copy_before_it_shuts_down_the_agent(
@@ -190,10 +192,12 @@ def test_worker_drain_stops_direct_peer_copy_before_it_shuts_down_the_agent(
     status = Mock(**{"is_unquiesced.return_value": False})
     worker._sender = MagicMock(_recover_agent=None, _unreleased_statuses=[(status, task, retired)])
 
-    with pytest.raises(_FailStop):
-        worker.prepare_shutdown()
-    fail_stop.assert_called_once()
-    agent.shutdown.assert_not_called()
-    # No reservation returns.
-    assert task._native_inflight == 1 and not retired.is_set()
-    agent.stop_direct_peer_copy.return_value = True  # Let the fixture shut down.
+    try:
+        with pytest.raises(_FailStop):
+            worker.prepare_shutdown()
+        fail_stop.assert_called_once()
+        agent.shutdown.assert_not_called()
+        # No reservation returns.
+        assert task._native_inflight == 1 and not retired.is_set()
+    finally:
+        agent.stop_direct_peer_copy.return_value = True  # Let the fixture shut down.

@@ -360,6 +360,8 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
     [
         # An unset enable takes the model default, which copies with the copy engine.
         (None, "PYTHON", True, {"copy_method": "copy_engine"}),
+        # An explicit copy method stays when the model default turns direct peer copy on.
+        ({"copy_method": "sm_kernel"}, "PYTHON", True, {"copy_method": "sm_kernel"}),
         # An explicit enable wins over the model default.
         ({"enable": False}, "PYTHON", True, None),
         (

@@ -162,14 +162,6 @@ public:
 private:
     std::shared_future<bounce::BounceResult> mFut;
 };
-
-/// Direct peer copy takes only a VRAM-to-VRAM write without a sync message. A sync message uses the NIXL notification
-/// path.
-bool isDirectPeerCopyCandidate(TransferRequest const& request)
-{
-    return request.getOp() == TransferOp::kWRITE && request.getSrcDescs().getType() == MemoryType::kVRAM
-        && request.getDstDescs().getType() == MemoryType::kVRAM && !request.getSyncMessage().has_value();
-}
 } // namespace
 
 void NixlTransferAgent::maybeInitBounce(
@@ -603,6 +595,14 @@ uint16_t getAvailablePort(std::string const& ip = "0.0.0.0")
 
 namespace
 {
+
+/// Direct peer copy takes only a VRAM-to-VRAM write without a sync message. A sync message uses the NIXL notification
+/// path.
+bool isDirectPeerCopyCandidate(TransferRequest const& request)
+{
+    return request.getOp() == TransferOp::kWRITE && request.getSrcDescs().getType() == MemoryType::kVRAM
+        && request.getDstDescs().getType() == MemoryType::kVRAM && !request.getSyncMessage().has_value();
+}
 
 constexpr int kMaxParsedCpuId = 65535;
 constexpr uint64_t kDefaultListenerThreadDelayUs = 10000;

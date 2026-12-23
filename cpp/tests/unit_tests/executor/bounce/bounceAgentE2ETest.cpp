@@ -546,6 +546,8 @@ TEST(BounceAgentE2E, WritesGoDirectOnceThePeerIsMapped)
     auto const writeToExporter = [&]
     {
         ASSERT_EQ(cudaMemset(toExporter.dst, 0, toExporter.total), cudaSuccess);
+        // Direct peer copy writes on non-blocking streams, so the clear must be complete before the write starts.
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         auto const request = makeReq(toExporter, "dpcExporter");
         auto status = sender->submitTransferRequests(request);
         ASSERT_NE(status, nullptr);
