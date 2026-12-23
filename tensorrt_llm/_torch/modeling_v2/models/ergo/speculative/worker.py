@@ -93,21 +93,28 @@ class ErgoDSparkWorker(DSparkWorker):
                 block_inputs["block_mlp"] = self.block_mlp
         return super()._draft_block_forward(draft_model, attn_metadata, **block_inputs)
 
+    def can_bind_ancestral_sampler(self, draft_model: nn.Module) -> bool:
+        """Check the local draft head before ranks agree to prepare the sampler."""
+        spec_config = cast("DSparkDecodingConfig", self.spec_config)
+        return (
+            self.mapping is not None
+            and self.mapping.tp_size == 16
+            and self._tp_sample_mapping is None
+            and spec_config is not None
+            and spec_config.use_ancestral_draft_sampling
+            and spec_config.max_draft_len == 8
+            and draft_model.has_markov_head
+            and draft_model.markov_w1 is not None
+            and draft_model.markov_w2 is not None
+        )
+
     def enable_fused_ancestral_sampling(self, draft_model: nn.Module) -> bool:
         """Prepare a filtered Markov sampler after loading the draft head on all TP ranks."""
-        spec_config = cast("DSparkDecodingConfig", self.spec_config)
-        if (
-            self.mapping is None
-            or self.mapping.tp_size != 16
-            or self.mapping.enable_attention_dp
-            or self._tp_sample_mapping is not None
-            or not spec_config.use_ancestral_draft_sampling
-            or spec_config.max_draft_len != 8
-            or not draft_model.has_markov_head
-        ):
+        if not self.can_bind_ancestral_sampler(draft_model):
             return False
         from .filtered_markov import FilteredMarkovSampler
 
+        assert self.mapping is not None
         self._ancestral_sampler = FilteredMarkovSampler.prepare(
             self.mapping, draft_model.markov_w1, draft_model.markov_w2
         )
@@ -292,7 +299,7 @@ class ErgoDSparkWorker(DSparkWorker):
             sampler is not None
             and not self._ancestral_override_enabled
             and num_contexts == 0
-            and batch_size == 1
+            and 1 <= batch_size <= sampler.max_rows
             and spec_metadata.advanced_sampling_mode.is_fused
             and not spec_metadata.is_ragged_verify
             and not spec_metadata.is_spec_dec_tree
@@ -306,7 +313,7 @@ class ErgoDSparkWorker(DSparkWorker):
                 draft_model.markov_w1,
                 draft_model.markov_w2,
                 spec_metadata,
-                self._draft_sampling_params(spec_metadata, 0, 1),
+                self._draft_sampling_params(spec_metadata, 0, batch_size),
             )
             if tokens is not None:
                 spec_metadata.draft_probs_last_dim = gen_logits.shape[-1]

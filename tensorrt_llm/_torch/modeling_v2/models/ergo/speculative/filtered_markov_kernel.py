@@ -15,7 +15,7 @@
 """Cluster sampling for eight conditional draws from a replicated Markov head.
 
 One cluster holds a complete vocabulary row. A radix search selects the cutoff from
-integer histogram masses. The FP32 scan uses the fused sampler's float4 traversal.
+integer histogram masses. The FP32 scan follows the native scalar-split or float4 order.
 The persistent version adds three projection clusters per rank. Each rank pushes
 its BF16 bias shard to every peer before those peers draw the next token.
 """
@@ -43,10 +43,13 @@ BIG = 0x7FFFFFFF
 
 
 class FilteredMarkovKernel:
-    """A single DSpark request, with optional TP16 sharding of its bias projection."""
+    """Sample DSpark rows locally, or shard one request's bias projection over TP16."""
 
-    def __init__(self, distributed: bool, pdl: bool, greedy_threshold: float) -> None:
+    def __init__(
+        self, distributed: bool, pdl: bool, greedy_threshold: float, *, split_neutral: bool = False
+    ) -> None:
         self.distributed = distributed
+        self.split_neutral = split_neutral
         self.pdl = pdl
         self.greedy_threshold = greedy_threshold
         self.ctas = 16
@@ -102,6 +105,7 @@ class FilteredMarkovKernel:
         rank_off: Int32,
         step: Int32,
         capacity: Int32,
+        rows: Int32,
         stream: cuda.CUstream,
     ) -> None:
         self.kernel(
@@ -127,7 +131,7 @@ class FilteredMarkovKernel:
             step,
             capacity,
         ).launch(
-            grid=[self.ctas * (self.groups + 1), 1, 1],
+            grid=[self.ctas * (self.groups + 1) * rows, 1, 1],
             block=[self.threads, 1, 1],
             cluster=[self.ctas, 1, 1],
             smem=self.smem_bytes,
@@ -216,25 +220,27 @@ class FilteredMarkovKernel:
                     P.st_relaxed_s32(ctl + 4, Int32(0))
                     P.st_relaxed_s32(ctl, P.ld_relaxed_s32(ctl) + 1)
         else:
+            # One independent cluster reads one BF16 bias row, samples it and writes the next embedding.
+            row = Int64(P.cluster_id_x())
             self._sample(
                 base,
                 tid,
                 crank,
-                logits,
-                projection,
-                anchor,
+                logits + row * (4 * DEPTH * VOCAB),
+                projection + row * (2 * VOCAB),
+                anchor + row * (2 * WIDTH),
                 w1,
                 ctl,
                 flags,
-                temps,
-                topks,
-                topps,
-                minps,
-                seeds,
-                offs,
-                slots,
+                temps + row * 4,
+                topks + row * 4,
+                topps + row * 4,
+                minps + row * 4,
+                seeds + row * 8,
+                offs + row * (8 * DEPTH),
+                slots + row * 8,
                 probs,
-                toks,
+                toks + row * (4 * DEPTH),
                 timeout_ns,
                 step,
                 Int32(1),
@@ -690,6 +696,92 @@ class FilteredMarkovKernel:
         return theta, kept, found, r
 
     @cute.jit
+    def _neutral_draw(
+        self,
+        sw: Int32,
+        tid: Int32,
+        xs: Int32,
+        dc: Int32,
+        scan: Int32,
+        rw: Int32,
+        target: Float32,
+        uniform: Float32,
+        argmax: Int32,
+    ) -> Int32:
+        """Traverse the eight native splits in order, with 1024 scalar columns per split."""
+        # Each adjacent CTA pair owns 32768 entries. All masses use the same softmax scale.
+        if tid == 0:
+            before = Float32(0.0)
+            chosen = Int32(0)
+            remaining = target
+            for i in cutlass.range_constexpr(8):
+                a = P.ld_c_f32(P.mapa(xs + 24, Int32(2 * i)))
+                b = P.ld_c_f32(P.mapa(xs + 24, Int32(2 * i + 1)))
+                mass = P.add_rn(a, b)
+                if (mass > Float32(0.0)) & (target >= before):
+                    chosen = Int32(2 * i)
+                    remaining = P.sub_rn(target, before)
+                before = P.add_rn(before, mass)
+            # At u == 1 the native scan exhausts all eight splits and starts at
+            # zero in the final split. An empty split leaves the argmax intact.
+            if uniform == Float32(1.0):
+                chosen = Int32(14)
+                remaining = Float32(0.0)
+            P.st_s_s32(dc + 48, chosen)
+            P.st_s_f32(dc + 52, remaining)
+            P.st_s_s32(dc + 56, Int32(BIG))
+            P.st_s_s32(dc + 60, Int32(-1))
+            P.st_s_s32(dc + 64, argmax)
+        P.cta_sync()
+        first = P.ld_s_s32(dc + 48)
+        # One thread owns two adjacent scalar columns across both CTAs.
+        a0 = Float32(0.0)
+        a1 = Float32(0.0)
+        for j in cutlass.range_constexpr(32):
+            addr = P.mapa(sw + 8 * tid + 4096 * (j % 16), first + (j // 16))
+            pair = P.ld_c_v2f32(addr)
+            a0 = P.add_rn(a0, pair[0])
+            a1 = P.add_rn(a1, pair[1])
+        incl = self._block_incl_scan_f32(P.add_rn(a0, a1), tid, rw)
+        P.st_s_f32(scan + 4 * tid, incl)
+        threshold = P.ld_s_f32(dc + 52)
+        if (a0 > 0.0) | (a1 > 0.0):
+            if threshold < incl:
+                P.atom_s_min_s32(dc + 56, tid)
+            else:
+                P.atom_s_max_s32(dc + 60, tid)
+        P.cta_sync()
+        winner = P.ld_s_s32(dc + 56)
+        if winner == BIG:
+            winner = P.ld_s_s32(dc + 60)
+        if tid == winner:
+            base = Float32(0.0)
+            if tid > 0:
+                base = P.ld_s_f32(scan + 4 * (tid - 1))
+            mid = P.add_rn(base, a0)
+            column = 2 * tid
+            if (a0 == 0.0) | ((a1 > 0.0) & (threshold >= mid)):
+                base = mid
+                column = column + 1
+            # The lane scan and the scalar walk round at different points. Cover the
+            # final rounding gap with the last positive element of this column.
+            hit = Int32(-1)
+            last = Int32(-1)
+            for j in cutlass.range_constexpr(32):
+                addr = P.mapa(sw + 4 * column + 4096 * (j % 16), first + (j // 16))
+                w = P.ld_c_f32(addr)
+                base = P.add_rn(base, w)
+                if w > Float32(0.0):
+                    last = first * self.per_cta + column + 1024 * j
+                    if (hit < 0) & (base > threshold):
+                        hit = last
+            if hit < 0:
+                hit = last
+            P.st_s_s32(dc + 64, hit)
+        P.cta_sync()
+        return P.ld_s_s32(dc + 64)
+
+    @cute.jit
     def _sample(
         self,
         base: Int32,
@@ -766,6 +858,8 @@ class FilteredMarkovKernel:
                 if bw[2 * VPT] == 0:
                     P.trap()
                 P.reset_bias(entry, VPT, 8 * NT)
+            else:
+                bw = ()
             best = Float32(float("-inf"))
             best_i = Int32(BIG)
             for m in cutlass.range_constexpr(VPT):
@@ -976,9 +1070,15 @@ class FilteredMarkovKernel:
                 gv = Int64(PCV) * Int64(crank) + Int64(j)
                 w4 = P.ld_s_v4f32(sw + 16 * j)
                 qv = []
+                live = []
                 for element in cutlass.range_constexpr(4):
                     w = w4[element]
                     qq = P.mul_rn(w, inv_k)
+                    if const_expr(self.split_neutral):
+                        # Even a positive softmax weight can round to zero in the stored
+                        # proposal. Never let a CDF endpoint select such a token.
+                        w = cutlass.select_(qq > Float32(0.0), w, Float32(0.0))
+                        live.append(w)
                     if (w >= phi) & (w >= theta):
                         if const_expr(m % 2 == 0):
                             ta = P.add_rn(ta, w)
@@ -987,12 +1087,22 @@ class FilteredMarkovKernel:
                     else:
                         qq = Float32(0.0)
                     qv.append(qq)
+                if const_expr(self.split_neutral):
+                    P.st_s_v4f32(sw + 16 * j, live[0], live[1], live[2], live[3])
                 if valid_slot:
                     P.st_g_v4f32(q_row + 16 * gv, qv[0], qv[1], qv[2], qv[3])
+            if const_expr(self.split_neutral):
+                # Exclude empty splits without changing the summation order for nonempty ones.
+                surviving = self._cta_sum_f32(P.add_rn(ta, tb), tid, rw)
+                if tid == 0:
+                    P.st_s_f32(xs + 24, cutlass.select_(surviving > Float32(0.0), zc, Float32(0.0)))
             P.st_s_f32(tp + 4 * tid, ta)
             P.st_s_f32(tp + 4 * (tid + NT), tb)
             P.cluster_sync()
 
+            tu = Float32(0.0)
+            token = Int32(-1)
+            drawn = Int32(0)
             if crank == 0:
                 seed = P.ld_g_s64(seeds)
                 off = P.ld_g_s64(offs + 8 * k64)
@@ -1019,6 +1129,21 @@ class FilteredMarkovKernel:
                     Float32(1.1641532182693481e-10),
                 )
                 tu = P.mul_rn(u, kk)
+                if const_expr(self.split_neutral):
+                    if (
+                        (top_p >= Float32(1.0))
+                        & ((top_k <= 0) | (top_k >= V))
+                        & (phi == Float32(0.0))
+                    ):
+                        drawn = Int32(1)
+                        token = self._neutral_draw(
+                            sw, tid, xs, dc, base + self.o_sa, rw, tu, u, argmax
+                        )
+                    elif u == Float32(1.0):
+                        # The filtered scan's right endpoint is exclusive.
+                        drawn = Int32(1)
+                        token = argmax
+            if (crank == 0) & (drawn == 0):
                 pa = Float32(0.0)
                 pb = Float32(0.0)
                 for c in cutlass.range_constexpr(CL):
@@ -1121,6 +1246,8 @@ class FilteredMarkovKernel:
                             token = last
                     if token < 0:
                         token = argmax
+            if crank == 0:
+                if tid == 0:
                     P.st_g_s32(toks + 4 * k64, token)
                     if const_expr(self.distributed):
                         P.st_release_flag(flags, epoch * 16 + k, token)

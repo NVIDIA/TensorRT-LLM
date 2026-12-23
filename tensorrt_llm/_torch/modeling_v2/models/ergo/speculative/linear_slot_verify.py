@@ -53,6 +53,8 @@ def _proposal_base(
         length = tl.load(lengths)
     else:
         length = tl.full((), 8, tl.int32)
+    # Padding requests share the final slot. Batched samplers leave its contents untouched.
+    length = tl.where(slot == capacity - 1, 0, length)
     return proposals + slot * 8 * vocab, length
 
 

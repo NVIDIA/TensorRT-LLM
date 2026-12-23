@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 from ..core import (
     ErgoDecoder,
@@ -155,7 +156,18 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
             and not torch.are_deterministic_algorithms_enabled()
             and os.environ.get("FORCE_DETERMINISTIC") != "1"
         )
-        if not all(MnnvlMemory.get_comm(mapping).allgather(ready)):
+        spec = self.spec_config
+        sample = (
+            spec is not None
+            and spec.use_rejection_sampling
+            and spec.rejection_sample_method == "block"
+            and spec.advanced_sampling_mode is AdvancedSamplingMode.FULL
+            and self.spec_worker is not None
+            and self.draft_model is not None
+            and self.spec_worker.can_bind_ancestral_sampler(self.draft_model)
+        )
+        votes = MnnvlMemory.get_comm(mapping).allgather((ready, sample))
+        if not all(available for available, _ in votes):
             return
         assert self.spec_worker is not None and self.draft_model is not None
         if self.model.comm is not None:
@@ -164,6 +176,8 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
 
             self.spec_worker.block_mlp = prepare_draft_mlp(self.draft_model, mapping)
             bind_dep16_logits(self)
+        if all(eligible for _, eligible in votes):
+            self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
 
     @classmethod
     def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:
