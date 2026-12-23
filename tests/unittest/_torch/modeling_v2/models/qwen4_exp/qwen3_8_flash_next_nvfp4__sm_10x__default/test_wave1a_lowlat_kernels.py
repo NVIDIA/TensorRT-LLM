@@ -1259,9 +1259,9 @@ def test_silu_mul_v4_sm103_bitwise_parity():
     gen = torch.Generator(device="cuda").manual_seed(4242)
     x = torch.randn(4, 1280, generator=gen, device="cuda").to(torch.bfloat16)
     with _temp_env(silu_mod._SILU_MUL_V4_ENV, "0"):
-        ref = silu_mod.silu_and_mul_rows(x)
+        ref = silu_mod.silu_and_mul_rows(x, 640)
     with _temp_env(silu_mod._SILU_MUL_V4_ENV, "1"):
-        got = silu_mod.silu_and_mul_rows(x)
+        got = silu_mod.silu_and_mul_rows(x, 640)
     torch.cuda.synchronize()
     assert torch.equal(got, ref)
 
