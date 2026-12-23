@@ -57,6 +57,16 @@
       "path": "attention_dp_config.kv_cache_routing_account_for_in_transfer"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "attention_dp_config.kv_cache_routing_cached_token_threshold"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "attention_dp_config.kv_cache_routing_cached_token_weight"
+    },
+    {
       "capture_policy": "bool",
       "kind": "value",
       "path": "attention_dp_config.kv_cache_routing_cold_start_warmup"
@@ -1915,6 +1925,16 @@
       "capture_policy": "enum[ContextChunkingPolicy]|none",
       "kind": "categorical",
       "path": "scheduler_config.context_chunking_policy"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "scheduler_config.context_demote_max_iters"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "scheduler_config.context_demote_uncached_tokens"
     },
     {
       "allowed_values": [

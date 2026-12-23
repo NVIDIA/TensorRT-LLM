@@ -3129,6 +3129,25 @@ class AttentionDpConfig(StrictBaseModel):
             "prompt minus the conversation's previous prompt (all of it for a "
             "first turn). Existing conversation->rank pins are unaffected. Only "
             "used when kv_cache_routing_conversation_affinity is True.")
+    kv_cache_routing_cached_token_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        status="prototype",
+        description="Fraction of cached or already processed prompt tokens "
+        "to add to pending prefill work. Only used with conversation affinity "
+        "and 'least_prefill' placement in the generic attention-DP router. "
+        "Model-specific routers such as Kimi K3.1 ignore it. Zero disables "
+        "weighting. Conversation pins and uncached estimates stay unchanged.")
+    kv_cache_routing_cached_token_threshold: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "Only used with a positive kv_cache_routing_cached_token_weight "
+        "in the generic 'least_prefill' conversation router. Weight a prompt "
+        "only when its total length exceeds this threshold in tokens. Zero "
+        "includes all nonempty prompts.")
     kv_cache_routing_home_wait_rounds: Optional[PositiveInt] = Field(
         default=None,
         description=
@@ -3194,6 +3213,19 @@ class AttentionDpConfig(StrictBaseModel):
                 raise ValueError(
                     "attention_dp_config.timeout_iters must be greater or equal to 0 when enable_balance is true"
                 )
+        if self.kv_cache_routing_cached_token_weight:
+            if (not self.kv_cache_routing_conversation_affinity
+                    or self.kv_cache_routing_new_conv_placement
+                    != "least_prefill"):
+                logger.warning_once(
+                    "kv_cache_routing_cached_token_weight requires conversation "
+                    "affinity and 'least_prefill' placement.",
+                    key="attention_dp_config.cached_token_weight")
+        elif self.kv_cache_routing_cached_token_threshold:
+            logger.warning_once(
+                "kv_cache_routing_cached_token_threshold has no effect when "
+                "kv_cache_routing_cached_token_weight is zero.",
+                key="attention_dp_config.cached_token_threshold")
         if (self.kv_cache_routing_home_wait_rounds is not None
                 and not self.kv_cache_routing_conversation_affinity):
             raise ValueError(
@@ -6608,6 +6640,24 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "TTFT under load at the cost of fairness). Only the KV cache "
             "manager V2 scheduler supports 'shortest_uncached_first'."),
         status="prototype")
+
+    context_demote_uncached_tokens: Optional[NonNegativeInt] = Field(
+        default=None,
+        status="prototype",
+        description="With chunked V2 prefill, demote requests whose estimated "
+        "uncached token count exceeds this threshold. Estimates come from "
+        "attention DP with conversation affinity or active work-aware routing, "
+        "or from the prefix probe on disaggregated context workers without "
+        "attention DP. Requests without estimates are not demoted but can wait behind "
+        "an earlier started prefill. Zero disables demotion. None uses "
+        "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS (default 0).")
+
+    context_demote_max_iters: Optional[NonNegativeInt] = Field(
+        default=None,
+        status="prototype",
+        description="Maximum scheduling iterations to demote a long prefill "
+        "before restoring its arrival order. Zero sets no limit. "
+        "None uses TLLM_V2_CTX_DEMOTE_MAX_ITERS (default 0).")
 
     context_starvation_iterations: Optional[PositiveInt] = Field(
         default=None,
