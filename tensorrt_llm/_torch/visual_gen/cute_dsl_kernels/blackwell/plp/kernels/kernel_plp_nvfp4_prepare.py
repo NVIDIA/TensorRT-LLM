@@ -64,7 +64,6 @@ from ..constants import (
     ROW_MULT_BITS,
     SCORE_STEPS,
     SF_UNIT,
-    SUM_ROWS,
     TILE,
     V8_SCALE,
     VALUE_ROWS,
@@ -230,14 +229,6 @@ def _sum_squares(values) -> Float32:
     for pair in _pairs(values):
         total = cute.arch.fma_packed_f32x2(pair, pair, total)
     return total[0] + total[1]
-
-
-def _words(bytes_):
-    """Bytes (Int32 values below 256) as little-endian 32-bit words."""
-    return [
-        bytes_[i] | (bytes_[i + 1] << 8) | (bytes_[i + 2] << 16) | (bytes_[i + 3] << 24)
-        for i in range(0, len(bytes_), 4)
-    ]
 
 
 class _HeadStatistics:
@@ -630,7 +621,7 @@ def _pair_basis(
     group: cutlass.Constexpr, pair: Int32, kv_head: Int32, moments: cute.Tensor, basis: cute.Tensor
 ):
     """Pair `pair` of the pair transforms of balanced operands of KV head `kv_head`
-    (`plp_pair_basis` of the launcher) from the moments of `PlpPreparePairMoments`: a
+    from the moments of `PlpPreparePairMoments`: a
     symmetric 2 x 2 transform for the queries, from the query moments averaged over the group
     of `group` query heads, and its inverse for the keys. basis: FP32 (H_k, 4, 128): the query
     transform's two rows, then the key transform's."""
@@ -1355,22 +1346,9 @@ class _RotatedStatisticsMMA:
 
         if cutlass.const_expr(self.zero_bound):
             top = s_ends[0]
-            channels = cute.arch.grid_dim()[1]
-            first_raw = Int64(2 * channels * ctas) + Int64(kv_head) * key_rows
-            gains_base = ((Int64(channels) * (2 * ctas + key_rows) + 3) // 4) * 4
-            groups = (key_rows + 31) // 32
-            first_group = groups * warp // self.warps
-            last_group = groups * (warp + 1) // self.warps
             if tid == 0:
                 ends[kv_head * ctas * 2] = top
                 ends[kv_head * ctas * 2 + 1] = fit * scale
-            if cutlass.const_expr(not self.partition):
-                for group_index in cutlass.range(first_group, last_group, unroll=1):
-                    row = group_index * 32 + lane
-                    if row < key_rows:
-                        projection = ends[first_raw + row]
-                        gain = cute.math.exp((projection - top) * (fit * scale))
-                        ends[gains_base + Int64(row) * channels + kv_head] = gain
 
 
 _RotatedStatisticsMMA.kernel.set_name_prefix(
@@ -1439,9 +1417,8 @@ class PlpPrepareKeyCenters(_RotatedStatisticsMMA):
 
     With `zero_bound`, `ends` also takes, behind the ends of every CTA, the product of every key
     (KV head by KV head) and, in the first two words of a KV head, its largest product and the
-    factor that turns a distance from it into the logarithm of the key's weight factor. Without
-    `partition` the last CTA writes the weight factors themselves behind them, (keys, KV heads);
-    with it PlpPartitionCounts does."""
+    factor that turns a distance from it into the logarithm of the key's weight factor.
+    PlpPartitionCounts writes the weight factors themselves behind them, (keys, KV heads)."""
 
     def __init__(
         self,
@@ -1449,7 +1426,6 @@ class PlpPrepareKeyCenters(_RotatedStatisticsMMA):
         share: float,
         bias_span: float,
         zero_bound: bool = False,
-        partition: bool = False,
         splits: int = 2,
         stages: int = 4,
     ):
@@ -1458,7 +1434,6 @@ class PlpPrepareKeyCenters(_RotatedStatisticsMMA):
         self.share = share
         self.bias_span = bias_span
         self.zero_bound = zero_bound
-        self.partition = partition
 
     @cute.jit
     def __call__(
@@ -2217,10 +2192,9 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
     values, ROW_THREADS threads per row: codes and scales per row, every block with the best of
     `fits` scales.
 
-    With `packed`, the codes and scales go to the slots of the attention kernel instead (what
-    its `launch_pack_kv` makes of them, bit for bit): `codes` is the slots as
+    The codes and scales go to the slots of the attention kernel: `codes` is the slots as
     words, (H, tiles, PACKED_KV_SLOT / 4), and `scales` gets, per (H, tile), KEY_PARTIALS words
-    of (largest scale byte << 16) | sum of the scale bytes. With `wide_qk` as well, the codes
+    of (largest scale byte << 16) | sum of the scale bytes. With `wide_qk`, the codes
     of a tile are 128-byte swizzled rows (the slots of the attention kernel built with wide_qk)
     instead of 32-byte swizzled panels. Slot t of a KV head holds the keys order[128 t ...] of
     that head (`order`: (H, keys) int32, from PlpPartitionOrder)."""
@@ -2232,15 +2206,11 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         group: int,
         key_gain: float,
         fits: tuple[float, ...],
-        packed: bool = False,
         wide_qk: bool = False,
     ):
-        if wide_qk and not packed:
-            raise ValueError("wide_qk requires packed")
         self.group = group
         self.key_gain = key_gain
         self.fits = fits
-        self.packed = packed
         self.wide_qk = wide_qk
 
     @cute.jit
@@ -2261,9 +2231,9 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         scale: Float32,
         stream: cuda.CUstream,
     ):
-        """k: BF16 (S, H, 128); codes and scales: without `packed`, the codes as words
-        (S, H, 32) and the scale bytes as words (H, padded S * 4); order: read with `packed`
-        only; key_bias, bias_max and scale: not read; k_mean: FP32 (H, 128); q_center: FP32
+        """k: BF16 (S, H, 128); codes: the slots as words (H, tiles, PACKED_KV_SLOT / 4);
+        scales: Int32 (H, tiles, KEY_PARTIALS); order: Int32 (H, S);
+        key_bias, bias_max and scale: not read; k_mean: FP32 (H, 128); q_center: FP32
         (H * group, 128); q_max and k_max: the largest row magnitudes of the query heads and of
         the KV heads; basis: the pair transforms (H, 4, 128)."""
         num_rows, num_heads = problem_size
@@ -2338,10 +2308,9 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         keys_take = self.keys_take(q_max, _pow2(factor_exponent), head, self.group)
 
         # --- Load the row. A thread behind the last row works on the last row and stores
-        # zeros. With `packed`, `order` gives the key that goes to this position.
+        # zeros. `order` gives the key that goes to this position.
         source_row = cutlass.select_(valid, row, num_rows - 1)
-        if cutlass.const_expr(self.packed):
-            source_row = order[Int64(head) * num_rows + source_row]
+        source_row = order[Int64(head) * num_rows + source_row]
         values = _load_row_part(
             k.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM, part
         )
@@ -2403,39 +2372,30 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         odd = (part & 1) == 1
         atom = cutlass.select_(odd, 2 + part // 2, part // 2)
         sf_word = (in_tile % 32) * 4 + in_tile // 32 + atom * ROWS_PER_CTA
-        if cutlass.const_expr(self.packed):
-            # The codes of a row go to its tile's 32-byte swizzled panels, or with wide_qk to
-            # its 128-byte swizzled row; the sign of each scale goes into its block's codes and
-            # rows past the last one are zero.
-            base = slot * (PACKED_KV_SLOT // 4)
-            if cutlass.const_expr(self.wide_qk):
-                row_base = base + in_tile * (HEAD_DIM // 4)
-                swizzle = in_tile & 7
-                offset0 = row_base + (part ^ swizzle) * 4
-                offset1 = row_base + ((part + 4) ^ swizzle) * 4
-            else:
-                offset0 = (
-                    base
-                    + (part // 2) * 1024
-                    + in_tile * 8
-                    + ((part & 1) ^ ((in_tile >> 2) & 1)) * 4
-                )
-                offset1 = offset0 + 2048
-            for j in cutlass.range_constexpr(4):
-                code0 = codes0[j] ^ _fold_scale_sign(bytes0[j // 2])
-                code1 = codes1[j] ^ _fold_scale_sign(bytes1[j // 2])
-                codes0[j] = cutlass.select_(valid, code0, Int32(0))
-                codes1[j] = cutlass.select_(valid, code1, Int32(0))
-            _store_words(codes.iterator + offset0, codes0)
-            _store_words(codes.iterator + offset1, codes1)
-            for j in cutlass.range_constexpr(2):
-                bytes0[j] = cutlass.select_(valid, _scale_magnitude(bytes0[j]), Int32(0))
-                bytes1[j] = cutlass.select_(valid, _scale_magnitude(bytes1[j]), Int32(0))
+        # The codes of a row go to its tile's 32-byte swizzled panels, or with wide_qk to
+        # its 128-byte swizzled row; the sign of each scale goes into its block's codes and
+        # rows past the last one are zero.
+        base = slot * (PACKED_KV_SLOT // 4)
+        if cutlass.const_expr(self.wide_qk):
+            row_base = base + in_tile * (HEAD_DIM // 4)
+            swizzle = in_tile & 7
+            offset0 = row_base + (part ^ swizzle) * 4
+            offset1 = row_base + ((part + 4) ^ swizzle) * 4
         else:
-            if valid:
-                dst = codes.iterator + (Int64(row) * num_heads + head) * (HEAD_DIM // 4)
-                _store_words(dst + part * 4, codes0)
-                _store_words(dst + HEAD_DIM // 8 + part * 4, codes1)
+            offset0 = (
+                base + (part // 2) * 1024 + in_tile * 8 + ((part & 1) ^ ((in_tile >> 2) & 1)) * 4
+            )
+            offset1 = offset0 + 2048
+        for j in cutlass.range_constexpr(4):
+            code0 = codes0[j] ^ _fold_scale_sign(bytes0[j // 2])
+            code1 = codes1[j] ^ _fold_scale_sign(bytes1[j // 2])
+            codes0[j] = cutlass.select_(valid, code0, Int32(0))
+            codes1[j] = cutlass.select_(valid, code1, Int32(0))
+        _store_words(codes.iterator + offset0, codes0)
+        _store_words(codes.iterator + offset1, codes1)
+        for j in cutlass.range_constexpr(2):
+            bytes0[j] = cutlass.select_(valid, _scale_magnitude(bytes0[j]), Int32(0))
+            bytes1[j] = cutlass.select_(valid, _scale_magnitude(bytes1[j]), Int32(0))
         # --- Store the scales. A word has the two bytes of this thread and those of the thread
         # next to it. The even thread writes the word of the first codeword and the odd thread
         # the word of the second one.
@@ -2444,20 +2404,17 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         other0 = cute.arch.shuffle_sync_bfly(mine0, offset=1)
         other1 = cute.arch.shuffle_sync_bfly(mine1, offset=1)
         word = cutlass.select_(odd, other1 | (mine1 << 16), mine0 | (other0 << 16))
-        if cutlass.const_expr(self.packed):
-            codes[base + PACKED_K_BYTES // 4 + sf_word] = word
-            # The largest scale byte and the sum of the scale bytes of the rows of each warp,
-            # for the bound of the tile.
-            local_peak = max(max(bytes0[0], bytes0[1]), max(bytes1[0], bytes1[1]))
-            local_sum = bytes0[0] + bytes0[1] + bytes1[0] + bytes1[1]
-            peak = cute.arch.warp_redux_sync(local_peak, "max")
-            total = cute.arch.warp_redux_sync(local_sum, "add")
-            if lane % 32 == 0:
-                scales[slot * KEY_PARTIALS + in_tile // (ROWS_PER_CTA // KEY_PARTIALS)] = (
-                    peak << 16
-                ) | total
-        else:
-            scales[slot * (ROWS_PER_CTA * 4) + sf_word] = cutlass.select_(valid, word, Int32(0))
+        codes[base + PACKED_K_BYTES // 4 + sf_word] = word
+        # The largest scale byte and the sum of the scale bytes of the rows of each warp,
+        # for the bound of the tile.
+        local_peak = max(max(bytes0[0], bytes0[1]), max(bytes1[0], bytes1[1]))
+        local_sum = bytes0[0] + bytes0[1] + bytes1[0] + bytes1[1]
+        peak = cute.arch.warp_redux_sync(local_peak, "max")
+        total = cute.arch.warp_redux_sync(local_sum, "add")
+        if lane % 32 == 0:
+            scales[slot * KEY_PARTIALS + in_tile // (ROWS_PER_CTA // KEY_PARTIALS)] = (
+                peak << 16
+            ) | total
 
 
 PlpPrepareBalancedKeys.kernel.set_name_prefix(
@@ -2739,106 +2696,6 @@ PlpPrepareWeightedLargest.kernel.set_name_prefix(
 )
 
 
-class PlpPrepareValueTiles:
-    """Value tiles of the kernel that takes the key bias in the values: per KV head and
-    128-key tile, HEAD_DIM + SUM_ROWS rows of 128 E4M3 bytes. Row c < HEAD_DIM is channel c of
-    the tile's keys, each times its key's weight factor, as v * factor / v_scale * 448; rows
-    HEAD_DIM and HEAD_DIM + 1 are the two digits of 448 * factor; the others are zero. Keys
-    behind the last one are zero in every row. One thread per row. With `gains_ready`,
-    `key_bias` holds the weight factors themselves."""
-
-    threads = 160
-    # Each CTA writes the keys of one of `parts` equal shares of a tile.
-    parts = 4
-
-    def __init__(self, gains_ready=False):
-        self.gains_ready = gains_ready
-
-    @cute.jit
-    def __call__(
-        self,
-        v: cute.Tensor,
-        v8: cute.Tensor,
-        key_bias: cute.Tensor,
-        bias_max: cute.Tensor,
-        v_scale: cute.Tensor,
-        problem_size: tuple[Int32, Int32],
-        stream: cuda.CUstream,
-    ):
-        """v: BF16 (S, H, 128); v8: bytes as words (H, HEAD_DIM + SUM_ROWS, padded S / 4)."""
-        num_rows, num_heads = problem_size
-        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
-        self.kernel(v, v8, key_bias, bias_max, v_scale, num_rows, num_heads).launch(
-            grid=[tiles * self.parts, num_heads, 1], block=[self.threads, 1, 1], stream=stream
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        v: cute.Tensor,
-        v8: cute.Tensor,
-        key_bias: cute.Tensor,
-        bias_max: cute.Tensor,
-        v_scale: cute.Tensor,
-        num_rows: Int32,
-        num_heads: Int32,
-    ):
-        lane, _, _ = cute.arch.thread_idx()
-        block, head, _ = cute.arch.block_idx()
-        tile = block // self.parts
-        share = ROWS_PER_CTA // self.parts
-        first_key = tile * ROWS_PER_CTA + block % self.parts * share
-        tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
-        smem = utils.SmemAllocator()
-        s_gain = smem.allocate_tensor(Float32, cute.make_layout(share), byte_alignment=16)
-        if lane < share:
-            key = first_key + lane
-            source = cutlass.select_(key < num_rows, key, num_rows - 1)
-            gain = key_bias[source * num_heads + head]
-            if cutlass.const_expr(not self.gains_ready):
-                gain = cute.math.exp(gain - bias_max[head])
-            s_gain[lane] = cutlass.select_(key < num_rows, gain, Float32(0.0))
-        cute.arch.sync_threads()
-        rows = HEAD_DIM + SUM_ROWS
-        dst = v8.iterator + (
-            ((head * rows + lane) * tiles + tile) * (ROWS_PER_CTA // 4)
-            + block % self.parts * (share // 4)
-        )
-        if lane < HEAD_DIM:
-            to_units = Float32(V8_SCALE) / v_scale[head * HEAD_DIM + lane]
-            units = []
-            for j in cutlass.range_constexpr(share):
-                key = first_key + j
-                source = cutlass.select_(key < num_rows, key, num_rows - 1)
-                value = Float32(v[(source * num_heads + head) * HEAD_DIM + lane])
-                # A key behind the last one is a positive zero whatever the sign of the value.
-                value = cutlass.select_(key < num_rows, value, Float32(0.0))
-                units.append(value * s_gain[j] * to_units)
-            _store_words(
-                dst,
-                [
-                    _cvt_rn_f32x4_to_e4m3x4(units[j], units[j + 1], units[j + 2], units[j + 3])
-                    for j in range(0, share, 4)
-                ],
-            )
-        elif lane < rows:
-            second = lane == HEAD_DIM + 1
-            digits = lane < HEAD_DIM + 2
-            bytes_ = []
-            for j in cutlass.range_constexpr(share):
-                target = s_gain[j] * Float32(V8_SCALE)
-                byte0, value0 = _e4m3_digit(target)
-                byte1, _ = _e4m3_digit(target - value0)
-                byte = cutlass.select_(second, byte1, byte0)
-                bytes_.append(cutlass.select_(digits, byte, Int32(0)))
-            _store_words(dst, _words(bytes_))
-
-
-PlpPrepareValueTiles.kernel.set_name_prefix(
-    PlpPrepareValueTiles.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)
-
-
 @cute.struct
 class _ValueTileStorage:
     ready: cutlass.Int64
@@ -2875,8 +2732,11 @@ def _value_fragment(low_rows, high_rows, gain0, gain1, scale0, scale1):
 
 class PlpPreparePackedValueTiles:
     """The value rows of the slots of the attention kernel, and the key bound word of every
-    slot: what its `launch_pack_kv` makes of the tiles of `PlpPrepareValueTiles`
-    and of the key scales, bit for bit. Slot t of a KV head holds the keys order[128 t ...] of
+    slot. A slot has VALUE_ROWS rows of 128 E4M3 bytes. Row c < HEAD_DIM is channel c of the
+    tile's keys, each times its key's weight factor, as v * factor / v_scale * 448. Rows
+    HEAD_DIM and HEAD_DIM + 1 are the two digits of 448 * factor. The other rows are zero.
+    Keys behind the last one are zero in every row, and NaN bytes are stored as zero. Slot t
+    of a KV head holds the keys order[128 t ...] of
     that head (`order`: (H, keys) int32, from PlpPartitionOrder), and `key_bias` their weight
     factors. One CTA per (KV head, 128-key tile) gathers the tile's BF16 value rows into shared
     memory, encodes them from there and stores its VALUE_ROWS rows of 128 bytes (128-byte
@@ -2900,7 +2760,7 @@ class PlpPreparePackedValueTiles:
         stream: cuda.CUstream,
     ):
         """v: BF16 (S, H, 128); packed: the slots as words (H, tiles, PACKED_KV_SLOT / 4);
-        key_partials: (H, tiles, KEY_PARTIALS) words of `PlpPrepareBalancedKeys(packed=True)`;
+        key_partials: (H, tiles, KEY_PARTIALS) words of `PlpPrepareBalancedKeys`;
         bound: Int32, the words of the (H, tiles) slots from index `first_bound` on."""
         num_rows, num_heads = problem_size
         tile_shape = (ROWS_PER_CTA, HEAD_DIM)

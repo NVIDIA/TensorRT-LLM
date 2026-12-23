@@ -60,7 +60,7 @@ weighted mean of the stored value rows.
 Operands:
 
 - K and V come from per (batch, KV head, 128-key tile) slots that the preparation kernels
-  (kernel_plp_nvfp4_prepare.py) or `launch_pack_kv` (end of this file) fill before the launch:
+  (kernel_plp_nvfp4_prepare.py) fill before the launch:
   the key codes with the sign of each scale folded in, the scale magnitudes, and the 136 value
   rows. V uses 128-byte swizzled rows; K uses 32-byte swizzled panels, or 128-byte swizzled
   rows with `wide_qk`. One bulk copy loads a slot; K and V tiles share one ring of slots.
@@ -117,7 +117,6 @@ from cutlass.cute.typing import Int32, Int64, Float32
 from ....helpers import fmha_helpers as fmha_utils
 from ..constants import (
     FP16_EXPONENT_BIAS,
-    E4M3_MAGNITUDE_MASK,
     E4M3_CODES_PER_OCTAVE,
     E2M1_MAX,
     E4M3_EXPONENT_BIAS,
@@ -138,7 +137,6 @@ from ..constants import (
     SUM_ROWS,
     TILE,
     V8_SCALE,
-    VALUE_ROWS,
 )
 from . import tile_scheduler
 from .common import (
@@ -939,8 +937,8 @@ class BlackwellPlpAttentionForward:
         :param pv_fp8: P and V are FP8 (E4M3) and the PV product is a dense FP8 product.
         :param exact_score_only: with exact_keys = 1 and pv_fp8, the exact key keeps its exact
             score in P and its value row goes through the PV product like every other key.
-        :param wide_qk: for sm_103. The packed K codes are 128-byte swizzled rows
-            (`launch_pack_kv(wide_qk=True)`), the query codes of a stage stay in tensor memory
+        :param wide_qk: for sm_103. The packed K codes are 128-byte swizzled rows,
+            the query codes of a stage stay in tensor memory
             for all its key tiles, the score product is two 96-channel and one 64-channel
             block-scaled FP4 products, and P goes to the PV product through shared memory.
         :param tc_bias: the tensor core adds k_bias to the scores (as the BF16 product of
@@ -5250,10 +5248,9 @@ BlackwellPlpAttentionForward.kernel.set_name_prefix(
 
 
 # ---------------------------------------------------------------------------------------------
-# Repacking of the prepared K and V into the per-tile slots the attention kernel reads.
+# Packing of the query rows behind the last full 256-row query tile.
 # ---------------------------------------------------------------------------------------------
 
-PACK_V_INPUT_ROWS = TILE + SUM_ROWS
 PACK_THREADS = 256
 
 
@@ -5261,18 +5258,6 @@ PACK_THREADS = 256
 def _words16(base: cute.Pointer, offset):
     address = base + cute.assume(offset, divby=16)
     return cute.make_tensor(cute.recast_ptr(address, dtype=cutlass.Uint32), cute.make_layout(4))
-
-
-@cute.jit
-def _nan_lanes(word: cutlass.Uint32):
-    return ((word & cutlass.Uint32(0x7F7F7F7F)) + cutlass.Uint32(0x01010101)) & cutlass.Uint32(
-        0x80808080
-    )
-
-
-@cute.jit
-def _zero_nans(word: cutlass.Uint32):
-    return word & ~((_nan_lanes(word) >> 7) * cutlass.Uint32(0xFF))
 
 
 @cute.jit
@@ -5316,354 +5301,6 @@ def _pack_query_tail(query_pack, kv_head, query_group_head, heads_k):
         )
         target = cute.recast_ptr(packed_qsf.iterator + cute.assume(offset, divby=4), dtype=Int32)
         cute.make_tensor(target, cute.make_layout(1))[0] = word
-
-
-@cute.kernel
-def _pack_kv_tma_kernel(
-    k_atom,
-    k_tensor,
-    k_layout,
-    k_mma,
-    k_sf: cute.Tensor,
-    v_atom,
-    v_tensor,
-    v_layout,
-    packed: cute.Tensor,
-    bound: cute.Tensor,
-    heads_k: Int32,
-    num_tiles: Int32,
-    query_pack,
-    wide_qk: cutlass.Constexpr,
-):
-    tile, head, batch = cute.arch.block_idx()
-    cute.arch.inline_ptx("griddepcontrol.launch_dependents;")
-    if cutlass.const_expr(query_pack is not None):
-        if tile >= num_tiles:
-            _pack_query_tail(query_pack, head, tile - num_tiles, heads_k)
-    if tile < num_tiles:
-        _pack_gathered_kv(
-            k_atom,
-            k_tensor,
-            k_layout,
-            k_mma,
-            k_sf,
-            v_atom,
-            v_tensor,
-            v_layout,
-            packed,
-            bound,
-            heads_k,
-            num_tiles,
-            tile,
-            head,
-            batch,
-            wide_qk,
-        )
-
-
-@cute.struct
-class _TmaPackStorage:
-    ready: Int64
-    scale_peaks: cute.struct.MemRange[Int32, 4]
-    scale_totals: cute.struct.MemRange[Int32, 4]
-    data: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, PACKED_KV_SLOT], 1024]
-
-
-@cute.jit
-def _fix_gathered_k(copy16, data, scales, row, vector, wide_qk):
-    group = vector >> 1
-    offset = group * 512 + (row & 31) * 16 + (row >> 5) * 4 + (vector & 1) * 2
-    scale_pair = cute.make_tensor(
-        cute.recast_ptr(scales + cute.assume(offset, divby=2), dtype=cutlass.Uint16),
-        cute.make_layout(1),
-    )
-    raw = cutlass.Uint32(scale_pair[0])
-    negative = raw & ~_nan_lanes(raw) & cutlass.Uint32(0x8080)
-    if negative != 0:
-        if cutlass.const_expr(wide_qk):
-            target = _words16(data, row * TILE + (vector ^ (row & 7)) * 16)
-        else:
-            swizzled = ((vector & 1) ^ ((row >> 2) & 1)) * 16
-            target = _words16(data, group * TILE * 32 + row * 32 + swizzled)
-        words = cute.make_rmem_tensor(4, cutlass.Uint32)
-        cute.copy(copy16, target, words)
-        low = ((negative >> 7) & cutlass.Uint32(1)) * cutlass.Uint32(0x88888888)
-        high = ((negative >> 15) & cutlass.Uint32(1)) * cutlass.Uint32(0x88888888)
-        words[0] = words[0] ^ low
-        words[1] = words[1] ^ low
-        words[2] = words[2] ^ high
-        words[3] = words[3] ^ high
-        cute.copy(copy16, words, target)
-
-
-@cute.jit
-def _fix_gathered_v(copy16, data, row, vector):
-    target = _words16(data, row * TILE + (vector ^ (row & 7)) * 16)
-    words = cute.make_rmem_tensor(4, cutlass.Uint32)
-    cute.copy(copy16, target, words)
-    invalid = cutlass.Uint32(0)
-    for word in cutlass.range_constexpr(4):
-        invalid = invalid | _nan_lanes(words[word])
-    if invalid != 0:
-        for word in cutlass.range_constexpr(4):
-            words[word] = _zero_nans(words[word])
-        cute.copy(copy16, words, target)
-
-
-@cute.jit
-def _pack_gathered_kv(
-    k_atom,
-    k_tensor,
-    k_layout,
-    k_mma,
-    k_sf,
-    v_atom,
-    v_tensor,
-    v_layout,
-    packed,
-    bound,
-    heads_k,
-    num_tiles,
-    tile,
-    head,
-    batch,
-    wide_qk,
-):
-    """Build the packed K/V slot of one key tile of one KV head. One CTA runs this for each
-    (tile, head, batch).
-
-    The slot is PACKED_KV_SLOT bytes: the key codes, then the key scales, then the value rows.
-    The attention kernel loads a slot with one bulk copy and gives it to the tensor cores as
-    it is.
-
-    1. Copy the three parts of the tile into one shared-memory buffer. TMA gathers the key
-       codes from key order (`k_tensor`) into the layout that the Q.K product reads, and the
-       VALUE_ROWS value rows (`v_tensor`) into the layout that the P.V product reads. A bulk
-       copy brings the scale bytes of the tile from `k_sf`.
-    2. Correct the buffer in place, 16 bytes for each thread and wave:
-       - Key codes: where a scale byte is negative, invert the sign of its key codes. The
-         scales then need no sign.
-       - Value bytes: replace NaN codes with zero.
-    3. Scale bytes: replace NaN codes with zero and remove the sign. Find the largest scale
-       byte and the sum of the scale bytes of the tile.
-    4. Write the word of the tile to `bound`. The top byte is the largest scale byte. The lower
-       bits hold the inverted tile index, so that a maximum over the tiles of a head gives the
-       largest scale and prefers the first tile. For 16 to 128 tiles, the middle 16 bits hold a
-       quarter of the sum of the scale bytes and the index is in the lowest byte.
-    5. Copy the buffer to its slot in `packed` with one bulk copy.
-
-    `k_atom`, `k_layout` and `k_mma` describe the key copy, `v_atom` and `v_layout` the value
-    copy. `wide_qk` selects 128-byte swizzled rows for the keys in place of 32-byte swizzled
-    panels.
-    """
-    thread, _, _ = cute.arch.thread_idx()
-    rank = Int64(batch) * heads_k + head
-    slot = rank * num_tiles + tile
-    storage = utils.SmemAllocator().allocate(_TmaPackStorage)
-    barrier = storage.ready.ptr
-    data = storage.data.data_ptr()
-    scale_dest = data + PACKED_K_BYTES
-    value_dest = data + PACKED_V_OFFSET
-    out = packed.iterator + cute.assume(slot * PACKED_KV_SLOT, divby=16)
-    scale_peaks = storage.scale_peaks.get_tensor(cute.make_layout(4))
-    scale_totals = storage.scale_totals.get_tensor(cute.make_layout(4))
-    if thread == 0:
-        cute.arch.mbarrier_init(barrier, 1)
-    cute.arch.sync_threads()
-    if cute.arch.warp_idx() == 0:
-        k_smem = cute.make_tensor(
-            cute.recast_ptr(data, k_layout.inner, dtype=cutlass.Float4E2M1FN), k_layout.outer
-        )
-        v_smem = cute.make_tensor(
-            cute.recast_ptr(value_dest, v_layout.inner, dtype=cutlass.Float8E4M3FN),
-            v_layout.outer,
-        )
-        k_gmem = cute.flat_divide(k_tensor, (TILE, 2 * TILE))
-        k_smem, k_gmem = tma_partition_tiles(
-            k_atom, k_smem, k_mma.get_slice(0).partition_B(k_gmem), MMA_TILE_MODES
-        )
-        v_gmem = cute.flat_divide(v_tensor, (VALUE_ROWS, TILE))
-        v_smem, v_gmem = tma_partition_tiles(v_atom, v_smem, v_gmem, MMA_TILE_MODES, BOX_MODES)
-        with cute.arch.elect_one():
-            cute.arch.mbarrier_arrive_and_expect_tx(barrier, PACKED_KV_SLOT)
-        cute.copy(k_atom, k_gmem[None, tile, 0, (head, batch)], k_smem, tma_bar_ptr=barrier)
-        cute.copy(v_atom, v_gmem[None, 0, tile, (head, batch)], v_smem, tma_bar_ptr=barrier)
-        with cute.arch.elect_one():
-            origin = k_sf.iterator + cute.assume(slot * PACKED_K_SCALES_BYTES, divby=16)
-            cute.arch.inline_ptx(
-                "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
-                "[{$r0}], [{$r1}], {$r2}, [{$r3}];",
-                read_only_args=[
-                    Int32(scale_dest.toint()),
-                    Int64(origin.toint()),
-                    Int32(PACKED_K_SCALES_BYTES),
-                    Int32(barrier.toint()),
-                ],
-            )
-    cute.arch.mbarrier_wait(barrier, 0)
-    copy16 = cute.make_copy_atom(
-        cute.nvgpu.CopyUniversalOp(), cutlass.Uint32, num_bits_per_copy=128
-    )
-    vector = thread & 7
-    first_row = thread >> 3
-    for wave in cutlass.range_constexpr(TILE * 8 // PACK_THREADS):
-        row = first_row + wave * (PACK_THREADS // 8)
-        _fix_gathered_k(copy16, data, scale_dest, row, vector, wide_qk)
-        _fix_gathered_v(copy16, value_dest, row, vector)
-    if thread < (VALUE_ROWS - TILE) * 8:
-        _fix_gathered_v(copy16, value_dest, first_row + TILE, vector)
-    # All key-code sign corrections have read the original scale bytes.
-    cute.arch.sync_threads()
-    if thread < PACKED_K_SCALES_BYTES // 16:
-        words = cute.make_rmem_tensor(4, cutlass.Uint32)
-        target = _words16(scale_dest, thread * 16)
-        cute.copy(copy16, target, words)
-        max_byte = cutlass.Uint32(0)
-        total = Int32(0)
-        for word in cutlass.range_constexpr(4):
-            canonical = _zero_nans(words[word]) & cutlass.Uint32(0x7F7F7F7F)
-            words[word] = canonical
-            for byte in cutlass.range_constexpr(4):
-                code = (canonical >> (8 * byte)) & cutlass.Uint32(E4M3_MAGNITUDE_MASK)
-                max_byte = max(max_byte, code)
-                total = total + Int32(code)
-        cute.copy(copy16, words, target)
-        warp_max = cute.arch.warp_redux_sync(Int32(max_byte), "max")
-        warp_total = cute.arch.warp_redux_sync(total, "add")
-        if (thread & 31) == 0:
-            scale_peaks[thread // 32] = warp_max
-            scale_totals[thread // 32] = warp_total
-    cute.arch.fence_view_async_shared()
-    cute.arch.sync_threads()
-    if thread == 0:
-        peak = max(max(scale_peaks[0], scale_peaks[1]), max(scale_peaks[2], scale_peaks[3]))
-        # For these tile counts, reserve the upper byte for the maximum and
-        # rank this tile by the quantized sum of its scale bytes.
-        lower = Int32(0xFFFFFF) - tile
-        if 16 <= num_tiles and num_tiles <= 128:
-            sm = scale_totals[0] + scale_totals[1] + scale_totals[2] + scale_totals[3]
-            lower = ((sm >> 2) << 8) | (Int32(255) - tile)
-        bound[slot] = (peak << 24) | lower
-        cute.arch.inline_ptx(
-            "cp.async.bulk.global.shared::cta.bulk_group [{$r0}], [{$r1}], {$r2};",
-            read_only_args=[Int64(out.toint()), Int32(data.toint()), Int32(PACKED_KV_SLOT)],
-        )
-        cute.arch.cp_async_bulk_commit_group()
-        cute.arch.cp_async_bulk_wait_group(0, read=False)
-
-
-@cute.jit
-def launch_pack_kv(
-    k4: cute.Tensor,
-    k_sf: cute.Tensor,
-    v4: cute.Tensor,
-    packed: cute.Tensor,
-    bound: cute.Tensor,
-    batch: Int32,
-    num_keys: Int32,
-    heads_k: Int32,
-    stream: cuda.CUstream,
-    query_pack=None,
-    wide_qk: cutlass.Constexpr = False,
-):
-    """Repack K and V from key order into the per-tile slots the attention kernel reads.
-
-    Flat, contiguous, 16-byte aligned uint8 views of k4 (b, s_k, h_k, 128), k_sf
-    (b, h_k, tiles * 2048) and v4 (b, h_k, 144, tiles * 128), tiles = ceil(s_k / 128). Per
-    (b, h_k, tile) the slot at ((b * h_k + h_k index) * tiles + tile) * PACKED_KV_SLOT of
-    `packed` holds the key codes (the sign of each scale folded into its codes), the
-    magnitudes of the key scales, and the first 136 value rows. Values use 128-byte swizzled
-    rows; keys use 32-byte swizzled panels, or 128-byte swizzled rows with `wide_qk` (the layout
-    the attention kernel built with wide_qk reads). NaN codes and keys
-    past s_k are zero. Each tile writes one `bound` word containing its largest
-    scale byte and inverted index, for attention to reduce by KV head.
-    `packed` must not alias the sources.
-    """
-    num_tiles = (num_keys - 1) // TILE + 1
-    padded_keys = num_tiles * TILE
-    fp4 = cutlass.Float4E2M1FN
-    fp8 = cutlass.Float8E4M3FN
-    k_tiler = (TILE, TILE, 2 * TILE)
-    k_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-        fp4,
-        fp4,
-        OperandMajorMode.K,
-        OperandMajorMode.K,
-        fp8,
-        NVFP4_SF_VEC,
-        tcgen05.CtaGroup.ONE,
-        k_tiler[:2],
-    )
-    k_shape = k_mma.partition_shape_B((TILE, 2 * TILE))
-    k_layout = cute.select(
-        tcgen05.tile_to_mma_shape(
-            tcgen05.make_smem_layout_atom(
-                tcgen05.SmemLayoutAtomKind.K_SW128
-                if wide_qk
-                else tcgen05.SmemLayoutAtomKind.K_SW32,
-                fp4,
-            ),
-            cute.append(k_shape, 1),
-            order=(1, 2, 3),
-        ),
-        mode=[0, 1, 2],
-    )
-    k_gmem = cute.make_tensor(
-        cute.recast_ptr(k4.iterator, dtype=fp4),
-        cute.make_layout(
-            (num_keys, 2 * TILE, (heads_k, batch)),
-            stride=(2 * TILE * heads_k, 1, (2 * TILE, heads_k * num_keys * 2 * TILE)),
-        ),
-    )
-    k_atom, k_tensor = cute.nvgpu.make_tiled_tma_atom_B(
-        cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE),
-        k_gmem,
-        k_layout,
-        k_tiler,
-        k_mma,
-        (1, 1, 1, 1),
-    )
-    v_layout = cute.tile_to_shape(
-        tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, fp8),
-        (VALUE_ROWS, TILE, 1),
-        (0, 1, 2),
-    )
-    v_gmem = cute.make_tensor(
-        cute.recast_ptr(v4.iterator, dtype=fp8),
-        cute.make_layout(
-            (PACK_V_INPUT_ROWS, num_keys, (heads_k, batch)),
-            stride=(
-                padded_keys,
-                1,
-                (PACK_V_INPUT_ROWS * padded_keys, heads_k * PACK_V_INPUT_ROWS * padded_keys),
-            ),
-        ),
-    )
-    v_atom, v_tensor = cute.nvgpu.cpasync.make_tiled_tma_atom(
-        cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(),
-        v_gmem,
-        v_layout,
-        (VALUE_ROWS, TILE),
-    )
-    q_tiles = 0
-    if cutlass.const_expr(query_pack is not None):
-        q_tiles = 8
-    _pack_kv_tma_kernel(
-        k_atom,
-        k_tensor,
-        k_layout,
-        k_mma,
-        k_sf,
-        v_atom,
-        v_tensor,
-        v_layout,
-        packed,
-        bound,
-        heads_k,
-        num_tiles,
-        query_pack,
-        wide_qk,
-    ).launch(grid=[num_tiles + q_tiles, heads_k, batch], block=[PACK_THREADS, 1, 1], stream=stream)
 
 
 @cute.kernel

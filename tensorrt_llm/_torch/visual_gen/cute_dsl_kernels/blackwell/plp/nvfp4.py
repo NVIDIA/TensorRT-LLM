@@ -12,13 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PLP attention on NVFP4 queries and keys: producers and launcher of the CuTe DSL kernels.
+"""PLP attention on NVFP4 queries and keys: producer and launcher of the CuTe DSL kernels.
 
 `plp_prepare` turns BF16 (B, S, H, D) queries, keys and values into the operands of the
 attention kernel with GPU kernels, and `cute_dsl_fmha_plp_fwd` compiles the attention kernel
-once per problem and launches it; `cute_dsl_fmha_plp_nvfp4_fwd` does both. `plp_quantize`,
-`plp_pack` and `plp_repack` produce the same operands in Torch, up to rounding in the
-statistics.
+once per problem and launches it; `cute_dsl_fmha_plp_nvfp4_fwd` does both.
 
 Every operand of the score product is two NVFP4 blocks side by side along the contracted
 dimension, and one product of twice the width computes x0 * y0 + x1 * y1:
@@ -34,7 +32,6 @@ from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 import torch
-import torch.nn.functional as F
 
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
     _check_cute_runtime_available,
@@ -44,24 +41,13 @@ from tensorrt_llm.logger import logger
 
 from . import plp_gpu_arch
 from .constants import (
-    BALANCE_RIDGE,
-    BALANCE_TOKENS,
-    DIVISION_EPS,
-    E4M3_MAX,
     HEAD_DIM,
     NVFP4_SF_VEC,
-    ORIG_PITCH,
     PACKED_KV_SLOT,
     PACKED_QUERY_ROWS_PER_HEAD,
-    PAIR_FIRST_SHARE,
-    PAIR_HEADROOM,
     PARTIAL_ROW_PITCH,
-    QUERY_SCALE_FITS,
-    ROW_MULT_BITS,
-    SCORE_STEPS,
     SEED_WIDTH,
     SF_UNIT,
-    SUM_ROWS,
     TILE,
     V8_SCALE,
 )
@@ -77,19 +63,16 @@ if _cute_dsl_import_error is None:
     from .kernels.kernel_plp_nvfp4 import (
         TAIL_LIMITS,
         BlackwellPlpAttentionForward,
-        launch_pack_kv,
         launch_pack_query_tail,
     )
     from .kernels.tail_merge import launch_merge_tail
     from .kernels.tail_plan import tail_config
 
-# Paired operands: the right operand's second block is y + gain * (y - y0), with y0 the first
-# block. With PAIR_EXACT_GAIN the product x0 * y0 + x1 * y1 holds none of the first block's
-# rounding error at first order.
-PAIR_EXACT_GAIN = PAIR_FIRST_SHARE / (1 - PAIR_FIRST_SHARE)
-# The gain of the keys' second block. Below PAIR_EXACT_GAIN a little of the first block's
-# rounding error stays in the score, and the second block spans a smaller range, so its own
-# rounding error is smaller; the error of the attention output is lowest near this value.
+# Paired operands: the keys' second block is y + gain * (y - y0), with y0 the first block.
+# With the gain PAIR_FIRST_SHARE / (1 - PAIR_FIRST_SHARE) the product x0 * y0 + x1 * y1 holds
+# none of the first block's rounding error at first order. Below it a little of that error
+# stays in the score, and the second block spans a smaller range, so its own rounding error is
+# smaller; the error of the attention output is lowest near this value.
 PAIR_KEY_GAIN = 2.75
 # Key bias in the values: the queries are centered with this share of the mean query of their
 # KV head's group of query heads.
@@ -102,12 +85,6 @@ KEY_BIAS_SPAN = math.log(V8_SCALE / 2.0**-6)
 # of its largest magnitude times these factors, that rounds the block with the least squared
 # error.
 KEY_SCALE_FITS = (1.0, 0.875, 0.9375, 1.0625, 1.125)
-# Balanced operands: after the Hadamard transform, channel c of the packed row is channel
-# (c % 16) * 8 + c // 16 of the rotated row (for Q and K alike), so that a 16-element block
-# takes one channel out of every eight.
-BALANCE_ORDER = tuple(
-    (c % NVFP4_SF_VEC) * (HEAD_DIM // NVFP4_SF_VEC) + c // NVFP4_SF_VEC for c in range(HEAD_DIM)
-)
 # Balanced operands: the query statistics (center and largest magnitude) come from every
 # ceil(S_q / QUERY_SAMPLES)-th query.
 QUERY_SAMPLES = 512
@@ -118,183 +95,6 @@ QUERY_PACK_MIN_TILES = 16
 # 96-channel score product is the faster one (measured on B300).
 WIDE_QK_ARCH = "sm_103a"
 WIDE_QK_MIN_WORK = 1.5e9
-# The bias of the keys that pad the last tile.
-PADDED_KEY_BIAS = -1.0e30
-_E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
-
-
-def nvfp4_pack(
-    x: torch.Tensor, fits: tuple[float, ...] = (1.0,)
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """NVFP4 along the last axis for |x| <= 1.
-
-    Returns E2M1 values (same shape as x) and one stored E4M3 scale per 16 elements;
-    x ~= code * scale / SF_UNIT. Rounding is to nearest, ties to even. The scale of a block is
-    its largest magnitude times the factor of `fits` that leaves the least squared rounding
-    error (the first of equally good ones).
-    """
-    width = x.shape[-1]
-    blocks = F.pad(x, (0, -width % NVFP4_SF_VEC)).unflatten(-1, (-1, NVFP4_SF_VEC))
-    mid = x.new_tensor(_E2M1_MIDPOINTS)
-    code = sf = error = None
-    for fit in fits:
-        fit_sf = (E4M3_MAX * fit * blocks.abs().amax(-1, keepdim=True)).clamp(2**-9, E4M3_MAX)
-        fit_sf = fit_sf.to(torch.float8_e4m3fn).float()
-        values = blocks * (SF_UNIT / fit_sf)
-        mag = values.abs().contiguous()
-        idx = torch.bucketize(mag, mid)
-        up = (idx < 7) & (mag == mid[idx.clamp_max(6)]) & (idx % 2 == 1)
-        fit_code = values.sign() * x.new_tensor(_E2M1_LEVELS)[idx + up.long()]
-        if len(fits) == 1:
-            code, sf = fit_code, fit_sf
-            break
-        fit_error = (blocks - fit_code * fit_sf / SF_UNIT).square().sum(-1, keepdim=True)
-        if code is None:
-            code, sf, error = fit_code, fit_sf, fit_error
-        else:
-            better = fit_error < error
-            code = torch.where(better, fit_code, code)
-            sf = torch.where(better, fit_sf, sf)
-            error = torch.minimum(error, fit_error)
-    return code.flatten(-2)[..., :width], sf.squeeze(-1)
-
-
-def nvfp4_unpack(code: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
-    return code * sf.repeat_interleave(NVFP4_SF_VEC, -1)[..., : code.shape[-1]] / SF_UNIT
-
-
-def nvfp4_pack_pair_left(
-    x: torch.Tensor, fits: tuple[float, ...] = (1.0,)
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Two NVFP4 blocks of a left operand (|x| <= 1) along the last axis, each block's scale
-    chosen among `fits` as in `nvfp4_pack`: E2M1 values (..., 2 W) and stored scales
-    (..., 2 W / 16). The pair stands for the sum of its two blocks.
-    """
-    code0, sf0 = nvfp4_pack(PAIR_FIRST_SHARE * x, fits)
-    code1, sf1 = nvfp4_pack(x - nvfp4_unpack(code0, sf0), fits)
-    return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
-
-
-def nvfp4_pack_pair_right(
-    x: torch.Tensor, gain: float = PAIR_EXACT_GAIN, fits: tuple[float, ...] = (1.0,)
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Two NVFP4 blocks of a right operand (|x| <= 1) along the last axis, both at
-    1 / PAIR_HEADROOM of full scale: E2M1 values (..., 2 W) and stored scales (..., 2 W / 16).
-
-    The second block is the operand plus `gain` times what the first block rounded away; both
-    blocks choose their scales among `fits` (see `nvfp4_pack`)."""
-    x = x / PAIR_HEADROOM
-    code0, sf0 = nvfp4_pack(x, fits)
-    first = nvfp4_unpack(code0, sf0)
-    code1, sf1 = nvfp4_pack(x + gain * (x - first), fits)
-    return torch.cat((code0, code1), -1), torch.cat((sf0, sf1), -1)
-
-
-def plp_pair_basis(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-    """Per KV head, the transforms of the channel pairs of balanced operands, from (S, H, D)
-    BF16 queries and keys of one batch element: FP32 (H_k, 4, D). Rows 0 and 1 give the query
-    transform x'[c] = x[c] * row0[c] + x[c ^ 1] * row1[c], rows 2 and 3 the key transform."""
-    heads_q, heads_k = q.shape[1], k.shape[1]
-    group = heads_q // heads_k
-
-    def moments(x):
-        # (H, D / 2) second moments (aa, ab, bb) of the channel pairs over sampled rows.
-        rows = x.shape[0]
-        n = min(rows, BALANCE_TOKENS)
-        picked = x[torch.arange(n, device=x.device) * rows // n].float()
-        picked = picked - picked.mean(0, keepdim=True)
-        a, b = picked[..., 0::2], picked[..., 1::2]
-        return (a * a).mean(0), (a * b).mean(0), (b * b).mean(0)
-
-    qa, qb, qc = (m.unflatten(0, (heads_k, group)).mean(1) for m in moments(q))
-    ka, kb, kc = moments(k)
-
-    def ridge(a, c):
-        extra = BALANCE_RIDGE * ((a + c) * 0.5).clamp_min(1e-8)
-        return a + extra, c + extra
-
-    qa, qc = ridge(qa, qc)
-    ka, kc = ridge(ka, kc)
-    dq = (qa * qc - qb * qb).clamp_min(DIVISION_EPS)
-    dk = (ka * kc - kb * kb).clamp_min(DIVISION_EPS)
-    geo = (dk / dq).sqrt()
-    norm = (qa * ka + 2 * qb * kb + qc * kc + 2 * (dk * dq).sqrt()).clamp_min(DIVISION_EPS).sqrt()
-    aa, ac, ab = (ka + geo * qc) / norm, (kc + geo * qa) / norm, (kb - geo * qb) / norm
-    root = geo.sqrt()
-    sn = (aa + ac + 2 * root).sqrt()
-    d0, d2, d1 = (aa + root) / sn, (ac + root) / sn, ab / sn
-    basis = torch.stack(
-        (
-            torch.stack((d0, d2), -1).flatten(-2),
-            torch.stack((d1, d1), -1).flatten(-2),
-            torch.stack((d2 / root, d0 / root), -1).flatten(-2),
-            torch.stack((-d1 / root, -d1 / root), -1).flatten(-2),
-        ),
-        1,
-    )
-    return basis.contiguous()
-
-
-def _pair_transform(x: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
-    """x (..., H, D) FP32 with per-head rows (..., H, 2, D), broadcast against x:
-    x[c] * rows[0, c] + x[c ^ 1] * rows[1, c]."""
-    swapped = x.unflatten(-1, (-1, 2)).flip(-1).flatten(-2)
-    return x * rows[..., 0, :] + swapped * rows[..., 1, :]
-
-
-def _hadamard(x: torch.Tensor) -> torch.Tensor:
-    """Orthonormal fast Walsh-Hadamard transform along the last axis."""
-    width = x.shape[-1]
-    y = x.reshape(-1, width)
-    rows = y.shape[0]
-    stride = 1
-    while stride < width:
-        a, b = y.reshape(rows, -1, 2, stride).unbind(2)
-        y = torch.stack((a + b, a - b), dim=2).reshape(rows, width)
-        stride *= 2
-    return (y / math.sqrt(width)).view_as(x)
-
-
-@dataclass(frozen=True)
-class PlpQuantized:
-    """Logical (one value per element) operands of the kernel.
-
-    q, k:      (B, S, H, D) BF16 originals; H_q = H_k * h_r, query head h reads KV head h // h_r
-    v_unit:    (B, S_k, H_k, D) BF16, the values times their key's weight factor, divided by
-               v_scale
-    q_code:    (B, S_q, H_q, 2 D) E2M1 values, the second NVFP4 block after the first
-    q_sf:      (B, S_q, H_q, D / 8) stored E4M3 scales
-    k_code:    (B, S_k, H_k, 2 D);            k_sf: (B, S_k, H_k, D / 8)
-    v_code:    (B, S_k, H_k, D), the E4M3 values of V8_SCALE times that quantity; v_sf: empty
-    q_mult, q_shift: (B, S_q, H_q) FP32;      k_bias: (B, H_q, S_k) FP32, zero
-    v_scale:   (B, H_k, D) FP32;              scale: softmax scale of the original scores
-    key_digits: (B, S_k, H_k, 2), two E4M3 values whose sum is V8_SCALE times the key's weight
-               factor
-    key_gap:   (B, S_k, H_k) FP32: how far the bias of a key is below the largest bias of its
-               KV head, before the bias is limited to KEY_BIAS_SPAN
-
-    q_mult * SCORE_STEPS * log2(e) / SF_UNIT**2 is an integer. The scores take no bias: the
-    probability of key j is exp(score) times a factor of the key, at most 1, that multiplies the
-    key's value row before it is scaled and cast.
-    """
-
-    q: torch.Tensor
-    k: torch.Tensor
-    v_unit: torch.Tensor
-    q_code: torch.Tensor
-    q_sf: torch.Tensor
-    k_code: torch.Tensor
-    k_sf: torch.Tensor
-    v_code: torch.Tensor
-    v_sf: torch.Tensor
-    q_mult: torch.Tensor
-    q_shift: torch.Tensor
-    k_bias: torch.Tensor
-    v_scale: torch.Tensor
-    scale: float
-    key_digits: torch.Tensor
-    key_gap: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -302,34 +102,29 @@ class PlpInputs:
     """Kernel operands in their physical layout (S_kp = S_k rounded up to 128).
 
     q4:  (B, S_q, H_q, D) bytes, element 2i of a row's 2 D codes in the low nibble of byte i
-    k4:  (B, S_k, H_k, D) bytes
-    v4:  (B, H_k, D + SUM_ROWS, S_kp) E4M3 bytes: per KV head the D value channels over the
-        keys, then the two digits of the keys' weight factors and zero rows; keys >= S_k are
-        zero
-    q_sf, k_sf: E4M3 bytes in the tcgen05 block layout
-        (B, H, 128-row atoms, 64-element atoms, row % 32, row // 32, 4 scales),
-        rows = queries / keys, elements = the 2 D codes of a row
+    q_sf: E4M3 bytes in the tcgen05 block layout
+        (B, H_q, 128-row atoms, 64-element atoms, row % 32, row // 32, 4 scales),
+        rows = queries, elements = the 2 D codes of a row
     q_mult: (B, S_q, H_q) FP32, the integer row multiplier: the tensor-core score times it is
         the score in steps of 1 / SCORE_STEPS of a factor of two of the probability
-    q, v_scale and scale as in `PlpQuantized`.
+    q:   (B, S_q, H_q, D) BF16 originals; H_q = H_k * h_r, query head h reads KV head h // h_r
+    v_scale: (B, H_k, D) FP32;  scale: softmax scale of the original scores
 
     The kernel takes the other fields as launch arguments and does not read them: v_sf (a
-    one-byte placeholder), the original rows k and v_unit ((B, S_k, H_k, ORIG_PITCH) BF16 from
-    `plp_pack`, columns >= D unused), q_shift, k_bias ((B, H_q, S_kp) FP32) and the operands of
-    a bias product, q_seed ((B, S_q, H_q, SEED_WIDTH) BF16) and k_bias16 ((B, H_q, S_kp,
-    SEED_WIDTH) BF16). The launcher takes the numbers of keys and of KV heads from the shape
+    one-byte placeholder), the original rows k and v_unit ((B, S_k, H_k, D) BF16), q_shift,
+    k_bias ((B, H_q, S_kp) FP32) and the operands of a bias product, q_seed and k_bias16
+    ((SEED_WIDTH) BF16). The launcher takes the numbers of keys and of KV heads from the shape
     of k.
 
-    packed_kv and kv_bound (from `plp_repack` or `plp_prepare`): per (batch, KV head,
-    128-key tile) a slot of PACKED_KV_SLOT bytes with that tile's K codes, K scales and value
-    rows, and the key bound word of the slot (int32). The slots of a KV head hold its keys in
-    groups of increasing key_gap (group edges KEY_GROUP_OCTAVES of the preparation kernels),
-    each group in key order: the kernel takes the keys with the largest weight factors first.
-    It reads K and V from the slots only: `plp_prepare` leaves one-byte placeholders in k4,
-    k_sf and v4 and no key_gap, unless it is called with `packed=False`. `wide_qk` says the K
-    codes of the slots are 128-byte swizzled rows, which the kernel built with wide_qk reads,
-    instead of 32-byte swizzled panels. packed_q4 and packed_qsf hold the packed query tail
-    (`_pack_query_tail`), or None.
+    packed_kv and kv_bound (from `plp_prepare`): per (batch, KV head, 128-key tile) a slot of
+    PACKED_KV_SLOT bytes with that tile's K codes, K scales and value rows, and the key bound
+    word of the slot (int32). The slots of a KV head hold its keys in
+    groups of decreasing weight factor (group edges KEY_GROUP_OCTAVES of the preparation
+    kernels), each group in key order: the kernel takes the keys with the largest weight
+    factors first. It reads K and V from the slots only: k4, k_sf and v4 are one-byte
+    placeholders. `wide_qk` says the K codes of the slots are 128-byte swizzled rows, which the
+    kernel built with wide_qk reads, instead of 32-byte swizzled panels. packed_q4 and
+    packed_qsf hold the packed query tail (`_pack_query_tail`), or None.
     """
 
     q: torch.Tensor
@@ -353,189 +148,6 @@ class PlpInputs:
     packed_q4: torch.Tensor | None = None
     packed_qsf: torch.Tensor | None = None
     wide_qk: bool = False
-    key_gap: torch.Tensor | None = None
-
-
-def plp_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpQuantized:
-    """Quantize (B, S, H, D) queries, keys and values for the kernel.
-
-    The channel pairs of Q and K are transformed (`plp_pair_basis`). Queries and keys are then
-    centered, rotated by a Hadamard transform, reordered (BALANCE_ORDER) and packed as two NVFP4
-    blocks per operand. The keys are centered with their KV head's mean key, the queries with
-    GROUP_CENTER_SHARE of the mean query of their KV head's group of query heads, less where
-    the bias of the KV head's keys would span more than KEY_BIAS_SPAN: the bias is then one
-    value per KV head and key, the scores need none, and its exponential multiplies the key's
-    value row and the key's probability in the denominator. The query center and the largest query
-    row come from every ceil(S_q / QUERY_SAMPLES)-th query.
-
-    Each key row is packed relative to its own largest magnitude rounded up to a power of two,
-    and that power of two is folded into the row's stored scales. The query blocks choose
-    their scales among QUERY_SCALE_FITS, the key blocks among KEY_SCALE_FITS. Powers of two are
-    taken out of the stored scales of the queries (per row) and of the keys (per KV head) so
-    that a row's tensor-core score times an integer is its score in steps of 1 / SCORE_STEPS
-    of a factor of two of the probability.
-
-    The values are scaled per channel and stored as E4M3, in their original layout.
-    """
-    if not (q.dim() == k.dim() == v.dim() == 4):
-        raise ValueError("Expected (B, S, H, D) queries, keys and values.")
-    batch, _, heads_q, head_dim = q.shape
-    heads_k = k.shape[2]
-    if head_dim != HEAD_DIM or k.shape[3] != HEAD_DIM or v.shape[3] != HEAD_DIM:
-        raise ValueError(f"head_dim must be {HEAD_DIM}.")
-    if k.shape != v.shape or k.shape[0] != batch or heads_q % heads_k != 0:
-        raise ValueError(f"Incompatible shapes: q {q.shape}, k {k.shape}, v {v.shape}.")
-    group = heads_q // heads_k
-    scale = head_dim**-0.5
-    qf, kf, vf = q.float(), k.float(), v.float()
-    basis = torch.stack([plp_pair_basis(q[b], k[b]) for b in range(batch)])
-    qf = _pair_transform(qf, basis[:, :, :2].repeat_interleave(group, 1)[:, None])
-    kf = _pair_transform(kf, basis[:, :, 2:][:, None])
-    sampled = slice(None, None, -(-q.shape[1] // QUERY_SAMPLES))
-    qm = qf[:, sampled].mean(1, keepdim=True)
-    km = kf.mean(1, keepdim=True)
-    kc = kf - km
-    group_mean = qm.unflatten(2, (heads_k, group)).mean(3) * GROUP_CENTER_SHARE
-    key_bias = torch.einsum("bhd,bjhd->bjh", group_mean[:, 0], kc) * scale
-    key_gap = key_bias.amax(1, keepdim=True) - key_bias
-    span = key_bias.amax(1) - key_bias.amin(1)
-    fit = (KEY_BIAS_SPAN / span.clamp_min(DIVISION_EPS)).clamp_max(1.0)
-    group_mean = group_mean * fit[:, None, :, None]
-    key_bias = key_bias * fit[:, None]
-    qm = group_mean.repeat_interleave(group, 2)
-    # (B, S_k, H_k): the weight factor of each key, at most 1 per KV head.
-    key_gain = (key_bias - key_bias.amax(1, keepdim=True)).exp()
-    vf = vf * key_gain[..., None]
-    qr, kr = _hadamard(qf - qm), _hadamard(kc)
-    order = torch.tensor(BALANCE_ORDER, device=qr.device)
-    qr, kr = qr[..., order], kr[..., order]
-
-    q_factor = qr.abs().amax(-1, keepdim=True).clamp_min(DIVISION_EPS)
-    v_scale = vf.abs().amax(1).clamp_min(DIVISION_EPS)
-    v_units = vf / v_scale[:, None]
-    row_factor = 2 ** kr.abs().amax(-1, keepdim=True).clamp_min(DIVISION_EPS).log2().ceil()
-    k_factor = row_factor.amax(1, keepdim=True)
-    # Steps per unit of the product of the stored operands, and the powers of two that leave
-    # the scales: `out` in all, about half of the smallest `out` of a KV head's rows from the
-    # keys.
-    steps = (
-        (SCORE_STEPS * math.log2(math.e) * PAIR_HEADROOM * scale / SF_UNIT**2)
-        * q_factor
-        * k_factor.repeat_interleave(group, 2)
-    )
-    out = (ROW_MULT_BITS - steps.log2()).ceil().clamp(0, 60)
-    k_out = (
-        out[:, sampled].unflatten(2, (heads_k, group)).amin((1, 3), keepdim=True).squeeze(3) // 2
-    )
-    q_fold = 2.0 ** (k_out.repeat_interleave(group, 2) - out)
-    k_fold = 2.0**-k_out
-    steps = steps * 2.0**out
-    q_code, q_sf = nvfp4_pack_pair_left(qr / q_factor * q_fold, QUERY_SCALE_FITS)
-    k_code, k_sf = nvfp4_pack_pair_right(kr / row_factor * k_fold, PAIR_KEY_GAIN, KEY_SCALE_FITS)
-    k_sf = (k_sf * (row_factor / k_factor)).to(torch.float8_e4m3fn).float()
-    v_code = (v_units * V8_SCALE).to(torch.float8_e4m3fn).float()
-    v_sf = v_code.new_empty(0)
-    km_q = km.repeat_interleave(group, 2)
-    kc_q = kc.repeat_interleave(group, 2)
-    first = (key_gain * V8_SCALE).to(torch.float8_e4m3fn).float()
-    second = (key_gain * V8_SCALE - first).to(torch.float8_e4m3fn).float()
-    key_digits = torch.stack((first, second), -1)
-    row_mult = steps.round().clamp_min(1.0)
-    q_mult = row_mult * (SF_UNIT**2 / (SCORE_STEPS * math.log2(math.e)))
-    return PlpQuantized(
-        q=q,
-        k=k,
-        v_unit=v_units.bfloat16(),
-        q_code=q_code,
-        q_sf=q_sf,
-        k_code=k_code,
-        k_sf=k_sf,
-        v_code=v_code,
-        v_sf=v_sf,
-        q_mult=q_mult.squeeze(-1),
-        q_shift=(qf * km_q).sum(-1) * scale,
-        k_bias=torch.einsum("bhd,bjhd->bhj", qm[:, 0], kc_q) * 0.0,
-        v_scale=v_scale,
-        scale=scale,
-        key_digits=key_digits,
-        key_gap=key_gap,
-    )
-
-
-def _high_low_slots(x: torch.Tensor, pattern: tuple[int, ...]) -> torch.Tensor:
-    """x as BF16 (high, low) parts in the first slots of a SEED_WIDTH-wide row: slot i holds
-    the high part where pattern[i] is 0 and the low part where it is 1."""
-    high = x.bfloat16()
-    low = (x - high.float()).bfloat16()
-    low = torch.where(torch.isfinite(low), low, torch.zeros_like(low))
-    out = x.new_zeros((*x.shape, SEED_WIDTH), dtype=torch.bfloat16)
-    for slot, part in enumerate(pattern):
-        out[..., slot] = low if part else high
-    return out
-
-
-def _nibbles(code: torch.Tensor) -> torch.Tensor:
-    """E2M1 values to packed bytes along the last (even) axis."""
-    levels = code.new_tensor(_E2M1_LEVELS)
-    nibble = torch.bucketize(code.abs(), levels) | ((code < 0).long() << 3)
-    return (nibble[..., 0::2] | (nibble[..., 1::2] << 4)).to(torch.uint8)
-
-
-def _block_scales(sf: torch.Tensor) -> torch.Tensor:
-    """(..., rows, scales) stored scale values to E4M3 bytes in the tcgen05 block layout.
-
-    Rows are padded to 128 and scales to 4; a block of 128 rows by 4 scales holds the byte
-    of (row, scale) at (row % 32) * 16 + (row // 32) * 4 + scale.
-    """
-    rows, scales = sf.shape[-2:]
-    sf = F.pad(sf, (0, -scales % 4, 0, -rows % TILE))
-    # (..., row atoms, row // 32, row % 32, scale atoms, 4)
-    sf = sf.unflatten(-1, (-1, 4)).unflatten(-3, (-1, 4, 32))
-    lead = sf.dim() - 5
-    order = (*range(lead), lead, lead + 3, lead + 2, lead + 1, lead + 4)
-    # (..., row atoms, scale atoms, row % 32, row // 32, 4)
-    return sf.permute(order).contiguous().to(torch.float8_e4m3fn).view(torch.uint8)
-
-
-def plp_pack(quantized: PlpQuantized) -> PlpInputs:
-    """Lay the quantized operands out for the kernel."""
-    num_keys = quantized.k.shape[1]
-    key_pad = -num_keys % TILE
-    # (B, H_k, D + SUM_ROWS, S_kp): value channels over the keys, then the digits.
-    rows = torch.cat((quantized.v_code, quantized.key_digits), -1).permute(0, 2, 3, 1)
-    v4 = F.pad(rows, (0, key_pad, 0, SUM_ROWS - 2)).contiguous()
-    v4 = v4.to(torch.float8_e4m3fn).view(torch.uint8)
-    v_sf = torch.zeros(1, dtype=torch.uint8, device=v4.device)
-    # A row of zeros has q_mult = 0; a tiny positive value keeps its seed finite.
-    q_mult = quantized.q_mult.clamp_min(DIVISION_EPS)
-    bias = F.pad(quantized.k_bias, (0, key_pad), value=PADDED_KEY_BIAS)
-    q_seed = _high_low_slots(SF_UNIT * SF_UNIT / q_mult, (0, 0, 1, 1))
-    q_mult = (q_mult * (SCORE_STEPS * math.log2(math.e) / SF_UNIT**2)).round()
-    return PlpInputs(
-        q=quantized.q.contiguous(),
-        k=F.pad(quantized.k, (0, ORIG_PITCH - HEAD_DIM)),
-        v_unit=F.pad(quantized.v_unit, (0, ORIG_PITCH - HEAD_DIM)),
-        q4=_nibbles(quantized.q_code).contiguous(),
-        q_sf=_block_scales(quantized.q_sf.transpose(1, 2)),
-        k4=_nibbles(quantized.k_code).contiguous(),
-        k_sf=_block_scales(quantized.k_sf.transpose(1, 2)),
-        v4=v4,
-        v_sf=v_sf,
-        q_mult=q_mult.contiguous(),
-        q_shift=quantized.q_shift.contiguous(),
-        k_bias=F.pad(quantized.k_bias, (0, key_pad), value=-torch.inf).contiguous(),
-        q_seed=q_seed,
-        k_bias16=_high_low_slots(bias, (0, 1, 0, 1)),
-        v_scale=quantized.v_scale.contiguous(),
-        scale=quantized.scale,
-        key_gap=quantized.key_gap,
-    )
-
-
-def plp_produce(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpInputs:
-    """The operands of (B, S, H, D) BF16 queries, keys and values, K and V in key order
-    (`plp_repack` puts them into the slots the kernel reads)."""
-    return plp_pack(plp_quantize(q, k, v))
 
 
 class _CacheKey(NamedTuple):
@@ -632,7 +244,7 @@ def cute_dsl_fmha_plp_fwd(
 ) -> None:
     """Full attention on `inputs`, written to `o` ((B, S_q, H_q, D), BF16 or FP32).
 
-    `inputs` come from `plp_prepare` or went through `plp_repack`. With `is_persistent` one
+    `inputs` come from `plp_prepare`. With `is_persistent` one
     CTA per SM walks the work tiles, instead of one CTA per tile. `o` must not alias any input.
     """
     _check_cute_runtime_available()
@@ -641,7 +253,7 @@ def cute_dsl_fmha_plp_fwd(
     _, num_keys, heads_k, _ = inputs.k.shape
     queries_padded = num_queries + -num_queries % TILE
     if inputs.packed_kv is None:
-        raise ValueError("The kernel takes inputs from `plp_repack` or `plp_prepare` only.")
+        raise ValueError("The kernel takes inputs from `plp_prepare` only.")
     tiles = -(-num_keys // TILE)
     for name, tensor, dtype, size in (
         ("packed_kv", inputs.packed_kv, torch.uint8, batch * heads_k * tiles * PACKED_KV_SLOT),
@@ -803,90 +415,16 @@ def _wide_qk(device: torch.device, heads_q: int, num_queries: int, num_keys: int
     )
 
 
-@torch.compiler.disable
-def plp_repack(inputs: PlpInputs) -> PlpInputs:
-    """`inputs` (K and V in key order) plus the repacked K and V the kernel reads (`packed_kv`,
-    `kv_bound`) and the packed query tail; the other fields are shared by reference."""
-    _check_cute_runtime_available()
-    batch, num_keys, heads_k, _ = inputs.k4.shape
-    stream = torch.cuda.current_stream(inputs.k4.device)
-    packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, inputs.k4.device)
-    wide_qk = _wide_qk(inputs.k4.device, inputs.q4.shape[2], inputs.q4.shape[1], num_keys)
-    # The keys of every KV head are repacked in groups of decreasing weight factor, as the
-    # preparation kernels do; the other operands keep the original key order.
-    gap = inputs.key_gap.transpose(1, 2).float()
-    edges = torch.tensor(
-        [octaves * math.log(2.0) for octaves in nvfp4_prepare.KEY_GROUP_OCTAVES],
-        dtype=torch.float32,
-        device=gap.device,
-    )
-    group = (gap.unsqueeze(-1) >= edges).sum(-1)
-    order = torch.argsort(group, dim=-1, stable=True)
-    pad = (-num_keys) % TILE
-    if pad:
-        stripped = torch.arange(num_keys, num_keys + pad, device=order.device)
-        order_pad = torch.cat([order, stripped.view(1, 1, -1).expand(batch, heads_k, -1)], dim=-1)
-    else:
-        order_pad = order
-    sorted_v = inputs.v4.gather(-1, order_pad.unsqueeze(2).expand_as(inputs.v4))
-    sorted_k = inputs.k4.gather(1, order.transpose(1, 2).unsqueeze(-1).expand_as(inputs.k4))
-    tiles = (num_keys + pad) // TILE
-    logical = inputs.k_sf.reshape(batch, heads_k, tiles, 4, 32, 4, 4)
-    logical = logical.permute(0, 1, 2, 5, 4, 3, 6).reshape(batch, heads_k, num_keys + pad, 16)
-    logical = logical.gather(2, order_pad.unsqueeze(-1).expand_as(logical))
-    sorted_sf = logical.reshape(batch, heads_k, tiles, 4, 32, 4, 4)
-    sorted_sf = sorted_sf.permute(0, 1, 2, 5, 4, 3, 6).contiguous().reshape_as(inputs.k_sf)
-    to_pack = replace(inputs, v4=sorted_v, k4=sorted_k, k_sf=sorted_sf)
-    _launch_pack_kv(to_pack, packed_kv, kv_bound, stream, wide_qk)
-    packed_q4, packed_qsf = _pack_query_tail(inputs.q4, inputs.q_sf, heads_k, stream)
-    return replace(
-        inputs,
-        packed_kv=packed_kv,
-        kv_bound=kv_bound,
-        packed_q4=packed_q4,
-        packed_qsf=packed_qsf,
-        wide_qk=wide_qk,
-    )
-
-
 def _packed_kv_buffers(
     batch: int, num_keys: int, heads_k: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The repacked K and V slots and the key bound word of every (batch, KV head, tile)."""
+    """The packed K and V slots and the key bound word of every (batch, KV head, tile)."""
     tiles = -(-num_keys // TILE)
     packed_kv = torch.empty(
         batch * heads_k * tiles * PACKED_KV_SLOT, dtype=torch.uint8, device=device
     )
     kv_bound = torch.empty(batch * heads_k * tiles, dtype=torch.int32, device=device)
     return packed_kv, kv_bound
-
-
-def _launch_pack_kv(
-    inputs: PlpInputs,
-    packed_kv: torch.Tensor,
-    kv_bound: torch.Tensor,
-    stream: torch.cuda.Stream,
-    wide_qk: bool,
-) -> None:
-    batch, num_keys, heads_k, _ = inputs.k4.shape
-    device = inputs.k4.device
-    args = (
-        _cute_view(inputs.k4),
-        _cute_view(inputs.k_sf),
-        _cute_view(inputs.v4),
-        _cute_view(packed_kv),
-        _cute_view(kv_bound),
-        cute_typing.Int32(batch),
-        cute_typing.Int32(num_keys),
-        cute_typing.Int32(heads_k),
-        cuda_driver.CUstream(stream.cuda_stream),
-    )
-    key = (plp_gpu_arch(device), wide_qk)
-    compiled = _PACK_CACHE.get(key)
-    if compiled is None:
-        compiled = cute.compile(launch_pack_kv, *args, None, wide_qk)
-        _PACK_CACHE[key] = compiled
-    compiled(*args)
 
 
 def _pack_query_tail(
@@ -954,18 +492,14 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 @torch.compiler.disable
-def plp_prepare(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, packed: bool = True
-) -> PlpInputs:
+def plp_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpInputs:
     """Operands of the kernel from (B, S, H, D) BF16 queries, keys and values, produced by GPU
     kernels.
 
-    The result holds the same operands as `plp_repack(plp_produce(q, k, v))` up to rounding
-    in the last place of the statistics; `q`, `k` and `v` are kept by reference in its fields
-    for the original rows, which the attention kernel does not read. K and V are written
-    straight into the slots the kernel reads (`packed_kv`, `kv_bound`), and `k4`, `k_sf` and
-    `v4` are one-byte placeholders. Without `packed` they stay in key order instead (`k4`,
-    `k_sf`, `v4` and `key_gap`, as from `plp_produce`), for `plp_repack`.
+    `q`, `k` and `v` are kept by reference in the fields of the result for the original rows;
+    the attention kernel does not read those of `k` and `v`. K and V are written straight into
+    the slots the kernel reads (`packed_kv`, `kv_bound`), and `k4`, `k_sf` and `v4` are
+    one-byte placeholders.
 
     A batch of more than one entry needs S_q x H_q to be a multiple of 4; another batch raises
     NotImplementedError.
@@ -1001,13 +535,8 @@ def plp_prepare(
     q4 = empty((batch, num_queries, heads_q, HEAD_DIM), torch.uint8)
     q_sf = empty((batch, heads_q, queries_padded * 2 * HEAD_DIM // NVFP4_SF_VEC), torch.uint8)
     q_mult = empty((batch, num_queries, heads_q), torch.float32)
-    if packed:
-        # The kernel reads K and V from the packed slots.
-        k4 = k_sf = v4 = empty((1,), torch.uint8)
-    else:
-        k4 = empty((batch, num_keys, heads_k, HEAD_DIM), torch.uint8)
-        k_sf = empty((batch, heads_k, keys_padded * 2 * HEAD_DIM // NVFP4_SF_VEC), torch.uint8)
-        v4 = empty((batch, heads_k, HEAD_DIM + SUM_ROWS, keys_padded), torch.uint8)
+    # The kernel reads K and V from the packed slots.
+    k4 = k_sf = v4 = empty((1,), torch.uint8)
     v_scale = empty((batch, heads_k, HEAD_DIM), torch.float32)
     q_row_max = empty((heads_q,), torch.float32)
     k_row_max = empty((heads_k,), torch.float32)
@@ -1036,8 +565,8 @@ def plp_prepare(
     )
     query_tiles_per_cta = group * -(-num_queries // TILE) // query_pack_ctas
     queries_on_tensor_cores = query_tiles_per_cta >= QUERY_PACK_MIN_TILES
-    wide_qk = packed and _wide_qk(device, heads_q, num_queries, num_keys)
-    key = (group, plp_gpu_arch(device), packed, queries_on_tensor_cores, wide_qk)
+    wide_qk = _wide_qk(device, heads_q, num_queries, num_keys)
+    key = (group, plp_gpu_arch(device), queries_on_tensor_cores, wide_qk)
     kernels = _PREPARE_CACHE.get(key)
     # Once the centers are known, the keys and the values depend on nothing the queries
     # produce: they run on a second stream, joined before returning.
@@ -1062,21 +591,16 @@ def plp_prepare(
         (((heads_k * (2 * key_ctas + num_keys) + 3) // 4) * 4 + heads_k * num_keys,),
         torch.float32,
     )
-    order = empty((heads_k, num_keys) if packed else (1,), torch.int32)
-    if packed:
-        block_counts = empty((heads_k, -(-num_keys // nvfp4_prepare.PARTITION_ROWS)), torch.int32)
-        local_ranks = empty((heads_k, num_keys), torch.int32)
+    order = empty((heads_k, num_keys), torch.int32)
+    block_counts = empty((heads_k, -(-num_keys // nvfp4_prepare.PARTITION_ROWS)), torch.int32)
+    local_ranks = empty((heads_k, num_keys), torch.int32)
     # The weight factor of every key, (keys, KV heads): the tail of `bias_ends`.
     key_bias = bias_ends[((heads_k * (2 * key_ctas + num_keys) + 3) // 4) * 4 :].view(
         num_keys, heads_k
     )
-    if packed:
-        packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, device)
-        # Per (KV head, tile), what the key packing knows of the tile's key bound.
-        key_partials = empty(
-            (heads_k, keys_padded // TILE, nvfp4_prepare.KEY_PARTIALS), torch.int32
-        )
-    key_gaps = []
+    packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, device)
+    # Per (KV head, tile), what the key packing knows of the tile's key bound.
+    key_partials = empty((heads_k, keys_padded // TILE, nvfp4_prepare.KEY_PARTIALS), torch.int32)
     for b in range(batch):
         q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
         sampled_size = (sampled, heads_q)
@@ -1114,7 +638,7 @@ def plp_prepare(
             (
                 "key_statistics",
                 lambda: nvfp4_prepare.PlpPrepareKeyCenters(
-                    group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=True, partition=packed
+                    group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=True
                 ),
                 (
                     view(k[b]),
@@ -1138,7 +662,7 @@ def plp_prepare(
             ),
             (
                 "partition_counts",
-                (lambda: nvfp4_prepare.PlpPartitionCounts()) if packed else None,
+                lambda: nvfp4_prepare.PlpPartitionCounts(),
                 (
                     view(bias_ends),
                     view(block_counts.view(-1)),
@@ -1150,13 +674,11 @@ def plp_prepare(
                     -(-num_keys // nvfp4_prepare.PARTITION_ROWS),
                     scale,
                     side_stream,
-                )
-                if packed
-                else (),
+                ),
             ),
             (
                 "partition_order",
-                (lambda: nvfp4_prepare.PlpPartitionOrder()) if packed else None,
+                lambda: nvfp4_prepare.PlpPartitionOrder(),
                 (
                     view(block_counts.view(-1)),
                     view(local_ranks.view(-1)),
@@ -1165,20 +687,18 @@ def plp_prepare(
                     heads_k,
                     -(-num_keys // nvfp4_prepare.PARTITION_ROWS),
                     side_stream,
-                )
-                if packed
-                else (),
+                ),
             ),
             (
                 "keys",
                 lambda: nvfp4_prepare.PlpPrepareBalancedKeys(
-                    group, PAIR_KEY_GAIN, KEY_SCALE_FITS, packed=packed, wide_qk=wide_qk
+                    group, PAIR_KEY_GAIN, KEY_SCALE_FITS, wide_qk=wide_qk
                 ),
                 (
                     view(k[b]),
-                    # With `packed` the keys go straight to the slots of this batch element.
-                    words(packed_kv.view(batch, -1)[b] if packed else k4[b]),
-                    view(key_partials) if packed else words(k_sf[b]),
+                    # The keys go straight to the slots of this batch element.
+                    words(packed_kv.view(batch, -1)[b]),
+                    view(key_partials),
                     view(order),
                     *bias,
                     view(k_mean),
@@ -1197,9 +717,7 @@ def plp_prepare(
             ),
             (
                 "values",
-                (lambda: nvfp4_prepare.PlpPreparePackedValueTiles())
-                if packed
-                else (lambda: nvfp4_prepare.PlpPrepareValueTiles(True)),
+                lambda: nvfp4_prepare.PlpPreparePackedValueTiles(),
                 (
                     view(v[b]),
                     words(packed_kv.view(batch, -1)[b]),
@@ -1210,15 +728,6 @@ def plp_prepare(
                     view(v_scale[b]),
                     k_size,
                     cute_typing.Int32(b * heads_k * (keys_padded // TILE)),
-                    side_stream,
-                )
-                if packed
-                else (
-                    view(v[b]),
-                    words(v4[b]),
-                    *bias,
-                    view(v_scale[b]),
-                    k_size,
                     side_stream,
                 ),
             ),
@@ -1256,31 +765,17 @@ def plp_prepare(
         )
         if kernels is None:
             logger.info(f"Compiling the CuTe DSL PLP prepare kernels for {key} ...")
-            kernels = {
-                name: cute.compile(make(), *args)
-                for name, make, args in launches
-                if make is not None
-            }
+            kernels = {name: cute.compile(make(), *args) for name, make, args in launches}
             _PREPARE_CACHE[key] = kernels
         if b > 0:
             # This batch's statistics overwrite buffers the previous batch's keys read.
             main_stream.wait_stream(side)
         for name, make, args in launches:
-            if make is None:
-                continue
-            if name == ("partition_counts" if packed else "keys"):
+            if name == "partition_counts":
                 # Fork after the centers, the last launch both branches depend on. The
                 # second stream's kernels go first: the queries' grid would take every SM.
                 side.wait_stream(main_stream)
             kernels[name](*args)
-        if not packed:
-            # Distance of each key's projection from its KV head's strongest one, in the
-            # units of the scores (the order in which `plp_repack` groups the keys).
-            strongest = bias_ends[: heads_k * key_ctas * 2].view(heads_k, key_ctas, 2)[:, 0, 0]
-            raw = bias_ends[
-                heads_k * key_ctas * 2 : heads_k * key_ctas * 2 + heads_k * num_keys
-            ].view(heads_k, num_keys)
-            key_gaps.append(((strongest[:, None] - raw) * HEAD_DIM**-0.5).transpose(0, 1))
     unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
     prepared = PlpInputs(
         q=q,
@@ -1299,19 +794,17 @@ def plp_prepare(
         k_bias16=unused_rows,
         v_scale=v_scale,
         scale=HEAD_DIM**-0.5,
-        key_gap=torch.stack(key_gaps) if key_gaps else None,
     )
-    if packed:
-        # The query tail is packed on the stream of the queries.
-        packed_q4, packed_qsf = _pack_query_tail(q4, q_sf, heads_k, main_stream)
-        prepared = replace(
-            prepared,
-            packed_kv=packed_kv,
-            kv_bound=kv_bound,
-            packed_q4=packed_q4,
-            packed_qsf=packed_qsf,
-            wide_qk=wide_qk,
-        )
+    # The query tail is packed on the stream of the queries.
+    packed_q4, packed_qsf = _pack_query_tail(q4, q_sf, heads_k, main_stream)
+    prepared = replace(
+        prepared,
+        packed_kv=packed_kv,
+        kv_bound=kv_bound,
+        packed_q4=packed_q4,
+        packed_qsf=packed_qsf,
+        wide_qk=wide_qk,
+    )
     main_stream.wait_stream(side)
     return prepared
 

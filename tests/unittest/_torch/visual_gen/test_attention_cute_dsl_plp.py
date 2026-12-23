@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """PLP attention on NVFP4 queries and keys: the CuTe DSL kernels against FP32 attention on the
-same BF16 operands, and on operands from the GPU preparation and from its Torch reference."""
+same BF16 operands, and on operands from the GPU preparation."""
 
 import math
 
@@ -25,8 +25,6 @@ from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.nvfp4 import 
     cute_dsl_fmha_plp_fwd,
     cute_dsl_fmha_plp_nvfp4_fwd,
     plp_prepare,
-    plp_produce,
-    plp_repack,
 )
 
 
@@ -157,10 +155,10 @@ def test_refuses_a_batch_of_rows_not_a_multiple_of_four(shape) -> None:
 
 
 def _launch_twice(kind, shape, seed):
-    """The FP32 outputs of two launches of the kernel on the operands of the Torch producer."""
+    """The FP32 outputs of two launches of the kernel on the operands of the GPU preparation."""
     torch.backends.cuda.matmul.allow_tf32 = False
     q, k, v = _inputs(kind, *shape, seed)
-    inputs = plp_repack(plp_produce(q, k, v))
+    inputs = plp_prepare(q, k, v)
     outputs = []
     for _ in range(2):
         out = torch.full(q.shape, torch.nan, dtype=torch.float32, device=q.device)
@@ -170,7 +168,7 @@ def _launch_twice(kind, shape, seed):
     return outputs
 
 
-@pytest.mark.parametrize("shape", KERNEL_SHAPES, ids=lambda s: "x".join(map(str, s)))
+@pytest.mark.parametrize("shape", ACCURACY_SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_output_is_finite_and_repeatable_shapes(shape) -> None:
     """Every output value is finite, and a second launch gives the same bits."""
     _require_blackwell()
@@ -213,35 +211,13 @@ def test_kernel_preserves_probability_after_an_early_score_peak(keys) -> None:
 @pytest.mark.parametrize(
     "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
 )
-def test_kernel_on_prepared_inputs(shape) -> None:
-    """The GPU preparation gives the operands of the Torch producer repacked: the outputs of
-    the kernel on the two differ in few values, and by little."""
-    _require_blackwell()
-    q, k, v = _inputs("gaussian", *shape, seed=10)
-    got = plp_prepare(q, k, v)
-    want = plp_repack(plp_produce(q, k, v))
-    torch.cuda.synchronize()
-    outputs = []
-    for inputs in (got, want):
-        out = torch.empty_like(q)
-        cute_dsl_fmha_plp_fwd(inputs, out)
-        torch.cuda.synchronize()
-        outputs.append(out.float())
-    assert torch.isfinite(outputs[0]).all()
-    assert _differing(outputs[0], outputs[1]) < 2e-2
-    assert (outputs[0] - outputs[1]).abs().max().item() <= 0.05 * outputs[1].abs().max().item()
-
-
-@pytest.mark.parametrize(
-    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (3, 257, 129, 6, 2)]
-)
 def test_bf16_output_is_rounded_fp32_output(shape) -> None:
     """The BF16 output goes through a shared-memory stage of the output rows; every row,
     including those of a partial last query tile, is the FP32 output rounded to BF16, and no
     row past the last query is written."""
     _require_blackwell()
     q, k, v = _inputs("gaussian", *shape, seed=11)
-    inputs = plp_repack(plp_produce(q, k, v))
+    inputs = plp_prepare(q, k, v)
     wide = torch.empty(q.shape, dtype=torch.float32, device=q.device)
     cute_dsl_fmha_plp_fwd(inputs, wide)
     batch, queries = q.shape[:2]
@@ -253,14 +229,6 @@ def test_bf16_output_is_rounded_fp32_output(shape) -> None:
     torch.cuda.synchronize()
     assert torch.equal(narrow, wide.bfloat16())
     assert (buffer[:, queries:] == 7.0).all()
-
-
-def test_kernel_needs_repacked_inputs() -> None:
-    _require_blackwell()
-    q, k, v = _inputs("gaussian", 1, 130, 70, 2, 1, seed=2)
-    out = torch.empty_like(q)
-    with pytest.raises(ValueError):
-        cute_dsl_fmha_plp_fwd(plp_produce(q, k, v), out)
 
 
 _E2M1_VALUES = (
@@ -296,37 +264,6 @@ def _differing(a: torch.Tensor, b: torch.Tensor) -> float:
 @pytest.mark.parametrize(
     "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
 )
-@pytest.mark.parametrize("kind", ["gaussian", "dynamic_range"])
-def test_prepare_kernels_match_the_torch_producer(shape, kind) -> None:
-    """The kernels differ from the Torch producer only through the order in which the
-    statistics are summed, which moves a few values across a rounding boundary; the pair
-    transforms differ in their last bits, and so does the value scale, through the exponential
-    of the key bias. With the "dynamic_range" inputs the queries are centered less to bound the
-    span of the key bias."""
-    _require_blackwell()
-    batch, queries, keys, heads_q, heads_k = shape
-    q, k, v = _inputs(kind, batch, queries, keys, heads_q, heads_k, seed=5)
-    want = plp_produce(q, k, v)
-    got = plp_prepare(q, k, v, packed=False)
-    torch.cuda.synchronize()
-    assert got.v4.shape == want.v4.shape
-    assert _differing(_code_values(got.q4), _code_values(want.q4)) < 1e-3
-    assert _differing(got.q_sf, want.q_sf) < 1e-3
-    if keys > 1:
-        # A single key is its own mean: what is left of it is rounding noise in both.
-        assert _differing(_code_values(got.k4), _code_values(want.k4)) < 1e-3
-        assert _differing(got.k_sf, want.k_sf) < 1e-3
-    assert _differing(got.v4, want.v4) < 1e-3
-    assert _differing(got.q_mult, want.q_mult) < 1e-2
-    assert (got.q_mult - want.q_mult).abs().max().item() <= 0.02 * want.q_mult.abs().max().item()
-    # The centers come from rotated statistics with about 16 bits per rotation coefficient,
-    # and the value scale goes through the exponential of the key bias they set.
-    torch.testing.assert_close(got.v_scale, want.v_scale, rtol=1e-4, atol=0.0)
-
-
-@pytest.mark.parametrize(
-    "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
-)
 @pytest.mark.parametrize("kind", ["gaussian", "peaked", "offset"])
 def test_prepared_inputs_give_finite_output(shape, kind) -> None:
     """The output of the kernel on the operands of the GPU preparation is finite."""
@@ -342,35 +279,10 @@ def test_prepared_inputs_give_finite_output(shape, kind) -> None:
 def test_prepare_kernels_are_repeatable() -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 1100, 200, 64, 8, seed=6)
-    first, second = (plp_prepare(q, k, v, packed=False) for _ in range(2))
-    torch.cuda.synchronize()
-    for name in ("q4", "q_sf", "k4", "k_sf", "v4", "q_mult", "v_scale"):
-        assert torch.equal(getattr(first, name), getattr(second, name)), name
-
-
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (1, 1100, 200, 64, 8),
-        (2, 300, 520, 4, 2),
-        (1, 70, 1, 2, 1),
-        (1, 257, 129, 6, 2),
-        (1, 384, 2048, 8, 8),
-    ],
-)
-@pytest.mark.parametrize("kind", ["gaussian", "dynamic_range"])
-def test_prepare_writes_the_slots(shape, kind) -> None:
-    """The preparation writes K and V straight into the slots of the kernel: the bytes that
-    repacking the operands it writes with `packed=False` gives."""
-    _require_blackwell()
-    q, k, v = _inputs(kind, *shape, seed=13)
-    want = plp_repack(plp_prepare(q, k, v, packed=False))
-    got = plp_prepare(q, k, v)
+    first, second = (plp_prepare(q, k, v) for _ in range(2))
     torch.cuda.synchronize()
     for name in ("q4", "q_sf", "q_mult", "v_scale", "packed_kv", "kv_bound"):
-        assert torch.equal(getattr(got, name), getattr(want, name)), name
-    for name in ("k4", "k_sf", "v4"):
-        assert getattr(got, name).numel() == 1, name
+        assert torch.equal(getattr(first, name), getattr(second, name)), name
 
 
 @pytest.mark.parametrize(
@@ -415,9 +327,8 @@ def test_prepare_packs_queries_on_tensor_cores(shape, monkeypatch) -> None:
     [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)],
     ids=lambda s: "x".join(map(str, s)),
 )
-@pytest.mark.parametrize("producer", ["prepare", "pack"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_wide_score_product_gives_identical_output(shape, producer, dtype, monkeypatch) -> None:
+def test_wide_score_product_gives_identical_output(shape, dtype, monkeypatch) -> None:
     """On sm_103 large problems run the kernel with the 96-channel score product on K codes
     stored as 128-byte swizzled rows: the same output, bit for bit."""
     _require_blackwell()
@@ -428,10 +339,7 @@ def test_wide_score_product_gives_identical_output(shape, producer, dtype, monke
     q, k, v = _inputs("gaussian", *shape, seed=14)
 
     def run():
-        if producer == "prepare":
-            inputs = plp_prepare(q, k, v)
-        else:
-            inputs = plp_repack(plp_produce(q, k, v))
+        inputs = plp_prepare(q, k, v)
         out = torch.full(q.shape, torch.nan, dtype=dtype, device=q.device)
         cute_dsl_fmha_plp_fwd(inputs, out)
         torch.cuda.synchronize()
