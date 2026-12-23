@@ -4383,10 +4383,14 @@ struct RemotePrefetchRead
     bool retire(CacheLevel src, PoolGroupIndex pg, Slot& slot)
     {
         if (src != level || pg != group)
+        {
             return false;
+        }
         auto const it = sources.find(slot.slotId());
         if (it == sources.end())
+        {
             return false;
+        }
         it->second = std::move(slot);
         displaced = true;
         return true;
@@ -4398,7 +4402,9 @@ void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLeve
 {
     // Leave staging space for demand restores. A busy staging ring is a miss.
     if (mRemotePrefetch || !mPageStagingManager)
+    {
         return;
+    }
     auto read = std::make_shared<RemotePrefetchRead>();
     read->level = level;
     read->domain = domain;
@@ -4417,13 +4423,19 @@ void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLeve
     size_t const bytes = slotSize(level, read->group).at(PoolIndex{0});
     size_t const limit = mPageStagingManager->totalSize() / kPageStagingDepth / bytes;
     if (!limit)
+    {
         return;
+    }
     if (!progress.completion)
+    {
         progress.completion.emplace();
+    }
     read->staging = mPageStagingManager->tryAcquire(
         bytes, std::min(limit, pages.size()) * bytes, bytes, 16, progress.completion->handle());
     if (!read->staging)
+    {
         return;
+    }
 
     read->pageBytes = bytes;
     size_t const count = read->staging->size() / bytes;
@@ -4470,23 +4482,31 @@ void StorageManager::finishRemotePrefetch(BackgroundPrefetch& progress, bool pub
         for (auto& entry : read->sources)
         {
             if (entry.second.hasValidSlot())
+            {
                 poolGroup(read->level, read->group).release(std::move(entry.second));
+            }
         }
         return;
     }
     if (!publish || read->client->failed())
+    {
         return;
+    }
     // Demand allocations always win. Claim GPU slots only once the data
     // is ready and every page is still at the original source.
     auto const domain = resolveLocalityDomain(kHotLevel, read->domain);
     auto const pg = getPoolGroupIndex(kHotLevel, read->pages.front()->lifeCycle);
     if (poolGroup(kHotLevel, pg).numFreeSlots(domain) < slotCountValueFromSize(read->pages.size()))
+    {
         return;
+    }
     for (auto const& page : read->pages)
     {
         if (page->cacheLevel != read->level || read->sources.count(page->slotId()) == 0
             || page->status() == PageStatus::LOCKED)
+        {
             return;
+        }
     }
     // Exclude only during publication. While waiting for RDMA, demand
     // requests remain free to claim the pages and invalidate this batch.
@@ -4496,7 +4516,9 @@ void StorageManager::finishRemotePrefetch(BackgroundPrefetch& progress, bool pub
         [&]()
         {
             for (auto const& page : scheduled)
+            {
                 scheduleForEviction(*page);
+            }
         });
     for (auto const& page : read->pages)
     {
@@ -4506,9 +4528,12 @@ void StorageManager::finishRemotePrefetch(BackgroundPrefetch& progress, bool pub
             scheduled.push_back(page);
         }
         else if (isEvictable(*page, kHotLevel))
+        {
             scheduled.push_back(page);
+        }
     }
-    _batchedMigrate(kHotLevel, read->level, read->pages, true, {}, false, read->domain, read->staging.get());
+    _batchedMigrate(kHotLevel, read->level, read->pages, /*updateSrc=*/true, /*migrationRecorder=*/{},
+        /*defrag=*/false, read->domain, read->staging.get());
     progress.completion->waitEvent(read->pages.front()->readyEvent);
     progress.submittedPages += read->pages.size();
 }

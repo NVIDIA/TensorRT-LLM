@@ -327,7 +327,7 @@ public:
     KVCacheStatsDelta commitPendingStats();
     void discardPendingStats();
 
-    // End all request-ID bookkeeping before this handle leaves the executor.
+    //! End all request-ID bookkeeping before this handle leaves the executor.
     void detachRequestStats();
 
     //! Record the prompt tokens [tokenBegin, tokenEnd) as loaded by a KV connector from an external
@@ -338,7 +338,7 @@ public:
     //! before an asynchronous transfer completes.
     void recordConnectorReuse(int tokenBegin, int tokenEnd);
 
-    // Only the background helper forbids eviction and tracks migration completion.
+    //! Only the background helper forbids eviction and tracks migration completion.
     bool prefetch(CacheLevel target, BackgroundPrefetch* background = nullptr);
 
     // ---- Capacity / history ------------------------------------------------
@@ -552,7 +552,7 @@ public:
     // Return the existing key at a complete committed block boundary.
     std::optional<BlockKey> committedPrefixKey(int numTokens) const;
 
-    // Include the last partial block when comparing completed conversation turns.
+    //! Include the last partial block when comparing completed conversation turns.
     BlockKey retainedPrefixKey(int numTokens) const;
 
     ReuseScope const& reuseScope() const noexcept
@@ -977,7 +977,7 @@ private:
     int mNumReusableTokensBeforePruning;
     int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
-    std::optional<bool> mStatsExcludedAtDetach;
+    std::optional<bool> mStatsExcludedAtDetach; //!< Frozen before the executor can reuse the request ID.
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
     //! CUDA stream on which mFinishEvent was recorded; nullopt when no finish event is active.

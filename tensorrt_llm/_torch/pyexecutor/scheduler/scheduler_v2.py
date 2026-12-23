@@ -428,6 +428,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 TLLM_V2_CTX_DEMOTE_MAX_ITERS; 0 sets no limit.
             exact_context_demotion: Check a demotion estimate once against the
                 prefix cache. Acts only when context_demote_uncached_tokens > 0.
+            gen_handoff_seat: Reserve one receive-only slot on generation workers.
+            gen_init_pause_after_release: Skip one generation admission pass after a release.
+            context_prefetch_hold: Select waiting prompts likely to run on the next pass.
+            context_demote_no_walk: Estimate short continuations from prior conversation prompts.
             enable_context_only_preemption: With recompute pause off and no
                 pipeline parallelism, let a context-only request be a
                 preemption victim. TLLM_V2_CTX_ONLY_PREEMPTION overrides it.

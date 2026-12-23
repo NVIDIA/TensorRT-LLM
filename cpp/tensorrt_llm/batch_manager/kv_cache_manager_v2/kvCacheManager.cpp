@@ -1026,7 +1026,9 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
                 mStorage->finishRemotePrefetch(*background, false);
             }
             if (cache)
+            {
                 cache->close();
+            }
         });
     bool success;
     uint64_t version;
@@ -1035,7 +1037,9 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
         TLLM_CHECK_WITH_INFO(
             !mShutDown && mMemoryState == MemoryState::kActive, "Cache memory is not ready for prefetch");
         if (target < kHotLevel || target >= mStorage->numCacheLevels())
+        {
             throw std::out_of_range("Prefetch target is outside the configured cache tiers");
+        }
         _unlinkPagesOfFailedRemoteLevels();
         auto reuseMatch = matchReuse(reuseScope, inputTokens, knownNoDigest);
         if (background && reuseMatch.numTokens == 0)

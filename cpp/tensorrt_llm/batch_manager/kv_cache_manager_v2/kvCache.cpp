@@ -3458,7 +3458,9 @@ BlockKey KvCache::retainedPrefixKey(int numTokens) const
     KVCM2_REJECT_IF_POISONED();
     auto const apiLock = mManager->lockShared();
     if (mStatus == Status::CLOSED || numTokens <= 0 || numTokens > numCommittedTokens())
+    {
         throw LogicError("Expected a nonempty prefix of an open committed cache");
+    }
 
     // The last complete block already covers every preceding token. Rebuild
     // from the committed sequence if the cache no longer holds that node.

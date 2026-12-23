@@ -53,16 +53,14 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 
 struct RemotePrefetchRead;
 
-// A background prefetch uses free slots only. Each submitted migration
-// adds its existing ready event to this stream before the API lock drops.
+//! Progress of a background prefetch using free slots only.
 struct BackgroundPrefetch
 {
-    std::optional<CachedCudaStream> completion;
-    size_t submittedPages = 0;
-    // A caller can retain progress past poisoned manager teardown. Only
-    // storage owns the staging lease and page references between operations.
+    std::optional<CachedCudaStream> completion; //!< Joins migration events before the API lock drops.
+    size_t submittedPages = 0;                  //!< Pages submitted across all source levels.
+    //! Only storage may retain the staging lease and pages between operations.
     std::weak_ptr<RemotePrefetchRead> read;
-    std::function<bool()> cancelled;
+    std::function<bool()> cancelled; //!< Checked outside the API lock before publication.
 };
 
 // Forward declarations.
@@ -764,14 +762,16 @@ private:
     static void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
         CUstream stream, std::unique_ptr<StagingBuffer>& staging, std::list<UnquiescedRemoteTransfer>& quarantine);
 
-    // Only the read runs without the API lock. The staging allocator, page
-    // references and any slots displaced by demand restores stay serialized.
+    //! Reserve staging and retain the source pages under the API lock.
     void stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level, std::vector<SharedPtr<Page>> const& pages,
         std::optional<LocalityDomainId> domain);
+    //! Read into the reserved staging buffer without holding the API lock.
     static void readRemotePrefetch(BackgroundPrefetch& progress);
+    //! Revalidate the source and publish or discard the read under the API lock.
     void finishRemotePrefetch(BackgroundPrefetch& progress, bool publish);
+    //! Transfer any outstanding RDMA leases to quarantine before releasing the read.
     void retireRemotePrefetch() noexcept;
-    std::shared_ptr<RemotePrefetchRead> mRemotePrefetch;
+    std::shared_ptr<RemotePrefetchRead> mRemotePrefetch; //!< Owns the active read through teardown.
     //! Reaps completed async remote staging leases and transfers timed-out unquiesced entries to
     //! mUnquiescedRemoteTransfers. Must be called on the serialized StorageManager thread.
     void reapCompletedAsyncRemoteStaging() noexcept;
