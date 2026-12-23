@@ -115,6 +115,7 @@ class BudgetTracker:
         # Requests admitted with a 0-token charge because the KV connector will
         # park them for an asynchronous load; they still count in num_requests.
         self.num_uncharged_parks = 0
+        self.gen_init_blocked = False
 
         # PEFT accounting
         self._peft_cache_manager = peft_cache_manager
@@ -2433,7 +2434,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         first_attempt = False
         if track_decode_stalls:
             first_attempt = self._record_decode_attempt(
-                requests_list, stalled_gen, kv_blocked=bool(blocked), made_progress=made_progress
+                requests_list,
+                stalled_gen,
+                kv_blocked=bool(blocked) or budget.gen_init_blocked,
+                made_progress=made_progress,
             )
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
@@ -3525,7 +3529,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         return ScheduleAction.SCHEDULED, req_tokens
 
     def _try_schedule_disagg_gen_init(
-        self, req: LlmRequest, budget: BudgetTracker
+        self, req: LlmRequest, budget: BudgetTracker | None
     ) -> tuple[ScheduleAction, int]:
         """Try to schedule a disagg generation init request.
 
@@ -3558,6 +3562,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._lost_kv_error = error
             return self._on_lost_kv_cache(req, set(), []), 0
         if not prepared:
+            # Waiting transfers can fill admission while a paused decode could run on its
+            # current page. Keep trying other transfers and leave decode retry IDs alone.
+            if budget is not None:
+                budget.gen_init_blocked = True
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                 disagg_diagnostics.emit_kv_admission_result(
                     req, self.kv_cache_manager, admitted=False

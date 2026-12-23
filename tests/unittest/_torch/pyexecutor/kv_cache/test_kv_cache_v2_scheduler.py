@@ -4962,6 +4962,49 @@ class TestGenHandoffSeat:
         assert ids(out.generation_requests) == [0] and not out.kv_blocked_ids
         assert sched._stalled_schedules == 0
 
+    def test_paused_decode_retries_when_all_receives_lack_capacity(self) -> None:
+        from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
+            GenPreemption,
+            GenPreemptionConfig,
+        )
+
+        # Two receives fill admission. Only the paused decode can use the forward slot.
+        mgr = make_kv_cache_manager(
+            can_evict=True,
+            has_cache_tier_below_gpu=True,
+            prepare_disagg_gen_init_fn=lambda req: False,
+        )
+        sched = make_scheduler(
+            mgr, max_batch_size=2, gen_handoff_seat=True, enable_recompute_pause=False
+        )
+        sched._DEADLOCK_STALL_ITERS = 1
+        holder = make_gen_request(0)
+        holder.state = LlmRequestState.GENERATION_IN_PROGRESS
+        holder.py_decoding_iter = 10
+        holder.is_generation_only_request = True
+        holder.prompt_len = 10
+        holder.get_num_tokens.return_value = 20
+        mgr.kv_cache_map[0].is_active = True
+        requests = [holder, make_disagg_request(1), make_disagg_request(2)]
+        for req in requests[1:]:
+            req.state = LlmRequestState.DISAGG_GENERATION_INIT
+            req.get_num_tokens.return_value = req.prompt_len
+        policy = GenPreemption(GenPreemptionConfig(tpot_budget=0.1), 2, forward_capacity=1)
+        policy.observe(requests, 0.0)
+        policy._pause(holder)
+        assert policy.step(requests, 0.01, 2, 3, None) == 2
+        sched.set_gen_paused_ids(policy.paused_ids)
+        out = sched.schedule_request(requests, set())
+        assert mgr.prepare_disagg_gen_init.call_count == 2
+        assert not out.failed_requests and not out.kv_blocked_ids
+        assert sched.retry_paused_decode
+
+        policy.step(requests, 0.02, 2, 3, None, retry_paused=sched.retry_paused_decode)
+        sched.set_gen_paused_ids(policy.paused_ids, policy.resumed_ids)
+        out = sched.schedule_request(requests, set())
+        assert out.generation_requests == [holder] and not out.failed_requests
+        assert not sched.retry_paused_decode
+
     @pytest.mark.parametrize(
         "tiered, fits, pending_init, pauses, handoff",
         [
