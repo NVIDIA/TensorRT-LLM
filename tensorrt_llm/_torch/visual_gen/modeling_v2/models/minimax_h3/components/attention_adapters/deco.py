@@ -76,7 +76,7 @@ class H3DeCoAttention(H3AdapterBase):
         seq_len: int | None = None,
         seq_len_kv: int | None = None,
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | Modality | None = None,
+        token_tags: torch.Tensor | Modality,
     ) -> torch.Tensor:
         del batch_size, seq_len, seq_len_kv
         from .....catalog.attention.deco_attention import deco_attention
@@ -122,7 +122,7 @@ class H3DeCoUnquantizedAttention(H3AdapterBase):
         seq_len: int | None = None,
         seq_len_kv: int | None = None,
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | None = None,
+        token_tags: torch.Tensor | Modality | None = None,
     ) -> torch.Tensor:
         del batch_size, seq_len, seq_len_kv, token_tags
         if key_padding_mask is None and q.is_cuda and self._cute_fmha_supported:

@@ -388,12 +388,14 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         self.norm1 = RMSNorm(
             hidden_size=hidden_size, eps=norm_eps, dtype=model_config.torch_dtype, has_weights=True
         )
+        dense_config = _dense_attention_model_config(model_config)
+        self._takes_token_tags = takes_token_tags(dense_config.attention)
         self.attn = MiniMaxH3Attention(
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
             attention_head_dim=attention_head_dim,
             qk_norm_eps=qk_norm_eps,
-            model_config=_dense_attention_model_config(model_config),
+            model_config=dense_config,
             layer_idx=layer_idx,
             module_name=f"token_refiner.refiner_blocks.{layer_idx}.attn",
             attention_runtime=attention_runtime,
@@ -423,7 +425,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             _norm_2d(self.norm1, hidden_states),
             key_padding_mask=key_padding_mask,
             valid_seq_len=valid_seq_len,
-            token_tags=Modality.TEXT,
+            token_tags=Modality.TEXT if self._takes_token_tags else None,
             step_context=step_context,
         )
         residual = hidden_states

@@ -722,7 +722,6 @@ def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypa
             "timestep": torch.tensor([0.5]),
             "discard_padded_queries": True,
             "step_context": step_ctx,
-            "token_tags": tags,
         },
     ) == {"key_padding_mask": mask}
     assert filter_adapter_inputs(
@@ -740,6 +739,7 @@ def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypa
         (dense, {"routes": routes}),
         (dense, {"valid_seq_len": 4}),
         (vanilla, {"routes": routes}),
+        (vanilla, {"token_tags": tags}),
         (vanilla, {"encoder_k": q}),
         (block_sparse, {"key_padding_mask": mask}),
     ):
@@ -1026,6 +1026,8 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
     v = torch.randn((1, DECO_MIN_SEQ_LEN, 2, 128), device=device, generator=gen).bfloat16()
     ref = deco_attention.reference(q, k, v, recipe=recipe)
 
+    from tensorrt_llm._torch.visual_gen.utils import Modality
+
     # Excluded step runs BF16 attention (CuTe FMHA on SM100/SM103, SDPA on SM120).
     with patch.object(kernels, "prepare", wraps=kernels.prepare) as prepare_ignored:
         ignored_out = layer.forward(
@@ -1034,6 +1036,7 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
             v,
             batch_size=1,
             seq_len=DECO_MIN_SEQ_LEN,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(0, 2), attention_quant_ignored=True),
         )
     assert prepare_ignored.call_count == 0
@@ -1048,6 +1051,7 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
             v,
             batch_size=1,
             seq_len=DECO_MIN_SEQ_LEN,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(1, 2), attention_quant_ignored=False),
         )
     assert prepare_active.call_count == 1
@@ -1091,6 +1095,8 @@ def test_h3_deco_padded_ignore_steps_cuda(
     v[:, valid:] = float("nan")
     ref = deco_attention.reference(q, k, v, recipe=recipe, key_padding_mask=mask)
 
+    from tensorrt_llm._torch.visual_gen.utils import Modality
+
     with (
         patch.object(layer.unquantized, "forward", wraps=layer.unquantized.forward) as unquant_spy,
         patch.object(layer.quantized, "forward", wraps=layer.quantized.forward) as quant_spy,
@@ -1102,6 +1108,7 @@ def test_h3_deco_padded_ignore_steps_cuda(
             batch_size=1,
             seq_len=seq_len,
             key_padding_mask=mask,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(0, 2), attention_quant_ignored=True),
         )
         assert (unquant_spy.call_count, quant_spy.call_count) == (1, 0)
@@ -1118,6 +1125,7 @@ def test_h3_deco_padded_ignore_steps_cuda(
             batch_size=1,
             seq_len=seq_len,
             key_padding_mask=mask,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(1, 2), attention_quant_ignored=False),
         )
         assert (unquant_spy.call_count, quant_spy.call_count) == (1, 1)
