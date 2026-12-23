@@ -124,7 +124,13 @@ class WanImageToVideoPipeline(BasePipeline):
 
         super().__init__(pipeline_config)
 
-    def _compute_wan_timestep_embedding(self, module, timestep=None, **kwargs):
+    def _compute_wan_timestep_embedding(
+        self,
+        module: WanTransformer3DModel,
+        timestep: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
         """Compute timestep embedding for Wan I2V transformer.
 
         Returns timestep_proj when use_ret_steps=True (matches ret_steps coefficient
@@ -141,7 +147,7 @@ class WanImageToVideoPipeline(BasePipeline):
         if t_freq.dtype != te_dtype and te_dtype != torch.int8:
             t_freq = t_freq.to(te_dtype)
 
-        t_emb = ce.time_embedder(t_freq)
+        t_emb = ce.time_embedder(t_freq).type_as(encoder_hidden_states)
 
         teacache = self.pipeline_config.teacache
         if teacache is not None and teacache.use_ret_steps:
@@ -604,10 +610,9 @@ class WanImageToVideoPipeline(BasePipeline):
             Both Wan 2.1 and Wan 2.2 14B use concatenation approach: [latents, condition].
             Difference: Wan 2.1 passes image_embeds, Wan 2.2 passes None.
             """
+            current_t = timestep if timestep.dim() == 0 else timestep[0]
             # Select model based on timestep (if two-stage denoising is enabled)
             if boundary_timestep is not None and self.transformer_2 is not None:
-                # Extract scalar timestep for comparison
-                current_t = timestep if timestep.dim() == 0 else timestep[0]
                 if current_t >= boundary_timestep:
                     current_model = self.transformer
                     model_name = "transformer"
@@ -633,7 +638,7 @@ class WanImageToVideoPipeline(BasePipeline):
                 condition_to_use = condition_data
 
             latent_model_input = torch.cat([latents_input, condition_to_use], dim=1).to(self.dtype)
-            timestep_input = timestep.expand(latents_input.shape[0])
+            timestep_input = current_t.reshape(1)
 
             # Forward pass with I2V conditioning
             # Wan 2.1: image_embeds is not None (CLIP embeddings)
