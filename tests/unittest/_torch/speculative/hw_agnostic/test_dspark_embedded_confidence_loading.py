@@ -51,6 +51,7 @@ def _wrapper(
     )
     model.post_load_weights = Mock()
     model.nvfp4_experts = False
+    model.native_k32 = False
     wrapper.dspark_model = model
     wrapper.config = model.config
     wrapper.num_stages = 1

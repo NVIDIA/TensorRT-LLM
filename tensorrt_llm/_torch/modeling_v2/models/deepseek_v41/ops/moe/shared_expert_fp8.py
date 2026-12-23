@@ -1,13 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4.1's shared expert on FP8 block-scale GEMMs, as stock runs it (`FP8BlockScalesLinearMethod`).
-
-The checkpoint stores the shared expert as E4M3 with 32x32 UE8M0 scales; stock requantizes each weight to 128x128 block
-scales at load (`_requantize_block128`, copied here as `requantize_block128`: power-of-two tile scales, so E4M3 values
-in the normal range are kept exactly) and runs `x -> fp8 1x128 -> GEMM(gate | up) -> clamped SwiGLU -> fp8 1x128 ->
-GEMM(down)` on its SM100 DeepGEMM path (`shared_expert_fp8_deep_gemm`), instead of bf16 GEMMs over a dequantized copy.
-Few-row inputs take stock's small-M GEMMs there, as its `FP8BlockScalesLinearMethod` and `GatedMLP` pick them.
-"""
+"""FP8 shared experts with 1x128 activation scales and either K32 or block-128 weight scales."""
 
 from __future__ import annotations
 
@@ -17,12 +10,79 @@ from typing import Tuple
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 from ..activation.clamped_swiglu import clamped_swiglu
 
 _BLOCK = 128
 _E4M3_MAX = 448.0
+
+
+def _unpack_rows(data: torch.Tensor, scales: torch.Tensor, width: int) -> torch.Tensor:
+    codes = scales.flatten().view(torch.uint8).view(data.shape[0], -1)[:, : data.shape[1] // width]
+    return data.float() * torch.exp2(codes.float() - 127).repeat_interleave(width, 1)
+
+
+class SharedExpertK32(OpWrapper):
+    """Run the shared expert with packed K32 weights and BF16 or prequantized FP8 1x128 input."""
+
+    ARCHS = frozenset({Arch.SM_107})
+    CELLS = (
+        Cell(why="Decode with the replicated expert", spec=dict(m=255, inter=2304, fp8=False)),
+        Cell(why="Prompt with the replicated expert", spec=dict(m=1024, inter=2304, fp8=True)),
+        Cell(why="Prompt with a TP shard", spec=dict(m=1024, inter=1152, fp8=True)),
+        Cell(why="TP step above the BF16 piece limit", spec=dict(m=65, inter=1152, fp8=False)),
+    )
+    note = "Allow 6% relative RMS error for two 1x128 FP8 activation roundings, as for the block-128 path."
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        w13: torch.Tensor,
+        sf13: torch.Tensor,
+        w2: torch.Tensor,
+        sf2: torch.Tensor,
+        limit: float,
+        x_sf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if x_sf is None:
+            x, x_sf = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x.contiguous(), False)
+        gu = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
+            x, x_sf, w13, sf13, disable_ue8m0_cast=True, weight_k=32
+        )
+        h, h_sf = torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(
+            gu, limit if limit > 0 else None, False
+        )
+        return torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
+            h, h_sf, w2, sf2, disable_ue8m0_cast=True, weight_k=32
+        )
+
+    def reference(self, x, w13, sf13, w2, sf2, limit: float, x_sf=None) -> torch.Tensor:
+        a = x.float() if x_sf is None else _unpack_rows(x, x_sf, 128)
+        with true_fp32_matmul():
+            gate, up = (a @ _unpack_rows(w13, sf13, 32).t()).chunk(2, dim=1)
+            h = clamped_swiglu.reference(gate, up, limit).float()
+            return (h @ _unpack_rows(w2, sf2, 32).t()).to(torch.bfloat16)
+
+    def is_valid(self, x, w13, sf13, w2, sf2, limit: float, x_sf=None) -> None:
+        m, hidden = x.shape
+        inter = w2.shape[1]
+        assert m > 0 and hidden % 128 == 0 and inter % 128 == 0 and limit >= 0
+        assert w13.shape == (2 * inter, hidden) and w2.shape == (hidden, inter)
+        for w, sf in ((w13, sf13), (w2, sf2)):
+            n, k = w.shape
+            assert w.dtype == torch.float8_e4m3fn and w.is_contiguous()
+            assert sf.dtype == torch.int32 and sf.shape == (n, k // 128)
+            assert sf.stride() == (1, n) and w.device == sf.device == x.device
+        if x_sf is None:
+            assert x.dtype == torch.bfloat16
+        else:
+            assert x.dtype == torch.float8_e4m3fn and x.is_contiguous()
+            assert x_sf.dtype == torch.int32 and x_sf.shape == (m, -(-hidden // 512))
+            assert x_sf.device == x.device and x_sf.stride() == (1, -(-m // 4) * 4)
+
+
+shared_expert_k32 = SharedExpertK32()
 
 
 def _pow2_tile_scale(amax: torch.Tensor) -> torch.Tensor:

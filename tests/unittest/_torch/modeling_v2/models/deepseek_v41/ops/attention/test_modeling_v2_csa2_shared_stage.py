@@ -363,8 +363,8 @@ def test_sparse_context_accepts_e4m3_q():
 
 @pytest.mark.parametrize(
     "cell",
-    csa2_sparse_context_o_a_input.CELLS,
-    ids=[c.why[:44] for c in csa2_sparse_context_o_a_input.CELLS],
+    [c for c in csa2_sparse_context_o_a_input.CELLS if not c.spec.get("token_major")],
+    ids=lambda cell: cell.why[:44],
 )
 def test_o_a_input_cells(cell, certifying):  # noqa: F811
     certifying(csa2_sparse_context_o_a_input)

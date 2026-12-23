@@ -5,13 +5,11 @@
 Every rank is handed the whole checkpoint dict; this file says which checkpoint tensor fills which
 parameter and what is done to it on the way in.
 
-* attention (`loaders.load_attention`): the E4M3 projections as stored, their 32x32 UE8M0 block scales expanded to
-  per-row 1x32 scales (exactly); the grouped `wo_a` requantized to 128x128 power-of-two blocks (`load_o_a`); this
-  rank's heads and groups under tensor parallelism; norms, attention sinks, compressor and indexer weights copied;
+* attention: native E4M3 projections with per-row K32 codes, except for block-128 O-A on SM103;
 * norms, HC parameters, router, embedding: copied; the head (`loaders.load_head`) sliced per TP rank;
 * engram: the table rows as stored (FP8 or MXFP4 with their scales), this rank's row range only, in pinned host
   memory (see `_Engram.load`); the projection dequantized to bf16;
-* shared expert (`shared_expert.load_shared_expert_fp8`): block-32 FP8 requantized to 128x128 FP8 tiles, as stock;
+* shared expert (`shared_expert.load_shared_expert_fp8`): native K32 on SM107, block-128 on SM103;
 * routed experts: the checkpoint's `{e}.{w1,w2,w3}.{weight,weight_scale,weight_scale_2,input_scale}` (NVFP4, group 16),
   this rank's experts, in the CuTe-DSL grouped GEMMs' layout (`cute_dsl_moe_layout`).
 
@@ -113,7 +111,9 @@ def load_experts(moe, weights: dict, prefix: str, device) -> None:
         down_w = pad_cols(down_w, inter_t // 2)
         down_s = pad_cols(down_s.view(torch.uint8), inter_t // SF_BLOCK)
 
-        f1w, f1s, f2w, f2s = cute_dsl_moe_layout(up_w, up_s, gate_w, gate_s, down_w, down_s)
+        f1w, f1s, f2w, f2s = cute_dsl_moe_layout(
+            up_w, up_s, gate_w, gate_s, down_w, down_s, kernel=moe.kernel
+        )
         moe.fc1_w[local].copy_(f1w)
         moe.fc1_s[local].copy_(f1s.view(torch.float8_e4m3fn))
         moe.fc2_w[local].copy_(f2w)
@@ -172,7 +172,6 @@ def load(core, weights: dict) -> None:
         layer.moe.gate_bias.data.copy_(weights[p + "ffn.gate.bias"])
         if layer.moe.gate_bias_vl is not None:
             layer.moe.gate_bias_vl.data.copy_(weights[p + "ffn.gate.bias_vl"])
-        # shared expert: block-32 FP8 -> 128x128 FP8 tiles (stock's requantization)
         load_shared_expert_fp8(layer.shared, weights, p + "ffn.", dev)
         load_experts(layer.moe, weights, p + "ffn.experts.", dev)
         load_attention(layer.attn, weights, p + "attn.", dev)

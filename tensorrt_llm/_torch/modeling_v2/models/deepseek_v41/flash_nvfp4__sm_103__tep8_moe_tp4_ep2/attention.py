@@ -26,7 +26,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16
     csa2_bf16_lowm_proj,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compressor import (
-    csa2_compressor_project,
     csa2_owner_slots,
     owner_slot_descriptors,
 )
@@ -57,6 +56,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_pr
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_replay_compression import (
+    csa2_replay_compress,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
     csa2_direct_decode,
 )
@@ -72,8 +74,10 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_
     csa2_swa_slots,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
 
+from ..fp8_weights import grouped_o_a_parameters
+from ..limits import replica_deterministic_select
 from ..ops.attention.csa2_logits_schedule import csa2_logits_schedule
 from ..ops.attention.csa2_q_norm import csa2_q_norm
 from ..swa_tables import swa_table_static
@@ -163,6 +167,7 @@ class StepCtx:
     # [nreq] int64: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
     # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
     hist_end: Optional[torch.Tensor] = None
+    hist_rows: Optional[Tuple[int, ...]] = None  # Host copy of hist_end for replay planning.
 
 
 def _unpublished_history(
@@ -450,6 +455,9 @@ class _Attention(nn.Module):
         # attention TP: heads and output groups split over the group; `forward` returns this rank's partial sum, which
         # the layer reduces with its own all-reduce
         self.tp, self.tp_rank = mapping.tp_size, mapping.tp_rank
+        # One of the TP16 layout's two attention replicas (`ModelingV2Core.attn_mapping`): both must pick the same keys
+        # (`limits.replica_deterministic_select`), so every top-k selection takes its deterministic build.
+        self.deterministic_select = replica_deterministic_select(mapping)
         # The engine's MQA-logits budget of the context indexer (`TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET`, the engine's
         # own variable that also sizes its logits workspace): read once here, as the engine reads it at load.
         self.logits_budget = get_indexer_mqa_logits_elem_budget()
@@ -491,11 +499,9 @@ class _Attention(nn.Module):
             buf(self.hd, self.dim // 32, dtype=torch.uint8),
         )
         self.w_qkv = None  # wq_a | wkv as one weight (and scale), built by `post_load`
-        # grouped o_a: E4M3 with 128x128 power-of-two block scales (the engine's O-A kernels' layout)
         od = self.n_heads * self.hd // self.o_groups
-        self.wo_a, self.wo_a_scale = (
-            buf(self.gl * self.o_rank, od, dtype=fp8),
-            buf(self.gl * self.o_rank // 128, od // 128, dtype=torch.float32),
+        self.wo_a, self.wo_a_scale = grouped_o_a_parameters(
+            self.gl * self.o_rank, od, native_k32=get_sm_version() == 107
         )
         self.wo_b, self.wo_b_s = (
             buf(self.dim, self.gl * self.o_rank, dtype=fp8),
@@ -544,7 +550,7 @@ class _Attention(nn.Module):
         od = self.wo_a.shape[1]
         self.o_a_w, self.o_a_sf = (
             self.wo_a.view(self.gl, self.o_rank, od),
-            self.wo_a_scale.view(self.gl, self.o_rank // 128, od // 128),
+            self.wo_a_scale.unflatten(0, (self.gl, -1)),
         )
         self.o_a_mx = csa2_o_a_mxfp8_scales(self.o_a_sf)
 
@@ -672,6 +678,7 @@ class _Attention(nn.Module):
                 # and the per-row cluster GVR that also finalizes the selection
                 tp_chain=self.tp > 1,
                 masked_blocks=None if self.uses_cands else ctx.cache.get(("masked", o)),
+                deterministic=self.deterministic_select,
             )  # as the engine at decode: the multi-CTA block top-k of the candidates
             if side is not None:
                 if not consumer_select_fused(pos.shape[0], cands, self.index_topk):
@@ -704,6 +711,7 @@ class _Attention(nn.Module):
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 self.prefill_self_sampling,
                 scheds,
+                deterministic=self.deterministic_select,
             )
         else:
             # a candidate consumer (dep2's): the step's descriptors once per owner, tiles as wide as the logits budget
@@ -725,6 +733,7 @@ class _Attention(nn.Module):
                 tile=_prefill_tile(width, self.logits_budget),
                 desc=desc,
                 heuristic=self.prefill_self_sampling,
+                deterministic=self.deterministic_select,
             )
         if self.is_cand_source:
             ctx.cands = cands
@@ -756,9 +765,10 @@ class _Attention(nn.Module):
         else:
             src = csa2_bf16_lowm_proj(x, self.c_wkv)
             state, starts, ends, cu_comp = (None,) * 4, plan["ends"], plan["ends"], plan["cu_seq"]
-        lat, k_raw = csa2_compressor_project(
+        lat, k_raw = csa2_replay_compress(
+            ctx,
             src,
-            *state,
+            state,
             ends,
             starts,
             plan["cu_seq"],

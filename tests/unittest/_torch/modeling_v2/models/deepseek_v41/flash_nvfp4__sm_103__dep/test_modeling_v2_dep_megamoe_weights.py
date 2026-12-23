@@ -1,15 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MegaMoE weight packing of the dep target (`weights.load_megamoe_experts` / `load_megamoe_shared`) on one GPU.
-
-A synthetic checkpoint dict in the checkpoint's own names (`<prefix>{e}.{w1,w2,w3}.{weight,weight_scale,weight_scale_2,
-input_scale}`, random packed codes and e4m3 scales, a `weight_scale_2` that differs between w1 and w3 for some
-experts) is loaded for several ranks of a placement with copies. Proved: each slot holds the bytes of the expert the
-placement names (against the family's `megamoe_pack_experts` reference on stacks built by hand; a copy slot thus holds
-its twin's bytes), the scalars are the documented functions of the checkpoint scalars with ONE FC1 activation scale
-over all experts, a configured placement moves the bytes with the experts, and the shared expert goes in as the
-engine's 128x128-requantized FP8 (bitwise what stock's loader and `build_shared_expert_weights` produce).
-"""
+"""Verify the routed slots and the native FP8 shared expert after the dep target loads them."""
 
 import importlib
 from types import SimpleNamespace as NS
@@ -17,7 +8,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(
+_SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="sm_103 (GB300)",
 )
@@ -26,7 +17,6 @@ _FAMILY = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 mega = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__dep.megamoe")
 wts = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__dep.weights")
 pack_op = importlib.import_module(f"{_FAMILY}.ops.moe.megamoe_pack_experts")
-shared_op = importlib.import_module(f"{_FAMILY}.ops.moe.megamoe_shared_expert")
 slots_op = importlib.import_module(f"{_FAMILY}.ops.moe.megamoe_expert_slots")
 DEV = "cuda"
 PREFIX = "layers.5.ffn.experts."
@@ -127,6 +117,7 @@ GEOMETRIES = [(5120, 2304, 8, 12, 4), (512, 256, 16, 20, 4)]
 @pytest.mark.parametrize(
     "hidden,inter,experts,slots,ep", GEOMETRIES, ids=["deployed-width", "small-width"]
 )
+@_SM103
 @pytest.mark.parametrize("rank", [0, 3])
 def test_every_slot_holds_the_bytes_and_scalars_of_its_expert(
     hidden, inter, experts, slots, ep, rank
@@ -144,6 +135,7 @@ def test_every_slot_holds_the_bytes_and_scalars_of_its_expert(
     assert fc1.shape[0] == mc.local_slots and scalars["fc1_alpha"].shape == (mc.local_slots,)
 
 
+@_SM103
 def test_a_configured_placement_moves_the_bytes_with_the_experts():
     hidden, inter, experts, slots, ep = 512, 256, 16, 16, 4
     ck = _checkpoint(hidden, inter, experts)
@@ -157,51 +149,39 @@ def test_a_configured_placement_moves_the_bytes_with_the_experts():
     assert not torch.equal(a[0][1], b[0][1]) and torch.equal(a[0][0], b[0][0])
 
 
-def test_the_shared_expert_carries_the_engines_requantized_fp8():
-    """The engine requantizes the shared expert's block-32 FP8 to 128x128 power-of-two tiles at load
-    (`_V41_REQUANT_STEM_TAILS`), then `build_shared_expert_weights` packs it for MegaMoE: the target's kernel bytes and
-    scales are exactly those (the checkpoint's own block-32 bytes would be a different, finer quantization)."""
-    from torch.nn import functional as F
-
-    from tensorrt_llm._torch.models.modeling_deepseekv41 import _requantize_dense_stem
-    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
-
-    hidden, inter = 512, 256  # H % 512 == 0 and 2 * I % 512 == 0
+@pytest.mark.cpu_only
+def test_shared_expert_preserves_checkpoint_bytes():
+    """Recover all three projections from the buffers that MegaMoE reads."""
+    hidden, inter = 512, 256
     g = torch.Generator().manual_seed(3)
+    prefix = "layers.5.ffn.shared_experts."
     ck = {}
-    for name, (n, k) in (("w1", (inter, hidden)), ("w3", (inter, hidden)), ("w2", (hidden, inter))):
-        ck[f"layers.5.ffn.shared_experts.{name}.weight"] = (
-            torch.randn(n, k, generator=g).clamp(-4, 4).to(torch.float8_e4m3fn)
-        )
-        # block exponents that differ inside a 128x128 tile, so the requantization re-rounds some values
-        ck[f"layers.5.ffn.shared_experts.{name}.scale"] = torch.randint(
-            115, 127, (n // 32, k // 32), generator=g, dtype=torch.uint8
-        )
-    moe = _Moe(_config(hidden, inter, 16, 16, 4, 0, clamp=10.0), list(range(16)))
-    wts.load_megamoe_shared(moe, ck, "layers.5.ffn.", DEV)
-    stock = {}
+    expected = {}
     for name in ("w1", "w3", "w2"):
-        scale = torch.exp2(ck[f"layers.5.ffn.shared_experts.{name}.scale"].float() - 127.0)
-        stock[name] = [
-            t.to(DEV)
-            for t in _requantize_dense_stem(ck[f"layers.5.ffn.shared_experts.{name}.weight"], scale)
-        ]
-    mlp = NS(
-        gate_up_proj=NS(
-            weight=torch.cat([stock["w1"][0], stock["w3"][0]]),
-            weight_scale=torch.cat([stock["w1"][1], stock["w3"][1]]),
-            bias=None,
-        ),
-        down_proj=NS(weight=stock["w2"][0], weight_scale=stock["w2"][1], bias=None),
-        swiglu_alpha=None, swiglu_beta=None, activation=F.silu, swiglu_limit=10.0,
-    )  # fmt: skip
-    theirs = build_shared_expert_weights(mlp, hidden)
-    assert theirs is not None
-    p = moe.shared
-    for key in ("fc1_weight", "fc1_weight_sf", "fc2_weight", "fc2_weight_sf"):
-        assert torch.equal(p[key].view(torch.uint8), theirs[key].view(torch.uint8)), key
-    assert p["intermediate_size"] == inter and p["gate_up_clamp"] == 10.0
-    w2 = ck["layers.5.ffn.shared_experts.w2.weight"].view(torch.uint8).to(DEV)
-    assert not torch.equal(
-        p["fc2_weight"].view(torch.uint8), w2
-    )  # requantized, not the checkpoint's block-32 bytes
+        n, k = (hidden, inter) if name == "w2" else (inter, hidden)
+        data = torch.randn(n, k, generator=g).to(torch.float8_e4m3fn)
+        codes = torch.randint(115, 128, (n // 32, k // 32), generator=g, dtype=torch.uint8)
+        # Two subnormals under a much smaller exponent than the adjacent block.
+        data.view(torch.uint8)[0, :2] = torch.tensor([1, 129], dtype=torch.uint8)
+        codes[0, 0], codes[0, 1] = 110, 127
+        scale = codes.view(torch.float8_e8m0fnu)
+        ck[prefix + name + ".weight"] = data
+        ck[prefix + name + ".scale"] = scale.float() if name == "w3" else scale
+        expected[name] = data.view(torch.uint8).clone(), codes.repeat_interleave(32, 0)
+
+    mc = _config(hidden, inter, 16, 16, 4, 0)
+    moe = mega._MegaMoe(NS(swiglu_limit=mc.clamp), mc, 5)
+    wts.load_megamoe_shared(moe, ck, "layers.5.ffn.", "cpu")
+    assert moe.shared_pack == {"intermediate_size": inter, "gate_up_clamp": mc.clamp}
+
+    def rows(scales, n):
+        return scales.view(n // 128, -1, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(n, -1)
+
+    gate_up = moe.shared_fc1_weight.view(torch.uint8).view(-1, 2, 16, hidden)
+    scales = rows(moe.shared_fc1_weight_sf, 2 * inter).view(-1, 2, 16, hidden // 32)
+    for half, name in enumerate(("w1", "w3")):
+        weight, scale = expected[name]
+        assert torch.equal(gate_up[:, half].reshape_as(weight), weight)
+        assert torch.equal(scales[:, half].reshape_as(scale), scale)
+    assert torch.equal(moe.shared_fc2_weight.view(torch.uint8), expected["w2"][0])
+    assert torch.equal(rows(moe.shared_fc2_weight_sf, hidden), expected["w2"][1])

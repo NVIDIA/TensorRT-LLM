@@ -11,8 +11,7 @@ parameter and what is done to it on the way in.
 * norms, HC parameters, router, embedding: copied; the head (`loaders.load_head`) sliced per TP rank;
 * engram: the table rows as stored (FP8 or MXFP4 with their scales), this rank's row range only, in pinned host
   memory (see `_Engram.load`); the projection dequantized to bf16;
-* shared expert: block-32 FP8 requantized to 128x128 FP8 tiles, as stock (`shared_expert.load_shared_expert_fp8`),
-  or packed into the MegaMoE kernel's layout when `megamoe_fuse_shared_expert` is on (`load_megamoe_shared`);
+* shared expert: the standalone FP8 module or the checkpoint's 32x32 blocks in the fused MegaMoE layout;
 * routed experts: this rank's NVFP4 experts in the TRTLLM fp4 runner's layout with the layer's activation scales
   (`loaders.load_experts`), or with `moe_config.backend: MEGAMOE_CUTEDSL` packed per local slot
   (`load_megamoe_experts`).
@@ -23,9 +22,6 @@ draft stages are loaded by the engine's draft-model loader).
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
-    requantize_block128,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     table_share_key,
 )
@@ -33,15 +29,11 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_pack_ex
     megamoe_expert_scalars,
     megamoe_pack_experts,
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_shared_expert import (
-    megamoe_pack_shared_expert,
-)
 from tensorrt_llm.logger import logger
 
-from ...loaders import SF_BLOCK, dequant_block32, load_attention, load_experts, release_consumed
+from ...fp8_weights import load_megamoe_shared
+from ...loaders import SF_BLOCK, load_attention, load_experts, release_consumed
 from ...shared_expert import load_shared_expert_fp8
-
-_REQUANT_BLOCK = 128  # the engine's requantized tile edge (shared expert, grouped wo_a)
 
 _TILE_K = 128  # the MoE runner's intermediate width must be a multiple of this
 
@@ -145,26 +137,3 @@ def load_megamoe_experts(moe, weights: dict, prefix: str, device) -> None:
         w3_scale_fold=scalars["w3_scale_fold"], w1_scale_fold=scalars["w1_scale_fold"],
     )  # fmt: skip
     moe.set_experts(fc1, fc1_sf, fc2, fc2_sf, scalars, device)
-
-
-def load_megamoe_shared(moe, weights: dict, prefix: str, device) -> None:
-    """The shared expert (`layers.N.ffn.shared_experts.{w1,w3,w2}.{weight,scale}`: block-32 FP8, UE8M0 scales) as the
-    kernel's extra tiles. As the engine's loader does for these stems (`_V41_REQUANT_STEM_TAILS`), each projection is
-    first requantized to 128x128 power-of-two tiles (block-32 dequantized to bf16, then `requantize_block128`), so the
-    kernel reads stock's FP8 bytes and scales (`build_shared_expert_weights` of the requantized projections)."""
-    got = {}
-    for w in ("w1", "w3", "w2"):
-        scale = weights[f"{prefix}shared_experts.{w}.scale"].to(device)
-        if scale.element_size() == 1:  # UE8M0 in any 1-byte dtype: the byte `e` means 2**(e-127)
-            scale = torch.exp2(scale.view(torch.uint8).float() - 127.0)
-        dense = dequant_block32(weights[f"{prefix}shared_experts.{w}.weight"].to(device), scale)
-        q, scale = requantize_block128(dense)
-        got[w] = (
-            q,
-            ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8),
-        )  # UE8M0 exponent bytes
-    pack = megamoe_pack_shared_expert(
-        got["w1"][0], got["w1"][1], got["w3"][0], got["w3"][1], got["w2"][0], got["w2"][1],
-        moe.cfg.swiglu_limit, (_REQUANT_BLOCK, _REQUANT_BLOCK),
-    )  # fmt: skip
-    moe.set_shared(pack)

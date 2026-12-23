@@ -25,13 +25,14 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
     dequantize_nvfp4,  # noqa: E501
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_moe_nvfp4 import (
+    MoeKernel,
     cute_dsl_moe_layout,
     cute_dsl_moe_nvfp4,
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="CuTe-DSL kernels, SM103",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="CuTe DSL grouped experts require SM103 or SM107",
 )
 
 
@@ -47,8 +48,13 @@ def _routing(t, experts, top_k, gen):
     "cell", cute_dsl_moe_nvfp4.CELLS, ids=[c.why[:44] for c in cute_dsl_moe_nvfp4.CELLS]
 )
 def test_certified_cells(cell, certifying):  # noqa: F811
-    certifying(cute_dsl_moe_nvfp4)
     s = cell.spec
+    kernel = s.get("kernel", MoeKernel.BLACKWELL)
+    rubin = torch.cuda.get_device_capability() == (10, 7)
+    if rubin != (kernel is not MoeKernel.BLACKWELL):
+        pytest.skip("The cell requires the other GPU architecture")
+    certifying(cute_dsl_moe_nvfp4)
+    tile_size = s.get("tile", 128)
     gen = gen_for(cell)
     e, hid, inter = s["local"], s["hidden"], s["inter"]
     up_p, up_s, up_c = _rand_nvfp4(e, inter, hid, gen)
@@ -62,16 +68,30 @@ def test_certified_cells(cell, certifying):  # noqa: F811
             gt_s[i].view(torch.uint8),
             dn_p[i],
             dn_s[i].view(torch.uint8),
+            kernel=kernel,
         )
         for i in range(e)
     ]
     fc1_w, fc1_s, fc2_w, fc2_s = (torch.stack([lw[j] for lw in lay]) for j in range(4))
     del lay
 
+    def expected_fc1(up_rows, gate_rows):
+        width = 16 if rubin else 64
+        first, second = (gate_rows, up_rows) if rubin else (up_rows, gate_rows)
+        pairs = zip(first.view(torch.uint8).split(width), second.view(torch.uint8).split(width))
+        return torch.cat([group for pair in pairs for group in pair])
+
+    # Check the physical FC1 order independently of the GEMM.
+    assert torch.equal(fc1_w[0], expected_fc1(up_p[0], gt_p[0]))
+    scales = torch.ops.trtllm.block_scale_interleave(expected_fc1(up_s[0], gt_s[0]))
+    assert torch.equal(fc1_s[0], scales.view_as(fc1_s[0]))
+
     g1 = 137.0
     data, sf_flat, x = _rand_activation(s["tokens"], hid, g1, gen)
     xq = x * g1
     ids, w = _routing(s["tokens"], s["experts"], s["top_k"], gen)
+    if rubin:
+        w = torch.rand(w.shape, device=DEV, generator=gen, dtype=torch.float32)
     a1 = torch.full((e,), 1.0 / g1, dtype=torch.float32, device=DEV) * 4.0  # a weight_scale_2 of 4
     up = [(up_c[i], up_s[i]) for i in range(e)]
     gate = [(gt_c[i], gt_s[i]) for i in range(e)]
@@ -111,7 +131,8 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         limit,
         s["experts"],
         s["offset"],
-        tile_size=s.get("tile", 128),
+        tile_size=tile_size,
+        kernel=kernel,
     )
     with true_fp32_matmul():
         ref = cute_dsl_moe_nvfp4.reference(
@@ -137,12 +158,14 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         s["experts"],
         s["offset"],
         buf,
+        tile_size=tile_size,
+        kernel=kernel,
     )
     assert y2.data_ptr() == buf.data_ptr()
     _assert_moe_close(
         y2, ref.to(torch.bfloat16)
     )  # (the finalize adds top-k rows atomically: not bitwise)
-    # rows routed nowhere on this rank (no tile to run): FC1 still zeroes the whole buffer
+    # With no local picks, every implementation must still clear the caller's buffer.
     none = torch.full_like(ids, -1)
     buf.fill_(3.0)
     y3 = cute_dsl_moe_nvfp4(
@@ -161,6 +184,8 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         s["experts"],
         s["offset"],
         buf,
+        tile_size=tile_size,
+        kernel=kernel,
     )
     assert y3.data_ptr() == buf.data_ptr(), "the result is the caller's buffer"
     assert torch.count_nonzero(buf) == 0, "the caller's buffer itself is zeroed"

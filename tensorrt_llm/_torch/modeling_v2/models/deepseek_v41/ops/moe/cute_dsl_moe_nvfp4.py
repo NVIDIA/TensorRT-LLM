@@ -1,20 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4.1's routed experts over NVFP4 rows with the engine's CuTe-DSL grouped GEMMs, as stock's CUTEDSL MoE
-backend runs them on Blackwell (`moe/fused_moe/cutedsl/grouped_gemm/nvfp4.py`, no expert all-to-all):
+"""Run the local NVFP4 experts over sorted tokens on SM103 or SM107.
 
-`moe_sort` (rows -> 128-row expert tiles) -> FC1 `cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell` (gather
-+ grouped GEMM + clamped SwiGLU + NVFP4 requantize; its scheduler warp zeroes the output meanwhile, as stock's
-all-to-all path does) -> FC2 `cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell`
-(grouped GEMM + routing-weighted scatter-add into the zeroed output). One call takes any row count (no chunking).
-
-Weights are stock's CuteDSL NVFP4 layout (`NVFP4CuteDslFusedMoEMethod`): FC1 is `[up | gate]` with rows regrouped as
-`[up64, gate64, ...]` and its e4m3 block scales permuted alike then 128x4-swizzled; FC2 is the checkpoint's row order
-with swizzled scales. `cute_dsl_moe_layout` builds them from the checkpoint form.
+SM103 packs up then gate in groups of 64. SM107 packs gate then up in groups of 16.
+The same permutation applies to FC1 weights and their scales before the scale swizzle.
+SM107 can fuse both projections and the weighted scatter into one grouped kernel.
 """
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Tuple
 
 import torch
@@ -28,33 +23,42 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
 
 TILE = 128  # rows per expert tile of the grouped GEMMs (stock's tile_size)
 SF_VEC = 16
-_GROUP = 64  # FC1 rows per up / gate group (Blackwell kernels)
+_GROUP = 64
+_RUBIN_GROUP = 16
 
 
-def _interleave_up_gate(x: torch.Tensor) -> torch.Tensor:
-    """`[up | gate]` rows (dim 0, each half a multiple of 64) -> `[up64, gate64, up64, gate64, ...]`."""
-    n = x.shape[0]
-    assert n % (2 * _GROUP) == 0, n
-    return (
-        x.view(2, n // (2 * _GROUP), _GROUP, *x.shape[1:])
-        .transpose(0, 1)
-        .contiguous()
-        .view(x.shape)
-    )
+class MoeKernel(Enum):
+    """The grouped GEMM implementation selected for this deployment."""
+
+    BLACKWELL = "blackwell"
+    RUBIN = "rubin"
+    RUBIN_FC12 = "rubin_fc12"
+
+
+def _interleave_up_gate(up: torch.Tensor, gate: torch.Tensor, kernel: MoeKernel) -> torch.Tensor:
+    """Pack each pair of FC1 row groups in the order the selected kernel reads."""
+    blackwell = kernel is MoeKernel.BLACKWELL
+    width = _GROUP if blackwell else _RUBIN_GROUP
+    first, second = (up, gate) if blackwell else (gate, up)
+    return torch.stack(
+        (first.unflatten(0, (-1, width)), second.unflatten(0, (-1, width))), dim=1
+    ).flatten(0, 2)
 
 
 def _swizzle(s: torch.Tensor) -> torch.Tensor:
     return torch.ops.trtllm.block_scale_interleave(s.contiguous()).reshape(s.shape)
 
 
-def cute_dsl_moe_layout(up_w, up_s, gate_w, gate_s, down_w, down_s) -> Tuple[torch.Tensor, ...]:
+def cute_dsl_moe_layout(
+    up_w, up_s, gate_w, gate_s, down_w, down_s, *, kernel: MoeKernel = MoeKernel.BLACKWELL
+) -> Tuple[torch.Tensor, ...]:
     """One expert's kernel operands from its checkpoint form (a setup helper, not an entry).
 
     `up_w`/`gate_w` uint8 codes `[I, H/2]`, `up_s`/`gate_s` uint8 e4m3 scales `[I, H/16]`, `down_w` `[H, I/2]`,
     `down_s` `[H, I/16]` -> `(fc1_w [2I, H/2], fc1_s [2I, H/16], fc2_w [H, I/2], fc2_s [H, I/16])`, scales swizzled.
     """
-    fc1_w = _interleave_up_gate(torch.cat([up_w, gate_w], 0))
-    fc1_s = _swizzle(_interleave_up_gate(torch.cat([up_s, gate_s], 0)))
+    fc1_w = _interleave_up_gate(up_w, gate_w, kernel)
+    fc1_s = _swizzle(_interleave_up_gate(up_s, gate_s, kernel))
     return fc1_w, fc1_s, down_w.contiguous(), _swizzle(down_s)
 
 
@@ -75,28 +79,68 @@ def _moe_chain(
     local_offset: int,
     out,
     tile_size: int,
+    kernel: MoeKernel,
 ) -> torch.Tensor:
-    """moe_sort -> FC1 (gather, SwiGLU, NVFP4 requantize, zeroing `out`) -> FC2 (weighted scatter-add into `out`)."""
+    """Sort the local picks and accumulate the weighted expert outputs into a cleared buffer."""
     t, top_k = ids.shape
     e_local = fc1_w.shape[0]
     scales = weights if weights.dtype == torch.float32 else weights.float()
-    (tile_to_expert, tile_to_mn_limit, _expanded_to_permuted, permuted_to_expanded, _padded,
+    (tile_to_expert, tile_to_mn_limit, expanded_to_permuted, permuted_to_expanded, _padded,
      num_tiles) = torch.ops.trtllm.moe_sort(
         token_selected_experts=ids, token_final_scales=scales, num_experts=num_experts, top_k=top_k,
         local_expert_offset=local_offset, local_num_experts=e_local, tile_tokens_dim=tile_size,
     )  # fmt: skip
     if out is None:
         out = torch.empty(t, fc2_w.shape[1], dtype=torch.bfloat16, device=x_fp4.device)
-    # FC1's scheduler warp zeroes the finalize output while FC1 runs (stock's `fc1_zero`), instead of a memset
-    h, a_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell(
+    if kernel is MoeKernel.RUBIN_FC12:
+        # Dispatch has already gathered the rows. The fused op clears the entire scatter buffer.
+        torch.ops.trtllm.cute_dsl_nvfp4_fc12_fused_rubin(
+            input=x_fp4.view(torch.float4_e2m1fn_x2),
+            fc1_weight=fc1_w.view(torch.float4_e2m1fn_x2),
+            input_scale=x_sf.view(torch.uint8),
+            fc1_weight_scale=fc1_s.view(torch.uint8),
+            fc1_alpha=fc1_alpha,
+            tile_idx_to_group_idx=tile_to_expert,
+            tile_idx_to_mn_limit=tile_to_mn_limit,
+            permuted_idx_to_expanded_idx=permuted_to_expanded,
+            num_non_exiting_tiles=num_tiles,
+            global_sf=fc2_global,
+            fc2_weight=fc2_w.view(torch.float4_e2m1fn_x2),
+            fc2_weight_scale=fc2_s.view(torch.uint8),
+            fc2_alpha=fc2_alpha,
+            output=out,
+            token_final_scales=scales,
+            expanded_idx_to_permuted_idx=expanded_to_permuted,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=e_local,
+            local_expert_offset=local_offset,
+            tile_size=tile_size,
+            swiglu_limit=float(swiglu_limit),
+            ep_size=1,
+            enable_alltoall=False,
+            scaling_vector_size=SF_VEC,
+        )
+        return out
+    if kernel is MoeKernel.RUBIN:
+        gather = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin
+        finalize = torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_rubin
+        outputs = dict(output_tensor=None, output_sf_tensor=None)
+    else:
+        gather = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell
+        finalize = torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell
+        outputs = dict(zero_out=out)
+    h, a_sf = gather(
         input=x_fp4.view(torch.float4_e2m1fn_x2), weight=fc1_w.view(torch.float4_e2m1fn_x2),
         input_scale=x_sf.view(torch.uint8), weight_scale=fc1_s.view(torch.uint8), alpha=fc1_alpha,
         tile_idx_to_group_idx=tile_to_expert, tile_idx_to_mn_limit=tile_to_mn_limit,
         permuted_idx_to_expanded_idx=permuted_to_expanded, num_non_exiting_tiles=num_tiles, global_sf=fc2_global,
         num_experts=num_experts, top_k=top_k, num_local_experts=e_local, local_expert_offset=local_offset,
-        tile_size=tile_size, swiglu_limit_scalar=float(swiglu_limit), zero_out=out,
+        tile_size=tile_size, swiglu_limit_scalar=float(swiglu_limit), **outputs,
     )  # fmt: skip
-    torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
+    if kernel is MoeKernel.RUBIN:
+        out.zero_()
+    finalize(
         input=h.view(torch.float4_e2m1fn_x2), weight=fc2_w.view(torch.float4_e2m1fn_x2),
         input_scale=a_sf.view(torch.uint8), weight_scale=fc2_s.view(torch.uint8), alpha=fc2_alpha, output=out,
         tile_idx_to_group_idx=tile_to_expert, tile_idx_to_mn_limit=tile_to_mn_limit,
@@ -123,8 +167,26 @@ class CuteDslMoeNvfp4(OpWrapper):
     256 the 2-CTA 256-row tiles on 2x1 clusters).
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
+        *(
+            Cell(
+                why=f"SM107 {kernel.value} with {tile} rows per tile",
+                spec=dict(
+                    tokens=63 if tile == 128 else 1025,
+                    experts=16,
+                    local=8,
+                    offset=8 if tile == 128 else 0,
+                    top_k=6,
+                    hidden=5120,
+                    inter=2304,
+                    tile=tile,
+                    kernel=kernel,
+                ),
+            )
+            for kernel in (MoeKernel.RUBIN, MoeKernel.RUBIN_FC12)
+            for tile in (128, 256)
+        ),
         Cell(
             why="dep2 decode-sized step: 64 rows over a 192-expert window of 384, top-6, H 5120 / I 2304",
             spec=dict(
@@ -194,6 +256,8 @@ class CuteDslMoeNvfp4(OpWrapper):
         out=None,
         tile_size: int | None = TILE,
         tile256_min_rows: int = 12288,
+        *,
+        kernel: MoeKernel = MoeKernel.BLACKWELL,
     ) -> torch.Tensor:
         from tensorrt_llm._torch.autotuner import AutoTuner
 
@@ -221,6 +285,7 @@ class CuteDslMoeNvfp4(OpWrapper):
                 local_offset,
                 None,
                 other,
+                kernel,
             )
         return _moe_chain(
             x_fp4,
@@ -239,6 +304,7 @@ class CuteDslMoeNvfp4(OpWrapper):
             local_offset,
             out,
             tile_size,
+            kernel,
         )
 
     def reference(
@@ -296,11 +362,16 @@ class CuteDslMoeNvfp4(OpWrapper):
         out=None,
         tile_size: int | None = TILE,
         tile256_min_rows: int = 12288,
+        *,
+        kernel: MoeKernel = MoeKernel.BLACKWELL,
     ) -> None:
         assert tile_size is None or tile_size in (128, 256), (
             "the Blackwell grouped GEMMs take 128-row (1-CTA) or 256-row (2-CTA) tiles"
         )
         assert tile256_min_rows > 0
+        assert isinstance(kernel, MoeKernel)
+        arch = (10, 3) if kernel is MoeKernel.BLACKWELL else (10, 7)
+        assert torch.cuda.get_device_capability(x_fp4.device) == arch
         t, h2 = x_fp4.shape
         e_local, n2, k2 = fc1_w.shape
         assert x_fp4.dtype == torch.uint8 and x_sf.shape == (t, 2 * h2 // SF_VEC) and k2 == h2

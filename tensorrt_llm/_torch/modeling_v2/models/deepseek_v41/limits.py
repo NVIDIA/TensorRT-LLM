@@ -146,6 +146,19 @@ def _is_megamoe(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> 
     return str(resolved or "").upper() == _MEGAMOE_BACKEND
 
 
+def replica_deterministic_select(mapping) -> bool:
+    """Whether `mapping` is one of several identical attention replicas (`Mapping.split_tp_replicas`: the PP coordinate
+    counts replicas, not pipeline stages).
+
+    Each replica runs its own attention, LM head, draft and sampler, while the routed experts' all-reduce spans every
+    replica and the executor schedules every rank on its own request state. The replicas must therefore compute the
+    same bits from the same inputs. Every top-k selection then admits the keys tied at the k-th score lowest column
+    first (the selectors' deterministic builds), whatever order threads and CTAs reach them in. A plain tensor-parallel
+    group needs no such rule: its LM head gathers one set of logits for every rank. Load-time dispatch: the mapping is
+    fixed at construction."""
+    return mapping.pp_size > 1 and not mapping.has_pp()
+
+
 def require_peer_memory(model_config: ModelConfig) -> None:
     """Check the actual TP placement collectively at construction, before creating workspaces."""
     import torch
@@ -389,7 +402,29 @@ def _spec_refused(model_config: ModelConfig, what: str) -> List[str]:
     return []
 
 
-def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> List[str]:
+def _dep2_balancer_refused(model_config, llm_args, sm_version: int) -> List[str]:
+    """DEP2 learns one slot per expert from context tokens on SM107."""
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+
+    if sm_version != 107:
+        return _balancer_refused(model_config, llm_args, "dep2's MoE")
+    for lb in (model_config.moe_load_balancer, _balancer(model_config, llm_args)):
+        if lb is None:
+            continue
+        if not isinstance(lb, MoeLoadBalancerConfig) or lb.layer_updates_per_iter:
+            return ["DEP2 requires standard warmup placement with layer_updates_per_iter=0"]
+        if lb.initial_global_assignments is not None:
+            return ["DEP2 learns from traffic and cannot take initial_global_assignments"]
+        if lb.num_slots != _text_config(model_config).n_routed_experts:
+            return ["DEP2 requires one slot per expert"]
+        if lb.warmup_placement is None or lb.warmup_placement.min_pos != 0:
+            return ["DEP2 requires warmup_placement with min_pos=0 to count context rows"]
+    return []
+
+
+def dep2_refused(
+    model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None, *, sm_version: int = 103
+) -> List[str]:
     """What the dep2 target (context role: 2 ranks, attention DP, CuTe-DSL grouped-GEMM experts over its own NVLink
     one-sided all-to-all) does not run."""
     refused = _common_refused(model_config, llm_args)
@@ -399,15 +434,38 @@ def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     if rt is not None:
         refused.append(rt)
     spec_config = getattr(model_config, "spec_config", None)
-    if spec_config is not None:
+    if spec_config is not None and sm_version == 107:
+        refused += _spec_refused(model_config, "dep2")
+        if spec_config.spec_dec_mode.is_dspark() and not spec_config.draft_is_embedded_in_target:
+            refused.append("SM107 dep2 requires an embedded DSpark draft")
+        if bounded_replay_on_generation(model_config, llm_args):
+            refused.append("SM107 dep2 cannot combine DSpark with remote-tail replay")
+    elif spec_config is not None:
         refused.append(
             f"speculative decoding {spec_config.spec_dec_mode.name} (dep2 is the context role and has no "
             "speculative path)"
         )
     if getattr(getattr(model_config, "mapping", None), "enable_lm_head_tp_in_adp", False):
         refused.append("enable_lm_head_tp_in_adp (dep2 keeps the lm_head whole under attention DP)")
-    refused += _backend_refused(model_config, llm_args, ("CUTEDSL",), "dep2's MoE")
-    refused += _balancer_refused(model_config, llm_args, "dep2's MoE")
+    if sm_version == 107:
+        from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+        requested = _backend(model_config, llm_args)
+        resolved = model_config.moe_backend
+        if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+            refused.append("SM107 context requires the Rubin CuTe DSL helpers")
+        if resolved not in ("CUTEDSL", "CUTEDSL_FC12") or requested not in (None, "AUTO", resolved):
+            refused.append(
+                f"SM107 dep2 needs CUTEDSL or CUTEDSL_FC12, requested {requested}, resolved {resolved}"
+            )
+        moe = _moe_config(llm_args)
+        if model_config.moe_disable_finalize_fusion or (
+            moe is not None and moe.disable_finalize_fusion
+        ):
+            refused.append("SM107 dep2 requires fused finalization")
+    else:
+        refused += _backend_refused(model_config, llm_args, ("CUTEDSL",), "dep2's MoE")
+    refused += _dep2_balancer_refused(model_config, llm_args, sm_version)
     if _low_precision_moe_combine(model_config, llm_args):
         refused.append(
             "moe_config.use_low_precision_moe_combine (dep2's all-to-all combines in bf16)"
@@ -525,8 +583,10 @@ def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     return refused
 
 
-def dep_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> List[str]:
-    """What the dep target (generation role: 8 or 32 ranks, attention DP; the TRTLLM fp4 runner over the NVLink
+def dep_refused(
+    model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None, *, sm_version: int = 103
+) -> List[str]:
+    """What the dep target (generation role: 8, 16 or 32 ranks, attention DP; the TRTLLM fp4 runner over the NVLink
     one-sided all-to-all, or the fused MegaMoE kernel) does not run."""
     refused = _common_refused(model_config, llm_args) + _spec_refused(model_config, "dep")
     rt = remote_tail_refusal(
@@ -536,7 +596,7 @@ def dep_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = No
         refused.append(rt)
     refused += _backend_refused(model_config, llm_args, ("TRTLLM", _MEGAMOE_BACKEND), "dep's MoE")
     if _is_megamoe(model_config, llm_args):
-        refused += _megamoe_refused(model_config, llm_args)
+        refused += _megamoe_refused(model_config, llm_args, sm_version=sm_version)
     else:
         refused += _balancer_refused(model_config, llm_args, "dep's TRTLLM-runner MoE")
         if _low_precision_moe_combine(model_config, llm_args):
@@ -560,15 +620,20 @@ def dep_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = No
 
 
 def megamoe_combine_format(
-    model_config: ModelConfig, cfg, llm_args: Optional[TorchLlmArgs] = None
+    model_config: ModelConfig,
+    cfg,
+    llm_args: Optional[TorchLlmArgs] = None,
+    *,
+    sm_version: int = 103,
 ) -> str:
     from tensorrt_llm._torch.model_config import resolve_megamoe_combine_format
     from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
     from tensorrt_llm._torch.moe.core.mega_moe.workspace import SUPPORTED_COMBINE_FORMATS
 
-    combine = resolve_megamoe_combine_format(
-        model_config, low_precision=_low_precision_moe_combine(model_config, llm_args)
-    )
+    low_precision = _low_precision_moe_combine(model_config, llm_args)
+    combine = resolve_megamoe_combine_format(model_config, low_precision=low_precision)
+    if sm_version == 107 and (low_precision or combine != "bf16"):
+        raise NoTarget("SM107 MegaMoE requires BF16 combine")
     if combine not in SUPPORTED_COMBINE_FORMATS:
         raise NoTarget(f"unsupported MEGAMOE_COMBINE_FORMAT={combine!r}")
     if combine != "bf16":
@@ -583,7 +648,9 @@ def megamoe_combine_format(
     return combine
 
 
-def _megamoe_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> List[str]:
+def _megamoe_refused(
+    model_config: ModelConfig, llm_args: Optional[TorchLlmArgs], *, sm_version: int = 103
+) -> List[str]:
     """The MegaMoE settings the dep target does not run: the online and dynamic balancers, a slot count the kernel
     cannot place, a MoE token cap below the engine's (stock runs such a step as several lockstep launches; the target
     launches each step whole), an unknown combine format, and localized (uGPU) expert weights."""
@@ -591,6 +658,15 @@ def _megamoe_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]
 
     refused = []
     balancer = _balancer(model_config, llm_args)
+    if sm_version == 107:
+        for lb in (model_config.moe_load_balancer, balancer):
+            if (
+                lb is not None
+                and lb.mode == "standard"
+                and lb.initial_global_assignments is not None
+            ):
+                refused.append("SM107 MegaMoE cannot take initial_global_assignments")
+                break
     if balancer is not None:
         mode = getattr(balancer, "mode", "standard")
         if mode != "standard":
@@ -621,7 +697,9 @@ def _megamoe_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]
             "whole, without MoE chunking)"
         )
     try:
-        combine = megamoe_combine_format(model_config, _text_config(model_config), llm_args)
+        combine = megamoe_combine_format(
+            model_config, _text_config(model_config), llm_args, sm_version=sm_version
+        )
     except NoTarget as error:
         refused.append(str(error))
         combine = None
@@ -635,6 +713,8 @@ def _megamoe_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]
     if fuse is None:
         fuse = getattr(model_config, "megamoe_fuse_shared_expert", False)
     if fuse and combine == "bf16":
+        if sm_version == 107:
+            refused.append("SM107 requires a separate shared expert")
         text = _text_config(model_config)
         hidden = int(getattr(text, "hidden_size", 0) or 0)
         inter = int(getattr(text, "moe_intermediate_size", 0) or 0)

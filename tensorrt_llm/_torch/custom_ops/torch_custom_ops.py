@@ -2407,16 +2407,19 @@ class Fp8PrequantizedSwapABGemmRunner(TunableRunner):
         build_strategy=BuildStrategy.SHARED,
     )
 
-    def __init__(self, output_dtype: torch.dtype,
-                 disable_ue8m0_cast: bool) -> None:
+    def __init__(self,
+                 output_dtype: torch.dtype,
+                 disable_ue8m0_cast: bool,
+                 weight_k: int = 128) -> None:
+        if weight_k not in (32, 128):
+            raise ValueError(f"Unsupported FP8 weight scale width: {weight_k}")
         self.output_dtype = output_dtype
         self.disable_ue8m0_cast = disable_ue8m0_cast
+        self.weight_k = weight_k
 
     def unique_id(self):
-        return (
-            self.output_dtype,
-            self.disable_ue8m0_cast,
-        )
+        key = (self.output_dtype, self.disable_ue8m0_cast)
+        return key if self.weight_k == 128 else (*key, self.weight_k)
 
     def get_valid_tactics(
         self,
@@ -2448,11 +2451,15 @@ class Fp8PrequantizedSwapABGemmRunner(TunableRunner):
             device=activation.device,
             dtype=self.output_dtype,
         )
+        # The activation scale still covers four K32 steps.
+        recipes = dict(recipe_a=(1, 128),
+                       recipe_b=(1, 32)) if self.weight_k == 32 else {}
         deep_gemm.fp8_gemm_nt(
             (activation, activation_scale),
             (weight, weight_scale),
             output,
             disable_ue8m0_cast=self.disable_ue8m0_cast,
+            **recipes,
         )
         return output
 
@@ -2466,8 +2473,10 @@ def fp8_prequantized_swap_ab_gemm(
     weight_scale: torch.Tensor,
     output_dtype: torch.dtype = torch.bfloat16,
     disable_ue8m0_cast: bool = False,
+    weight_k: int = 128,
 ) -> torch.Tensor:
-    runner = Fp8PrequantizedSwapABGemmRunner(output_dtype, disable_ue8m0_cast)
+    runner = Fp8PrequantizedSwapABGemmRunner(output_dtype, disable_ue8m0_cast,
+                                             weight_k)
     _, best_tactic = AutoTuner.get().choose_one(
         "trtllm::fp8_prequantized_swap_ab_gemm",
         [runner],
@@ -2488,8 +2497,9 @@ def _(
     weight_scale: torch.Tensor,
     output_dtype: torch.dtype = torch.bfloat16,
     disable_ue8m0_cast: bool = False,
+    weight_k: int = 128,
 ) -> torch.Tensor:
-    del activation_scale, weight_scale, disable_ue8m0_cast
+    del activation_scale, weight_scale, disable_ue8m0_cast, weight_k
     return activation.new_empty((activation.size(0), weight.size(0)),
                                 dtype=output_dtype)
 

@@ -212,14 +212,14 @@ from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.utils import AuxStreamType
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
 from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, opt_into_small_m_gemm, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
 from ..limits import checkpoint_dir, dep_refused, require_peer_memory
 from ..loaders import load_head
-from ..shared_expert import SharedExpertFp8
+from ..shared_expert import K32SharedExpert, SharedExpertFp8
 from ..swa_tables import engine_swa_tables
 from . import weights as _weights
 from .attention import StepCtx, _Attention
@@ -632,10 +632,9 @@ class _Layer(nn.Module):
         )
         # Fused into the MegaMoE launch, the shared expert has no module (and no bf16 copy of its weights).
         fused = mega_cfg is not None and mega_cfg.fused_shared
+        expert = K32SharedExpert if get_sm_version() == 107 else SharedExpertFp8
         self.shared = (
-            None
-            if fused
-            else SharedExpertFp8(self.dim, cfg.moe_intermediate_size, cfg.swiglu_limit)
+            None if fused else expert(self.dim, cfg.moe_intermediate_size, cfg.swiglu_limit)
         )
         self.engram = _Engram(cfg, self.mapping, engram_slot) if engram_slot is not None else None
         # Attention data parallel: every rank owns its own tokens, so there is no tensor-parallel sum to take.
@@ -1058,7 +1057,7 @@ class ModelingV2Core(DecoderModel):
         )
         slots = {lid: i for i, lid in enumerate(cfg.engram_layer_ids)}
         # None unless `moe_config.backend` is MEGAMOE_CUTEDSL (then every layer's MoE is the MegaMoE one).
-        self.mega_cfg = resolve_megamoe_config(model_config, cfg)
+        self.mega_cfg = resolve_megamoe_config(model_config, cfg, sm_version=get_sm_version())
         self.mega_build = None
         self.layers = nn.ModuleList(
             [
@@ -1780,7 +1779,10 @@ class PrefillTarget:
                 )
                 for v in core._recovery
             )
-            ctx = dataclasses.replace(ctx, floor=floor[ctx.rid], hist_end=hist_end)
+            hist_rows = tuple(int(v) for v in core._recovery[0])
+            ctx = dataclasses.replace(
+                ctx, floor=floor[ctx.rid], hist_end=hist_end, hist_rows=hist_rows
+            )
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 
@@ -1809,7 +1811,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep(
 
     def __init__(self, model_config: ModelConfig):
         # what routing declines (`limits.dep_refused`), for a construction routing did not see: `auto` then falls back
-        refused = dep_refused(model_config)
+        refused = dep_refused(model_config, sm_version=get_sm_version())
         if refused:
             raise NoTarget(f"the deepseek_v41 dep target does not implement: {'; '.join(refused)}")
         require_peer_memory(model_config)

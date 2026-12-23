@@ -1107,7 +1107,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             and self.mapping is not None
             and (
                 self.mapping.enable_attention_dp
-                or (self.mapping.pp_size == 1 and self.mapping.cp_size == 1)
+                or (not self.mapping.has_pp() and self.mapping.cp_size == 1)
             )
         ):
             try:
@@ -1713,7 +1713,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         return (
             (
                 self.mapping.enable_attention_dp
-                or (self.mapping.pp_size == 1 and self.mapping.cp_size == 1)
+                or (not self.mapping.has_pp() and self.mapping.cp_size == 1)
             )
             and self.guided_decoder is None
             and self._d2t is None

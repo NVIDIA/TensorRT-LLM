@@ -86,8 +86,10 @@ def csa2_indexer_plan(
     return groups, maybe_pin_memory(desc).to(device, non_blocking=True)
 
 
-def _selector(k: int, width: int, heuristic: bool):
-    """Stock's prefill Top-K (`CSA2Indexer.top_k` / `narrow_prefill_top_k`), one module per configuration."""
+def _selector(k: int, width: int, heuristic: bool, deterministic: bool = False):
+    """Stock's prefill Top-K (`CSA2Indexer.top_k` / `narrow_prefill_top_k`), one module per configuration;
+    `deterministic`: the GVR engine's deterministic build (ties admitted lowest column first), for identical attention
+    replicas (`limits.replica_deterministic_select`)."""
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
     from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
 
@@ -103,9 +105,10 @@ def _selector(k: int, width: int, heuristic: bool):
         and width >= _SELF_SAMPLING_MIN_COLUMNS
     )
     impl = TopKImplementation.CUTE_DSL_GVR if gvr else exact
-    if (k, impl) not in _SELECTORS:
-        _SELECTORS[k, impl] = TopK(k, prefill_implementation=impl)
-    return _SELECTORS[k, impl]
+    det = bool(gvr and deterministic)
+    if (k, impl, det) not in _SELECTORS:
+        _SELECTORS[k, impl, det] = TopK(k, prefill_implementation=impl, gvr_deterministic=det)
+    return _SELECTORS[k, impl, det]
 
 
 def _run_group(
@@ -126,6 +129,7 @@ def _run_group(
     want_cand,
     heuristic,
     scheds,
+    deterministic=False,
 ) -> int:
     """One packed group (stock's `_run_packed_group`): its picks into `out` (and candidates into `cands`) rows. A
     function of its own, as stock's, so a group's gathered keys and logits are freed before the next group allocates
@@ -185,7 +189,14 @@ def _run_group(
             logits, valid, 0, vis, first, row_starts, row_ends, row_widths, blocks, counts, block, 1
         )
         selected = torch.full((rows, nblocks), -1, dtype=torch.int32, device=dev)
-        torch.ops.trtllm.indexer_topk_prefill(blocks, zeros, counts, selected, nblocks)
+        if (
+            deterministic
+        ):  # the radix kernel's picks among tied block maxima may differ between calls
+            from .csa2_indexer_decode import stable_topk_
+
+            stable_topk_(blocks, selected, zeros, counts)
+        else:
+            torch.ops.trtllm.indexer_topk_prefill(blocks, zeros, counts, selected, nblocks)
         expand_candidates_(
             selected,
             blocks,
@@ -203,9 +214,14 @@ def _run_group(
     if scores.stride(1) != 1 or scores.stride(0) % 8 or scores.data_ptr() % 32 or cols % 8:
         scores = torch.nn.functional.pad(scores.contiguous(), (0, -cols % 8), value=-torch.inf)
     picks = out[first:last]
-    _selector(topk, cols, heuristic)(
-        scores, picks, is_prefill=True, row_starts=zeros, row_ends=row_lengths
-    )
+    sel = _selector(topk, cols, heuristic, deterministic)
+    if deterministic and not sel.gvr_deterministic:
+        # the exact radix kernel would run: its picks among tied scores may differ between calls
+        from .csa2_indexer_decode import stable_topk_
+
+        stable_topk_(scores, picks, zeros, row_lengths)
+    else:
+        sel(scores, picks, is_prefill=True, row_starts=zeros, row_ends=row_lengths)
     finalize_selection_(picks, cols, valid=valid, row_starts=row_starts, row_lengths=row_lengths)
     return cols
 
@@ -222,6 +238,10 @@ class Csa2IndexerTopkPacked(OpWrapper):
     block_ids [n, cw // 8], counts [n, 1])` int32 as `csa2_publish_candidates`. `scheds` (optional dict) keeps the
     multi-request groups' DeepGEMM schedules for the step's other layers over the same plan and `visible`. Returns
     `(picks [n, min(topk, columns)], candidates or None)`, `columns` the widest group's logits width; eager only.
+    `deterministic` (identical attention replicas, `limits.replica_deterministic_select`): the GVR selector runs its
+    deterministic build (ties admitted lowest column first), and where the exact radix kernel would run (narrow rows,
+    the candidate source's block top-k) the stable top-k (`stable_topk_`, ties to the smaller column), so two replicas
+    holding the same scores pick and publish alike.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -246,6 +266,14 @@ class Csa2IndexerTopkPacked(OpWrapper):
             why="ratio 1, 9000+ visible keys: the self-sampling GVR selector",
             spec=dict(ratio=1, reqs=[(9500, 200)]),
         ),
+        Cell(
+            why="TP16 attention replicas: the deterministic GVR selector, 9000+ visible keys",
+            spec=dict(ratio=1, reqs=[(9500, 200)], deterministic=True),
+        ),
+        Cell(
+            why="TP16 attention replicas: narrow rows (the stable top-k) and the candidate source's blocks",
+            spec=dict(ratio=1, reqs=[(1200, 400), (60, 90)], cand=True, deterministic=True),
+        ),
     )
     note = """
     Picks agree with the dense reference up to ties at the k-th score (the test gates the share of agreeing picks),
@@ -266,6 +294,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand: Optional[Tuple[int, int]] = None,
         heuristic: bool = True,
         scheds: Optional[dict] = None,
+        deterministic: bool = False,
     ) -> tuple:
         groups, desc = plan
         data, scale = pack_queries(q)
@@ -314,6 +343,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
                         want_cand,
                         heuristic,
                         scheds,
+                        deterministic,
                     ),
                 )
         k = min(topk, max(cols_out, 8))
@@ -333,6 +363,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand=None,
         heuristic=True,
         scheds=None,
+        deterministic=False,
     ) -> torch.Tensor:
         """Dense fp32 scores of every row over its request's visible positions (unmapped pages -inf), the best
         `topk` ascending, -1 padded to the op's width. The plan's descriptors give each row's request."""
@@ -387,6 +418,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand=None,
         heuristic=True,
         scheds=None,
+        deterministic=False,
     ) -> None:
         _is_valid_queries(q, w, visible, visible, index_pool, table, ratio, topk)
         groups, desc = plan

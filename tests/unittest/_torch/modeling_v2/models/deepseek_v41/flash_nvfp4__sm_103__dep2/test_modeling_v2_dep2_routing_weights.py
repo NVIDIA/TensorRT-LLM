@@ -21,6 +21,7 @@ def _moe():
     moe = object.__new__(modeling._Moe)
     nn.Module.__init__(moe)
     moe.cfg, moe.topk = NS(routed_scaling_factor=1.5), 6
+    moe.placement = None
     moe.weights_dtype = torch.float32
     moe.gate_weight, moe.gate_bias, moe.g1 = torch.zeros(384, 8), torch.zeros(384), torch.ones(1)
     return moe
@@ -64,3 +65,38 @@ def test_the_constructor_selects_fp32_routing_weights():
         moe_ep_rank=0,
     )
     assert modeling._Moe(cfg, mapping).weights_dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+def test_placement_exposes_all_expert_operands_and_updates_captured_slots():
+    from tensorrt_llm._torch.moe.fused_moe.moe_warmup_placement import WarmupPlacementController
+    from tensorrt_llm.llmapi.llm_args import MoeWarmupPlacementConfig
+
+    controller = WarmupPlacementController(
+        MoeWarmupPlacementConfig(start_step=0, interval_steps=10), ep_rank=0, ep_size=2
+    )
+    moe = _moe()
+    moe.cfg.n_routed_experts = 8
+    moe.local = 4
+    for name in ("fc1_w", "fc1_s", "fc2_w", "fc2_s", "o1_gate", "fc2_alpha"):
+        moe.register_buffer(name, torch.arange(4))
+    moe.register_buffer("expert_to_slot", None, persistent=False)
+    moe.register_placement(controller)
+    moe._placement_changed(list(range(8)))
+    captured = moe.expert_to_slot
+    owner = controller.layers[0].moe()
+    assert dict(owner.named_buffers()) == {
+        "w3_w1_weight": moe.fc1_w,
+        "w3_w1_weight_scale": moe.fc1_s,
+        "w2_weight": moe.fc2_w,
+        "w2_weight_scale": moe.fc2_s,
+        "fc31_alpha": moe.o1_gate,
+        "fc2_alpha": moe.fc2_alpha,
+        "expert_to_slot": captured,
+    }
+    assignment = [4, 3, 0, 2, 6, 1, 7, 5]
+    owner.on_expert_placement_changed(assignment)
+    assert torch.equal(torch.tensor(assignment)[captured], torch.arange(8))
+    with pytest.raises(ValueError, match="one copy"):
+        owner.on_expert_placement_changed([0] * 8)
+    assert torch.equal(torch.tensor(assignment)[captured], torch.arange(8))

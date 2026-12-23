@@ -60,10 +60,33 @@ class Csa2PublishCandidates(OpWrapper):
     (`CSA2Indexer.candidate_top_k`, CuTe-DSL radix, `cute_dsl_indexer_topk_decode`: several CTAs per wide row) instead
     of the one-CTA-per-row prefill radix, which grows with the history; the block maxima are padded with -inf to the
     kernel's 8-float vectors as the engine pads them. Same selection up to ties at the k-th block maximum.
+
+    `deterministic` (identical attention replicas, `limits.replica_deterministic_select`: both must publish alike): the
+    block top-k picks the same blocks on every call, ties at the k-th block maximum to the smaller block (at decode
+    `_deterministic_block_topk`, else `stable_topk_`); both radix kernels' picks among tied maxima may differ between
+    calls.
     """
 
     ARCHS = frozenset({Arch.SM_103})
-    CELLS = _CELLS_SPEC
+    CELLS = _CELLS_SPEC + (
+        Cell(
+            why="TP16 attention replicas: the deterministic decode block top-k, six rows, 2048 of 2500+ blocks",
+            spec=dict(
+                ratio=1,
+                nreq=1,
+                rows=6,
+                block=8,
+                blocks=2048,
+                hist=20000,
+                decode_topk=True,
+                deterministic=True,
+            ),
+        ),
+        Cell(
+            why="TP16 attention replicas: the deterministic block top-k of a 330-row context chunk",
+            spec=dict(ratio=2, hist=1400, n=330, block=8, blocks=50, deterministic=True),
+        ),
+    )
     note = """
     `reference` returns the kept positions as a bool mask `[n, width]` (the same selection in the
     plain-torch `csa2_candidate_blocks` form), not the expanded triple; ties between blocks of equal
@@ -81,6 +104,7 @@ class Csa2PublishCandidates(OpWrapper):
         nblocks: int,
         valid: Optional[torch.Tensor] = None,
         decode_topk: bool = False,
+        deterministic: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
             candidate_block_max_,
@@ -122,12 +146,27 @@ class Csa2PublishCandidates(OpWrapper):
         cw = -(-cw // (4 * SPARSE_BLOCK)) * 4 * SPARSE_BLOCK
         if decode:
             selected = torch.empty((n, nblocks), dtype=torch.int32, device=dev)
-            torch.ops.trtllm.cute_dsl_indexer_topk_decode(
-                blocks, counts_b, selected, nblocks, 1, wide_fp32_rows=True, split_long_rows=True
-            )
+            if deterministic:
+                _deterministic_block_topk(blocks, counts_b, selected)
+            else:
+                torch.ops.trtllm.cute_dsl_indexer_topk_decode(
+                    blocks,
+                    counts_b,
+                    selected,
+                    nblocks,
+                    1,
+                    wide_fp32_rows=True,
+                    split_long_rows=True,
+                )
         else:
             selected = torch.full((n, nblocks), -1, dtype=torch.int32, device=dev)
-            torch.ops.trtllm.indexer_topk_prefill(blocks, zeros, counts_b, selected, nblocks)
+            if deterministic:
+                # the radix kernel's picks among tied block maxima may differ between calls
+                from .csa2_indexer_decode import stable_topk_
+
+                stable_topk_(blocks, selected, zeros, counts_b)
+            else:
+                torch.ops.trtllm.indexer_topk_prefill(blocks, zeros, counts_b, selected, nblocks)
         positions = torch.empty((n, cw), dtype=torch.int32, device=dev)
         ids = torch.empty(n, cw // SPARSE_BLOCK, dtype=torch.int32, device=dev)
         cnt = torch.empty(n, 1, dtype=torch.int32, device=dev)
@@ -147,6 +186,7 @@ class Csa2PublishCandidates(OpWrapper):
         nblocks: int,
         valid: Optional[torch.Tensor] = None,
         decode_topk: bool = False,
+        deterministic: bool = False,
     ) -> torch.Tensor:
         """Bool mask `[n, width]` of the kept positions: unreachable positions (past `c_len`, or on an
         unmapped page) score -inf, then `csa2_candidate_blocks`."""
@@ -169,6 +209,7 @@ class Csa2PublishCandidates(OpWrapper):
         nblocks: int,
         valid: Optional[torch.Tensor] = None,
         decode_topk: bool = False,
+        deterministic: bool = False,
     ) -> None:
         assert valid is None or (valid.dtype == torch.bool and valid.shape[0] == logits.shape[0]), (
             "valid is the per-native-page bool of `csa2_indexer_descriptors`"
@@ -198,6 +239,64 @@ def _zero_rows(n: int, device) -> torch.Tensor:
         size = max(n, 256, 2 * buffers[-1].numel() if buffers else 0)
         buffers.append(torch.zeros(size, dtype=torch.int32, device=device))
     return buffers[-1][:n]
+
+
+# device index -> the deterministic publication's GVR workspace (made by the first eager call, which the engine's
+# warm-up runs before any capture; the kernels restore the zeros they consume)
+_PUBLISH_WS: dict = {}
+
+
+def _publish_workspace(device) -> torch.Tensor:
+    """The deterministic publication's own self-sampling workspace slab (`gvr_topk_decode_self_sampling_host.WS_BYTES`
+    zero bytes per device), apart from the engine's per-device default one: the publication may run on a side stream
+    next to the layer's own GVR selection, and the slab must not be shared between concurrent launches. Made at the
+    first eager call; reached first under CUDA graph capture (no eager warm-up step came before), it fails instead of
+    falling back to the shared default slab (a slab made in a capture would be the graph pool's)."""
+    from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import (
+        WS_BYTES,
+    )
+
+    index = torch.device(device).index
+    ws = _PUBLISH_WS.get(index)
+    if ws is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "csa2 publish_candidates(deterministic=True): the publication's GVR workspace is made by an eager "
+                "call, and none ran on this device before CUDA graph capture (run one eager warm-up step first)"
+            )
+        ws = _PUBLISH_WS[index] = torch.zeros(WS_BYTES, dtype=torch.uint8, device=device)
+    return ws
+
+
+def _deterministic_block_topk(
+    blocks: torch.Tensor, counts: torch.Tensor, selected: torch.Tensor
+) -> None:
+    """A decode publication's block top-k on identical attention replicas: per row the `k = selected.shape[1]` largest
+    of its first `counts` block maxima, ties to the smaller block, the same set on every call. The self-sampling GVR
+    engine's deterministic build (FP32 rows, `k` 512 / 1024 / 2048; it writes every entry of a row: a row of at most
+    `k` blocks is its identity, then -1), else the stable top-k (`stable_topk_`). Either way the expansion
+    (`expand_candidates_`) publishes the picks in block order, so the publication is the same bits on every call.
+    The engine runs on its own workspace (`_publish_workspace`): the publication may run on a side stream next to the
+    layer's own selection, and the slab must not be shared between concurrent launches."""
+    from .csa2_indexer_decode import _selfsampling_fits, stable_topk_
+
+    k = selected.shape[1]
+    if _selfsampling_fits(blocks, k):
+        from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_varlen
+
+        selfsampling_topk_run_varlen(
+            blocks,
+            counts,
+            selected,
+            next_n=1,
+            compress_ratio=1,
+            max_seq_len=blocks.shape[1],
+            workspace=_publish_workspace(blocks.device),
+            wide_cta_rows=True,
+            deterministic=True,
+        )
+    else:
+        stable_topk_(blocks, selected, _zero_rows(blocks.shape[0], blocks.device), counts)
 
 
 def _row_ids(n: int, device) -> torch.Tensor:
@@ -273,6 +372,11 @@ class Csa2ConsumeCandidates(OpWrapper):
     the scoring and the selection in one launch (`_reindex_select`, the engine's `reindex_select_`), the two launches'
     selection; `fused=False` keeps the two launches. `decode` (generation rows): above 64 rows the selection ranks
     groups of 8 columns first (`csa2_sparse_logits_topk`, the engine's `sparse_logits_topk_`), the same exact selection.
+    `deterministic` (identical attention replicas, `limits.replica_deterministic_select`): the same picks on every
+    call, ties to the smaller candidate column. The one-launch select admits its tied picks lowest column first; past
+    it the selection is the stable top-k (`stable_topk_`) over the scores the launches give, in place of the grouped,
+    the one-launch mapped and the FP32 radix selections. The same picked scores (ties only may be resolved
+    differently from the default).
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -280,6 +384,23 @@ class Csa2ConsumeCandidates(OpWrapper):
         Cell(
             why="tep8 Reindex decode: six rows, 2048 candidate blocks of 8 keys, top-512 (the one-launch select)",
             spec=dict(ratio=1, nreq=1, rows=6, block=8, blocks=2048, hist=20000, topk=512),
+        ),
+        Cell(
+            why="TP16 attention replicas: the deterministic consumer of six rows, 2048 blocks, top-512",
+            spec=dict(
+                ratio=1,
+                nreq=1,
+                rows=6,
+                block=8,
+                blocks=2048,
+                hist=20000,
+                topk=512,
+                deterministic=True,
+            ),
+        ),
+        Cell(
+            why="TP16 attention replicas: the deterministic consumer of a context chunk (the two launches)",
+            spec=dict(ratio=2, hist=1400, n=330, block=8, blocks=50, deterministic=True),
         ),
     )
     note = """
@@ -304,6 +425,7 @@ class Csa2ConsumeCandidates(OpWrapper):
         sched: Optional[torch.Tensor] = None,
         fused: bool = True,
         decode: bool = False,
+        deterministic: bool = False,
     ) -> torch.Tensor:
         from tensorrt_llm.deep_gemm import (
             fp8_fp4_paged_sparse_mqa_logits,
@@ -357,6 +479,7 @@ class Csa2ConsumeCandidates(OpWrapper):
 
         if (
             decode
+            and not deterministic
             and k == topk
             and scores.shape[1] <= cw
             and positions.is_contiguous()
@@ -366,7 +489,8 @@ class Csa2ConsumeCandidates(OpWrapper):
             # mapped to positions in the same launch
             return csa2_sparse_logits_topk(scores, counts, positions, k)
         if (
-            scores.dtype == torch.bfloat16
+            not deterministic
+            and scores.dtype == torch.bfloat16
             and scores.shape[1] <= cw
             and fused_consumer_topk_supported(scores, k)
         ):
@@ -379,7 +503,12 @@ class Csa2ConsumeCandidates(OpWrapper):
         sel = torch.full((n, k), -1, dtype=torch.int32, device=dev)
         zeros = torch.zeros(n, dtype=torch.int32, device=dev)
         ncol = counts.clamp(max=scores.shape[1]).to(torch.int32)  # counts are valid columns
-        torch.ops.trtllm.indexer_topk_prefill(scores, zeros, ncol, sel, k)
+        if deterministic:  # the radix kernel's picks among tied scores may differ between calls
+            from .csa2_indexer_decode import stable_topk_
+
+            stable_topk_(scores, sel, zeros, ncol)
+        else:
+            torch.ops.trtllm.indexer_topk_prefill(scores, zeros, ncol, sel, k)
         live = (sel >= 0) & (
             sel < ncol.unsqueeze(-1)
         )  # the selector leaves unwritten slots on short rows
@@ -404,6 +533,7 @@ class Csa2ConsumeCandidates(OpWrapper):
         sched: Optional[torch.Tensor] = None,
         fused: bool = True,
         decode: bool = False,
+        deterministic: bool = False,
     ) -> torch.Tensor:
         from .csa2_indexer_decode import dequantize_queries
 
@@ -440,6 +570,7 @@ class Csa2ConsumeCandidates(OpWrapper):
         sched: Optional[torch.Tensor] = None,
         fused: bool = True,
         decode: bool = False,
+        deterministic: bool = False,
     ) -> None:
         assert blocks is None or (blocks.dtype == torch.int32 and blocks.shape[0] == w.shape[0]), (
             "blocks is the int32 native block table of `csa2_indexer_descriptors`"

@@ -500,11 +500,11 @@ def check_replicated_placement_matches_one_copy():
 
 @check
 def check_permuted_placement_and_inplace_rewrite_under_graph():
-    """The deployed layer (replicated placement + fused shared expert) in a CUDA graph; then an arbitrary
+    """Capture the replicated layer with SM103 shared experts or SM107 routed experts. Apply a
     valid placement applied to it in place. One graph only: a captured workspace pairing cannot be
     re-fenced eagerly, and every variant here shares the symmetric buffers."""
-    layer = STATE["layer_shared"]
-    real = STATE["shared_ref"][1]
+    layer = STATE.get("layer_shared", STATE["layer_repl"])
+    real = STATE["shared_ref"][1] if layer.shared is not None else None
     x, ids, w = STATE["x"], STATE["ids"], STATE["w"]
     x_s, ids_s, w_s = x.clone(), ids.clone(), w.clone()
     eager = layer.forward(x_s, ids_s, w_s, ROWS).clone()  # also the warm-up the capture needs
@@ -526,7 +526,7 @@ def check_permuted_placement_and_inplace_rewrite_under_graph():
     x_s.copy_(x2), ids_s.copy_(ids2), w_s.copy_(w2)
     graph.replay()
     torch.cuda.synchronize()
-    ref2 = reference(x2, ids2, w2, layer, True, real)
+    ref2 = reference(x2, ids2, w2, layer, layer.shared is not None, real)
     _all_ok(
         _compare(captured, ref2, "graph replay, new rows"), "graph replay new rows vs reference"
     )
@@ -642,6 +642,7 @@ def _run_one_rank() -> int:
     global RANK, WORLD, E2M1, M
     from mpi4py import MPI
 
+    from tensorrt_llm._torch.modeling_v2.catalog._op import Arch
     from tensorrt_llm._torch.modeling_v2.catalog.quantization import fp4_quantize
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe import (
         cute_dsl_megamoe_nvfp4,
@@ -671,7 +672,12 @@ def _run_one_rank() -> int:
         ws=megamoe_workspace,
         quant=fp4_quantize,
     )
-    for check_fn in CHECKS:
+    arch = Arch.SM_107 if torch.cuda.get_device_capability() == (10, 7) else Arch.SM_103
+    checks = CHECKS
+    if arch == Arch.SM_107:
+        sm103_only = (check_fused_shared_expert, check_low_precision_combine_formats)
+        checks = [check_fn for check_fn in checks if check_fn not in sm103_only]
+    for check_fn in checks:
         try:
             if RANK == 0:
                 print(f"[matrix] {check_fn.__name__}", flush=True)
@@ -696,11 +702,12 @@ def _run_one_rank() -> int:
             c.spec["combine"],
         )
         for c in cute_dsl_megamoe_nvfp4.CuteDslMegaMoeNvfp4.CELLS
+        if c.spec.get("arch", arch) == arch
     }
     assert declared <= DRIVEN, (
         f"cells of CuteDslMegaMoeNvfp4.CELLS the matrix never launched: {sorted(declared - DRIVEN, key=str)}"
     )
-    print(f"[rank {RANK}] {len(CHECKS)} checks passed", flush=True)
+    print(f"[rank {RANK}] {len(checks)} checks passed", flush=True)
     return 0
 
 

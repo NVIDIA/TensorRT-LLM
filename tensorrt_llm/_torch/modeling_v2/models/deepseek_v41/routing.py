@@ -18,7 +18,7 @@ with the encoder on. With ``disable_mm_encoder`` on, every target routes to its
 text class, which refuses a context request that carries image input
 (``image_input.py``).
 
-GB300 (sm103) runs the NVFP4 checkpoint. RTX PRO 6000 (sm120) runs the native
+SM103 and SM107 run the NVFP4 checkpoint. RTX PRO 6000 (sm120) runs the native
 release, whose routed experts are MXFP4, on one target: four ranks of one node,
 tensor-parallel attention, the experts split moe_tp2 x moe_ep2.
 """
@@ -31,6 +31,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
 from .limits import (
+    _is_megamoe,
+    bounded_replay_on_generation,
     cep2_refused,
     default_refused,
     dep2_refused,
@@ -43,6 +45,7 @@ from .limits import (
 # sm is part of a target's identity, not a knob: each target's kernels and their
 # tactics are measured on its own GPU.
 _SM = (10, 3)
+_SM107 = (10, 7)
 _SM120 = (12, 0)
 
 # (num_hidden_layers, hidden_size, n_routed_experts, q_lora_rank) of
@@ -100,11 +103,12 @@ def route(
     mapping = model_config.mapping
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
 
-    if compute_capability not in (_SM, _SM120):
+    if compute_capability not in (_SM, _SM107, _SM120):
         raise NoTarget(
             f"compute capability {compute_capability}; the deepseek_v41 targets are written "
-            f"for sm{_SM[0]}{_SM[1]} (GB300) and sm{_SM120[0]}{_SM120[1]} (RTX PRO 6000)"
+            "for sm103, sm107 and sm120"
         )
+    sm107 = compute_capability == _SM107
     sm120 = compute_capability == _SM120
 
     shape = (
@@ -134,7 +138,7 @@ def route(
         wanted = (
             "MXFP4 routed experts (the native DeepSeek-V4.1-Flash release) on sm120"
             if sm120
-            else "NVFP4 routed experts (DeepSeek-V4.1-Flash-NVFP4) on sm103"
+            else "NVFP4 routed experts (DeepSeek-V4.1-Flash-NVFP4) on sm103 or sm107"
         )
         raise NoTarget(f"routed experts {found}; the deepseek_v41 targets load {wanted}")
 
@@ -197,7 +201,60 @@ def route(
     )
     # Which target the layout names; then that target's refusal list (``limits.py``) decides whether it runs this
     # deployment: every engine setting it does not implement is a reason, and ``NoTarget`` names them all.
-    if sm120:
+    if sm107:
+        if images or bounded_replay_on_generation(model_config, llm_args):
+            raise NoTarget("SM107 requires text input without remote-tail replay")
+        # The engine quantization policy normalizes block sizes. Use the checkpoint metadata here.
+        checkpoint = text.to_dict()
+        quant = checkpoint.get("quantization_config") or {}
+        if (
+            not isinstance(quant, dict)
+            or quant.get("weight_block_size") not in (None, [32, 32], (32, 32))
+            or quant.get("scale_fmt") not in (None, "ue8m0")
+        ):
+            raise NoTarget("SM107 requires 32x32 UE8M0 checkpoint scales")
+        spec = model_config.spec_config
+        if spec is not None:
+            if not spec.spec_dec_mode.is_dspark() or not spec.draft_is_embedded_in_target:
+                raise NoTarget("SM107 requires an embedded DSpark draft")
+            if (
+                model_config.quant_config is None
+                or model_config.quant_config.quant_algo != QuantAlgo.FP8_BLOCK_SCALES
+            ):
+                raise NoTarget("SM107 DSpark requires native FP8 block scales")
+        if adp and mapping.world_size == 2:
+            name, refused = "dep2", dep2_refused(model_config, llm_args, sm_version=107)
+        elif adp and mapping.world_size == 16 and _is_megamoe(model_config, llm_args):
+            if not _is_megamoe(model_config, None):
+                raise NoTarget("SM107 DEP16 requires a resolved MEGAMOE_CUTEDSL backend")
+            from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+            if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+                raise NoTarget("SM107 DEP16 context projection requires the Rubin CuTe DSL helpers")
+            name, refused = "dep", dep_refused(model_config, llm_args, sm_version=107)
+        elif (
+            not mapping.enable_attention_dp
+            and mapping.world_size == mapping.tp_size == 16
+            and mapping.moe_tp_size == mapping.moe_ep_size == 4
+            and mapping.gpus_per_node == 4
+        ):
+            from tensorrt_llm._utils import mpi_disabled
+
+            if mpi_disabled():
+                raise NoTarget("SM107 attention replicas require MPI")
+            name, refused = "tep8", tep8_refused(model_config, llm_args)
+        else:
+            raise NoTarget(f"Unsupported SM107 layout or MoE backend for {split}")
+        # K32SharedExpert uses whole K128 tiles and splits K32 blocks over each TP8 replica.
+        alignment = 256 if name == "tep8" else 128
+        width = checkpoint.get("moe_intermediate_size")
+        if not isinstance(width, int) or width <= 0 or width % alignment:
+            refused.append(
+                f"moe_intermediate_size {width} (expected a positive multiple of {alignment})"
+            )
+        if checkpoint.get("n_shared_experts", 1) != 1:
+            refused.append("SM107 requires n_shared_experts=1")
+    elif sm120:
         # sm120: four ranks of one node, tensor-parallel attention without attention DP, the experts split
         # moe_tp2 x moe_ep2 (two expert groups of 192, each expert's intermediate split two ways).
         if not (

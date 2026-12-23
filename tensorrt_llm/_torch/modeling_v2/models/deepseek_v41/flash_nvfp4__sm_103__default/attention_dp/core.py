@@ -1654,7 +1654,10 @@ class PrefillTarget:
                 )
                 for v in core._recovery
             )
-            ctx = dataclasses.replace(ctx, floor=floor[ctx.rid], hist_end=hist_end)
+            hist_rows = tuple(int(v) for v in core._recovery[0])
+            ctx = dataclasses.replace(
+                ctx, floor=floor[ctx.rid], hist_end=hist_end, hist_rows=hist_rows
+            )
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 

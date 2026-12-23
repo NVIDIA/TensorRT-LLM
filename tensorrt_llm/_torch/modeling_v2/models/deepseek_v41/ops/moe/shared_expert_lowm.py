@@ -35,8 +35,9 @@ class SharedExpertLowm(OpWrapper):
     (`swiglu_out_supported`) gate | up stores the clamped SwiGLU itself: the bits of the three launches (gate_up GEMM,
     `swiglu`, down GEMM), which the test checks."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
+        Cell(why="TP8 decode with K32 scales and 64-column padding", spec=dict(m=6, piece=320)),
         Cell(
             why="tep8 decode: six rows (one request, five drafts), 384-wide piece",
             spec=dict(m=6, piece=384),
