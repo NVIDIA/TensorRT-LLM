@@ -1165,10 +1165,11 @@ def test_deco_lse_follows_the_scores(require_deco_kernels, v_dtype: str) -> None
 
     # The padded rows of packed self-attention keep -inf after the K-mean term, also with NaN in
     # their Q, and the padding does not change the other rows.
+    attn_smooth = _backend(num_heads, _kernel_recipe(v_dtype, qk_smoothing=True))
     mask = (torch.arange(seq_len, device=device) < 700)[None].expand(batch_size, -1)
-    _, lse = attn.forward_with_lse(q, k, v, key_padding_mask=mask)
+    _, lse = attn_smooth.forward_with_lse(q, k_tagged, v, key_padding_mask=mask)
     padded_q = q.masked_fill(~mask[:, :, None, None], float("nan"))
-    _, padded_lse = attn.forward_with_lse(padded_q, k, v, key_padding_mask=mask)
+    _, padded_lse = attn_smooth.forward_with_lse(padded_q, k_tagged, v, key_padding_mask=mask)
     assert (padded_lse[:, :, 700:] == -math.inf).all()
     assert torch.equal(padded_lse[:, :, :700], lse[:, :, :700])
     assert lse[:, :, :700].isfinite().all()
@@ -1592,6 +1593,20 @@ def test_deco_kernel_api_host_checks(
     three_heads = q.repeat(1, 1, 2, 1)[:, :, :3].contiguous()
     with pytest.raises(ValueError, match="head count that divides"):
         deco_attention.prepare(three_heads, k, v, workspace, "fp8")
+    if deco_attention.target.kernel_family() == "tcgen05":
+        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.tcgen05.fp8pv.v_pass import (
+            V_BLOCK,
+        )
+
+        # Minimum aligned BF16 token stride where (V_BLOCK - 1) * pitch_bytes >= 2**31.
+        min_stride = (2**31 + (V_BLOCK - 1) * 2 - 1) // ((V_BLOCK - 1) * 2)
+        align_elems = deco_attention.TENSOR_ALIGNMENT // 2
+        stride1 = -(-min_stride // align_elems) * align_elems
+        v_huge = torch.empty(
+            stride1 + shape[2] * HEAD_DIM, dtype=torch.bfloat16, device=device
+        ).as_strided((1, 2, shape[2], HEAD_DIM), (2 * stride1, stride1, HEAD_DIM, 1))
+        with pytest.raises(ValueError, match="V token pitch"):
+            deco_attention.prepare(q[:, :2], k[:, :2], v_huge, workspace, "fp8")
     # rows and valid_seq_lens are read through descriptors that assume 16-byte addresses: a view at an offset
     # of one element is rejected, not misread.
     ints = torch.zeros(9, dtype=torch.int32, device=device)
