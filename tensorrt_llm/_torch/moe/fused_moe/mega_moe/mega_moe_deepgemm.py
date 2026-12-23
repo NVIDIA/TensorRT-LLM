@@ -98,7 +98,7 @@ def _get_dispatch_options(dg: ModuleType, *, default_on_gb300: bool = False):
     elif override != "1":
         return None
     if hasattr(dg, "MegaMoEDispatchOptions") and torch.cuda.get_device_capability() == (10, 3):
-        return dg.MegaMoEDispatchOptions(zero_skip=True, enable_pdl=dg.get_pdl())
+        return dg.MegaMoEDispatchOptions(zero_skip=True)
     return None
 
 

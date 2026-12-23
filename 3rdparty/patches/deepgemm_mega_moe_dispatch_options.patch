@@ -2,24 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
 diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
-index d440ad1..55fdadb 100644
+index d440ad1..63cbb1e 100644
 --- a/csrc/apis/mega_moe.hpp
 +++ b/csrc/apis/mega_moe.hpp
-@@ -180,4 +180,6 @@ static void fp8_fp4_mega_moe(
+@@ -180,3 +180,4 @@ static void fp8_fp4_mega_moe(
      const std::optional<float>& situ_beta_opt,
 -    const std::optional<float>& situ_linear_beta_opt
 +    const std::optional<float>& situ_linear_beta_opt,
-+    const std::tuple<bool, std::optional<bool>>& dispatch_options
++    const bool zero_skip
  ) {
-+    const auto [zero_skip, enable_pdl] = dispatch_options;
-     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
-@@ -300,3 +302,4 @@ static void fp8_fp4_mega_moe(
+@@ -300,3 +301,3 @@ static void fp8_fp4_mega_moe(
                                 activation_clamp, fast_math,
 -                               use_situ, situ_beta, situ_linear_beta);
-+                               use_situ, situ_beta, situ_linear_beta,
-+                               zero_skip, enable_pdl);
++                               use_situ, situ_beta, situ_linear_beta, zero_skip);
      } else {
-@@ -425,3 +428,10 @@ static void register_apis(pybind11::module_& m) {
+@@ -425,3 +426,9 @@ static void register_apis(pybind11::module_& m) {
      m.def("fp4_fp4_mega_moe", &nvfp4::fp4_fp4_mega_moe);
 -    m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe);
 +    using pybind11::arg;
@@ -28,36 +25,29 @@ index d440ad1..55fdadb 100644
 +          arg("cumulative_local_expert_recv_stats"), arg("sym_buffer"), arg("sym_buffer_ptrs"),
 +          arg("rank_idx"), arg("num_max_tokens_per_rank"), arg("num_experts"), arg("num_topk"),
 +          arg("recipe"), arg("activation"), arg("activation_clamp"), arg("fast_math"),
-+          arg("situ_beta"), arg("situ_linear_beta"),
-+          arg("dispatch_options") = std::make_tuple(false, std::optional<bool>{}));
++          arg("situ_beta"), arg("situ_linear_beta"), arg("zero_skip") = false);
      m.def("bf16_mega_moe", &bf16_mega_moe);
 diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
-index 8f93050..239dbca 100644
+index 8f93050..103621b 100644
 --- a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
 +++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
 @@ -36,3 +36,4 @@ static void sm100_fp8_fp4_mega_moe(
      const float& situ_beta,
 -    const float& situ_linear_beta
 +    const float& situ_linear_beta,
-+    bool zero_skip, const std::optional<bool>& enable_pdl
++    const bool zero_skip
  ) {
-@@ -189,3 +190,4 @@ static void __instantiate_kernel() {{
+@@ -189,3 +190,3 @@ static void __instantiate_kernel() {{
          {}, {}, {},
 -        {}
-+        {},
 +        {}, {}
      >);
-@@ -209,3 +211,5 @@ static void __instantiate_kernel() {{
+@@ -209,3 +210,4 @@ static void __instantiate_kernel() {{
          to_string(situ_beta), to_string(situ_linear_beta),
 -        to_string(l1_weights.scalar_type())));
 +        to_string(l1_weights.scalar_type()),
-+        zero_skip ? "true" : "false",
-+        enable_pdl.value_or(false) ? "true" : "false"));
++        zero_skip ? "true" : "false"));
  
-@@ -218,2 +222,3 @@ static void __instantiate_kernel() {{
-             .cluster_dim = dim3(2, 1, 1),
-+            .enable_pdl = enable_pdl,
-         },
 diff --git a/deep_gemm/__init__.py b/deep_gemm/__init__.py
 index 4d6887d..c65fdaf 100644
 --- a/deep_gemm/__init__.py
@@ -67,12 +57,12 @@ index 4d6887d..c65fdaf 100644
 +    MegaMoEDispatchOptions,
      SymmBuffer,
 diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
-index 9abdfd8..a6bf471 100644
+index 9abdfd8..2362dc5 100644
 --- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
 +++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
 @@ -41,2 +41,3 @@ template <
      typename weight_dtype_t,
-+    bool kZeroSkip = false, bool kEnablePDL = false,
++    bool kZeroSkip = false,
      bool kHasShared = (kNumSharedExperts > 0),
 @@ -367,25 +368,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
  
@@ -133,24 +123,8 @@ index 9abdfd8..a6bf471 100644
 +                const auto sent = *workspace.get_expert_send_count_ptr(i);
 +                const auto expert_status = kZeroSkip ? (static_cast<uint64_t>(kNumSMs) << 32) | sent : sent;
                  *sym_buffer.map(
-@@ -688,2 +696,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
-         );
-+        if constexpr (kEnablePDL) {
-+            // CTA 0 cannot trigger until the cleanup barrier has received every peer signal.
-+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
-+            if (thread_idx == 0)
-+                cudaTriggerProgrammaticLaunchCompletion();
-+        }
-     } else if (warp_idx == kNumDispatchWarps) {
-@@ -1511,2 +1525,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
-         }
-+        if constexpr (kEnablePDL) {
-+            ptx::tma_store_wait<0>();
-+            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
-+        }
-     }
 diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
-index 0482ef5..ff51e3c 100644
+index 0482ef5..2ebfe7f 100644
 --- a/deep_gemm/mega/__init__.py
 +++ b/deep_gemm/mega/__init__.py
 @@ -3,3 +3,3 @@ import types
@@ -158,25 +132,24 @@ index 0482ef5..ff51e3c 100644
 -from typing import Tuple, Optional, Union
 +from typing import NamedTuple, Tuple, Optional, Union
  from ..utils.math import align
-@@ -230,2 +230,9 @@ def _validate_nvfp4_weights(buffer, l1, l2):
+@@ -230,2 +230,8 @@ def _validate_nvfp4_weights(buffer, l1, l2):
  
 +class MegaMoEDispatchOptions(NamedTuple):
-+    """Set enable_pdl to None to inherit the launch policy without an early trigger."""
++    """Skip dispatch work for empty CTAs and experts with zero tokens."""
 +
 +    zero_skip: bool = False
-+    enable_pdl: Optional[bool] = None
 +
 +
  def fp8_fp4_mega_moe(y: torch.Tensor,
-@@ -242,3 +249,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+@@ -242,3 +248,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                       situ_beta: Optional[float] = None,
 -                     situ_linear_beta: Optional[float] = None):
 +                     situ_linear_beta: Optional[float] = None,
 +                     *,
 +                     dispatch_options: MegaMoEDispatchOptions = MegaMoEDispatchOptions()):
      if not isinstance(sym_buffer, SymmBuffer):
-@@ -259,3 +268,3 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+@@ -259,3 +267,3 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
          activation, activation_clamp,
 -        fast_math, situ_beta, situ_linear_beta
-+        fast_math, situ_beta, situ_linear_beta, dispatch_options
++        fast_math, situ_beta, situ_linear_beta, dispatch_options.zero_skip
      )

@@ -57,11 +57,7 @@ def _check_rollout(dg) -> None:
         assert _get_dispatch_options(dg) is None
         patch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", "1")
         assert _get_dispatch_options(ModuleType("legacy_deep_gemm")) is None
-        for pdl in (False, True):
-            dg.set_pdl(pdl)
-            assert _get_dispatch_options(dg) == dg.MegaMoEDispatchOptions(
-                zero_skip=True, enable_pdl=pdl
-            )
+        assert _get_dispatch_options(dg) == dg.MegaMoEDispatchOptions(zero_skip=True)
 
 
 def _check_pdl_edge(graph: torch.cuda.CUDAGraph, expected: bool) -> None:
@@ -110,14 +106,7 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
     bits = y.view(torch.int16)
     first_output = torch.empty_like(y)
     first_bits = first_output.view(torch.int16)
-    options = dg.MegaMoEDispatchOptions
-    all_enabled = options(zero_skip=True, enable_pdl=True)
-    cases = (
-        options(),
-        options(zero_skip=True, enable_pdl=False),
-        options(enable_pdl=True),
-        all_enabled,
-    )
+    enabled = dg.MegaMoEDispatchOptions(zero_skip=True)
 
     def launch(output, dispatch_options) -> None:
         run_deepgemm_mega_moe(
@@ -148,17 +137,15 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
         references.append(bits.clone())
     torch.cuda.synchronize()
     assert not tokens or not torch.equal(*references)
-    if not ragged:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", "1")
-            dg.set_pdl(False)
-            stage(0)
-            launch(y, _get_dispatch_options(dg))
-            assert torch.equal(bits, references[0])
-            dg.set_pdl(True)
 
-    # With the original NVLink barriers, a peer can use the unmodified API.
-    for dispatch_options in cases if ragged else (all_enabled, None if rank else all_enabled):
+    # Zero-skip must inherit the global PDL policy and interoperate with an unpatched peer.
+    cases = (
+        [(True, None), (True, enabled)]
+        if ragged
+        else [(False, enabled), (True, enabled), (True, None if rank else enabled)]
+    )
+    for pdl, dispatch_options in cases:
+        dg.set_pdl(pdl)
         stage(0)
         launch(y, dispatch_options)
         assert torch.equal(bits, references[0]), dispatch_options
@@ -166,8 +153,7 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
         with torch.cuda.graph(graph):
             launch(first_output, dispatch_options)
             launch(y, dispatch_options)
-        # The global policy is on. Only an explicit False should disable PDL.
-        _check_pdl_edge(graph, dispatch_options is None or dispatch_options.enable_pdl is not False)
+        _check_pdl_edge(graph, pdl)
         for replay in range(16):
             index = replay % 2
             stage(index)
@@ -202,7 +188,7 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
                 l2,
                 buffer,
                 cumulative_local_expert_recv_stats=stats,
-                dispatch_options=all_enabled,
+                dispatch_options=enabled,
             )
 
         # Keep a direct PDL edge, then replace inputs and routes inside the same graph.

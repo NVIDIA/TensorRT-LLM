@@ -4484,9 +4484,8 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     # Changing only the dispatch options needs a separate JIT warmup.
     opted_in = make_layer(4)
     opted_in._dg.MegaMoEDispatchOptions = collections.namedtuple(
-        "MegaMoEDispatchOptions", ["zero_skip", "enable_pdl"]
+        "MegaMoEDispatchOptions", ["zero_skip"]
     )
-    opted_in._dg.get_pdl = lambda: True
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
     assert resolve(opted_in._dg) is None
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
@@ -4509,7 +4508,7 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     _enable_dspark_draft_moe(SimpleNamespace(backend=opted_in))
     opted_in._prime_kernels()
     opted_in._dg.fp8_fp4_mega_moe.assert_called_once()
-    assert opted_in._dg.fp8_fp4_mega_moe.call_args.kwargs["dispatch_options"] == (True, True)
+    assert opted_in._dg.fp8_fp4_mega_moe.call_args.kwargs["dispatch_options"] == (True,)
 
 
 @pytest.mark.cpu_only
