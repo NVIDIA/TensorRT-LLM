@@ -317,6 +317,7 @@ def combine_routes(
     out_dtype: torch.dtype,
     append: torch.Tensor | None,
     out: torch.Tensor | None = None,
+    wide_dep16: bool = False,
 ) -> torch.Tensor:
     """The per-route output norm and the weighted sum of a rank's routes, as one kernel, on what
     `routed_rows` returns. `[num_tokens, hidden]` in `out_dtype`, or with `append`
@@ -329,6 +330,8 @@ def combine_routes(
     else:
         assert out.shape == (out_rows, hidden) and out.dtype == out_dtype
         assert out.is_contiguous() and out.device == rows.device
+    # Wide DEP16 steps have many rows but few local routes per row. Fewer warps
+    # let more rows share an SM without changing which routes the program reads.
     _expert_norm_combine_kernel[(out_rows,)](
         out,
         rows,
@@ -347,7 +350,7 @@ def combine_routes(
         HIDDEN=hidden,
         BLOCK_H=triton.next_power_of_2(hidden),
         APPEND=append is not None,
-        num_warps=_COMBINE_WARPS,
+        num_warps=4 if wide_dep16 else _COMBINE_WARPS,
     )
     return out
 
@@ -636,6 +639,7 @@ class ErgoMxfp4Experts(OpWrapper):
             out_dtype=out_dtype,
             append=append,
             out=output,
+            wide_dep16=dep16_verify and exchange is not None and _dep16_tile(num_tokens) == 128,
         )
         # Combine widens BF16 owner sums to FP32 and rounds their pairwise sum to BF16.
         return exchange.combine(partials) if exchange is not None else partials
