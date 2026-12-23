@@ -377,15 +377,8 @@ def cute_dsl_fmha_plp_fwd(
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
         logger.info(f"Compiling CuTe DSL PLP attention kernel for {key} ...")
-        # Paired operands with FP8 P and V, no exact keys, the bias of the keys in the values.
         kernel = BlackwellPlpAttentionForward(
-            exact_keys=0,
             is_persistent=is_persistent,
-            pair=True,
-            pv_fp8=True,
-            tc_bias=True,
-            exact_score_only=False,
-            bias_in_values=True,
             kv_multicast=kv_multicast,
             tail_config=tail,
             pack_query_tail=packed_tail,
