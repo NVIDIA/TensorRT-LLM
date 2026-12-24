@@ -162,7 +162,7 @@ if TYPE_CHECKING:
     from .kernels.replica_router import BalancedSlotPlan
     from .kernels.routed_experts import DecodeExpertPlan
     from .kernels.small_projection import SharedProjectionPlan
-    from .ops.moe.context_experts import ContextExperts
+    from .ops.moe.context_experts import ContextExperts, DecodeExperts
     from .ops.residual.ergo_gated_residual import VerifyResidualPlan
     from .paged_attention import PagedGlobalAttention as AggregateGlobalAttention
 
@@ -260,6 +260,16 @@ class LayerWeights(NamedTuple):
     shared_up: torch.Tensor | None
     shared_down: torch.Tensor | None
     shared_norm: torch.Tensor | None
+
+
+class ExpertStep(NamedTuple):
+    """The residual writes quantized inputs directly to the selected expert workspace."""
+
+    inputs: tuple[torch.Tensor, torch.Tensor]
+    forward: Callable[
+        [LayerWeights, torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor],
+    ]
 
 
 def _layer_views(
@@ -591,6 +601,7 @@ class ErgoDecoder(DecoderModel):
         self.comm: NVLinkOneSided | None = None
         self._prefill: "LayerTarget | None" = None
         self._decode: "LayerTarget | None" = None
+        self._decode_experts: DecodeExperts | None = None
 
     def _declare_global_storage(self) -> None:
         cfg = self.checkpoint
@@ -894,6 +905,12 @@ class LayerTarget:
         )
         self._router_plan = ReplicaRouterPlan.build(device, self._expert_ranks, self._enable_pdl)
 
+    def _bind_expert_step(
+        self, rows: int, spec_metadata: DFlashSpecMetadata | None
+    ) -> ExpertStep | None:
+        """Optionally bind a verification schedule for a uniform batch across all ranks."""
+        return None
+
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
         if self._quantized_join_min_rows is not None and rows >= self._quantized_join_min_rows:
             return self._prefill_sms
@@ -1108,8 +1125,14 @@ class LayerTarget:
             and num_tokens == attn_metadata.num_seqs * QUERY_ROWS
         )
         expert_opts = attn_opts
-        if uniform_verify and expert_join_sms and pdl and self._verify_residual is not None:
-            expert_opts = {**attn_opts, "verify_plan": self._verify_residual}
+        expert_step = None
+        if uniform_verify and expert_join_sms and pdl:
+            if dp_sizes is None:
+                expert_step = self._bind_expert_step(num_tokens, spec_metadata)
+            if expert_step is not None:
+                expert_output = expert_step.inputs
+            elif self._verify_residual is not None:
+                expert_opts = {**attn_opts, "verify_plan": self._verify_residual}
         projections = self._projections if captured and num_tokens == QUERY_ROWS else None
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)
         projected = self._projected_attention(attn_metadata, x, pos)
@@ -1245,6 +1268,8 @@ class LayerTarget:
                         **join_options,
                     )
                 del up, f
+            elif expert_step is not None:
+                h, x = expert_step.forward(L, x, h, next_norm)
             else:
                 prefetch = None
                 if projections is not None and i + 1 < len(self._layers):

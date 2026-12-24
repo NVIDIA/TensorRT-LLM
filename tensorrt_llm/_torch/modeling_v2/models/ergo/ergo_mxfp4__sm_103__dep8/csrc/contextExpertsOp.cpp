@@ -1,81 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ergo/csrc/expertBinding.h"
 #include "ergo/ergo_mxfp4__sm_103__dep8/csrc/contextExperts.h"
-#include "tensorrt_llm/modeling_v2/common/torchLibrary.h"
-
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-
-#include <cmath>
-#include <vector>
-
-TRTLLM_MV2_NAMESPACE_BEGIN
-
-namespace
-{
-std::vector<int64_t> contextExpertLayout()
-{
-    // Test the tensor map format on the active driver before any rank allocates peers.
-    auto probe = at::empty({128}, at::TensorOptions().device(at::kCUDA).dtype(at::kByte));
-    if (!kernels::supportsContextExperts(probe.mutable_data_ptr()))
-    {
-        return {};
-    }
-    auto const layout = kernels::contextLayout();
-    return {layout.bytes, layout.activation, layout.scales, layout.expertIds, layout.weights};
-}
-
-at::Tensor contextExperts(at::TensorList buffers, int64_t rank, at::Tensor const& fc1, at::Tensor const& fc1Scales,
-    at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma, int64_t rows, double eps,
-    int64_t timeoutSeconds)
-{
-    using namespace kernels;
-    TORCH_CHECK(
-        buffers.size() == kRanks && rank >= 0 && rank < kRanks, "Expected eight peer buffers and a valid EP rank");
-    TORCH_CHECK(rows > 0 && rows <= kMaxRows, "Expected one to 8192 local rows");
-    TORCH_CHECK(timeoutSeconds > 0 && timeoutSeconds <= 86400, "Invalid expert communication timeout");
-    float const epsilon = static_cast<float>(eps);
-    TORCH_CHECK(std::isfinite(epsilon) && epsilon > 0.0f, "Expected finite positive RMSNorm epsilon");
-    TORCH_CHECK(fc1.is_cuda(), "Expected CUDA expert weights");
-    c10::cuda::CUDAGuard const deviceGuard(fc1.device());
-
-    auto const check = [&](at::Tensor const& tensor, at::ScalarType dtype, at::IntArrayRef shape)
-    {
-        TORCH_CHECK(tensor.device() == fc1.device() && tensor.scalar_type() == dtype && tensor.is_contiguous()
-                && tensor.sizes() == shape && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 128 == 0,
-            "Expected contiguous, aligned ", dtype, " on ", fc1.device(), " with shape ", shape);
-    };
-    check(fc1, at::kByte, {kExpertsPerRank, kIntermediate, kHidden / 2});
-    check(fc1Scales, at::kByte, {kExpertsPerRank, kIntermediate, kHidden / 32});
-    check(fc2, at::kByte, {kExpertsPerRank, kHidden, kIntermediate / 2});
-    check(fc2Scales, at::kByte, {kExpertsPerRank, kHidden, kIntermediate / 32});
-    check(gamma, at::kFloat, {kExpertsPerRank, kHidden});
-
-    auto const bytes = contextLayout().bytes;
-    std::array<int64_t, kRanks> peers{};
-    for (int i = 0; i < kRanks; ++i)
-    {
-        check(buffers[i], at::kByte, {bytes});
-        peers[i] = reinterpret_cast<int64_t>(buffers[i].mutable_data_ptr());
-        for (int j = 0; j < i; ++j)
-        {
-            TORCH_CHECK(std::abs(peers[i] - peers[j]) >= bytes, "Overlapping expert peer arenas");
-        }
-    }
-
-    auto const stream = at::cuda::getCurrentCUDAStream(fc1.get_device());
-    auto out = at::empty({rows, kHidden}, fc1.options().dtype(at::kBFloat16));
-    auto const result = invokeContextExperts(peers, rank, fc1.const_data_ptr(), fc1Scales.const_data_ptr(),
-        fc2.const_data_ptr(), fc2Scales.const_data_ptr(), gamma.const_data_ptr<float>(), static_cast<int>(rows),
-        epsilon, static_cast<unsigned>(timeoutSeconds), out.mutable_data_ptr(), stream);
-    TORCH_CHECK(result == cudaSuccess, "Ergo context expert launch failed: ", cudaGetErrorString(result));
-    return out;
-}
-} // namespace
-
-TRTLLM_MV2_NAMESPACE_END
 
 TRTLLM_MV2_LIBRARY_FRAGMENT(m)
 {
@@ -87,10 +14,10 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
 
 TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)
 {
-    m.impl("context_expert_layout", &TRTLLM_MV2_NS::contextExpertLayout);
+    m.impl("context_expert_layout", &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::ContextExperts>::probe);
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
-    m.impl("context_experts", &TRTLLM_MV2_NS::contextExperts);
+    m.impl("context_experts", &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::ContextExperts>::run);
 }
