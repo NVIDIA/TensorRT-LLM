@@ -168,6 +168,16 @@ class EncoderConfig(RunnerConfig):
                 else:
                     raise ValueError(config_error)
 
+        if multi_item_layouts:
+            # torch.compile runs the scorer's own forward. Other wrappers must opt in themselves.
+            scorer = model._orig_mod if type(model) is torch._dynamo.OptimizedModule else model
+            if vars(type(scorer)).get("supports_multi_item_padding") is not True:
+                logger.warning(
+                    f"{type(scorer).__name__} does not declare supports_multi_item_padding. "
+                    "Multi-item capture is disabled. Multi-item requests will run eagerly."
+                )
+                multi_item_layouts = ()
+
         feature_shape = None
         feature_dtype = None
         fixed_seq_len = None
@@ -1022,14 +1032,6 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         )
 
     @cached_property
-    def _supports_multi_item_padding(self) -> bool:
-        # torch.compile runs the scorer's own forward. Other wrappers must opt in themselves.
-        scorer = self._model
-        if type(scorer) is torch._dynamo.OptimizedModule:
-            scorer = scorer._orig_mod
-        return vars(type(scorer)).get("supports_multi_item_padding") is True
-
-    @cached_property
     def _has_dynamic_per_tensor_scales(self) -> bool:
         """Check the loaded linear layers once, on the first padded graph hit."""
         from tensorrt_llm._torch.modules.linear import (
@@ -1066,12 +1068,6 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         assert metadata is not None
 
         needs_padding = tuple(seq_lens) != key.seq_lens
-        # Python item boundaries are fixed at capture. Only device masks change on replay.
-        supports_padding = self._supports_multi_item_padding
-        if not supports_padding and (
-            needs_padding or multi_item_part_lens != metadata.multi_item_part_lens
-        ):
-            return None
         # Dummy tokens can change the activation maximum used to quantize real tokens.
         if needs_padding and self._has_dynamic_per_tensor_scales:
             return None
@@ -1102,9 +1098,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                 )
                 offset += length
 
-        # Only opted-in scorers can have changed the captured mask on a prior replay.
-        if supports_padding:
-            metadata.update_multi_item_cuda_graph(padded_parts)
+        metadata.update_multi_item_cuda_graph(padded_parts)
         return EncoderPreparedInputs(
             {
                 **self._stage_encoder_tokens(padded_input_ids, key.seq_lens, padded_parts),
@@ -1188,8 +1182,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             self._execute_prepared,
         )
         self._capture_multi_item_cuda_graphs()
-        if graph_runner.config.multi_item_seq_lens:
-            graph_runner.release_unused_extra_inputs()
+        graph_runner.release_unused_extra_inputs()
         self._run_warmup_shapes(
             [
                 (

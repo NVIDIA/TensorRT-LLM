@@ -229,7 +229,9 @@ a warning.
 
 ### Multi-item scoring
 
-For a single-GPU FlashInfer token encoder without MLA, set
+Multi-item CUDA graphs require a single-GPU FlashInfer token encoder without
+MLA and a scorer that declares `supports_multi_item_padding = True`.
+`Qwen3ForCausalLM` declares this flag. For example, set
 `EncodeCudaGraphConfig(multi_item_seq_lens=[[19, 20]])` to capture a batch of two
 packed requests in that order. Call `llm.encode(..., batch_indexed_model_output=False)`
 for per-token logits. With `enable_padding=True`, each request width rounds up to
@@ -255,8 +257,9 @@ concrete model class only if the full forward pass satisfies both conditions.
 
 For example, `TritonFP8QDQLinearMethod` without a static input scale can
 change real-token logits when padding changes the input maximum. Leave the
-flag unset in this case. The scorer can still replay requests that match
-the captured widths and item boundaries.
+flag unset in this case. Without the declaration, the runner warns at startup
+and skips multi-item capture. All multi-item requests then run eagerly,
+including requests that match the configured widths exactly.
 
 Even layouts within the encoder's shape limits can exhaust GPU memory during
 capture and prevent the worker from starting. Restart with fewer or smaller
