@@ -51,7 +51,8 @@ std::atomic<DiskIoPoolCore*> gDiskIoPool{nullptr};
 
 bool canInstanceStage(std::shared_ptr<DiskWriteBehindInstance> const& inst) noexcept
 {
-    return inst != nullptr && inst->active && inst->effectiveLimit > 0;
+    return inst != nullptr && inst->active.load(std::memory_order_acquire)
+        && inst->effectiveLimit.load(std::memory_order_acquire) > 0;
 }
 
 bool matchTransferWritePos(void const* owner, int fd, ssize_t pos) noexcept
@@ -108,6 +109,7 @@ struct SyncDiskToHostTask
 {
     MemAddress dst;
     DiskAddress src;
+    uint64_t fileGeneration = 0;
     std::shared_ptr<DiskFileHandle> fileHandle;
 };
 
@@ -123,6 +125,7 @@ struct SyncDiskToDiskTask
     DiskAddress dst;
     DiskAddress src;
     uint64_t dstFileGeneration = 0;
+    uint64_t srcFileGeneration = 0;
     std::shared_ptr<DiskPageSlotState> dstSlot;
     uint64_t dstWriteSeq = 0;
     std::shared_ptr<DiskFileHandle> dstFileHandle;
@@ -296,12 +299,13 @@ bool cancelDiskTransfer(
             bool const retired = w.fileHandle != nullptr && w.fileHandle->retired.load(std::memory_order_acquire);
             if (w.slot != nullptr)
             {
-                transfer->writeBehind->cancelPreparedWrite(w.slot, markFailed && !retired, w.writeSeq);
+                transfer->writeBehind->cancelPreparedWrite(
+                    w.slot, markFailed && !retired, w.writeSeq, transfer->numBytes);
             }
             else if (markFailed && !retired)
             {
-                transfer->writeBehind->recordUntrackedWriteFailure(
-                    w.fd, w.fileGeneration, w.pos, transfer->submitOrder);
+                transfer->writeBehind->recordUntrackedWriteFailure(w.fd, w.fileGeneration, w.pos, transfer->submitOrder,
+                    nullptr, /*isRepeatPiece=*/false, transfer->numBytes);
             }
         }
         size_t const unconsumed = transfer->unconsumedStagingBytes.exchange(0, std::memory_order_acq_rel);
@@ -334,11 +338,12 @@ CUDA_CB void hostFnDiskToDiskCopy(CUstream, CUresult status, void* userData) noe
                 = t.dstFileHandle != nullptr && t.dstFileHandle->retired.load(std::memory_order_acquire);
             if (t.dstSlot != nullptr)
             {
-                wb.cancelPreparedWrite(t.dstSlot, /*markFailed=*/!dstRetired, t.dstWriteSeq);
+                wb.cancelPreparedWrite(t.dstSlot, /*markFailed=*/!dstRetired, t.dstWriteSeq, data->numBytes);
             }
             else if (!dstRetired)
             {
-                wb.recordUntrackedWriteFailure(t.dst.fd, t.dstFileGeneration, t.dst.pos, data->submitOrder);
+                wb.recordUntrackedWriteFailure(t.dst.fd, t.dstFileGeneration, t.dst.pos, data->submitOrder, nullptr,
+                    /*isRepeatPiece=*/false, data->numBytes);
             }
         }
         data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
@@ -357,11 +362,12 @@ CUDA_CB void hostFnDiskToDiskCopy(CUstream, CUresult status, void* userData) noe
                 = t.dstFileHandle != nullptr && t.dstFileHandle->retired.load(std::memory_order_acquire);
             if (t.dstSlot != nullptr)
             {
-                wb.cancelPreparedWrite(t.dstSlot, /*markFailed=*/!dstRetired, t.dstWriteSeq);
+                wb.cancelPreparedWrite(t.dstSlot, /*markFailed=*/!dstRetired, t.dstWriteSeq, data->numBytes);
             }
             else if (!dstRetired)
             {
-                wb.recordUntrackedWriteFailure(t.dst.fd, t.dstFileGeneration, t.dst.pos, data->submitOrder);
+                wb.recordUntrackedWriteFailure(t.dst.fd, t.dstFileGeneration, t.dst.pos, data->submitOrder, nullptr,
+                    /*isRepeatPiece=*/false, data->numBytes);
             }
         }
         data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
@@ -374,17 +380,20 @@ CUDA_CB void hostFnDiskToDiskCopy(CUstream, CUresult status, void* userData) noe
     for (auto const& t : data->tasks)
     {
         bool const srcRetired = t.srcFileHandle != nullptr && t.srcFileHandle->retired.load(std::memory_order_acquire);
+        bool const readOk = !srcRetired
+            && wb.readPageSync(t.src.fd, t.src.pos, buffer.data(), data->numBytes, t.srcFileHandle,
+                /*leaseHeld=*/t.srcFileHandle != nullptr, t.srcFileGeneration);
         bool const dstRetired = t.dstFileHandle != nullptr && t.dstFileHandle->retired.load(std::memory_order_acquire);
-        bool const readOk = !srcRetired && wb.readPageSync(t.src.fd, t.src.pos, buffer.data(), data->numBytes);
         if (!readOk)
         {
             if (t.dstSlot != nullptr)
             {
-                wb.cancelPreparedWrite(t.dstSlot, /*markFailed=*/!dstRetired, t.dstWriteSeq);
+                wb.cancelPreparedWrite(t.dstSlot, /*markFailed=*/!dstRetired, t.dstWriteSeq, data->numBytes);
             }
             else if (!dstRetired)
             {
-                wb.recordUntrackedWriteFailure(t.dst.fd, t.dstFileGeneration, t.dst.pos, data->submitOrder);
+                wb.recordUntrackedWriteFailure(t.dst.fd, t.dstFileGeneration, t.dst.pos, data->submitOrder, nullptr,
+                    /*isRepeatPiece=*/false, data->numBytes);
             }
             allOk = false;
             continue;
@@ -393,14 +402,14 @@ CUDA_CB void hostFnDiskToDiskCopy(CUstream, CUresult status, void* userData) noe
         {
             if (t.dstSlot != nullptr)
             {
-                wb.cancelPreparedWrite(t.dstSlot, /*markFailed=*/false, t.dstWriteSeq);
+                wb.cancelPreparedWrite(t.dstSlot, /*markFailed=*/false, t.dstWriteSeq, data->numBytes);
             }
             allOk = false;
             continue;
         }
         uint64_t const seq = t.dstWriteSeq != 0 ? t.dstWriteSeq : data->submitOrder;
-        bool const writeOk
-            = wb.writePageSync(t.dstSlot, t.dst.fd, t.dstFileGeneration, t.dst.pos, buffer.data(), data->numBytes, seq);
+        bool const writeOk = wb.writePageSync(t.dstSlot, t.dst.fd, t.dstFileGeneration, t.dst.pos, buffer.data(),
+            data->numBytes, seq, t.dstFileHandle, /*leaseHeld=*/t.dstFileHandle != nullptr);
         if (!writeOk)
         {
             allOk = false;
@@ -426,8 +435,9 @@ CUDA_CB void hostFnDiskToHostCopy(CUstream, CUresult status, void* userData) noe
     for (auto const& t : data->tasks)
     {
         bool const retired = t.fileHandle != nullptr && t.fileHandle->retired.load(std::memory_order_acquire);
-        bool const ok
-            = !retired && wb.readPageSync(t.src.fd, t.src.pos, reinterpret_cast<void*>(t.dst), data->numBytes);
+        bool const ok = !retired
+            && wb.readPageSync(t.src.fd, t.src.pos, reinterpret_cast<void*>(t.dst), data->numBytes, t.fileHandle,
+                /*leaseHeld=*/t.fileHandle != nullptr, t.fileGeneration);
         success = success && ok;
     }
     if (!success)
@@ -448,11 +458,12 @@ CUDA_CB void hostFnHostToDiskCopy(CUstream, CUresult status, void* userData) noe
             bool const retired = t.fileHandle != nullptr && t.fileHandle->retired.load(std::memory_order_acquire);
             if (t.slot != nullptr)
             {
-                wb.cancelPreparedWrite(t.slot, /*markFailed=*/!retired, t.writeSeq);
+                wb.cancelPreparedWrite(t.slot, /*markFailed=*/!retired, t.writeSeq, data->numBytes);
             }
             else if (!retired)
             {
-                wb.recordUntrackedWriteFailure(t.dst.fd, t.fileGeneration, t.dst.pos, data->submitOrder);
+                wb.recordUntrackedWriteFailure(t.dst.fd, t.fileGeneration, t.dst.pos, data->submitOrder, nullptr,
+                    /*isRepeatPiece=*/false, data->numBytes);
             }
         }
         data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
@@ -466,14 +477,15 @@ CUDA_CB void hostFnHostToDiskCopy(CUstream, CUresult status, void* userData) noe
         {
             if (t.slot != nullptr)
             {
-                wb.cancelPreparedWrite(t.slot, /*markFailed=*/false, t.writeSeq);
+                wb.cancelPreparedWrite(t.slot, /*markFailed=*/false, t.writeSeq, data->numBytes);
             }
             success = false;
             continue;
         }
         uint64_t const seq = t.writeSeq != 0 ? t.writeSeq : data->submitOrder;
-        bool const ok = wb.writePageSync(
-            t.slot, t.dst.fd, t.fileGeneration, t.dst.pos, reinterpret_cast<void const*>(t.src), data->numBytes, seq);
+        bool const ok = wb.writePageSync(t.slot, t.dst.fd, t.fileGeneration, t.dst.pos,
+            reinterpret_cast<void const*>(t.src), data->numBytes, seq, t.fileHandle,
+            /*leaseHeld=*/t.fileHandle != nullptr);
         success = success && ok;
     }
     data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
@@ -719,6 +731,18 @@ std::shared_ptr<DiskFileHandle> registerDiskWriteBehindOwnedFile(
     return diskWriteBehind().registerOwnedFile(fd, instance);
 }
 
+DiskEmergencyBitmapReservation prepareDiskWriteBehindFileSlots(
+    std::shared_ptr<DiskFileHandle> const& handle, size_t slotSize, size_t slotCount)
+{
+    return diskWriteBehind().prepareFileSlots(handle, slotSize, slotCount);
+}
+
+void commitDiskWriteBehindFileSlots(
+    std::shared_ptr<DiskFileHandle> const& handle, DiskEmergencyBitmapReservation& reservation) noexcept
+{
+    diskWriteBehind().commitFileSlots(handle, reservation);
+}
+
 void reserveDiskWriteBehindFileSlots(std::shared_ptr<DiskFileHandle> const& handle, size_t slotSize, size_t slotCount)
 {
     diskWriteBehind().reserveFileSlots(handle, slotSize, slotCount);
@@ -858,7 +882,7 @@ void waitForDiskFileIo(std::shared_ptr<DiskFileHandle> const& handle) noexcept
     handle->waitOpsIdle();
 }
 
-void configureAsyncDiskIo(size_t numThreads) noexcept
+bool configureAsyncDiskIo(size_t numThreads) noexcept
 {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -871,11 +895,11 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
                 "for %zu",
                 current, numThreads);
         }
-        return;
+        return true;
     }
     if (numThreads == 0)
     {
-        return;
+        return false;
     }
     auto* pool = gDiskIoPool.load();
     if (pool == nullptr)
@@ -883,7 +907,7 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
         pool = new (std::nothrow) DiskIoPoolCore;
         if (pool == nullptr)
         {
-            return;
+            return false;
         }
         pool->setWriteBehind(&diskWriteBehind());
         gDiskIoPool.store(pool, std::memory_order_release);
@@ -893,10 +917,11 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
     if (started == 0)
     {
         TLLM_LOG_WARNING("[kvCacheManagerV2Utils] no disk I/O thread started; using synchronous disk I/O");
-        return;
+        return false;
     }
     gAsyncDiskIoThreads.store(started, std::memory_order_release);
     TLLM_LOG_INFO("[kvCacheManagerV2Utils] async disk I/O: threads=%zu max_write_threads=%zu", started, maxWriters);
+    return true;
 }
 
 namespace
@@ -975,20 +1000,6 @@ CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize
 
     auto& wb = diskWriteBehind();
     bool const tracked = wb.hasTrackedState();
-    if (tracked)
-    {
-        ResolvedFileCache srcCache;
-        for (auto const& task : tasks)
-        {
-            srcCache.resolve(wb, task.src.fd);
-            if (!wb.preflightReadSourceResolved(task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst))
-            {
-                tLastDiskPreflightRejected = !Poison::poisoned();
-                return CUDA_ERROR_UNKNOWN;
-            }
-        }
-    }
-
     std::vector<std::pair<std::shared_ptr<DiskPageSlotState>, uint64_t>> preparedSlots;
     auto rollbackPrepared = [&]() noexcept
     {
@@ -1003,45 +1014,63 @@ CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize
 
     try
     {
+        ResolvedFileCache srcCache;
+        std::vector<std::shared_ptr<DiskFileHandle>> srcHandles;
+        std::vector<uint64_t> srcGens;
+        srcHandles.reserve(tasks.size());
+        srcGens.reserve(tasks.size());
+        for (auto const& task : tasks)
+        {
+            srcCache.resolve(wb, task.src.fd);
+            if (tracked
+                && !wb.preflightReadSourceResolved(
+                    task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst, srcCache.lastHandle, numBytes))
+            {
+                tLastDiskPreflightRejected = true;
+                return CUDA_ERROR_UNKNOWN;
+            }
+            srcHandles.push_back(srcCache.lastHandle);
+            srcGens.push_back(srcCache.lastGen);
+        }
+
         auto data = std::make_unique<SyncDiskToDiskData>();
         data->numBytes = numBytes;
         data->submitOrder = wb.nextOrderSeq();
         data->tasks.reserve(tasks.size());
         bool const forceSlot = injectedDiskWriteFailuresRemaining() > 0;
         size_t const processCap = wb.processCapacityBytes();
-        ResolvedFileCache srcCache;
         ResolvedFileCache dstCache;
         std::vector<std::pair<int, std::shared_ptr<DiskFileHandle>>> untrackedDstHandles;
 
         if (!forceSlot && processCap == 0 && !tracked)
         {
-            for (auto const& task : tasks)
+            for (size_t i = 0; i < tasks.size(); ++i)
             {
-                srcCache.resolve(wb, task.src.fd);
+                auto const& task = tasks[i];
                 dstCache.resolve(wb, task.dst.fd);
                 appendDistinctHandle(untrackedDstHandles, task.dst.fd, dstCache.lastHandle);
                 data->tasks.push_back(SyncDiskToDiskTask{
-                    task.dst, task.src, dstCache.lastGen, nullptr, 0, dstCache.lastHandle, srcCache.lastHandle});
+                    task.dst, task.src, dstCache.lastGen, srcGens[i], nullptr, 0, dstCache.lastHandle, srcHandles[i]});
             }
         }
         else
         {
             preparedSlots.reserve(tasks.size());
-            for (auto const& task : tasks)
+            for (size_t i = 0; i < tasks.size(); ++i)
             {
-                srcCache.resolve(wb, task.src.fd);
+                auto const& task = tasks[i];
                 dstCache.resolve(wb, task.dst.fd);
                 if (!forceSlot && wb.isCleanZeroQuotaInstance(dstCache.lastInst))
                 {
                     appendDistinctHandle(untrackedDstHandles, task.dst.fd, dstCache.lastHandle);
-                    data->tasks.push_back(SyncDiskToDiskTask{
-                        task.dst, task.src, dstCache.lastGen, nullptr, 0, dstCache.lastHandle, srcCache.lastHandle});
+                    data->tasks.push_back(SyncDiskToDiskTask{task.dst, task.src, dstCache.lastGen, srcGens[i], nullptr,
+                        0, dstCache.lastHandle, srcHandles[i]});
                     continue;
                 }
                 bool const requireSlot = forceSlot || canInstanceStage(dstCache.lastInst);
                 uint64_t writeSeq = 0;
-                auto slot = wb.prepareWriteSlotResolved(
-                    task.dst.fd, task.dst.pos, requireSlot, dstCache.lastGen, dstCache.lastInst, &writeSeq);
+                auto slot = wb.prepareWriteSlotResolved(task.dst.fd, task.dst.pos, requireSlot, dstCache.lastGen,
+                    dstCache.lastInst, dstCache.lastHandle, &writeSeq);
                 if (slot != nullptr)
                 {
                     preparedSlots.emplace_back(slot, writeSeq);
@@ -1050,8 +1079,8 @@ CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize
                 {
                     appendDistinctHandle(untrackedDstHandles, task.dst.fd, dstCache.lastHandle);
                 }
-                data->tasks.push_back(SyncDiskToDiskTask{task.dst, task.src, dstCache.lastGen, std::move(slot),
-                    writeSeq, dstCache.lastHandle, srcCache.lastHandle});
+                data->tasks.push_back(SyncDiskToDiskTask{task.dst, task.src, dstCache.lastGen, srcGens[i],
+                    std::move(slot), writeSeq, dstCache.lastHandle, srcHandles[i]});
             }
         }
         registerUntrackedNodesForBatch(wb, *data, data->submitOrder, &matchSyncDiskToDiskPos, untrackedDstHandles);
@@ -1122,9 +1151,10 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
                             task.src.pos, nullptr, srcCache.lastGen, srcCache.lastHandle});
                         continue;
                     }
-                    if (!wb.preflightReadSourceResolved(task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst))
+                    if (!wb.preflightReadSourceResolved(task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst,
+                            srcCache.lastHandle, numBytes))
                     {
-                        tLastDiskPreflightRejected = !Poison::poisoned();
+                        tLastDiskPreflightRejected = true;
                         return CUDA_ERROR_UNKNOWN;
                     }
                     auto pin = std::make_shared<DiskReadTaskPin>();
@@ -1132,9 +1162,11 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
                         task.src.pos, std::move(pin), srcCache.lastGen, srcCache.lastHandle});
                 }
             }
-            if (!transfer->acquireFileOps())
+            if (auto const leaseStatus = transfer->acquireFileOpsDetailed();
+                leaseStatus != DiskIoTransfer::FileOpsAcquireStatus::kOk)
             {
-                return CUDA_ERROR_UNKNOWN;
+                return leaseStatus == DiskIoTransfer::FileOpsAcquireStatus::kOutOfMemory ? CUDA_ERROR_OUT_OF_MEMORY
+                                                                                         : CUDA_ERROR_UNKNOWN;
             }
             transfer->numBytes = numBytes;
             bool submitted = false;
@@ -1147,29 +1179,27 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
         }
 
         ResolvedFileCache srcCache;
-        if (tracked)
-        {
-            for (auto const& task : tasks)
-            {
-                srcCache.resolve(wb, task.src.fd);
-                if (!wb.preflightReadSourceResolved(task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst))
-                {
-                    tLastDiskPreflightRejected = !Poison::poisoned();
-                    return CUDA_ERROR_UNKNOWN;
-                }
-            }
-        }
         auto data = std::make_unique<SyncDiskToHostData>();
         data->numBytes = numBytes;
         data->tasks.reserve(tasks.size());
         for (auto const& task : tasks)
         {
             srcCache.resolve(wb, task.src.fd);
-            if (!acquireUniqueFileOpLease(data->fileOpLeases, srcCache.lastHandle))
+            if (tracked
+                && !wb.preflightReadSourceResolved(
+                    task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst, srcCache.lastHandle, numBytes))
+            {
+                tLastDiskPreflightRejected = true;
+                return CUDA_ERROR_UNKNOWN;
+            }
+            data->tasks.push_back(SyncDiskToHostTask{task.dst, task.src, srcCache.lastGen, srcCache.lastHandle});
+        }
+        for (auto const& t : data->tasks)
+        {
+            if (!acquireUniqueFileOpLease(data->fileOpLeases, t.fileHandle))
             {
                 return CUDA_ERROR_UNKNOWN;
             }
-            data->tasks.push_back(SyncDiskToHostTask{task.dst, task.src, srcCache.lastHandle});
         }
         CUresult const result = cuStreamAddCallback(stream, hostFnDiskToHostCopy, data.get(), 0);
         if (result == CUDA_SUCCESS)
@@ -1293,8 +1323,8 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                     {
                         auto const& task = tasks[i];
                         uint64_t writeSeq = 0;
-                        auto slot = wb.prepareWriteSlotResolved(
-                            task.dst.fd, task.dst.pos, requireSlot, cache.lastGen, cache.lastInst, &writeSeq);
+                        auto slot = wb.prepareWriteSlotResolved(task.dst.fd, task.dst.pos, requireSlot, cache.lastGen,
+                            cache.lastInst, cache.lastHandle, &writeSeq);
                         if (slot != nullptr)
                         {
                             preparedSlots.emplace_back(slot, writeSeq);
@@ -1378,8 +1408,8 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                             bool const instTracks = canInstanceStage(insts[i]);
                             bool const requireSlot = (i < transfer->stagedTaskCount) || instTracks || forceSlot;
                             uint64_t writeSeq = 0;
-                            auto slot = wb.prepareWriteSlotResolved(
-                                tasks[i].dst.fd, tasks[i].dst.pos, requireSlot, fileGens[i], insts[i], &writeSeq);
+                            auto slot = wb.prepareWriteSlotResolved(tasks[i].dst.fd, tasks[i].dst.pos, requireSlot,
+                                fileGens[i], insts[i], handles[i], &writeSeq);
                             if (slot != nullptr)
                             {
                                 preparedSlots.emplace_back(slot, writeSeq);
@@ -1399,7 +1429,9 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
 
             registerUntrackedNodesForBatch(
                 wb, *transfer, transfer->submitOrder, &matchTransferWritePos, untrackedHandles);
-            if (!transfer->acquireFileOps())
+            auto const leaseStatus = preparedSlots.empty() ? transfer->acquireFileOpsFromHandles(untrackedHandles)
+                                                           : transfer->acquireFileOpsDetailed();
+            if (leaseStatus != DiskIoTransfer::FileOpsAcquireStatus::kOk)
             {
                 size_t const unconsumed = transfer->unconsumedStagingBytes.exchange(0, std::memory_order_acq_rel);
                 if (unconsumed > 0)
@@ -1409,7 +1441,8 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                 transfer->unlinkInFlightUntracked(/*notifyWaiters=*/true);
                 transfer->releaseFileOps();
                 rollbackPrepared();
-                return CUDA_ERROR_UNKNOWN;
+                return leaseStatus == DiskIoTransfer::FileOpsAcquireStatus::kOutOfMemory ? CUDA_ERROR_OUT_OF_MEMORY
+                                                                                         : CUDA_ERROR_UNKNOWN;
             }
 
             if (isBackground)
@@ -1479,7 +1512,7 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                 bool const requireSlot = forceSlot || canInstanceStage(cache.lastInst);
                 uint64_t writeSeq = 0;
                 auto slot = wb.prepareWriteSlotResolved(
-                    task.dst.fd, task.dst.pos, requireSlot, cache.lastGen, cache.lastInst, &writeSeq);
+                    task.dst.fd, task.dst.pos, requireSlot, cache.lastGen, cache.lastInst, cache.lastHandle, &writeSeq);
                 if (slot != nullptr)
                 {
                     preparedSlots.emplace_back(slot, writeSeq);
@@ -1493,13 +1526,29 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
             }
         }
         registerUntrackedNodesForBatch(wb, *data, data->submitOrder, &matchSyncHostToDiskPos, untrackedHandles);
-        for (auto const& t : data->tasks)
+        if (preparedSlots.empty())
         {
-            if (!acquireUniqueFileOpLease(data->fileOpLeases, t.fileHandle))
+            for (auto const& [fd, handle] : untrackedHandles)
             {
-                data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
-                rollbackPrepared();
-                return CUDA_ERROR_UNKNOWN;
+                (void) fd;
+                if (!acquireUniqueFileOpLease(data->fileOpLeases, handle))
+                {
+                    data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
+                    rollbackPrepared();
+                    return CUDA_ERROR_UNKNOWN;
+                }
+            }
+        }
+        else
+        {
+            for (auto const& t : data->tasks)
+            {
+                if (!acquireUniqueFileOpLease(data->fileOpLeases, t.fileHandle))
+                {
+                    data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
+                    rollbackPrepared();
+                    return CUDA_ERROR_UNKNOWN;
+                }
             }
         }
 

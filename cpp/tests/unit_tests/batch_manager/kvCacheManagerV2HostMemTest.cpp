@@ -487,3 +487,46 @@ TEST(KvCacheManagerV2HostMemTest, ParallelInitialFillThenGrow)
 }
 
 } // namespace
+
+namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
+{
+
+struct HostMemCommittedBytesTestAccess
+{
+    static HostMemBacking& backing(HostMem& mem) noexcept
+    {
+        return mem.mBacking;
+    }
+};
+
+} // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
+
+namespace
+{
+
+TEST(KvCacheManagerV2HostMemTest, CommittedBytesCountsResidentPagesAheadOfOrderedCursor)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    size_t const kChunk = HostMemBacking::commitChunkSize();
+    size_t const kTotal = 3 * kChunk;
+
+    HostMem memory(kTotal, 0, HostMemBackingOptions{}, /*waitForFill=*/true);
+    // Join the empty initial worker so mBacking can be driven deterministically.
+    memory.resize(0);
+    EXPECT_EQ(memory.committedBytes(), 0u);
+
+    auto& backing = HostMemCommittedBytesTestAccess::backing(memory);
+    backing.setTargetSize(kTotal);
+    backing.open(0, kTotal);
+    backing.populate(0, kChunk);
+    backing.populate(2 * kChunk, kChunk);
+    backing.resizeStep(/*populated=*/true);
+
+    EXPECT_EQ(backing.committedSize(), kChunk);
+    EXPECT_EQ(memory.committedBytes(), 2 * kChunk);
+
+    backing.abortGrowTo(0);
+    EXPECT_EQ(memory.committedBytes(), 0u);
+}
+
+} // namespace

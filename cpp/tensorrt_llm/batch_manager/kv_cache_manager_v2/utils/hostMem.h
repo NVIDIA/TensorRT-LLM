@@ -128,11 +128,9 @@ public:
         return mSize;
     }
 
-    //! Physical bytes currently committed in the backing (safe to query during background fill).
-    [[nodiscard]] size_t committedBytes() const noexcept
-    {
-        return mBacking.committedSize();
-    }
+    //! Resident physical bytes within the live logical range, including pages populated ahead of
+    //! the ordered commit cursor. Safe to query under the manager read lock during background fill.
+    [[nodiscard]] size_t committedBytes() const noexcept;
 
     //! Smallest shrink size >= `minSize` (multiple of sizeGranularity(), capped at mSize) that
     //! does not split any live CUDA host registration. Waits for any in-flight fill first so the
@@ -151,6 +149,7 @@ public:
 
 private:
     friend class KvCacheIntrospection;
+    friend struct HostMemCommittedBytesTestAccess;
 
     //! Sentinel stored in the watermark when the worker failed. Distinct from
     //! every reachable byte count, so a waiter cannot mistake it for progress.

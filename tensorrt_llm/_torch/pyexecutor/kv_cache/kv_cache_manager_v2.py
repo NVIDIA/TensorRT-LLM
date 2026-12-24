@@ -1104,6 +1104,10 @@ def get_host_memory_limits(mapping: Mapping) -> HostMemoryLimits:
     return HostMemoryLimits(local_ranks, mem_available, memlock_limit)
 
 
+def _as_host_memory_limits(raw: Any) -> HostMemoryLimits:
+    return raw if isinstance(raw, HostMemoryLimits) else HostMemoryLimits(*raw)
+
+
 def _compute_auto_host_tier_quota(
     quota: int,
     local_ranks: int,
@@ -1310,19 +1314,29 @@ _LIVE_HOST_TIER_QUOTAS_LOCK = threading.Lock()
 _LIVE_HOST_TIER_QUOTAS: "weakref.WeakKeyDictionary[KVCacheManagerV2, int]" = (
     weakref.WeakKeyDictionary()
 )
+_LIVE_SPARSE_HOST_POOL_QUOTAS: "weakref.WeakKeyDictionary[KVCacheManagerV2, int]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _register_live_host_tier_quota(manager: "KVCacheManagerV2", host_quota: int) -> None:
+def _register_live_host_tier_quota(
+    manager: "KVCacheManagerV2", host_quota: int, *, sparse_host_quota: int = 0
+) -> None:
     with _LIVE_HOST_TIER_QUOTAS_LOCK:
         if host_quota > 0:
             _LIVE_HOST_TIER_QUOTAS[manager] = int(host_quota)
         else:
             _LIVE_HOST_TIER_QUOTAS.pop(manager, None)
+        if sparse_host_quota > 0:
+            _LIVE_SPARSE_HOST_POOL_QUOTAS[manager] = int(sparse_host_quota)
+        else:
+            _LIVE_SPARSE_HOST_POOL_QUOTAS.pop(manager, None)
 
 
 def _unregister_live_host_tier_quota(manager: "KVCacheManagerV2") -> None:
     with _LIVE_HOST_TIER_QUOTAS_LOCK:
         _LIVE_HOST_TIER_QUOTAS.pop(manager, None)
+        _LIVE_SPARSE_HOST_POOL_QUOTAS.pop(manager, None)
 
 
 def _manager_committed_host_bytes(manager: "KVCacheManagerV2") -> int:
@@ -1337,25 +1351,56 @@ def _manager_committed_host_bytes(manager: "KVCacheManagerV2") -> int:
         return 0
 
 
+def _manager_committed_sparse_host_bytes(manager: "KVCacheManagerV2") -> int:
+    """Resident HOST_MEM bytes held by sparse host-backed pools at GPU_LEVEL (0 if unavailable)."""
+    impl = getattr(manager, "impl", None)
+    if impl is None:
+        return 0
+    fn = getattr(_introspection, "level_host_committed_bytes", None)
+    if fn is None:
+        return 0
+    try:
+        return max(0, int(fn(impl, GPU_LEVEL)))
+    except Exception:
+        return 0
+
+
 def _uncommitted_live_host_tier_bytes(*, exclude: Optional["KVCacheManagerV2"] = None) -> int:
-    """Host tier quota promised by live managers in this process that is not yet committed."""
+    """Host backing promised by live managers in this process that is not yet committed.
+
+    Includes both ``CACHE_LEVEL1`` host cache tiers and ``GPU_LEVEL`` sparse host-backed
+    pools (queried via ``level_host_committed_bytes``, never counting GPU physical pages).
+    """
     with _LIVE_HOST_TIER_QUOTAS_LOCK:
-        entries = [
+        host_entries = [
             (mgr, quota)
             for mgr, quota in _LIVE_HOST_TIER_QUOTAS.items()
             if mgr is not exclude and quota > 0
         ]
-    return sum(max(0, quota - _manager_committed_host_bytes(mgr)) for mgr, quota in entries)
+        sparse_entries = [
+            (mgr, quota)
+            for mgr, quota in _LIVE_SPARSE_HOST_POOL_QUOTAS.items()
+            if mgr is not exclude and quota > 0
+        ]
+    host_uncommitted = sum(
+        max(0, quota - _manager_committed_host_bytes(mgr)) for mgr, quota in host_entries
+    )
+    sparse_uncommitted = sum(
+        max(0, quota - _manager_committed_sparse_host_bytes(mgr)) for mgr, quota in sparse_entries
+    )
+    return host_uncommitted + sparse_uncommitted
 
 
 def _has_live_process_host_reservations(*, exclude: Optional["KVCacheManagerV2"] = None) -> bool:
-    """Whether active disk write-behind or another live host cache tier claims memory in this process."""
+    """Whether active disk write-behind or another live host pool claims memory in this process."""
     process_cap, active_positive, _resident = _disk_write_behind_snapshot()
     if active_positive > 0 and process_cap > 0:
         return True
     with _LIVE_HOST_TIER_QUOTAS_LOCK:
         return any(
             mgr is not exclude and quota > 0 for mgr, quota in _LIVE_HOST_TIER_QUOTAS.items()
+        ) or any(
+            mgr is not exclude and quota > 0 for mgr, quota in _LIVE_SPARSE_HOST_POOL_QUOTAS.items()
         )
 
 
@@ -1408,6 +1453,317 @@ def _planned_disk_write_behind_uncommitted_bytes(kv_cache_config: KvCacheConfig)
     return _uncommitted_disk_write_behind_bytes()
 
 
+def _host_alloc_granularity(quota: int = 0) -> int:
+    """Return the native host pool allocation unit (``hostMemSizeGranularity()``)."""
+    fn = getattr(_introspection, "tier_allocation_granularity", None)
+    if fn is not None:
+        try:
+            unit = int(fn(CacheTier.HOST_MEM, max(0, int(quota))))
+            if unit > 0:
+                return unit
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+    page_size = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+    return max(2 << 20, int(page_size))
+
+
+def _effective_donor_bytes(size: int) -> int:
+    """Return whole-chunk host memory a local remote donor actually allocates."""
+    from .remote_donor import effective_donation_bytes
+
+    return effective_donation_bytes(size)
+
+
+def _cold_life_cycle_page_bytes(config: Optional[KVCacheManagerConfigPy]) -> list[tuple[Any, int]]:
+    """Return ``(effective_pool_reuse_policy, uncompressed_cold_page_bytes)`` per life cycle."""
+    if config is None:
+        return []
+    tokens_per_block = max(1, int(getattr(config, "tokens_per_block", 1) or 1))
+    sink_only = getattr(ReusePolicy, "SINK_REQUIRED_ONLY", None)
+    default_policy = ReusePolicy.REQUIRED
+
+    lc_bytes: dict[tuple, int] = {}
+    lc_policy: dict[tuple, Any] = {}
+
+    def _eff_policy(policy: Any) -> Any:
+        return default_policy if (sink_only is not None and policy == sink_only) else policy
+
+    for layer in getattr(config, "layers", ()) or ():
+        layer_policy = getattr(layer, "reuse_policy", default_policy)
+        if layer_policy is None:
+            layer_policy = default_policy
+        is_ssm = isinstance(layer, SsmLayerConfig) or not hasattr(layer, "sliding_window_size")
+        window_size = None
+        sink_blocks = 0
+        if not is_ssm:
+            window_size = getattr(layer, "sliding_window_size", None)
+            num_sink_tokens = int(getattr(layer, "num_sink_tokens", 0) or 0)
+            sink_blocks = (num_sink_tokens + tokens_per_block - 1) // tokens_per_block
+        for buf in getattr(layer, "buffers", ()) or ():
+            buf_size = int(getattr(buf, "size", 0) or 0)
+            if buf_size <= 0:
+                continue
+            buf_policy = getattr(buf, "reuse_policy", None)
+            policy = layer_policy if buf_policy is None else buf_policy
+            if is_ssm:
+                lc_key: tuple = ("ssm", policy, None)
+            else:
+                lc_key = ("attn", window_size, sink_blocks, policy)
+            tpbo = getattr(buf, "tokens_per_block_override", None)
+            exp = tokens_per_block // int(tpbo) if tpbo else 1
+            lc_bytes[lc_key] = lc_bytes.get(lc_key, 0) + buf_size * exp
+            lc_policy[lc_key] = _eff_policy(policy)
+
+    for region_index, region in enumerate(getattr(config, "regions", ()) or ()):
+        policy = getattr(region, "reuse_policy", default_policy)
+        if policy is None:
+            policy = default_policy
+        lc_key = ("ssm", policy, region_index)
+        eff = _eff_policy(policy)
+        for entry in getattr(region, "buffers", ()) or ():
+            buf = getattr(entry, "buffer", entry)
+            buf_size = int(getattr(buf, "size", 0) or 0)
+            if buf_size <= 0:
+                continue
+            lc_bytes[lc_key] = lc_bytes.get(lc_key, 0) + buf_size
+            lc_policy[lc_key] = eff
+
+    return [
+        (lc_policy[lc_key], page_bytes) for lc_key, page_bytes in lc_bytes.items() if page_bytes > 0
+    ]
+
+
+_NATIVE_DEFAULT_PAGE_STAGING_BYTES = 64 << 20
+_NATIVE_PAGE_STAGING_DEPTH = 3
+
+
+def _external_tier_transfer_buffer_bytes(
+    config: Optional[KVCacheManagerConfigPy],
+    *,
+    has_external_tier: bool,
+    remote_staging_bytes: int = 0,
+    has_custom_codec: bool = False,
+) -> Optional[int]:
+    """Return the native host page-transfer buffer size for external tiers, or ``None`` if unknown.
+
+    Mirrors ``StorageManager``: ``max(requested_or_64MiB, 3 * max_cold_page_bytes)``.
+    """
+    if not has_external_tier and remote_staging_bytes <= 0:
+        return 0
+    if config is None or has_custom_codec:
+        return None
+    entries = _cold_life_cycle_page_bytes(config)
+    if not entries:
+        return None
+    max_cold_page_bytes = max(page_bytes for _, page_bytes in entries)
+    base = (
+        int(remote_staging_bytes)
+        if remote_staging_bytes > 0
+        else _NATIVE_DEFAULT_PAGE_STAGING_BYTES
+    )
+    return max(base, _NATIVE_PAGE_STAGING_DEPTH * max_cold_page_bytes)
+
+
+def _min_host_tier_quota_for_config(
+    config: Optional[KVCacheManagerConfigPy], granularity: int
+) -> int:
+    """Minimum physical host bytes for a non-empty host tier of ``config``.
+
+    Mirrors native ``StorageManager`` cold pool grouping: one pool per distinct
+    ``(effectivePoolReusePolicy, coldPageBytes)``, sized for at least one slot
+    rounded up to ``hostMemSizeGranularity()`` per group.
+    """
+    cold_groups = set(_cold_life_cycle_page_bytes(config))
+    if not cold_groups:
+        return granularity
+    return sum(
+        ((page_bytes + granularity - 1) // granularity) * granularity
+        for _policy, page_bytes in cold_groups
+    )
+
+
+def _effective_gpu_physical_bytes(
+    quota: int, *, granularity: Optional[int] = None, num_domains: int = 1
+) -> int:
+    """Physical bytes native GPU VMM maps for ``quota`` on a shared-memory (integrated) device."""
+    if quota <= 0:
+        return 0
+    if granularity is None:
+        try:
+            grain = int(_gpu_alloc_granularity(quota))
+        except Exception:
+            k_page = 2 << 20
+            ratio = int(quota) // (k_page * 512)
+            exp = 0 if ratio == 0 else min(4, ratio.bit_length() - 1)
+            grain = k_page << exp
+    else:
+        grain = int(granularity)
+    unit = max(1, int(num_domains)) * max(1, grain)
+    return ((int(quota) + unit - 1) // unit) * unit
+
+
+def _manager_gpu_physical_bytes(
+    manager: "KVCacheManagerV2", previous_gpu_quota: int, granularity: int
+) -> int:
+    """Current physical GPU VMM bytes owned by ``manager`` (fallback to rounded quota)."""
+    impl = getattr(manager, "impl", None)
+    fn = getattr(_introspection, "gpu_physical_bytes", None)
+    if impl is not None and fn is not None:
+        try:
+            return max(0, int(fn(impl)))
+        except Exception:
+            pass
+    return _effective_gpu_physical_bytes(previous_gpu_quota, granularity=granularity)
+
+
+def _existing_host_tier_min_quota(manager: "KVCacheManagerV2", granularity: int) -> int:
+    """Minimum native byte quota for ``manager``'s existing host tier."""
+    impl = getattr(manager, "impl", None)
+    fn = getattr(_introspection, "level_pool_groups", None)
+    if impl is not None and fn is not None:
+        try:
+            groups = fn(impl, CACHE_LEVEL1)
+        except (AttributeError, RuntimeError, TypeError):
+            groups = None
+        if groups:
+            return sum(
+                ((max(1, int(slot_bytes)) + granularity - 1) // granularity) * granularity
+                for _slots, slot_bytes, _lcs in groups
+            )
+    return _min_host_tier_quota_for_config(
+        getattr(manager, "kv_cache_manager_py_config", None), granularity
+    )
+
+
+def _effective_host_tier_quota(
+    requested_quota: int,
+    *,
+    min_quota: int = 0,
+    granularity: Optional[int] = None,
+) -> int:
+    """Physical host bytes native ``StorageManager`` reserves for a host tier quota.
+
+    An explicit zero quota creates no host tier and stays 0. Any positive quota
+    rounds up to ``hostMemSizeGranularity()`` (>= 2 MiB) and rises to at least
+    ``min_quota`` (one allocation unit per cold pool group, sized for at least
+    one slot per group).
+    """
+    if requested_quota <= 0:
+        return 0
+    grain = _host_alloc_granularity(requested_quota) if granularity is None else int(granularity)
+    rounded = ((int(requested_quota) + grain - 1) // grain) * grain
+    return max(max(grain, int(min_quota)), rounded)
+
+
+def _read_cgroup_memory_snapshot() -> Any:
+    from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
+        cgroup_memory_snapshot,
+    )
+
+    try:
+        return cgroup_memory_snapshot()
+    except Exception:
+        return None
+
+
+def _resolve_host_memory_for_sizing(
+    mapping: Mapping,
+    *,
+    local_debt: int,
+    local_credit: int = 0,
+    local_extra_credit: int = 0,
+    local_has_reservations: bool = False,
+) -> tuple[HostMemoryLimits, bool]:
+    """Resolve effective per-host available memory for automatic sizing.
+
+    Caller must sample ``local_debt`` and ``local_credit`` before invoking this helper so
+    monotonic background host fills cannot be double-excluded across reads. Multi-rank
+    calls sum exact per-rank debts on the same verified host (and per shared cgroup
+    ancestor when verified) instead of multiplying one rank's debt by ``local_ranks``.
+    """
+    debt = max(0, int(local_debt))
+    credit = max(0, int(local_credit))
+    extra = max(0, int(local_extra_credit))
+    has_local_adjustment = debt > 0 or credit > 0 or extra > 0 or local_has_reservations
+    if mapping.world_size <= 1:
+        limits = _as_host_memory_limits(get_host_memory_limits(mapping))
+        if has_local_adjustment:
+            cg_snap = _read_cgroup_memory_snapshot()
+            if cg_snap is not None and getattr(cg_snap, "unreadable_limit", False):
+                return HostMemoryLimits(limits.local_ranks, 0.0, limits.memlock_limit), True
+        if limits.mem_available != float("inf"):
+            avail = max(0.0, limits.mem_available + credit + extra - debt)
+            limits = HostMemoryLimits(limits.local_ranks, avail, limits.memlock_limit)
+        return limits, bool(local_has_reservations or debt > 0)
+
+    dist = Distributed.get(mapping)
+    if not dist.allreduce(int(has_local_adjustment), op=ReduceOp.MAX):
+        return _as_host_memory_limits(get_host_memory_limits(mapping)), False
+
+    host_id = _verified_local_host_identity()
+    entries = dist.allgather(
+        (host_id, debt, credit, extra, bool(local_has_reservations or debt > 0))
+    )
+    limits = _as_host_memory_limits(get_host_memory_limits(mapping))
+    cg_snap = _read_cgroup_memory_snapshot()
+    cg_entries = dist.allgather(
+        (
+            cg_snap.ancestors,
+            bool(cg_snap.verified),
+            bool(getattr(cg_snap, "unreadable_limit", False)),
+        )
+        if cg_snap is not None
+        else ((), False, False)
+    )
+
+    all_hosts_verified = all(peer_host is not None for peer_host, *_ in entries)
+    if all_hosts_verified:
+        same_host_idx = [idx for idx, e in enumerate(entries) if e[0] == host_id]
+        host_ranks = len(same_host_idx) if same_host_idx else limits.local_ranks
+        host_debt = sum(entries[idx][1] for idx in same_host_idx)
+        host_has_res = any(entries[idx][4] for idx in same_host_idx)
+        any_unreadable = any(cg_entries[idx][2] for idx in same_host_idx)
+        all_cg_verified = (
+            cg_snap is not None
+            and cg_snap.verified
+            and all(cg_entries[idx][1] for idx in same_host_idx)
+        )
+        if any_unreadable:
+            avail = 0.0
+        elif all_cg_verified:
+            host_credit = sum(entries[idx][2] for idx in same_host_idx)
+            host_extra = sum(entries[idx][3] for idx in same_host_idx)
+            avail = max(0.0, float(cg_snap.host_available) + host_credit + host_extra - host_debt)
+            for constraint in cg_snap.constraints:
+                anc_idx = [idx for idx in same_host_idx if constraint.key in cg_entries[idx][0]]
+                if anc_idx:
+                    anc_avail = max(
+                        0.0,
+                        float(constraint.available_bytes)
+                        + sum(entries[idx][2] for idx in anc_idx)
+                        + sum(entries[idx][3] for idx in anc_idx)
+                        - sum(entries[idx][1] for idx in anc_idx),
+                    )
+                    avail = min(avail, anc_avail * (host_ranks / len(anc_idx)))
+        elif limits.mem_available == float("inf"):
+            avail = float("inf")
+        else:
+            # Cgroup sharing is unverified across peers: credit only this rank's own
+            # replaceable backing while deducting the full co-located debt.
+            avail = max(0.0, limits.mem_available + credit + extra - host_debt)
+        return HostMemoryLimits(host_ranks, avail, limits.memlock_limit), host_has_res
+
+    all_debt = sum(e[1] for e in entries)
+    any_has_res = any(e[4] for e in entries)
+    if any(cg[2] for cg in cg_entries):
+        avail = 0.0
+    elif limits.mem_available == float("inf"):
+        avail = float("inf")
+    else:
+        avail = max(0.0, limits.mem_available + credit + extra - all_debt)
+    return HostMemoryLimits(limits.local_ranks, avail, limits.memlock_limit), any_has_res
+
+
 def _check_disk_write_behind_host_budget(
     requested_write_behind_bytes: int,
     host_quota: int,
@@ -1415,27 +1771,64 @@ def _check_disk_write_behind_host_budget(
     mapping: Mapping,
     *,
     gpu_quota: int = 0,
-    shares_device_memory: bool = False,
+    gpu_quota_is_physical: bool = False,
+    gpu_quota_fn: Optional[Callable[[], int]] = None,
+    shares_device_memory: Optional[bool] = None,
     unstarted_donor_bytes: int = 0,
+    transfer_buffer_bytes: int = 0,
+    exclude_manager: Optional["KVCacheManagerV2"] = None,
+    adds_host_demand: Optional[bool] = None,
+    before_measure: Optional[Callable[[], None]] = None,
+    host_config: Optional[KVCacheManagerConfigPy] = None,
+    host_min_quota: int = 0,
+    self_committed_host_bytes: int = 0,
+    self_committed_host_fn: Optional[Callable[[], int]] = None,
 ) -> int:
     """Validate and resolve the process write-behind cap against available node host memory.
 
-    Accounts for both directions of T9 budget coordination:
-    - Sums each co-located rank's actual uncommitted host demand on the same physical
-      host without double-counting already-resident staging buffers or multiple positive
-      managers in the same process.
-    - Also includes uncommitted host tier quotas of already-live managers in the same
-      process (e.g., an earlier auto-host-sizing manager) and any unstarted local NIXL
-      donor bytes so launching a positive write-behind manager afterwards cannot
-      oversubscribe host memory.
+    Enforces bidirectional host-memory admission whenever either the incoming manager
+    requests positive write-behind or any co-located rank already holds an active
+    positive write-behind reservation:
+    - Sums each co-located rank's actual uncommitted host demand on the same verified
+      physical host without double-counting already-resident staging buffers, committed
+      host cache backings, or multiple positive managers in the same process.
+    - When physical host identity and every ancestor cgroup limit are verified across
+      co-located ranks, checks the host total against physical available RAM and each
+      constrained cgroup ancestor against only its descendant ranks' demand. Fails closed
+      when an ancestor cgroup limit is unreadable, and falls back conservatively when host
+      identity or cgroup namespace sharing cannot be verified.
+    - Charges uncommitted host tier quotas (and GPU-level sparse host pools) of
+      already-live managers in the same process, the incoming manager's host tier
+      (aligned to native ``hostMemSizeGranularity()`` and layout min-quota for positive
+      quotas, preserving explicit 0), offloaded history, connector, unstarted whole-chunk
+      local donor bytes, external-tier native transfer buffer, and physical shared device
+      memory on integrated GPUs.
+    - Samples uncommitted host commitments before ``allgather`` and ``get_host_memory_limits``
+      so monotonic background host fills cannot be double-excluded between reads.
     Raises ValueError on every rank together when the combined commitment exceeds
-    available node memory.
+    available node or cgroup memory.
     """
     wb_requested = requested_write_behind_bytes > 0
-    if not wb_requested and mapping.world_size <= 1:
-        return 0
-
     process_cap, active_positive, resident = _disk_write_behind_snapshot()
+    has_live_wb = active_positive > 0 and process_cap > 0
+    local_has_wb = wb_requested or has_live_wb
+    if mapping.world_size <= 1:
+        if not local_has_wb:
+            return 0
+    else:
+        if not Distributed.get(mapping).allreduce(int(local_has_wb), op=ReduceOp.MAX):
+            return 0
+
+    if before_measure is not None:
+        before_measure()
+    if before_measure is not None or mapping.world_size > 1:
+        # Refresh after waiting on donor fault-in or collective skew so staging
+        # allocations or trims completed during the wait are reflected before
+        # sampling uncommitted host commitments and available memory.
+        process_cap, active_positive, resident = _disk_write_behind_snapshot()
+        has_live_wb = active_positive > 0 and process_cap > 0
+        local_has_wb = wb_requested or has_live_wb
+
     if wb_requested:
         if process_cap > 0:
             effective_cap = process_cap
@@ -1449,53 +1842,174 @@ def _check_disk_write_behind_host_budget(
                 )
         else:
             effective_cap = requested_write_behind_bytes
+        displayed_cap = effective_cap
         uncommitted_wb = max(0, effective_cap - resident)
     else:
         effective_cap = 0
-        uncommitted_wb = max(0, process_cap - resident) if active_positive > 0 else 0
+        displayed_cap = process_cap if has_live_wb else 0
+        uncommitted_wb = max(0, process_cap - resident) if has_live_wb else 0
 
-    local_ranks, mem_available, _ = get_host_memory_limits(mapping)
-    uncommitted_existing_host = _uncommitted_live_host_tier_bytes()
-    device_charge = max(0, gpu_quota) if shares_device_memory else 0
-    donor_charge = max(0, unstarted_donor_bytes)
-    required_this_rank = (
-        uncommitted_wb
-        + uncommitted_existing_host
-        + max(0, host_quota)
-        + max(0, offload_pinned_bytes)
-        + device_charge
-        + donor_charge
+    if shares_device_memory is None:
+        shares_device_memory = is_device_integrated()
+    resolved_self_committed = (
+        max(0, int(self_committed_host_fn()))
+        if self_committed_host_fn is not None
+        else max(0, int(self_committed_host_bytes))
     )
-    entries: list = []
-    if mapping.world_size > 1:
-        host_id = _local_host_identity()
-        entries = Distributed.get(mapping).allgather((host_id, required_this_rank, wb_requested))
-        local_entries = [req for peer_host, req, _ in entries if peer_host == host_id]
-        host_has_wb = any(peer_wb for peer_host, _, peer_wb in entries if peer_host == host_id)
-        reported_local_ranks = len(local_entries) if local_entries else local_ranks
-        required_node = sum(local_entries) if local_entries else local_ranks * required_this_rank
+    if host_quota > 0:
+        host_grain = _host_alloc_granularity(host_quota)
+        resolved_min_quota = (
+            host_min_quota
+            if host_min_quota > 0
+            else (
+                _min_host_tier_quota_for_config(host_config, host_grain)
+                if host_config is not None
+                else host_grain
+            )
+        )
+        effective_host_quota = _effective_host_tier_quota(
+            host_quota, min_quota=resolved_min_quota, granularity=host_grain
+        )
     else:
-        host_has_wb = wb_requested
-        reported_local_ranks = local_ranks
-        required_node = local_ranks * required_this_rank
-    problem: Optional[ValueError] = None
-    if host_has_wb and mem_available != float("inf") and required_node > mem_available:
-        problem = ValueError(
+        effective_host_quota = 0
+    host_charge = max(0, effective_host_quota - resolved_self_committed)
+    offload_charge = max(0, offload_pinned_bytes)
+    if shares_device_memory:
+        raw_gpu = (
+            max(0, int(gpu_quota_fn())) if gpu_quota_fn is not None else max(0, int(gpu_quota))
+        )
+        device_charge = raw_gpu if gpu_quota_is_physical else _effective_gpu_physical_bytes(raw_gpu)
+    else:
+        device_charge = 0
+    donor_charge = max(0, unstarted_donor_bytes)
+    transfer_charge = max(0, int(transfer_buffer_bytes))
+    incoming_demand = host_charge + offload_charge + device_charge + donor_charge + transfer_charge
+    rank_adds_demand = wb_requested or (
+        incoming_demand > 0 if adds_host_demand is None else (adds_host_demand or device_charge > 0)
+    )
+    uncommitted_existing_host = _uncommitted_live_host_tier_bytes(exclude=exclude_manager)
+    required_this_rank = uncommitted_wb + uncommitted_existing_host + incoming_demand
+
+    def _format_budget_error(
+        scope_label: str, scope_ranks: int, required_bytes: int, available_bytes: float
+    ) -> ValueError:
+        return ValueError(
             "KV cache disk write-behind exceeds available host memory: "
-            f"{reported_local_ranks} co-located rank(s) require "
-            f"{required_node / (1 << 30):.2f}GiB on this node "
+            f"{scope_ranks} co-located rank(s) require "
+            f"{required_bytes / (1 << 30):.2f}GiB on {scope_label} "
             f"(this rank: {uncommitted_wb / (1 << 30):.2f}GiB uncommitted write-behind staging "
-            f"[process cap {effective_cap / (1 << 30):.2f}GiB, resident {resident / (1 << 30):.2f}GiB], "
+            f"[process cap {displayed_cap / (1 << 30):.2f}GiB, resident {resident / (1 << 30):.2f}GiB], "
             f"{uncommitted_existing_host / (1 << 30):.2f}GiB existing uncommitted host cache, "
-            f"{host_quota / (1 << 30):.2f}GiB host cache, "
-            f"{offload_pinned_bytes / (1 << 30):.2f}GiB offloaded history, "
-            f"{donor_charge / (1 << 30):.2f}GiB unstarted remote donor), "
-            f"but only {mem_available / (1 << 30):.2f}GiB is available. "
+            f"{host_charge / (1 << 30):.2f}GiB host cache, "
+            f"{offload_charge / (1 << 30):.2f}GiB offloaded history, "
+            f"{device_charge / (1 << 30):.2f}GiB shared device cache, "
+            f"{donor_charge / (1 << 30):.2f}GiB unstarted remote donor, "
+            f"{transfer_charge / (1 << 30):.2f}GiB native transfer buffer), "
+            f"but only {available_bytes / (1 << 30):.2f}GiB is available. "
             "Lower kv_cache_config.disk_write_behind_mib or kv_cache_config.host_cache_size."
         )
+
+    def _format_unreadable_cgroup_error(scope_label: str) -> ValueError:
+        return ValueError(
+            "KV cache disk write-behind cannot verify cgroup ancestor memory limits on "
+            f"{scope_label}: at least one ancestor cgroup memory limit or usage file is "
+            "unreadable. Ensure cgroup memory limit files are readable or disable "
+            "kv_cache_config.disk_write_behind_mib."
+        )
+
+    problem: Optional[ValueError] = None
     if mapping.world_size > 1:
-        if any(peer_wb for _, _, peer_wb in entries):
-            _raise_on_every_rank(problem, mapping, "KV cache disk write-behind host memory check")
+        dist = Distributed.get(mapping)
+        host_id = _verified_local_host_identity()
+        entries = dist.allgather((host_id, required_this_rank, local_has_wb, rank_adds_demand))
+        limits = _as_host_memory_limits(get_host_memory_limits(mapping))
+        local_ranks, mem_available = limits.local_ranks, limits.mem_available
+        cg_snap = _read_cgroup_memory_snapshot()
+        cg_entries = dist.allgather(
+            (
+                cg_snap.ancestors,
+                bool(cg_snap.verified),
+                bool(getattr(cg_snap, "unreadable_limit", False)),
+            )
+            if cg_snap is not None
+            else ((), False, False)
+        )
+
+        all_hosts_verified = all(peer_host is not None for peer_host, *_ in entries)
+        if all_hosts_verified:
+            same_host_idx = [idx for idx, e in enumerate(entries) if e[0] == host_id]
+            host_has_wb = any(entries[idx][2] for idx in same_host_idx)
+            host_has_new_demand = any(entries[idx][3] for idx in same_host_idx)
+            reported_local_ranks = len(same_host_idx) if same_host_idx else local_ranks
+            required_node = (
+                sum(entries[idx][1] for idx in same_host_idx)
+                if same_host_idx
+                else local_ranks * required_this_rank
+            )
+            any_unreadable = any(cg_entries[idx][2] for idx in same_host_idx)
+            all_cg_verified = (
+                cg_snap is not None
+                and cg_snap.verified
+                and all(cg_entries[idx][1] for idx in same_host_idx)
+            )
+            if host_has_wb and host_has_new_demand:
+                if any_unreadable:
+                    problem = _format_unreadable_cgroup_error("this node")
+                elif all_cg_verified:
+                    if required_node > cg_snap.host_available:
+                        problem = _format_budget_error(
+                            "this node", reported_local_ranks, required_node, cg_snap.host_available
+                        )
+                    else:
+                        for constraint in cg_snap.constraints:
+                            anc_idx = [
+                                idx for idx in same_host_idx if constraint.key in cg_entries[idx][0]
+                            ]
+                            anc_required = sum(entries[idx][1] for idx in anc_idx)
+                            anc_has_demand = any(entries[idx][3] for idx in anc_idx)
+                            if anc_has_demand and anc_required > constraint.available_bytes:
+                                problem = _format_budget_error(
+                                    f"cgroup {constraint.key[1]}",
+                                    len(anc_idx),
+                                    anc_required,
+                                    constraint.available_bytes,
+                                )
+                                break
+                elif mem_available != float("inf") and required_node > mem_available:
+                    problem = _format_budget_error(
+                        "this node", reported_local_ranks, required_node, mem_available
+                    )
+        else:
+            any_wb = any(e[2] for e in entries)
+            any_demand = any(e[3] for e in entries)
+            total_required = sum(e[1] for e in entries)
+            if any_wb and any_demand:
+                if any(cg[2] for cg in cg_entries):
+                    problem = _format_unreadable_cgroup_error(
+                        "this node (unverified host placement)"
+                    )
+                elif mem_available != float("inf") and total_required > mem_available:
+                    problem = _format_budget_error(
+                        "this node (unverified host placement)",
+                        len(entries),
+                        total_required,
+                        mem_available,
+                    )
+    else:
+        limits = _as_host_memory_limits(get_host_memory_limits(mapping))
+        local_ranks, mem_available = limits.local_ranks, limits.mem_available
+        required_node = local_ranks * required_this_rank
+        if local_has_wb and rank_adds_demand:
+            cg_snap = _read_cgroup_memory_snapshot()
+            if cg_snap is not None and getattr(cg_snap, "unreadable_limit", False):
+                problem = _format_unreadable_cgroup_error("this node")
+            elif mem_available != float("inf") and required_node > mem_available:
+                problem = _format_budget_error(
+                    "this node", local_ranks, required_node, mem_available
+                )
+
+    if mapping.world_size > 1:
+        _raise_on_every_rank(problem, mapping, "KV cache disk write-behind host memory check")
     elif problem is not None:
         raise problem
     return effective_cap
@@ -1523,8 +2037,8 @@ def _donor_skipped_for_rank(mapping: Mapping, remote_config: Optional[RemoteCach
     return donor_ranks is not None and mapping.rank not in donor_ranks
 
 
-def _local_host_identity() -> str:
-    """Return a per-physical-host identifier resilient to shared container hostnames."""
+def _read_host_boot_id() -> Optional[str]:
+    """Return Linux kernel boot_id, or None when physical host identity cannot be verified."""
     try:
         with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
             boot_id = f.read().strip()
@@ -1532,9 +2046,22 @@ def _local_host_identity() -> str:
             return boot_id
     except OSError:
         pass
+    return None
+
+
+def _local_host_identity() -> str:
+    """Return a per-physical-host identifier resilient to shared container hostnames."""
+    boot_id = _read_host_boot_id()
+    if boot_id is not None:
+        return boot_id
     import socket
 
     return socket.gethostname()
+
+
+def _verified_local_host_identity() -> Optional[str]:
+    """Return a verified physical-host identifier (Linux ``boot_id``), or None if unavailable."""
+    return _read_host_boot_id()
 
 
 def _count_unstarted_local_donors(
@@ -3447,6 +3974,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
         # shutdown(). A draft manager gets the target's donation only to wait for it before measuring host memory.
         remote_config = kv_cache_config.remote_cache_config
+        self._startup_remote_donor = remote_donor
         if not is_draft:
             self._remote_donor = remote_donor
             if (
@@ -4151,7 +4679,8 @@ class KVCacheManagerV2(BaseResourceManager):
             if offload_error is None:
                 try:
                     self._plan_host_history_budget(
-                        kv_cache_config, tokens_per_block=tokens_per_block
+                        kv_cache_config,
+                        tokens_per_block=tokens_per_block,
                     )
                 except ValueError as error:
                     offload_error = error
@@ -4238,7 +4767,12 @@ class KVCacheManagerV2(BaseResourceManager):
                     unstarted_local_donors = _count_unstarted_local_donors(
                         mapping, remote_config, donation_started
                     )
-            local_ranks, mem_available, memlock_limit = get_host_memory_limits(mapping)
+            # Sample uncommitted process reservations before get_host_memory_limits so
+            # monotonic background host fills cannot disappear between the two reads.
+            uncommitted_process_bytes = (
+                _planned_disk_write_behind_uncommitted_bytes(kv_cache_config)
+                + _uncommitted_live_host_tier_bytes()
+            )
             # Every rank on the node also pins its host-backed sparse pools, its
             # sparse Batch's staging copy, and what its KV connector pins once
             # this manager is built.
@@ -4251,13 +4785,14 @@ class KVCacheManagerV2(BaseResourceManager):
             if not isinstance(connector_pinned_bytes, int):
                 connector_pinned_bytes = 0
             pinned_bytes = offload_pinned_bytes + connector_pinned_bytes
-            uncommitted_process_bytes = (
-                _planned_disk_write_behind_uncommitted_bytes(kv_cache_config)
-                + _uncommitted_live_host_tier_bytes()
+            sizing_limits, host_has_process_reservations = _resolve_host_memory_for_sizing(
+                mapping,
+                local_debt=pinned_bytes + uncommitted_process_bytes,
+                local_has_reservations=(
+                    uncommitted_process_bytes > 0 or _has_live_process_host_reservations()
+                ),
             )
-            mem_available = max(
-                0.0, mem_available - local_ranks * (pinned_bytes + uncommitted_process_bytes)
-            )
+            local_ranks, mem_available, memlock_limit = sizing_limits
             memlock_limit = max(0.0, memlock_limit - pinned_bytes)
             if remote_config is not None and remote_config.donor is not None:
                 donors_to_subtract = (
@@ -4266,8 +4801,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     else min(unstarted_local_donors, local_ranks)
                 )
                 if donors_to_subtract > 0:
-                    # Every unstarted co-located donor faults in this much after this sizing.
-                    donated = donors_to_subtract * remote_config.donor.size
+                    # Every unstarted co-located donor faults in whole chunks after this sizing.
+                    donated = donors_to_subtract * _effective_donor_bytes(remote_config.donor.size)
                     if donated >= mem_available:
                         remote_init_error = ValueError(
                             f"remote_cache_config.donor.size x {donors_to_subtract} rank(s) leaves none of the "
@@ -4286,9 +4821,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 pins_offloaded_history=(
                     self._sparse_kv_offload is not None or connector_pinned_bytes > 0
                 ),
-                has_process_reservations=(
-                    uncommitted_process_bytes > 0 or _has_live_process_host_reservations()
-                ),
+                has_process_reservations=host_has_process_reservations,
             )
             history_sized_automatically = (
                 self._sparse_kv_offload is not None
@@ -4339,39 +4872,13 @@ class KVCacheManagerV2(BaseResourceManager):
         self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
         self.has_disk_tier = bool(disk_cache_size is not None and disk_cache_size > 0)
-        if disk_cache_size is not None and disk_cache_size > 0:
+        write_behind_bytes = (
+            int(kv_cache_config.disk_write_behind_mib) << 20 if self.has_disk_tier else 0
+        )
+        if self.has_disk_tier:
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
-            write_behind_bytes = int(kv_cache_config.disk_write_behind_mib) << 20
-            if write_behind_bytes > 0 or mapping.world_size > 1:
-                wb_connector_pinned = (
-                    getattr(kv_connector_manager, "pinned_host_bytes", 0)
-                    if kv_connector_manager is not None
-                    else 0
-                )
-                if not isinstance(wb_connector_pinned, int):
-                    wb_connector_pinned = 0
-                wb_unstarted_donor_bytes = 0
-                wb_remote_config = kv_cache_config.remote_cache_config
-                if wb_remote_config is not None and wb_remote_config.donor is not None:
-                    if remote_donor is not None:
-                        # Ensure early-started local donations are physically resident in
-                        # mem_available before measuring host headroom (no-op if already waited).
-                        remote_donor.wait_started()
-                    elif not _donor_skipped_for_rank(mapping, wb_remote_config):
-                        wb_unstarted_donor_bytes = int(wb_remote_config.donor.size)
-                _check_disk_write_behind_host_budget(
-                    write_behind_bytes,
-                    int(host_quota),
-                    self._host_history_budget
-                    + self._sparse_batch_staging_bytes
-                    + wb_connector_pinned,
-                    mapping,
-                    gpu_quota=int(quota),
-                    shares_device_memory=is_device_integrated(),
-                    unstarted_donor_bytes=wb_unstarted_donor_bytes,
-                )
             cache_tiers.append(
                 DiskCacheTierConfig(
                     quota=int(disk_cache_size),
@@ -4391,15 +4898,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}, "
                 f"write_behind_mib={kv_cache_config.disk_write_behind_mib})"
             )
-        if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
-            try:
-                self._add_remote_level(kv_cache_config.remote_cache_config, cache_tiers)
-            except Exception as error:
-                remote_init_error = error
-                self._report_unstarted_donation(error)
-        if self._sparse_kv_offload is not None:
-            self._warn_if_lower_tiers_cannot_take_history(cache_tiers)
-
         self.vocab_size = vocab_size
 
         config = self._build_manager_config(
@@ -4427,6 +4925,83 @@ class KVCacheManagerV2(BaseResourceManager):
                 "declare a sparse_cache must pass sparse_kv_offload_config, and its layer "
                 "configs must not depend on the cache tier quotas."
             )
+        wb_connector_pinned = (
+            getattr(kv_connector_manager, "pinned_host_bytes", 0)
+            if kv_connector_manager is not None
+            else 0
+        )
+        if not isinstance(wb_connector_pinned, int):
+            wb_connector_pinned = 0
+        wb_remote_config = kv_cache_config.remote_cache_config
+        wb_has_remote_level = (
+            wb_remote_config is not None
+            and wb_remote_config.level is not None
+            and not self.is_draft
+        )
+        wb_remote_staging = (
+            int(getattr(wb_remote_config.level, "staging_buffer_size", 0) or 0)
+            if wb_has_remote_level
+            else 0
+        )
+        wb_transfer_buf = _external_tier_transfer_buffer_bytes(
+            config,
+            has_external_tier=self.has_disk_tier or wb_has_remote_level,
+            remote_staging_bytes=wb_remote_staging,
+            has_custom_codec=(
+                cold_page_codec_provider is not None and not self.is_estimating_kv_cache
+            ),
+        )
+        wb_unstarted_donor_bytes = 0
+        wb_before_measure: Optional[Callable[[], None]] = None
+        effective_donor = self._remote_donor if self._remote_donor is not None else remote_donor
+        if (
+            wb_remote_config is not None
+            and wb_remote_config.donor is not None
+            and remote_init_error is None
+            and not self.is_draft
+        ):
+            if effective_donor is not None:
+                # Ensure started local donations are physically resident in
+                # mem_available before measuring host headroom (no-op if already waited).
+                wb_before_measure = effective_donor.wait_started
+            elif not _donor_skipped_for_rank(mapping, wb_remote_config):
+                # Relax chunk truncation only when the external transfer buffer bound is known.
+                wb_unstarted_donor_bytes = (
+                    _effective_donor_bytes(wb_remote_config.donor.size)
+                    if wb_transfer_buf is not None
+                    else int(wb_remote_config.donor.size)
+                )
+        try:
+            _check_disk_write_behind_host_budget(
+                write_behind_bytes,
+                int(host_quota),
+                self._host_history_budget + self._sparse_batch_staging_bytes + wb_connector_pinned,
+                mapping,
+                gpu_quota=int(quota),
+                unstarted_donor_bytes=wb_unstarted_donor_bytes,
+                transfer_buffer_bytes=wb_transfer_buf or 0,
+                before_measure=wb_before_measure,
+                host_config=config,
+            )
+        except Exception as error:
+            if (
+                wb_remote_config is not None
+                and wb_remote_config.donor is not None
+                and self._remote_donor is None
+            ):
+                self._report_unstarted_donation(error)
+            raise
+        if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
+            tiers_before_remote = len(cache_tiers)
+            try:
+                self._add_remote_level(kv_cache_config.remote_cache_config, cache_tiers)
+            except Exception as error:
+                remote_init_error = error
+                self._report_unstarted_donation(error)
+            if len(cache_tiers) != tiers_before_remote:
+                config = replace(config, cache_tiers=list(cache_tiers))
+        if self._sparse_kv_offload is not None:
+            self._warn_if_lower_tiers_cannot_take_history(cache_tiers)
         has_host_cache_tier = any(
             isinstance(tier, HostCacheTierConfig) for tier in config.cache_tiers
         )
@@ -4547,7 +5122,11 @@ class KVCacheManagerV2(BaseResourceManager):
         self.kv_cache_manager_py_config = config
         self.impl = candidate
         _register_live_host_tier_quota(
-            self, int(candidate.get_quota(CACHE_LEVEL1)) if host_quota > 0 else 0
+            self,
+            int(candidate.get_quota(CACHE_LEVEL1)) if host_quota > 0 else 0,
+            sparse_host_quota=(
+                self._get_host_backed_pool_bytes() if self._sparse_kv_offload is not None else 0
+            ),
         )
         # Cached at construction so the per-locality-domain metadata invariants
         # stay stable for the manager's lifetime.
@@ -6609,10 +7188,8 @@ class KVCacheManagerV2(BaseResourceManager):
         has_host_tier = len(self.kv_cache_manager_py_config.cache_tiers) > 1
         if has_host_tier and kv_cache_config.host_cache_size == 0:
             return False
-        if (
-            not has_host_tier
-            and kv_cache_config.host_cache_size is not None
-            and kv_cache_config.host_cache_size > 0
+        if not has_host_tier and (
+            kv_cache_config.host_cache_size is None or kv_cache_config.host_cache_size > 0
         ):
             return False
         if kv_cache_config.host_cache_bind_to_gpu_numa_node:
@@ -6684,6 +7261,152 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             return False
 
+        # Validate host-tier topology and peak host growth against any live write-behind
+        # reservations before resetting reuse state or resizing existing GPU/host tiers.
+        previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
+        existing_tiers = self.kv_cache_manager_py_config.cache_tiers
+        has_host_tier = len(existing_tiers) > 1 and isinstance(
+            existing_tiers[1], HostCacheTierConfig
+        )
+        if not has_host_tier and kv_cache_config.host_cache_size is None:
+            if guard_released:
+                self.restore_guard_page_after_sleep()
+            return False
+
+        def _gpu_physical_growth_bytes() -> int:
+            current_gpu_phys = _manager_gpu_physical_bytes(
+                self, previous_gpu_quota, initial_granularity
+            )
+            planned_gpu_phys = _effective_gpu_physical_bytes(
+                gpu_quota, granularity=initial_granularity
+            )
+            return max(0, planned_gpu_phys - current_gpu_phys)
+
+        process_cap, active_positive, _resident = _disk_write_behind_snapshot()
+        if self.mapping.world_size > 1 or (active_positive > 0 and process_cap > 0):
+            if has_host_tier:
+                current_host_quota = int(self.impl.get_quota(CACHE_LEVEL1))
+                host_grain = _host_alloc_granularity(current_host_quota)
+                host_min_quota = _existing_host_tier_min_quota(self, host_grain)
+                if (
+                    kv_cache_config.host_cache_size is not None
+                    and kv_cache_config.host_cache_size > 0
+                ):
+                    planned_host_quota = _effective_host_tier_quota(
+                        int(kv_cache_config.host_cache_size),
+                        min_quota=host_min_quota,
+                        granularity=host_grain,
+                    )
+                    host_grows = planned_host_quota > current_host_quota
+                else:
+                    # Auto host sizing below clamps to remaining headroom without growing past
+                    # it; keep existing uncommitted host quota visible to peers.
+                    planned_host_quota = current_host_quota
+                    host_grows = False
+                # GPU resizes before host; HostMem::resize joins any in-flight background
+                # fill to current_host_quota before shrinking, so the transient peak reaches
+                # max(current_host_quota, planned_host_quota).
+                peak_host_quota = max(current_host_quota, planned_host_quota)
+
+                def _self_committed_host() -> int:
+                    return _manager_committed_host_bytes(self)
+
+                self_committed_fn: Optional[Callable[[], int]] = _self_committed_host
+            else:
+                peak_host_quota = 0
+                host_min_quota = 0
+                host_grows = False
+                self_committed_fn = None
+            try:
+                _check_disk_write_behind_host_budget(
+                    0,
+                    peak_host_quota,
+                    0,
+                    self.mapping,
+                    gpu_quota_is_physical=True,
+                    gpu_quota_fn=_gpu_physical_growth_bytes,
+                    exclude_manager=self,
+                    adds_host_demand=host_grows,
+                    host_min_quota=host_min_quota,
+                    self_committed_host_fn=self_committed_fn,
+                )
+            except Exception:
+                if guard_released:
+                    self.restore_guard_page_after_sleep()
+                raise
+
+        # When automatic host sizing would drop an existing host tier to 0 (e.g. a sibling
+        # writer now claims available host memory), decline in-place reuse before scrubbing
+        # or resizing GPU so teardown + fresh construction can drop the tier cleanly.
+        precomputed_auto_host_quota: Optional[int] = None
+        if has_host_tier and kv_cache_config.host_cache_size is None:
+            shares_device_pre = is_device_integrated()
+            if not shares_device_pre:
+                has_local_res = _has_live_process_host_reservations(exclude=self)
+                self_committed_pre = _manager_committed_host_bytes(self)
+                uncommitted_pre = (
+                    _uncommitted_disk_write_behind_bytes()
+                    + _uncommitted_live_host_tier_bytes(exclude=self)
+                )
+                pre_limits, host_has_res = _resolve_host_memory_for_sizing(
+                    self.mapping,
+                    local_debt=uncommitted_pre,
+                    local_credit=self_committed_pre,
+                    local_has_reservations=has_local_res or uncommitted_pre > 0,
+                )
+                pre_target = _compute_auto_host_tier_quota(
+                    gpu_quota,
+                    pre_limits.local_ranks,
+                    pre_limits.mem_available,
+                    pre_limits.memlock_limit,
+                    shares_device_memory=False,
+                    pins_offloaded_history=False,
+                    has_process_reservations=host_has_res,
+                )
+                pre_target = _sync_host_tier_quota(pre_target, self.mapping)
+                if pre_target <= 0:
+                    if guard_released:
+                        self.restore_guard_page_after_sleep()
+                    return False
+                precomputed_auto_host_quota = pre_target
+            else:
+                has_local_res = _has_live_process_host_reservations(exclude=self)
+                any_res = (
+                    bool(
+                        Distributed.get(self.mapping).allreduce(int(has_local_res), op=ReduceOp.MAX)
+                    )
+                    if self.mapping.world_size > 1
+                    else has_local_res
+                )
+                if any_res:
+                    self_committed_pre = _manager_committed_host_bytes(self)
+                    uncommitted_pre = (
+                        _uncommitted_disk_write_behind_bytes()
+                        + _uncommitted_live_host_tier_bytes(exclude=self)
+                    )
+                    gpu_growth_pre = _gpu_physical_growth_bytes()
+                    pre_limits, host_has_res = _resolve_host_memory_for_sizing(
+                        self.mapping,
+                        local_debt=uncommitted_pre + gpu_growth_pre,
+                        local_credit=self_committed_pre,
+                        local_extra_credit=gpu_quota,
+                        local_has_reservations=has_local_res or uncommitted_pre > 0,
+                    )
+                    pre_target = _compute_auto_host_tier_quota(
+                        gpu_quota,
+                        pre_limits.local_ranks,
+                        pre_limits.mem_available,
+                        pre_limits.memlock_limit,
+                        shares_device_memory=True,
+                        pins_offloaded_history=False,
+                        has_process_reservations=host_has_res,
+                    )
+                    pre_target = _sync_host_tier_quota(pre_target, self.mapping)
+                    if pre_target <= 0:
+                        if guard_released:
+                            self.restore_guard_page_after_sleep()
+                        return False
+
         # Discard any blocks cached during profiling and scrub any NaNs/Infs
         # written to the small estimation pages before expanding the pool.
         self.reset_reuse_state()
@@ -6696,7 +7419,6 @@ class KVCacheManagerV2(BaseResourceManager):
 
         # Resize GPU tier (collective status sync when world_size > 1 so ranks
         # decide together whether to continue in place or fall back to rebuild).
-        previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         local_gpu_resized = bool(self.impl.resize(GPU_LEVEL, gpu_quota))
         gpu_resized = local_gpu_resized
         if self.mapping.world_size > 1:
@@ -6728,46 +7450,40 @@ class KVCacheManagerV2(BaseResourceManager):
             current_host_quota = int(self.impl.get_quota(CACHE_LEVEL1))
             if kv_cache_config.host_cache_size is not None and kv_cache_config.host_cache_size > 0:
                 target_host_quota = int(kv_cache_config.host_cache_size)
+            elif precomputed_auto_host_quota is not None:
+                target_host_quota = precomputed_auto_host_quota
             else:
-                local_ranks, mem_available, memlock_limit = get_host_memory_limits(self.mapping)
+                # Sample committed/uncommitted host state before get_host_memory_limits
+                # so monotonic background host fills cannot overstate available memory.
+                has_process_reservations = _has_live_process_host_reservations(exclude=self)
+                self_committed_host = _manager_committed_host_bytes(self)
+                uncommitted_process_bytes = (
+                    _uncommitted_disk_write_behind_bytes()
+                    + _uncommitted_live_host_tier_bytes(exclude=self)
+                )
+                shares_device = is_device_integrated()
                 # Both the already-grown GPU pool (on integrated GPUs) and the
                 # resident estimation host tier are already excluded from
-                # mem_available. Add back the local ranks' resident host tier so
-                # the target represents a total quota; on integrated GPUs, add
-                # back the GPU quota as well before letting
-                # _compute_auto_host_tier_quota charge it once (so a zero result
-                # still returns 0 instead of falling back to gpu_quota).
-                shares_device = is_device_integrated()
-                effective_mem_available = mem_available
-                has_process_reservations = _has_live_process_host_reservations(exclude=self)
-                if effective_mem_available != float("inf"):
-                    # mem_available excludes self's committed host pool backing R_self as well
-                    # as other live managers' committed backing R_others. Replacing self's host
-                    # tier while keeping write-behind and other live managers' quotas yields:
-                    #   mem_available + R_self - (uncommitted_wb + (Q_others - R_others)).
-                    effective_mem_available += local_ranks * _manager_committed_host_bytes(self)
-                    uncommitted_process_bytes = (
-                        _uncommitted_disk_write_behind_bytes()
-                        + _uncommitted_live_host_tier_bytes(exclude=self)
-                    )
-                    if uncommitted_process_bytes > 0:
-                        has_process_reservations = True
-                    effective_mem_available = max(
-                        0.0, effective_mem_available - local_ranks * uncommitted_process_bytes
-                    )
-                    if shares_device:
-                        # Compensate for the single ``quota`` subtraction inside
-                        # _compute_auto_host_tier_quota because the GPU pool is
-                        # already resized in mem_available.
-                        effective_mem_available += gpu_quota
+                # mem_available. Credit back resident host tiers (and GPU quota on
+                # integrated GPUs before _compute_auto_host_tier_quota subtracts it
+                # once) while deducting exact per-host uncommitted debt.
+                sizing_limits, host_has_process_reservations = _resolve_host_memory_for_sizing(
+                    self.mapping,
+                    local_debt=uncommitted_process_bytes,
+                    local_credit=self_committed_host,
+                    local_extra_credit=gpu_quota if shares_device else 0,
+                    local_has_reservations=(
+                        has_process_reservations or uncommitted_process_bytes > 0
+                    ),
+                )
                 target_host_quota = _compute_auto_host_tier_quota(
                     gpu_quota,
-                    local_ranks,
-                    effective_mem_available,
-                    memlock_limit,
+                    sizing_limits.local_ranks,
+                    sizing_limits.mem_available,
+                    sizing_limits.memlock_limit,
                     shares_device_memory=shares_device,
                     pins_offloaded_history=False,
-                    has_process_reservations=has_process_reservations,
+                    has_process_reservations=host_has_process_reservations,
                 )
                 target_host_quota = _sync_host_tier_quota(target_host_quota, self.mapping)
             # On integrated GPUs a 0 target means no headroom remains beyond the
@@ -6806,7 +7522,15 @@ class KVCacheManagerV2(BaseResourceManager):
                     )
             new_host_quota = int(self.impl.get_quota(CACHE_LEVEL1))
             tiers[1] = HostCacheTierConfig(quota=new_host_quota)
-            _register_live_host_tier_quota(self, new_host_quota)
+            _register_live_host_tier_quota(
+                self,
+                new_host_quota,
+                sparse_host_quota=(
+                    self._get_host_backed_pool_bytes()
+                    if getattr(self, "_sparse_kv_offload", None) is not None
+                    else 0
+                ),
+            )
 
         self.pool_generation += 1
         self.kv_cache_manager_py_config = replace(
@@ -7184,7 +7908,10 @@ class KVCacheManagerV2(BaseResourceManager):
         return typical_seq_len if typical_seq_len is not None else self.max_seq_len
 
     def _plan_host_history_budget(
-        self, kv_cache_config: KvCacheConfig, *, tokens_per_block: int
+        self,
+        kv_cache_config: KvCacheConfig,
+        *,
+        tokens_per_block: int,
     ) -> None:
         """Settle the host memory the offloaded history may pin.
 
@@ -7210,18 +7937,24 @@ class KVCacheManagerV2(BaseResourceManager):
             tokens_per_block=config.tokens_per_block,
             max_util_for_resume=config.max_util_for_resume,
         )
-        limits = get_host_memory_limits(self.mapping)
+        remote_config = kv_cache_config.remote_cache_config
+        pending_donor_bytes = 0
+        startup_donor = getattr(self, "_startup_remote_donor", None) or getattr(
+            self, "_remote_donor", None
+        )
+        if remote_config is not None and remote_config.donor is not None:
+            if startup_donor is not None:
+                startup_donor.wait_started()
+            elif not _donor_skipped_for_rank(self.mapping, remote_config):
+                pending_donor_bytes = _effective_donor_bytes(remote_config.donor.size)
         uncommitted_wb = _planned_disk_write_behind_uncommitted_bytes(kv_cache_config)
         uncommitted_live_host = _uncommitted_live_host_tier_bytes()
-        uncommitted_process = uncommitted_wb + uncommitted_live_host
-        if limits.mem_available != float("inf") and uncommitted_process > 0:
-            adjusted_limits = HostMemoryLimits(
-                limits.local_ranks,
-                max(0.0, limits.mem_available - limits.local_ranks * uncommitted_process),
-                limits.memlock_limit,
-            )
-        else:
-            adjusted_limits = limits
+        uncommitted_process = uncommitted_wb + uncommitted_live_host + pending_donor_bytes
+        adjusted_limits, _ = _resolve_host_memory_for_sizing(
+            self.mapping,
+            local_debt=uncommitted_process,
+            local_has_reservations=uncommitted_process > 0,
+        )
         self._host_pinnable_bytes = max(0.0, adjusted_limits.auto_pinnable_bytes - host_tier_bytes)
         self._host_tier_reserve_bytes = self._get_host_tier_reserve_bytes(kv_cache_config, config)
         self._host_history_budget = plan_host_history_bytes(
@@ -7283,19 +8016,24 @@ class KVCacheManagerV2(BaseResourceManager):
         uncommitted_other = (
             _uncommitted_disk_write_behind_bytes() + _uncommitted_live_host_tier_bytes(exclude=self)
         )
-        if uncommitted_other > 0:
-            limits = get_host_memory_limits(self.mapping)
-            if limits.mem_available != float("inf"):
-                live_mem_available = max(
-                    0.0,
-                    limits.mem_available
-                    + limits.local_ranks * _manager_committed_host_bytes(self)
-                    - limits.local_ranks * uncommitted_other,
-                )
-                live_room = HostMemoryLimits(
-                    limits.local_ranks, live_mem_available, limits.memlock_limit
-                ).auto_pinnable_bytes
-                room = min(room, live_room)
+        any_uncommitted = (
+            bool(
+                Distributed.get(self.mapping).allreduce(int(uncommitted_other > 0), op=ReduceOp.MAX)
+            )
+            if self.mapping.world_size > 1
+            else (uncommitted_other > 0)
+        )
+        if any_uncommitted:
+            self_committed = _manager_committed_host_bytes(self)
+            self_uncommitted_sparse = max(0, pinned - _manager_committed_sparse_host_bytes(self))
+            live_limits, _ = _resolve_host_memory_for_sizing(
+                self.mapping,
+                local_debt=uncommitted_other + self_uncommitted_sparse,
+                local_credit=self_committed,
+                local_has_reservations=uncommitted_other > 0,
+            )
+            if live_limits.mem_available != float("inf"):
+                room = min(room, live_limits.auto_pinnable_bytes)
         target = max(current, int(min(self.impl.get_quota(GPU_LEVEL), max(0.0, room))))
         target = _sync_host_tier_quota(target, self.mapping)
         if target <= current:
@@ -7311,7 +8049,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"{current / (1 << 30):.2f}GiB."
             )
             return
-        _register_live_host_tier_quota(self, int(self.impl.get_quota(CACHE_LEVEL1)))
+        _register_live_host_tier_quota(
+            self, int(self.impl.get_quota(CACHE_LEVEL1)), sparse_host_quota=pinned
+        )
         logger.info(
             f"KV cache manager v2 host cache quota grown to {target / (1 << 30):.2f}GiB: the "
             f"history pools pin {pinned / (1 << 30):.2f}GiB of their "
@@ -13854,6 +14594,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """Withdraw this rank's donation: clients still holding its chunks fail their next transfer. With `error`, leave
         the donation's failure marker too, also for a donation that never started, so that peers stop waiting for it."""
         donor, self._remote_donor = self._remote_donor, None
+        self._startup_remote_donor = None
         planned, self._planned_donation = self._planned_donation, None
         if donor is not None:
             donor.close(error)

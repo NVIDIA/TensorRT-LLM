@@ -186,15 +186,37 @@ struct DiskFileHandle
     DiskInFlightUntrackedList inFlightWrites;
 
     // Pre-provisioned per-slot failure bitmap and per-file overflow state, guarded by DiskWriteBehindCore::mPageMutex.
+    struct EmergencySlotDetail
+    {
+        size_t slotIdx = 0;
+        uint64_t failedSubmitOrder = 0;
+        uint64_t failedOrder = 0;
+        size_t activeWriters = 0;
+        ssize_t failedExtentBytes = 0;
+    };
+
+    static constexpr size_t kEmergencyDetailCap = 64;
+
     size_t emergencySlotSize = 0;
     size_t emergencySlotCount = 0;
     std::vector<uint64_t> emergencySlotBits;
     size_t emergencySlotFailedCount = 0;
-    size_t activeEmergencyPinWriters = 0;
-    uint64_t emergencyLastFailedSubmitOrder = 0;
-    uint64_t emergencyLastFailedOrder = 0;
+    size_t emergencyFallbackCount = 0;
+    std::array<EmergencySlotDetail, kEmergencyDetailCap> emergencySlotDetails{};
+    size_t emergencySlotDetailCount = 0;
+    size_t activeOverflowEmergencyWriters = 0;
+    bool emergencyDetailOverflow = false;
+    size_t activeUnalignedOverflowWriters = 0;
     bool emergencyOverflow = false;
     bool emergencyCountedInCore = true;
+    std::atomic<size_t> trackedFailedSlots{0};
+    std::atomic<bool> hasEmergencyFailures{false};
+
+    [[nodiscard]] bool hasFailureState() const noexcept
+    {
+        return trackedFailedSlots.load(std::memory_order_acquire) > 0
+            || hasEmergencyFailures.load(std::memory_order_acquire);
+    }
 
     // Per-file in-flight operation lease guarded by opMutex (leaf lock, never nested with core/pool locks).
     // Retirement sets retired=true under opMutex so tryAcquireOp() and markRetired() serialize atomically.
@@ -409,10 +431,10 @@ struct DiskWriteBehindInstance
 {
     uint64_t id = 0;
     size_t requestedBytes = 0;
-    size_t effectiveLimit = 0;
+    std::atomic<size_t> effectiveLimit{0};
     size_t logicalReserved = 0;
     bool isPositive = false;
-    bool active = true;
+    std::atomic<bool> active{true};
     std::atomic<size_t> trackedSlots{0};
 };
 
@@ -437,10 +459,13 @@ struct DiskPageSlotState
 
     size_t directWriteRemainingPieces = 0;
     bool directWriteFailed = false;
+    ssize_t activeWriteBytes = 0;
+    uint64_t activeWriteStartOrder = 0;
 
     size_t enqueuedWrites = 0;
     uint64_t failedSubmitOrder = 0;
     uint64_t failedOrder = 0;
+    ssize_t failedExtentBytes = 0;
     bool retainedFailureReported = false;
     std::atomic<bool> retiring{false};
     std::atomic<bool> erased{false};
@@ -452,7 +477,20 @@ struct DiskUntrackedFailurePin
 {
     std::shared_ptr<DiskPageSlotState> slot;
     std::shared_ptr<DiskFileHandle> emergencyFileHandle;
+    size_t emergencySlotIdx = 0;
+    bool emergencyOnDetail = false;
+    bool emergencyOnOverflow = false;
+    bool emergencyUnalignedOverflow = false;
+    bool emergencyUnregisteredOverflow = false;
     bool emergency = false;
+};
+
+//! Off-handle preallocated emergency slot failure bitmap prepared before DiskSlotPool::resize() touches disk.
+struct DiskEmergencyBitmapReservation
+{
+    std::vector<uint64_t> bits;
+    size_t slotSize = 0;
+    size_t slotCount = 0;
 };
 
 //! Per-read-task pin ensuring every chunk of a multi-piece read observes one consistent page version.
@@ -507,6 +545,14 @@ public:
     //! Register an open disk pool file descriptor and transfer ::close(fd) ownership to the returned DiskFileHandle.
     [[nodiscard]] std::shared_ptr<DiskFileHandle> registerOwnedFile(
         int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
+
+    //! Allocate an off-handle emergency bitmap reservation for \p slotCount slots before growing a managed disk file.
+    [[nodiscard]] DiskEmergencyBitmapReservation prepareFileSlots(
+        std::shared_ptr<DiskFileHandle> const& handle, size_t slotSize, size_t slotCount) const;
+
+    //! Commit a prepared emergency bitmap reservation (or shrink to \p reservation.slotCount) without allocating.
+    void commitFileSlots(
+        std::shared_ptr<DiskFileHandle> const& handle, DiskEmergencyBitmapReservation& reservation) noexcept;
 
     //! Pre-provision (or shrink) the allocation-free per-slot emergency failure bitmap for managed \p handle.
     //! Throws std::bad_alloc without mutating existing failure state if growing the bitmap fails.
@@ -566,14 +612,17 @@ public:
     [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlot(int fd, ssize_t pos, bool requireSlot,
         uint64_t& fileGenOut, std::shared_ptr<DiskWriteBehindInstance>& instOut, uint64_t* writeSeqOut = nullptr);
 
-    //! Variant of prepareWriteSlot() reusing a caller-cached (fileGen, inst) resolution without relocking mQuotaMutex.
+    //! Variant of prepareWriteSlot() reusing a caller-cached (fileGen, inst, handle) resolution without relocking
+    //! mQuotaMutex. Callers must pass the captured handle explicitly (nullptr only for known raw descriptors with
+    //! fileGen == 0).
     [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlotResolved(int fd, ssize_t pos, bool requireSlot,
-        uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst, uint64_t* writeSeqOut = nullptr);
+        uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst,
+        std::shared_ptr<DiskFileHandle> const& preHandle, uint64_t* writeSeqOut = nullptr);
 
     //! Cancel a prepared write slot that never activated (optionally marking the slot failed if \p writeSeq is not
     //! already superseded by a newer write).
-    void cancelPreparedWrite(
-        std::shared_ptr<DiskPageSlotState> const& slot, bool markFailed, uint64_t writeSeq = 0) noexcept;
+    void cancelPreparedWrite(std::shared_ptr<DiskPageSlotState> const& slot, bool markFailed, uint64_t writeSeq = 0,
+        ssize_t writeBytes = 0) noexcept;
 
     //! Check whether \p (fd, pos) is already known failed with no pending write queued ahead of this read.
     [[nodiscard]] bool isKnownFailedForRead(int fd, ssize_t pos) const noexcept;
@@ -588,10 +637,12 @@ public:
     //! copyDiskToHost / copyDiskToDisk can return an error synchronously before downstream H2D / decode is enqueued.
     [[nodiscard]] bool preflightReadSource(int fd, ssize_t pos) noexcept;
 
-    //! Variant of preflightReadSource() reusing a caller-cached (fileGen, inst) resolution without relocking
-    //! mQuotaMutex.
-    [[nodiscard]] bool preflightReadSourceResolved(
-        int fd, ssize_t pos, uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst) noexcept;
+    //! Variant of preflightReadSource() reusing a caller-cached (fileGen, inst, handle) resolution without relocking
+    //! mQuotaMutex. Callers must pass the captured handle explicitly (nullptr only for known raw descriptors with
+    //! fileGen == 0).
+    [[nodiscard]] bool preflightReadSourceResolved(int fd, ssize_t pos, uint64_t fileGen,
+        std::shared_ptr<DiskWriteBehindInstance> const& inst, std::shared_ptr<DiskFileHandle> const& preHandle,
+        ssize_t readBytes = 0) noexcept;
 
     //! Return the active process-wide write-behind staging cap in bytes (0 if disabled / unconfigured).
     [[nodiscard]] size_t processCapacityBytes() const noexcept;
@@ -611,6 +662,16 @@ public:
         return mFailedPages.load(std::memory_order_acquire) > 0 || mHasEmergencyFailure.load(std::memory_order_acquire);
     }
 
+    //! Fast check for whether a specific managed file (or unregistered fd when \p handle is null) may have failures.
+    [[nodiscard]] bool hasFailureStateForFile(DiskFileHandle const* handle) const noexcept
+    {
+        if (!hasFailureState())
+        {
+            return false;
+        }
+        return handle != nullptr ? handle->hasFailureState() : true;
+    }
+
     //! Monotonic sequence used to causally order untracked write submissions, failures, and recovery overwrites.
     [[nodiscard]] uint64_t nextOrderSeq() noexcept
     {
@@ -620,7 +681,8 @@ public:
     //! Fast check for whether \p inst is a zero-quota instance with no tracked slots and no emergency failure.
     [[nodiscard]] bool isCleanZeroQuotaInstance(std::shared_ptr<DiskWriteBehindInstance> const& inst) const noexcept
     {
-        return inst != nullptr && inst->effectiveLimit == 0 && inst->trackedSlots.load(std::memory_order_acquire) == 0
+        return inst != nullptr && inst->effectiveLimit.load(std::memory_order_acquire) == 0
+            && inst->trackedSlots.load(std::memory_order_acquire) == 0
             && !mHasEmergencyFailure.load(std::memory_order_acquire);
     }
 
@@ -638,12 +700,12 @@ public:
     void releasePendingFlushQueueOp(std::shared_ptr<DiskPageSlotState> const& slot) noexcept;
 
     //! Transition an activated staged write at \p seq into kDirectWriting when staging allocation fails.
-    [[nodiscard]] bool fallbackStagedToDirect(
-        std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, size_t piecesPerTask) noexcept;
+    [[nodiscard]] bool fallbackStagedToDirect(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
+        size_t piecesPerTask, ssize_t writeBytes = 0) noexcept;
 
     //! Activate a direct write on \p slot and return its monotonic write sequence (0 if superseded or retiring).
-    [[nodiscard]] uint64_t activateDirectWrite(
-        std::shared_ptr<DiskPageSlotState> const& slot, size_t piecesPerTask, uint64_t writeSeq = 0) noexcept;
+    [[nodiscard]] uint64_t activateDirectWrite(std::shared_ptr<DiskPageSlotState> const& slot, size_t piecesPerTask,
+        uint64_t writeSeq = 0, ssize_t writeBytes = 0) noexcept;
 
     //! Attempt to start executing a physical write piece for direct write \p seq.
     [[nodiscard]] DiskPageOpStatus tryBeginDirectWritePiece(
@@ -668,7 +730,7 @@ public:
     //! Attempt to pin and start a read piece using per-task \p pin.
     [[nodiscard]] DiskReadBeginStatus tryBeginReadTask(int fd, ssize_t pos, DiskReadTaskPin& pin,
         std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut, uint64_t preResolvedFileGeneration = 0,
-        std::shared_ptr<DiskFileHandle> const& preResolvedFileHandle = nullptr) noexcept;
+        std::shared_ptr<DiskFileHandle> const& preResolvedFileHandle = nullptr, ssize_t readBytes = 0) noexcept;
 
     //! Complete one piece of a read task, releasing its pin once all pieces finish.
     void endReadTaskPiece(DiskReadTaskPin& pin) noexcept;
@@ -677,7 +739,8 @@ public:
     //! When \p pinOut is non-null, pins an active failed-untracked-writer count until endUntrackedWriteFailure() runs
     //! once all pieces of the failing transfer have completed.
     void recordUntrackedWriteFailure(int fd, uint64_t fileGeneration, ssize_t pos, uint64_t submitOrder = 0,
-        DiskUntrackedFailurePin* pinOut = nullptr, bool isRepeatPiece = false) noexcept;
+        DiskUntrackedFailurePin* pinOut = nullptr, bool isRepeatPiece = false, ssize_t writeBytes = 0,
+        std::shared_ptr<DiskFileHandle> const& preResolvedHandle = nullptr) noexcept;
 
     //! Release an untracked failure pin after all physical pieces of the failing transfer have completed and advance
     //! the slot's failure barrier past the completion of those pieces.
@@ -687,19 +750,27 @@ public:
     //! \p submitOrder that began every piece strictly after \p startOrder completes all pieces successfully with no
     //! failed untracked writer still active; if \p submitOrder is older than or equal to the recorded failure, advance
     //! the failure barrier past this stale completion.
-    void clearUntrackedWriteFailure(
-        int fd, uint64_t fileGeneration, ssize_t pos, uint64_t submitOrder, uint64_t startOrder) noexcept;
+    void clearUntrackedWriteFailure(int fd, uint64_t fileGeneration, ssize_t pos, uint64_t submitOrder,
+        uint64_t startOrder, ssize_t writeBytes = 0,
+        std::shared_ptr<DiskFileHandle> const& preResolvedHandle = nullptr) noexcept;
 
     //! Non-blocking failure check for an untracked (zero-quota) async read before calling diskReadAll().
     //! Fast-paths with lock-free atomic loads when no slot in the process is failed or emergency-failed.
-    [[nodiscard]] bool checkUntrackedReadAllowed(int fd, ssize_t pos, uint64_t fileGeneration = 0) noexcept;
+    [[nodiscard]] bool checkUntrackedReadAllowed(int fd, ssize_t pos, uint64_t fileGeneration = 0,
+        std::shared_ptr<DiskFileHandle> const& preResolvedHandle = nullptr) noexcept;
 
     //! Synchronous page read honoring staged copies, in-flight writes, and kFailed rejection.
-    [[nodiscard]] bool readPageSync(int fd, ssize_t pos, void* dst, ssize_t numBytes) noexcept;
+    [[nodiscard]] bool readPageSync(int fd, ssize_t pos, void* dst, ssize_t numBytes,
+        std::shared_ptr<DiskFileHandle> const& preResolvedHandle = nullptr, bool leaseHeld = false,
+        uint64_t fileGeneration = 0) noexcept;
 
     //! Synchronous page write honoring slot versioning, draining older writers/readers, and failure tracking.
+    //! Rejects (returns false without writing) when the file is retired or a matching tracked page is retiring/erased.
+    //! A DiskFileHandle lease protects OS file-descriptor lifetime only; it does not provide per-offset mutual
+    //! exclusion against untracked writes on a live descriptor.
     [[nodiscard]] bool writePageSync(std::shared_ptr<DiskPageSlotState> const& slot, int fd, uint64_t fileGeneration,
-        ssize_t pos, void const* src, ssize_t numBytes, uint64_t submitOrder = 0) noexcept;
+        ssize_t pos, void const* src, ssize_t numBytes, uint64_t submitOrder = 0,
+        std::shared_ptr<DiskFileHandle> const& preResolvedHandle = nullptr, bool leaseHeld = false) noexcept;
 
     //! Wait (outside any pool lock / writer slot) until \p slot has no active readers or conflicting physical writers.
     void waitSlotWritable(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq) noexcept;
@@ -711,7 +782,10 @@ public:
     //! does not clear kFailed for normal restore reads).
     [[nodiscard]] bool consumeFailedWrite(int fd, ssize_t pos) noexcept;
 
-    //! Drain active readers/writers and drop all tracked pages with pos >= \p minPos for (\p fd, \p fileGeneration).
+    //! Drain active tracked readers/writers and drop all tracked pages with pos >= \p minPos for
+    //! (\p fd, \p fileGeneration). On a live file, callers must stop submitting and synchronize any untracked writes
+    //! targeting [minPos, ...) before discarding and reusing offsets (managed DiskSlotPool enforces this via
+    //! KvCacheManager::lockExclusive() plus SlotAllocator ready-event synchronization).
     void discardPages(int fd, ssize_t minPos, uint64_t fileGeneration = 0) noexcept;
 
     //! Current monotonic page-state epoch for lost-wakeup-free blocking in DiskIoPoolCore.
@@ -743,6 +817,7 @@ private:
         uint64_t failedSubmitOrder = 0;
         uint64_t failedOrder = 0;
         size_t activeFailedUntrackedWriters = 0;
+        ssize_t failedExtentBytes = 0;
     };
 
     struct UnregisteredOverflowFile
@@ -759,9 +834,18 @@ private:
     void updateHasEmergencyFailureLocked() noexcept;
     [[nodiscard]] bool isEmergencyFailedLocked(
         DiskPageKey const& key, DiskFileHandle const* handle = nullptr) const noexcept;
+    [[nodiscard]] bool hasActiveEmergencyWritersLocked(
+        DiskPageKey const& key, DiskFileHandle const* handle = nullptr) const noexcept;
+    [[nodiscard]] bool isUnrepairableEmergencySlotLocked(
+        DiskPageKey const& key, DiskFileHandle const* handle = nullptr) const noexcept;
+    [[nodiscard]] bool queryEmergencyPendingRecoveryLocked(DiskPageKey const& key, DiskFileHandle const* handle,
+        uint64_t& failedSubmitOrderOut, ssize_t& failedExtentBytesOut) const noexcept;
+    [[nodiscard]] bool isStagedPageReadableLocked(
+        DiskPageSlotState const& slot, DiskFileHandle const* handle, ssize_t readBytes = 0) const noexcept;
     void recordEmergencyFailureLocked(DiskPageKey const& key, DiskFileHandle* handle, uint64_t submitOrder,
-        uint64_t failOrder, bool pinActive, bool& pinnedOnHandleOut) noexcept;
-    void clearEmergencyFailureKeyLocked(DiskPageKey const& key, DiskFileHandle* handle = nullptr) noexcept;
+        uint64_t failOrder, ssize_t writeBytes, DiskUntrackedFailurePin* pinOut) noexcept;
+    [[nodiscard]] bool tryClearEmergencyFailureKeyLocked(DiskPageKey const& key, DiskFileHandle* handle,
+        uint64_t submitOrder, uint64_t startOrder, ssize_t writeBytes, bool isTrackedWrite) noexcept;
     void clearEmergencyFailuresForFileLocked(
         int fd, uint64_t fileGeneration, ssize_t minPos, DiskFileHandle* handle = nullptr) noexcept;
     void syncBufferCapacity(uint64_t configEpoch, size_t newCapacity, bool keepIdle) noexcept;
@@ -817,6 +901,7 @@ private:
     std::array<UnregisteredOverflowFile, kEmergencyFailedCap> mUnregisteredOverflowFiles{};
     size_t mUnregisteredOverflowCount = 0;
     bool mUnregisteredGlobalOverflow = false;
+    size_t mActiveUnregisteredOverflowWriters = 0;
     size_t mManagedFileEmergencyCount = 0;
     std::atomic<bool> mHasEmergencyFailure{false};
 
@@ -885,15 +970,57 @@ struct DiskIoTransfer
     std::atomic<size_t> unconsumedStagingBytes{0};
     DiskWriteBehindCore* writeBehind = nullptr;
 
+    enum class FileOpsAcquireStatus : uint8_t
+    {
+        kOk = 0,
+        kRetired = 1,
+        kOutOfMemory = 2,
+    };
+
+    struct WriteTaskState
+    {
+        std::atomic<size_t> remainingPieces{0};
+        std::atomic<bool> failedOrSkipped{false};
+        std::atomic<bool> startedBeforeFailure{false};
+        std::atomic<uint64_t> earliestStartOrder{0};
+
+        void reset(size_t pieces) noexcept
+        {
+            remainingPieces.store(pieces, std::memory_order_relaxed);
+            failedOrSkipped.store(false, std::memory_order_relaxed);
+            startedBeforeFailure.store(false, std::memory_order_relaxed);
+            earliestStartOrder.store(0, std::memory_order_relaxed);
+        }
+
+        void recordPhysicalStart(bool noLocalFailure, DiskWriteBehindCore& wb) noexcept
+        {
+            if (noLocalFailure)
+            {
+                startedBeforeFailure.store(true, std::memory_order_release);
+                return;
+            }
+            uint64_t const startSeq = wb.nextOrderSeq();
+            uint64_t cur = earliestStartOrder.load(std::memory_order_acquire);
+            while (cur == 0 || startSeq < cur)
+            {
+                if (earliestStartOrder.compare_exchange_weak(
+                        cur, startSeq, std::memory_order_acq_rel, std::memory_order_acquire))
+                {
+                    break;
+                }
+            }
+        }
+    };
+
     std::vector<DiskIoReadTask> reads;
     std::vector<DiskIoWriteTask> writes;
+    WriteTaskState primaryWriteTaskState{};
+    std::unique_ptr<WriteTaskState[]> extraWriteTaskStates;
+    size_t extraWriteTaskCount = 0;
     ssize_t numBytes = 0;
     uint64_t ticket = 0;
     uint64_t submitOrder = 0;
-    std::atomic<uint64_t> firstUntrackedStartOrder{0};
-    std::atomic<bool> untrackedStartedBeforeFailure{false};
     std::mutex untrackedFailMutex;
-    std::atomic<bool> hasPinnedUntrackedFailure{false};
     std::atomic<LaunchState> launchState{LaunchState::kPending};
     std::atomic<size_t> remaining{0};
     std::atomic<bool> completed{false};
@@ -911,7 +1038,21 @@ struct DiskIoTransfer
         return stagedTaskCount > 0;
     }
 
+    [[nodiscard]] bool ensureWriteTaskStates(size_t numWriteTasks) noexcept;
+
+    [[nodiscard]] WriteTaskState* tryWriteTaskState(size_t task) noexcept
+    {
+        if (task == 0)
+        {
+            return &primaryWriteTaskState;
+        }
+        return (task - 1 < extraWriteTaskCount) ? &extraWriteTaskStates[task - 1] : nullptr;
+    }
+
     void unlinkInFlightUntracked(bool notifyWaiters = true) noexcept;
+    [[nodiscard]] FileOpsAcquireStatus acquireFileOpsFromHandles(
+        std::vector<std::pair<int, std::shared_ptr<DiskFileHandle>>> const& distinctHandles) noexcept;
+    [[nodiscard]] FileOpsAcquireStatus acquireFileOpsDetailed() noexcept;
     [[nodiscard]] bool acquireFileOps() noexcept;
     void releaseFileOps() noexcept;
     void finish() noexcept;
@@ -970,6 +1111,8 @@ public:
     void onPageStateChanged() noexcept;
 
 private:
+    friend struct DiskIoPoolCoreTestPeer;
+
     enum class QueueKind : uint8_t
     {
         kStage = 0,
@@ -997,6 +1140,7 @@ private:
         std::shared_ptr<StagedDiskPage> flushPage;
         uint64_t flushSeq = 0;
         uint32_t flushAttempt = 0;
+        bool isChunkedDirectFallback = false;
     };
 
     [[nodiscard]] static size_t normalizeMaxWriters(size_t maxWriters) noexcept;
@@ -1019,14 +1163,22 @@ private:
     void acquireInlineWriter() noexcept;
     void releaseInlineWriter() noexcept;
     void parkBlockedPiece(std::list<Piece>& node, bool isWrite, uint64_t observedEpoch) noexcept;
-    void requeueFlushRetry(std::list<Piece>& node) noexcept;
-    void finishPiece(std::shared_ptr<DiskIoTransfer>& transfer, bool isWrite, bool releaseTransfer) noexcept;
+    void requeueFlushPiece(std::list<Piece>& node, std::chrono::steady_clock::duration delay) noexcept;
+
+    void requeueFlushRetry(std::list<Piece>& node) noexcept
+    {
+        requeueFlushPiece(node, mFlushRetryDelay);
+    }
+
+    void requeueDirectFallbackPiece(std::list<Piece>& node) noexcept;
+    void finishPiece(
+        std::shared_ptr<DiskIoTransfer>& transfer, size_t task, bool isWrite, bool releaseTransfer) noexcept;
     void finishFlushPiece(bool isWrite) noexcept;
 
     void runStageTaskWorker(std::list<Piece>& node) noexcept;
     void runStageTaskInline(std::shared_ptr<DiskIoTransfer> const& transfer, size_t task) noexcept;
-    void runDirectWriteInline(
-        std::shared_ptr<DiskIoTransfer> const& transfer, size_t task, ssize_t offset, ssize_t length) noexcept;
+    void runDirectWriteInline(std::shared_ptr<DiskIoTransfer> const& transfer, size_t task, ssize_t offset,
+        ssize_t length, bool isStagedFallback = false) noexcept;
     void runReadInline(
         std::shared_ptr<DiskIoTransfer> const& transfer, size_t task, ssize_t offset, ssize_t length) noexcept;
     void runFlushInline(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,

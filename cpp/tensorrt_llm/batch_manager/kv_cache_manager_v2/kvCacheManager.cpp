@@ -1519,7 +1519,10 @@ size_t KvCacheManager::committedBytes(CacheLevel level) const
 {
     auto const apiLock = lockShared();
     auto const& storage = *mStorage->mLevels.at(level).storage;
-    return storage.committedBytes(storage.cacheTier());
+    TLLM_CHECK_WITH_INFO(storage.cacheTier() == CacheTier::HOST_MEM,
+        "committedBytes() is only supported for HOST_MEM cache levels (got level %d, tier %d)", level.value(),
+        static_cast<int>(storage.cacheTier()));
+    return storage.committedBytes(CacheTier::HOST_MEM);
 }
 
 // ---- Statistics ----------------------------------------------------------

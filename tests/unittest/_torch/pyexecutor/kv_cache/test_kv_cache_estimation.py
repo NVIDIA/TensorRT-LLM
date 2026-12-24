@@ -3753,7 +3753,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         kv_cache_compression_config=None,
         kv_cache_config=SimpleNamespace(kv_events_config=None),
     )
-    creator._kv_cache_config = base_cfg
+    creator._kv_cache_config = base_cfg.model_copy(update={"host_cache_size": 0})
     creator._fp8_ctx_mla_kv_len_cap = 4096
     creator._max_seq_len = 256
     creator._warn_if_admitted_concurrency_outruns_graph_capture = Mock()

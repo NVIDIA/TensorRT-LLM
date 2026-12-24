@@ -3139,6 +3139,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         },
         nb::arg("manager"), nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>());
     mIntrospection.def(
+        "level_host_committed_bytes",
+        [](kv::KvCacheManager const& manager, int cacheLevel)
+        { return kv::KvCacheIntrospection::levelHostCommittedBytes(manager, kv::CacheLevel{cacheLevel}); },
+        nb::arg("manager"), nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>(),
+        "Resident HOST_MEM payload bytes held by host-backed pools at `cache_level` (for example "
+        "sparse host-backed pools inside GPU_LEVEL). Never includes GPU, disk, or remote bytes.");
+    mIntrospection.def("gpu_physical_bytes", &kv::KvCacheIntrospection::gpuPhysicalBytes, nb::arg("manager"),
+        nb::call_guard<nb::gil_scoped_release>(),
+        "Total physical GPU VMM bytes currently owned by `manager`'s allocator (mapped + cached).");
+    mIntrospection.def(
         "disk_copy_counters",
         [](kv::KvCacheManager& manager)
         {
@@ -4060,7 +4070,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "committed_bytes",
             [](kv::KvCacheManager const& self, int cacheLevel)
             { return self.committedBytes(kv::CacheLevel{cacheLevel}); },
-            nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>())
+            nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>(),
+            "Return resident physical host-payload bytes for a HOST_MEM cache level. "
+            "Raises RuntimeError for levels whose own medium is not HOST_MEM (e.g. GPU_MEM, DISK, REMOTE).")
         .def("get_committed_stats", &kv::KvCacheManager::getCommittedStats, nb::call_guard<nb::gil_scoped_release>())
         .def("get_and_reset_iteration_stats",
             [](kv::KvCacheManager& self)

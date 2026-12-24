@@ -72,6 +72,10 @@ public:
     //! Total physical GPU VMM bytes currently owned by `manager`'s allocator (mapped + cached).
     static size_t gpuPhysicalBytes(KvCacheManager& manager);
 
+    //! Resident HOST_MEM payload bytes held by pools at `level` (for example sparse host-backed
+    //! pools inside GPU_LEVEL). Never counts GPU, disk, or remote backing.
+    static size_t levelHostCommittedBytes(KvCacheManager const& manager, CacheLevel level);
+
     //! Sizes of the cache and Batch observer registries, without inspecting the registered objects.
     static std::pair<size_t, size_t> livingCacheAndBatchCounts(KvCacheManager const& manager);
 

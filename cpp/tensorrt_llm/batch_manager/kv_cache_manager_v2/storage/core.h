@@ -28,6 +28,7 @@
 #include "kv_cache_manager_v2/utils/smallObjectPool.h"
 #include "tensorrt_llm/common/assert.h"
 
+#include <cassert>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -246,8 +247,12 @@ public:
 
     void expand(SlotCount newNumSlots);
     void prepareForShrink(SlotCount newNumSlots);
-    void abortShrink();
+    void abortShrink() noexcept;
+    void prepareFinishShrink();
+    void commitShrinkNoexcept() noexcept;
+    void compactRecycledStorage() noexcept;
     bool finishShrink();
+    void scrubEvents();
 
     [[nodiscard]] bool shrinkInProgress() const noexcept
     {
@@ -275,7 +280,98 @@ public:
     void synchronize();
 
 private:
-    void scrubEvents();
+    class RecycledSlotRing
+    {
+    public:
+        void reserve(size_t newCapacity)
+        {
+            if (newCapacity <= mBuf.size())
+            {
+                return;
+            }
+            std::vector<Slot> next(newCapacity);
+            for (size_t i = 0; i < mSize; ++i)
+            {
+                next[i] = std::move(mBuf[(mHead + i) % mBuf.size()]);
+            }
+            mBuf.swap(next);
+            mHead = 0;
+        }
+
+        void shrinkToBound(size_t maxNeeded) noexcept
+        {
+            size_t const target
+                = (maxNeeded == 0 && mSize == 0) ? size_t{0} : std::max(size_t{16}, std::max(mSize, maxNeeded));
+            if (mBuf.size() <= target)
+            {
+                return;
+            }
+            if (target == 0)
+            {
+                std::vector<Slot>().swap(mBuf);
+                mHead = 0;
+                return;
+            }
+            try
+            {
+                std::vector<Slot> next(target);
+                for (size_t i = 0; i < mSize; ++i)
+                {
+                    next[i] = std::move(mBuf[(mHead + i) % mBuf.size()]);
+                }
+                mBuf.swap(next);
+                mHead = 0;
+            }
+            catch (std::bad_alloc const&)
+            {
+            }
+        }
+
+        [[nodiscard]] size_t size() const noexcept
+        {
+            return mSize;
+        }
+
+        [[nodiscard]] size_t capacity() const noexcept
+        {
+            return mBuf.size();
+        }
+
+        [[nodiscard]] bool empty() const noexcept
+        {
+            return mSize == 0;
+        }
+
+        [[nodiscard]] Slot& operator[](size_t index) noexcept
+        {
+            return mBuf[(mHead + index) % mBuf.size()];
+        }
+
+        void push_back_noexcept(Slot&& slot) noexcept
+        {
+            assert(mSize < mBuf.size());
+            mBuf[(mHead + mSize) % mBuf.size()] = std::move(slot);
+            ++mSize;
+        }
+
+        Slot pop_front() noexcept
+        {
+            assert(mSize > 0);
+            Slot out = std::move(mBuf[mHead]);
+            mHead = (mHead + 1) % mBuf.size();
+            --mSize;
+            return out;
+        }
+
+    private:
+        std::vector<Slot> mBuf;
+        size_t mHead = 0;
+        size_t mSize = 0;
+    };
+
+    // Ensures recycled ring capacity covers `targetIssued` slots before issuing new IDs,
+    // keeping release() and abortShrink() allocation-free.
+    void ensureRecycledCapacityForIssued(SlotCount targetIssued);
     // Takes one free slot, preferring ready recycled ones; the caller has scanned readiness.
     Slot takeFreeSlot();
     [[nodiscard]] bool check() const noexcept;
@@ -294,7 +390,7 @@ private:
     SlotCount mTargetCapacity;
     SlotCount mNumActiveSlots;
     SlotCount mNumReadyRecycledSlots;
-    std::deque<Slot, PoolAllocator<Slot>> mRecycledSlots;
+    RecycledSlotRing mRecycledSlots;
     std::vector<Slot> mOverflowSlots;
     DynamicBitset mOccupiedMask; // indexed by local index
     SlotIdMap const* mSlotMap;
@@ -1345,6 +1441,9 @@ public:
 
     //! Retire staged write-behind pages for pool groups with no live slot owners.
     void discardUnusedStaging();
+
+    //! Deactivate this level's write-behind staging owner while retaining registered files and sticky process cap.
+    void disableWriteBehind() noexcept;
 
     CacheTier cacheTier() const noexcept override
     {

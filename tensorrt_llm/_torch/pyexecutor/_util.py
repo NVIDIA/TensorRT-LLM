@@ -1466,8 +1466,10 @@ class KvCacheCreator:
             kv_cache_config.defer_generation_only_release,
             "disagg_gen_prealloc_tokens":
             kv_cache_config.disagg_gen_prealloc_tokens > 0,
-            "disk_write_behind_mib":
-            kv_cache_config.disk_write_behind_mib > 0,
+            **{
+                opt: True
+                for opt in kv_cache_config._v2_only_disk_options()
+            },
         }
         for field, is_set in used_fields.items():
             if is_set and not self._is_kv_cache_manager_v2:

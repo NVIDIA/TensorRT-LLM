@@ -22,9 +22,85 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <new>
 #include <utility>
 #include <vector>
+
+namespace
+{
+thread_local bool gFailAllHostAllocs = false;
+thread_local size_t gAllowHostAllocsBeforeFail = 0;
+thread_local size_t gInjectedAllocFailures = 0;
+
+struct ScopedFailHostAllocs
+{
+    explicit ScopedFailHostAllocs(size_t allowBeforeFail = 0) noexcept
+    {
+        gAllowHostAllocsBeforeFail = allowBeforeFail;
+        gFailAllHostAllocs = true;
+    }
+
+    ~ScopedFailHostAllocs() noexcept
+    {
+        gFailAllHostAllocs = false;
+        gAllowHostAllocsBeforeFail = 0;
+    }
+};
+
+bool shouldFailHostAlloc() noexcept
+{
+    if (!gFailAllHostAllocs)
+    {
+        return false;
+    }
+    if (gAllowHostAllocsBeforeFail > 0)
+    {
+        --gAllowHostAllocsBeforeFail;
+        return false;
+    }
+    ++gInjectedAllocFailures;
+    return true;
+}
+} // namespace
+
+void* operator new(std::size_t size)
+{
+    if (shouldFailHostAlloc())
+    {
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size))
+    {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new(std::size_t size, std::nothrow_t const&) noexcept
+{
+    if (shouldFailHostAlloc())
+    {
+        return nullptr;
+    }
+    return std::malloc(size == 0 ? 1 : size);
+}
+
+void operator delete(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::nothrow_t const&) noexcept
+{
+    std::free(ptr);
+}
 
 namespace
 {
@@ -150,6 +226,74 @@ TEST(KvCacheManagerV2SlotAllocatorTest, RejectsSlotIdsOutsideThePool)
     EXPECT_TRUE(allocator.isValidSlotId(SlotId{0}));
     EXPECT_TRUE(allocator.isValidSlotId(SlotId{7}));
     EXPECT_FALSE(allocator.isValidSlotId(SlotId{8}));
+}
+
+TEST(KvCacheManagerV2SlotAllocatorTest, OrdinaryReleaseAndShrinkAbortDoNotAllocateUnderOom)
+{
+    // Releasing an issued slot under host OOM must not allocate or leak its ID.
+    {
+        SlotAllocator allocator{SlotCount{16}};
+        Slot slot = allocator.allocate();
+        ASSERT_EQ(slot.slotId().value(), 0);
+        ASSERT_EQ(allocator.numOccupiedSlots(), 1);
+        ASSERT_EQ(allocator.numFreeSlots(), 15);
+
+        size_t const failuresBefore = gInjectedAllocFailures;
+        {
+            ScopedFailHostAllocs oom;
+            EXPECT_NO_THROW(allocator.release(std::move(slot)));
+        }
+        EXPECT_EQ(gInjectedAllocFailures, failuresBefore);
+        EXPECT_EQ(allocator.numOccupiedSlots(), 0);
+        EXPECT_EQ(allocator.numFreeSlots(), 16);
+        allocator.synchronize();
+    }
+
+    // allocateMultiple pre-reserves ring capacity before issuing new IDs; allow result.reserve (1st
+    // allocation) and fail the 2nd allocation (ring growth) to verify allocator state stays untouched,
+    // and verify subsequent releases plus abortShrink complete with zero allocations.
+    {
+        SlotAllocator allocator{SlotCount{64}};
+        auto initial = allocateSlots(allocator, 16);
+        size_t const ringFailBefore = gInjectedAllocFailures;
+        {
+            ScopedFailHostAllocs oom{/*allowBeforeFail=*/1};
+            EXPECT_THROW((void) allocator.allocateMultiple(SlotCount{32}), std::bad_alloc);
+        }
+        EXPECT_EQ(gInjectedAllocFailures, ringFailBefore + 1);
+        EXPECT_EQ(allocator.numActiveSlots(), 16);
+        EXPECT_EQ(allocator.numOccupiedSlots(), 16);
+
+        // Touch all 64 slots, prepare shrink to 32, release an overflow ID and abort under OOM.
+        auto rest = allocator.allocateMultiple(SlotCount{48});
+        ASSERT_EQ(allocator.numActiveSlots(), 64);
+        releaseSlots(allocator, rest, 0, 32); // releases IDs 16..47 (16..31 low, 32..47 overflow)
+        allocator.prepareForShrink(SlotCount{32});
+        ASSERT_EQ(allocator.numOverflowSlots(), 16);
+
+        size_t const failuresBefore = gInjectedAllocFailures;
+        {
+            ScopedFailHostAllocs oom;
+            // Release low slot 0 and overflow slot 48, then abort shrink without a single allocation.
+            Slot lowSlot;
+            lowSlot.setSlot(initial[0]);
+            EXPECT_NO_THROW(allocator.release(std::move(lowSlot)));
+            Slot highSlot;
+            highSlot.setSlot(rest[32]);
+            EXPECT_NO_THROW(allocator.release(std::move(highSlot)));
+            allocator.abortShrink();
+        }
+        EXPECT_EQ(gInjectedAllocFailures, failuresBefore);
+        EXPECT_FALSE(allocator.shrinkInProgress());
+        EXPECT_EQ(allocator.numSlots(), 64);
+        EXPECT_EQ(allocator.numOverflowSlots(), 0);
+
+        releaseSlots(allocator, initial, 1);
+        releaseSlots(allocator, rest, 33);
+        EXPECT_EQ(allocator.numOccupiedSlots(), 0);
+        EXPECT_EQ(allocator.numFreeSlots(), 64);
+        allocator.synchronize();
+    }
 }
 
 } // namespace

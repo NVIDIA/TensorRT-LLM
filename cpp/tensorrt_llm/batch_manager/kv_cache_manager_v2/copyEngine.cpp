@@ -64,6 +64,7 @@ static void dispatchCopy(std::vector<CopyTask> const& tasks, size_t numBytes, CU
         CUresult const r = copyDiskToDisk(std::move(t), static_cast<ssize_t>(numBytes), stream);
         if (r != CUDA_SUCCESS && consumeLastDiskPreflightRejected())
         {
+            rejectIfPoisoned("copyDiskToDisk");
             throw DiskPageFailedError(r);
         }
         cuCheck(r);
@@ -73,6 +74,7 @@ static void dispatchCopy(std::vector<CopyTask> const& tasks, size_t numBytes, CU
         CUresult const r = copyDiskToHost(std::move(t), static_cast<ssize_t>(numBytes), stream);
         if (r != CUDA_SUCCESS && consumeLastDiskPreflightRejected())
         {
+            rejectIfPoisoned("copyDiskToHost");
             throw DiskPageFailedError(r);
         }
         cuCheck(r);

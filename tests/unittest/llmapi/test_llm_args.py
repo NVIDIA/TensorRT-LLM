@@ -2620,6 +2620,57 @@ class TestKvCacheManagerV2AutoResolution:
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is True
 
+    def test_auto_v1_rejects_v2_only_disk_options(self, tmp_path):
+        base = dict(disk_cache_path=str(tmp_path),
+                    disk_cache_size=1 << 20,
+                    host_cache_size=0)
+        wb_opts = dict(base, disk_io_threads=4, disk_write_behind_mib=64)
+
+        with pytest.raises(ValidationError,
+                           match="requires use_kv_cache_manager_v2"):
+            KvCacheConfig(**wb_opts, use_kv_cache_manager_v2=False)
+
+        for kv_opts, model_cls, transceiver, pattern in (
+            (dict(wb_opts, enable_disagg_completion_reservation=True), None,
+             None, "disk_io_threads, disk_write_behind_mib"),
+            (wb_opts, self._PreferV2,
+             CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP"),
+             "disk_io_threads, disk_write_behind_mib"),
+            (dict(base, disk_io_threads=4), None, None, "disk_io_threads"),
+        ):
+            args = TorchLlmArgs(
+                model="/tmp/dummy_model",
+                kv_cache_config=KvCacheConfig(**kv_opts,
+                                              use_kv_cache_manager_v2="auto"),
+                cache_transceiver_config=transceiver,
+            )
+            with pytest.raises(
+                    ValueError,
+                    match=
+                    f"{pattern} requires KV cache manager v2.*resolved to V1"):
+                _resolve_kv_cache_manager_v2_auto(args, model_cls)
+            assert args.kv_cache_config.use_kv_cache_manager_v2 == "auto"
+            if kv_opts.get("enable_disagg_completion_reservation"):
+                assert args.kv_cache_config.enable_disagg_completion_reservation is True
+
+        v2_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(**wb_opts,
+                                          use_kv_cache_manager_v2="auto"),
+        )
+        assert _resolve_kv_cache_manager_v2_auto(v2_args,
+                                                 self._PreferV2) is True
+        assert v2_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
+        default_zero_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(**base,
+                                          disk_write_behind_mib=0,
+                                          use_kv_cache_manager_v2="auto"),
+        )
+        assert _resolve_kv_cache_manager_v2_auto(default_zero_args) is False
+        assert default_zero_args.kv_cache_config.use_kv_cache_manager_v2 is False
+
     @pytest.mark.parametrize(
         "cache_transceiver_config",
         [

@@ -91,6 +91,16 @@ size_t KvCacheIntrospection::gpuPhysicalBytes(KvCacheManager& manager)
     return total;
 }
 
+size_t KvCacheIntrospection::levelHostCommittedBytes(KvCacheManager const& manager, CacheLevel level)
+{
+    auto const lock = manager.lockShared();
+    TLLM_CHECK_WITH_INFO(manager.mStorage != nullptr, "KV cache manager storage is not initialized");
+    auto const& storage = *manager.mStorage;
+    TLLM_CHECK_WITH_INFO(
+        level >= CacheLevel{0} && level < storage.numCacheLevels(), "cache_level %d is out of range", level.value());
+    return storage.mLevels.at(level).storage->committedBytes(CacheTier::HOST_MEM);
+}
+
 KvCacheIntrospection::DiscardBackingBytes KvCacheIntrospection::discardBackingBytes(KvCacheManager& manager)
 {
     auto const lock = manager.lockExclusive();

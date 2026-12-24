@@ -12972,6 +12972,11 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
                 "write_behind_bytes": 64 << 20,
             }
             self.prepare(32 << 20, 32 << 20, 256 << 20, 36, 128, 1, kv_buf_size=32768)
+            self.assertGreaterEqual(self.manager.committed_bytes(CacheLevel(1)), 0)
+            with self.assertRaises(RuntimeError):
+                self.manager.committed_bytes(CacheLevel(0))
+            with self.assertRaises(RuntimeError):
+                self.manager.committed_bytes(CacheLevel(2))
             _introspection.delay_disk_write_behind_flushes_for_testing(60.0)
             first = self.new_request(next(req_ids), None, 256, seq_len - 256)
             self._run_and_close(first)

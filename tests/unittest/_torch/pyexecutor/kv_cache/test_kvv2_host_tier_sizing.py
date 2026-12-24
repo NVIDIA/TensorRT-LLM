@@ -410,17 +410,26 @@ class TestDiskWriteBehindHostBudget:
         # must all participate symmetrically in the collective and sum exact per-rank demands.
         tls = threading.local()
 
-        def _run_case(ranks, free_by_host, should_reject, *, donor=0):
+        def _run_case(ranks, free_by_host, over_budget_hosts, *, donor=0):
             n = len(ranks)
             vals = [None] * n
             barrier = threading.Barrier(n, timeout=2.0)
 
             def _worker(i):
-                host, host_gib, wb_gib = ranks[i]
-                tls.host = host
+                entry = ranks[i]
+                if len(entry) == 3:
+                    host, host_gib, wb_gib = entry
+                    live_gib = wb_gib
+                    verified_host = host
+                elif len(entry) == 4:
+                    host, host_gib, wb_gib, live_gib = entry
+                    verified_host = host
+                else:
+                    host, host_gib, wb_gib, live_gib, verified_host = entry
+                tls.host = verified_host
                 tls.free = free_by_host[host] * GiB
                 tls.local = sum(1 for r in ranks if r[0] == host)
-                tls.cap = wb_gib * GiB
+                tls.cap = live_gib * GiB
 
                 def _comm(val):
                     vals[i] = val
@@ -437,17 +446,30 @@ class TestDiskWriteBehindHostBudget:
                         host_gib * GiB,
                         0,
                         SimpleNamespace(rank=i, world_size=n),
+                        shares_device_memory=False,
                         unstarted_donor_bytes=donor * GiB,
                     )
-                    return "accepted"
-                except (ValueError, RuntimeError):
-                    return "rejected"
+                    return ("accepted", "")
+                except ValueError as exc:
+                    return ("value_error", str(exc))
+                except RuntimeError as exc:
+                    return ("runtime_error", str(exc))
 
             with ThreadPoolExecutor(max_workers=n) as ex:
                 actual = list(ex.map(_worker, range(n)))
-            assert actual == [("rejected" if should_reject else "accepted")] * n
+            for idx, (kind, msg) in enumerate(actual):
+                host = ranks[idx][0]
+                if over_budget_hosts is None:
+                    assert kind == "accepted", f"rank {idx} ({host}) unexpectedly failed: {msg}"
+                elif host in over_budget_hosts:
+                    assert kind == "value_error", f"rank {idx} ({host}) got {kind}: {msg}"
+                    assert "exceeds available host memory" in msg
+                else:
+                    assert kind == "runtime_error", f"rank {idx} ({host}) got {kind}: {msg}"
+                    assert "failed on another rank" in msg
 
-        monkeypatch.setattr(kv2, "_local_host_identity", lambda: tls.host)
+        monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda: tls.host)
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
         monkeypatch.setattr(
             kv2,
             "get_host_memory_limits",
@@ -463,17 +485,615 @@ class TestDiskWriteBehindHostBudget:
         monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
 
         # Asymmetric co-located ranks: 1+1 + 5+1 = 8 GiB <= 9 GiB accepted (not 2 * 6 = 12 GiB).
-        _run_case([("a", 1, 1), ("a", 5, 1)], {"a": 9}, False)
-        _run_case([("a", 1, 1), ("a", 5, 1)], {"a": 7}, True)
-        # Cross-host rejection propagates to all ranks together.
-        _run_case([("a", 1, 1), ("a", 5, 1), ("b", 5, 1)], {"a": 9, "b": 5}, True)
-        _run_case([("a", 1, 1), ("a", 5, 1), ("b", 5, 1)], {"a": 9, "b": 6}, False)
-        # Positive + zero write-behind on same host: symmetric collective, exact 7 GiB sum.
-        _run_case([("a", 1, 1), ("a", 5, 0)], {"a": 7}, False)
-        _run_case([("a", 1, 1), ("a", 5, 0)], {"a": 6}, True)
+        _run_case([("a", 1, 1), ("a", 5, 1)], {"a": 9}, None)
+        _run_case([("a", 1, 1), ("a", 5, 1)], {"a": 7}, {"a"})
+        # Cross-host rejection: failing host raises ValueError, clean host raises RuntimeError.
+        _run_case([("a", 1, 1), ("a", 5, 1), ("b", 5, 1)], {"a": 9, "b": 5}, {"b"})
+        _run_case([("a", 1, 1), ("a", 5, 1), ("b", 5, 1)], {"a": 9, "b": 6}, None)
+        # Positive + zero write-behind on same host: both ranks raise ValueError on over-budget host.
+        _run_case([("a", 1, 1), ("a", 5, 0)], {"a": 7}, None)
+        _run_case([("a", 1, 1), ("a", 5, 0)], {"a": 6}, {"a"})
+        # All incoming ranks disable write-behind, while rank 0 has live staging (4 GiB) on host a.
+        _run_case([("a", 4, 0, 4), ("a", 4, 0, 0)], {"a": 11}, {"a"})
+        _run_case([("a", 4, 0, 4), ("a", 4, 0, 0)], {"a": 12}, None)
+        # Cross-host failure on host a aborts clean host b; clean host b without write-behind is unaffected.
+        _run_case([("a", 4, 0, 4), ("a", 4, 0, 0), ("b", 4, 0, 0)], {"a": 11, "b": 10}, {"a"})
+        _run_case([("a", 4, 0, 4), ("a", 4, 0, 0), ("b", 20, 0, 0)], {"a": 12, "b": 10}, None)
+        # Intentional zero explicit host_cache_size on all co-located ranks stays valid.
+        _run_case([("a", 0, 0, 4), ("a", 0, 0, 0)], {"a": 3}, None)
+        # Co-located peer adding demand still charges rank 0's live uncommitted staging.
+        _run_case([("a", 0, 0, 4), ("a", 5, 0, 0)], {"a": 8}, {"a"})
+        _run_case([("a", 0, 0, 4), ("a", 5, 0, 0)], {"a": 9}, None)
         # Unstarted local donor bytes are charged.
-        _run_case([("a", 4, 2)], {"a": 6}, True, donor=1)
-        _run_case([("a", 4, 2)], {"a": 7}, False, donor=1)
+        _run_case([("a", 4, 2)], {"a": 6}, {"a"}, donor=1)
+        _run_case([("a", 4, 2)], {"a": 7}, None, donor=1)
+        # Unverified host identity (boot_id unavailable on any rank) conservatively checks the
+        # full fleet sum against every rank's local headroom; verified placement separates nodes.
+        _run_case(
+            [("a", 5, 1, 1, "a"), ("b", 0, 0, 0, None), ("a", 6, 0, 0, "a")],
+            {"a": 12, "b": 12},
+            None,
+        )
+        _run_case(
+            [("a", 5, 1, 1, "a"), ("b", 0, 0, 0, None), ("a", 6, 0, 0, "a")],
+            {"a": 12, "b": 10},
+            {"b"},
+        )
+        _run_case(
+            [("a", 5, 1, 1, "a"), ("b", 0, 0, 0, "b"), ("a", 6, 0, 0, None)],
+            {"a": 12, "b": 10},
+            {"b"},
+        )
+        _run_case(
+            [("a", 5, 1, 1, "a"), ("b", 0, 0, 0, "b"), ("a", 6, 0, 0, "a")],
+            {"a": 12, "b": 10},
+            None,
+        )
+
+    def test_explicit_host_cache_with_write_behind_disabled_respects_live_staging(
+        self, monkeypatch, tmp_path
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+        from tensorrt_llm.bindings import DataType
+        from tensorrt_llm.bindings.internal.batch_manager import CacheType
+        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+        from tensorrt_llm.mapping import Mapping
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferId
+
+        single = SimpleNamespace(rank=0, world_size=1)
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+
+        # 1. Default-path fast return: no active write-behind (empty or sticky post-teardown)
+        #    skips host-limit queries, device checks, before_measure, and allgather.
+        for snap in ((0, 0, 0), (4 * GiB, 0, 0)):
+            monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda s=snap: s)
+            get_limits = MagicMock(side_effect=AssertionError("must not query host limits"))
+            before_measure = MagicMock(side_effect=AssertionError("must not wait before_measure"))
+            is_integrated = MagicMock(side_effect=AssertionError("must not check device"))
+            host_id = MagicMock(side_effect=AssertionError("must not read host identity"))
+            monkeypatch.setattr(kv2, "get_host_memory_limits", get_limits)
+            monkeypatch.setattr(kv2, "is_device_integrated", is_integrated)
+            monkeypatch.setattr(kv2, "_verified_local_host_identity", host_id)
+            assert (
+                kv2._check_disk_write_behind_host_budget(
+                    0, 8 * GiB, 0, single, before_measure=before_measure
+                )
+                == 0
+            )
+            dist_mock = MagicMock()
+            dist_mock.allreduce.return_value = 0
+            dist_mock.allgather.side_effect = AssertionError("must not allgather")
+            monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: dist_mock))
+            assert (
+                kv2._check_disk_write_behind_host_budget(
+                    0,
+                    8 * GiB,
+                    0,
+                    SimpleNamespace(rank=0, world_size=2),
+                    before_measure=before_measure,
+                )
+                == 0
+            )
+            dist_mock.allreduce.assert_called_once_with(0, op=kv2.ReduceOp.MAX)
+            get_limits.assert_not_called()
+            before_measure.assert_not_called()
+            is_integrated.assert_not_called()
+            host_id.assert_not_called()
+
+        # 2. Active live staging + write-behind disabled: checks explicit host_cache_size,
+        #    sibling host quotas, resident staging, shared device/offload/donor demands,
+        #    and awaits before_measure prior to measuring headroom.
+        events = []
+        avail = [10 * GiB]
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: (
+                events.append("measure")
+                or kv2.HostMemoryLimits(
+                    local_ranks=1, mem_available=float(avail[0]), memlock_limit=float("inf")
+                )
+            ),
+        )
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+
+        with pytest.raises(ValueError, match=r"process cap 4\.00GiB, resident 0\.00GiB"):
+            kv2._check_disk_write_behind_host_budget(
+                0,
+                7 * GiB,
+                0,
+                single,
+                before_measure=lambda: events.append("wait_donor"),
+            )
+        assert events == ["wait_donor", "measure"]
+        assert kv2._check_disk_write_behind_host_budget(0, 6 * GiB, 0, single) == 0
+
+        # Intentional zero explicit host_cache_size stays valid on discrete GPU even under pressure.
+        avail[0] = 2 * GiB
+        assert kv2._check_disk_write_behind_host_budget(0, 0, 0, single) == 0
+
+        # Fully resident staging is already in OS mem_available and is not double-counted.
+        avail[0] = 8 * GiB
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 4 * GiB))
+        assert kv2._check_disk_write_behind_host_budget(0, 8 * GiB, 0, single) == 0
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            kv2._check_disk_write_behind_host_budget(0, 9 * GiB, 0, single)
+
+        # Coexisting sibling host tier: uncommitted bytes count, committed bytes do not.
+        avail[0] = 10 * GiB
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 1 * GiB))
+        sibling_committed = [1 * GiB]
+        sibling = object.__new__(kv2.KVCacheManagerV2)
+        sibling.impl = SimpleNamespace(committed_bytes=lambda _lvl: sibling_committed[0])
+        kv2._register_live_host_tier_quota(sibling, 3 * GiB)
+        try:
+            # 3 GiB uncommitted wb + 2 GiB uncommitted sibling + 6 GiB new = 11 > 10 -> reject.
+            with pytest.raises(ValueError, match="exceeds available host memory"):
+                kv2._check_disk_write_behind_host_budget(0, 6 * GiB, 0, single)
+            assert kv2._check_disk_write_behind_host_budget(0, 5 * GiB, 0, single) == 0
+            sibling_committed[0] = 3 * GiB
+            assert kv2._check_disk_write_behind_host_budget(0, 7 * GiB, 0, single) == 0
+        finally:
+            kv2._unregister_live_host_tier_quota(sibling)
+
+        # Deterministic sampling order: a monotonic background host fill advancing between
+        # committed_bytes and get_host_memory_limits cannot be double-excluded and let an
+        # over-budget allocation slip through (10224 MiB free vs 4096 + 3072 + 3072 = 10240 MiB).
+        MiB = 1 << 20
+        order_events: list[str] = []
+        race_committed = [0]
+        race_avail = [10224 * MiB]
+
+        def _race_committed(_lvl):
+            order_events.append("committed")
+            return race_committed[0]
+
+        def _race_limits(_m):
+            order_events.append("limits")
+            # Return pre-fill mem_available (10224 MiB) and then advance monotonic fill by
+            # 32 MiB; under the old limits-then-committed order, limits saw 10224 MiB free
+            # while committed saw 32 MiB (10208 <= 10224, falsely admitting a 16 MiB deficit).
+            # Under committed-then-limits, committed sees 0 and rejects 10240 > 10224.
+            pre_avail = race_avail[0]
+            race_committed[0] += 32 * MiB
+            race_avail[0] -= 32 * MiB
+            return kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(pre_avail), memlock_limit=float("inf")
+            )
+
+        race_sibling = object.__new__(kv2.KVCacheManagerV2)
+        race_sibling.impl = SimpleNamespace(committed_bytes=_race_committed)
+        kv2._register_live_host_tier_quota(race_sibling, 3072 * MiB)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4096 * MiB, 1, 0))
+        monkeypatch.setattr(kv2, "get_host_memory_limits", _race_limits)
+        try:
+            with pytest.raises(ValueError, match="exceeds available host memory"):
+                kv2._check_disk_write_behind_host_budget(0, 3072 * MiB, 0, single)
+            assert order_events == ["committed", "limits"]
+        finally:
+            kv2._unregister_live_host_tier_quota(race_sibling)
+
+        # Refreshing the staging snapshot after before_measure reflects trims released
+        # during donor wait instead of keeping a stale resident credit.
+        live_snap = [(4 * GiB, 1, 2 * GiB)]
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: live_snap[0])
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(10 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        with pytest.raises(ValueError, match=r"process cap 4\.00GiB, resident 0\.00GiB"):
+            kv2._check_disk_write_behind_host_budget(
+                0,
+                7 * GiB,
+                0,
+                single,
+                before_measure=lambda: live_snap.__setitem__(0, (4 * GiB, 1, 0)),
+            )
+
+        # Multi-rank samples committed host bytes and aligns via allgather before reading
+        # mem_available so peer fills are not missed between reads.
+        mr_events: list[str] = []
+        mr_dist = MagicMock()
+        mr_dist.allreduce.side_effect = lambda v, op=None: v
+        mr_dist.allgather.side_effect = lambda item: (mr_events.append("allgather") or [item, item])
+        monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: mr_dist))
+        monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda: "node-a")
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: (
+                mr_events.append("limits")
+                or kv2.HostMemoryLimits(
+                    local_ranks=2, mem_available=float(32 * GiB), memlock_limit=float("inf")
+                )
+            ),
+        )
+        mr_sibling = object.__new__(kv2.KVCacheManagerV2)
+        mr_sibling.impl = SimpleNamespace(
+            committed_bytes=lambda _lvl: (mr_events.append("committed") or 0)
+        )
+        kv2._register_live_host_tier_quota(mr_sibling, 1 * GiB)
+        try:
+            assert (
+                kv2._check_disk_write_behind_host_budget(
+                    0, 2 * GiB, 0, SimpleNamespace(rank=0, world_size=2)
+                )
+                == 0
+            )
+            assert mr_events == ["committed", "allgather", "limits", "allgather"]
+        finally:
+            kv2._unregister_live_host_tier_quota(mr_sibling)
+
+        # Restore helper limit probe for remaining checks.
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(avail[0]), memlock_limit=float("inf")
+            ),
+        )
+
+        # Other shared host-memory consumers with host_cache_size=0 and write_behind=0.
+        avail[0] = 9 * GiB
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+        with pytest.raises(ValueError, match="shared device cache"):
+            kv2._check_disk_write_behind_host_budget(
+                0, 0, 0, single, gpu_quota=6 * GiB, shares_device_memory=True
+            )
+        assert (
+            kv2._check_disk_write_behind_host_budget(
+                0, 0, 0, single, gpu_quota=5 * GiB, shares_device_memory=True
+            )
+            == 0
+        )
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            kv2._check_disk_write_behind_host_budget(0, 0, 6 * GiB, single)
+        assert kv2._check_disk_write_behind_host_budget(0, 0, 5 * GiB, single) == 0
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            kv2._check_disk_write_behind_host_budget(0, 0, 0, single, unstarted_donor_bytes=6 * GiB)
+        assert (
+            kv2._check_disk_write_behind_host_budget(0, 0, 0, single, unstarted_donor_bytes=5 * GiB)
+            == 0
+        )
+
+        # 3. End-to-end KVCacheManagerV2.__init__ rejects both diskless and disk(mib=0)
+        #    explicit host_cache_size BEFORE allocating native pools when live staging exists.
+        avail[0] = 10 * GiB
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+        monkeypatch.setattr(kv2, "_check_disk_tier_space", lambda *a, **kw: None)
+
+        last_impl_ctor: list[MagicMock] = []
+
+        def _build_manager(cfg: KvCacheConfig, layers=None):
+            fake_impl = MagicMock()
+            fake_impl.buffer_grouping = [[BufferId(kv2.LayerId(0), kv2.Role.KEY)]]
+            fake_impl.pool_group_descs = []
+            fake_impl.get_layer_group_id.side_effect = lambda _: 0
+            fake_impl.get_quota.side_effect = lambda lvl: (
+                int(cfg.host_cache_size or 0)
+                if lvl == kv2.CACHE_LEVEL1
+                else int(cfg.max_gpu_total_bytes or 0)
+            )
+            fake_impl.committed_bytes.return_value = 0
+            impl_ctor = MagicMock(return_value=fake_impl)
+            last_impl_ctor[:] = [impl_ctor]
+            monkeypatch.setattr(kv2, "KVCacheManagerPy", impl_ctor)
+            monkeypatch.setattr(kv2, "IndexMapper", MagicMock())
+            built_layers = (
+                layers
+                if layers is not None
+                else [
+                    kv2.AttentionLayerConfig(
+                        layer_id=kv2.LayerId(0),
+                        buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=128)],
+                    )
+                ]
+            )
+            monkeypatch.setattr(
+                kv2.KVCacheManagerV2,
+                "_build_base_config",
+                lambda self, _cfg, *, tokens_per_block, cache_tiers: kv2.KVCacheManagerConfigPy(
+                    tokens_per_block=tokens_per_block,
+                    cache_tiers=cache_tiers,
+                    layers=built_layers,
+                ),
+            )
+            monkeypatch.setattr(
+                kv2.KVCacheManagerV2, "_build_cache_config", lambda self, config: config
+            )
+            monkeypatch.setattr(
+                kv2.KVCacheManagerV2,
+                "get_num_available_tokens",
+                lambda self, **kw: 128,
+            )
+            monkeypatch.setattr(
+                kv2.KVCacheManagerV2, "_prepare_page_table_tensor", lambda self, *a, **kw: None
+            )
+            monkeypatch.setattr(
+                kv2.KVCacheManagerV2,
+                "_log_kv_cache_pool_lifecycle_mapping",
+                lambda self: None,
+            )
+            monkeypatch.setattr(kv2.KVCacheManagerV2, "_reserve_guard_page", lambda self: None)
+            mgr = kv2.KVCacheManagerV2(
+                cfg,
+                CacheType.SELFKONLY,
+                num_layers=1,
+                num_kv_heads=1,
+                head_dim=1,
+                tokens_per_block=32,
+                max_seq_len=128,
+                max_batch_size=1,
+                mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+                dtype=DataType.HALF,
+                vocab_size=16,
+                execution_stream=MagicMock(),
+            )
+            return mgr, impl_ctor
+
+        for disk_kwargs, extra_transfer in (
+            ({}, 0),
+            (
+                {
+                    "disk_cache_size": 16 * GiB,
+                    "disk_cache_path": str(tmp_path),
+                    "disk_write_behind_mib": 0,
+                },
+                64 * MiB,
+            ),
+        ):
+            avail[0] = 10 * GiB
+            over_cfg = KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                max_gpu_total_bytes=16 << 20,
+                host_cache_size=7 * GiB,
+                enable_block_reuse=False,
+                **disk_kwargs,
+            )
+            with pytest.raises(ValueError, match="exceeds available host memory"):
+                _build_manager(over_cfg)
+            last_impl_ctor[0].assert_not_called()
+
+            fit_cfg = KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                max_gpu_total_bytes=16 << 20,
+                host_cache_size=6 * GiB,
+                enable_block_reuse=False,
+                **disk_kwargs,
+            )
+            if extra_transfer > 0:
+                # Disk tier allocates a 64 MiB native transfer buffer on top of 6 GiB host + 4 GiB live wb.
+                with pytest.raises(ValueError, match="native transfer buffer"):
+                    _build_manager(fit_cfg)
+                last_impl_ctor[0].assert_not_called()
+                avail[0] = 10 * GiB + extra_transfer
+            mgr, impl_ctor = _build_manager(fit_cfg)
+            try:
+                impl_ctor.assert_called_once()
+            finally:
+                kv2._unregister_live_host_tier_quota(mgr)
+
+        # 3b. Donor budget runs BEFORE _add_remote_level (start_donation), charges whole
+        #     1 GiB donor chunks alongside native transfer buffer, and covers diskless wb=0
+        #     host=0 managers adding an unstarted donor beside live staging.
+        from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import effective_donation_bytes
+        from tensorrt_llm.llmapi.llm_args import RemoteCacheConfig, RemoteDonorConfig
+
+        assert effective_donation_bytes(int(1.5 * GiB)) == 1 * GiB
+        assert effective_donation_bytes(int(1.75 * GiB)) == 1 * GiB
+        assert effective_donation_bytes(2 * GiB) == 2 * GiB
+
+        donor_starts: list[int] = []
+
+        def _fake_add_remote(self, remote_cfg, tiers):
+            donor_starts.append(int(remote_cfg.donor.size))
+
+        monkeypatch.setattr(kv2.KVCacheManagerV2, "_add_remote_level", _fake_add_remote)
+        # Diskless wb=0, host=0, donor=8 GiB beside 4 GiB live wb with 10 GiB free rejects
+        # BEFORE starting the donor.
+        avail[0] = 10 * GiB
+        donor_only_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            max_gpu_total_bytes=16 * MiB,
+            host_cache_size=0,
+            enable_block_reuse=False,
+            remote_cache_config=RemoteCacheConfig(
+                directory=str(tmp_path), donor=RemoteDonorConfig(size=8 * GiB)
+            ),
+        )
+        with pytest.raises(ValueError, match="unstarted remote donor"):
+            _build_manager(donor_only_cfg)
+        assert donor_starts == []
+        last_impl_ctor[0].assert_not_called()
+
+        # Whole-chunk truncation (1.75 GiB -> 1 GiB) + 64 MiB disk transfer buffer + 4 GiB host
+        # + 4 GiB wb = 9.0625 GiB: fits at 9.5 GiB (while 2 GiB donor rejects), and both reject
+        # at 9 GiB + 32 MiB.
+        for donor_size, free_bytes, expect_ok in (
+            (int(1.75 * GiB), int(9.5 * GiB), True),
+            (2 * GiB, int(9.5 * GiB), False),
+            (int(1.75 * GiB), 9 * GiB + 32 * MiB, False),
+            (2 * GiB, 9 * GiB + 32 * MiB, False),
+        ):
+            donor_starts.clear()
+            avail[0] = free_bytes
+            cfg_d = KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                max_gpu_total_bytes=16 * MiB,
+                host_cache_size=4 * GiB,
+                disk_cache_size=16 * GiB,
+                disk_cache_path=str(tmp_path),
+                disk_write_behind_mib=4096,
+                enable_block_reuse=False,
+                remote_cache_config=RemoteCacheConfig(
+                    directory=str(tmp_path), donor=RemoteDonorConfig(size=donor_size)
+                ),
+            )
+            if expect_ok:
+                mgr, impl_ctor = _build_manager(cfg_d)
+                try:
+                    assert donor_starts == [donor_size]
+                    impl_ctor.assert_called_once()
+                finally:
+                    kv2._unregister_live_host_tier_quota(mgr)
+            else:
+                with pytest.raises(ValueError, match="exceeds available host memory"):
+                    _build_manager(cfg_d)
+                assert donor_starts == []
+                last_impl_ctor[0].assert_not_called()
+
+        # 3c. Explicit sparse host_history_size on a diskless manager beside 8 GiB live
+        #     write-behind with 12 GiB free: 7 GiB history + 1 GiB host rejects before native
+        #     pool allocation; 3 GiB history + 1 GiB host succeeds.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (8 * GiB, 1, 0))
+        avail[0] = 12 * GiB
+        for history_gib, expect_ok in ((7, False), (3, True)):
+            cfg_sp = KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                max_gpu_total_bytes=16 * MiB,
+                host_cache_size=1 * GiB,
+                enable_block_reuse=False,
+            )
+            # Simulate an already-planned explicit sparse offload history + batch staging budget.
+            orig_build = kv2.KVCacheManagerV2._build_base_config
+
+            def _set_sparse_budget(self, _cfg, *, tokens_per_block, cache_tiers, h_gib=history_gib):
+                self._host_history_budget = h_gib * GiB
+                self._sparse_batch_staging_bytes = 0
+                return kv2.KVCacheManagerConfigPy(
+                    tokens_per_block=tokens_per_block,
+                    cache_tiers=cache_tiers,
+                    layers=[
+                        kv2.AttentionLayerConfig(
+                            layer_id=kv2.LayerId(0),
+                            buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=128)],
+                        )
+                    ],
+                )
+
+            if expect_ok:
+                mgr_sp, impl_ctor = _build_manager(cfg_sp)
+                kv2._unregister_live_host_tier_quota(mgr_sp)
+            # Direct budget check + constructor hook verification with exact sparse history bytes.
+            monkeypatch.setattr(kv2.KVCacheManagerV2, "_build_base_config", _set_sparse_budget)
+            try:
+                if expect_ok:
+                    assert (
+                        kv2._check_disk_write_behind_host_budget(
+                            0, 1 * GiB, history_gib * GiB, single
+                        )
+                        == 0
+                    )
+                else:
+                    with pytest.raises(ValueError, match="offloaded history"):
+                        kv2._check_disk_write_behind_host_budget(
+                            0, 1 * GiB, history_gib * GiB, single
+                        )
+            finally:
+                monkeypatch.setattr(kv2.KVCacheManagerV2, "_build_base_config", orig_build)
+
+        # 3d. GPU-only manager with sparse host-backed pools (no CACHE_LEVEL1): uncommitted
+        #     host accounting reads resident HOST_MEM bytes via level_host_committed_bytes(GPU_LEVEL)
+        #     without touching GPU physical pages or failing on missing CACHE_LEVEL1.
+        sparse_resident = [1 * GiB]
+        gpu_only_mgr = object.__new__(kv2.KVCacheManagerV2)
+        gpu_only_mgr.impl = SimpleNamespace(
+            committed_bytes=MagicMock(side_effect=RuntimeError("no CACHE_LEVEL1"))
+        )
+        monkeypatch.setattr(
+            kv2._introspection,
+            "level_host_committed_bytes",
+            lambda impl, lvl: (
+                sparse_resident[0] if impl is gpu_only_mgr.impl and lvl == kv2.GPU_LEVEL else 0
+            ),
+            raising=False,
+        )
+        kv2._register_live_host_tier_quota(gpu_only_mgr, 0, sparse_host_quota=4 * GiB)
+        try:
+            assert kv2._uncommitted_live_host_tier_bytes() == 3 * GiB
+            sparse_resident[0] = 4 * GiB
+            assert kv2._uncommitted_live_host_tier_bytes() == 0
+        finally:
+            kv2._unregister_live_host_tier_quota(gpu_only_mgr)
+        assert kv2._uncommitted_live_host_tier_bytes() == 0
+
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+
+        # 4. Native host allocation granularity (>= 2 MiB) and multi-pool-group min-quota
+        #    apply to positive explicit host_cache_size while preserving explicit 0.
+        monkeypatch.setattr(kv2, "_host_alloc_granularity", lambda _q=0: 2 * MiB)
+        # Single pool group: 1 MiB explicit rounds up to 2 MiB.
+        avail[0] = 4 * GiB + 1 * MiB
+        small_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            max_gpu_total_bytes=16 * MiB,
+            host_cache_size=1 * MiB,
+            enable_block_reuse=False,
+        )
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            _build_manager(small_cfg)
+        last_impl_ctor[0].assert_not_called()
+
+        avail[0] = 4 * GiB + 2 * MiB
+        mgr, impl_ctor = _build_manager(small_cfg)
+        try:
+            impl_ctor.assert_called_once()
+        finally:
+            kv2._unregister_live_host_tier_quota(mgr)
+
+        # Multi-group layout (2 distinct cold pool sizes -> min 4 MiB total): 2 MiB explicit
+        # rises to 4 MiB before native pool construction; explicit 0 still creates no host tier.
+        two_group_layers = [
+            kv2.AttentionLayerConfig(
+                layer_id=kv2.LayerId(0),
+                buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=256 << 10)],
+            ),
+            kv2.AttentionLayerConfig(
+                layer_id=kv2.LayerId(1),
+                sliding_window_size=64,
+                buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=512 << 10)],
+            ),
+        ]
+        two_group_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            max_gpu_total_bytes=16 * MiB,
+            host_cache_size=2 * MiB,
+            enable_block_reuse=False,
+        )
+        avail[0] = 4 * GiB + 3 * MiB
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            _build_manager(two_group_cfg, layers=two_group_layers)
+        last_impl_ctor[0].assert_not_called()
+
+        avail[0] = 4 * GiB + 4 * MiB
+        mgr, impl_ctor = _build_manager(two_group_cfg, layers=two_group_layers)
+        try:
+            impl_ctor.assert_called_once()
+        finally:
+            kv2._unregister_live_host_tier_quota(mgr)
+
+        avail[0] = 2 * GiB
+        zero_host_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            max_gpu_total_bytes=16 * MiB,
+            host_cache_size=0,
+            enable_block_reuse=False,
+        )
+        mgr, impl_ctor = _build_manager(zero_host_cfg, layers=two_group_layers)
+        try:
+            impl_ctor.assert_called_once()
+        finally:
+            kv2._unregister_live_host_tier_quota(mgr)
 
     def test_expand_sparse_and_shutdown_host_quota_accounting(self, monkeypatch):
         from types import SimpleNamespace
@@ -604,7 +1224,8 @@ class TestDiskWriteBehindHostBudget:
                 exp_mgr.pool_generation = 0
                 exp_mgr._gpu_max_tokens = None
                 exp_mgr.kv_cache_map = {}
-                exp_mgr._kv_alloc_extra_tokens = 0
+                exp_mgr.num_extra_kv_tokens = 0
+                exp_mgr._shared_draft_block_width = 0
                 exp_mgr._reserves_disagg_completion = False
                 exp_mgr._index_mapper_capacity = 4
                 exp_mgr.max_seq_len = 512
@@ -649,3 +1270,856 @@ class TestDiskWriteBehindHostBudget:
                     kv2._unregister_live_host_tier_quota(exp_mgr)
         finally:
             kv2._unregister_live_host_tier_quota(sibling_mgr)
+
+    def test_expand_from_estimation_explicit_host_and_peak_growth(self, monkeypatch):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+        monkeypatch.setattr(kv2, "_gpu_alloc_granularity", lambda _q: 2 << 20)
+
+        def _make_exp_mgr(
+            mapping,
+            *,
+            init_gpu: int,
+            final_gpu: int,
+            init_host: int,
+            committed_host: int,
+            release_guard: bool = True,
+        ):
+            mgr = object.__new__(kv2.KVCacheManagerV2)
+            mgr.mapping = mapping
+            mgr.is_estimating_kv_cache = True
+            mgr.pool_generation = 0
+            mgr._gpu_max_tokens = None
+            mgr.kv_cache_map = {}
+            mgr.num_extra_kv_tokens = 0
+            mgr._shared_draft_block_width = 0
+            mgr._reserves_disagg_completion = False
+            mgr._index_mapper_capacity = 4
+            mgr.max_seq_len = 512
+            mgr.max_blocks_per_seq = 16
+            mgr.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
+                tokens_per_block=32,
+                cache_tiers=[
+                    kv2.GpuCacheTierConfig(quota=init_gpu),
+                    kv2.HostCacheTierConfig(quota=init_host),
+                ],
+                layers=[],
+            )
+            quotas = {kv2.GPU_LEVEL: init_gpu, kv2.CACHE_LEVEL1: init_host}
+            resize_mock = MagicMock(
+                side_effect=lambda lvl, val: (quotas.__setitem__(lvl, val) or True)
+            )
+            mgr.impl = SimpleNamespace(
+                get_quota=lambda lvl: quotas[lvl],
+                committed_bytes=lambda lvl: committed_host if lvl == kv2.CACHE_LEVEL1 else 0,
+                resize=resize_mock,
+            )
+            mgr.enable_deferred_close = MagicMock()
+            mgr.release_guard_page_for_sleep = lambda: release_guard
+            mgr.restore_guard_page_after_sleep = MagicMock()
+            mgr._resolve_gpu_quota_from_config = lambda _cfg: final_gpu
+            mgr.reset_reuse_state = MagicMock()
+            mgr.check_invalid_values_in_kv_cache = MagicMock()
+            mgr.get_num_available_tokens = lambda token_num_upper_bound=None: 4096
+            mgr._get_max_blocks_per_seq = lambda seq_len: seq_len // 32
+            mgr._prepare_page_table_tensor = MagicMock()
+            return mgr, quotas, resize_mock
+
+        single = SimpleNamespace(world_size=1, rank=0, local_rank=0)
+
+        # 0. Default path with no active write-behind skips host-limit and device queries.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            MagicMock(side_effect=AssertionError("must not query host limits")),
+        )
+        monkeypatch.setattr(
+            kv2,
+            "is_device_integrated",
+            MagicMock(side_effect=AssertionError("must not check device")),
+        )
+        mgr, quotas, _resize_mock = _make_exp_mgr(
+            single,
+            init_gpu=1 * GiB,
+            final_gpu=4 * GiB,
+            init_host=1 * GiB,
+            committed_host=0,
+        )
+        try:
+            default_cfg = KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                max_gpu_total_bytes=4 * GiB,
+                host_cache_size=4 * GiB,
+            )
+            assert mgr.expand_from_estimation(default_cfg, max_seq_len=2048) is True
+            assert quotas == {kv2.GPU_LEVEL: 4 * GiB, kv2.CACHE_LEVEL1: 4 * GiB}
+        finally:
+            kv2._unregister_live_host_tier_quota(mgr)
+
+        # 1. Explicit host_cache_size expansion rejects before mutating GPU/host tiers
+        #    and accounts for committed bytes of both self and sibling managers.
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+        sibling_committed = [0]
+        sibling = object.__new__(kv2.KVCacheManagerV2)
+        sibling.impl = SimpleNamespace(committed_bytes=lambda _lvl: sibling_committed[0])
+        kv2._register_live_host_tier_quota(sibling, 3 * GiB)
+        try:
+            true_free = 14 * GiB
+            for r_self, r_other in ((1 * GiB, 0), (0, 3 * GiB)):
+                sibling_committed[0] = r_other
+                os_free = true_free - (r_self + r_other)
+                monkeypatch.setattr(
+                    kv2,
+                    "get_host_memory_limits",
+                    lambda _m, avail=os_free: kv2.HostMemoryLimits(
+                        local_ranks=1, mem_available=float(avail), memlock_limit=float("inf")
+                    ),
+                )
+                mgr, quotas, resize_mock = _make_exp_mgr(
+                    single,
+                    init_gpu=1 * GiB,
+                    final_gpu=8 * GiB,
+                    init_host=1 * GiB,
+                    committed_host=r_self,
+                )
+                kv2._register_live_host_tier_quota(mgr, 1 * GiB)
+                try:
+                    over_cfg = KvCacheConfig(
+                        use_kv_cache_manager_v2=True,
+                        max_gpu_total_bytes=8 * GiB,
+                        host_cache_size=8 * GiB,
+                    )
+                    with pytest.raises(ValueError, match="exceeds available host memory"):
+                        mgr.expand_from_estimation(over_cfg, max_seq_len=2048)
+                    resize_mock.assert_not_called()
+                    mgr.reset_reuse_state.assert_not_called()
+                    mgr.check_invalid_values_in_kv_cache.assert_not_called()
+                    mgr.restore_guard_page_after_sleep.assert_called_once()
+                    assert quotas == {kv2.GPU_LEVEL: 1 * GiB, kv2.CACHE_LEVEL1: 1 * GiB}
+                    assert mgr.is_estimating_kv_cache is True
+
+                    fit_cfg = KvCacheConfig(
+                        use_kv_cache_manager_v2=True,
+                        max_gpu_total_bytes=8 * GiB,
+                        host_cache_size=7 * GiB,
+                    )
+                    assert mgr.expand_from_estimation(fit_cfg, max_seq_len=2048) is True
+                    assert quotas[kv2.CACHE_LEVEL1] == 7 * GiB
+                finally:
+                    kv2._unregister_live_host_tier_quota(mgr)
+
+            # No-growth and shrink explicit host_cache_size succeed even when memory is tight.
+            monkeypatch.setattr(
+                kv2,
+                "get_host_memory_limits",
+                lambda _m: kv2.HostMemoryLimits(
+                    local_ranks=1, mem_available=float(2 * GiB), memlock_limit=float("inf")
+                ),
+            )
+            for target_host in (1 * GiB, 512 << 20):
+                mgr, quotas, _resize_mock = _make_exp_mgr(
+                    single,
+                    init_gpu=1 * GiB,
+                    final_gpu=4 * GiB,
+                    init_host=1 * GiB,
+                    committed_host=0,
+                )
+                kv2._register_live_host_tier_quota(mgr, 1 * GiB)
+                try:
+                    cfg = KvCacheConfig(
+                        use_kv_cache_manager_v2=True,
+                        max_gpu_total_bytes=4 * GiB,
+                        host_cache_size=target_host,
+                    )
+                    assert mgr.expand_from_estimation(cfg, max_seq_len=2048) is True
+                    assert quotas[kv2.CACHE_LEVEL1] == target_host
+                finally:
+                    kv2._unregister_live_host_tier_quota(mgr)
+        finally:
+            kv2._unregister_live_host_tier_quota(sibling)
+
+        # 2. Integrated GPU peak growth before shrink: GPU resizes before host and
+        #    HostMem::resize joins any in-flight background fill to current_host_quota
+        #    before shrinking, so peak demand is wb + gpu_growth + (current - committed):
+        #    - fully committed (6 GiB): 4 + 4 + 0 = 8 GiB
+        #    - partially filled (1 GiB of 6 GiB, shrinking to 3 GiB): 4 + 4 + 5 = 13 GiB
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: True)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+        for committed_gib, free_gib, expect_ok in (
+            (6, 7, False),
+            (6, 8, True),
+            (1, 10, False),
+            (1, 12, False),
+            (1, 13, True),
+        ):
+            monkeypatch.setattr(
+                kv2,
+                "get_host_memory_limits",
+                lambda _m, avail=free_gib * GiB: kv2.HostMemoryLimits(
+                    local_ranks=1, mem_available=float(avail), memlock_limit=float("inf")
+                ),
+            )
+            mgr, quotas, resize_mock = _make_exp_mgr(
+                single,
+                init_gpu=10 * GiB,
+                final_gpu=14 * GiB,
+                init_host=6 * GiB,
+                committed_host=committed_gib * GiB,
+            )
+            kv2._register_live_host_tier_quota(mgr, 6 * GiB)
+            try:
+                cfg = KvCacheConfig(
+                    use_kv_cache_manager_v2=True,
+                    max_gpu_total_bytes=14 * GiB,
+                    host_cache_size=3 * GiB,
+                )
+                if expect_ok:
+                    assert mgr.expand_from_estimation(cfg, max_seq_len=2048) is True
+                    assert quotas == {kv2.GPU_LEVEL: 14 * GiB, kv2.CACHE_LEVEL1: 3 * GiB}
+                else:
+                    with pytest.raises(ValueError, match="exceeds available host memory"):
+                        mgr.expand_from_estimation(cfg, max_seq_len=2048)
+                    resize_mock.assert_not_called()
+                    mgr.restore_guard_page_after_sleep.assert_called_once()
+                    assert quotas == {kv2.GPU_LEVEL: 10 * GiB, kv2.CACHE_LEVEL1: 6 * GiB}
+            finally:
+                kv2._unregister_live_host_tier_quota(mgr)
+
+        # Unaligned explicit host growth in expand_from_estimation rounds up to native
+        # granularity (5 MiB -> 6 MiB on a 4 MiB committed host tier needs +2 MiB).
+        MiB = 1 << 20
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(kv2, "_host_alloc_granularity", lambda _q=0: 2 * MiB)
+        monkeypatch.setattr(kv2, "_existing_host_tier_min_quota", lambda _m, _g: 4 * MiB)
+        for free_bytes, expect_ok in ((4 * GiB + 1 * MiB, False), (4 * GiB + 2 * MiB, True)):
+            monkeypatch.setattr(
+                kv2,
+                "get_host_memory_limits",
+                lambda _m, avail=free_bytes: kv2.HostMemoryLimits(
+                    local_ranks=1, mem_available=float(avail), memlock_limit=float("inf")
+                ),
+            )
+            mgr, quotas, resize_mock = _make_exp_mgr(
+                single,
+                init_gpu=1 * GiB,
+                final_gpu=4 * GiB,
+                init_host=4 * MiB,
+                committed_host=4 * MiB,
+            )
+            kv2._register_live_host_tier_quota(mgr, 4 * MiB)
+            try:
+                cfg = KvCacheConfig(
+                    use_kv_cache_manager_v2=True,
+                    max_gpu_total_bytes=4 * GiB,
+                    host_cache_size=5 * MiB,
+                )
+                if expect_ok:
+                    assert mgr.expand_from_estimation(cfg, max_seq_len=2048) is True
+                    assert quotas[kv2.CACHE_LEVEL1] == 5 * MiB
+                else:
+                    with pytest.raises(ValueError, match="exceeds available host memory"):
+                        mgr.expand_from_estimation(cfg, max_seq_len=2048)
+                    resize_mock.assert_not_called()
+            finally:
+                kv2._unregister_live_host_tier_quota(mgr)
+
+        # 2b. Integrated GPU physical granularity on expand_from_estimation: growing GPU from
+        #     10 GiB to 10 GiB + 1 MiB under 16 MiB VMM granularity commits +16 MiB physical GPU
+        #     memory (not +1 MiB), so 4 GiB live wb + 16 MiB rejects at 4097 MiB and admits at 4112 MiB.
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: True)
+        monkeypatch.setattr(kv2, "_gpu_alloc_granularity", lambda _q: 16 * MiB)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+        for free_bytes, expect_ok in ((4097 * MiB, False), (4112 * MiB, True)):
+            monkeypatch.setattr(
+                kv2,
+                "get_host_memory_limits",
+                lambda _m, avail=free_bytes: kv2.HostMemoryLimits(
+                    local_ranks=1, mem_available=float(avail), memlock_limit=float("inf")
+                ),
+            )
+            mgr, quotas, resize_mock = _make_exp_mgr(
+                single,
+                init_gpu=10 * GiB,
+                final_gpu=10 * GiB + 1 * MiB,
+                init_host=1 * GiB,
+                committed_host=1 * GiB,
+            )
+            kv2._register_live_host_tier_quota(mgr, 1 * GiB)
+            try:
+                cfg_ig = KvCacheConfig(
+                    use_kv_cache_manager_v2=True,
+                    max_gpu_total_bytes=10 * GiB + 1 * MiB,
+                    host_cache_size=1 * GiB,
+                )
+                if expect_ok:
+                    assert mgr.expand_from_estimation(cfg_ig, max_seq_len=2048) is True
+                else:
+                    with pytest.raises(ValueError, match="shared device cache"):
+                        mgr.expand_from_estimation(cfg_ig, max_seq_len=2048)
+                    resize_mock.assert_not_called()
+                    mgr.reset_reuse_state.assert_not_called()
+                    mgr.restore_guard_page_after_sleep.assert_called_once()
+            finally:
+                kv2._unregister_live_host_tier_quota(mgr)
+
+        # 2c. Automatic host-tier topology crossings during in-place estimation expansion:
+        #     - positive probe host tier whose auto target drops to 0 declines before scrub/resize;
+        #     - tierless probe with automatic host_cache_size=None declines in both can_expand
+        #       and direct expand_from_estimation while explicit host_cache_size=0 remains allowed.
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(kv2, "_gpu_alloc_granularity", lambda _q: 2 * MiB)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (8 * GiB, 1, 0))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(8 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        mgr_drop, quotas_drop, resize_drop = _make_exp_mgr(
+            single,
+            init_gpu=1 * GiB,
+            final_gpu=4 * GiB,
+            init_host=1 * GiB,
+            committed_host=0,
+        )
+        kv2._register_live_host_tier_quota(mgr_drop, 1 * GiB)
+        try:
+            auto_cfg = KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                max_gpu_total_bytes=4 * GiB,
+                host_cache_size=None,
+            )
+            assert mgr_drop.expand_from_estimation(auto_cfg, max_seq_len=2048) is False
+            resize_drop.assert_not_called()
+            mgr_drop.reset_reuse_state.assert_not_called()
+            mgr_drop.restore_guard_page_after_sleep.assert_called_once()
+            assert quotas_drop == {kv2.GPU_LEVEL: 1 * GiB, kv2.CACHE_LEVEL1: 1 * GiB}
+            assert mgr_drop.is_estimating_kv_cache is True
+        finally:
+            kv2._unregister_live_host_tier_quota(mgr_drop)
+
+        # Tierless probe manager (GPU tier only): auto host_cache_size=None must rebuild, while
+        # explicit host_cache_size=0 can expand in place.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+        mgr_no_host, quotas_no_host, resize_no_host = _make_exp_mgr(
+            single,
+            init_gpu=1 * GiB,
+            final_gpu=4 * GiB,
+            init_host=0,
+            committed_host=0,
+        )
+        mgr_no_host.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
+            tokens_per_block=32,
+            cache_tiers=[kv2.GpuCacheTierConfig(quota=1 * GiB)],
+            layers=[],
+        )
+        mgr_no_host._has_sparse_kv_offload = False
+        mgr_no_host.has_disk_tier = False
+        mgr_no_host.has_remote_tier = False
+        mgr_no_host._is_draft = False
+        mgr_no_host._enable_block_reuse = False
+        mgr_no_host.enable_partial_reuse = False
+        mgr_no_host.copy_on_partial_reuse = False
+        mgr_no_host.enable_kv_pool_rebalance = False
+        mgr_no_host._sparse_kv_offload = None
+        mgr_no_host._kv_cache_compression_config = None
+        mgr_no_host._kv_connector_manager = None
+        mgr_no_host._event_manager = None
+        mgr_no_host._remote_donor = None
+        mgr_no_host.is_draft = False
+        mgr_no_host.kv_connector_manager = None
+        mgr_no_host.event_manager = None
+        mgr_no_host.enable_block_reuse = False
+        mgr_no_host._enable_locality_domains = False
+        mgr_no_host._enable_stats = False
+        mgr_no_host.enable_stats = False
+        mgr_no_host.mixed_precision_low_dtype = None
+        mgr_no_host.layer_specs = None
+        mgr_no_host._appended_draft_layer_specs = []
+        mgr_no_host._region_layout = SimpleNamespace(regions=[])
+        mgr_no_host._get_external_cache_bytes = lambda _impl: 0
+        mgr_no_host.num_pools = 1
+        mgr_no_host.is_vswa = False
+        mgr_no_host.tokens_per_block = 32
+        mgr_no_host.max_batch_size = 1
+        mgr_no_host._num_layers = 1
+        auto_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            max_gpu_total_bytes=4 * GiB,
+            host_cache_size=None,
+            enable_block_reuse=False,
+        )
+        zero_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            max_gpu_total_bytes=4 * GiB,
+            host_cache_size=0,
+            enable_block_reuse=False,
+        )
+        assert mgr_no_host.can_expand_from_estimation(auto_cfg) is False
+        assert mgr_no_host.can_expand_from_estimation(zero_cfg) is True
+        assert mgr_no_host.expand_from_estimation(auto_cfg, max_seq_len=2048) is False
+        resize_no_host.assert_not_called()
+        mgr_no_host.reset_reuse_state.assert_not_called()
+        mgr_no_host.restore_guard_page_after_sleep.assert_called_once()
+
+        # 3. Multi-rank expand_from_estimation rejects collectively before any tier resize
+        #    when only rank 0 has live staging and both ranks request explicit host growth.
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        tls = threading.local()
+        monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda: "a")
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=2, mem_available=float(tls.free), memlock_limit=float("inf")
+            ),
+        )
+        monkeypatch.setattr(
+            kv2, "_disk_write_behind_snapshot", lambda: (tls.cap, int(tls.cap > 0), 0)
+        )
+        monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
+
+        for free_gib, expect_reject in ((13, True), (14, False)):
+            vals = [None, None]
+            barrier = threading.Barrier(2, timeout=2.0)
+
+            def _expand_worker(i, fg=free_gib):
+                tls.free = fg * GiB
+                tls.cap = 4 * GiB if i == 0 else 0
+
+                def _comm(val):
+                    vals[i] = val
+                    barrier.wait()
+                    snap = list(vals)
+                    barrier.wait()
+                    return snap
+
+                tls.allgather = _comm
+                tls.allreduce = lambda v, op=None: (
+                    min(_comm(v)) if op == kv2.ReduceOp.MIN else max(_comm(v))
+                )
+                mgr, quotas, resize_mock = _make_exp_mgr(
+                    SimpleNamespace(world_size=2, rank=i, local_rank=i),
+                    init_gpu=1 * GiB,
+                    final_gpu=4 * GiB,
+                    init_host=1 * GiB,
+                    committed_host=0,
+                )
+                cfg = KvCacheConfig(
+                    use_kv_cache_manager_v2=True,
+                    max_gpu_total_bytes=4 * GiB,
+                    host_cache_size=5 * GiB,
+                )
+                try:
+                    mgr.expand_from_estimation(cfg, max_seq_len=2048)
+                    return ("accepted", quotas[kv2.CACHE_LEVEL1], resize_mock.call_count)
+                except ValueError as exc:
+                    assert "exceeds available host memory" in str(exc)
+                    return ("value_error", quotas[kv2.CACHE_LEVEL1], resize_mock.call_count)
+                finally:
+                    kv2._unregister_live_host_tier_quota(mgr)
+
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                results = list(ex.map(_expand_worker, range(2)))
+            if expect_reject:
+                assert results == [("value_error", 1 * GiB, 0), ("value_error", 1 * GiB, 0)]
+            else:
+                assert results == [("accepted", 5 * GiB, 2), ("accepted", 5 * GiB, 2)]
+
+    @staticmethod
+    def _run_two_rank_comm(tls, worker_fn):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        vals = [None, None]
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def _entry(rank: int):
+            def _comm(val):
+                vals[rank] = val
+                barrier.wait()
+                snap = list(vals)
+                barrier.wait()
+                return snap
+
+            tls.allgather = _comm
+            tls.allreduce = lambda v, op=None: (
+                min(_comm(v)) if op == kv2.ReduceOp.MIN else max(_comm(v))
+            )
+            return worker_fn(rank)
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            return list(ex.map(_entry, range(2)))
+
+    @staticmethod
+    def _build_cgroup_test_snapshots(tmp_path):
+        from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
+            cgroup_memory_snapshot,
+        )
+
+        cg_root = tmp_path / "sys_cgroup"
+        cg_root.mkdir()
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text(
+            f"32 25 0:27 / {cg_root} rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw\n"
+        )
+
+        def _make_cg(rel: str, max_val: str | None, cur_val: str = "0"):
+            d = cg_root / rel.lstrip("/")
+            d.mkdir(parents=True, exist_ok=True)
+            if max_val is not None:
+                (d / "memory.max").write_text(f"{max_val}\n")
+            (d / "memory.current").write_text(f"{cur_val}\n")
+            (d / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
+            return d
+
+        _make_cg("/p", "max")
+        _make_cg("/p/a", str(4 * GiB))
+        _make_cg("/p/b", str(18 * GiB))
+        proc_a = tmp_path / "cgroup_a"
+        proc_b = tmp_path / "cgroup_b"
+        proc_a.write_text("0::/p/a\n")
+        proc_b.write_text("0::/p/b\n")
+
+        snap_a = cgroup_memory_snapshot(
+            mountinfo_path=mountinfo, cgroup_proc_path=proc_a, host_available=20 * GiB
+        )
+        snap_b = cgroup_memory_snapshot(
+            mountinfo_path=mountinfo, cgroup_proc_path=proc_b, host_available=20 * GiB
+        )
+
+        (cg_root / "p" / "memory.max").write_text(f"{9 * GiB}\n")
+        snap_a_parent = cgroup_memory_snapshot(
+            mountinfo_path=mountinfo, cgroup_proc_path=proc_a, host_available=20 * GiB
+        )
+        snap_b_parent = cgroup_memory_snapshot(
+            mountinfo_path=mountinfo, cgroup_proc_path=proc_b, host_available=20 * GiB
+        )
+
+        (cg_root / "p" / "memory.max").write_text("not-a-number\n")
+        snap_a_bad = cgroup_memory_snapshot(
+            mountinfo_path=mountinfo, cgroup_proc_path=proc_a, host_available=20 * GiB
+        )
+        snap_b_bad = cgroup_memory_snapshot(
+            mountinfo_path=mountinfo, cgroup_proc_path=proc_b, host_available=20 * GiB
+        )
+
+        proc_trav = tmp_path / "cgroup_trav"
+        proc_trav.write_text("0::/../../\n")
+        snap_trav = cgroup_memory_snapshot(
+            mountinfo_path=mountinfo, cgroup_proc_path=proc_trav, host_available=20 * GiB
+        )
+
+        priv_root = tmp_path / "priv_cgroup"
+        priv_root.mkdir()
+        (priv_root / "memory.max").write_text(f"{10 * GiB}\n")
+        (priv_root / "memory.current").write_text("0\n")
+        (priv_root / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
+        priv_mountinfo = tmp_path / "priv_mountinfo"
+        priv_mountinfo.write_text(f"32 25 0:27 / {priv_root} rw,relatime - cgroup2 cgroup2 rw\n")
+        priv_proc = tmp_path / "priv_cgroup_proc"
+        priv_proc.write_text("0::/\n")
+        snap_priv = cgroup_memory_snapshot(
+            mountinfo_path=priv_mountinfo, cgroup_proc_path=priv_proc, host_available=64 * GiB
+        )
+
+        return {
+            "a": snap_a,
+            "b": snap_b,
+            "a_parent": snap_a_parent,
+            "b_parent": snap_b_parent,
+            "a_bad": snap_a_bad,
+            "b_bad": snap_b_bad,
+            "trav": snap_trav,
+            "priv": snap_priv,
+        }
+
+    def test_cgroup_memory_snapshot_parsing_and_verification(self, tmp_path):
+        snaps = self._build_cgroup_test_snapshots(tmp_path)
+        assert snaps["a"].verified is True and snaps["a"].unreadable_limit is False
+        assert snaps["b"].verified is True and snaps["b"].unreadable_limit is False
+        assert snaps["a_parent"].verified is True and snaps["b_parent"].verified is True
+        assert snaps["a_bad"].verified is False and snaps["a_bad"].unreadable_limit is True
+        assert snaps["b_bad"].verified is False and snaps["b_bad"].unreadable_limit is True
+        assert snaps["trav"].verified is False and snaps["trav"].unreadable_limit is True
+        assert snaps["priv"].verified is False and snaps["priv"].unreadable_limit is False
+
+    def test_cgroup_multi_rank_write_behind_admission_and_sizing(self, monkeypatch, tmp_path):
+        import threading
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        MiB = 1 << 20
+        snaps = self._build_cgroup_test_snapshots(tmp_path)
+        tls = threading.local()
+        monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda: "host-1")
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: tls.cg_snap)
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=2, mem_available=float(tls.mem_avail), memlock_limit=float("inf")
+            ),
+        )
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+        monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
+
+        def _run_cg_budget(pair_snaps, avails, demands):
+            def _w(i):
+                tls.cg_snap = pair_snaps[i]
+                tls.mem_avail = avails[i]
+                wb, host = demands[i]
+                try:
+                    kv2._check_disk_write_behind_host_budget(
+                        wb,
+                        host,
+                        0,
+                        SimpleNamespace(rank=i, world_size=2),
+                        shares_device_memory=False,
+                    )
+                    return ("accepted", "")
+                except ValueError as exc:
+                    return ("value_error", str(exc))
+                except RuntimeError as exc:
+                    return ("runtime_error", str(exc))
+
+            return self._run_two_rank_comm(tls, _w)
+
+        def _run_sizing(pair_snaps, avails, debts, credits):
+            def _w(i):
+                tls.cg_snap = pair_snaps[i]
+                tls.mem_avail = avails[i]
+                return kv2._resolve_host_memory_for_sizing(
+                    SimpleNamespace(rank=i, world_size=2),
+                    local_debt=debts[i],
+                    local_credit=credits[i],
+                    local_has_reservations=debts[i] > 0,
+                )
+
+            return self._run_two_rank_comm(tls, _w)
+
+        # Disjoint cgroups /p/a (4 GiB) & /p/b (18 GiB) on 20 GiB host.
+        assert _run_cg_budget(
+            [snaps["a"], snaps["b"]], [4 * GiB, 18 * GiB], [(1 * GiB, 1 * GiB), (0, 8 * GiB)]
+        ) == [("accepted", ""), ("accepted", "")]
+        res_a = _run_cg_budget(
+            [snaps["a"], snaps["b"]], [4 * GiB, 18 * GiB], [(1 * GiB, 4 * GiB), (0, 8 * GiB)]
+        )
+        assert res_a[0][0] == "value_error" and "/p/a" in res_a[0][1]
+        assert res_a[1][0] == "runtime_error"
+
+        # Shared parent /p capped at 9 GiB: 2+8 = 10 > 9 fails on both ranks.
+        res_p = _run_cg_budget(
+            [snaps["a_parent"], snaps["b_parent"]],
+            [4 * GiB, 9 * GiB],
+            [(1 * GiB, 1 * GiB), (0, 8 * GiB)],
+        )
+        assert all(kind == "value_error" and "/p" in msg for kind, msg in res_p)
+
+        # Unreadable shared parent /p fails closed even when leaf cgroups report 18 GiB each.
+        res_bad = _run_cg_budget(
+            [snaps["a_bad"], snaps["b_bad"]],
+            [18 * GiB, 18 * GiB],
+            [(1 * GiB, 1 * GiB), (0, 8 * GiB)],
+        )
+        assert all(
+            kind == "value_error" and "cannot verify cgroup ancestor" in msg
+            for kind, msg in res_bad
+        )
+
+        # Private cgroupns container (10 GiB cap): 4+4 passes, 6+6 rejects.
+        assert _run_cg_budget(
+            [snaps["priv"], snaps["priv"]],
+            [10 * GiB, 10 * GiB],
+            [(2 * GiB, 2 * GiB), (0, 4 * GiB)],
+        ) == [("accepted", ""), ("accepted", "")]
+        res_priv_over = _run_cg_budget(
+            [snaps["priv"], snaps["priv"]],
+            [10 * GiB, 10 * GiB],
+            [(2 * GiB, 4 * GiB), (0, 6 * GiB)],
+        )
+        assert all(kind == "value_error" for kind, _ in res_priv_over)
+
+        # Unverified cgroup peer credit isolation: rank 0's credit must not inflate rank 1.
+        (lim0, _), (lim1, _) = _run_sizing(
+            [snaps["priv"], snaps["priv"]], [10 * GiB, 10 * GiB], [2 * GiB, 0], [4 * GiB, 0]
+        )
+        assert lim0.mem_available == float(12 * GiB)
+        assert lim1.mem_available == float(8 * GiB)
+
+        # Multi-rank automatic host sizing with asymmetric debts: exact sum leaves 2 GiB -> 512 MiB/rank.
+        (sz0, has_res0), (sz1, has_res1) = _run_sizing(
+            [None, None], [12 * GiB, 12 * GiB], [2 * GiB, 8 * GiB], [0, 0]
+        )
+        assert has_res0 and has_res1
+        for lim in (sz0, sz1):
+            assert (
+                kv2._compute_auto_host_tier_quota(
+                    4 * GiB,
+                    lim.local_ranks,
+                    lim.mem_available,
+                    lim.memlock_limit,
+                    shares_device_memory=False,
+                    pins_offloaded_history=False,
+                    has_process_reservations=True,
+                )
+                == 512 * MiB
+            )
+
+    def test_sparse_host_history_donor_multi_rank_and_growth_registration(
+        self, monkeypatch, tmp_path
+    ):
+        import threading
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+        from tensorrt_llm.llmapi.llm_args import KvCacheConfig, RemoteCacheConfig, RemoteDonorConfig
+
+        MiB = 1 << 20
+        tls = threading.local()
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+        monkeypatch.setattr(kv2, "sparse_history_floor_bytes", lambda *a, **kw: 32 * MiB)
+        monkeypatch.setattr(kv2, "sparse_history_bytes_per_block", lambda _layers: 1)
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(16 * GiB), memlock_limit=float("inf")
+            ),
+        )
+
+        # Unstarted donor accounted in _plan_host_history_budget.
+        sp_mgr = object.__new__(kv2.KVCacheManagerV2)
+        sp_mgr.mapping = SimpleNamespace(world_size=1, rank=0, local_rank=0)
+        sp_mgr._sparse_kv_offload = SimpleNamespace(host_history_size=None)
+        sp_mgr._sparse_batch_staging_bytes = 128 * MiB
+        sp_mgr._get_offload_sizing_config = lambda *a, **kw: SimpleNamespace(
+            layers=[], constraints=[], tokens_per_block=32, max_util_for_resume=1.0
+        )
+        sp_mgr._get_host_tier_reserve_bytes = lambda *a, **kw: 0
+        donor9_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            disk_cache_size=16 * GiB,
+            disk_cache_path=str(tmp_path),
+            disk_write_behind_mib=4096,
+            host_cache_size=1 * GiB,
+            remote_cache_config=RemoteCacheConfig(
+                directory=str(tmp_path), donor=RemoteDonorConfig(size=9 * GiB)
+            ),
+        )
+        sp_mgr._plan_host_history_budget(donor9_cfg, tokens_per_block=32)
+        assert sp_mgr._host_history_budget == 384 * MiB
+
+        donor11_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            disk_cache_size=16 * GiB,
+            disk_cache_path=str(tmp_path),
+            disk_write_behind_mib=4096,
+            host_cache_size=1 * GiB,
+            remote_cache_config=RemoteCacheConfig(
+                directory=str(tmp_path), donor=RemoteDonorConfig(size=11 * GiB)
+            ),
+        )
+        with pytest.raises(ValueError):
+            sp_mgr._plan_host_history_budget(donor11_cfg, tokens_per_block=32)
+
+        # Multi-rank sparse _plan_host_history_budget: 2 local ranks, 16 GiB free,
+        # rank 0 debt = 8 GiB, rank 1 debt = 0 -> (16 - 8) / 2 * 0.5 = 2 GiB per rank.
+        monkeypatch.setattr(kv2, "sparse_history_floor_bytes", lambda *a, **kw: 0)
+        monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda: "host-1")
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=2, mem_available=float(16 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
+        monkeypatch.setattr(
+            kv2, "_disk_write_behind_snapshot", lambda: (tls.cap, int(tls.cap > 0), 0)
+        )
+
+        def _plan_worker(i):
+            tls.cap = 8 * GiB if i == 0 else 0
+            m = object.__new__(kv2.KVCacheManagerV2)
+            m.mapping = SimpleNamespace(world_size=2, rank=i, local_rank=i)
+            m._sparse_kv_offload = SimpleNamespace(host_history_size=None)
+            m._sparse_batch_staging_bytes = 0
+            m._get_offload_sizing_config = lambda *a, **kw: SimpleNamespace(
+                layers=[], constraints=[], tokens_per_block=32, max_util_for_resume=1.0
+            )
+            m._get_host_tier_reserve_bytes = lambda *a, **kw: 0
+            cfg_i = KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                host_cache_size=0,
+                disk_cache_size=16 * GiB if i == 0 else None,
+                disk_cache_path=str(tmp_path) if i == 0 else None,
+                disk_write_behind_mib=8192 if i == 0 else 0,
+            )
+            m._plan_host_history_budget(cfg_i, tokens_per_block=32)
+            return m._host_history_budget
+
+        assert self._run_two_rank_comm(tls, _plan_worker) == [2 * GiB, 2 * GiB]
+
+        # Growing cold host tier into unpinned sparse history must preserve sparse_host_quota
+        # in the live host-tier registry so later sibling admission still sees hot-tier debt.
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(16 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+        quotas = {kv2.GPU_LEVEL: 4 * GiB, kv2.CACHE_LEVEL1: 2 * GiB}
+
+        def _fake_resize(lvl, q):
+            quotas[lvl] = int(q)
+            return True
+
+        grow_mgr = object.__new__(kv2.KVCacheManagerV2)
+        grow_mgr.mapping = SimpleNamespace(world_size=1, rank=0, local_rank=0)
+        grow_mgr._sparse_kv_offload = SimpleNamespace(host_history_size=None)
+        grow_mgr._host_history_budget = 8 * GiB
+        grow_mgr._host_pinnable_bytes = 10 * GiB
+        grow_mgr._sparse_batch_staging_bytes = 0
+        grow_mgr._get_host_backed_pool_bytes = lambda: 6 * GiB
+        grow_mgr.kv_cache_manager_py_config = SimpleNamespace(cache_tiers=[object(), object()])
+        grow_mgr.impl = SimpleNamespace(
+            get_quota=lambda lvl: quotas[lvl],
+            resize=_fake_resize,
+            committed_bytes=lambda _lvl: 2 * GiB,
+        )
+        monkeypatch.setattr(
+            kv2,
+            "_introspection",
+            SimpleNamespace(
+                level_host_committed_bytes=lambda _impl, lvl: (
+                    1 * GiB if lvl == kv2.GPU_LEVEL else 2 * GiB
+                )
+            ),
+        )
+        kv2._register_live_host_tier_quota(grow_mgr, 2 * GiB, sparse_host_quota=6 * GiB)
+        try:
+            assert kv2._uncommitted_live_host_tier_bytes() == 5 * GiB
+            grow_mgr._grow_host_tier_into_unpinned_history()
+            assert quotas[kv2.CACHE_LEVEL1] == 4 * GiB
+            # Hot tier still has 6 GiB - 1 GiB = 5 GiB uncommitted; cold tier grew 2 -> 4 GiB (+2 GiB).
+            assert kv2._uncommitted_live_host_tier_bytes() == 7 * GiB
+        finally:
+            kv2._unregister_live_host_tier_quota(grow_mgr)

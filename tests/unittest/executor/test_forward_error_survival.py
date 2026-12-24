@@ -112,6 +112,7 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     executor.iter_counter = 0
     executor._resource_governor_enabled = False
     executor._is_kv_manager_v2 = False
+    executor._check_kv_cache_disk_poison = False
     executor._mm_encoder_item_scheduling_enabled = False
     executor.enable_early_first_token_response = False
     executor.kv_cache_transceiver = None

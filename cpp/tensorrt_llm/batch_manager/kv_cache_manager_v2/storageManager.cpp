@@ -756,9 +756,14 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             mWriteThroughAt[level] = disk->writeThrough && hostAbove;
             hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
             mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
-            configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
-            if (disk->writeBehindBytes > 0 && !asyncDiskIoEnabled())
+            bool const asyncActive
+                = configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
+            if (disk->writeBehindBytes > 0 && !asyncActive)
             {
+                if (mLevels[level].storage != nullptr)
+                {
+                    static_cast<DiskCacheLevelStorage&>(*mLevels[level].storage).disableWriteBehind();
+                }
                 TLLM_LOG_WARNING(
                     "[kvCacheManagerV2] disk tier %d: write_behind_bytes=%lld needs async disk I/O (num_io_threads > "
                     "0); disabled",
@@ -5484,11 +5489,11 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
         throw OutOfPagesError("Not enough slots to hold all persistent pages");
     }
 
-    // Mark the allocator for shrink. If eviction, defragmentation, or preflight rejection
-    // (such as DiskPageFailedError) aborts before finishShrink, roll back the allocator's
-    // target capacity and overflow list so it stays usable and consistent with pool backing.
-    auto abortShrinkGuard = FuncGuard([&]() { allocator.abortShrink(); });
+    // Mark the allocator for shrink. If eviction, defragmentation, preflight rejection
+    // (such as DiskPageFailedError), or overflow event sync aborts before capacity commit,
+    // roll back the allocator's target capacity and overflow list without allocating.
     allocator.prepareForShrink(newNumSlots);
+    auto abortShrinkGuard = FuncGuard([&]() noexcept { allocator.abortShrink(); });
 
     // Calculate minimum number of lowest-priority pages to evict.
     // Need numEvictedOverflowSlots because evicted overflow pages won't become free,
@@ -5536,18 +5541,22 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     TLLM_CHECK_DEBUG_WITH_INFO(allocator.numOverflowSlots() == allocator.numActiveSlots() - allocator.targetCapacity(),
         "Post-defrag overflow slot count mismatch");
 
-    // Finalize shrink and resize pools. Once finishShrink commits the new capacity,
-    // an exception before resizePools completes leaves allocator and backing mismatched.
+    // Validate overflow accounting and synchronize overflow events while abortShrinkGuard is still armed.
+    // Once commitShrinkNoexcept() lowers allocator capacity, an exception in resizePools leaves allocator
+    // and backing mismatched and poisons the manager.
+    allocator.prepareFinishShrink();
     abortShrinkGuard.cancel();
     auto finishShrinkGuard = FuncGuard(
-        [&]()
+        [&]() noexcept
         {
             Poison::set("StorageManager::shrinkPoolGroup",
                 "exception left SlotAllocator and pool backing inconsistent during shrink");
         });
-    allocator.finishShrink();
+    allocator.commitShrinkNoexcept();
     pg.resizePools(newNumSlots, localityDomainId);
     finishShrinkGuard.cancel();
+    allocator.compactRecycledStorage();
+    allocator.scrubEvents();
 }
 
 SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(

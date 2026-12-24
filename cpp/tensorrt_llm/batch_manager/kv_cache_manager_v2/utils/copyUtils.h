@@ -36,7 +36,8 @@ struct Task
 };
 
 //! Process-wide: run host <-> disk copies on a pool of \p numThreads threads. The first nonzero call sizes it.
-void configureAsyncDiskIo(size_t numThreads) noexcept;
+//! Returns true if async disk I/O is active (already running or started >= 1 thread); false otherwise.
+bool configureAsyncDiskIo(size_t numThreads) noexcept;
 
 //! Register a disk cache level instance with requested write-behind quota \p requestedBytes (0: strictly bypasses
 //! staging even if another instance enabled write-behind). Returns an RAII handle to pass to unregister/registerFile.
@@ -52,6 +53,14 @@ void unregisterDiskWriteBehindInstance(std::shared_ptr<DiskWriteBehindInstance> 
 //! closing the descriptor is automatically deferred past any pending callback or in-flight I/O piece.
 [[nodiscard]] std::shared_ptr<DiskFileHandle> registerDiskWriteBehindOwnedFile(
     int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
+
+//! Allocate an off-handle emergency bitmap reservation for \p slotCount slots before growing a managed disk file.
+[[nodiscard]] DiskEmergencyBitmapReservation prepareDiskWriteBehindFileSlots(
+    std::shared_ptr<DiskFileHandle> const& handle, size_t slotSize, size_t slotCount);
+
+//! Commit a prepared emergency bitmap reservation (or shrink to \p reservation.slotCount) without allocating.
+void commitDiskWriteBehindFileSlots(
+    std::shared_ptr<DiskFileHandle> const& handle, DiskEmergencyBitmapReservation& reservation) noexcept;
 
 //! Pre-provision (or shrink) the allocation-free per-slot emergency failure bitmap for managed \p handle.
 void reserveDiskWriteBehindFileSlots(std::shared_ptr<DiskFileHandle> const& handle, size_t slotSize, size_t slotCount);
@@ -76,7 +85,7 @@ void discardDiskWriteBehindPages(int fd, ssize_t minPos, uint64_t fileGeneration
 [[nodiscard]] bool isDiskPageKnownFailed(int fd, ssize_t pos) noexcept;
 
 //! Consume the thread-local flag indicating that the immediately preceding copyDiskToHost / copyDiskToDisk
-//! call failed solely because synchronous preflight rejected a known-failed disk page (no global poison).
+//! call failed at synchronous preflight rejection (independent of the global poison latch).
 [[nodiscard]] bool consumeLastDiskPreflightRejected() noexcept;
 
 //! Whether the last write to the disk page at (\p fd, \p pos) failed; reports each failure once for retained-copy
@@ -154,13 +163,18 @@ void waitForDiskIo() noexcept;
 //! Falls back to waitForDiskIo() when \p handle is null.
 void waitForDiskFileIo(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
 
-//! Managed DiskSlotPool callers coordinate cross-stream access through page ready-events and retire/drain files
-//! through DiskSlotPool::destroy(). Callers passing raw unregistered file descriptors directly to copyDiskToDisk(),
-//! copyDiskToHost(), or copyHostToDisk() must order conflicting reads/writes to the same (fd, pos) across CUDA
-//! streams themselves. Before closing or reusing a raw descriptor, the caller must: (1) stop submitting new disk
-//! copies targeting that descriptor, (2) synchronize or drain every CUDA stream that may still have queued host
-//! callbacks for it (including safe draining after CUDA stream errors), (3) call waitForDiskIo() to finish all
-//! pieces already queued in the worker pool, and only then (4) close or reuse the descriptor.
+//! Managed DiskSlotPool callers serialize pool shrink and unused-staging cleanup under KvCacheManager::lockExclusive()
+//! after synchronizing every overflow/recycled slot's CUDA ready-event (SlotAllocator::prepareFinishShrink() /
+//! SlotAllocator::synchronize()), and retire/drain files through DiskSlotPool::destroy() (retireDiskWriteBehindFile() +
+//! waitForDiskFileIo() + discardDiskWriteBehindPages()). Callers passing raw unregistered file descriptors directly to
+//! copyDiskToDisk(), copyDiskToHost(), or copyHostToDisk() must order conflicting reads/writes to the same (fd, pos)
+//! across CUDA streams themselves, and must stop submitting and drain all untracked writes targeting [minPos, ...)
+//! before calling discardDiskWriteBehindPages() and reusing offsets on a live file (a DiskFileHandle lease protects
+//! OS descriptor lifetime, not per-offset mutual exclusion). Before closing or reusing a raw descriptor, the
+//! caller must: (1) stop submitting new disk copies targeting that descriptor, (2) synchronize or drain every CUDA
+//! stream that may still have queued host callbacks for it (including safe draining after CUDA stream errors), (3) call
+//! waitForDiskIo() to finish all pieces already queued in the worker pool, and only then (4) close or reuse the
+//! descriptor.
 CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;

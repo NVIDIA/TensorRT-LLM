@@ -400,6 +400,16 @@ def level_pool_groups(manager: Any, cache_level: int) -> list[tuple[int, int, li
     ]
 
 
+def level_host_committed_bytes(manager: Any, cache_level: int) -> int:
+    """Return resident HOST_MEM payload bytes held by host-backed pools at ``cache_level``."""
+    return int(_cpp().level_host_committed_bytes(manager, cache_level))
+
+
+def gpu_physical_bytes(manager: Any) -> int:
+    """Return total physical GPU VMM bytes currently owned by ``manager``'s allocator."""
+    return int(_cpp().gpu_physical_bytes(manager))
+
+
 def disk_copy_counters(manager: Any) -> dict[str, int]:
     """Return the retained disk copy and write-through counters of the storage manager."""
     return dict(_cpp().disk_copy_counters(manager))

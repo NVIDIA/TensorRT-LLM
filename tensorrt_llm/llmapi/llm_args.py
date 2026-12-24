@@ -8269,6 +8269,19 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                     "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
+    def _v2_only_disk_options(self) -> list[str]:
+        return [
+            name for name, value in (
+                ("disk_io_threads", self.disk_io_threads > 0),
+                ("disk_keep_copy_after_restore",
+                 self.disk_keep_copy_after_restore),
+                ("disk_write_through", self.disk_write_through),
+                ("disk_protected_copy_fraction",
+                 self.disk_protected_copy_fraction != 1.0),
+                ("disk_write_behind_mib", self.disk_write_behind_mib > 0),
+            ) if value
+        ]
+
     @model_validator(mode='after')
     def validate_disk_cache_config(self):
         if self.disk_cache_size is not None and self.disk_cache_size > 0:
@@ -8293,17 +8306,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 raise ValueError(
                     "kv_cache_config.disk_write_behind_mib requires an explicit "
                     "non-negative host_cache_size")
-        disk_options = [
-            name for name, value in (
-                ("disk_io_threads", self.disk_io_threads > 0),
-                ("disk_keep_copy_after_restore",
-                 self.disk_keep_copy_after_restore),
-                ("disk_write_through", self.disk_write_through),
-                ("disk_protected_copy_fraction",
-                 self.disk_protected_copy_fraction != 1.0),
-                ("disk_write_behind_mib", self.disk_write_behind_mib > 0),
-            ) if value
-        ]
+        disk_options = self._v2_only_disk_options()
         if disk_options:
             if not self.disk_cache_size:
                 raise ValueError(

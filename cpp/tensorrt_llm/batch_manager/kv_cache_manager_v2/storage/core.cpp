@@ -133,9 +133,9 @@ SlotAllocator::~SlotAllocator()
     // Recycled and overflow slots still carry their ids; the allocator owns them, so clear them
     // here rather than letting ~Slot report each one. A slot that escaped the allocator is not in
     // the recycle lists and is still reported.
-    for (auto& slot : mRecycledSlots)
+    for (size_t i = 0; i < mRecycledSlots.size(); ++i)
     {
-        slot.resetSlot();
+        mRecycledSlots[i].resetSlot();
     }
     for (auto& slot : mOverflowSlots)
     {
@@ -154,6 +154,20 @@ SlotCount SlotAllocator::numOccupiedSlots() const noexcept
     return slotCountValueFromSize(mOccupiedMask.numSetBits());
 }
 
+void SlotAllocator::ensureRecycledCapacityForIssued(SlotCount targetIssued)
+{
+    size_t const needed = slotCountToSizeT(targetIssued);
+    size_t const cap = mRecycledSlots.capacity();
+    if (needed <= cap)
+    {
+        return;
+    }
+    size_t const maxCap = slotCountToSizeT(mCapacity);
+    size_t const doubled = cap == 0 ? size_t{16} : (cap > maxCap / 2 ? maxCap : cap * 2);
+    size_t const nextCap = std::min(maxCap, std::max(needed, doubled));
+    mRecycledSlots.reserve(nextCap);
+}
+
 Slot SlotAllocator::allocate()
 {
     if (numFreeSlots() == 0)
@@ -167,6 +181,10 @@ Slot SlotAllocator::allocate()
     {
         scrubEvents();
     }
+    if (mNumReadyRecycledSlots == 0 && freshAvailable)
+    {
+        ensureRecycledCapacityForIssued(mNumActiveSlots + 1);
+    }
     return takeFreeSlot();
 }
 
@@ -175,9 +193,8 @@ Slot SlotAllocator::takeFreeSlot()
     Slot slot;
     if (mNumReadyRecycledSlots > 0)
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "ready recycled slots > 0 but deque is empty");
-        slot = std::move(mRecycledSlots.front());
-        mRecycledSlots.pop_front();
+        TLLM_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "ready recycled slots > 0 but ring is empty");
+        slot = mRecycledSlots.pop_front();
         TLLM_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "ready recycled slot has no valid id");
         --mNumReadyRecycledSlots;
         TLLM_CHECK_DEBUG_WITH_INFO(slot.readyEvent.isClosed(), "ready recycled slot has non-null event");
@@ -188,8 +205,7 @@ Slot SlotAllocator::takeFreeSlot()
     }
     else
     {
-        slot = std::move(mRecycledSlots.front());
-        mRecycledSlots.pop_front();
+        slot = mRecycledSlots.pop_front();
         TLLM_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "non-ready recycled slot has no valid id");
     }
     mOccupiedMask.set(toSizeT(*localIndex(slot.slotId())));
@@ -210,6 +226,13 @@ std::vector<Slot> SlotAllocator::allocateMultiple(SlotCount numSlots)
     result.reserve(slotCountToSizeT(numSlots));
     // Slots released together share one event, so one readiness scan serves the whole batch.
     scrubEvents();
+    SlotCount const fromReady = std::min(numSlots, mNumReadyRecycledSlots);
+    SlotCount const freshLimit = std::max(SlotCount{0}, std::min(mCapacity, mTargetCapacity) - mNumActiveSlots);
+    SlotCount const freshNeeded = std::min(numSlots - fromReady, freshLimit);
+    if (freshNeeded > 0)
+    {
+        ensureRecycledCapacityForIssued(mNumActiveSlots + freshNeeded);
+    }
     for (SlotCount slotCount{0}; slotCount < numSlots; ++slotCount)
     {
         result.push_back(takeFreeSlot());
@@ -231,13 +254,14 @@ void SlotAllocator::release(Slot slot)
         slot.resetSlot();
         throw LogicError("SlotAllocator::release: slot is not occupied");
     }
-    mOccupiedMask.clear(toSizeT(*local));
     if (*local < mTargetCapacity)
     {
-        mRecycledSlots.push_back(std::move(slot));
+        mOccupiedMask.clear(toSizeT(*local));
+        mRecycledSlots.push_back_noexcept(std::move(slot));
     }
     else
     {
+        mOccupiedMask.clear(toSizeT(*local));
         mOverflowSlots.push_back(std::move(slot));
     }
     // Readiness is scanned at the next allocation: a request releases all its slots under one
@@ -269,31 +293,36 @@ void SlotAllocator::prepareForShrink(SlotCount newNumSlots)
         TLLM_CHECK_DEBUG(check());
         return;
     }
-    decltype(mRecycledSlots) newRecycled;
-    SlotCount newNumReady = 0;
+    // Pre-reserve overflow storage solely for already-issued overflow IDs before mutating any state;
+    // mRecycledSlots already covers mNumActiveSlots from pre-issue growth, so shrink release() and
+    // abortShrink() never allocate.
+    mOverflowSlots.reserve(slotCountToSizeT(mNumActiveSlots - newNumSlots));
+    TLLM_CHECK_DEBUG(mRecycledSlots.capacity() >= slotCountToSizeT(mNumActiveSlots));
+    size_t const oldSize = mRecycledSlots.size();
     SlotCount const oldNumReady = mNumReadyRecycledSlots;
-    SlotCount idx = 0;
-    for (auto& s : mRecycledSlots)
+    SlotCount newNumReady = 0;
+    for (size_t idx = 0; idx < oldSize; ++idx)
     {
+        Slot s = mRecycledSlots.pop_front();
         if (*localIndex(s.slotId()) < newNumSlots)
         {
-            if (idx < oldNumReady)
+            if (static_cast<SlotCount>(idx) < oldNumReady)
+            {
                 ++newNumReady;
-            newRecycled.push_back(std::move(s));
+            }
+            mRecycledSlots.push_back_noexcept(std::move(s));
         }
         else
         {
             mOverflowSlots.push_back(std::move(s));
         }
-        ++idx;
     }
-    mRecycledSlots = std::move(newRecycled);
     mNumReadyRecycledSlots = newNumReady;
     mTargetCapacity = newNumSlots;
     TLLM_CHECK_DEBUG(check());
 }
 
-void SlotAllocator::abortShrink()
+void SlotAllocator::abortShrink() noexcept
 {
     if (!shrinkInProgress())
     {
@@ -301,47 +330,67 @@ void SlotAllocator::abortShrink()
     }
     for (auto& s : mOverflowSlots)
     {
-        mRecycledSlots.push_back(std::move(s));
+        mRecycledSlots.push_back_noexcept(std::move(s));
     }
     mOverflowSlots.clear();
     mTargetCapacity = mCapacity;
-    TLLM_CHECK_DEBUG(check());
+    assert(check());
 }
 
-bool SlotAllocator::finishShrink()
+void SlotAllocator::prepareFinishShrink()
 {
     TLLM_CHECK_DEBUG(check());
     // Overflow-range IDs that were ever issued are exactly
     // max(0, _num_active_slots - _target_capacity); the underused case
     // (_num_active_slots <= _target_capacity) collapses to zero.
     SlotCount const expectedOverflow = std::max(SlotCount{0}, mNumActiveSlots - mTargetCapacity);
-    if (shrinkInProgress() && slotCountValueFromSize(mOverflowSlots.size()) == expectedOverflow)
+    if (!shrinkInProgress() || slotCountValueFromSize(mOverflowSlots.size()) != expectedOverflow)
     {
-        // Validate uniqueness of slot IDs in overflow (debug only).
-        if (TLLM_UNLIKELY(gDebug))
-        {
-            std::set<SlotId> ids;
-            for (auto const& s : mOverflowSlots)
-            {
-                TLLM_CHECK(s.hasValidSlot());
-                ids.insert(s.slotId());
-            }
-            TLLM_CHECK_WITH_INFO(ids.size() == mOverflowSlots.size(), "Duplicate slot IDs in overflow slots");
-        }
-        // Synchronize overflow events. Slots often share an event; synchronize() closes it, so
-        // later slots holding the same event return immediately.
-        for (auto& s : mOverflowSlots)
-            s.readyEvent.synchronize();
-        for (auto& s : mOverflowSlots)
-            s.resetSlot();
-        mOverflowSlots.clear();
-        mCapacity = mTargetCapacity;
-        mNumActiveSlots = std::min(mNumActiveSlots, mCapacity);
-        scrubEvents();
-        TLLM_CHECK_DEBUG(check());
-        return true;
+        throw std::runtime_error("SlotAllocator::finishShrink: cannot finish shrink yet");
     }
-    throw std::runtime_error("SlotAllocator::finishShrink: cannot finish shrink yet");
+    // Validate uniqueness of slot IDs in overflow (debug only).
+    if (TLLM_UNLIKELY(gDebug))
+    {
+        std::set<SlotId> ids;
+        for (auto const& s : mOverflowSlots)
+        {
+            TLLM_CHECK(s.hasValidSlot());
+            ids.insert(s.slotId());
+        }
+        TLLM_CHECK_WITH_INFO(ids.size() == mOverflowSlots.size(), "Duplicate slot IDs in overflow slots");
+    }
+    // Synchronize overflow events before committing capacity so a CUDA failure can still roll back cleanly.
+    // Slots often share an event; synchronize() closes it, so later slots return immediately.
+    for (auto& s : mOverflowSlots)
+    {
+        s.readyEvent.synchronize();
+    }
+}
+
+void SlotAllocator::commitShrinkNoexcept() noexcept
+{
+    for (auto& s : mOverflowSlots)
+    {
+        s.resetSlot();
+    }
+    std::vector<Slot>().swap(mOverflowSlots);
+    mCapacity = mTargetCapacity;
+    mNumActiveSlots = std::min(mNumActiveSlots, mCapacity);
+    assert(check());
+}
+
+void SlotAllocator::compactRecycledStorage() noexcept
+{
+    mRecycledSlots.shrinkToBound(slotCountToSizeT(mCapacity));
+}
+
+bool SlotAllocator::finishShrink()
+{
+    prepareFinishShrink();
+    commitShrinkNoexcept();
+    compactRecycledStorage();
+    scrubEvents();
+    return true;
 }
 
 std::vector<SlotId> SlotAllocator::getSlotsBlockingShrink() const
@@ -383,6 +432,8 @@ bool SlotAllocator::check() const noexcept
     SlotCount const accountedSlots = slotCountValueFromSize(mRecycledSlots.size())
         + slotCountValueFromSize(mOverflowSlots.size()) + numOccupiedSlots();
     if (accountedSlots != mNumActiveSlots)
+        return false;
+    if (mRecycledSlots.capacity() < slotCountToSizeT(mNumActiveSlots))
         return false;
     return true;
 }
@@ -680,24 +731,36 @@ void DiskSlotPool::destroy()
 
 void DiskSlotPool::resize(SlotCount newNumSlots)
 {
+    DiskEmergencyBitmapReservation bitmapReservation;
     if (newNumSlots < mNumSlots)
     {
         // Drain and retire staged/in-flight write-behind state past the new end so a late flush cannot re-grow the
         // file.
         discardDiskWriteBehindPages(
             mFd, static_cast<ssize_t>(slotCountToSizeT(newNumSlots) * mSlotSize), mFileGeneration);
+        if (mFileHandle != nullptr)
+        {
+            bitmapReservation = prepareDiskWriteBehindFileSlots(mFileHandle, mSlotSize, slotCountToSizeT(newNumSlots));
+        }
     }
     else if (newNumSlots > mNumSlots && mFileHandle != nullptr)
     {
-        // Pre-provision per-slot OOM failure tracking before exposing new slots so write failures never need to
-        // allocate under host OOM.
-        reserveDiskWriteBehindFileSlots(mFileHandle, mSlotSize, slotCountToSizeT(newNumSlots));
+        // Pre-provision per-slot OOM failure tracking off-handle before growing the file so a failed resizeFile()
+        // leaves existing failure tracking untouched and host OOM surfaces as HostOOMError.
+        try
+        {
+            bitmapReservation = prepareDiskWriteBehindFileSlots(mFileHandle, mSlotSize, slotCountToSizeT(newNumSlots));
+        }
+        catch (std::bad_alloc const&)
+        {
+            throw HostOOMError("DiskSlotPool::resize: failed to allocate emergency failure bitmap");
+        }
     }
     // Recorded only once the file really changed size: resizeFile throws without resizing.
     resizeFile(mFd, slotCountToSizeT(newNumSlots) * mSlotSize);
-    if (newNumSlots < mNumSlots && mFileHandle != nullptr)
+    if (newNumSlots != mNumSlots && mFileHandle != nullptr)
     {
-        reserveDiskWriteBehindFileSlots(mFileHandle, mSlotSize, slotCountToSizeT(newNumSlots));
+        commitDiskWriteBehindFileSlots(mFileHandle, bitmapReservation);
     }
     mNumSlots = newNumSlots;
 }
@@ -1478,6 +1541,14 @@ void DiskCacheLevelStorage::discardUnusedStaging()
     for (auto& pg : mPoolGroups)
     {
         static_cast<DiskPoolGroup&>(*pg).discardUnusedStaging();
+    }
+}
+
+void DiskCacheLevelStorage::disableWriteBehind() noexcept
+{
+    if (mWriteBehindInstance != nullptr)
+    {
+        unregisterDiskWriteBehindInstance(mWriteBehindInstance);
     }
 }
 

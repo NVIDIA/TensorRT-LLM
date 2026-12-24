@@ -23,6 +23,7 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/runtime/moeLoadBalancer/topologyDetector.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -444,6 +445,47 @@ void HostMem::destroy()
     mAddr = 0;
     mSize = 0;
     mVmSize = 0;
+}
+
+size_t HostMem::committedBytes() const noexcept
+{
+    size_t const logicalSize = std::min(mVmSize, std::max(mSize, mBacking.targetSize()));
+    if (mAddr == 0 || logicalSize == 0)
+    {
+        return 0;
+    }
+    long const rawPageSize = ::sysconf(_SC_PAGESIZE);
+    if (rawPageSize <= 0)
+    {
+        return 0;
+    }
+    size_t const pageSize = static_cast<size_t>(rawPageSize);
+    size_t const rangeEnd = roundUp(logicalSize, pageSize);
+#if defined(__APPLE__)
+    using MincoreVecElem = char;
+#else
+    using MincoreVecElem = unsigned char;
+#endif
+    constexpr size_t kBatchPages = 4096;
+    std::array<MincoreVecElem, kBatchPages> vec{};
+    size_t const batchBytes = kBatchPages * pageSize;
+    size_t residentPages = 0;
+    for (size_t offset = 0; offset < rangeEnd; offset += batchBytes)
+    {
+        size_t const chunkBytes = std::min(batchBytes, rangeEnd - offset);
+        size_t const numPages = chunkBytes / pageSize;
+        if (::mincore(reinterpret_cast<void*>(mAddr + offset), chunkBytes, vec.data()) == 0)
+        {
+            for (size_t i = 0; i < numPages; ++i)
+            {
+                if ((static_cast<unsigned char>(vec[i]) & 1u) != 0u)
+                {
+                    ++residentPages;
+                }
+            }
+        }
+    }
+    return std::min(residentPages * pageSize, logicalSize);
 }
 
 size_t HostMem::safeShrinkSize(size_t minSize)

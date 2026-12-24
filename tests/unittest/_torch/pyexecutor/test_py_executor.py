@@ -2137,17 +2137,76 @@ def test_update_requests_raises_corrupted_error_when_disk_kv_cache_poisoned(
         executor._update_requests(state)
     tp_cp_allgather_mock.assert_called_once_with([0], prefer_cpu=True)
 
-    # Recoverable forward abort pairs the stage vote with bit 2 (forward_failed=True)
-    # and reports peer failure ranks to healthy peers without raising CorruptedError.
-    tp_cp_allgather_mock.reset_mock()
-    tp_cp_allgather_mock.return_value = np.array([[0], [2], [0], [0]], dtype=np.int64)
-    reason = executor._check_kv_cache_disk_poison_after_sample(forward_failed=True)
-    assert reason is None
-    tp_cp_allgather_mock.assert_called_once_with([2], prefer_cpu=True)
-    assert executor._last_peer_forward_failed_ranks == [1]
+    # Empty diagnostic "" on a latched peer still sets the fault flag (presence,
+    # not truthiness): publisher with None and peer with "" both reject before delivery.
+    tp_flags: list[list[int]] = []
 
-    # ADP + CP>1 _can_queue sends sentinel -2 when this rank is poisoned so
-    # healthy CP peers do not defer previous_batch indefinitely.
+    def _gather_two_ranks(vals: list[int], prefer_cpu: bool = False):
+        assert prefer_cpu is True
+        tp_flags.append(list(vals))
+        return np.array(tp_flags if len(tp_flags) == 2 else [[0], [1]], dtype=np.int64)
+
+    empty_peer = object.__new__(PyExecutor)
+    empty_peer._check_kv_cache_disk_poison = True
+    empty_peer._sync_kv_cache_disk_poison_tp = True
+    empty_peer._sync_kv_cache_disk_poison_cp = False
+    empty_peer.sampler = Mock(update_requests=Mock())
+    empty_peer._handle_errors = Mock()
+    empty_peer._accumulate_spec_dec_stats = Mock()
+    empty_peer._nonfinite_failing_ids = lambda _s: set()
+    empty_peer.dist = types.SimpleNamespace(
+        rank=1, tp_size=2, cp_size=1, pp_size=1, world_size=2, tp_allgather_int64=_gather_two_ranks
+    )
+    publisher = object.__new__(PyExecutor)
+    publisher._check_kv_cache_disk_poison = True
+    publisher._sync_kv_cache_disk_poison_tp = True
+    publisher._sync_kv_cache_disk_poison_cp = False
+    publisher.sampler = Mock(update_requests=Mock())
+    publisher._handle_errors = Mock()
+    publisher._accumulate_spec_dec_stats = Mock()
+    publisher._nonfinite_failing_ids = lambda _s: set()
+    publisher.dist = types.SimpleNamespace(
+        rank=0, tp_size=2, cp_size=1, pp_size=1, world_size=2, tp_allgather_int64=_gather_two_ranks
+    )
+    # Gather actual flags from both ranks: rank 0 (None -> [0]), rank 1 ("" -> [1]).
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+    flag_pub = (
+        0
+        if publisher._check_kv_cache_disk_poison_after_sample(sync_stage_peers=False) is None
+        else 1
+    )
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: "")
+    flag_peer = (
+        0
+        if empty_peer._check_kv_cache_disk_poison_after_sample(sync_stage_peers=False) is None
+        else 1
+    )
+    assert [flag_pub, flag_peer] == [0, 1]
+    gathered_pair = np.array([[flag_pub], [flag_peer]], dtype=np.int64)
+    publisher.dist.tp_allgather_int64 = Mock(return_value=gathered_pair)
+    empty_peer.dist.tp_allgather_int64 = Mock(return_value=gathered_pair)
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+    with pytest.raises(CorruptedError, match=r"TP peer rank\(s\) \[1\]"):
+        publisher._update_requests(state)
+    publisher.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: "")
+    with pytest.raises(CorruptedError, match=r"KV cache manager is poisoned: $"):
+        empty_peer._update_requests(state)
+    empty_peer.dist.tp_allgather_int64.assert_called_once_with([1], prefer_cpu=True)
+
+    # Empty latch ("") paired with a nonempty sampler CorruptedError rethrows the
+    # sampler's CorruptedError diagnostic while still voting [1] for peers.
+    empty_peer.dist.tp_allgather_int64.reset_mock()
+    empty_peer.sampler = Mock(
+        update_requests=Mock(side_effect=CorruptedError("nonempty sampler detail"))
+    )
+    with pytest.raises(CorruptedError, match="nonempty sampler detail"):
+        empty_peer._update_requests(state)
+    empty_peer.dist.tp_allgather_int64.assert_called_once_with([1], prefer_cpu=True)
+
+    # ADP + CP>1 _can_queue sends sentinel -2 when poisoned and raises CorruptedError
+    # on EVERY participant (including readers whose TP row does not hold -2) before
+    # rolling back KV or committing previous_batch.
     executor.enable_attention_dp = True
     executor._sync_kv_cache_disk_poison_tp = False
     executor._sync_kv_cache_disk_poison_cp = True
@@ -2158,21 +2217,30 @@ def test_update_requests_raises_corrupted_error_when_disk_kv_cache_poisoned(
 
     def _fake_tp_cp_vote(vals):
         sent_votes.append(list(vals))
-        return np.array([[1], [-2]], dtype=np.int64)
+        return np.array([[1], [1], [1], [-2]], dtype=np.int64)
 
     executor.dist = types.SimpleNamespace(
-        rank=1,
-        tp_rank=0,
-        tp_size=1,
+        rank=3,
+        tp_rank=1,
+        tp_size=2,
         cp_rank=1,
         cp_size=2,
         pp_size=1,
-        world_size=2,
+        world_size=4,
         tp_cp_allgather_int64=_fake_tp_cp_vote,
     )
-    can_q, can_q_rank = executor._can_queue(ScheduledRequests())
+    with pytest.raises(CorruptedError, match="disk read failed"):
+        executor._can_queue(ScheduledRequests())
     assert sent_votes == [[-2]]
-    assert (can_q, can_q_rank) == (False, False)
+
+    # Healthy reader on tp_rank=0 (outside the reporter's TP row) also raises
+    # CorruptedError instead of entering rollback or previous-batch commit.
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+    executor.dist.rank = 0
+    executor.dist.tp_rank = 0
+    executor.dist.cp_rank = 0
+    with pytest.raises(CorruptedError, match=r"TP/CP peer rank\(s\) \[3\]"):
+        executor._can_queue(ScheduledRequests())
 
 
 def test_communicator_tp_cp_allgather_preserves_one_arg_cp_mock() -> None:
@@ -2238,20 +2306,19 @@ def test_overlap_multistep_harvest_votes_once_and_aligns_peer_abort(monkeypatch)
         ex.kv_cache_manager = Mock(release_generation_tokens=Mock())
         return ex
 
-    # Peer rank 1 failed current forward (bit 2): 2 prefix + 1 final sample must
-    # issue exactly ONE stage vote, and handle_peer_forward_failure=False leaves
-    # _handle_errors to the overlap loop's single unified abort.
-    ex0 = _make_rank([[0], [2]])
+    # Clean 2 prefix + 1 final sample must issue exactly ONE stage vote, and
+    # partial draft rejection releases unused slots cleanly.
+    ex0 = _make_rank([[0], [0]])
     batch = BatchState(
         scheduled_requests=ScheduledRequests(),
         sample_state=final_sample,
         multistep_prefix=(prefix0, prefix1),
     )
-    ex0._commit_overlap_samples(batch, handle_peer_forward_failure=False)
+    ex0._commit_overlap_samples(batch)
     ex0.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
-    assert ex0._last_peer_forward_failed_ranks == [1]
     ex0._handle_errors.assert_not_called()
     assert ex0.sampler.update_requests.call_count == 3
+    ex0.kv_cache_manager.release_generation_tokens.assert_called_once_with(req, 1)
 
     # CorruptedError during a prefix sample still reaches the single stage vote
     # with bit 1 and raises CorruptedError instead of hanging peers.
@@ -2265,12 +2332,178 @@ def test_overlap_multistep_harvest_votes_once_and_aligns_peer_abort(monkeypatch)
         multistep_prefix=(prefix0, prefix1),
     )
     with pytest.raises(CorruptedError, match="prefix disk poison"):
-        ex_err._commit_overlap_samples(batch2, handle_peer_forward_failure=False)
+        ex_err._commit_overlap_samples(batch2)
     ex_err.dist.tp_allgather_int64.assert_called_once_with([1], prefer_cpu=True)
     assert ex_err.sampler.update_requests.call_count == 1
 
-    # Default handle_peer_forward_failure=True preserves 1-arg _update_requests(sample_state)
-    # calls expected by control/rebalance retire stand-ins.
+    # CorruptedError raised by release_generation_tokens (cache.resize) on partial
+    # draft rejection is also deferred into the single final stage vote so healthy
+    # TP peers do not hang waiting for that vote.
+    ex_rel = _make_rank([[1], [0]])
+    ex_rel.kv_cache_manager.release_generation_tokens.side_effect = CorruptedError(
+        "resize poisoned on release"
+    )
+    batch3 = BatchState(
+        scheduled_requests=ScheduledRequests(),
+        sample_state=final_sample,
+        multistep_prefix=(prefix0, prefix1),
+    )
+    with pytest.raises(CorruptedError, match="resize poisoned on release"):
+        ex_rel._commit_overlap_samples(batch3)
+    ex_rel.dist.tp_allgather_int64.assert_called_once_with([1], prefer_cpu=True)
+    ex_rel.kv_cache_manager.release_generation_tokens.assert_called_once_with(req, 1)
+
+    # MultistepDecode.launch with a sample CorruptedError votes -1 in the readiness
+    # allgather so healthy TP peers also abort synchronously instead of hanging.
+    from tensorrt_llm._torch.pyexecutor.multistep_decode import MultistepDecode
+
+    ex_launch = _make_rank([[-1], [1]])
+    with pytest.raises(CorruptedError, match="sample alloc poisoned"):
+        MultistepDecode.launch(
+            ex_launch,
+            req,
+            {},
+            None,
+            7,
+            local_corrupted_error=CorruptedError("sample alloc poisoned"),
+        )
+    ex_launch.dist.tp_allgather_int64.assert_called_once_with([-1], prefer_cpu=True)
+    ex_launch.kv_cache_manager.release_generation_tokens.assert_not_called()
+
+    # MultistepDecode.launch fallback release CorruptedError on one TP rank is
+    # synchronized so all ranks abort with CorruptedError instead of peers returning [].
+    launch_votes = [np.array([[1], [0]], dtype=np.int64), np.array([[1], [0]], dtype=np.int64)]
+    ex_lrel = _make_rank([[1], [0]])
+    ex_lrel.dist.tp_allgather_int64 = Mock(side_effect=launch_votes)
+    ex_lrel.kv_cache_manager.release_generation_tokens.side_effect = CorruptedError(
+        "launch rollback poisoned"
+    )
+    with pytest.raises(CorruptedError, match="launch rollback poisoned"):
+        MultistepDecode.launch(ex_lrel, req, {}, None, 7)
+    assert ex_lrel.dist.tp_allgather_int64.call_count == 2
+
+    # TP4 MultistepDecode.admit under disk sync: (1) previous=prefill with [1,1,1,0]
+    # still votes and aligns to False; (2) decode -> [0,0,0,0] -> previous=None ->
+    # [1,1,1,0] still votes and aligns to False; (3) [1,0,1,1] where rank 3 rollback
+    # release raises CorruptedError propagates CorruptedError to every TP rank.
+    import concurrent.futures
+    import threading
+
+    def _run_tp4_admit(make_step):
+        barrier = threading.Barrier(4)
+        rows: list[list[int] | None] = [None] * 4
+
+        def _allgather(rank_idx: int, vals: list[int], prefer_cpu: bool = False):
+            assert prefer_cpu is True
+            rows[rank_idx] = list(vals)
+            barrier.wait(timeout=5.0)
+            snap = np.array([list(r) for r in rows], dtype=np.int64)
+            barrier.wait(timeout=5.0)
+            return snap
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(make_step, r, _allgather) for r in range(4)]
+            return [f.result() for f in futs]
+
+    req_admit = types.SimpleNamespace(py_request_id=9, context_chunk_size=0)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.multistep_decode._eligible_request",
+        lambda _r: True,
+    )
+    prev_prefill = types.SimpleNamespace(
+        scheduled_requests=types.SimpleNamespace(context_requests=[req_admit]),
+        multistep_prefix=(),
+        sample_state=SampleState(requests=[req_admit]),
+    )
+    prev_decode = types.SimpleNamespace(
+        scheduled_requests=types.SimpleNamespace(context_requests=[]),
+        multistep_prefix=(),
+        sample_state=SampleState(requests=[req_admit]),
+    )
+
+    def _gen_batch(include_req: bool) -> ScheduledRequests:
+        batch = ScheduledRequests()
+        if include_req:
+            batch.append_generation_request(req_admit)
+        return batch
+
+    # Case 1: previous=prefill, can_queue=[1,1,1,0] -> all 4 vote and return (False, 0).
+    def _case_prefill(rank_idx: int, ag):
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._sync_kv_cache_disk_poison_tp = True
+        ex._sync_kv_cache_disk_poison_cp = False
+        ex.previous_batch = prev_prefill
+        ex.dist = types.SimpleNamespace(
+            tp_allgather_int64=lambda v, prefer_cpu=False: ag(rank_idx, v, prefer_cpu)
+        )
+        pol = MultistepDecode()
+        pol.reserve = Mock(return_value=42)
+        ok = rank_idx != 3
+        batch = _gen_batch(ok)
+        res = pol.admit(ex, batch, ok)
+        pol.reserve.assert_not_called()
+        return res, pol.retry_pending
+
+    assert _run_tp4_admit(_case_prefill) == [((False, 0), True)] * 4
+
+    # Case 2: decode -> [0,0,0,0] -> harvest sets previous=None -> [1,1,1,0] -> all 4 vote.
+    policies = [MultistepDecode() for _ in range(4)]
+    for pol in policies:
+        pol.reserve = Mock(return_value=0)
+
+    def _case_empty_then_skew(rank_idx: int, ag):
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._sync_kv_cache_disk_poison_tp = True
+        ex._sync_kv_cache_disk_poison_cp = False
+        ex.previous_batch = prev_decode
+        ex.dist = types.SimpleNamespace(
+            tp_allgather_int64=lambda v, prefer_cpu=False: ag(rank_idx, v, prefer_cpu)
+        )
+        pol = policies[rank_idx]
+        r1 = pol.admit(ex, ScheduledRequests(), False)
+        ex.previous_batch = None
+        ok2 = rank_idx != 3
+        r2 = pol.admit(ex, _gen_batch(ok2), ok2)
+        return r1, r2, pol.retry_pending
+
+    assert _run_tp4_admit(_case_empty_then_skew) == [((False, 0), (False, 0), True)] * 4
+
+    # Case 3: [1,0,1,1] with reservations on ranks 0,2,3 and rank 3 release CorruptedError
+    # -> every rank raises CorruptedError synchronously.
+    def _case_release_corrupt(rank_idx: int, ag):
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._sync_kv_cache_disk_poison_tp = True
+        ex._sync_kv_cache_disk_poison_cp = False
+        ex.previous_batch = prev_decode
+        ex._wait_for_model_engine_input_copy = Mock()
+        ex.kv_cache_manager = Mock(
+            release_generation_tokens=Mock(
+                side_effect=CorruptedError("rank3 rollback poisoned") if rank_idx == 3 else None
+            )
+        )
+        ex.dist = types.SimpleNamespace(
+            tp_allgather_int64=lambda v, prefer_cpu=False: ag(rank_idx, v, prefer_cpu)
+        )
+        pol = MultistepDecode()
+        pol.reserve = Mock(return_value=42 if rank_idx != 1 else 0)
+        ok = rank_idx != 1
+        batch = _gen_batch(ok)
+        try:
+            pol.admit(ex, batch, ok)
+            return "returned"
+        except CorruptedError as err:
+            return str(err)
+
+    release_outcomes = _run_tp4_admit(_case_release_corrupt)
+    assert "rank3 rollback poisoned" in release_outcomes[3]
+    for r in (0, 1, 2):
+        assert "TP peer rank(s) [3]" in release_outcomes[r]
+
+    # _commit_overlap_samples preserves 1-arg _update_requests(sample_state)
+    # calls expected by control/rebalance/guided-decoder retire stand-ins.
     ex_default = object.__new__(PyExecutor)
     seen_calls = []
 
@@ -2352,38 +2585,42 @@ def test_pre_forward_stage_disk_error_sync_aligns_schedule_and_carried_errors(
     ex_rebal.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
     ex_rebal._consume_previous_batch_for_rebalance.assert_not_called()
 
-    # Bare instances and Mock(spec=PyExecutor) keep stage sync strictly off,
-    # and _publish_responses_and_terminate / merged transfer flush record that
-    # the gather completed before deferring termination CorruptedError.
+    # Bare instances and Mock(spec=PyExecutor) keep stage sync strictly off.
+    # When no error is pending, _publish_responses_and_terminate publishes merged
+    # and batch responses FIRST and lets cleanup CorruptedError escape cleanly
+    # (never leaving a rank-local _pending_disk_error across idle fetch/balance).
     assert (object.__new__(PyExecutor)._has_stage_disk_poison_sync is True) is False
     assert (Mock(spec=PyExecutor)._has_stage_disk_poison_sync is True) is False
     ex_pub = _make_exec([[0], [0]])
-    ex_pub._responses_enqueued_this_step = False
     ex_pub._merged_transfer_flush = ([(1, "transfer")], ["merged_req"])
     ex_pub._gather_and_publish_responses = Mock()
     ex_pub._terminate_request = Mock(side_effect=CorruptedError("poisoned on merged close"))
-    ex_pub._publish_responses_and_terminate([(2, "batch")], ["batch_req"])
+    with pytest.raises(CorruptedError, match="merged close"):
+        ex_pub._publish_responses_and_terminate([(2, "batch")], ["batch_req"])
     ex_pub._gather_and_publish_responses.assert_called_once_with([(1, "transfer"), (2, "batch")])
-    assert ex_pub._responses_enqueued_this_step is True
-    assert isinstance(ex_pub._pending_disk_error, CorruptedError)
-    assert "merged close" in str(ex_pub._pending_disk_error)
+    assert ex_pub._pending_disk_error is None
+
+    # Fatal rollback CorruptedError during a peer DiskPageFailedError must not be
+    # swallowed and replaced by a page refusal.
+    ex_rb = _make_exec([[0], [2]])
+    ex_rb._revert_unexecuted_alloc = Mock(side_effect=CorruptedError("fatal rollback"))
+    with pytest.raises(CorruptedError, match="fatal rollback"):
+        ex_rb._sync_stage_disk_error_before_forward(batch)
 
     # Pre-response CorruptedError pairing via _enqueue_responses([]) also
-    # defers a CorruptedError raised by merged transfer request termination.
+    # defers a CorruptedError raised by merged transfer request termination,
+    # preserving the first error for its check.
     ex_pre = _make_exec([[0], [0]])
     ex_pre._pending_disk_error = CorruptedError("pre-response")
-    ex_pre._responses_enqueued_this_step = False
     ex_pre._merged_transfer_flush = ([(3, "transfer")], ["merged_req"])
     ex_pre._gather_and_publish_responses = Mock()
     ex_pre._terminate_request = Mock(side_effect=CorruptedError("poisoned during pair"))
     ex_pre._enqueue_responses([])
     ex_pre._gather_and_publish_responses.assert_called_once_with([(3, "transfer")])
-    assert ex_pre._responses_enqueued_this_step is True
     assert "pre-response" in str(ex_pre._pending_disk_error)
 
     # Stand-in objects without _has_stage_disk_poison_sync or the disk-poison
-    # helper keep the default no-disk path untouched (no AttributeError and no
-    # extra _responses_enqueued_this_step attribute write).
+    # helper keep the default no-disk path untouched.
     standin_events: list[tuple[str, object]] = []
     ns = types.SimpleNamespace(
         _merged_transfer_flush=([(4, "transfer")], ["merged_req"]),
@@ -2398,7 +2635,6 @@ def test_pre_forward_stage_disk_error_sync_aligns_schedule_and_carried_errors(
         ("term", "merged_req"),
         ("terms", ["batch_req"]),
     ]
-    assert not hasattr(ns, "_responses_enqueued_this_step")
 
 
 def test_pp_disk_poison_settles_across_all_stages_before_publish(monkeypatch) -> None:
@@ -2488,6 +2724,733 @@ def test_pp_disk_poison_settles_across_all_stages_before_publish(monkeypatch) ->
             with pytest.raises(CorruptedError, match=f"disk read failed on stage {poisoned_stage}"):
                 executors[stage]._handle_executed_batch(delivered)
             assert int(PPCommTag.DISK_POISON) == 20004
+
+
+def test_pp_disk_poison_settled_isolation_empty_reason_and_adp_column_sync(monkeypatch) -> None:
+    """Verify settled verdict isolation from late poison, empty '' diagnostic, and PP+ADP column sync."""
+    from queue import Queue
+
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.py_executor import BatchStatePP, PyExecutor
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError
+
+    # 1) Empty "" upstream diagnostic on stage 0 is preserved through settlement,
+    # return ring, and consumer without being discarded by `or`.
+    mailboxes: dict[tuple[int, int, int], list] = {}
+    stages: list[PyExecutor] = []
+    batches: list[BatchStatePP] = []
+    for stage in range(3):
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._sync_kv_cache_disk_poison_tp = False
+        ex._sync_kv_cache_disk_poison_cp = False
+        ex.enable_attention_dp = False
+        ex._beam_relay_stream = None
+        ex.send_disk_poison_handles = [None, None]
+        ex.send_handles = [None, None]
+        ex.executed_batch_response_queue = Queue()
+        ex.wait_on_pp_send_handles = lambda _h, _mb: None
+        ex._take_capturable_guided_failures = lambda _b: []
+        ex.sampler = Mock(prepare_pp_relay=Mock())
+
+        def _make_stage_dist(rank: int):
+            return types.SimpleNamespace(
+                rank=rank,
+                pp_rank=rank,
+                pp_size=3,
+                tp_size=1,
+                cp_size=1,
+                is_first_pp_rank=(rank == 0),
+                is_last_pp_rank=(rank == 2),
+                is_second_last_pp_rank=(rank == 1),
+                prev_pp_rank=(rank - 1) % 3,
+                next_pp_rank=(rank + 1) % 3,
+                isend_object=lambda obj, dest, tag, r=rank: (
+                    mailboxes.setdefault((r, dest, int(tag)), []).append(obj) or Mock()
+                ),
+                recv_object=lambda src, tag, r=rank: mailboxes[(src, r, int(tag))].pop(0),
+            )
+
+        ex.dist = _make_stage_dist(stage)
+        req = types.SimpleNamespace(
+            py_result=Mock(get_diff=Mock(return_value={}), reset_diff=Mock(), apply_diff=Mock())
+        )
+        batches.append(
+            BatchStatePP(
+                scheduled_requests=ScheduledRequests(),
+                sample_state=SampleState(requests=[req]),
+                iter_id=1,
+                microbatch_id=0,
+            )
+        )
+        stages.append(ex)
+
+    for stage in range(3):
+        monkeypatch.setattr(
+            py_executor_mod, "poison_reason", lambda s=stage: "" if s == 0 else None
+        )
+        stages[stage]._settle_pp_disk_poison(batches[stage])
+    assert batches[2].disk_poison_error == ""
+    for stage in (2, 0, 1):
+        monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+        stages[stage]._ring_broadcast_sample_state(batches[stage])
+    stages[2].sampler.prepare_pp_relay.assert_not_called()
+    for stage in range(3):
+        delivered = stages[stage].executed_batch_response_queue.get_nowait()
+        assert delivered.disk_poison_error == ""
+        with pytest.raises(CorruptedError, match=r"KV cache manager is poisoned: $"):
+            stages[stage]._handle_executed_batch(delivered)
+
+    # 2) Cleanly settled microbatch 0 must NOT be polluted by late microbatch 1 poison
+    # in _ring_broadcast_sample_state or _handle_executed_batch (beam=2 TP2 allgather
+    # stays aligned and a real sampler exception is not suppressed by late poison).
+    clean_batch = BatchStatePP(
+        scheduled_requests=ScheduledRequests(),
+        sample_state=SampleState(requests=[]),
+        iter_id=2,
+        microbatch_id=0,
+    )
+    clean_batch.disk_poison_settled = True
+    clean_batch.disk_poison_error = None
+    ex_last = stages[2]
+    ex_last.sampler.prepare_pp_relay.reset_mock()
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: "late mb1 poison")
+    ex_last._ring_broadcast_sample_state(clean_batch)
+    ex_last.sampler.prepare_pp_relay.assert_called_once()
+    assert clean_batch.disk_poison_error is None
+
+    # Consumer with beam=2 and TP=2 enters tp_cp_allgather and does not suppress
+    # sampler RuntimeError even though poison_reason() is now set by a later batch.
+    consumer = object.__new__(PyExecutor)
+    consumer._check_kv_cache_disk_poison = True
+    consumer._sync_kv_cache_disk_poison_tp = True
+    consumer._sync_kv_cache_disk_poison_cp = False
+    consumer.enable_attention_dp = False
+    consumer.max_beam_width = 2
+    consumer._is_kv_manager_v2 = False
+    consumer.speculation_gate = None
+    consumer.kv_cache_transceiver = None
+    consumer.enable_kv_cache_events = False
+    consumer.enable_iter_perf_stats = False
+    consumer.perf_manager = types.SimpleNamespace(compute_batch_gpu_times=Mock())
+    consumer._handle_nonfinite_logits = Mock()
+    consumer._handle_capturable_guided_decoder_errors = Mock()
+    consumer._handle_canceled_requests = Mock()
+    consumer._handle_responses = Mock(return_value=[])
+    consumer._flush_pending_transfer_responses = Mock()
+    consumer._commit_kv_cache_stats = Mock()
+    consumer._remove_inflight_ids = Mock()
+    consumer._handle_errors = Mock()
+    consumer._accumulate_spec_dec_stats = Mock()
+    consumer._nonfinite_failing_ids = lambda _s: set()
+    consumer.model_engine = types.SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=2.0)
+    consumer.resource_manager = Mock()
+    consumer.active_requests = []
+    consumer._disagg_pp_termination_handler = None
+    consumer.sampler = Mock(update_requests=Mock(side_effect=RuntimeError("real sampler bug")))
+    consumer.dist = types.SimpleNamespace(
+        tp_size=2,
+        cp_size=1,
+        tp_cp_allgather=Mock(return_value=[None, None]),
+    )
+    consumer._handle_executed_batch(clean_batch)
+    consumer.dist.tp_cp_allgather.assert_called_once_with(None, small_payload=True)
+    consumer._handle_errors.assert_called_once_with("real sampler bug")
+
+    # 3) PP2 x TP2 x CP1 + ADP (beam=1): column 0 (ranks 0, 2) has dummy/clean
+    # work while column 1 (ranks 1, 3) has a settled fault on rank 3 (both nonempty and "").
+    # Last stage exchanges column verdicts on executor thread before relay handoff, so
+    # all 4 ranks raise CorruptedError before rank 0 enters _enqueue_responses; clean
+    # control delivers distinct column responses once.
+    for injected_reason in ("disk fault on col1", "", None):
+        adp_mailboxes: dict[tuple[int, int, int], list] = {}
+        last_stage_votes: list[list[int]] = []
+        adp_execs: dict[int, PyExecutor] = {}
+        adp_batches: dict[int, BatchStatePP] = {}
+        # Ranks: stage0 col0=0, stage0 col1=1, stage1 col0=2, stage1 col1=3
+        for rank in range(4):
+            pp_rank = rank // 2
+            tp_rank = rank % 2
+            ex = object.__new__(PyExecutor)
+            ex._check_kv_cache_disk_poison = True
+            ex._sync_kv_cache_disk_poison_tp = False
+            ex._sync_kv_cache_disk_poison_cp = False
+            ex.enable_attention_dp = True
+            ex.max_beam_width = 1
+            ex._beam_relay_stream = None
+            ex.send_disk_poison_handles = [None]
+            ex.send_handles = [None]
+            ex.executed_batch_response_queue = Queue()
+            ex.wait_on_pp_send_handles = lambda _h, _mb: None
+            ex._take_capturable_guided_failures = lambda _b: []
+            ex.sampler = Mock(prepare_pp_relay=Mock(), update_requests=Mock())
+            ex._enqueue_responses = Mock()
+            ex._handle_responses = Mock(return_value=[])
+            ex._handle_nonfinite_logits = Mock()
+            ex._handle_capturable_guided_decoder_errors = Mock()
+            ex._handle_canceled_requests = Mock()
+            ex._merge_pending_transfer_responses = Mock()
+            ex._flush_pending_transfer_responses = Mock()
+            ex._commit_kv_cache_stats = Mock()
+            ex._remove_inflight_ids = Mock()
+            ex._handle_errors = Mock()
+            ex._accumulate_spec_dec_stats = Mock()
+            ex._nonfinite_failing_ids = lambda _s: set()
+            ex._is_kv_manager_v2 = False
+            ex.speculation_gate = None
+            ex.kv_cache_transceiver = None
+            ex.enable_kv_cache_events = False
+            ex.enable_iter_perf_stats = False
+            ex.perf_manager = types.SimpleNamespace(compute_batch_gpu_times=Mock())
+            ex.model_engine = types.SimpleNamespace(
+                attn_metadata=None, kv_cache_dtype_byte_size=2.0
+            )
+            ex.resource_manager = Mock()
+            ex.active_requests = []
+            ex._disagg_pp_termination_handler = None
+
+            def _make_adp_dist(r: int, pr: int, tr: int):
+                peer_next = ((pr + 1) % 2) * 2 + tr
+                peer_prev = ((pr - 1) % 2) * 2 + tr
+                return types.SimpleNamespace(
+                    rank=r,
+                    pp_rank=pr,
+                    tp_rank=tr,
+                    pp_size=2,
+                    tp_size=2,
+                    cp_size=1,
+                    world_size=4,
+                    is_first_pp_rank=(pr == 0),
+                    is_last_pp_rank=(pr == 1),
+                    is_second_last_pp_rank=(pr == 0),
+                    prev_pp_rank=peer_prev,
+                    next_pp_rank=peer_next,
+                    isend_object=lambda obj, dest, tag, src=r: (
+                        adp_mailboxes.setdefault((src, dest, int(tag)), []).append(obj) or Mock()
+                    ),
+                    recv_object=lambda src, tag, dst=r: adp_mailboxes[(src, dst, int(tag))].pop(0),
+                    tp_allgather_int64=lambda vals, prefer_cpu=False: (
+                        last_stage_votes.append(list(vals))
+                        or np.array(
+                            [[0], [1 if injected_reason is not None else 0]],
+                            dtype=np.int64,
+                        )
+                    ),
+                )
+
+            ex.dist = _make_adp_dist(rank, pp_rank, tp_rank)
+            req = types.SimpleNamespace(
+                py_request_id=100 + tp_rank,
+                is_attention_dp_dummy=(tp_rank == 0),
+                py_result=Mock(
+                    get_diff=Mock(return_value={"col": tp_rank}),
+                    reset_diff=Mock(),
+                    apply_diff=Mock(),
+                ),
+            )
+            adp_batches[rank] = BatchStatePP(
+                scheduled_requests=ScheduledRequests(),
+                sample_state=SampleState(requests=[req]),
+                iter_id=5,
+                microbatch_id=0,
+            )
+            adp_execs[rank] = ex
+
+        # Stage 1.2 settlement: stage 0 (ranks 0, 1) -> stage 1 (ranks 2, 3).
+        for rank in (0, 1, 2, 3):
+            monkeypatch.setattr(
+                py_executor_mod,
+                "poison_reason",
+                lambda r=rank: injected_reason if r == 3 else None,
+            )
+            adp_execs[rank]._settle_pp_disk_poison(adp_batches[rank])
+        assert last_stage_votes == [[0], [1 if injected_reason is not None else 0]]
+
+        # Stage 2 return relay: stage 1 (2, 3) -> stage 0 (0, 1).
+        monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+        for rank in (2, 3, 0, 1):
+            adp_execs[rank]._ring_broadcast_sample_state(adp_batches[rank])
+
+        # Stage 3 consumption on all 4 ranks.
+        for rank in range(4):
+            delivered = adp_execs[rank].executed_batch_response_queue.get_nowait()
+            if injected_reason is not None:
+                with pytest.raises(CorruptedError):
+                    adp_execs[rank]._handle_executed_batch(delivered)
+                adp_execs[rank]._handle_responses.assert_not_called()
+                adp_execs[rank]._enqueue_responses.assert_not_called()
+            else:
+                adp_execs[rank]._handle_executed_batch(delivered)
+                adp_execs[rank]._handle_responses.assert_called_once()
+
+
+def test_pp1_stage_disk_sync_rethrows_ordinary_forward_oom_and_rejects_non_draining_control(
+    monkeypatch,
+) -> None:
+    """Verify PP1 stage-disk-sync forward OOM rethrow, ADP+CP CorruptedError escape, and drain=False rejection."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError, DiskPageFailedError
+
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+
+    for enable_adp, sync_tp, sync_cp in ((False, True, False), (True, False, True)):
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._sync_kv_cache_disk_poison_tp = sync_tp
+        ex._sync_kv_cache_disk_poison_cp = sync_cp
+        ex.enable_attention_dp = enable_adp
+        ex.dist = types.SimpleNamespace(rank=1, pp_size=1, tp_size=2, cp_size=2 if sync_cp else 1)
+        ex.kv_connector_manager = None
+        ex.enable_iter_perf_stats = False
+        ex.is_warmup = False
+        ex._on_context_chunk_end = None
+        ex._maybe_record_hang_diagnostic_phase = Mock()
+        ex._handle_errors = Mock()
+        ex.iter_counter = 0
+        ex._iter_adp_dummy_ctx_tokens = 0
+        ex._iter_adp_dummy_gen_tokens = 0
+        ex.runtime_draft_len = 0
+        ex.sampler = Mock(get_cache_indirection=Mock(return_value=None))
+        ex._loop_on_execution_stream = True
+        ex.execution_stream = None
+        ex._attach_encoder_output_to_execution_stream = Mock()
+        ex._compute_adp_dummy_tokens = Mock(return_value=(0, 0))
+        ex.speculation_gate = None
+        ex.kv_cache_manager = None
+        ex._is_kv_manager_v2 = True
+        ex._finish_inforward_snapshots = False
+        ex.model_engine = types.SimpleNamespace(
+            forward=Mock(side_effect=RuntimeError("CUDA out of memory")),
+            route_capture=None,
+            attn_metadata=None,
+        )
+        ex.resource_manager = Mock()
+        ex.drafter = None
+        ex.max_num_tokens = 16
+        ex.enable_spec_decode = False
+        ex.use_spec_decode = False
+        ex._kv_connector_fail = Mock()
+        ex._last_forward_step_failed = False
+        ex._last_forward_step_completed_gpu_forward = False
+        ex.disable_overlap_scheduler = False
+        ex._forward_hot_reload = None
+        ex._control_action_lock = Mock()
+        ex.executor_request_queue = Mock()
+        ex.control_request_barrier = Mock()
+        ex.checkpoint = types.SimpleNamespace(session_id=None)
+
+        # drain=False is rejected before lock, enqueue, or barrier on every rank.
+        for rank in (0, 1):
+            ex.dist.rank = rank
+            with pytest.raises(RuntimeError, match="drain=False"):
+                with ex.control_action(drain=False):
+                    pass
+            ex._control_action_lock.acquire.assert_not_called()
+            ex.executor_request_queue.enqueue_control_request.assert_not_called()
+            ex.control_request_barrier.wait.assert_not_called()
+
+        # Ordinary forward OOM on PP1 + stage disk sync rethrows before
+        # _handle_errors charges the error budget (0.4 budget stays untouched).
+        batch = ScheduledRequests()
+        with pytest.raises(RuntimeError, match="CUDA out of memory"):
+            ex._forward_step(batch)
+        ex._handle_errors.assert_not_called()
+        assert ex._last_forward_step_failed is True
+
+        # PP>1 retains _handle_errors fallback so inter-PP error paths stay intact.
+        ex.dist.pp_size = 2
+        assert ex._forward_step(batch) is None
+        ex._handle_errors.assert_called_once_with("CUDA out of memory")
+        ex.dist.pp_size = 1
+
+    # ADP + CP _prepare_and_schedule_batch lets CorruptedError escape
+    # _prefetch_for_context_requests and _schedule (never skipping TP balancing
+    # into cp_allgather), while keeping DiskPageFailedError synced via CP vote.
+    adp_ex = object.__new__(PyExecutor)
+    adp_ex._check_kv_cache_disk_poison = True
+    adp_ex._sync_kv_cache_disk_poison_tp = False
+    adp_ex._sync_kv_cache_disk_poison_cp = True
+    adp_ex.enable_attention_dp = True
+    adp_ex._is_kv_manager_v2 = True
+    adp_ex._pending_disk_error = None
+    adp_ex.is_shutdown = False
+    adp_ex.active_requests = [Mock()]
+    adp_ex.waiting_queue = []
+    adp_ex.drafter = None
+    adp_ex.model_engine = None
+    adp_ex._release_unused_connector_reservations = Mock()
+    adp_ex._poll_encoder_steps = Mock()
+    adp_ex._fetch_and_activate_new_requests = Mock(return_value=[])
+    adp_ex._handle_control_request = Mock()
+    adp_ex._progress_context_cancellations = Mock(side_effect=lambda r: r)
+    adp_ex._cancel_waiting_disagg_requests = Mock(side_effect=lambda r: r)
+    adp_ex._activate_completed_remote_tails = Mock()
+    adp_ex._sweep_transfer_held_failures = Mock()
+    adp_ex._finish_gen_requests_ended_by_first_token = Mock()
+    adp_ex._init_iter_stats_if_sampled = Mock(return_value=None)
+    adp_ex._pad_attention_dp_dummy_request = Mock()
+    adp_ex._sync_stage_disk_error_before_forward = Mock()
+    adp_ex._prefetch_for_context_requests = Mock(side_effect=CorruptedError("adp prefetch corrupt"))
+    adp_ex._schedule = Mock()
+    adp_ex._disagg_coordinator = types.SimpleNamespace(
+        start_deferred_gen_receives=Mock(),
+        prepare_context_schedulable=Mock(),
+        poll_gen_transfers=Mock(),
+        needs_post_poll_gen_cancellation=False,
+        check_transfer_timeouts=Mock(),
+    )
+    with pytest.raises(CorruptedError, match="adp prefetch corrupt"):
+        adp_ex._prepare_and_schedule_batch()
+    adp_ex._sync_stage_disk_error_before_forward.assert_not_called()
+    assert adp_ex._pending_disk_error is None
+
+    adp_ex._prefetch_for_context_requests = Mock()
+    adp_ex._schedule = Mock(side_effect=CorruptedError("adp schedule cleanup corrupt"))
+    with pytest.raises(CorruptedError, match="adp schedule cleanup corrupt"):
+        adp_ex._prepare_and_schedule_batch()
+    adp_ex._sync_stage_disk_error_before_forward.assert_not_called()
+
+    adp_ex._schedule = Mock(side_effect=DiskPageFailedError("adp page failed"))
+    adp_ex._sync_stage_disk_error_before_forward = Mock(
+        side_effect=DiskPageFailedError("synced page failed")
+    )
+    with pytest.raises(DiskPageFailedError, match="synced page failed"):
+        adp_ex._prepare_and_schedule_batch()
+    adp_ex._sync_stage_disk_error_before_forward.assert_called_once_with(None)
+    assert isinstance(adp_ex._pending_disk_error, DiskPageFailedError)
+
+
+def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
+    monkeypatch,
+) -> None:
+    """Deferred-close CorruptedError under stage disk sync aligns all TP/CP peers without hang."""
+    import contextlib
+    from concurrent.futures import ThreadPoolExecutor
+
+    import tensorrt_llm._torch.pyexecutor.py_executor as py_executor_mod
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError
+
+    monkeypatch.setattr(py_executor_mod, "CUASSERT", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        py_executor_mod,
+        "cudart",
+        types.SimpleNamespace(cudaSetDevice=lambda *a, **kw: 0),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda *a, **kw: None)
+
+    def _run_two_rank_case(
+        *,
+        stage_disk_sync: bool = True,
+        with_prev: bool,
+        can_queue_iter0: bool = True,
+        post_forward_fail_r0: bool = False,
+        site3_fail_r0: bool = False,
+        site4_fail_r0: bool = False,
+        site5_fail_r0: bool = False,
+        with_context_req: bool = False,
+        empty_active: bool = False,
+        total_iters: int = 1,
+    ):
+        num_ranks = 2 if stage_disk_sync else 1
+        barrier = threading.Barrier(num_ranks)
+        shared_flags: list[int] = [0] * num_ranks
+        tls = threading.local()
+        traces: list[list[str]] = [[] for _ in range(num_ranks)]
+        published: list[int] = [0] * num_ranks
+        sent_kv: list[int] = [0] * num_ranks
+
+        monkeypatch.setattr(
+            py_executor_mod,
+            "poison_reason",
+            lambda: getattr(tls, "poison", None),
+        )
+
+        def _make_dist(rank: int):
+            def _tp_allgather_int64(vals, prefer_cpu=True):
+                shared_flags[rank] = int(vals[0])
+                barrier.wait(timeout=5.0)
+                snap = list(shared_flags)
+                barrier.wait(timeout=5.0)
+                traces[rank].append(f"vote:{snap}")
+                return np.array([[v] for v in snap], dtype=np.int64)
+
+            return types.SimpleNamespace(
+                rank=rank,
+                tp_size=num_ranks,
+                cp_size=1,
+                pp_size=1,
+                world_size=num_ranks,
+                has_pp=False,
+                is_first_pp_rank=True,
+                is_last_pp_rank=True,
+                tp_allgather_int64=_tp_allgather_int64,
+            )
+
+        def _run_rank(rank: int):
+            tls.poison = None
+            ex = object.__new__(PyExecutor)
+            ex.device_id = 0
+            ex.iter_counter = 0
+            ex.is_shutdown = False
+            ex.is_benchmark_disagg = False
+            ex._executor_events = None
+            ex._defer_generation_only_release = True
+            ex._r0_io_gate = None
+            ex._multistep = None
+            ex._overlap_loop_stream_scope = lambda: contextlib.nullcontext()
+            ex._profiler = lambda: contextlib.nullcontext(lambda: None)
+            ex.hang_detector = contextlib.nullcontext()
+            ex.hang_detector.checkpoint = lambda: None
+            ex._postlaunch_admission_scope = lambda: contextlib.nullcontext()
+            ex._stage_begin = lambda: None
+            ex._stage_mark = lambda *a, **kw: None
+            ex._stage_end = lambda *a, **kw: None
+            ex.enable_iter_perf_stats = False
+            ex._start_response_staging_iteration = lambda: None
+            ex._resource_governor_enabled = False
+            ex._is_kv_manager_v2 = True
+            ex._can_pause_for_rebalance = lambda: False
+            ex._packed_sync_enabled = False
+            ex._disagg_coordinator = types.SimpleNamespace(
+                handle_errors_synced=lambda: False,
+                completed_gen_receives=lambda batch: [],
+                start_deferred_gen_receives=lambda wait_all=False: None,
+                handle_timeouts_synced=lambda: None,
+                check_transfer_timeouts=lambda **kw: None,
+                pace_idle=lambda: None,
+            )
+            ex._wait_for_model_engine_input_copy = lambda: None
+            ex._check_benchmark_disagg_gate = lambda batch, can_fwd: (can_fwd, False)
+            ex._mm_encoder_item_scheduling_enabled = False
+            ex._terminate_recompute_paused_requests = lambda *a, **kw: None
+            ex._can_queue = lambda batch: (can_queue_iter0, can_queue_iter0)
+            ex._release_unused_connector_reservations = lambda *a, **kw: None
+            ex._prepare_disagg_gen_transmission_complete = lambda *a, **kw: None
+            ex._handle_dynamic_draft_len = lambda *a, **kw: None
+            ex._maybe_record_hang_diagnostic_phase = lambda *a, **kw: None
+            ex.resource_manager = types.SimpleNamespace(prepare_resources=lambda *a, **kw: None)
+            ex._kv_connector_start_batch = lambda batch: (can_queue_iter0, can_queue_iter0)
+            ex._revert_unexecuted_alloc = lambda batch: None
+            ex._finalize_adp_dummy_allocation = lambda *a, **kw: None
+            ex._check_kv_cache_disk_poison = stage_disk_sync
+            ex._sync_kv_cache_disk_poison_tp = stage_disk_sync
+            ex._sync_kv_cache_disk_poison_cp = False
+            ex.dist = _make_dist(rank)
+            ex.kv_cache_transceiver = None
+            ex.kv_connector_manager = None
+            ex.guided_decoder = None
+            ex.drafter = None
+            ex.perf_manager = types.SimpleNamespace(
+                enabled=False,
+                create_timing_events=lambda: (None, None, None),
+                record_perf_events=lambda *a, **kw: contextlib.nullcontext(None),
+                release_forward_timing_events=Mock(),
+                compute_batch_gpu_times=lambda *a, **kw: None,
+            )
+            ex._step_scope = lambda *a, **kw: contextlib.nullcontext(None)
+            ex._prime_dwdp = lambda: None
+            ex._capturable_guided_batch_id = lambda: None
+            ex._maybe_prefetch_next_iter_mm_encoders = lambda *a, **kw: None
+            ex._flush_staged_responses = lambda: None
+            ex._run_postlaunch_admission = lambda: None
+            ex._intake_window = types.SimpleNamespace(set=lambda: None, clear=lambda: None)
+            ex.speculation_gate = None
+
+            def _send_kv(_reqs):
+                sent_kv[rank] += 1
+
+            ex._send_kv_async = _send_kv
+            ex.enable_early_first_token_response = False
+            ex._flush_pending_transfer_responses = lambda **kw: None
+
+            def _update_ctx(_batch):
+                if tls.poison is not None:
+                    raise CorruptedError(f"ctx update while poisoned: {tls.poison}")
+
+            ex._pause_recompute_paused_requests = lambda _batch: None
+            ex._sample_async = lambda batch, out: SampleState(requests=[])
+            ex._handle_guided_decoder_errors = lambda *a, **kw: None
+            ex._handle_errors = lambda *a, **kw: None
+            ex._accumulate_spec_dec_stats = lambda *a, **kw: None
+            ex._update_request_states = lambda *a, **kw: None
+            ex._update_v2_context_resources = _update_ctx
+            ex._commit_kv_cache_stats = lambda *a, **kw: None
+
+            def _proc_prev(_cur):
+                published[rank] += 1
+                traces[rank].append("publish")
+                if empty_active:
+                    ex.active_requests = []
+
+            ex._process_previous_batch = _proc_prev
+            ex._enqueue_responses = lambda *a, **kw: None
+            ex._pending_disk_error = None
+            ex.active_requests = (
+                [] if (empty_active and not with_prev) else [types.SimpleNamespace(py_request_id=1)]
+            )
+            ex.enable_kv_cache_events = False
+            ex._process_close_out_iter_stats = lambda *a, **kw: None
+            ex._flush_iter_stats_synced = lambda: None
+            ex._adp_clear_packed_sync_state = lambda: None
+            ex._update_generation_requests_that_will_complete_next_iteration = lambda *a, **kw: None
+            ex._report_unprocessed_context = lambda *a, **kw: None
+            ex.enable_attention_dp = False
+            ex._kv_connector_terminate_requests = lambda: None
+            ex._take_pending_new_active_requests = lambda stats: stats
+            ex.sampler = types.SimpleNamespace(
+                update_requests=lambda state, rm: traces[rank].append("sample_update")
+            )
+
+            close_calls = [0]
+
+            def _flush_closes():
+                idx = close_calls[0]
+                close_calls[0] += 1
+                traces[rank].append(f"close:{idx}")
+                if rank == 0:
+                    if site3_fail_r0 and idx == 0:
+                        tls.poison = "mid-close disk read error"
+                        raise CorruptedError("mid-close disk read error")
+                    if site4_fail_r0 and idx == 1:
+                        tls.poison = "tail-site4 disk error"
+                        raise CorruptedError("tail-site4 disk error")
+                    if site5_fail_r0 and idx == 2:
+                        tls.poison = "tail-site5 disk error"
+                        raise CorruptedError("tail-site5 disk error")
+
+            ex.kv_cache_manager = types.SimpleNamespace(
+                enable_deferred_close=lambda *a, **kw: None,
+                flush_deferred_closes=_flush_closes,
+            )
+
+            def _fwd(batch, prev_tensors):
+                ex._last_forward_step_completed_gpu_forward = True
+                if post_forward_fail_r0 and rank == 0:
+                    tls.poison = "post-forward disk error"
+                    raise CorruptedError("post-forward disk error")
+                return {"logits": None}
+
+            ex._forward_step = _fwd
+
+            req = types.SimpleNamespace(
+                py_request_id=1,
+                is_dummy=False,
+                py_batch_idx=0,
+                is_last_context_chunk=True,
+                is_disagg_context_init_state=False,
+            )
+            batch = ScheduledRequests()
+            if with_context_req:
+                batch.append_context_request(req)
+            else:
+                batch.append_generation_request(req)
+            ex.previous_batch = (
+                BatchState(
+                    scheduled_requests=batch,
+                    sample_state=SampleState(device=None, requests=[req]),
+                    gpu_forward_events_from_perf_pool=False,
+                )
+                if with_prev
+                else None
+            )
+            ex.has_previous_draft_tokens = False
+
+            sched_calls = [0]
+
+            def _prep(*a, **kw):
+                call = sched_calls[0]
+                sched_calls[0] += 1
+                if call < total_iters:
+                    return batch, None
+                # Final iteration: hit the real pre-forward/shutdown stage sync.
+                if stage_disk_sync:
+                    ex._sync_stage_disk_error_before_forward(None)
+                return None, None
+
+            ex._prepare_and_schedule_batch = _prep
+
+            try:
+                ex._executor_loop_overlap()
+                return None
+            except BaseException as exc:  # noqa: BLE001
+                return exc
+
+        with ThreadPoolExecutor(max_workers=num_ranks) as pool:
+            futs = [pool.submit(_run_rank, r) for r in range(num_ranks)]
+            results = [f.result(timeout=5.0) for f in futs]
+        return results, traces, published, sent_kv
+
+    # 1. Healthy control: flush_deferred_closes keeps its original pre-commit timing,
+    #    and stays enabled on subsequent iterations after an idle tail drain.
+    res, traces, published, _ = _run_two_rank_case(with_prev=True)
+    assert res == [None, None]
+    assert published == [1, 1]
+    for r in (0, 1):
+        assert traces[r][:4] == ["close:0", "sample_update", "vote:[0, 0]", "publish"]
+    res, traces, published, _ = _run_two_rank_case(
+        with_prev=True, can_queue_iter0=False, empty_active=True, total_iters=2
+    )
+    assert res == [None, None]
+    for r in (0, 1):
+        assert sum(1 for ev in traces[r] if ev.startswith("close:")) >= 4
+
+    # 2. Default single-rank path (stage_disk_sync=False): re-raises immediately.
+    res, traces, published, _ = _run_two_rank_case(
+        stage_disk_sync=False, with_prev=True, site3_fail_r0=True
+    )
+    assert isinstance(res[0], CorruptedError)
+    assert published == [0]
+    assert traces[0] == ["close:0"]
+
+    # 3. Steady-state previous_batch (both can_queue=True and drain can_queue=False):
+    #    rank 0 mid-close CorruptedError pairs rank 1's vote; both raise before publishing.
+    for can_queue in (True, False):
+        res, traces, published, sent_kv = _run_two_rank_case(
+            with_prev=True, can_queue_iter0=can_queue, site3_fail_r0=True
+        )
+        assert all(isinstance(exc, CorruptedError) for exc in res)
+        assert published == [0, 0]
+        assert sent_kv == [0, 0]
+        assert traces[0] == ["close:0", "vote:[1, 0]"]
+        assert traces[1] == ["close:0", "sample_update", "vote:[1, 0]"]
+
+    # 4. Post-GPU-forward CorruptedError (aborted_previous_batch=True) + close also fails:
+    #    exactly one paired stage vote; both ranks raise before publishing.
+    res, traces, published, sent_kv = _run_two_rank_case(
+        with_prev=True, post_forward_fail_r0=True, site3_fail_r0=True
+    )
+    assert all(isinstance(exc, CorruptedError) for exc in res)
+    assert published == [0, 0]
+    assert sent_kv == [0, 0]
+    assert traces[0] == ["close:0", "vote:[1, 0]"]
+    assert traces[1] == ["close:0", "sample_update", "vote:[1, 0]"]
+
+    # 5. First batch after idle (previous_batch=None, context request): initial vote passes,
+    #    rank 0 catches mid-close error as pending, skips poisoned V2 ctx update, and both
+    #    ranks meet at the next iteration's _sync_stage_disk_error_before_forward and raise.
+    res, traces, published, _ = _run_two_rank_case(
+        with_prev=False, site3_fail_r0=True, with_context_req=True
+    )
+    assert all(isinstance(exc, CorruptedError) for exc in res)
+    assert published == [0, 0]
+    assert traces[0] == ["vote:[0, 0]", "close:0", "vote:[1, 0]"]
+    assert traces[1] == ["vote:[0, 0]", "close:0", "vote:[1, 0]"]
+
+    # 6. Tail idle flushes (Site 4 and Site 5 when active_requests becomes empty):
+    #    carried as pending and synchronized on the next stage vote.
+    for site4, site5 in ((True, False), (False, True)):
+        res, traces, published, _ = _run_two_rank_case(
+            with_prev=True,
+            can_queue_iter0=False,
+            empty_active=True,
+            site4_fail_r0=site4,
+            site5_fail_r0=site5,
+        )
+        assert all(isinstance(exc, CorruptedError) for exc in res)
+        assert published == [1, 1]
+        assert traces[0][-1] == "vote:[1, 0]"
+        assert traces[1][-1] == "vote:[1, 0]"
 
 
 # Memory profiling gathers every response; serving does not.

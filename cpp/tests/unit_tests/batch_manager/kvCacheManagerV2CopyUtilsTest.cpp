@@ -81,6 +81,27 @@ TEST(DiskIoPoolStartupDeathTest, WriterLimitFromEnvironment)
     EXPECT_EXIT(check("3x", 0), ::testing::ExitedWithCode(0), "");
 }
 
+template <typename Fn>
+class UnconditionalGuard
+{
+public:
+    explicit UnconditionalGuard(Fn fn) noexcept
+        : mFn(std::move(fn))
+    {
+    }
+
+    ~UnconditionalGuard() noexcept
+    {
+        mFn();
+    }
+
+    UnconditionalGuard(UnconditionalGuard const&) = delete;
+    UnconditionalGuard& operator=(UnconditionalGuard const&) = delete;
+
+private:
+    Fn mFn;
+};
+
 int openTempFd(size_t bytes)
 {
     char name[] = "/tmp/kvcm2_copy_utils_owned_XXXXXX";
@@ -379,8 +400,8 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, DiskToDiskEofFailurePoisonsAndRejectsReads
 
     waitForDiskIo();
     setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes));
-    auto const resetWriteBehind = FuncGuard(
-        []()
+    auto const resetWriteBehind = UnconditionalGuard(
+        []() noexcept
         {
             setDiskWriteBehindForTesting(0);
             static_cast<void>(takePoison());
@@ -391,8 +412,8 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, DiskToDiskEofFailurePoisonsAndRejectsReads
     auto hSrc = registerDiskWriteBehindOwnedFile(openTempFd(0), instZero);
     auto hDstPos = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), instPos);
     auto hDstZero = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), instZero);
-    auto const cleanupHandles = FuncGuard(
-        [&]()
+    auto const cleanupHandles = UnconditionalGuard(
+        [&]() noexcept
         {
             static_cast<void>(cuStreamSynchronize(mStream));
             for (auto* hp : {&hSrc, &hDstPos, &hDstZero})
