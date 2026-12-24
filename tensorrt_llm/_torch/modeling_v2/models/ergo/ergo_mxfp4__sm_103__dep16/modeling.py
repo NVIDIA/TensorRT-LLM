@@ -159,6 +159,8 @@ class DecodeTarget(StagedDecodeTarget):
         first = core.rank // 2 * 2
         if (
             native_ops is None
+            # The graph consumes the last side-stream projection after the streams join.
+            or torch.cuda.memory.get_allocator_backend() != "native"
             or core._shared_group != [first, first + 1]
             or core.dims.expert_offset != core.rank * 16
             or core.dims.replica_offset is not None
@@ -215,6 +217,10 @@ class DecodeTarget(StagedDecodeTarget):
         )
         main = torch.cuda.current_stream(x.device)
         rank, rows = plan.ep_rank % 2, x.size(0)
+        # Protect both allocations during eager warmup. The captured graph owns its buffers.
+        record = not (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing())
+        if record:
+            x.record_stream(side)
         side.wait_stream(main)
         with torch.cuda.stream(side):
             gathered = ergo_pair_exchange(
@@ -261,6 +267,8 @@ class DecodeTarget(StagedDecodeTarget):
             exchange=plan,
         )
         main.wait_stream(side)
+        if record:
+            partial.record_stream(main)
         shared = ergo_pair_exchange(
             partial, rank, plan.shared_channel(1), plan.shared_slot_bytes, scatter=True
         )

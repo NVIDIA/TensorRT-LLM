@@ -338,9 +338,10 @@ single cooperative kernel for routed experts. It reads MXFP4 weights and
 MXFP8 activations. Pairs of ranks exchange BF16 rows for the shared expert.
 The residual join sums the two BF16 contributions in FP32.
 
-This path requires the SM103a native library, 152 SMs per GPU and 76 resident
-two-block clusters. All ranks check support before they reserve the
-workspace. It uses about 320 MiB per GPU before multicast alignment.
+This path requires the SM103a native library and the native PyTorch allocator.
+Each GPU must have 152 SMs and support 76 resident two-block clusters.
+All ranks check support before they reserve the workspace. It uses about
+320 MiB per GPU before multicast alignment.
 With 512 MiB alignment the allocation and pointer tables use about 514 MiB.
 The exchange for other graph sizes remains available. A rank group that
 cannot use the cooperative kernel keeps the standard exchange.
