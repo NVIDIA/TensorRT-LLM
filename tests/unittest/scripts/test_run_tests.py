@@ -17,6 +17,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -50,13 +51,22 @@ def _import_runner_modules():
             importlib.import_module("ci_test_runner.render"),
             importlib.import_module("ci_test_runner.results"),
             importlib.import_module("ci_test_runner.durations"),
+            importlib.import_module("generate_duration"),
         )
     finally:
         sys.path[:] = orig_sys_path
 
 
 _orig_sys_path = list(sys.path)
-run_tests, commands, execution, render, results, durations = _import_runner_modules()
+(
+    run_tests,
+    commands,
+    execution,
+    render,
+    results,
+    durations,
+    generate_duration,
+) = _import_runner_modules()
 _sys_path_after_import = list(sys.path)
 RunOutcome = execution.RunOutcome
 
@@ -1536,6 +1546,102 @@ class StageDurationsTest(unittest.TestCase):
                     str(working_dir), "DGX_B200-PyTorch-1", None, str(_tmp_dir(self)), test_list
                 )
                 self.assertEqual((path, recorded), (None, 0))
+
+
+class ClusterDurationFilenamesTest(unittest.TestCase):
+    _NEUTRAL_FILENAME_RE = re.compile(r"^\.[0-9a-f]{16}$")
+    _GROOVY_CMD_RE = re.compile(
+        r'def clusterFileName = sh\(\s*script:\s*"([^"]+)",\s*returnStdout:\s*true\s*\)\.trim\(\)'
+    )
+
+    def test_cluster_duration_filename_is_neutral_deterministic_and_idempotent(self) -> None:
+        raw_name = "alpha-region-1"
+        sanitized_name = "alpha_region_1"
+        other_name = "beta-region-2"
+
+        fn_raw = durations.cluster_duration_filename(raw_name)
+        fn_sanitized = durations.cluster_duration_filename(sanitized_name)
+        fn_other = durations.cluster_duration_filename(other_name)
+
+        self.assertRegex(fn_raw, self._NEUTRAL_FILENAME_RE)
+        self.assertEqual(fn_raw, ".69d971541ccd7b30")
+        self.assertEqual(fn_raw, fn_sanitized)
+        self.assertNotEqual(fn_raw, fn_other)
+        self.assertNotIn("alpha", fn_raw)
+        self.assertNotIn("region", fn_raw)
+
+    def test_generate_duration_main_writes_neutral_cluster_filename(self) -> None:
+        repo_root = _tmp_dir(self)
+        durations_dir = repo_root / generate_duration.TEST_DURATIONS_DIR
+        durations_dir.mkdir(parents=True)
+        sample_durations = {
+            f"accuracy/test_sample.py::test_case_{i}": float(i + 1)
+            for i in range(generate_duration.MIN_CLUSTER_TESTS)
+        }
+        with (
+            mock.patch.object(generate_duration, "_REPO_ROOT", str(repo_root)),
+            mock.patch.object(
+                generate_duration,
+                "query_opensearch_durations",
+                return_value=sample_durations,
+            ),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["generate_duration.py", "--cluster", "alpha-west", "--no-filter"],
+            ),
+        ):
+            generate_duration.main()
+
+        written = sorted(p for p in durations_dir.iterdir() if p.is_file())
+        self.assertEqual(len(written), 1)
+        self.assertRegex(written[0].name, self._NEUTRAL_FILENAME_RE)
+        self.assertEqual(written[0].name, ".f361c7aa12a1f28c")
+        self.assertNotIn("alpha", written[0].name)
+        self.assertNotIn("west", written[0].name)
+        self.assertEqual(json.loads(written[0].read_text(encoding="utf-8")), sample_durations)
+
+    def test_update_test_durations_groovy_uses_shared_durations_cli(self) -> None:
+        groovy_path = REPO_ROOT / "jenkins" / "UpdateTestDurations.groovy"
+        groovy_src = groovy_path.read_text(encoding="utf-8")
+        match = self._GROOVY_CMD_RE.search(groovy_src)
+        self.assertIsNotNone(
+            match, "UpdateTestDurations.groovy must compute clusterFileName via sh"
+        )
+        self.assertIn(
+            'def clusterDurationPath = "${TEST_DURATIONS_DIR}/${clusterFileName}"',
+            groovy_src,
+        )
+        cmd_tokens = shlex.split(match.group(1))
+        for sample, expected in (
+            ("alpha-west", ".f361c7aa12a1f28c"),
+            ("alpha_west", ".f361c7aa12a1f28c"),
+            ("cluster01", ".055c9a05fb996225"),
+        ):
+            with self.subTest(sample=sample):
+                cluster_key = re.sub(r"[^a-zA-Z0-9]", "_", sample)
+                cmd = [
+                    tok.replace("${SCM_ROOT}", str(REPO_ROOT)).replace("${clusterKey}", cluster_key)
+                    for tok in cmd_tokens
+                ]
+                out = subprocess.check_output(
+                    cmd,
+                    text=True,
+                    timeout=30,
+                ).strip()
+                self.assertRegex(out, self._NEUTRAL_FILENAME_RE)
+                self.assertEqual(out, expected)
+
+    def test_checked_in_test_durations_dir_uses_neutral_filenames(self) -> None:
+        durations_dir = REPO_ROOT / generate_duration.TEST_DURATIONS_DIR
+        files = sorted(p for p in durations_dir.iterdir() if p.is_file())
+        self.assertGreater(len(files), 1)
+        for path in files:
+            if path.name != ".general":
+                self.assertRegex(path.name, self._NEUTRAL_FILENAME_RE)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIsInstance(data, dict)
+            self.assertGreater(len(data), 0)
 
 
 class CountXmlResultsTest(unittest.TestCase):
