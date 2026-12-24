@@ -1278,8 +1278,17 @@ def test_shared_workspaces_reused_across_layers_refit_and_released(
 
         ws_ref = weakref.ref(layer_one.b12x_wrapper._static_workspace)
         out_ref = weakref.ref(layer_one.b12x_wrapper._moe_output)
+        first_wrapper_id = id(layer_one.b12x_wrapper)
+        # Drop recorder strong references before sole-owner refit so only
+        # ``layer_one.b12x_wrapper`` keeps the pooled buffers alive.
+        records["calls"].clear()
+        records["static_allocs"].clear()
+        records["dynamic_allocs"].clear()
+        records["output_allocs"].clear()
         del layer_two
         gc.collect()
+        assert ws_ref() is not None
+        assert out_ref() is not None
 
         # Same-layer refit reuses the live pooled workspace and output buffer.
         with (
@@ -1292,8 +1301,11 @@ def test_shared_workspaces_reused_across_layers_refit_and_released(
             layer_one.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)
             layer_one.post_load_weights()
 
-        assert len(records["static_allocs"]) == 1
-        assert len(records["output_allocs"]) == 1
+        assert id(layer_one.b12x_wrapper) != first_wrapper_id
+        assert len(records["static_allocs"]) == 0
+        assert len(records["output_allocs"]) == 0
+        assert records["calls"][-1]["shared_static_workspace"] is ws_ref()
+        assert records["calls"][-1]["shared_output"] is out_ref()
         assert layer_one.b12x_wrapper._static_workspace is ws_ref()
         assert layer_one.b12x_wrapper._moe_output is out_ref()
 
@@ -1309,6 +1321,44 @@ def test_shared_workspaces_reused_across_layers_refit_and_released(
         assert len(_SHARED_B12X_STATIC_WORKSPACE) == 0
         assert len(_SHARED_B12X_DYNAMIC_WORKSPACE) == 0
         assert len(_SHARED_MOE_OUTPUT_BUF) == 0
+    finally:
+        _clear_b12x_shared_pools()
+
+
+def test_shared_workspace_key_separates_different_intermediate_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Layers with different intermediate sizes allocate distinct workspaces
+    while still sharing output buffers of the same ``(max_num_tokens, hidden_size)``."""
+    records = _install_fake_flashinfer_with_workspaces(monkeypatch)
+    _clear_b12x_shared_pools()
+    try:
+        layer_small = _build_b12x_leaf(
+            leaf_cls=FlashinferCutedslNvfp4Impl,
+            quant_algo=QuantAlgo.NVFP4,
+            max_num_tokens=32,
+            use_cuda_graph=True,
+            hidden_size=128,
+            intermediate_size=256,
+        )
+        layer_large = _build_b12x_leaf(
+            leaf_cls=FlashinferCutedslNvfp4Impl,
+            quant_algo=QuantAlgo.NVFP4,
+            max_num_tokens=32,
+            use_cuda_graph=True,
+            hidden_size=128,
+            intermediate_size=512,
+        )
+
+        assert (
+            layer_small.b12x_wrapper._static_workspace
+            is not layer_large.b12x_wrapper._static_workspace
+        )
+        assert len(records["static_allocs"]) == 2
+        assert len(_SHARED_B12X_STATIC_WORKSPACE) == 2
+        assert layer_small.b12x_wrapper._moe_output is layer_large.b12x_wrapper._moe_output
+        assert len(records["output_allocs"]) == 1
+        assert len(_SHARED_MOE_OUTPUT_BUF) == 1
     finally:
         _clear_b12x_shared_pools()
 
