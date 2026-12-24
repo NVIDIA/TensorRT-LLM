@@ -442,6 +442,11 @@ For a cutoff at batch size four with three draft tokens, replace the example's s
 
 Other drafting configurations differ:
 
+* On the built-in GDN models, linear MTP schedules require the V2 KV cache manager for replay.
+  GDN MTP replay, Triton cached replay, and fused verification support scheduled widths.
+  FlashInfer ring replay requires a fixed draft length, including when using an acceptance-rate cutoff.
+  With `TRTLLM_USE_GDN_FLASHINFER_REPLAY=1`, an incompatible request falls back to Triton.
+  The `force` setting reports an error. Modeling V2 targets apply their own routing restrictions.
 * Deprecated NGram honors `max_concurrency`, but its drafter interprets schedule keys as lower bounds instead of the upper bounds described above. Do not use `draft_len_schedule` with NGram.
 * Deprecated user-provided drafting returns the supplied drafter unchanged. Fields on `UserProvidedDecodingConfig` are not forwarded to it; configure a custom `Drafter` directly and account for its schedule semantics.
 * DSpark does not implement these batch-size controls. Do not rely on either field to adjust or disable DSpark drafting.
@@ -529,6 +534,22 @@ The field name `speculative_model_dir` can also be used as an alias for `specula
       speculative_model_dir: /path/to/draft/model
 ```
 
+### Penalties, logit bias and bad words
+
+One-model speculative decoding covers MTP, EAGLE 3, PARD, DFlash, DSpark, Draft/Target and standalone SA. In these modes admission rejects a request that applies an occurrence penalty, an embedding bias or bad words unless the speculative config sets `enable_penalty: true`. An occurrence penalty applies when `repetition_penalty` is not 1.0, or `presence_penalty` or `frequency_penalty` is not 0.0. The bias is `embedding_bias` in the LLM API. In `/v1/completions` and `/v1/chat/completions` it is `logit_bias`, with each value within [-100, 100]. Bad words are `bad` and `bad_token_ids`. `/v1/responses` ignores `logit_bias` and the occurrence penalties.
+
+Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed acceptance for thinking and standalone SA reject these requests also when the flag is on. A request can bias at most 1024 tokens and carry at most 256 bad words of at most 16 tokens each.
+
+The flag is a prototype and applies to the whole deployment. It allocates the per-slot occurrence workspace up front, so a request cannot turn it on. It also slows requests that use none of these options. Each decode step edits a float32 copy of the target logits. The flag also turns off the `temperature_only` CUDA graphs and vocabulary-sharded target sampling. A configuration whose `cuda_graph_config.sampling_variants` lists `temperature_only` is rejected when the flag is on. Remove `temperature_only` from that list before you enable the flag. If it is the only entry, omit `sampling_variants` or list another variant, because the list cannot be empty. Keep the flag off unless clients send these options. See [Sampling](sampling.md) for how each option affects acceptance.
+
+```yaml
+# MTP with penalties, logit_bias and bad words
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  enable_penalty: true
+```
+
 ### CUDA graph sampling variants
 
 One-engine speculative decoding captures its decode CUDA graphs once per sampling variant: `greedy` for
@@ -588,6 +609,18 @@ the native operator is unavailable or declines the call. The engine requires
 a build that supports its GPU. CUDA Graph replay keeps the path selected at
 capture time.
 
+On SM103, the following paths run automatically for eligible draft steps.
+
+- For single-token queries with 64 heads and 128-token pages, K64 attention runs
+  above half the available SM count in requests per rank. If compilation fails,
+  that grid size and PDL mode use ordinary attention for the rest of the process.
+- Strict acceptance and generation preparation use multiple CTAs from 64
+  requests for draft lengths 1 and 3.
+- The BF16 add-base argmax head uses a wider tile from 256 rows.
+- With attention DP, eligible local MoE post updates fold into the next stage
+  at 64–1,023 rows or into the final head at 64–1,536 rows. Only a split
+  stage entry can consume unreduced local expert rows.
+
 ### DSpark stage-0 token table
 
 Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
@@ -603,6 +636,17 @@ bytes per GPU. For DeepSeek-V4.1 this is about 1.26 GiB at TP8, 2.37 GiB at TP4,
 and 4.59 GiB at TP2. The allocation reduces memory available for the KV cache.
 Look for the `stage-0 token table` log line to confirm that validation accepted
 the table.
+
+On SM103, the drafter automatically selects a fused kernel for a validated
+table with hidden size 5120 and four residual streams. It builds the block
+embeddings, RoPE phases and stage-0 attention inputs in one launch.
+It preserves the BF16 table values and validated FP32 RoPE arithmetic.
+Unsupported inputs and `FAST_MATH` builds use separate preparation and gather
+kernels when the table is available.
+
+On SM103, the embedded DSpark draft head automatically omits the final
+residual write at the fused TP MoE boundary. The head consumes only the
+normalized output, which keeps the existing BF16 rounding order.
 
 The first RL weight refit disables the enabled table and retires the
 one-generation speculative CUDA graphs that might read it. Those captures
@@ -621,6 +665,48 @@ in the same order as the standard preparation path.
 
 Other architectures and shapes, vocabulary-sharded heads, attention-DP
 group-split heads, and builds that enable `FAST_MATH` use their existing paths.
+
+### Experimental multi-step DSpark CUDA graph
+
+Set `TRTLLM_DSPARK_MULTISTEP_GRAPH=1` to request eight-step decode on SM103
+with DeepSeek-V4.1 Modeling V2. The default is off. The switch accepts
+`1/true/on/yes` and `0/false/off/no` in any case. Empty values disable it.
+Other values raise a configuration error. Set the same value on every rank
+through `env_overrides` or the launcher. Before warmup, pure TP ranks check
+their settings once. If they disagree, all ranks use single-step decode.
+
+The overlap scheduler publishes the first token before grouping steps.
+Each group runs one ordinary step and exactly seven follow-ups in one
+additional CUDA graph launch. Each follow-up uses the previous step's
+accepted tokens and drafts. The sampler stages the final tokens and combined
+offset for the next forward. The executor commits the saved results in order
+and reclaims unused KV capacity.
+
+Use the following settings for multi-step decode.
+
+- Use an embedded DSpark draft with the target's KV manager,
+  `kv_cache_config.use_kv_cache_manager_v2=True`, `max_batch_size=1` and
+  overlap scheduling. Use pure TP without attention DP, PP or CP.
+- Enable a batch-one decode graph without LoRA, M-RoPE, host callbacks
+  or external input copies. Disable disaggregated serving, KV connectors,
+  KV cache events, guided decoding, acceptance-rate gating, step folding
+  and confidence scheduling.
+- Disable `enable_iter_perf_stats` and `return_perf_metrics`. These metrics
+  require individual forward and sampling boundaries.
+- Use a non-streaming greedy request that ignores EOS and has no stop
+  sequences. Do not request log probabilities, generation logits or additional
+  outputs. Use the full draft length.
+
+The scheduler assigns sequence slots. Only slot zero supports multi-step
+decode. Other slots fall back to single-step decode. With overlap scheduling
+and `max_batch_size=1`, two slots typically alternate, so about half of
+otherwise eligible requests can use the graph.
+
+All TP ranks must agree on the KV reservation and parent graph. The executor
+uses single-step decode if the request lacks token or KV capacity.
+It also falls back if the group can cross `short_long_seq_len_threshold`
+after accounting for speculative KV headroom. Look for
+`Multi-step CUDA graph launched` to confirm activation.
 
 ### Packed FP4 MLA wave planning
 

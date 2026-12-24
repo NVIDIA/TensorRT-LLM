@@ -486,12 +486,17 @@ def test_vanilla_generation_forward_respects_rope_and_cache_ownership(
         skip_mla_rope_generation=skip_rope,
         sparse_backend_args=DSABackendForwardArgs(topk_indices=topk),
     )
+    params = forward_args.sparse_runtime_params
+    params.sparse_attn_offsets = torch.tensor([0, 1], dtype=torch.int32)
+    global_topk = torch.tensor([[64]], dtype=torch.int32)
     expected = torch.empty(1, 1)
 
     with (
         patch.object(attention, "_apply_mla_rope") as apply_rope,
         patch.object(attention, "_select_local_topk", return_value=topk) as select_local_topk,
-        patch.object(attention, "_local_topk_to_global", return_value=topk) as local_topk_to_global,
+        patch.object(
+            attention, "_local_topk_to_global", return_value=global_topk
+        ) as local_topk_to_global,
         patch.object(attention, "_forward_sparse", return_value=expected) as forward_sparse,
     ):
         actual = attention.forward(
@@ -503,6 +508,10 @@ def test_vanilla_generation_forward_respects_rope_and_cache_ownership(
         )
 
     assert actual is expected
+    assert forward_args.sparse_runtime_params is params
+    torch.testing.assert_close(params.sparse_attn_indices, global_topk)
+    assert params.sparse_attn_offsets is None
+    assert forward_sparse.call_args.args[3] is topk
     assert apply_rope.call_count == expected_rope_calls
     if expected_rope_calls:
         # The single generation token follows three cached tokens.
@@ -540,9 +549,13 @@ def test_vanilla_fp4_cache_write_preserves_packed_scale_bytes():
 
 
 def test_vanilla_local_topk_uses_trtllm_pool_coordinates():
+    attention = DSAVanillaAttention.__new__(DSAVanillaAttention)
+    attention.layer_idx = 1
     metadata = SimpleNamespace(
+        multi_item_part_lens=None,
         kv_cache_manager=SimpleNamespace(
-            get_primary_pool_page_index_params=lambda layer_idx: (2, layer_idx)
+            layer_offsets={1: 1},
+            get_primary_pool_page_index_params=lambda layer_idx: (2, layer_idx),
         ),
         _ensure_pool_view_cached=Mock(),
         _cached_tokens_per_block=64,
@@ -553,15 +566,22 @@ def test_vanilla_local_topk_uses_trtllm_pool_coordinates():
     )
     local_topk = torch.tensor([[0, 65, -1], [63, 64, 130]], dtype=torch.int32)
 
-    actual = DSAVanillaAttention._local_topk_to_global(
-        local_topk,
-        metadata,
-        layer_idx=1,
-        is_generation=False,
+    args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        latent_cache=torch.empty(2, 1),
+        skip_mla_rope_generation=True,
+        sparse_backend_args=DSABackendForwardArgs(topk_indices=local_topk),
     )
+    params = args.sparse_runtime_params
+    params.sparse_attn_offsets = torch.tensor([0, 3, 6], dtype=torch.int32)
+    with patch.object(attention, "_forward_sparse") as forward_sparse:
+        attention.forward(torch.empty(2, 1), None, None, metadata, forward_args=args)
 
     expected = torch.tensor([[448, 961, -1], [767, 1216, -1]], dtype=torch.int32)
-    torch.testing.assert_close(actual, expected)
+    assert forward_sparse.call_args.args[3] is local_topk
+    assert args.sparse_runtime_params is params
+    torch.testing.assert_close(params.sparse_attn_indices, expected)
+    assert params.sparse_attn_offsets is None
     metadata._ensure_pool_view_cached.assert_called_once_with(local_layer_idx=1)
 
 
@@ -965,6 +985,7 @@ def test_metadata_cache_geometry_comes_from_sparse_metadata_params(use_self_samp
     metadata.sparse_metadata_params = sparse_metadata_params
     metadata.kv_cache_manager = SimpleNamespace(
         tokens_per_block=256,
+        max_seq_len=1048576,
         compressed_block_sizes={},
         get_cache_indices=Mock(),
     )
@@ -993,9 +1014,11 @@ def test_metadata_cache_geometry_comes_from_sparse_metadata_params(use_self_samp
     assert metadata.compress_ratios == [1, 4, 128]
     assert metadata._indexer_compress_ratio == 4
     assert metadata._tokens_per_block == 64
+    assert metadata.get_indexer_max_seq_len() == 262144
     # The metadata mirror of the two-level dispatch drives prior allocation.
     assert metadata.use_self_sampling_topk == use_self_sampling
     assert metadata.needs_gvr_prior == (not use_self_sampling)
+    assert metadata.gvr_workspace is None
 
 
 @pytest.mark.cpu_only
@@ -1245,6 +1268,7 @@ def test_metadata_warmup_selfsampling_prefill_leg(
         _indexer_compress_ratio=4,
         kv_cache_manager=SimpleNamespace(),
         get_indexer_max_seq_len=Mock(return_value=msl_c),
+        gvr_workspace=None,
         sparse_metadata_params=SimpleNamespace(use_cute_dsl_paged_mqa_logits=True),
         use_cute_dsl_paged_mqa_logits=True,
         num_sms=148,

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for scripts/check_mpi_pool_usage.py."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+pytestmark = pytest.mark.cpu_only
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "check_mpi_pool_usage.py"
+
+
+@pytest.fixture(scope="module")
+def mod() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("check_mpi_pool_usage", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "source, expected_lines",
+    [
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor\nexecutor = MPIPoolExecutor(2)\n",
+            [2],
+            id="direct_call",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\nexecutor = Pool(2)\n",
+            [2],
+            id="aliased_futures_import",
+        ),
+        pytest.param(
+            "from mpi4py.futures.pool import MPIPoolExecutor as Pool\nexecutor = Pool(2)\n",
+            [2],
+            id="aliased_pool_import",
+        ),
+        pytest.param(
+            "import mpi4py.futures as futures\nexecutor = futures.MPIPoolExecutor(2)\n",
+            [2],
+            id="attribute_call",
+        ),
+        pytest.param(
+            "import mpi4py.futures\nexecutor = mpi4py.futures.MPIPoolExecutor(2)\n",
+            [2],
+            id="qualified_module_call",
+        ),
+        pytest.param(
+            "from mpi4py import futures\nexecutor = futures.pool.MPIPoolExecutor(2)\n",
+            [2],
+            id="from_mpi4py_futures_pool_call",
+        ),
+    ],
+)
+def test_check_file_rejects_direct_mpi_pool_executor_calls(
+    mod: ModuleType,
+    tmp_path: Path,
+    source: str,
+    expected_lines: list[int],
+) -> None:
+    target = tmp_path / "test_sample.py"
+    target.write_text(source, encoding="utf-8")
+
+    violations = mod._check_file(target)
+
+    assert [lineno for lineno, _ in violations] == expected_lines
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor\n"
+            "from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor\n"
+            "def make_pool() -> MPIPoolExecutor:\n"
+            "    return create_mpi_pool_executor(2)\n",
+            id="annotation_and_factory",
+        ),
+        pytest.param(
+            "class FakeModule:\n"
+            "    @staticmethod\n"
+            "    def MPIPoolExecutor(n: int) -> int:\n"
+            "        return n\n"
+            "FakeModule.MPIPoolExecutor(2)\n",
+            id="non_mpi4py_attribute_allowed",
+        ),
+        pytest.param(
+            'DOC = "MPIPoolExecutor(2)"\n# MPIPoolExecutor(2)\n',
+            id="string_and_comment_only",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor\ndef broken(:\n    MPIPoolExecutor(2)\n",
+            id="syntax_error_skipped",
+        ),
+    ],
+)
+def test_check_file_allows_non_calls_and_skips_syntax_errors(
+    mod: ModuleType,
+    tmp_path: Path,
+    source: str,
+) -> None:
+    target = tmp_path / "test_sample.py"
+    target.write_text(source, encoding="utf-8")
+
+    assert mod._check_file(target) == []
+
+
+def test_main_exit_codes(
+    mod: ModuleType,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    clean = tmp_path / "test_clean.py"
+    clean.write_text("x = 1\n", encoding="utf-8")
+    bad = tmp_path / "test_bad.py"
+    bad.write_text("from mpi4py.futures import MPIPoolExecutor\nMPIPoolExecutor(2)\n", "utf-8")
+
+    assert mod.main(["check_mpi_pool_usage.py"]) == 0
+    assert mod.main(["check_mpi_pool_usage.py", str(clean)]) == 0
+    assert mod.main(["check_mpi_pool_usage.py", str(clean), str(bad)]) == 1
+    assert f"{bad}:2:" in capfd.readouterr().out

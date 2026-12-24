@@ -15,6 +15,11 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
 from tensorrt_llm.math_utils import ceil_div
 
 try:
@@ -470,6 +475,7 @@ def dspark_strict_accept(
     rng_pool: Optional[torch.Tensor] = None,
     rng_counter: Optional[torch.Tensor] = None,
     rng: tuple = (0, 0, 0),
+    warmup_force: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Strict acceptance of ``G`` generation requests with a uniform verify window
     (``SpecWorkerBase._sample_and_accept_draft_tokens_base``).
@@ -480,6 +486,7 @@ def dspark_strict_accept(
     ``force_base`` / ``force_frac`` / ``rng_*`` mirror ``_apply_force_accepted_tokens`` (same pool,
     counter and hash, so the same draws; ``rng_counter`` already advanced for this call when
     ``force_frac > 0``, ``rng`` = ``(counter_stride, slot_stride, pool_mask)``).
+    With ``warmup_force``, compile the forced specialization but return natural counts.
     Returns ``(accepted [G, K + 1] int32, num_accepted [G] int32)``.
     """
     num_gens, draft_len = draft.shape
@@ -489,16 +496,11 @@ def dspark_strict_accept(
     if target.dim() == 2:
         target = dspark_argmax_partials(target)
     chunks = target.shape[1] if target.dim() == 2 else 0
-    compiled = _compile_strict_accept(
-        draft_len,
-        chunks,
-        force,
-        force_base or 0,
-        rng,
-        real_draft_rows is not None,
-        target.dtype,
-        draft.dtype,
-    )
+    signature = (rng, real_draft_rows is not None, target.dtype, draft.dtype)
+    compiled = _compile_strict_accept(draft_len, chunks, force, force_base or 0, *signature)
+    if warmup_force:
+        force = 0
+        compiled = _compile_strict_accept(draft_len, chunks, 0, 0, *signature)
     compiled(
         target,
         draft,
@@ -774,6 +776,8 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
     prepares request ``g`` from its count and bonus token in shared memory."""
 
     threads = 1024
+    requests_per_cta = 0
+    use_pdl = False
 
     def __init__(self, strict: DSparkStrictAcceptKernel, window: int, position_cap: Optional[int]):
         super().__init__(strict.draft_len, window, position_cap)
@@ -807,6 +811,9 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
         scratch: Int32,
         stream: cuda.CUstream,
     ):
+        grid_x = Int32(1)
+        if cutlass.const_expr(self.requests_per_cta > 0):
+            grid_x = (num_accepted.shape[0] + self.requests_per_cta - 1) // self.requests_per_cta
         self.kernel(
             target,
             draft,
@@ -831,7 +838,9 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
             gen_start,
             last_row,
             scratch,
-        ).launch(grid=[1, 1, 1], block=[self.threads, 1, 1], stream=stream)
+        ).launch(
+            grid=[grid_x, 1, 1], block=[self.threads, 1, 1], stream=stream, use_pdl=self.use_pdl
+        )
 
     @cute.kernel
     def kernel(
@@ -932,8 +941,108 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
             valid_out[tid] = valid
 
 
+class DSparkAcceptPrepareMultiCTAKernel(DSparkAcceptPrepareKernel):
+    """Use one warp per request. Only CTA zero resets the shared padding slot."""
+
+    def __init__(
+        self, strict: DSparkStrictAcceptKernel, window: int, position_cap: int | None, use_pdl: bool
+    ) -> None:
+        super().__init__(strict, window, position_cap)
+        self.use_pdl = use_pdl
+
+    requests_per_cta = 8
+    threads = requests_per_cta * 32
+
+    @cute.kernel
+    def kernel(
+        self,
+        target: cute.Tensor,
+        draft: cute.Tensor,
+        real_rows: Optional[cute.Tensor],
+        pool: Optional[cute.Tensor],
+        counter: Optional[cute.Tensor],
+        frac: Float32,
+        accepted: cute.Tensor,
+        num_accepted: cute.Tensor,
+        positions: cute.Tensor,
+        slots: cute.Tensor,
+        ctx_len: cute.Tensor,
+        valid_len: cute.Tensor,
+        initialized: cute.Tensor,
+        bonus: cute.Tensor,
+        main_rows: cute.Tensor,
+        start_pos: cute.Tensor,
+        valid_out: cute.Tensor,
+        interim_rows: cute.Tensor,
+        interim_pos: cute.Tensor,
+        interim_valid: cute.Tensor,
+        gen_start: Int32,
+        last_row: Int32,
+        scratch: Int32,
+    ) -> None:
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        warp = tid // cute.arch.WARP_SIZE
+        lane = tid % cute.arch.WARP_SIZE
+        gens = num_accepted.shape[0]
+        width = accepted.shape[1]
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_wait()
+        if (bid == 0) & (tid == 0):
+            ctx_len[scratch] = Int64(0)
+            valid_len[scratch] = Int64(0)
+            initialized[scratch] = Uint8(0)
+        req = bid * self.requests_per_cta + warp
+        if req < gens:
+            request_count, lane_token = self.strict.accept(
+                req, lane, target, draft, accepted, num_accepted, real_rows, pool, counter, frac
+            )
+            bonus_token = cute.arch.shuffle_sync(lane_token, request_count - 1)
+            if lane == 0:
+                slot = Int32(slots[req])
+                base = gen_start + req * width
+                old = Int64(positions[base])
+                valid = Int64(0)
+                if slot != scratch:
+                    if initialized[slot] != Uint8(0):
+                        old = ctx_len[slot]
+                    valid = valid_len[slot]
+                bonus[req] = Int64(bonus_token)
+                main_rows[req] = Int64(base + request_count - 1)
+                start = old + Int64(request_count)
+                if cutlass.const_expr(self.position_cap is not None):
+                    if old > Int64(self.position_cap):
+                        old = Int64(self.position_cap)
+                    if start > Int64(self.position_cap):
+                        start = Int64(self.position_cap)
+                start_pos[req] = start
+                valid = valid + Int64(request_count)
+                if valid > Int64(self.window):
+                    valid = Int64(self.window)
+                for j in cutlass.range_constexpr(self.draft_len):
+                    row = base + j
+                    if row > last_row:
+                        row = last_row
+                    interim_rows[req, j] = Int64(row)
+                    interim_pos[req, j] = old + Int64(1 + j)
+                    flag = Uint8(0)
+                    if j < request_count - 1:
+                        flag = Uint8(1)
+                    interim_valid[req, j] = flag
+                if slot != scratch:
+                    ctx_len[slot] = start
+                    valid_len[slot] = valid
+                    initialized[slot] = Uint8(1)
+                valid_out[req] = valid
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_launch_dependents()
+
+
 DSparkAcceptPrepareKernel.kernel.set_name_prefix(
     DSparkAcceptPrepareKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+DSparkAcceptPrepareMultiCTAKernel.kernel.set_name_prefix(
+    DSparkAcceptPrepareMultiCTAKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
 
 
@@ -950,6 +1059,8 @@ def _compile_accept_prepare(
     window: int,
     position_cap: Optional[int],
     positions_dtype: torch.dtype,
+    multi_cta: bool = False,
+    use_pdl: bool = False,
 ):
     gens = cute.sym_int()
     num_slots = cute.sym_int()
@@ -959,8 +1070,13 @@ def _compile_accept_prepare(
         else _compact(_INDEX_DTYPES[target_dtype], (cute.sym_int(),))
     )
     strict = DSparkStrictAcceptKernel(draft_len, chunks, force, force_base, *rng)
+    kernel = (
+        DSparkAcceptPrepareMultiCTAKernel(strict, window, position_cap, use_pdl)
+        if multi_cta
+        else DSparkAcceptPrepareKernel(strict, window, position_cap)
+    )
     return cute.compile(
-        DSparkAcceptPrepareKernel(strict, window, position_cap),
+        kernel,
         target,
         _compact(_INDEX_DTYPES[draft_dtype], (gens, draft_len)),
         _compact(Uint8, (gens,)) if has_real_rows else None,
@@ -1009,15 +1125,28 @@ def dspark_accept_prepare(
     rng_pool: Optional[torch.Tensor] = None,
     rng_counter: Optional[torch.Tensor] = None,
     rng: tuple = (0, 0, 0),
+    warmup_force: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """``dspark_strict_accept`` then ``dspark_generation_prepare`` (draft length ``K`` of
-    ``draft``) in one launch: their arguments and results, the accepted tokens and counts
-    first."""
+    """Fuse ``dspark_strict_accept`` and ``dspark_generation_prepare`` for real requests.
+
+    Accepted tokens and counts come first. With ``warmup_force=True``, compile
+    the requested forced specialization but run natural acceptance without
+    advancing the RNG counter. Padding rows sharing the scratch slot
+    can differ from the two-launch path. The multi-CTA kernel returns each
+    padding row's own valid length and leaves the shared scratch state cleared.
+    """
     num_gens, draft_len = draft.shape
-    if num_gens > DSparkAcceptPrepareKernel.threads:
+    # Limit automatic dispatch to the measured SM103 draft lengths.
+    multi_cta = (
+        num_gens >= 64
+        and draft_len in (1, 3)
+        and torch.cuda.get_device_capability(draft.device) == (10, 3)
+    )
+    if not multi_cta and num_gens > DSparkAcceptPrepareKernel.threads:
         accepted = dspark_strict_accept(
             target,
             draft,
+            warmup_force=warmup_force,
             force_base=force_base,
             force_frac=force_frac,
             real_draft_rows=real_draft_rows,
@@ -1054,11 +1183,7 @@ def dspark_accept_prepare(
     if target.dim() == 2:
         target = dspark_argmax_partials(target)
     chunks = target.shape[1] if target.dim() == 2 else 0
-    compiled = _compile_accept_prepare(
-        draft_len,
-        chunks,
-        force,
-        force_base or 0,
+    signature = (
         rng,
         real_draft_rows is not None,
         target.dtype,
@@ -1066,7 +1191,13 @@ def dspark_accept_prepare(
         window,
         position_cap,
         position_ids.dtype,
+        multi_cta,
+        multi_cta and get_env_enable_pdl(),
     )
+    compiled = _compile_accept_prepare(draft_len, chunks, force, force_base or 0, *signature)
+    if warmup_force:
+        force = 0
+        compiled = _compile_accept_prepare(draft_len, chunks, 0, 0, *signature)
     compiled(
         target,
         draft,

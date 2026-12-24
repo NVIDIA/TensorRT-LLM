@@ -2806,6 +2806,83 @@ def test_single_pass_boundary_weight_follows_weight_updates():
     assert_matches(loaded)
 
 
+def _tc_reference_coefficients(
+    module: mHC, residual: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Independently round the mixer to TF32, including the bits below the BF16 high part.
+    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    flat = residual.flatten(1).double()
+    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+        flat.square().mean(1, keepdim=True) + module.norm_eps
+    )
+    return module.split_sinkhorn(mixes)
+
+
+@requires_cuda
+def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the last counter group and replay the prewarmed kernel."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("The larger TC counter buffer requires SM103")
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    # Use a distinct variant for a cold first run. In-process retries can reuse it.
+    module = _build_mhc(
+        V41_REAL_HIDDEN_SIZE, single_pass=True, sinkhorn_iters=V41_SINKHORN_ITERS + 2
+    )
+    monkeypatch.setattr(mhc_boundary, "prewarm", Mock(return_value=0))
+    with monkeypatch.context() as failed:
+        failed.setattr(tc, "coefficient_counters", Mock(side_effect=torch.OutOfMemoryError))
+        with pytest.raises(torch.OutOfMemoryError):
+            module.prewarm_boundary(32768)
+    assert module._tc_weight is None
+    compiled = tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    with torch.inference_mode():
+        assert module.prewarm_boundary(32768) == int(not compiled)
+    assert module.prewarm_boundary(32768) == 0
+    assert module._use_tc_v2(2048)
+    assert tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    assert module.tc_rows(32768) and module.coefficient_kernel_ready(32768)
+    assert not module.tc_rows(32769) and not module.coefficient_kernel_ready(32769)
+
+    residual = _residual(32768, V41_REAL_HIDDEN_SIZE)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        # Long-context prewarm compiles only the variable-row kernel.
+        with monkeypatch.context() as cold:
+            key = (tc.MhcCoefficientTcKernel, module.hidden_size, module.sinkhorn_iters)
+            cold.setattr(tc, "_COMPILED", {key})
+            assert module.coefficient_kernel_ready(2048)
+            small = module.lagged_coefficients(residual[:2048])
+        assert module.coefficient_kernel_ready(32768)
+        actual = module.lagged_coefficients(residual)
+
+    # Reload outside inference mode without changing the captured weight address.
+    assert module._tc_weight is not None
+    address = module._tc_weight.data_ptr()
+    module.load_state_dict(_build_mhc(V41_REAL_HIDDEN_SIZE, seed=3).state_dict())
+    assert module._tc_weight.data_ptr() == address
+    graph.replay()
+    for got, want in zip(small, actual, strict=True):
+        torch.testing.assert_close(got, want[:2048], atol=0, rtol=0)
+    # Compare every counter group with eager launches that use only the first 8192 rows.
+    for start in range(0, 32768, 8192):
+        chunk = slice(start, start + 8192)
+        expected = module.lagged_coefficients(residual[chunk])
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got[chunk], want, atol=0, rtol=0)
+    # Check the first expanded group, an interior row and the final counter group.
+    rows = [8192, 8193, 16384, 32767]
+    reference = _tc_reference_coefficients(module, residual[rows])
+    for got, want in zip(actual, reference, strict=True):
+        sample = got[rows].double()
+        torch.testing.assert_close(sample, want.view_as(sample), rtol=1e-5, atol=1e-6)
+    assert module._tc_counters is not None
+    assert torch.count_nonzero(module._tc_counters).item() == 0
+
+
 @skip_pre_blackwell
 @requires_cuda
 def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4299,13 +4376,7 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         module._tc_counters,
     )
     expected = tc.mhc_coefficients_tc(*args)
-    # Independently round the mixer to TF32, including the bits below the BF16 high part.
-    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
-    flat = residual.flatten(1).double()
-    mixes = (flat @ tf32.double().T) * torch.rsqrt(
-        flat.square().mean(1, keepdim=True) + module.norm_eps
-    )
-    for got, want in zip(expected, module.split_sinkhorn(mixes)):
+    for got, want in zip(expected, _tc_reference_coefficients(module, residual), strict=True):
         torch.testing.assert_close(got.double(), want.view_as(got), rtol=1e-5, atol=1e-6)
     for cap, deferred in ((32, False), (64, False), (64, True)):
         actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
@@ -4334,9 +4405,8 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         module.lagged_coefficients(residual)
         with torch.cuda.graph(graph):
             # Hide readiness entries locally so prior JIT cache hits cannot mask a cold capture.
-            fused = (v2.MhcCoefficientTcV2Kernel, module.hidden_size, module.sinkhorn_iters)
             with monkeypatch.context() as cold:
-                cold.setattr(tc, "_COMPILED", tc._COMPILED - {fused})
+                cold.setattr(tc, "_COMPILED", set())
                 assert not module.coefficient_kernel_ready(m)
                 with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
                     v2.mhc_coefficients_tc_v2(*args)

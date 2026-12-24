@@ -81,6 +81,7 @@ from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 cloudpickle.register_pickle_by_value(halo_r_reference)
@@ -1829,7 +1830,7 @@ _RANK_POOL: MPIPoolExecutor | None = None
 def _new_rank_pool() -> MPIPoolExecutor:
     # Per-layer dynamic EPLB needs the larger launch queues from CUDA initialization on;
     # the workers get them explicitly rather than by inheriting this process's environment.
-    return MPIPoolExecutor(_EP_SIZE, env={"CUDA_SCALE_LAUNCH_QUEUES": "4x"})
+    return create_mpi_pool_executor(_EP_SIZE, env={"CUDA_SCALE_LAUNCH_QUEUES": "4x"})
 
 
 def _shared_rank_pool() -> MPIPoolExecutor:
