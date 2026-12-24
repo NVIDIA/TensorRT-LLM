@@ -37,6 +37,7 @@ from tensorrt_llm.serve.api.anthropic.serving import (
     AnthropicCountTokensServing,
     AnthropicMessagesServing,
 )
+from tensorrt_llm.serve.api.ops.context_cancellation.serving import ContextCancellationServing
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.multi_frontend import FORWARDED_ROUTES
 from tensorrt_llm.serve.openai_server import OpenAIServer
@@ -48,7 +49,7 @@ PER_FRONTEND_SAFE = {
     ("GET", "/health_generate"): "a real request through the shared executor",
     ("GET", "/version"): "constant",
     ("GET", "/v1/models"): "constant",
-    ("GET", "/server_info"): "static configuration",
+    ("GET", "/server_info"): "worker metadata and a read-only CTX capability probe",
     ("POST", "/v1/completions"): "request path",
     ("POST", "/v1/chat/completions"): "request path",
     ("POST", "/v1/messages"): "request path",
@@ -57,6 +58,8 @@ PER_FRONTEND_SAFE = {
     ("GET", "/v1/responses/{response_id}"): "store is off with several frontends",
     ("DELETE", "/v1/responses/{response_id}"): "store is off with several frontends",
     ("POST", "/_internal/tokenize"): "tokenizer only",
+    ("POST", "/internal/context-cancellation/reserve"): "reservation in the shared worker via RPC",
+    ("POST", "/internal/context-cancellation/cancel"): "cancellation in the shared worker via RPC",
     ("GET", "/energy_metrics"): "the same GPUs from every process",
     ("GET", "/v1/data_transceiver_state"): "read from the shared executor",
     ("GET", "/steady_clock_offset"): "every frontend reads the same host clock",
@@ -103,6 +106,11 @@ def _llm_server_routes() -> list[tuple[str, str]]:
         render_resources=lambda: None
     )
     server.app.state.anthropic_serving_batches = AnthropicBatchesServing(runner=None)
+    server.app.state.ops_serving_context_cancellation = ContextCancellationServing(
+        get_auth_key=lambda: None,
+        get_executor=lambda: server.generator._executor,
+        accepts_context_controls=lambda: False,
+    )
     attach_routers(server.app, ServerCapabilities.for_role(None))
     # The configuration decides, whatever TLLM_MEM_MONITOR the caller has.
     with mock.patch.dict(os.environ):

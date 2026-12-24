@@ -231,7 +231,9 @@ def _disaggregated_server(env, openai_chat_completion):
         queue_latency_seconds=SimpleNamespace(observe=Mock()),
     )
     server._perf_metrics_collector = counters
-    server._service = SimpleNamespace(openai_chat_completion=openai_chat_completion)
+    server._service = SimpleNamespace(
+        openai_chat_completion=openai_chat_completion, context_cancellation_enabled=False
+    )
     return server, counters
 
 
