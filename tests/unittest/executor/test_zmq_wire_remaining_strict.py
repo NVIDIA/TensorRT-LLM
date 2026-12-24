@@ -1803,8 +1803,15 @@ def test_thinking_budget_submit_resolves_pool_claim_before_shutdown_rejection(
         *,
         reason: str = "error",
         pending_output: Any = None,
+        pending_front: bool = False,
     ) -> Any:
-        claimed = orig_claim_final(res_obj, retire, reason=reason, pending_output=pending_output)
+        claimed = orig_claim_final(
+            res_obj,
+            retire,
+            reason=reason,
+            pending_output=pending_output,
+            pending_front=pending_front,
+        )
         if claimed is not None and captured_result and res_obj is captured_result[0]:
             claimed_in_pool.set()
         return claimed
