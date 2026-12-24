@@ -2490,6 +2490,10 @@ class CUDAGraphRunner:
             self.graphs[key].reset()
             del self.graphs[key]
             self.graph_outputs.pop(key, None)
+            metadata = self.graph_metadata.get(key)
+            if metadata is not None:
+                self._drop_retired_block_offset_copies({key: metadata})
+            metadata = None
             with release_guard():
                 self.graph_metadata.pop(key, None)
             self._step_input_prologue_keys.pop(key, None)
@@ -2501,11 +2505,14 @@ class CUDAGraphRunner:
     @staticmethod
     def _drop_retired_block_offset_copies(
             graph_metadata: Dict[Any, Dict[str, Any]]) -> None:
-        """Drop unchanged-copy entries pinning retired graph block-offset buffers."""
+        """Drop unchanged-copy entries pinning retired graph buffers."""
         for metadata in graph_metadata.values():
             attn_metadata = metadata.get("attn_metadata")
             if attn_metadata is None:
                 continue
+            forget_records = getattr(attn_metadata, "forget_copy_records", None)
+            if callable(forget_records):
+                forget_records()
             for manager_attr, offsets_attr in (
                 ("kv_cache_manager", "kv_cache_block_offsets"),
                 ("draft_kv_cache_manager", "draft_kv_cache_block_offsets"),
@@ -4106,6 +4113,7 @@ class EncoderCUDAGraphRunner:
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         graph_pool = self.memory_pool
+        CUDAGraphRunner._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()

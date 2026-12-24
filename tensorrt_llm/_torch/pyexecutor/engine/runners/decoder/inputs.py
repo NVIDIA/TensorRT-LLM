@@ -3237,7 +3237,14 @@ class DecoderInputPreparer:
             return
         total_num_tokens = host.total_num_tokens
         position_ids = apply_position_id_offset(host.lists.position_ids, model=self.model)
-        host_position_ids = torch.tensor(position_ids, dtype=torch.int, pin_memory=prefer_pinned())
+        host_position_ids = torch.tensor(
+            position_ids,
+            dtype=torch.int,
+            pin_memory=prefer_pinned()
+            and not (
+                not self._config.use_mrope and device_copy.merges_now(CopySite.INPUT_POSITION_IDS)
+            ),
+        )
         # Use the (3,1,N) MRoPE layout whenever the model declares MRoPE, even
         # for text-only batches: keeping position_ids rank-consistent between
         # warmup and serving keeps torch.compile guards stable, so piecewise
@@ -4581,6 +4588,11 @@ class DecoderInputPreparer:
             return False
         if int(attn_metadata.num_contexts) != 0:
             return False
+
+        # Land any staged input / metadata copies (position_ids, kv_lens, input_ids,
+        # draft_tokens, DSA tables) before reading or overwriting them on device.
+        if device_copy.is_open():
+            device_copy.barrier()
 
         bucket = int(runner.agreed_ragged_bucket)
         padded_bs = int(self._dspark_last_padded_bs)
