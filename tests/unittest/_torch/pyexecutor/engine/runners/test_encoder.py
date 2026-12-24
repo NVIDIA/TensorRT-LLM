@@ -595,6 +595,20 @@ def test_multi_item_graph_padding_with_activation_scales(
         runner._prepare_encoder_batch.assert_not_called()
 
 
+def test_compiled_multi_item_scorer_keeps_its_padding_opt_in() -> None:
+    runner = _graph_enabled_runner()
+    runner._model = torch.compile(_PaddingSafeScorer(), backend="eager")
+    key = encoder_module.MultiItemEncoderKey((8,))
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(return_value=(Mock(), key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+
+    prepared = runner._prepare_inputs(
+        PackedInputs([11, 12, 13, 14], [4], [[1, 1]], gather_context_logits=True)
+    )
+
+    assert prepared.multi_item_graph_key == key
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_multi_item_padding_requires_the_concrete_scorer_to_opt_in(wrapped: bool) -> None:
     class CustomScorer(_PaddingSafeScorer):
