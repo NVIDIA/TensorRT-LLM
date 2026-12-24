@@ -501,6 +501,7 @@ async def async_benchmark(
                          tokenizer=tokenizer,
                          duration=duration)
     enqueue_task: Optional[asyncio.Task] = None
+    no_requests_completed = False
     try:
         backend.run(iteration_addr=iteration_log_addr)
 
@@ -526,26 +527,26 @@ async def async_benchmark(
 
             if duration is None:
                 assert finished_requests == len(requests), "Benchmark failed"
-            elif (finished_requests == 0 and backend._duration_exceeded()
-                  and not backend._task_errors):
-                # The deadline dropped every request, so there is nothing to
-                # report. When a request failed, backend.stop() raises that
-                # error instead.
-                raise RuntimeError(
-                    "No requests completed before the benchmark deadline. "
-                    "Increase --duration to allow requests to finish.")
+            elif finished_requests == 0 and backend._duration_exceeded():
+                no_requests_completed = True
             elif finished_requests < len(requests):
                 logger.info(
                     f"Duration limit reached. Processed {finished_requests}/{len(requests)} requests."
                 )
 
         statistics.set_energy(monitor.total_energy)
-        logger.info("Benchmark complete.")
-
-        return statistics
 
     finally:
         if enqueue_task is not None and not enqueue_task.done():
             enqueue_task.cancel()
             await enqueue_task
         await backend.stop()
+
+    if no_requests_completed:
+        # No request failed, because backend.stop() raises the error of a
+        # failed request. So the deadline dropped every request.
+        raise RuntimeError(
+            "No requests completed before the benchmark deadline. "
+            "Increase --duration to allow requests to finish.")
+    logger.info("Benchmark complete.")
+    return statistics
