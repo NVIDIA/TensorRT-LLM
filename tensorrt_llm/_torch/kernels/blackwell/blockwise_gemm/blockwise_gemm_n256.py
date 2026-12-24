@@ -1054,7 +1054,9 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                     scale_pipeline.producer_acquire(scale_producer_state, peek_scale_empty_status)
                     cute.copy(tiled_copy_sfa, tAgSFA_k, tAsSFA_pipe, pred=tApSFA)
                     # N % 256 == 0: every tile's SFB blocks are in bounds.
-                    cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe)
+                    # All lanes address the same broadcast B scales.
+                    if lane_idx == 0:
+                        cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe)
                     scale_pipeline.producer_commit(scale_producer_state)
                     scale_producer_state.advance()
                     peek_scale_empty_status = cutlass.Boolean(1)
