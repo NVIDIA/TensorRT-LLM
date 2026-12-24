@@ -371,7 +371,12 @@ def mx_exponent(amax: Float32, floor: cutlass.Constexpr[bool] = False):
 @cute.jit
 def mx_rescale(scale: Int32):
     e = 254 - scale
-    return bits_float(Uint32(e) << 23) if e >= 1 else Float32(0)
+    bits = Uint32(0)
+    if e >= 1:
+        bits = Uint32(e) << 23
+    elif e == 0:
+        bits = Uint32(0x00400000)
+    return bits_float(bits)
 
 
 @cute.jit

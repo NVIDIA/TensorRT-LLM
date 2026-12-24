@@ -112,7 +112,10 @@
       "source": "NVIDIA implementation developed for the vLLM Kimi K3 Rubin decode backend",
       "source_sha256": "bb703eab616bc42462194c8a25a586e4e78540ce6909a4043a266bd76f955162",
       "import_edits": 0,
-      "sha256": "b9855c477b93cb17a49568be8e073ac3841dfd524f5b0a7d2e9bf2a035da56c9"
+      "sha256": "4d371d05a4ffc388b465efb8003ec86016fe3cfb5e4df3e858e4b5bf342f8397",
+      "local_edits": [
+        "Return subnormal 2^-127 (0x00400000) in mx_rescale when UE8M0 scale equals 254."
+      ]
     },
     "kernels/k3r_common/ull/tensor_views.py": {
       "source": "https://github.com/vllm-project/vllm/blob/3f1bcfd82bb2e93fcd364fc7a5491718453a77e2/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/primitives.py",
@@ -528,10 +531,11 @@
       "source": "NVIDIA implementation developed for the vLLM Kimi K3 Rubin decode backend",
       "source_sha256": "9754094753737e3765c2352c09e919c821e55595eff2f18f530fe393756eac07",
       "import_edits": 0,
-      "sha256": "41ef867a22f19dabccdf664754bd7609ae90333fe90e3578ec578ab84f984fc6",
+      "sha256": "7b6fe22e4689912d3b8656c023a519416503e0acaafdf1711d1d6d8bfa0c8a71",
       "local_edits": [
         "Updated import paths for the Kimi K3 family layout.",
-        "Remove the unused standalone image-plan kernel while preserving the NVFP4 expert base."
+        "Remove the unused standalone image-plan kernel while preserving the NVFP4 expert base.",
+        "Return subnormal 2^-127 (0x00400000) in mx_rescale_select when UE8M0 scale equals 254."
       ]
     },
     "kernels/k3r_moe/ull/experts_rubin64.py": {

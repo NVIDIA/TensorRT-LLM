@@ -218,7 +218,8 @@ def mx_exponent_select(amax: Float32):
 def mx_rescale_select(scale: Int32):
     """``mx_rescale`` with a select instead of a branch."""
     e = 254 - scale
-    return bits_float(select_u32(Uint32(e >= 1), Uint32(e) << 23, Uint32(0)))
+    subnormal = select_u32(Uint32(e == 0), Uint32(0x00400000), Uint32(0))
+    return bits_float(select_u32(Uint32(e >= 1), Uint32(e) << 23, subnormal))
 
 
 @cute.jit
