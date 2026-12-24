@@ -2270,8 +2270,9 @@ def test_deco_rescale_threshold_on_rising_scores(
     require_deco_kernels, monkeypatch: pytest.MonkeyPatch, v_dtype: str
 ) -> None:
     """Successive key tiles raise the softmax anchor. Each offered threshold tracks FP32 SDPA.
-    Preparation gathers K and V through the seed-0 key_order: valid visual keys shuffled first,
-    valid non-visual keys after them in caller order, and padded keys in the tail."""
+    Preparation gathers K and V through the intra-modal seed-0 key_order: valid keys grouped
+    strictly by modality (visual, text, audio, ...) and shuffled within each modality, with padded
+    keys in the tail."""
     device = require_deco_kernels(v_dtype)
     batch, seq_len, heads = 1, 768, 2
     q, k, v = _random_qkv(batch, seq_len, heads, device)
@@ -2289,9 +2290,11 @@ def test_deco_rescale_threshold_on_rising_scores(
         changed |= not torch.equal(out, default)
     assert changed
 
-    # Verify key_order structure (visual shuffled first, text unshuffled after, padded tail fixed)
-    # and bit-exact parity against pre-permuted K/V on unmasked, tagged, and masked calls.
-    seq_len, num_heads, num_kv_heads, text_len = 1000, 4, 2, 64
+    # Verify intra-modal key_order structure (visual shuffled, then text shuffled, then audio
+    # shuffled — no cross-modality mixing — with padded tail fixed) and bit-exact parity against
+    # pre-permuted K/V on unmasked, tagged, and masked calls.
+    seq_len, num_heads, num_kv_heads, text_len, audio_len = 1000, 4, 2, 64, 48
+    vis_len = seq_len - text_len - audio_len
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(2, seq_len, num_heads, HEAD_DIM, device=device, generator=gen)
     k, v = (
@@ -2305,21 +2308,37 @@ def test_deco_rescale_threshold_on_rising_scores(
     k[:, :16] += 12.0 * shared
     q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
     key_tags = modality_tags(
-        (Modality.TEXT, text_len), (Modality.VISUAL, seq_len - text_len), device=device
+        (Modality.TEXT, text_len),
+        (Modality.AUDIO, audio_len),
+        (Modality.VISUAL, vis_len),
+        device=device,
     )
     lens = torch.tensor([seq_len, 600], dtype=torch.int32, device=device)
 
     perm_unmasked = deco_attention.key_order(seq_len, device, key_tags=key_tags)
     assert perm_unmasked.shape == (1, seq_len)
-    assert perm_unmasked[0, seq_len - text_len :].tolist() == list(range(text_len))
-    assert sorted(perm_unmasked[0, : seq_len - text_len].tolist()) == list(range(text_len, seq_len))
+    u_vis = perm_unmasked[0, :vis_len].tolist()
+    u_txt = perm_unmasked[0, vis_len : vis_len + text_len].tolist()
+    u_aud = perm_unmasked[0, vis_len + text_len :].tolist()
+    assert sorted(u_vis) == list(range(text_len + audio_len, seq_len))
+    assert sorted(u_txt) == list(range(text_len))
+    assert sorted(u_aud) == list(range(text_len, text_len + audio_len))
+    # Each modality is randomly ordered internally (not left in caller order).
+    assert u_vis != list(range(text_len + audio_len, seq_len))
+    assert u_txt != list(range(text_len))
+    assert u_aud != list(range(text_len, text_len + audio_len))
 
     perm_masked = deco_attention.key_order(seq_len, device, key_tags=key_tags, valid_kv_lens=lens)
     assert perm_masked.shape == (2, seq_len)
     assert torch.equal(perm_masked[0], perm_unmasked[0])
     assert perm_masked[1, 600:].tolist() == list(range(600, seq_len))
-    assert perm_masked[1, 600 - text_len : 600].tolist() == list(range(text_len))
-    assert sorted(perm_masked[1, : 600 - text_len].tolist()) == list(range(text_len, 600))
+    m_vis_len = 600 - text_len - audio_len
+    m_vis = perm_masked[1, :m_vis_len].tolist()
+    m_txt = perm_masked[1, m_vis_len : m_vis_len + text_len].tolist()
+    m_aud = perm_masked[1, m_vis_len + text_len : 600].tolist()
+    assert sorted(m_vis) == list(range(text_len + audio_len, 600))
+    assert m_txt == u_txt
+    assert m_aud == u_aud
 
     identity = torch.arange(seq_len, dtype=torch.int32, device=device)
     for qk in deco_attention.qk_formats():
