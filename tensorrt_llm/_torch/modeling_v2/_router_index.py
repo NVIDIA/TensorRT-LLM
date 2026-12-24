@@ -504,7 +504,7 @@ def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
     implements is not a route's check: the target declares them with
     ``@MoeLoadBalancer.supported`` (``_features``).
     """
-    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
+    from tensorrt_llm._torch.moe.core.moe_load_balancer import moe_load_balancer_mode
 
     return moe_load_balancer_mode(config, config.mapping)
 

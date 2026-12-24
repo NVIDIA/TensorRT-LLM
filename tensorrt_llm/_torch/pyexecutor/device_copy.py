@@ -118,7 +118,9 @@ class CopySite(CopySiteEnum):
     ENCODER_INPUT_IDS = ("encoder.input_ids", Direction.H2D)
     ENCODER_POSITION_IDS = ("encoder.position_ids", Direction.H2D)
     ENCODER_POSITION_IDS_D2D = ("encoder.position_ids_d2d", Direction.D2D)
-    # Decoder inputs: host position ids.
+    # Decoder inputs: host input ids, draft tokens, and position ids.
+    INPUT_IDS = ("inputs.input_ids", Direction.H2D)
+    INPUT_DRAFT_TOKENS = ("inputs.draft_tokens", Direction.H2D)
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
     # Decoder inputs: a context pass's prompt-embedding rows and their indices. One upload holds
     # the target and step-0 draft input rows, and the uploaded row each draft input row reads.
@@ -127,6 +129,9 @@ class CopySite(CopySiteEnum):
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    ATTN_HELIX_POSITION_OFFSETS = ("attn.helix_position_offsets", Direction.H2D)
+    ATTN_HELIX_IS_INACTIVE_RANK = ("attn.helix_is_inactive_rank", Direction.H2D)
+    ATTN_HELIX_GLOBAL_KV_LENS = ("attn.helix_global_kv_lens", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # FlashInferAttentionMetadata.
     ATTN_MULTI_ITEM_PREFIX_LENS = ("attn.multi_item_prefix_lens", Direction.H2D)
@@ -141,13 +146,14 @@ class CopySite(CopySiteEnum):
     RECURRENT_HAS_INITIAL_STATES = ("recurrent.has_initial_states", Direction.H2D)
     RECURRENT_SLOT_IDS = ("recurrent.slot_ids", Direction.H2D)
     RECURRENT_SLOT_SEEDS = ("recurrent.slot_seeds", Direction.H2D)
-    # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
+    # SpecMetadata: the one-model speculative sampler's per-step Philox seeds/offsets, real-draft masks and slot table.
     SPEC_REAL_DRAFT_ROWS = ("spec.real_draft_rows", Direction.H2D)
     SPEC_DRAFT_PROB_LENS = ("spec.draft_prob_lens", Direction.H2D)
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
     SPEC_RNG_SEEDS = ("spec.rng_seeds", Direction.H2D)
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
+    SPEC_BATCH_SLOT_IDS = ("spec.batch_slot_ids", Direction.H2D)
     # SpecMetadata: the per-request divisors of the target-logprob kernel.
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
     # LogitEditState: which slots' edited target logits are shifted by their row maximum.
@@ -287,6 +293,15 @@ def _capturing(t: torch.Tensor) -> bool:
 
 def _site_name(site: CopySiteEnum) -> str:
     return f"{type(site).__name__}.{site.name}"
+
+
+def _fence_event(*, external: bool = False) -> torch.cuda.Event:
+    """A ``fence`` event from the shared host-completion factory."""
+    # Imported on first use: this module loads with only torch and ``tensorrt_llm._utils`` (its tests load it by
+    # path, outside the PyTorch backend's package).
+    from tensorrt_llm._torch.host_completion import host_completion_event
+
+    return host_completion_event("fence", external=external)
 
 
 # One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
@@ -470,7 +485,7 @@ class _Pack:
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
-            self.ghost_free = torch.cuda.Event(external=True)
+            self.ghost_free = _fence_event(external=True)
         if parallel_scatter:
             self._warm_up(device)
             if in_graph is not None:
@@ -726,7 +741,7 @@ class _Pack:
             torch.ops.trtllm.step_inputs_scatter(self.dev[seg:])
         event = self.events[self.slot]
         if event is None:
-            event = self.events[self.slot] = torch.cuda.Event()
+            event = self.events[self.slot] = _fence_event()
         event.record()
         # The scatter is queued on the current stream: the caching allocator keeps the staged tensors' memory for it.
         self.seg = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN
@@ -834,7 +849,10 @@ class DeviceCopier:
         return self._pack is not None and self._pack.open
 
     def merges_now(self, site: CopySiteEnum) -> bool:
-        """Whether a copy through ``site`` would be staged into the open pack now."""
+        """Eligibility hint: whether ``site`` is in the open pack and not capturing.
+
+        ``copy()`` can still fall back to an eager copy if size, contiguity, or alias checks decline staging.
+        """
         return (
             self._pack is not None
             and self._pack.open
@@ -1107,6 +1125,15 @@ def begin() -> None:
 def is_open() -> bool:
     copier = _active.get()
     return copier is not None and copier.is_open
+
+
+def merges_now(site: CopySiteEnum) -> bool:
+    """Eligibility hint: whether ``site`` is in the active open pack and not capturing.
+
+    See :meth:`DeviceCopier.merges_now`.
+    """
+    copier = _active.get()
+    return copier is not None and copier.merges_now(site)
 
 
 def stages_changed_span(site: CopySiteEnum) -> bool:

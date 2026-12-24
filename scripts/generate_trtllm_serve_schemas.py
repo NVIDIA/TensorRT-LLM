@@ -641,6 +641,13 @@ def _serve_schema() -> dict:
             "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
         }
     )
+    # Mirror MoeWarmupPlacementConfig._validate_cost_min_batch_size(), including the default LPT planner.
+    schema["$defs"]["MoeWarmupPlacementConfig"].update(
+        {
+            "if": _is_set_to("cost_min_batch_size_per_rank", {"type": "integer"}),
+            "then": _is_set_to("planner", {"const": "cost"}),
+        }
+    )
     # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
     # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
     schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(

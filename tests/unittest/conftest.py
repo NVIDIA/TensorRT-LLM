@@ -32,7 +32,6 @@ import _pytest.outcomes
 import pytest
 import torch
 import tqdm
-from mpi4py.futures import MPIPoolExecutor
 from packaging.version import Version
 from utils.cpp_paths import llm_root  # noqa: F401
 from utils.util import get_current_process_gpu_memory, skip_num_gpus_less_than
@@ -484,8 +483,10 @@ def mpi_pool_executor(request):
     Consumers must set the worker count via indirect parametrization, e.g.
     ``@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)``.
     """
+    from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
+
     num_workers = request.param
-    with MPIPoolExecutor(num_workers) as executor:
+    with create_mpi_pool_executor(num_workers) as executor:
         # mpi4py exposes this as a read-only property in current releases.
         # Fall back to the requested value for older releases, but reject a
         # not-yet-populated or mismatched property before a test can submit

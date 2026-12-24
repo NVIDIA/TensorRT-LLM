@@ -76,8 +76,11 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import (
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
         BatchSparseMLADecodePagedTSWrapper,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.backend import (
+        DeepseekV4TrtllmAttention,
     )
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.cache_manager import (
         DeepseekV4CacheManager,
@@ -195,6 +198,11 @@ class _SparsePlan:
 @fmha_lib("prims_ts_sparse_mla")
 class PrimsTSSparseMlaFmha(Fmha):
     """DeepSeek-V4 generation-phase sparse MLA on the PrimTS Blackwell kernels."""
+
+    if TYPE_CHECKING:
+
+        @property
+        def attn(self) -> DeepseekV4TrtllmAttention: ...
 
     # The native kernel reads one KV head of 512 channels per selected token.
     MAX_HEADS = 128
@@ -622,6 +630,16 @@ class PrimsTSSparseMlaFmha(Fmha):
         shared = metadata.fmha_plan_caches.setdefault(self.WORKSPACE_CACHE_KEY, {})
         workspace = shared.get("buffer")
         if workspace is None or workspace.numel() < required_bytes:
+            # Drop uncaptured cached plans before replacing the shared workspace
+            # so older profiles do not pin stale workspace allocations; CUDA graph
+            # metadata keeps its plans because captured graphs hold addresses in them.
+            if not getattr(metadata, "is_cuda_graph", False):
+                from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+                with release_guard():
+                    cache.clear()
+                    shared.pop("buffer", None)
+                    del workspace
             workspace = torch.empty((required_bytes,), device=device, dtype=torch.uint8)
             shared["buffer"] = workspace
         wrapper = mla_decode.BatchSparseMLADecodePagedTSWrapper(workspace_buffer=workspace)
@@ -755,7 +773,7 @@ class PrimsTSSparseMlaFmha(Fmha):
         indices = forward_args.sparse_runtime_params.sparse_attn_indices
         output = forward_args.output
         attn = self.attn
-        manager = metadata.kv_cache_manager
+        manager: "DeepseekV4CacheManager" = metadata.kv_cache_manager
         heads = int(attn.num_heads)
         rows = int(q.shape[0])
         start = int(metadata.num_ctx_tokens)

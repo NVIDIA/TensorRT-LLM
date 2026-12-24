@@ -192,3 +192,14 @@ def test_decode_entry_point_declines_a_misaligned_q_before_planning(
         # The same operands with an aligned q pass the gate, so the misaligned case declines on q alone.
         with pytest.raises(_Planned):
             call()
+
+
+@pytest.mark.parametrize("world_size, fold", [(16, False), (32, True)])
+def test_decode_options_build_on_the_staged_package(world_size, fold):
+    """The DEP decode options construct on the staged msa_v1_q8kv4 package, with the 32-rank low-row fold."""
+    options = q8kv4_decode.decode_options(world_size)
+    assert (options.ctas_per_sm, options.balance_static, options.low_row_fold_legacy) == (
+        2,
+        True,
+        fold,
+    )

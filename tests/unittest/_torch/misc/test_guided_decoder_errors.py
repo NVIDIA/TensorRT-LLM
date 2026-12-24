@@ -62,6 +62,7 @@ class _FakeCapturableDecoder:
 def _request(request_id: int):
     return SimpleNamespace(
         py_request_id=request_id,
+        py_result=Mock(),
         py_batch_idx=None,
         is_attention_dp_dummy=False,
         is_cuda_graph_dummy=False,
@@ -182,7 +183,7 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     executor._transfer_held_failures = {}
     executor.is_shutdown = False
     executor._intake_window = threading.Event()
-    executor.dist = Mock(tp_size=1, world_size=1)
+    executor.dist = Mock(tp_size=1, cp_size=1, world_size=1)
     executor._disagg_coordinator = MagicMock()  # read through the `disagg` property
     executor.resource_manager = MagicMock()
     executor.resource_manager.resource_managers.get.return_value = None
@@ -210,7 +211,7 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     def update_requests(sample_state, *args):
         log.append(("synchronize", sample_state.batch_no))
 
-    def handle_errors(error_msg, *, requests, charge_budget):
+    def handle_errors(error_msg, *, requests, charge_budget=True):
         log.append(("fail", tuple(request.py_request_id for request in requests), charge_budget))
 
     def handle_responses(**kwargs):
@@ -318,36 +319,50 @@ def test_executor_loop_fails_the_request_once_its_batch_is_synchronized(monkeypa
     assert decoder.completed_batch_ids == [1, 2]
 
 
-def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(monkeypatch):
-    """With pipeline parallelism, the last rank relays a synchronized batch's
-    failures with its sample state, so every rank fails the request when it
-    handles the batch, before its responses."""
+@pytest.mark.parametrize("relay_error", [None, "sample-state relay failed"])
+def test_pp_executed_batch_fails_the_request_once_its_batch_is_synchronized(
+    monkeypatch, relay_error
+):
+    """A relay error fails the batch once, even when guided decoding also failed."""
     log = []
     decoder = _FakeCapturableDecoder({1: [(7, _ERROR)]})
     batch = _batch(_request(7), _request(8))
     executor = _loop_executor(monkeypatch, decoder, [batch], log)
+    executor.active_requests = [*batch.all_requests(), _request(9)]
     executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
-    executor.dist = Mock(is_last_pp_rank=True, is_second_last_pp_rank=False)
+    executor._beam_relay_stream = None
+    executor.dist = Mock(tp_size=1, cp_size=1, is_last_pp_rank=True, is_second_last_pp_rank=False)
     executor.send_handles = [None]
     executor.wait_on_pp_send_handles = Mock()
     executor.executed_batch_response_queue = Mock()
     executed_batch = BatchStatePP(
         scheduled_requests=batch,
         sample_state=SimpleNamespace(
-            batch_no=1, device=None, requests=[], host=None, nonfinite_requests=[]
+            batch_no=1,
+            device=None,
+            requests=batch.all_requests(),
+            host=None,
+            nonfinite_requests=[],
+            sampler_event=Mock(synchronize=lambda: log.append(("synchronize", 1))),
         ),
         guided_batch_id=1,
         microbatch_id=0,
+        relay_error=relay_error,
         guided_decoder_failures=[(8, _ERROR)],
     )
 
     PyExecutor._ring_broadcast_sample_state(executor, executed_batch)
     PyExecutor._handle_executed_batch(executor, executed_batch)
 
-    # The eager decoder's failures stay alongside the capturable one.
     assert executor.dist.isend_object.call_args.args[0][2] == [(8, _ERROR), (7, _ERROR)]
-    _between(log, ("fail", (7,), False), after=("synchronize", 1), before=("responses", 1))
-    _between(log, ("fail", (8,), False), after=("synchronize", 1), before=("responses", 1))
+    assert executor.dist.isend_object.call_args.args[0][3] == relay_error
+    if relay_error:
+        expected = ("fail", (7, 8), True)
+        _between(log, expected, after=("synchronize", 1), before=("responses", 1))
+        assert [entry for entry in log if entry[0] == "fail"] == [expected]
+    else:
+        _between(log, ("fail", (7,), False), after=("synchronize", 1), before=("responses", 1))
+        _between(log, ("fail", (8,), False), after=("synchronize", 1), before=("responses", 1))
     assert decoder.completed_batch_ids == [1]
 
 
@@ -381,7 +396,7 @@ def test_each_loop_fails_a_nonfinite_logits_request_once_its_batch_is_synchroniz
         PyExecutor._executor_loop(executor)
     else:
         executor._handle_responses = lambda **kwargs: log.append(("responses", 1)) or []
-        executed_batch = SimpleNamespace(
+        executed_batch = BatchStatePP(
             scheduled_requests=batches[0],
             sample_state=sample_async(batches[0], None),
             guided_batch_id=1,

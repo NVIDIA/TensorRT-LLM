@@ -32,15 +32,6 @@ global_kvcache_config = KvCacheConfig(
     enable_block_reuse=True,
 )
 
-global_kvcache_config_prompt_logprobs = KvCacheConfig(
-    max_tokens=10000,
-    # FIXME: block reuse is disabled for prompt logprobs
-    # because prompt logprobs are computed from context logits
-    # and context logits may not be calculated when using block reuse
-    # See https://nvbugs/5577178
-    enable_block_reuse=False,
-)
-
 
 @pytest.fixture(autouse=True)
 def _dynamo_recompile_headroom(request: pytest.FixtureRequest) -> Generator[None, None, None]:
@@ -117,7 +108,7 @@ def simple_llm() -> Generator[LLM, None, None]:
         max_seq_len=128,
         max_num_tokens=128,
         cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 6], enable_padding=True),
-        kv_cache_config=global_kvcache_config_prompt_logprobs,
+        kv_cache_config=global_kvcache_config,
     ) as llm:
         yield llm
 
