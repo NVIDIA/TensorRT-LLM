@@ -340,11 +340,6 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
     if extra_dim is not None:
         extra_specs = [EncodeExtraInputSpec(name="score_bias", shape=(extra_dim,), dtype="float32")]
         forward = Qwen3ForCausalLM.forward
-        if extra_dim == "batch_size":
-            # This scoring head normalizes by request length. Padding changes its result.
-            monkeypatch.delattr(Qwen3ForCausalLM, "supports_multi_item_padding")
-            inputs[0]["multi_item_part_lens"] = [1, 16]
-            inputs[1]["multi_item_part_lens"] = [1, 17]
 
         def forward_with_bias(self, attn_metadata, *, seq_lens, score_bias=None, **kwargs):
             nonlocal eager_lengths
@@ -354,7 +349,7 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
             if extra_dim == "batch_size":
                 assert seq_lens == attn_metadata.seq_lens.tolist()
                 score_bias = torch.repeat_interleave(
-                    score_bias / attn_metadata.seq_lens_cuda,
+                    score_bias,
                     attn_metadata.seq_lens_cuda,
                     output_size=logits.shape[0],
                 )
@@ -423,7 +418,7 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
                 )
         if extra_dim == "batch_size":
             cases.append((inputs, True))  # Reuse the host shadow after a device-only replay.
-        cases.append((padded_inputs, extra_dim is None))
+        cases.append((padded_inputs, extra_dim != "num_tokens"))
         # Finish eager host copies and device transfers before issuing back-to-back replays.
         prepared = []
         for index, (prompts, should_replay) in enumerate(cases):

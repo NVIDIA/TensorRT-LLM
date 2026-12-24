@@ -519,8 +519,10 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
 
     The bucket rules above apply to ordinary token encoder graphs. FlashInfer
     multi-item graphs capture the ordered packed request widths in
-    ``multi_item_seq_lens``. With ``enable_padding``, the runner rounds up each
-    request width before looking for a matching layout.
+    ``multi_item_seq_lens``. The scorer must declare
+    ``supports_multi_item_padding = True`` for multi-item capture.
+    With ``enable_padding``, the runner rounds up each request width before
+    looking for a matching layout.
     """
 
     mode: Literal["encode"] = Field(
