@@ -3,7 +3,9 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -16,6 +18,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import (
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.input_processor import (
     ShortcutInputProcessor,
+    load_vision_normalization,
 )
 from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
@@ -24,7 +27,9 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
+    select_multimodal_fields,
 )
+from tensorrt_llm.inputs.multimodal_data import VideoData
 from tensorrt_llm.inputs.registry import create_input_processor, create_input_processor_with_hash
 from tensorrt_llm.inputs.utils import retrieve_multimodal_placeholder
 from tensorrt_llm.sampling_params import SamplingParams
@@ -61,8 +66,13 @@ def test_video_retention_preserves_timestamps_and_empty_rows():
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
-@pytest.fixture
-def processor(tmp_path: Path) -> ShortcutInputProcessor:
+def _make_processor(
+    tmp_path: Path,
+    *,
+    vision_gpu_normalize: bool = False,
+    image_mean: Any = (0, 0, 0),
+    image_std: Any = (1, 1, 1),
+) -> ShortcutInputProcessor:
     tags = ["<nemo:img>", "<row>", "<end>"]
     vocab = ["<unk>", *tags]
     backend = Tokenizer(
@@ -85,13 +95,36 @@ def processor(tmp_path: Path) -> ShortcutInputProcessor:
             "do_rescale": True,
             "do_normalize": True,
             "rescale_factor": 1 / 255,
-            "image_mean": [0, 0, 0],
-            "image_std": [1, 1, 1],
+            "image_mean": image_mean,
+            "image_std": image_std,
         },
     }
     (tmp_path / "processor_config.json").write_text(json.dumps(spec))
     config = NemotronShortcutConfig(dtype="bfloat16", image_token_id=1)
-    return ShortcutInputProcessor(str(tmp_path), config, TransformersTokenizer(tokenizer))
+    return ShortcutInputProcessor(
+        str(tmp_path),
+        config,
+        TransformersTokenizer(tokenizer),
+        vision_gpu_normalize=vision_gpu_normalize,
+    )
+
+
+def _enable_video(processor: ShortcutInputProcessor) -> None:
+    processor._supports_video = True
+
+    class VideoPromptProcessor:
+        def get_video_prompt(
+            self, timestamps, temporal_patch_size: int, frame_size: tuple[int, int]
+        ) -> str:
+            assert temporal_patch_size == 1
+            return processor._image_block(*frame_size) * len(timestamps)
+
+    processor._video_prompt_processor = VideoPromptProcessor()
+
+
+@pytest.fixture
+def processor(tmp_path: Path) -> ShortcutInputProcessor:
+    return _make_processor(tmp_path)
 
 
 def test_image_grid_and_rgb_compositing(processor: ShortcutInputProcessor) -> None:
@@ -168,6 +201,200 @@ def test_patch_order_follows_learned_merge(processor: ShortcutInputProcessor) ->
     assert patches[0, :4].tolist() == [0, 1 / 64, 8 / 64, 9 / 64]
 
 
+def test_input_processor_preserves_video_pruning_positional_slot(
+    tmp_path: Path, processor: ShortcutInputProcessor
+) -> None:
+    config = NemotronShortcutConfig(dtype="bfloat16", image_token_id=1, video_temporal_patch_size=1)
+    positional = ShortcutInputProcessor(
+        str(tmp_path), config, processor.tokenizer, True, False, 0.5
+    )
+    assert positional.video_pruning_rate == 0.5
+    assert positional._vision_gpu_normalize is False
+
+    enabled = ShortcutInputProcessor(
+        str(tmp_path), config, processor.tokenizer, vision_gpu_normalize=True
+    )
+    assert enabled._vision_gpu_normalize is True
+
+
+def test_load_vision_normalization_reads_checkpoint_processor_config(
+    tmp_path: Path, processor: ShortcutInputProcessor
+) -> None:
+    assert load_vision_normalization(tmp_path) == processor._vision_normalization
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert load_vision_normalization(empty) is None
+
+
+def test_scalar_vision_normalization_statistics(tmp_path: Path) -> None:
+    from tensorrt_llm._torch.models.modeling_multimodal_utils import VisionNormalization
+
+    cpu_processor = _make_processor(tmp_path, image_mean=0.5, image_std=0.5)
+    assert load_vision_normalization(tmp_path) == VisionNormalization(
+        rescale_factor=1 / 255,
+        image_mean=(0.5, 0.5, 0.5),
+        image_std=(0.5, 0.5, 0.5),
+        out_dtype=torch.bfloat16,
+        compute_dtype=torch.float32,
+    )
+    gpu_processor = _make_processor(
+        tmp_path, vision_gpu_normalize=True, image_mean=0.5, image_std=0.5
+    )
+    image = Image.new("RGB", (4, 4), (0, 128, 255))
+
+    _, cpu_extra = cpu_processor(
+        {"prompt": "<nemo:img>", "multi_modal_data": {"image": image}}, SamplingParams()
+    )
+    _, gpu_extra = gpu_processor(
+        {"prompt": "<nemo:img>", "multi_modal_data": {"image": image}}, SamplingParams()
+    )
+
+    cpu_patches = cpu_extra["multimodal_data"]["image"]["patches"]
+    gpu_data = gpu_extra["multimodal_data"]["image"]
+    assert cpu_patches.dtype == torch.bfloat16
+    assert gpu_data["patches"].dtype == torch.uint8
+    packed = _initialized_frontend().build_batched_input(
+        [MultimodalParams(multimodal_data=gpu_extra["multimodal_data"])]
+    )
+    assert packed["patches"].dtype == torch.bfloat16
+    torch.testing.assert_close(packed["patches"], cpu_patches, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("height", "width", "image_mean", "image_std"),
+    [
+        pytest.param(4, 4, (0, 0, 0), (1, 1, 1), id="single_tile_identity"),
+        pytest.param(8, 4, (0.1, 0.5, 0.9), (0.2, 0.4, 0.8), id="multi_tile_asymmetric_rgb"),
+    ],
+)
+def test_gpu_normalized_image_payload_matches_cpu_normalization(
+    tmp_path: Path,
+    height: int,
+    width: int,
+    image_mean: tuple[float, float, float],
+    image_std: tuple[float, float, float],
+) -> None:
+    from tensorrt_llm._torch.models.modeling_multimodal_utils import VisionNormalization
+
+    gpu_processor = _make_processor(
+        tmp_path, vision_gpu_normalize=True, image_mean=image_mean, image_std=image_std
+    )
+    rgb = np.arange(height * width * 3, dtype=np.uint8).reshape(height, width, 3)
+    image = Image.fromarray(rgb, "RGB")
+    _, extra = gpu_processor(
+        {"prompt": "<nemo:img>", "multi_modal_data": {"image": image}}, SamplingParams()
+    )
+    payload = extra["multimodal_data"]
+    data = payload["image"]
+    metadata = payload[MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert data["patches"].dtype == torch.uint8
+    assert isinstance(data["vision_normalization"], VisionNormalization)
+    assert metadata.input_partitions["image"]["vision_normalization"].is_shared
+
+    frontend = _initialized_frontend()
+    packed = frontend.build_batched_input([MultimodalParams(multimodal_data=payload)])
+    cpu_patches, _ = _make_processor(
+        tmp_path, image_mean=image_mean, image_std=image_std
+    ).preprocess_image(image)
+    assert packed["image_sizes"] == [(height, width)]
+    assert torch.isfinite(packed["patches"]).all() and torch.isfinite(cpu_patches).all()
+    actual_bits = packed["patches"].view(torch.int16).to(torch.int32)
+    expected_bits = cpu_patches.view(torch.int16).to(torch.int32)
+    actual_ordered = torch.where(actual_bits < 0, -(actual_bits & 0x7FFF), actual_bits)
+    expected_ordered = torch.where(expected_bits < 0, -(expected_bits & 0x7FFF), expected_bits)
+    assert (actual_ordered - expected_ordered).abs().max().item() <= 1
+
+
+def test_gpu_normalization_falls_back_for_float_tensor_images(tmp_path: Path) -> None:
+    gpu_processor = _make_processor(tmp_path, vision_gpu_normalize=True)
+    pil = Image.new("RGB", (4, 4), (16, 32, 48))
+    tensor = torch.rand(3, 4, 4)
+
+    _, single = gpu_processor(
+        {"prompt": "<nemo:img>", "multi_modal_data": {"image": tensor}}, SamplingParams()
+    )
+    _, mixed = gpu_processor(
+        {
+            "prompt": "<nemo:img><nemo:img>",
+            "multi_modal_data": {"image": [pil, tensor]},
+        },
+        SamplingParams(),
+    )
+    for extra in (single, mixed):
+        data = extra["multimodal_data"]["image"]
+        assert data["patches"].dtype == torch.bfloat16
+        assert "vision_normalization" not in data
+        assert (
+            "vision_normalization"
+            not in extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY].input_partitions[
+                "image"
+            ]
+        )
+
+
+def test_gpu_normalized_video_payload_survives_item_selection(tmp_path: Path) -> None:
+    gpu_processor = _make_processor(tmp_path, vision_gpu_normalize=True)
+    _enable_video(gpu_processor)
+    frames = [Image.new("RGB", (4, 4), (16 * i, 8, 4)) for i in range(2)]
+    video = VideoData(frames=frames, metadata={"fps": 2, "frames_indices": [0, 1]})
+    _, extra = gpu_processor(
+        {"prompt": "<nemo:video>", "multi_modal_data": {"video": [video]}}, SamplingParams()
+    )
+    payload = extra["multimodal_data"]
+    data = payload["video"]
+    metadata = payload[MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert data["patches"].dtype == torch.uint8
+    assert "vision_normalization" in data
+
+    selected_metadata = metadata.select([0])
+    selected_data = select_multimodal_fields(data, selected_metadata.input_partitions["video"], [0])
+    assert selected_data["vision_normalization"] is data["vision_normalization"]
+    selected_payload = {
+        "video": selected_data,
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY: selected_metadata,
+    }
+    frontend = _initialized_frontend()
+    packed = frontend.build_batched_input([MultimodalParams(multimodal_data=selected_payload)])
+    assert packed["patches"].dtype == torch.bfloat16
+    assert packed["video_specs"] == [((4, 4), 2, [], 0.0)]
+    cpu_processor = _make_processor(tmp_path)
+    expected = torch.cat([cpu_processor.preprocess_image(frame)[0] for frame in frames])
+    torch.testing.assert_close(packed["patches"], expected, rtol=0, atol=0)
+
+
+def test_gpu_normalization_falls_back_for_mixed_video_frames(tmp_path: Path) -> None:
+    cpu_processor = _make_processor(tmp_path)
+    gpu_processor = _make_processor(tmp_path, vision_gpu_normalize=True)
+    _enable_video(gpu_processor)
+    frames = [
+        Image.new("RGB", (4, 4), (16, 32, 48)),
+        torch.full((3, 4, 4), 0.25, dtype=torch.float32),
+    ]
+    video = VideoData(frames=frames, metadata={"fps": 2, "frames_indices": [0, 1]})
+
+    _, extra = gpu_processor(
+        {"prompt": "<nemo:video>", "multi_modal_data": {"video": [video]}}, SamplingParams()
+    )
+
+    payload = extra["multimodal_data"]
+    data = payload["video"]
+    metadata = payload[MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert data["patches"].dtype == torch.bfloat16
+    assert "vision_normalization" not in data
+    assert "vision_normalization" not in metadata.input_partitions["video"]
+    expected = torch.cat([cpu_processor.preprocess_image(frame)[0] for frame in frames])
+    torch.testing.assert_close(data["patches"], expected, rtol=0, atol=0)
+
+
+def test_uint8_patches_require_vision_normalization() -> None:
+    frontend = _initialized_frontend()
+    patches = torch.zeros((4, 12), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="require VisionNormalization"):
+        frontend.build_batched_input([_param("image", patches)])
+    with pytest.raises(ValueError, match="normalized to bfloat16"):
+        frontend.encode_tower_batched(patches, [(1, 2, 2)], [4])
+
+
 def test_video_frame_limit(processor: ShortcutInputProcessor) -> None:
     frames = [Image.new("RGB", (4, 4))] * 65
     with pytest.raises(ValueError, match="at most 64 frames"):
@@ -192,6 +419,10 @@ def test_chat_placeholder_and_disabled_encoder(
     chat_config = load_pretrained_config(str(path))
     enabled = create_input_processor(str(path), processor.tokenizer)
     assert isinstance(enabled, ShortcutInputProcessor)
+    assert not enabled._vision_gpu_normalize
+    gpu_enabled = create_input_processor(str(path), processor.tokenizer, vision_gpu_normalize=True)
+    assert isinstance(gpu_enabled, ShortcutInputProcessor)
+    assert gpu_enabled._vision_gpu_normalize
     model_type = resolve_top_level_model_type(chat_config)
     assert retrieve_multimodal_placeholder(model_type, "image", 1) == "<nemo:img>"
 
@@ -242,6 +473,18 @@ def test_chat_placeholder_and_disabled_encoder(
     assert model.embedding_dtype == torch.bfloat16
     assert model.text_embedding_layer.weight is model.llm.model.w["embed"]
     assert model.text_embedding_layer(torch.tensor([1])).shape == (1, text.hidden_size)
+    assert model.llm.model.supports_prefill_cuda_graph is True
+    text_only = model.prepare_breakable_cuda_graph_inputs({"input_ids": torch.tensor([1, 2])})
+    assert text_only["input_ids"] is None
+    torch.testing.assert_close(
+        text_only["inputs_embeds"], model.text_embedding_layer(torch.tensor([1, 2]))
+    )
+    fused = torch.randn(3, text.hidden_size, dtype=torch.bfloat16)
+    fused_inputs = model.prepare_breakable_cuda_graph_inputs(
+        {"input_ids": torch.tensor([1, 2, 3]), "inputs_embeds": fused}
+    )
+    assert fused_inputs["input_ids"] is None
+    assert fused_inputs["inputs_embeds"] is fused
     assert model.multimodal_token_ids.tolist() == [1]
     assert model.lora_owner.module_path == "llm.model"
     assert model.requires_kv_cache_manager_v2()
@@ -314,6 +557,37 @@ def test_chat_placeholder_and_disabled_encoder(
     for kind in ("image", "video"):
         with pytest.raises(ValueError, match=f"no local multimodal encoder for {kind}"):
             _validate_multimodal_input(model, {kind: {}})
+
+
+def test_routed_targets_opt_in_to_multimodal_breakable_cuda_graphs() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.multimodal import (
+        ShortcutBf16ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.multimodal import (
+        ShortcutBf16Sm90ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.multimodal import (
+        ShortcutMxfp8ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.multimodal import (
+        ShortcutMxfp8Sm90ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.multimodal import (
+        ShortcutNvfp4ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.multimodal import (
+        ShortcutNvfp4Sm90ForConditionalGenerationV2,
+    )
+
+    for cls in (
+        ShortcutBf16ForConditionalGenerationV2,
+        ShortcutBf16Sm90ForConditionalGenerationV2,
+        ShortcutMxfp8ForConditionalGenerationV2,
+        ShortcutMxfp8Sm90ForConditionalGenerationV2,
+        ShortcutNvfp4ForConditionalGenerationV2,
+        ShortcutNvfp4Sm90ForConditionalGenerationV2,
+    ):
+        assert vars(cls)["supports_multimodal_breakable_cuda_graph"] is True
 
 
 def _small_media_config() -> NemotronShortcutConfig:

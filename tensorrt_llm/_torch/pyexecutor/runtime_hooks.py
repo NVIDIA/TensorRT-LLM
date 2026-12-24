@@ -451,7 +451,7 @@ class RuntimeHooks:
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
     # engine's default margin (1 GiB). The KV cache budget does not change.
     torch_mem_safety_margin: Optional[int] = None
-    # With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0), the
+    # With long-prefill demotion enabled by config or environment, the
     # KV cache manager V2 scheduler classifies context requests by the prefix cache rather than
     # the router's estimate alone: an estimate above the threshold is checked once against the
     # radix tree (read-only probe), a request that already holds its cache is judged by its exact
@@ -571,7 +571,8 @@ class RuntimeHooks:
     # lower tier reserves completion headroom per admitted request.
     disagg_gen_completion_reservation: bool = False
     # Pin the executor thread to this many dedicated physical cores on its GPU's NUMA node (host_stall.py; 0: no pin).
-    # Read at executor loop entry; TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
+    # Read at executor loop entry, and once the model is loaded, where a pin keeps the executor's result host waits
+    # spinning (host_completion.py); TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
     # MV2-EXCEPTION(modelcore): engine executor loop - executor_thread_pin_cores: pins the executor thread to N cores on
     # its GPU's NUMA node; host threading is the executor's.
     executor_thread_pin_cores: int = 0

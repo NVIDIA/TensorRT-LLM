@@ -255,3 +255,67 @@ def test_direct_mapper_rejects_unsupported_mm_disagg_and_external_tensors() -> N
     mapped_ext = direct_mapper.map_request_proto(req_ext)
     assert mapped_ext.meta.handle == 5
     assert mapped_ext.generation_request._accepts_external_tensor_results is False
+
+
+def test_whisper_suppress_token_ids_parity_and_validation() -> None:
+    """Direct mapper must match zmq_wire Whisper token suppression semantics and bounds checks."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+    req = pb.request_pb2.Request(
+        handle=77,
+        prompt_tokens=[10, 20],
+        streaming=True,
+        stop=pb.request_pb2.StopParams(
+            end_id=2,
+            begin_suppress_token_ids=[7, 9, 7],
+            suppress_token_ids=[3, 5, 3],
+        ),
+    )
+    fake_worker = SimpleNamespace(vocab_size=128, engine=None)
+    direct_req = direct_mapper.map_request_proto(req, vocab_size=128).generation_request
+    zmq_req = zmq_worker_bridge._reconstruct_generation_request(
+        zmq_codec.decode_request_proto(req), worker=fake_worker
+    )
+
+    direct_lps = direct_req.sampling_params.logits_processor
+    zmq_lps = zmq_req.sampling_params.logits_processor
+    assert isinstance(direct_lps, list) and len(direct_lps) == 1
+    assert isinstance(zmq_lps, list) and len(zmq_lps) == 1
+    assert isinstance(direct_lps[0], _WhisperSuppressTokensLogitsProcessor)
+    assert direct_lps[0].suppress_token_ids == zmq_lps[0].suppress_token_ids == (3, 5)
+    assert direct_lps[0].begin_suppress_token_ids == zmq_lps[0].begin_suppress_token_ids == (7, 9)
+    assert direct_req.sampling_params._begin_suppress_token_ids == ()
+    assert zmq_req.sampling_params._begin_suppress_token_ids == ()
+
+    for field, bad_ids in (
+        ("begin_suppress_token_ids", [-1]),
+        ("begin_suppress_token_ids", [128]),
+        ("suppress_token_ids", [-2]),
+        ("suppress_token_ids", [200]),
+    ):
+        bad_req = pb.request_pb2.Request(
+            handle=78,
+            prompt_tokens=[10, 20],
+            stop=pb.request_pb2.StopParams(end_id=2, **{field: bad_ids}),
+        )
+        with pytest.raises(ValueError, match=field):
+            direct_mapper.map_request_proto(bad_req, vocab_size=128)
+        with pytest.raises(ValueError, match=field):
+            zmq_worker_bridge._reconstruct_generation_request(
+                zmq_codec.decode_request_proto(bad_req), worker=fake_worker
+            )
+
+    for field in ("begin_suppress_token_ids", "suppress_token_ids"):
+        oversized_req = pb.request_pb2.Request(
+            handle=79,
+            prompt_tokens=[10, 20],
+            stop=pb.request_pb2.StopParams(end_id=2, **{field: [1] * 4097}),
+        )
+        with pytest.raises(ValueError, match="maximum length"):
+            direct_mapper.map_request_proto(oversized_req, vocab_size=128)
+        with pytest.raises(ValueError, match="maximum length"):
+            zmq_worker_bridge._reconstruct_generation_request(
+                zmq_codec.decode_request_proto(oversized_req), worker=fake_worker
+            )

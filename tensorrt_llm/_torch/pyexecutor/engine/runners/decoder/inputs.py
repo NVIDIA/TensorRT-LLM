@@ -23,6 +23,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.distributed import Distributed, allgather
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
 from tensorrt_llm._torch.metadata import KVCacheParams
@@ -36,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
+    DSparkCUDAGraphRunner,
     get_mrope_dummy_seq_slot,
 )
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
@@ -608,11 +610,12 @@ class DecoderInputPreparer:
             )
             from tensorrt_llm.version import __version__ as trtllm_version
 
+            dspark_config: DSparkDecodingConfig = spec_config
             self._dspark_sps_cost_table = load_runtime_sps_cost_table(
                 table_path,
                 graph_batch_sizes=self._config.cuda_graph_batch_sizes,
-                max_draft_len=int(spec_config.max_draft_len),
-                minimum_predicted_gain=float(spec_config.confidence_min_predicted_gain),
+                max_draft_len=int(dspark_config.max_draft_len),
+                minimum_predicted_gain=float(dspark_config.confidence_min_predicted_gain),
                 live_setup=CostTableSetup(
                     gpu=torch.cuda.get_device_name(self._buffers.input_ids_cuda.device),
                     world_size=int(self.mapping.world_size),
@@ -3873,7 +3876,7 @@ class DecoderInputPreparer:
         the latest record.
         """
         if self._prepare_inputs_event is None:
-            self._prepare_inputs_event = torch.cuda.Event()
+            self._prepare_inputs_event = host_completion_event("fence")
         self._prepare_inputs_event.record(current_cuda_stream())
 
     def wait_for_input_copy(self) -> None:
@@ -4327,7 +4330,7 @@ class DecoderInputPreparer:
         the remaining low/high rows without publishing output or KV ownership
         for a real request.
         """
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         # Cleared on entry so every early return leaves no stale value: a
         # bucket carried over from a previous step would key into the wrong
         # graph. The padded row count follows the same rule.
@@ -4539,7 +4542,7 @@ class DecoderInputPreparer:
             select_windows_device,
         )
 
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         budget = self._dspark_device_budget
         self._dspark_device_budget = None
         if budget is None or runner.agreed_ragged_bucket is None:

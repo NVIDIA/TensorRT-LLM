@@ -9,7 +9,7 @@ import dataclasses
 import math
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence, Sized
+from collections.abc import Callable, Sequence, Sized
 from typing import Protocol
 
 from google.protobuf.message import DecodeError
@@ -18,8 +18,10 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
 from tensorrt_llm.bindings import executor as tllm
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.logprobs_csr import extract_row_logprobs_csr
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.utils import ResponseWrapper, is_context_length_exceeded_message
+from tensorrt_llm.executor.worker_capabilities import resolve_worker_vocab_size
 from tensorrt_llm.executor.worker_metrics import read_kv_capacity_proto, read_load_info_proto
 from tensorrt_llm.logger import logger
 
@@ -103,7 +105,6 @@ class _RingModuleProto(Protocol):
     ROW_FLAG_REQUEST_DONE: int
     ROW_FLAG_HAS_EXTRA: int
     ROW_FLAG_HAS_LOGPROBS: int
-    ROW_FLAG_OMIT_FIRST_LOGPROB: int
     ROW_FLAG_HAS_CUM_LOGPROB: int
 
 
@@ -126,7 +127,10 @@ class DirectRuntimeConfig:
         fatal_drain_timeout_s: Maximum seconds to wait after an engine fatal
             error is observed for already-published engine responses to finish
             draining before sweeping remaining live requests with
-            ``ENGINE_DEAD`` and transitioning the server to ``DEAD``. Must be
+            ``ENGINE_DEAD`` and transitioning the server to ``DEAD``. While this
+            window is active, newly drained ingress requests receive
+            ``ERROR_CODE_DRAINING`` (``RETRY_SCOPE_SAME_REQUEST``,
+            ``engine_fatal=False``) so frontends can retry elsewhere. Must be
             finite and non-negative.
     """
 
@@ -260,114 +264,6 @@ def _extract_result_metrics(raw_response: object) -> _ResultMetrics:
     )
 
 
-def _extract_row_logprobs(
-    lp_seq: object,
-    tokens: Sequence[int],
-    *,
-    allow_omit_first: bool = False,
-) -> tuple[list[float], list[int], list[int], list[int], list[float], bool]:
-    """Flatten per-token logprobs into RowSidecar CSR columns (sampled, rank, offsets, ids, lps, omit_first)."""
-    if not isinstance(lp_seq, Sequence) or not tokens:
-        return [], [], [], [], [], False
-    omit_first = False
-    if len(lp_seq) > len(tokens):
-        aligned_lps = lp_seq[: len(tokens)]
-        aligned_toks = tokens
-    elif allow_omit_first and len(lp_seq) == len(tokens) - 1:
-        omit_first = True
-        aligned_lps = lp_seq
-        aligned_toks = tokens[1:]
-    elif len(lp_seq) == len(tokens):
-        aligned_lps = lp_seq
-        aligned_toks = tokens
-    else:
-        return [], [], [], [], [], False
-
-    sampled: list[float] = []
-    ranks: list[int] = []
-    topk_offsets: list[int] = [0]
-    topk_ids: list[int] = []
-    topk_lps: list[float] = []
-    has_rank = False
-    has_topk = False
-
-    if omit_first:
-        sampled.append(float("nan"))
-        ranks.append(0)
-        topk_offsets.append(0)
-
-    for tid, entry in zip(aligned_toks, aligned_lps):
-        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
-            sampled.append(float(entry))
-            ranks.append(0)
-            topk_offsets.append(len(topk_ids))
-        elif isinstance(entry, Mapping):
-            target_tid = int(tid)
-            chosen_lp = float("nan")
-            chosen_rank = 0
-            raw_items: list[tuple[int, float, int]] = []
-            for raw_k, raw_v in entry.items():
-                cand_tid = int(raw_k)
-                if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
-                    lp_val = float(raw_v)
-                    rk_val = 0
-                else:
-                    lp_val = float(getattr(raw_v, "logprob", float("nan")))
-                    rk_val = int(getattr(raw_v, "rank", 0) or 0)
-                if cand_tid == target_tid:
-                    chosen_lp = lp_val
-                    chosen_rank = rk_val
-                raw_items.append((cand_tid, lp_val, rk_val))
-
-            if len(raw_items) == 1 and raw_items[0][0] == target_tid and chosen_rank != 0:
-                cands: list[tuple[int, float]] = []
-            else:
-                non_target_count = sum(1 for cid_i, _, _ in raw_items if cid_i != target_tid)
-                target_outside_topk = chosen_rank > 0 and chosen_rank > non_target_count + 1
-                if not target_outside_topk and non_target_count > 0:
-                    non_target_ranks = [
-                        rk for cid_i, _, rk in raw_items if cid_i != target_tid and rk > 0
-                    ]
-                    if len(non_target_ranks) == non_target_count:
-                        if sorted(non_target_ranks) == list(range(1, non_target_count + 1)) or (
-                            chosen_rank > non_target_count
-                            and max(non_target_ranks) <= non_target_count
-                        ):
-                            target_outside_topk = True
-                cands_with_rank = [
-                    (cid_i, lp_val, rk_val)
-                    for cid_i, lp_val, rk_val in raw_items
-                    if not (target_outside_topk and cid_i == target_tid)
-                ]
-                if any(rk > 0 for _, _, rk in cands_with_rank):
-                    cands_with_rank.sort(
-                        key=lambda item: (item[2] if item[2] > 0 else len(cands_with_rank) + 1)
-                    )
-                cands = [(cid_i, lp_val) for cid_i, lp_val, _ in cands_with_rank]
-
-            if chosen_rank != 0:
-                has_rank = True
-            if cands:
-                has_topk = True
-                for cand_tid, lp_val in cands:
-                    topk_ids.append(cand_tid)
-                    topk_lps.append(lp_val)
-            sampled.append(chosen_lp)
-            ranks.append(chosen_rank)
-            topk_offsets.append(len(topk_ids))
-        else:
-            return [], [], [], [], [], False
-
-    return (
-        sampled,
-        (ranks if has_rank else []),
-        (topk_offsets if has_topk else []),
-        (topk_ids if has_topk else []),
-        (topk_lps if has_topk else []),
-        omit_first,
-    )
-
-
 def _finish_reason_int(reason: tllm.FinishReason | None, *, is_final: bool) -> int:
     if reason is not None:
         return _FINISH_REASON_TO_PROTO.get(reason, int(pb.common_pb2.FINISH_REASON_END_ID))
@@ -473,15 +369,20 @@ class DirectSessionSink:
         if pushed_ok:
             self._server.notify_session_egress(self.session_id)
 
-    def push_direct_error(self, handle: int, code: int, message: str) -> None:
+    def push_direct_error(
+        self,
+        handle: int,
+        code: int,
+        message: str,
+        *,
+        retry_scope: int = int(pb.common_pb2.RETRY_SCOPE_NONE),
+    ) -> None:
         """Emit an immediate terminal ERROR row for a request rejected after ring admission."""
         extra = pb.output_pb2.RowExtra(
             final_info=pb.output_pb2.FinalInfo(
                 usage=pb.output_pb2.Usage(), decoding=pb.output_pb2.DecodingStats()
             ),
-            error=pb.common_pb2.ErrorInfo(
-                code=code, retry_scope=pb.common_pb2.RETRY_SCOPE_NONE, message=message
-            ),
+            error=pb.common_pb2.ErrorInfo(code=code, retry_scope=retry_scope, message=message),
         )
         self._push_direct_terminal_row(handle, int(pb.common_pb2.FINISH_REASON_ERROR), extra)
 
@@ -616,11 +517,7 @@ class DirectSessionSink:
                 else None
             )
         )
-        lp_s, lp_r, lp_off, lp_ids, lp_vals, omit_first = _extract_row_logprobs(
-            row_lp_seq, toks, allow_omit_first=False
-        )
-        if omit_first:
-            flags |= rm.ROW_FLAG_OMIT_FIRST_LOGPROB
+        lp_s, lp_r, lp_off, lp_ids, lp_vals = extract_row_logprobs_csr(row_lp_seq, toks)
         stop_index = _NO_STOP_INDEX
         if finish_val == int(pb.common_pb2.FINISH_REASON_STOP_SEQUENCE):
             stop_index = metrics.stop_index
@@ -861,6 +758,7 @@ class DirectRuntime:
         adapter: DirectWorkerAdapter | None = None,
         config: DirectRuntimeConfig | None = None,
         egress_ring_capacity: int = 8192,
+        vocab_size: int | None = None,
     ) -> None:
         self._worker = worker
         self._server = native_server
@@ -873,6 +771,10 @@ class DirectRuntime:
         )
         self._config = config if config is not None else DirectRuntimeConfig()
         self._egress_ring_capacity = int(egress_ring_capacity)
+        self._vocab_size: int | None = None
+        self.set_vocab_size(
+            vocab_size if vocab_size is not None else resolve_worker_vocab_size(worker)
+        )
         self._ring = native_server.ring_bridge()
 
         self._sinks: dict[int, DirectSessionSink] = {}
@@ -902,6 +804,14 @@ class DirectRuntime:
     @property
     def run_error(self) -> BaseException | None:
         return self._run_error
+
+    def set_vocab_size(self, vocab_size: int | None) -> None:
+        """Update the vocabulary upper bound used by Layer-2 request validation."""
+        self._vocab_size = (
+            vocab_size
+            if isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size > 0
+            else None
+        )
 
     def publish_metrics_once(self) -> None:
         """Refresh KV capacity and load snapshots on the native ControlService.
@@ -998,9 +908,22 @@ class DirectRuntime:
                 self._deferred_cancels.pop(sid, None)
             sink.push_direct_cancelled(handle, cancel_reason)
             return
+        drain_err = self._fatal_drain_error_if_active(_engine_fatal_error(self._worker))
+        if drain_err is not None:
+            sink.push_direct_error(
+                handle,
+                int(pb.common_pb2.ERROR_CODE_DRAINING),
+                f"Engine draining after fatal error: {drain_err}",
+                retry_scope=int(pb.common_pb2.RETRY_SCOPE_SAME_REQUEST),
+            )
+            return
         self._maybe_wait_intake_window()
         try:
-            mapped = map_request_bytes(item.payload, prompt_tokens_override=item.prompt_tokens)
+            mapped = map_request_bytes(
+                item.payload,
+                prompt_tokens_override=item.prompt_tokens,
+                vocab_size=self._vocab_size,
+            )
         except (DecodeError, ValueError) as exc:
             logger.warning(f"Direct submit mapping failed for handle={handle}: {exc}")
             sink.push_direct_error(
@@ -1028,22 +951,33 @@ class DirectRuntime:
                 mapped.meta.handle, int(pb.common_pb2.ERROR_CODE_INTERNAL), str(exc)
             )
 
+    def _fatal_drain_error_if_active(self, engine_err: object) -> str | None:
+        """Start or continue the fatal-error drain window while live requests remain.
+
+        Returns the fatal error message while the drain window is active, or ``None``
+        when ``engine_err`` is ``None``, no live work remains, or the window has expired.
+        """
+        if engine_err is None:
+            return None
+        has_work = self._adapter.has_live_entries() or self._adapter.has_inflight_push()
+        if not has_work:
+            return None
+        msg = str(engine_err)
+        now = time.monotonic()
+        if self._fatal_drain_deadline_mono is None:
+            self._server.enter_draining(msg)
+            self._fatal_drain_deadline_mono = now + float(self._config.fatal_drain_timeout_s)
+        if now < self._fatal_drain_deadline_mono:
+            return msg
+        return None
+
     def _check_fatal_error(self) -> None:
         engine_err = _engine_fatal_error(self._worker)
+        if self._fatal_drain_error_if_active(engine_err) is not None:
+            return
         err = engine_err if engine_err is not None else getattr(self._worker, "_fatal_error", None)
         if err is not None:
-            msg = str(err)
-            has_work = self._adapter.has_live_entries() or self._adapter.has_inflight_push()
-            if engine_err is not None and has_work:
-                now = time.monotonic()
-                if self._fatal_drain_deadline_mono is None:
-                    self._server.enter_draining(msg)
-                    self._fatal_drain_deadline_mono = now + float(
-                        self._config.fatal_drain_timeout_s
-                    )
-                if now < self._fatal_drain_deadline_mono:
-                    return
-            self._adapter.handle_fatal_error(msg)
+            self._adapter.handle_fatal_error(str(err))
             return
         pending = self._adapter.pending_fatal_message
         if (

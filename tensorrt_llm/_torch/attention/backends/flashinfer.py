@@ -1558,9 +1558,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                     key = (mgr.layer_to_pool_mapping_dict[layer_offset],
                            get_scale(layer_idx),
                            get_kv_factor(layer_idx) if get_kv_factor else None)
-                    if (self._has_mixed_precision_staging() and layer_offset
-                            in mgr.mixed_precision_high_layers):
-                        key = ("mixed_precision_staging", )
+                    if self._has_mixed_precision_staging():
+                        mixed_manager: KVCacheManagerV2 = mgr
+                        if layer_offset in mixed_manager.mixed_precision_high_layers:
+                            key = ("mixed_precision_staging", )
                     space_ids.setdefault(key, len(space_ids))
                     layer_space[layer_idx] = space_ids[key]
             if layer_space:
