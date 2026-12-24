@@ -61,8 +61,18 @@ MooncakeTransferStatus::~MooncakeTransferStatus()
                 static_cast<unsigned long long>(mBatchId));
             return;
         }
-        freeBatchLocked();
-        TLLM_LOG_DEBUG("Batch ID %llu freed in ~MooncakeTransferStatus()", static_cast<unsigned long long>(mBatchId));
+        // Poll each task once so Mooncake updates is_finished for already-completed
+        // transfers that were never polled before destruction.
+        for (size_t index = 0; index < mRequestCount; ++index)
+        {
+            transfer_status_t status;
+            (void) getTransferStatus(mEngine.get(), mBatchId, index, &status);
+        }
+        if (!freeBatchLocked())
+        {
+            TLLM_LOG_WARNING("Batch ID %llu is still busy in ~MooncakeTransferStatus() and remains allocated",
+                static_cast<unsigned long long>(mBatchId));
+        }
     }
 }
 
@@ -76,12 +86,14 @@ bool MooncakeTransferStatus::freeBatchLocked() const noexcept
     if (rc == 0)
     {
         mBatchFreed = true;
+        TLLM_LOG_DEBUG("Batch ID %llu freed", static_cast<unsigned long long>(mBatchId));
         return true;
     }
 #ifdef BATCH_CLEANUP_DEFERRED
     if (rc == BATCH_CLEANUP_DEFERRED)
     {
         mBatchFreed = true;
+        TLLM_LOG_DEBUG("Batch ID %llu cleanup deferred", static_cast<unsigned long long>(mBatchId));
         return true;
     }
 #endif
@@ -612,7 +624,18 @@ ConnectionInfoType MooncakeTransferAgent::getLocalConnectionInfo()
         {
             if (active)
             {
-                freeBatchID(engine, batchId);
+                int const freeRc = freeBatchID(engine, batchId);
+#ifdef BATCH_CLEANUP_DEFERRED
+                if (freeRc != 0 && freeRc != BATCH_CLEANUP_DEFERRED)
+#else
+                if (freeRc != 0)
+#endif
+                {
+                    TLLM_LOG_WARNING(
+                        "Failed to free batch ID %llu after submitTransfer failure (code %d); descriptor remains "
+                        "allocated",
+                        static_cast<unsigned long long>(batchId), freeRc);
+                }
             }
         }
     } batchGuard{mEngine.get(), batchId};
