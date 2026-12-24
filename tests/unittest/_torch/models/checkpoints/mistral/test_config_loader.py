@@ -99,6 +99,33 @@ def test_mistral_large3_vision_config_preserves_max_position_embeddings():
 
     assert adapted.text_config.max_position_embeddings == 294912
     assert adapted.text_config.rope_scaling["rope_type"] == "yarn"
+    assert adapted.text_config.rope_scaling["mscale_all_dim"] == 0
+    assert adapted.text_config.rope_scaling["attention_factor"] == 1.0
+    assert "apply_yarn_scaling" not in adapted.text_config.rope_scaling
+
+
+@pytest.mark.parametrize(
+    "yarn,mscale_all_dim,has_attention_factor",
+    [
+        ({"apply_scale": False, "factor": 8.0}, 0, True),
+        ({"apply_scale": True, "factor": 8.0}, 1, False),
+        ({"factor": 8.0}, 1, False),
+    ],
+)
+def test_remap_mistral_yarn_args_apply_scale(yarn, mscale_all_dim, has_attention_factor):
+    config = config_loader._remap_mistral_yarn_args({"yarn": dict(yarn)})
+
+    rope_scaling = config["rope_scaling"]
+    assert rope_scaling["mscale_all_dim"] == mscale_all_dim
+    assert ("attention_factor" in rope_scaling) is has_attention_factor
+    if has_attention_factor:
+        assert rope_scaling["attention_factor"] == 1.0
+    assert "apply_yarn_scaling" not in rope_scaling
+
+
+def test_mistral_large4_rejects_yarn_magnitude_scaling():
+    with pytest.raises(ValueError, match="Mistral-Large-4 requires YaRN without magnitude scaling"):
+        config_loader._adapt_mistral_large4_config({"yarn": {"apply_scale": True}})
 
 
 @pytest.mark.parametrize("explicit_path", [False, True])

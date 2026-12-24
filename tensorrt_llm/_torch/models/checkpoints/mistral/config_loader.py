@@ -167,6 +167,8 @@ def _require_mistral_common_for_mistral_large4() -> None:
 
 def _adapt_mistral_large4_config(config: dict) -> MistralLarge4Config:
     """Adapt the native MLA/DSA language model, preserving the quantized-layer policy."""
+    if (config.get("yarn") or {}).get("apply_scale"):
+        raise ValueError("Mistral-Large-4 requires YaRN without magnitude scaling")
     dsa = config.pop("dsa")
     config.update(
         model_type="mistral_large_4",
@@ -197,8 +199,6 @@ def _adapt_mistral_large4_config(config: dict) -> MistralLarge4Config:
     ]
     config = _remap_mistral_yarn_args(config)
     rope = config.pop("rope_scaling")
-    if rope.pop("apply_yarn_scaling", False):
-        raise ValueError("Mistral-Large-4 requires YaRN without magnitude scaling")
     config["rope_parameters"] = {
         **rope,
         "rope_theta": config["rope_theta"],
@@ -234,13 +234,15 @@ def _remap_mistral_yarn_args(config: dict) -> dict:
         "original_max_position_embeddings": "original_max_position_embeddings",
         "beta": "beta_fast",
         "alpha": "beta_slow",
-        "apply_scale": "apply_yarn_scaling",
     }
     yarn_config = config.get("yarn") or {}
+    apply_scale = yarn_config.pop("apply_scale", True)
     config["rope_scaling"] = {
         "rope_type": "yarn",
-        "mscale_all_dim": 1,
+        "mscale_all_dim": 1 if apply_scale else 0,
     }
+    if not apply_scale:
+        config["rope_scaling"]["attention_factor"] = 1.0
 
     for old_name, new_name in yarn_config_map.items():
         if old_name in yarn_config:
