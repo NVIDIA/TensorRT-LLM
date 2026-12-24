@@ -1091,23 +1091,12 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             numRetries: 3,
         )
 
-        def cleanupCommands = [
-            // .sqsh is shared across jobs (named by image digest), so age-prune
-            // instead of deleting per job; reused images keep a refreshed mtime.
-            "find ${cluster.scratchPath}/users/svc_tensorrt/containers -maxdepth 1 -name 'container-*.sqsh' -mtime +10 -delete 2>/dev/null || true",
-            "find ${cluster.scratchPath}/users/svc_tensorrt/containers -maxdepth 1 \\( -name 'container-*.tmp' -o -name 'container-*.lock' \\) -mtime +1 -delete 2>/dev/null || true",
-            // Fat sqsh files are shared across jobs (keyed by commit, image, package and builder
-            // script), so age-prune rather than delete per job; reused ones keep a refreshed mtime.
-            "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh' -mtime +2 -delete 2>/dev/null || true",
-            "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh.*.tmp' -mtime +1 -delete 2>/dev/null || true",
-            // Keep the job workspace (job-output.log etc.) for debugging; the
-            // PruneSlurmOutputs job in trt-llm-automation-tools (prune-slurm-outputs/)
-            // removes it after the retention period and reads these paths, so keep both
-            // in sync. Drop the S3 spool and anything holding credentials right away: the launch
-            // script embeds HF/GitHub tokens and OpenSearch credentials, and the
-            // netrc files hold the Artifactory credentials.
-            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
-        ].join(" ; ")
+        // The scheduled pruner owns shared images and retained workspaces.
+        // Remove this job's spool and credential-bearing files immediately.
+        def cleanupCommands = "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key " +
+            "${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config " +
+            "${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc " +
+            "${jobWorkspace}/fat-artifactory-netrc || true"
         LocalTimeout.convert("clean up the SLURM workspace") { Utils.exec(
             pipeline,
             script: Utils.sshUserCmd(
@@ -1157,12 +1146,6 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
             // The fat sqsh builder's netrc, in case neither the builder nor Prepare Container
             // removed it.
             "rm -f /home/svc_tensorrt/bloom/scripts/${nodeName}/fat-artifactory-netrc || true",
-            // .sqsh is shared across jobs (named by image digest), so age-prune
-            // instead of deleting per job; reused images keep a refreshed mtime.
-            "find ${cluster.scratchPath}/users/svc_tensorrt/containers -maxdepth 1 -name 'container-*.sqsh' -mtime +10 -delete 2>/dev/null || true",
-            "find ${cluster.scratchPath}/users/svc_tensorrt/containers -maxdepth 1 \\( -name 'container-*.tmp' -o -name 'container-*.lock' \\) -mtime +1 -delete 2>/dev/null || true",
-            "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh' -mtime +2 -delete 2>/dev/null || true",
-            "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh.*.tmp' -mtime +1 -delete 2>/dev/null || true",
         ].join(" ; ")
         LocalTimeout.convert("clean up the node workspace") { Utils.exec(
             pipeline,
