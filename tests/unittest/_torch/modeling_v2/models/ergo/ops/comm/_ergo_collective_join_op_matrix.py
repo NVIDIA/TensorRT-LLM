@@ -31,6 +31,9 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_collective_join i
     ergo_collective_experts,
     ergo_collective_join,
 )
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_pair_exchange import (
+    ergo_pair_exchange,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts import (
     kernel_scales,
     kernel_weights,
@@ -170,6 +173,35 @@ def check_experts(plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool
 
 
 @torch.no_grad()
+def check_pair_exchange(plan: CollectiveResidualPlan) -> None:
+    """Reuse the inactive join arena for two neighboring ranks' BF16 messages."""
+    _, local, _, peers, _ = plan.storage
+    rank = plan.rank % 2
+    peer = peers[plan.rank ^ 1]
+    for cell in ergo_pair_exchange.CELLS:
+        rows = cell.spec["rows"]
+        size = max(rows) * HIDDEN * 2
+        assert plan.data_bytes >= 2 * size + 512
+        local.zero_()
+        state = local.view(torch.int32)[(2 * size + 256) // 4 :][:2]
+        channel = (local.data_ptr(), peer.data_ptr(), state)
+        torch.cuda.synchronize()
+        dist.barrier()
+        gen = torch.Generator(device="cuda").manual_seed(cell.seed_base() + plan.rank // 2)
+        for n, scatter in product(rows, (False, True)):
+            inputs = torch.randn(
+                2, n * (1 + scatter), HIDDEN, dtype=torch.bfloat16, device="cuda", generator=gen
+            )
+            args = (rank, channel, size)
+            ergo_pair_exchange.is_valid(inputs[rank], *args, scatter=scatter)
+            actual = ergo_pair_exchange(inputs[rank], *args, scatter=scatter)
+            expected = ergo_pair_exchange.reference(inputs.unbind(), *args, scatter=scatter)
+            assert torch.equal(actual, expected)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+
+@torch.no_grad()
 def check_rank(rank: int) -> None:
     """Run every cell on the current NVLink group."""
     ranks = dist.get_world_size()
@@ -207,6 +239,8 @@ def check_rank(rank: int) -> None:
         check_experts(plan, replicas, enable_pdl)
         torch.cuda.synchronize()
         dist.barrier()
+        if ranks == 16 and replicas and enable_pdl:
+            check_pair_exchange(plan)
 
 
 def main() -> None:

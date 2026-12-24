@@ -52,7 +52,7 @@ _MAX_EXPERTS = 256
 def _router_kernel(
     logits_ptr,  # [T, EXPERTS] fp32
     bias_ptr,  # [EXPERTS] fp32
-    ids_ptr,  # [T, TOP_K] int32
+    ids_ptr,  # [T, TOP_K] int32 or native int64
     weights_ptr,  # [T, TOP_K] fp32
     scale,
     EXPERTS: tl.constexpr,
@@ -112,7 +112,9 @@ def _router_logits_kernel(
 
 class ErgoRouter(OpWrapper):
     """`logits` `[T, E]` fp32, `router_bias` `[E]` fp32 ->
-    `(ids [T, top_k] int32, weights [T, top_k] fp32)`."""
+    `(ids [T, top_k], weights [T, top_k] fp32)`.
+
+    The default ID type is int32. A native exchange provides disjoint int64 and FP32 destinations."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -141,10 +143,15 @@ class ErgoRouter(OpWrapper):
         router_bias: torch.Tensor,
         top_k: int,
         routed_scaling_factor: float,
+        *,
+        routes: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens, experts = logits.shape
-        ids = torch.empty((tokens, top_k), dtype=torch.int32, device=logits.device)
-        weights = torch.empty((tokens, top_k), dtype=torch.float32, device=logits.device)
+        if routes is None:
+            ids = torch.empty((tokens, top_k), dtype=torch.int32, device=logits.device)
+            weights = torch.empty((tokens, top_k), dtype=torch.float32, device=logits.device)
+        else:
+            ids, weights = routes
         _router_kernel[(tokens,)](
             logits,
             router_bias,
@@ -163,6 +170,8 @@ class ErgoRouter(OpWrapper):
         router_bias: torch.Tensor,
         top_k: int,
         routed_scaling_factor: float,
+        *,
+        routes: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The same arithmetic in fp64, plain torch. A stable sort keeps exactly equal scores
         in id order, so a tie goes to the lower id as in the kernel."""
@@ -171,6 +180,8 @@ class ErgoRouter(OpWrapper):
         ids = ranked[:, :top_k]
         selected = torch.nn.functional.logsigmoid(logits.double().gather(1, ids))
         weights = torch.softmax(selected, dim=-1) * routed_scaling_factor
+        if routes is not None:
+            return ids.contiguous(), weights.float()
         return ids.to(torch.int32), weights.float()
 
     def is_valid(
@@ -179,6 +190,8 @@ class ErgoRouter(OpWrapper):
         router_bias: torch.Tensor,
         top_k: int,
         routed_scaling_factor: float,
+        *,
+        routes: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.dim() == 2, (
             "logits are fp32 [T, E]: bf16 logits lose the differences the top-k decides on"
@@ -188,6 +201,23 @@ class ErgoRouter(OpWrapper):
         assert router_bias.is_contiguous(), "the kernel reads the bias as adjacent elements"
         assert 0 < top_k <= logits.shape[1]
         assert logits.shape[1] <= _MAX_EXPERTS, "the kernel sorts at most 256 experts"
+        if routes is not None:
+            ids, weights = routes
+            assert ids.shape == weights.shape == (logits.shape[0], top_k)
+            assert ids.dtype == torch.int64 and weights.dtype == torch.float32
+            assert ids.device == weights.device == logits.device
+            assert ids.is_contiguous() and weights.is_contiguous()
+            for dst, src in (
+                (ids, weights),
+                (ids, logits),
+                (weights, logits),
+                (ids, router_bias),
+                (weights, router_bias),
+            ):
+                assert (
+                    dst.data_ptr() + dst.nbytes <= src.data_ptr()
+                    or src.data_ptr() + src.nbytes <= dst.data_ptr()
+                )
 
 
 #: The largest step the dot-product kernel is certified at: its largest cell below. A

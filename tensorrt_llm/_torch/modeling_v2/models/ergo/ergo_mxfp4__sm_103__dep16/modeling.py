@@ -14,12 +14,14 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
 from ..core import (
     ErgoDecoder,
     ErgoModel,
+    ExpertStep,
     LayerWeights,
     PagedModel,
     PlainDecodeTarget,
@@ -31,11 +33,15 @@ from ..core import (
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
+from ..ops.comm.ergo_pair_exchange import ergo_pair_exchange
+from ..ops.moe.context_experts import DecodeExperts
 from ..ops.moe.ergo_mxfp4_experts import DEP16_MAX_VERIFY_BATCH, ergo_mxfp4_experts
-from ..ops.residual.ergo_gated_residual import VerifyResidualPlan
+from ..ops.moe.ergo_router import DOT_ROWS, ergo_router
+from ..ops.residual.ergo_gated_residual import VerifyResidualPlan, ergo_feed_forward_join
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
 
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
     from ..kernels.routed_experts import DecodeExpertPlan
@@ -93,6 +99,7 @@ class DecodeTarget(StagedDecodeTarget):
 
     def prepare_communication(self) -> None:
         core = self.core
+        core._decode_experts = None
         if self._shared_stream is None or not core.attention_dp:
             return
         plan = self._verify_expert_plan
@@ -110,6 +117,11 @@ class DecodeTarget(StagedDecodeTarget):
         core.comm = prepare_expert_exchange(core, plan is not None, rows[-1])
         if core.comm is not None:
             self._verify_rows = rows
+            # The sentinel setup vote already checked this limit on every rank.
+            if rows[-1] >= DecodeExperts.verify_rows[0]:
+                core._decode_experts = DecodeExperts.prepare(
+                    core.model_config.mapping, self._decode_expert_layout
+                )
         if plan is not None:
             self._verify_sms = plan.num_sms
             self._dp_verify_experts = functools.partial(
@@ -137,6 +149,132 @@ class DecodeTarget(StagedDecodeTarget):
                     ValueError,
                 ) as exc:
                     logger.warning(f"Using the Triton verification join: {exc}")
+
+    def _decode_expert_layout(self) -> tuple[list[int], Callable] | None:
+        """Check the optional kernel and the paired exchange before allocating either."""
+        from . import native_ops
+
+        core = self.core
+        device = core.w["final_norm"].device
+        first = core.rank // 2 * 2
+        if (
+            native_ops is None
+            or core._shared_group != [first, first + 1]
+            or core.dims.expert_offset != core.rank * 16
+            or core.dims.replica_offset is not None
+            or not hasattr(torch.ops.trtllm, "ep2_p2p_exchange_v256")
+            or not hasattr(torch.ops.trtllm, "engram_sm103_supported")
+            or not torch.ops.trtllm.engram_sm103_supported()
+        ):
+            return None
+        layout = native_ops.decode_expert_layout()
+        if not DecodeExperts.eligible(
+            core.model_config.mapping, device, self._layers, core.checkpoint.rms_norm_eps, layout
+        ):
+            return None
+        return layout, native_ops.decode_experts
+
+    def _bind_expert_step(
+        self, rows: int, spec_metadata: DFlashSpecMetadata | None
+    ) -> ExpertStep | None:
+        plan = self.core._decode_experts
+        if plan is None or rows not in plan.verify_rows or spec_metadata is None:
+            return None
+        # Compare the counts every rank received, including generation padding.
+        # Equal token counts alone could also describe a mixed batch on another rank.
+        batch = [rows // QUERY_ROWS] * plan.ep_size
+        if (
+            spec_metadata.all_rank_num_seqs != batch
+            or spec_metadata.all_rank_num_gens != batch
+            or spec_metadata.all_rank_draft_lens != [QUERY_ROWS - 1] * plan.ep_size
+            or spec_metadata.is_ragged_verify
+            or spec_metadata.is_spec_dec_tree
+            or spec_metadata.is_spec_dec_dynamic_tree
+        ):
+            return None
+        inputs = plan.inputs(rows)
+        return ExpertStep(inputs, functools.partial(self._paired_feed_forward, plan, inputs))
+
+    def _paired_feed_forward(
+        self,
+        plan: DecodeExperts,
+        inputs: tuple[torch.Tensor, torch.Tensor],
+        layer: LayerWeights,
+        x: torch.Tensor,
+        h: torch.Tensor,
+        next_norm: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Overlap only local shared-expert projections with the cooperative expert launch."""
+        core, side = self.core, self._shared_stream
+        assert side is not None and layer.owner is not None
+        assert layer.shared_up is not None and layer.shared_down is not None
+        assert (
+            layer.router is not None
+            and layer.router_bias is not None
+            and layer.shared_norm is not None
+        )
+        main = torch.cuda.current_stream(x.device)
+        rank, rows = plan.ep_rank % 2, x.size(0)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            gathered = ergo_pair_exchange(
+                x, rank, plan.shared_channel(0), plan.shared_slot_bytes, scatter=False
+            )
+            ready = side.record_event()
+            up = self._project(
+                gathered.flatten(0, 1), layer.shared_up, "shared_up", True, self._enable_pdl
+            )
+            partial = cublas_mm(self._activate(up, self._enable_pdl), layer.shared_down)
+
+        cfg, d = core.checkpoint, core.dims
+        logits = self._router_logits(x, layer.router, DOT_ROWS)
+        ids, weights = ergo_router(
+            logits,
+            layer.router_bias,
+            d.top_k,
+            cfg.moe_routed_scaling_factor,
+            routes=(plan.ids[:rows], plan.weights[:rows]),
+        )
+        # The cooperative grid needs all SMs. Complete both peers' gathers first.
+        main.wait_event(ready)
+        expert = layer.owner
+        routed = ergo_mxfp4_experts(
+            inputs,
+            ids,
+            weights,
+            expert.fc1_w,
+            expert.fc1_s,
+            expert.fc2_w,
+            expert.fc2_s,
+            self._scale_ones,
+            expert.norm,
+            d.num_experts,
+            d.top_k,
+            d.inter,
+            d.expert_offset,
+            d.local_experts,
+            cfg.rms_norm_eps,
+            d.dtype,
+            None,
+            self._enable_pdl,
+            dep16_verify=True,
+            exchange=plan,
+        )
+        main.wait_stream(side)
+        shared = ergo_pair_exchange(
+            partial, rank, plan.shared_channel(1), plan.shared_slot_bytes, scatter=True
+        )
+        return ergo_feed_forward_join(
+            routed,
+            shared,
+            layer.shared_norm,
+            h,
+            layer.post_ffn_norm,
+            layer.ffn_branch,
+            layer.ffn_residual,
+            next_norm,
+            cfg.rms_norm_eps,
+        )
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         global_attention, local = super()._step_attention(md)

@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
 
 # FlashInfer exchange width when native context experts are unavailable.
-_EXCHANGE_ROWS = 4096
+_EXCHANGE_ROWS = ContextExperts.fallback_rows
 
 
 class PrefillTarget(StagedPrefillTarget):
@@ -96,36 +96,14 @@ class ContextDecoder(StagedDecoder):
             or self._prefill is None
             or not self.attention_dp
             or self.model_config.max_num_tokens != 8192
-            or (mapping.world_size, mapping.tp_size, mapping.moe_ep_size, mapping.moe_tp_size)
-            != (8, 8, 8, 1)
-            or mapping.gpus_per_node != 4
             or d.expert_offset != self.rank * 32
             or d.replica_offset is not None
-            or device.index != torch.cuda.current_device()
-            or not 0 < self.checkpoint.rms_norm_eps < float("inf")
         ):
             return None
-        shapes = ((32, 4096, 4096), (32, 4096, 256), (32, 8192, 2048), (32, 8192, 128), (32, 8192))
-        for layer in self._prefill._layers:
-            if layer.router is None:
-                continue
-            if layer.owner is None:
-                return None
-            for i, (tensor, shape) in enumerate(zip(layer.owner, shapes, strict=True)):
-                if (
-                    tensor.device != device
-                    or tensor.shape != shape
-                    or tensor.dtype != (torch.float32 if i == 4 else torch.uint8)
-                    or not tensor.is_contiguous()
-                    or tensor.data_ptr() % 128
-                ):
-                    return None
         layout = native_ops.context_expert_layout()
-        if not layout:
-            return None
-        # Keep headroom for a full fallback tile until every peer accepts the layout.
-        scratch = _EXCHANGE_ROWS * mapping.moe_ep_size * d.top_k * d.hidden * 2
-        if torch.cuda.mem_get_info(device)[0] < layout[0] + scratch:
+        if not ContextExperts.eligible(
+            mapping, device, self._prefill._layers, self.checkpoint.rms_norm_eps, layout
+        ):
             return None
         return layout, native_ops.context_experts
 

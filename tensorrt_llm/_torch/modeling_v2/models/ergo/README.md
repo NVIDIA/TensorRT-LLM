@@ -333,6 +333,18 @@ verification. Batch sizes count requests per rank after graph padding.
   in FP32 for all batches on this path. It then rounds the sum to
   BF16 before normalization.
 
+On DP16, uniform verification with 14 or 16 requests per rank can run a
+single cooperative kernel for routed experts. It reads MXFP4 weights and
+MXFP8 activations. Pairs of ranks exchange BF16 rows for the shared expert.
+The residual join sums the two BF16 contributions in FP32.
+
+This path requires the SM103a native library, 152 SMs per GPU and 76 resident
+two-block clusters. All ranks check support before they reserve the
+workspace. It uses about 320 MiB per GPU before multicast alignment.
+With 512 MiB alignment the allocation and pointer tables use about 514 MiB.
+The exchange for other graph sizes remains available. A rank group that
+cannot use the cooperative kernel keeps the standard exchange.
+
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 5–10 requests per rank and DP16 for 2–9. Other batch sizes keep the
 regular attention path.

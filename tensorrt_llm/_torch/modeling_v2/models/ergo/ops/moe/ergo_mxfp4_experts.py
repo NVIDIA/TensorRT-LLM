@@ -44,7 +44,7 @@ import triton.language as tl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 
-from .context_experts import ContextExperts
+from .context_experts import ContextExperts, DecodeExperts
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
@@ -582,8 +582,19 @@ class ErgoMxfp4Experts(OpWrapper):
         if isinstance(exchange, ContextExperts):
             # The residual join places both local tensors directly in the exchange.
             tokens = data.shape[0]
-            exchange.ids[:tokens].copy_(topk_ids)
-            exchange.weights[:tokens].copy_(topk_weights)
+            if isinstance(exchange, DecodeExperts):
+                if (
+                    not dep16_verify
+                    or exchange_rows is not None
+                    or decode_plan is not None
+                    or not exchange.owns_inputs(data, scales, topk_ids, topk_weights)
+                ):
+                    raise ValueError(
+                        "DEP16 verification requires the native activation and route slots"
+                    )
+            else:
+                exchange.ids[:tokens].copy_(topk_ids)
+                exchange.weights[:tokens].copy_(topk_weights)
             return exchange.launch(
                 exchange.peer_buffers,
                 exchange.ep_rank,
@@ -790,8 +801,12 @@ class ErgoMxfp4Experts(OpWrapper):
             assert exchange is not None and isinstance(x, tuple)
         if isinstance(exchange, ContextExperts):
             assert isinstance(x, tuple)
-            assert x[0].data_ptr() == exchange.data.data_ptr()
-            assert x[1].data_ptr() == exchange.scales.data_ptr()
+            if isinstance(exchange, DecodeExperts):
+                assert dep16_verify and exchange_rows is None
+                assert exchange.owns_inputs(*x, topk_ids, topk_weights)
+            else:
+                assert x[0].data_ptr() == exchange.data.data_ptr()
+                assert x[1].data_ptr() == exchange.scales.data_ptr()
         if isinstance(x, tuple):
             x, scales = x
             assert x.dtype == torch.float8_e4m3fn and x.ndim == 2 and x.shape[1] % 32 == 0
@@ -808,19 +823,23 @@ class ErgoMxfp4Experts(OpWrapper):
         assert x.ndim == 2
         tokens, hidden = x.shape
         if isinstance(exchange, ContextExperts):
-            assert exchange_rows is not None and len(exchange_rows) == exchange.ep_size
-            assert 0 < min(exchange_rows) <= max(exchange_rows) <= exchange.max_num_tokens_per_rank
-            assert tokens == exchange_rows[exchange.ep_rank]
+            if not isinstance(exchange, DecodeExperts):
+                assert not dep16_verify
+                assert exchange_rows is not None and len(exchange_rows) == exchange.ep_size
+                assert (
+                    0 < min(exchange_rows) <= max(exchange_rows) <= exchange.max_num_tokens_per_rank
+                )
+                assert tokens == exchange_rows[exchange.ep_rank]
             assert exchange.ep_rank * local_num_experts == local_expert_offset
             assert (hidden, intermediate_size, top_k, local_num_experts, num_experts) == (
                 8192,
                 4096,
                 8,
-                32,
+                256 // exchange.ep_size,
                 256,
             )
             assert enable_pdl and out_dtype == torch.bfloat16 and append is None and eps > 0
-            assert decode_plan is None and not dep16_verify
+            assert decode_plan is None
             assert topk_ids.device == topk_weights.device == x.device
             assert all(
                 t.device == x.device and t.is_contiguous() and t.data_ptr() % 128 == 0
@@ -851,7 +870,7 @@ class ErgoMxfp4Experts(OpWrapper):
             assert exchange_rows is not None or not exchange.payload_in_workspace
             assert all(t.data_ptr() % 16 == 0 for t in (topk_ids, topk_weights))
             assert exchange.ep_rank * local_num_experts == local_expert_offset
-        if dep16_verify:
+        if dep16_verify and not isinstance(exchange, DecodeExperts):
             assert decode_plan is not None and not decode_plan.prefill
             assert local_num_experts == 16 and num_experts == 256 and append is None
             rows = tokens if exchange is None else tokens * exchange.ep_size
@@ -870,7 +889,10 @@ class ErgoMxfp4Experts(OpWrapper):
             )
             operands = (*packed, topk_ids, topk_weights, scale_ones, expert_norm_scale)
             assert all(t.device == x.device for t in operands), "all operands must share one device"
-        assert topk_ids.dtype == torch.int32 and topk_weights.dtype == torch.float32
+        assert topk_ids.dtype == (
+            torch.int64 if isinstance(exchange, DecodeExperts) else torch.int32
+        )
+        assert topk_weights.dtype == torch.float32
         assert topk_ids.shape == topk_weights.shape == (tokens, top_k), (
             "the kernel reads top_k IDs and weights per token"
         )
