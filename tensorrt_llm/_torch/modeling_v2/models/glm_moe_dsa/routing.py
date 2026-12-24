@@ -112,7 +112,7 @@ def _nvfp4_with_bf16_mtp_layer(pretrained_config: Any) -> Tuple[bool, str]:
     keeps the whole MTP layer (layer ``num_hidden_layers``) in bf16; the draft
     fast paths read bf16 weights there.
     """
-    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.models.modeling_utils import module_name_matches
 
     declared = getattr(pretrained_config, "quantization_config", None)
     if declared is None:
@@ -134,9 +134,7 @@ def _nvfp4_with_bf16_mtp_layer(pretrained_config: Any) -> Tuple[bool, str]:
     ):
         return False, f"modelopt {quant_algo.name} with unreadable excluded modules"
     mtp_layer = f"model.layers.{pretrained_config.num_hidden_layers}"
-    unquantized = QuantConfig(exclude_modules=excluded).is_module_excluded_from_quantization(
-        mtp_layer
-    )
+    unquantized = excluded is not None and module_name_matches(mtp_layer, excluded)
     if quant_algo == QuantAlgo.MIXED_PRECISION and unquantized:
         served, layers = _nvfp4_experts_mixed_precision(normalized, pretrained_config)
         return served, f"{layers} with the MTP layer unquantized"
@@ -424,6 +422,11 @@ def route(
     ):
         served, tep4_checkpoint = _tep4_checkpoint(model_config)
         if served:
+            if model_config.moe_disable_finalize_fusion:
+                raise NoTarget(
+                    "ModelingV2Glm52Nvfp4Sm103Tep4 requires the fused MoE finalize "
+                    "(moe_disable_finalize_fusion / FORCE_DETERMINISTIC is not supported)"
+                )
             _decline_unmixed_mla_rope(
                 "ModelingV2Glm52Nvfp4Sm103Tep4",
                 "its CuTe DSL prefill and decode RoPE kernels (cute_dsl_mla_rope_append_prefill, "

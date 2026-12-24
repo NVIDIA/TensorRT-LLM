@@ -187,7 +187,7 @@ def get_test_impl_id(family: MoeTestFamily, quant_algo: QuantAlgo | None) -> str
 # ============================================================================
 @dataclass
 class MoeModelConfig:
-    """MoE model configuration: (num_experts, top_k, hidden_size, intermediate_size)."""
+    """MoE model dimensions and optional configuration for module tests."""
 
     num_experts: int
     top_k: int
@@ -195,6 +195,7 @@ class MoeModelConfig:
     intermediate_size: int
     n_group: Optional[int] = None
     topk_group: Optional[int] = None
+    moe_max_num_tokens: Optional[int] = None
 
     def __str__(self) -> str:
         return f"e{self.num_experts}_k{self.top_k}_h{self.hidden_size}_i{self.intermediate_size}"

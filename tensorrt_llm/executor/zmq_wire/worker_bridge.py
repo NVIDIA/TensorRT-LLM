@@ -46,6 +46,8 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+from tensorrt_llm.executor.whisper_suppress import attach_whisper_suppress_tokens
+from tensorrt_llm.executor.worker_capabilities import resolve_worker_vocab_size
 from tensorrt_llm.logger import logger
 
 from ..ipc import RawServeEngineFrame
@@ -733,6 +735,7 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         sp.n = orig_n
         sp.best_of = orig_best_of
     sp._decoder_output_token_prefix = tuple(s.get("decoder_output_token_prefix", ()))
+    sp._begin_suppress_token_ids = tuple(st.get("begin_suppress_token_ids", ()))
     # The contract carries stop and bad words as token sequences only. The rank-0 worker reads
     # them through _get_stop_words / _get_bad_words, which return _stop_word_ids / _bad_word_ids
     # only while ``stop`` / ``bad`` is set, so one non-empty placeholder string per sequence is
@@ -782,6 +785,12 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     from tensorrt_llm.scheduling_params import SchedulingParams
 
     sp = _build_native_sampling_params(dreq)
+    attach_whisper_suppress_tokens(
+        sp,
+        dreq.stop.get("suppress_token_ids", ()),
+        sp._begin_suppress_token_ids,
+        vocab_size=resolve_worker_vocab_size(worker),
+    )
 
     # Reconstruct sparse logit_bias as the native EmbeddingBias tuple of (token_id, bias) pairs.
     # base_worker passes sparse tuples straight to PyExecutor._validate_embedding_bias, which

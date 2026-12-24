@@ -11,7 +11,7 @@ import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.llmapi.llm_args import LoadFormat
+from tensorrt_llm.llmapi.llm_args import LoadFormat, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import (
@@ -408,6 +408,25 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
             )
+    media = bool(getattr(cfg, "media_config", None))
+    if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
+        if media and not llm_args.disable_mm_encoder and mapping.pp_size > 1:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs support multimodal encoders only with a single "
+                "pipeline stage; set disable_mm_encoder=True or prefill_cuda_graph_backend='disabled'."
+            )
+        if online_eplb:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs do not support online expert placement; "
+                "graph replay runs captured EPLB waits outside Python forward_scope tracking."
+            )
+        if model_config.lora_config is not None:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs do not support LoRA adapters; captured graph "
+                "buckets omit per-request LoRA projections."
+            )
+        if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+            raise NoTarget("FORCE_DETERMINISTIC=1 does not support breakable prefill CUDA graphs.")
     if online_eplb:
         if mapping.moe_tp_size > 1:
             raise NoTarget(
@@ -473,7 +492,6 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         mapping.moe_tp_size,
         mapping.moe_ep_size,
     )
-    media = bool(getattr(cfg, "media_config", None))
     if media and not llm_args.disable_mm_encoder:
         try:
             check_vision_config(cfg.get_media_config())

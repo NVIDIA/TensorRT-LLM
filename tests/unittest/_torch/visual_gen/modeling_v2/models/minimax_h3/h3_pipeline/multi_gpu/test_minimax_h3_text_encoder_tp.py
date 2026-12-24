@@ -9,18 +9,40 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from _torch.visual_gen.modeling_v2.models.minimax_h3.components.test_minimax_h3_transformer import (
+    _initialize_weights,
+    _make_model_config,
+)
+from test_common.visual_gen.h3_loading import minimax_h3_checkpoint_path
+from transformers import Qwen2TokenizerFast
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextModel
 
+from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    H3PaddingDelivery,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear import (
     TensorParallelSubgroup,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.sequence_sharder import (
+    H3SequenceSharder,
+    shard_refiner_inputs,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
+    MiniMaxH3Transformer3DModel,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.text_encoder_tp import (
     MiniMaxH3TensorParallelTextEncoder,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
     MINIMAX_H3_TEXT_ENCODER_LAYER,
+    MINIMAX_H3_TEXT_TAG,
+    build_packed_sequence,
+    build_row_timesteps,
 )
+from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 
 
 def _assert_projection_shards(
@@ -72,7 +94,134 @@ def _assert_projection_shards(
             torch.testing.assert_close(projection.weight, expected, rtol=0, atol=0)
 
 
-def _worker(rank: int, rendezvous: str, world_size: int) -> None:
+def _assert_parity(actual: torch.Tensor, expected: torch.Tensor, label: str, limit: float) -> None:
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    diff = actual.float() - expected.float()
+    norm = expected.float().norm()
+    assert norm > 0
+    rel_l2 = (diff.norm() / norm).item()
+    cosine = torch.nn.functional.cosine_similarity(
+        actual.float().flatten(), expected.float().flatten(), dim=0
+    ).item()
+    stats = (
+        f"H3 {label} dtype={actual.dtype} shape={tuple(actual.shape)} "
+        f"relative_l2={rel_l2} cosine={cosine} max_abs={diff.abs().max().item()}"
+    )
+    print(stats)
+    assert rel_l2 < limit and cosine > 0.999, stats
+
+
+@torch.inference_mode()
+def _check_first_dit_step(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Hold the denoiser, timestep and latents fixed, changing only the text embedding."""
+    device = actual.device
+    config = _make_model_config(
+        text_dim=actual.shape[-1],
+        num_layers=2,
+        num_refiner_layers=1,
+        hidden_size=32,
+        attention_head_dim=16,
+        ffn_dim=32,
+    )
+    model = MiniMaxH3Transformer3DModel(config).to(device).eval()
+    _initialize_weights(model, scale=0.05)
+    layout = build_packed_sequence(
+        torch.full((actual.shape[1],), MINIMAX_H3_TEXT_TAG),
+        num_latent_frames=2,
+        latent_height=2,
+        latent_width=2,
+        num_audio_latents=3,
+        patch_size=config.pretrained_config.patch_size,
+    )
+    times, indices = build_row_timesteps(layout, 0.0, 0.0, 0.1, 1.0)
+    rng = torch.Generator().manual_seed(11)
+    video = torch.randn(1, layout.video_indices.numel(), 2, generator=rng).to(device)
+    audio = torch.randn(1, layout.audio_indices.numel(), 3, generator=rng).to(device)
+
+    def step(embedding: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        outputs = model(
+            hidden_states=video,
+            audio_hidden_states=audio,
+            encoder_hidden_states=embedding,
+            timestep=torch.tensor([1.0], device=device),
+            conditioning_timesteps=times.to(device),
+            timestep_indices=indices.to(device),
+            token_tags=layout.token_tags.to(device),
+            position_ids=layout.position_ids.to(device),
+            video_indices=layout.video_indices.to(device),
+            audio_indices=layout.audio_indices.to(device),
+            text_indices=layout.text_indices.to(device),
+            return_dict=False,
+        )
+
+        assert isinstance(outputs, tuple) and len(outputs) == 2
+        return outputs
+
+    for stream, got, ref in zip(("video", "audio"), step(actual), step(expected)):
+        _assert_parity(got, ref, f"first DiT step {stream}", 1e-2)
+
+
+@torch.no_grad()
+def _check_released_prompt(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
+    """Compare released layer-50 embeddings under TP2 with TP1 (T1) on identical prompt IDs.
+
+    Check the Ulysses refiner's mask and row order at an odd sequence length.
+    """
+    checkpoint = minimax_h3_checkpoint_path()
+    tokenizer = Qwen2TokenizerFast.from_pretrained(
+        checkpoint, subfolder=PipelineComponent.TOKENIZER, local_files_only=True
+    )
+    ids = tokenizer(
+        "A woman smiles and waves in a sunlit park, with birds chirping.",
+        add_special_tokens=False,
+        return_tensors="pt",
+    ).input_ids.to(device)
+    if ids.shape[1] % 2 == 0:
+        ids = ids[:, :-1]
+    length = ids.shape[1]
+    assert length > 1
+
+    mapping = TensorParallelSubgroup(size=2, rank=rank, group=group)
+    weights = WeightLoader(components=PipelineComponent.TEXT_ENCODER).load_weights(
+        checkpoint, mapping
+    )
+    candidate = MiniMaxH3TensorParallelTextEncoder.from_pretrained_config(
+        checkpoint, mapping, device
+    )
+    candidate.load_weights(weights)
+    assert candidate.reduce.mapping.tp_size == 2
+    assert candidate.reduce.mapping.tp_group_pg is group
+    actual = candidate.encode(ids)
+    del candidate
+
+    expected = torch.empty_like(actual)
+    if rank == 0:
+        reference = MiniMaxH3TensorParallelTextEncoder.from_pretrained_config(
+            checkpoint, TensorParallelSubgroup(size=1, rank=0, group=None), device
+        )
+        reference.load_weights(weights)
+        baseline = reference.encode(ids)
+        assert baseline.shape == actual.shape and baseline.dtype == actual.dtype
+        expected.copy_(baseline)
+        del reference
+    del weights
+    dist.broadcast(expected, src=0, group=group)
+    assert actual.dtype == torch.bfloat16 and actual.shape[:2] == (1, length)
+    # BF16 reduction order differs across the 50 TP-sharded layers.
+    _assert_parity(actual, expected, f"text encoder TP2 rank={rank}", 3e-2)
+
+    vgm = VisualGenMapping(world_size=2, rank=rank, ulysses_size=2)
+    sharder = H3SequenceSharder(vgm, num_attention_heads=2)
+    local, mask, _ = shard_refiner_inputs(actual, sharder, H3PaddingDelivery.MASK)
+    assert mask is not None and mask.shape == (1, length + 1)
+    assert mask[:, :length].all() and not mask[:, length].any()
+    restored = sharder.gather(local, dim=1, unpad_to=length)
+    torch.testing.assert_close(restored, actual)
+    if rank == 0:
+        _check_first_dit_step(restored, expected)
+
+
+def _worker(rank: int, rendezvous: str, world_size: int, released: bool) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
@@ -89,7 +238,9 @@ def _worker(rank: int, rendezvous: str, world_size: int) -> None:
             if world_size == 2
             else dist.new_group(ranks=[0, 1], timeout=timedelta(seconds=180))
         )
-        if rank < 2:
+        if released:
+            _check_released_prompt(rank, torch.device("cuda", rank), group)
+        elif rank < 2:
             device = torch.device("cuda", rank)
             torch.manual_seed(19807)
             config = Qwen3VLTextConfig(
@@ -169,11 +320,20 @@ def _worker(rank: int, rendezvous: str, world_size: int) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4], ids=["tp2_world2", "tp2_world4"])
+@pytest.mark.parametrize(
+    "world_size, released",
+    [
+        pytest.param(2, False, id="tp2_world2"),
+        pytest.param(4, False, id="tp2_world4"),
+        pytest.param(2, True, id="tp2_world2_checkpoint"),
+    ],
+)
 def test_minimax_h3_text_encoder_tp(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, world_size: int
+    tmp_path, monkeypatch: pytest.MonkeyPatch, world_size: int, released: bool
 ) -> None:
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Requires {world_size} CUDA GPUs")
     monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
-    mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(), world_size), nprocs=world_size)
+    mp.spawn(
+        _worker, args=((tmp_path / "rendezvous").as_uri(), world_size, released), nprocs=world_size
+    )

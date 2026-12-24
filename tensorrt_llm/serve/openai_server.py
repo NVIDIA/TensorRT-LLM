@@ -5,6 +5,8 @@
 import array
 import asyncio
 import base64
+import copy
+import dataclasses
 import functools
 import json
 import os
@@ -12,8 +14,6 @@ import re
 import signal
 import socket
 import stat as stat_module
-import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -25,20 +25,17 @@ from contextvars import copy_context
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import (TYPE_CHECKING, Annotated, Any, AsyncGenerator,
-                    AsyncIterator, Callable, Dict, List, Optional, Tuple,
-                    TypeVar, Union, cast)
+from typing import (Annotated, Any, AsyncIterator, Callable, Dict, List,
+                    Optional, TypeVar, Union)
 
 import torch
 import uvicorn
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import (FileResponse, JSONResponse, Response,
-                               StreamingResponse)
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.routing import Mount
 from transformers import AutoProcessor
-from typing_extensions import TypeIs
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -52,7 +49,6 @@ from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
                                            PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
-                                         is_context_length_exceeded_message,
                                          is_request_rejection)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
@@ -72,12 +68,12 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.llm import LLM, PreprocessedInputs, RequestOutput
 from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.thinking_bad_words import add_thinking_bad_words
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.logger import logger
-from tensorrt_llm.media.encoding import image_to_bytes
-from tensorrt_llm.media.tensor_payload import is_tensor_format
-from tensorrt_llm.metrics.collector import MetricsCollector
+from tensorrt_llm.metrics.collector import (MetricsCollector,
+                                            speculative_config_info)
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
                                              _start_input_processing,
@@ -86,30 +82,28 @@ from tensorrt_llm.runtime.kv_cache_hash import \
     get_effective_kv_cache_event_hash_algo
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.serve import envs
+from tensorrt_llm.serve._base.app_builder import build_http_app, serve_uvicorn
+from tensorrt_llm.serve._base.errors import (CHAT_LADDER, DialectNeutralError,
+                                             EngineFatalError,
+                                             InvalidRequestError, error_body,
+                                             neutral_error,
+                                             serving_error_boundary)
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
-from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
+from tensorrt_llm.serve._base.request_context import RequestContext
+from tensorrt_llm.serve._base.routing import (RoleGroup, ServerCapabilities,
+                                              attach_routers)
+from tensorrt_llm.serve._base.serving import BaseServing
+from tensorrt_llm.serve._base.sse import chat_stream_generator
 from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
                                                     _frontend_ready_timeout_s)
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
-from tensorrt_llm.serve._visual_gen_errors import \
-    render_visual_gen_validation_error
-from tensorrt_llm.serve.anthropic_adapter import (
-    AnthropicRequestError, AnthropicResponseError,
-    anthropic_chat_error_response, anthropic_error_response,
-    convert_anthropic_count_tokens_request, convert_anthropic_request,
-    convert_chat_response, reframe_openai_stream, wait_for_stream_start)
-from tensorrt_llm.serve.anthropic_batches import (AnthropicBatchStore,
-                                                  BatchStoreFullError,
-                                                  results_to_jsonl)
-from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
-                                                   AnthropicBatchList,
-                                                   AnthropicCountTokensRequest,
-                                                   AnthropicCountTokensResponse,
-                                                   AnthropicCreateBatchRequest,
-                                                   AnthropicMessagesRequest)
+from tensorrt_llm.serve.api.anthropic.serving import (
+    AnthropicBatchesServing, AnthropicCountTokensServing,
+    AnthropicMessagesServing)
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
-from tensorrt_llm.serve.chat_utils import (load_chat_template,
+from tensorrt_llm.serve.chat_utils import (MM_EMBEDS_MAX_BYTES_ENV,
+                                           load_chat_template,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
@@ -118,12 +112,13 @@ from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
 from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
 from tensorrt_llm.serve.disagg_auth import (
     is_context_only_disagg_params, redact_response_opaque_state,
-    redact_validation_error, request_requires_internal_disagg_auth,
-    sanitize_opaque_state_text, validate_internal_disagg_request,
-    validate_subagent_affinity)
+    request_requires_internal_disagg_auth, sanitize_opaque_state_text,
+    validate_internal_disagg_request, validate_subagent_affinity)
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
+from tensorrt_llm.serve.exception_handling.register import (
+    OPENAI, default_error_renderers, install_exception_handlers)
 from tensorrt_llm.serve.metadata_server import create_metadata_server
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
@@ -137,18 +132,15 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse, ChatCompletionResponseChoice,
     ChatCompletionToolsParam, ChatMessage, CompletionRequest,
     CompletionResponse, CompletionResponseChoice, EmbeddingRequest,
-    EmbeddingResponse, EmbeddingResponseData, EmbeddingUsageInfo, ErrorResponse,
-    ImageEditRequest, ImageGenerationRequest, ImageGenerationResponse,
-    ImageObject, MemoryUpdateRequest, PromptTokensDetails, RerankDocument,
-    RerankRequest, RerankResponse, RerankResult, RerankUsageInfo,
-    RerankV2Request, RerankV2Response, RerankV2Result, ResponseFormat,
-    ResponsesRequest, ResponsesResponse, RuntimeMemoryUpdateRequest,
-    StartProfileRequest, TokenizeRequest, TokenizeResponse,
-    UpdateWeightsRequest, UsageInfo, VideoGenerationRequest,
+    EmbeddingResponse, EmbeddingResponseData, EmbeddingUsageInfo,
+    MemoryUpdateRequest, PromptTokensDetails, RerankDocument, RerankRequest,
+    RerankResponse, RerankResult, RerankUsageInfo, RerankV2Request,
+    RerankV2Response, RerankV2Result, ResponseFormat, ResponsesRequest,
+    ResponsesResponse, RuntimeMemoryUpdateRequest, StartProfileRequest,
+    TokenizeRequest, TokenizeResponse, UpdateWeightsRequest, UsageInfo,
     _response_format_to_guided_decoding_params,
     ensure_request_chat_template_allowed, to_llm_conversation_params,
     to_llm_disaggregated_params)
-from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
 from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
     ToolParserFactory
 from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
@@ -163,18 +155,16 @@ from tensorrt_llm.serve.postprocess_handlers import (
     responses_api_streaming_post_processor, select_postproc_strategy)
 from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
                                               ChatPromptEmbedsPart,
+                                              byte_limit_from_env,
                                               decode_prompt_embeds,
                                               has_prompt_embeds_parts,
                                               model_hidden_size,
                                               prompt_embeds_max_bytes,
                                               raw_body_has_prompt_embeds)
-from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
-                                       UnsupportedRenderError,
-                                       mount_render_endpoints,
+from tensorrt_llm.serve.render import (RenderResources, mount_render_endpoints,
                                        prefer_native_ids_for_chat,
                                        prepare_chat_request,
                                        prompt_tokens_excluded_from_usage,
-                                       render_chat, render_chat_for_length,
                                        render_conversation_with_media,
                                        resource_continuation,
                                        resource_tokenizer,
@@ -199,25 +189,13 @@ from tensorrt_llm.serve.serving_extensions import (
     resolve_structured_output_format, validate_tools_for)
 from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
                                                     start_tokenization_owners)
-from tensorrt_llm.serve.visual_gen_metrics import (
-    build_visual_gen_server_timings, build_visual_gen_timing_headers)
-from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
-                                                 parse_visual_gen_params,
-                                                 path_response_is_disabled,
-                                                 request_reads_files)
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
 from tensorrt_llm.version import __version__ as VERSION
 
 from .._utils import (AdjustedSteadyClock,
-                      get_global_steady_clock_now_in_seconds, nvtx_mark,
+                      get_global_steady_clock_now_in_seconds,
                       set_prometheus_multiproc_dir)
-from ._telemetry import create_uvicorn_server, serve_uvicorn
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
-
-if TYPE_CHECKING:
-    from tensorrt_llm.visual_gen import VisualGen, VisualGenParams
-    from tensorrt_llm.visual_gen.output import VisualGenOutput
-    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
 
 def _log_request_error(e: Exception) -> None:
@@ -253,19 +231,57 @@ def _prompt_token_count(promise: Any) -> int:
     return len(promise.prompt_token_ids)
 
 
-def _is_visual_gen_instance(obj: object) -> TypeIs["VisualGen"]:
-    """isinstance(obj, VisualGen) without importing the visual_gen tree.
+def _relays_prompt_token_ids_b64(
+        request: ChatCompletionRequest | ResponsesRequest) -> bool:
+    """Whether this request's response returns its prompt as base64 int32 bytes.
 
-    Probes the module that defines the class, not the (lazily loaded)
-    package: a process that only imported config leaves like
-    tensorrt_llm.visual_gen.args has the package in sys.modules, but
-    reading VisualGen off it would import the whole runtime tree via
-    __getattr__. If the defining module was never imported, obj cannot
-    be a VisualGen instance, so the LLM serving path never pays the
-    visual_gen import cost.
+    The disaggregated orchestrator asks a context server for that encoding
+    (``return_prompt_token_ids_b64``). Only a context-only response carries the
+    prompt, and only a non-streamed one carries it as base64. Both chat paths
+    (with and without harmony) and Responses decide this once each, for the
+    request's keep flag and for the relay. /v1/completions does not read the
+    flag; it returns the prompt as a ``prompt_token_ids`` list.
     """
-    visual_gen = sys.modules.get("tensorrt_llm.visual_gen.visual_gen")
-    return visual_gen is not None and isinstance(obj, visual_gen.VisualGen)
+    params = request.disaggregated_params
+    return bool(
+        is_context_only_disagg_params(params)
+        and params.return_prompt_token_ids_b64 and not request.stream)
+
+
+def _encode_prompt_token_ids_b64(promise: RequestOutput,
+                                 prompt_token_ids: list[int]) -> str:
+    """Base64 of the prompt as int32 bytes, for the disaggregated orchestrator.
+
+    Sends the bytes the request kept when it was built with
+    ``keep_prompt_int32``. On the pickle transport its worker received these
+    same bytes, so a context server converts its prompt from Python ints once;
+    the proto/ZMQ transport encodes the prompt again, for its own wire. The kept
+    bytes stay the prompt's: a new prompt goes through the setter, which drops
+    them, and no code edits a prompt list in place (a test pins that). Without
+    them, or when they hold a different number of ids, converts
+    ``prompt_token_ids``.
+    """
+    gen_req = getattr(promise, "_generation_request", None)
+    raw = None if gen_req is None else gen_req._prompt_int32_bytes()
+    if raw is None or len(raw) != 4 * len(prompt_token_ids):
+        import numpy as np
+        raw = np.asarray(prompt_token_ids, dtype=np.int32).tobytes()
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _relayed_prompt_token_ids(request: ChatCompletionRequest) -> Any:
+    """The prompt the orchestrator relayed from a context server, if any.
+
+    Both chat paths read it so. ``prompt_token_ids_b64`` decodes to an int32
+    array, which the engine takes as is; ``prompt_token_ids`` is a list.
+    """
+    if request.prompt_token_ids is not None:
+        return request.prompt_token_ids
+    if not request.prompt_token_ids_b64:
+        return None
+    import numpy as np
+    return np.frombuffer(base64.b64decode(request.prompt_token_ids_b64),
+                         dtype=np.int32).copy()
 
 # yapf: enable
 
@@ -774,84 +790,6 @@ def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
     return forwarded
 
 
-def _new_media_dir(root: Path) -> Path:
-    """Create a directory under ``root`` stamped with the current time.
-
-    ``mkdir`` without ``exist_ok`` is what makes this safe: the kernel either
-    creates the directory or raises, so two servers starting in the same
-    second take separate names instead of sharing one.
-    """
-    stamp = datetime.now().strftime("%y%m%d-%H%M%S")
-    root.mkdir(parents=True, exist_ok=True)
-    n = 1
-    while True:
-        candidate = root / (stamp if n == 1 else f"{stamp}-{n}")
-        try:
-            candidate.mkdir()
-            return candidate
-        except FileExistsError:
-            n += 1
-
-
-def _resolve_media_dir() -> Path:
-    """Create and return the directory to store generated media in.
-
-    ``TRTLLM_MEDIA_STORAGE_PATH`` names the directory outright, empty meaning
-    unset. Otherwise it goes beside the working directory, and where that
-    cannot be written it goes to a private temporary one: a shared ``/tmp``
-    holds directories owned by other users, so the fallback takes a name
-    nobody else can hold rather than a fixed one.
-    """
-    explicit = envs.TRTLLM_MEDIA_STORAGE_PATH
-    if explicit:
-        path = Path(explicit)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-    try:
-        return _new_media_dir(Path.cwd() / "trtllm_generated")
-    except OSError:
-        # OSError rather than PermissionError: a read-only mount raises
-        # EROFS, which is not one.
-        stamp = datetime.now().strftime("%y%m%d-%H%M%S")
-        return Path(tempfile.mkdtemp(prefix=f"trtllm_generated-{stamp}-"))
-
-
-def _normalize_image_output(image) -> list:
-    """Normalize image output to a list of individual images.
-
-    Handles single tensors, batched 4D tensors, and lists.
-    """
-    if isinstance(image, list):
-        return image
-    if hasattr(image, "dim") and image.dim() == 4:
-        return [image[i] for i in range(image.shape[0])]
-    return [image]
-
-
-def _image_output_size(image) -> Optional[str]:
-    pil_size = getattr(image, "size", None)
-    if isinstance(pil_size, tuple) and len(pil_size) >= 2:
-        width, height = pil_size[:2]
-        return f"{int(width)}x{int(height)}"
-
-    shape = getattr(image, "shape", None)
-    if shape is None:
-        return None
-
-    dims = tuple(int(dim) for dim in shape)
-    if len(dims) == 2:
-        height, width = dims
-    elif len(dims) == 3:
-        if dims[0] in (1, 3, 4) and dims[1] > 4 and dims[2] > 4:
-            height, width = dims[1], dims[2]
-        else:
-            height, width = dims[0], dims[1]
-    else:
-        return None
-
-    return f"{width}x{height}"
-
-
 def resolve_spec_decode_num_spec_tokens(args: Any) -> Optional[int]:
     """Fixed per-step draft bound to report, or None when there is not one.
 
@@ -870,7 +808,41 @@ def resolve_spec_decode_num_spec_tokens(args: Any) -> Optional[int]:
 _InputProcessingResult = TypeVar("_InputProcessingResult")
 
 
-class OpenAIServer(_VideoRoutesMixin):
+class _AggregatedChatBackend:
+    """Run the typed chat core and collect per-item metrics for background requests."""
+
+    wait_for_admission = True
+
+    def __init__(self, server: "OpenAIServer") -> None:
+        self._server = server
+
+    async def create_chat_completion(self, request: ChatCompletionRequest,
+                                     ctx: RequestContext):
+        server = self._server
+        if not ctx.no_client_connection or not server._collect_perf_metrics:
+            return await server.create_chat_completion(request, ctx)
+        observer = (server.metrics_collector.log_input_processing
+                    if server.metrics_collector else None)
+        try:
+            with _input_processing_context(ctx.internal_state, observer):
+                return await server.create_chat_completion(request, ctx)
+        finally:
+            for record in ctx.perf_metrics_records:
+                server._perf_metrics_writer.submit(record)
+
+    def stream_model(self, request: ChatCompletionRequest) -> str:
+        # The served name, as the aggregated route always announced it.
+        return self._server.model
+
+    def error_message(self, error: DialectNeutralError) -> str:
+        # What the rejected chat route's body said: its message, else the
+        # whole body.
+        return error.message or json.dumps(
+            error_body(error.message, error.err_type, error.status,
+                       error.code).model_dump())
+
+
+class OpenAIServer:
 
     @staticmethod
     def _iteration_stats_buffer_maxlen(
@@ -883,7 +855,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
     def __init__(
             self,
-            generator: Union[LLM, MultimodalEncoder, "VisualGen"],
+            generator: Union[LLM, MultimodalEncoder],
             model: str,
             tool_parser: Optional[str],
             server_role: Optional[ServerRole],
@@ -905,6 +877,10 @@ class OpenAIServer(_VideoRoutesMixin):
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
             enable_prompt_embeds: bool = False) -> None:
+        if server_role is ServerRole.VISUAL_GEN:
+            raise ValueError(
+                "ServerRole.VISUAL_GEN is served by VisualGenServer, "
+                "not OpenAIServer.")
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -948,22 +924,21 @@ class OpenAIServer(_VideoRoutesMixin):
             raise ValueError(
                 "runtime_control_api_key is required when runtime control "
                 "endpoints are enabled")
-        if enable_runtime_control_endpoints and not isinstance(generator, LLM):
-            raise ValueError("Runtime control endpoints require LLM")
-        if (enable_runtime_control_endpoints
-                and generator.args.sleep_config is None):
-            raise ValueError("Runtime control endpoints require sleep_config")
-        if (enable_runtime_control_endpoints
-                and generator.args.num_serve_frontends > 1):
-            raise ValueError(
-                "Runtime control endpoints require num_serve_frontends=1 "
-                "because replay protection is local to each frontend.")
+        if enable_runtime_control_endpoints:
+            if not isinstance(generator, LLM):
+                raise ValueError("Runtime control endpoints require LLM")
+            if generator.args.sleep_config is None:
+                raise ValueError(
+                    "Runtime control endpoints require sleep_config")
+            if generator.args.num_serve_frontends > 1:
+                raise ValueError(
+                    "Runtime control endpoints require num_serve_frontends=1 "
+                    "because replay protection is local to each frontend.")
 
         # A broken built-in extension module must fail the server start, not
         # the first request that consults it.
         load_builtin_extensions()
         self.generator = generator
-        self._is_visual_gen = _is_visual_gen_instance(generator)
         # Keep the established embedding_* constructor keywords for API
         # compatibility; the underlying batcher is shared by encode-only roles.
         self._encode_max_queue_delay = embedding_max_queue_delay
@@ -976,7 +951,10 @@ class OpenAIServer(_VideoRoutesMixin):
         self.metadata_server = (create_metadata_server(metadata_server_cfg)
                                 if self._registers_server else None)
         self.disagg_cluster_config = disagg_cluster_config
-        self.multimodal_server_config = multimodal_server_config
+        # A copy, so neither the media-IO defaults nor the embeddings limit
+        # below reach another server built from the same config.
+        self.multimodal_server_config = copy.copy(multimodal_server_config
+                                                  or MultimodalServerConfig())
         # Seed media-IO decode defaults from the model's input processor, then
         # let the server's --media_io_kwargs win (per-request kwargs still
         # override at request time).
@@ -985,14 +963,11 @@ class OpenAIServer(_VideoRoutesMixin):
             model_pref = ip.get_preferred_media_io_kwargs() or {}
             _validate_media_io_kwargs(model_pref)
             if model_pref:
-                cfg = self.multimodal_server_config or MultimodalServerConfig()
+                cfg = self.multimodal_server_config
                 merged = {m: dict(kw) for m, kw in model_pref.items()}
                 for modality, kw in (cfg.media_io_kwargs or {}).items():
                     merged.setdefault(modality, {}).update(kw)
                 cfg.media_io_kwargs = merged
-                self.multimodal_server_config = cfg
-        if self._is_visual_gen:
-            check_path_response_policy()
 
         self.allow_request_chat_template = allow_request_chat_template
         # Clients may send tensor payloads (prompt_embeds) only when enabled.
@@ -1000,6 +975,15 @@ class OpenAIServer(_VideoRoutesMixin):
         # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES fails here.
         self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
                                          if enable_prompt_embeds else None)
+        # TRTLLM_MM_EMBEDS_MAX_BYTES, if set, replaces the configured limit;
+        # every OpenAIServer reads it at startup, so a bad value fails here.
+        self.multimodal_server_config.embeds_max_bytes = byte_limit_from_env(
+            envs.TRTLLM_MM_EMBEDS_MAX_BYTES, MM_EMBEDS_MAX_BYTES_ENV,
+            self.multimodal_server_config.embeds_max_bytes)
+        logger.info(
+            "Per-request embeddings limits: image/video embeddings "
+            f"{self.multimodal_server_config.embeds_max_bytes} bytes, "
+            f"prompt_embeds {self._prompt_embeds_max_bytes or 'disabled'}.")
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
@@ -1096,7 +1080,11 @@ class OpenAIServer(_VideoRoutesMixin):
             self._launcher_forwarder = LauncherForwarder(
                 multi_frontend_serving.launcher_uds)
             self._launcher_watchdog = AttachedFrontendWatchdog(
-                self._launcher_forwarder, launcher_pid, self._on_launcher_lost)
+                self._launcher_forwarder,
+                launcher_pid,
+                self._on_launcher_lost,
+                health_failures=None if self._is_external_grpc_engine() else 3,
+            )
         self._tokenization_owners: Optional[
             TokenizationOwners] = start_tokenization_owners(
                 multi_frontend_serving,
@@ -1129,12 +1117,7 @@ class OpenAIServer(_VideoRoutesMixin):
         self._registration_task: Optional[asyncio.Task] = None
         self.resource_governor = None
 
-        # Skip loading AutoProcessor and model_config for VISUAL_GEN models
-        # These are LLM-specific and can cause unnecessary memory usage
-        if self._is_visual_gen:
-            self._init_visual_gen()
-        else:
-            self._init_llm(chat_template)
+        self._init_llm(chat_template)
         self._postproc = select_postproc_strategy(self.postproc_worker_enabled)
 
         @asynccontextmanager
@@ -1142,54 +1125,51 @@ class OpenAIServer(_VideoRoutesMixin):
             await self._perf_metrics_writer.start()
             self._register_server()
 
-            # VisualGen has no args
-            if not self._is_visual_gen:
-                # Start energy monitoring if enabled
-                if getattr(self.generator.args, "enable_energy_metrics", False):
-                    try:
-                        world_size = self.generator.args.parallel_config.world_size
-                        self.energy_monitor = EnergyMonitor(world_size)
-                        logger.info("Initialized GPU energy monitoring")
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to initialize GPU energy monitoring: {e}")
-                        self.energy_monitor = None
+            # Start energy monitoring if enabled
+            if getattr(self.generator.args, "enable_energy_metrics", False):
+                try:
+                    world_size = self.generator.args.parallel_config.world_size
+                    self.energy_monitor = EnergyMonitor(world_size)
+                    logger.info("Initialized GPU energy monitoring")
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to initialize GPU energy monitoring: {e}")
+                    self.energy_monitor = None
 
-                # Start background iteration stats collector if metrics are enabled
-                # The PyTorch backend args include `enable_iter_perf_stats`.
-                # Attached frontends leave the engine queue to the launcher.
-                if self._launcher_watchdog is not None:
-                    self._launcher_watchdog_task = asyncio.create_task(
-                        self._launcher_watchdog.run())
-                    self._clock_offset_task = asyncio.create_task(
-                        follow_clock_offset(self._shared_clock_offset,
-                                            self._apply_shared_clock_offset))
-                    logger.info(
-                        "Attached frontend: forwarding launcher-owned routes "
-                        f"to {self._multi_frontend.launcher_uds}")
-                elif self.metrics_collector and getattr(
-                        self.generator.args, "enable_iter_perf_stats", True):
-                    # The background loop becomes the sole consumer of the
-                    # engine stats queue; /metrics reads from a tee buffer
-                    # bounded by iter_stats_max_iterations to avoid racing
-                    # the loop for the queue (nvbug 6102381).
-                    # One shared buffer is sufficient while this collector task
-                    # is the only consumer of the engine iteration-stats queue.
-                    # Other consumers can read it through get_iteration_stats(),
-                    # which clears the buffer. Adding another queue consumer
-                    # requires revisiting the buffering and clearing ownership.
-                    max_buf = self._iteration_stats_buffer_maxlen(
-                        getattr(self.generator.args,
-                                "iter_stats_max_iterations", 1000))
-                    self._iteration_stats_buffer = deque(maxlen=max_buf)
-                    self._iteration_stats_collector_task = asyncio.create_task(
-                        self._iteration_stats_collector_loop())
-                    # Wake up the collector immediately so it processes the
-                    # initial stats emitted by the executor at startup (e.g.
-                    # cache_config_info).
-                    self._iteration_stats_wakeup_event.set()
-                    logger.info(
-                        "Started background iteration stats collector task")
+            # Start background iteration stats collector if metrics are enabled
+            # The PyTorch backend args include `enable_iter_perf_stats`.
+            # Attached frontends leave the engine queue to the launcher.
+            if self._launcher_watchdog is not None:
+                self._launcher_watchdog_task = asyncio.create_task(
+                    self._launcher_watchdog.run())
+                self._clock_offset_task = asyncio.create_task(
+                    follow_clock_offset(self._shared_clock_offset,
+                                        self._apply_shared_clock_offset))
+                logger.info(
+                    "Attached frontend: forwarding launcher-owned routes "
+                    f"to {self._multi_frontend.launcher_uds}")
+            elif self.metrics_collector and getattr(
+                    self.generator.args, "enable_iter_perf_stats", True):
+                # The background loop becomes the sole consumer of the
+                # engine stats queue; /metrics reads from a tee buffer
+                # bounded by iter_stats_max_iterations to avoid racing
+                # the loop for the queue (nvbug 6102381).
+                # One shared buffer is sufficient while this collector task
+                # is the only consumer of the engine iteration-stats queue.
+                # Other consumers can read it through get_iteration_stats(),
+                # which clears the buffer. Adding another queue consumer
+                # requires revisiting the buffering and clearing ownership.
+                max_buf = self._iteration_stats_buffer_maxlen(
+                    getattr(self.generator.args, "iter_stats_max_iterations",
+                            1000))
+                self._iteration_stats_buffer = deque(maxlen=max_buf)
+                self._iteration_stats_collector_task = asyncio.create_task(
+                    self._iteration_stats_collector_loop())
+                # Wake up the collector immediately so it processes the
+                # initial stats emitted by the executor at startup (e.g.
+                # cache_config_info).
+                self._iteration_stats_wakeup_event.set()
+                logger.info("Started background iteration stats collector task")
 
             # The encode batcher must start inside the running event loop,
             # hence here rather than __init__.
@@ -1231,8 +1211,6 @@ class OpenAIServer(_VideoRoutesMixin):
             await self._deregister_server()
             if self.resource_governor is not None:
                 self.resource_governor.close()
-            if self._is_visual_gen:
-                await self._shutdown_image_edit_tasks()
             self.generator.shutdown()
             # A stats read still in flight fails fast now that the executor is
             # down; the /metrics handler already treats that as no stats.
@@ -1241,16 +1219,51 @@ class OpenAIServer(_VideoRoutesMixin):
             BaseMediaIO.clear_executor(self._media_load_executor)
             self._media_load_executor.shutdown(wait=False, cancel_futures=True)
 
-        self.app = FastAPI(lifespan=lifespan)
-        self.app.router.route_class = _MsgspecRoute
+        self.app = build_http_app(
+            lifespan=lifespan,
+            route_class=_MsgspecRoute,
+            dialect_error_renderers=self._install_error_handlers,
+            routers=[
+                functools.partial(self._install_routes,
+                                  enable_checkpoint_mode=enable_checkpoint_mode)
+            ],
+            middleware=self._install_middleware)
+
+    def _observe_validation_error(self, request: Request,
+                                  exc: RequestValidationError,
+                                  dialect: str) -> None:
+        del request, exc, dialect
+        if self.metrics_collector:
+            self.metrics_collector.log_request_error(http_code=400)
+
+    def _install_error_handlers(self, app: FastAPI) -> None:
+        # OpenAI validation errors can echo megabytes of base64 input.
+        install_exception_handlers(
+            app,
+            renderers=default_error_renderers(
+                openai_validation_detail_limit=4096),
+            default_dialect=OPENAI,
+            on_validation_error=self._observe_validation_error)
+
+        @app.exception_handler(NotImplementedError)
+        async def not_implemented_exception_handler(
+                request: Request, exc: NotImplementedError) -> Response:
+            del request
+            return self._create_not_supported_error(str(exc))
+
+    def _install_routes(self, app: FastAPI, *,
+                        enable_checkpoint_mode: bool) -> None:
+        # Route registration helpers still read self.app; bind it here until
+        # they take app directly, and use app consistently within this method.
+        self.app = app
         if enable_checkpoint_mode:
             from tensorrt_llm.executor.checkpoint import CheckpointLifecycle
             from tensorrt_llm.serve.checkpoint import (
                 ExecutorCheckpointBackend, register_checkpoint_routes)
-            checkpoint_backend = ExecutorCheckpointBackend(generator)
+            checkpoint_backend = ExecutorCheckpointBackend(self.generator)
             self.checkpoint_lifecycle = CheckpointLifecycle(checkpoint_backend)
             register_checkpoint_routes(
-                self.app,
+                app,
                 self.checkpoint_lifecycle,
                 self._require_runtime_control_auth,
                 checkpoint_backend.ingress,
@@ -1260,53 +1273,31 @@ class OpenAIServer(_VideoRoutesMixin):
                     "/v1/models", "/energy_metrics"
                 }),
                 passive_prefixes=("/prometheus/metrics", ))
-        self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
-
-        @self.app.exception_handler(RequestValidationError)
-        async def validation_exception_handler(request, exc):
-            if request.url.path.startswith("/v1/messages"):
-                # Anthropic clients expect a 400 with the Anthropic error
-                # envelope, not FastAPI's 422 shape.
-                if self.metrics_collector:
-                    self.metrics_collector.log_request_error(http_code=400)
-                return anthropic_error_response(redact_validation_error(exc),
-                                                "invalid_request_error", 400)
-            if self.server_role is ServerRole.VISUAL_GEN:
-                return render_visual_gen_validation_error(
-                    exc, self.create_error_response)
-            # Non-visual-gen roles keep the shared 400 + ``{"error": ...}``
-            # response shape that integration tests (e.g.
-            # ``test_malformed_json_request``) and existing clients
-            # expect.
-            if self.metrics_collector:
-                self.metrics_collector.log_request_error(http_code=400)
-            # pydantic echoes each failing input verbatim, which can be
-            # megabytes of base64; the error locations are what matters.
-            detail = redact_validation_error(exc)
-            if len(detail) > 4096:
-                detail = detail[:4096] + " ... [truncated %d bytes]" % (
-                    len(detail) - 4096)
-            return JSONResponse(status_code=400, content={"error": detail})
-
-        @self.app.exception_handler(NotImplementedError)
-        async def not_implemented_exception_handler(
-                request: Request, exc: NotImplementedError) -> Response:
-            del request
-            return self._create_not_supported_error(str(exc))
+        app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
 
         # Every role serves the system endpoints. The composition root owns
         # the health probe's executor inspection and shutdown side effects.
-        self.app.state.ops_serving_system = SystemServing(
+        app.state.ops_serving_system = SystemServing(
             model=self.model,
             health_probe=self._health_probe,
-            readiness_probe=self._frontend_is_ready)
-        attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
+            readiness_probe=self._frontend_is_ready,
+            model_metadata=self._get_model_metadata)
+        caps = ServerCapabilities.for_role(self.server_role)
+        if caps.role_group is RoleGroup.LLM:
+            # Forwarded batches must win over the local router on attached frontends.
+            self._register_launcher_forwarding_routes()
+            caps = dataclasses.replace(caps, harmony_model=self.use_harmony)
+            if not caps.harmony_model:
+                messages = AnthropicMessagesServing(
+                    _AggregatedChatBackend(self))
+                app.state.anthropic_serving_messages = messages
+                app.state.anthropic_serving_count_tokens = AnthropicCountTokensServing(
+                    render_resources=lambda: RenderResources.from_server(self))
+                app.state.anthropic_serving_batches = AnthropicBatchesServing(
+                    runner=messages.run_batched_message)
+        attach_routers(app, caps)
 
-        if self.server_role is ServerRole.VISUAL_GEN:
-            assert self._is_visual_gen, \
-                "generator must be a VisualGen for VISUAL_GEN server"
-            self.register_visual_gen_routes()
-        elif self.server_role is ServerRole.MM_ENCODER:
+        if self.server_role is ServerRole.MM_ENCODER:
             assert isinstance(
                 self.generator, MultimodalEncoder
             ), "generator must be a MultimodalEncoder for multimodal encoder"
@@ -1318,17 +1309,17 @@ class OpenAIServer(_VideoRoutesMixin):
             self._init_encode_batcher()
             if self.server_role is ServerRole.EMBEDDING:
                 self.register_embedding_routes()
-                mount_decision_endpoints(self.app, self)
+                mount_decision_endpoints(app, self)
             else:
                 self.register_rerank_routes()
         else:
-            self._register_launcher_forwarding_routes()
             self.register_routes()
             if self.server_role is None:
-                mount_decision_endpoints(self.app, self)
+                mount_decision_endpoints(app, self)
 
+    def _install_middleware(self, app: FastAPI) -> None:
         if self._collect_perf_metrics:
-            register_middlewares(self.app,
+            register_middlewares(app,
                                  collect_perf_metrics=True,
                                  expose_perf_metrics=self._expose_perf_metrics,
                                  perf_metrics_writer=self._perf_metrics_writer,
@@ -1337,91 +1328,13 @@ class OpenAIServer(_VideoRoutesMixin):
                                      self.metrics_collector.log_input_processing
                                      if self.metrics_collector else None))
         else:
-            register_middlewares(self.app,
+            register_middlewares(app,
                                  collect_perf_metrics=False,
                                  adjusted_clock=self._adjusted_steady_clock)
 
     @property
     def _media_processor(self) -> Any:
         return getattr(self.generator, "input_processor", None)
-
-    def _init_visual_gen(self):
-        self.processor = None
-        self.model_config = None
-        self.media_storage_path = _resolve_media_dir()
-        logger.info(f"VisualGen media storage path: {self.media_storage_path}")
-        self.video_gen_tasks = {}
-        self._image_edit_tasks: set[asyncio.Task["VisualGenOutput"]] = set()
-        self._image_edit_submissions: set[
-            asyncio.Task["VisualGenResult"]] = set()
-
-    def _on_image_edit_task_done(
-            self,
-            task: "asyncio.Task[VisualGenOutput]",
-            *,
-            submission: Optional["asyncio.Task[VisualGenResult]"] = None
-    ) -> None:
-        """Retire an edit's generation task and observe any late failure."""
-        self._image_edit_tasks.discard(task)
-        if task.cancelled():
-            if submission is not None:
-                submission.add_done_callback(
-                    self._on_image_edit_submission_done)
-            return
-        error = task.exception()
-        if error is not None:
-            logger.error(f"Background image edit generation failed: {error!r}")
-
-    def _on_image_edit_submission_done(
-            self, submission: "asyncio.Task[VisualGenResult]") -> None:
-        """Observe a submission failure after its generation owner was cancelled."""
-        if submission.cancelled():
-            return
-        error = submission.exception()
-        if error is not None:
-            logger.error(f"Background image edit generation failed: {error!r}")
-
-    async def _shutdown_image_edit_tasks(self) -> None:
-        """Settle submissions, then boundedly observe cancelled result waits."""
-        observed = set()
-        while True:
-            # A cancelled await cannot stop a submitting worker. Keep its
-            # executor live until the callable returns or raises, including
-            # submissions registered by continuations while we were waiting.
-            while self._image_edit_submissions:
-                await asyncio.gather(
-                    *(asyncio.shield(task)
-                      for task in tuple(self._image_edit_submissions)),
-                    return_exceptions=True)
-            tasks = tuple(self._image_edit_tasks - observed)
-            if not tasks:
-                return
-            observed.update(tasks)
-            for task in tasks:
-                task.cancel()
-            _, pending = await asyncio.wait(tasks, timeout=1.0)
-            if pending:
-                logger.warning(
-                    f"{len(pending)} image edit generation task(s) still pending at shutdown"
-                )
-
-    def _supports_image_edit(self) -> bool:
-        if not self._is_visual_gen:
-            return False
-
-        executor = getattr(self.generator, "executor", None)
-        if executor is None:
-            return False
-
-        pipeline = getattr(executor, "pipeline", None)
-        if pipeline is not None:
-            return bool(getattr(pipeline, "supports_image_edit", False))
-
-        supports_image_edit = getattr(executor, "supports_image_edit", None)
-        if supports_image_edit is not None:
-            return bool(supports_image_edit)
-
-        return False
 
     def _init_llm(self, chat_template: Optional[str] = None):
         self.tokenizer = self.generator.tokenizer
@@ -1655,18 +1568,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 f"{raw_request.client} is disconnected, abort {promise.request_id}"
             )
 
-    @functools.cached_property
-    def _is_visual_gen(self) -> bool:
-        # __init__ pre-caches this (so a probe patched during construction
-        # sticks); computing on demand keeps instances built without
-        # __init__ (unit tests use OpenAIServer.__new__) working.
-        return _is_visual_gen_instance(self.generator)
-
     @property
     def postproc_worker_enabled(self) -> bool:
-        if self._is_visual_gen:
-            return False
-
         return True if self.generator.args.num_postprocess_workers > 0 else False
 
     @functools.cached_property
@@ -1685,25 +1588,7 @@ class OpenAIServer(_VideoRoutesMixin):
         HTTPStatus.INTERNAL_SERVER_ERROR: "InternalServerError",
     }
 
-    @staticmethod
-    def create_error_response(
-            message: str,
-            err_type: str = "BadRequestError",
-            status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
-            error_code: Optional[Union[int, str]] = None) -> Response:
-        message = sanitize_opaque_state_text(message)
-        # Over-length prompts are detected from the message text: this takes
-        # only a message, and no exception type marks that one refusal (a
-        # RequestRejectedError does not say why the request was rejected).
-        code: Union[int, str] = (error_code if error_code is not None else
-                                 status_code.value)
-        if error_code is None and is_context_length_exceeded_message(message):
-            code = CONTEXT_LENGTH_EXCEEDED_CODE
-        error_response = ErrorResponse(message=message,
-                                       type=err_type,
-                                       code=code)
-        return JSONResponse(content=error_response.model_dump(),
-                            status_code=status_code.value)
+    create_error_response = staticmethod(BaseServing.create_error_response)
 
     def _create_error_response_for_exception(
             self,
@@ -1713,6 +1598,25 @@ class OpenAIServer(_VideoRoutesMixin):
             default_status_code: HTTPStatus = HTTPStatus.BAD_REQUEST
     ) -> Response:
         """Map an exception to an OpenAI error response using duck-typed status metadata."""
+        error = self._serving_error_for_exception(
+            exc,
+            default_err_type=default_err_type,
+            default_status_code=default_status_code)
+        if error.status == HTTPStatus.BAD_REQUEST and error.code is None:
+            return self.create_error_response(message=error.message,
+                                              err_type=error.err_type)
+        return self.create_error_response(error.message,
+                                          err_type=error.err_type,
+                                          status_code=HTTPStatus(error.status),
+                                          error_code=error.code)
+
+    def _serving_error_for_exception(
+        self,
+        exc: BaseException,
+        *,
+        default_err_type: str = "BadRequestError",
+        default_status_code: HTTPStatus = HTTPStatus.BAD_REQUEST
+    ) -> DialectNeutralError:
         status_code = default_status_code
         err_type = default_err_type
         raw_status = getattr(exc, "http_status", None)
@@ -1736,16 +1640,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 # and raises plain RuntimeError("LLM is shutting down"); preserve 503.
                 status_code = HTTPStatus.SERVICE_UNAVAILABLE
                 err_type = "ServiceUnavailableError"
-        error_code: Optional[Union[int, str]] = None
+        error = neutral_error(status_code.value, str(exc))
+        error.err_type = err_type
         if getattr(exc, "code_name", None) == "ERROR_CODE_CONTEXT_TOO_LONG":
-            error_code = CONTEXT_LENGTH_EXCEEDED_CODE
-        if status_code == HTTPStatus.BAD_REQUEST and error_code is None:
-            return self.create_error_response(message=str(exc),
-                                              err_type=err_type)
-        return self.create_error_response(str(exc),
-                                          err_type=err_type,
-                                          status_code=status_code,
-                                          error_code=error_code)
+            error.code = CONTEXT_LENGTH_EXCEEDED_CODE
+        return error
 
     def _create_invalid_response_id_error(self, response_id: str) -> Response:
         return self.create_error_response(
@@ -1775,12 +1674,7 @@ class OpenAIServer(_VideoRoutesMixin):
         batcher = self.encode_batcher
         if batcher is not None and not batcher.is_alive():
             return False
-        if self._is_visual_gen:
-            # VisualGen has no check_health(), so its /health always
-            # answers 200.
-            return True
-        return cast(Union[LLM, MultimodalEncoder],
-                    self.generator).check_health()
+        return self.generator.check_health()
 
     def register_routes(self):
         self.app.add_api_route("/health_generate",
@@ -1820,6 +1714,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 harmony_adapter_factory=get_harmony_adapter
                 if self.use_harmony else None,
                 chat_template=self.chat_template,
+                # Only the embeddings limit: the truncate routes keep the
+                # loader's own media decode defaults.
+                multimodal_server_config=MultimodalServerConfig(
+                    embeds_max_bytes=self.multimodal_server_config.
+                    embeds_max_bytes),
             )
             self.resource_governor.register_routes(self.app)
         else:
@@ -1843,38 +1742,6 @@ class OpenAIServer(_VideoRoutesMixin):
             "/v1/chat/completions",
             self.openai_chat if not self.use_harmony else self.chat_harmony,
             methods=["POST"])
-        # Anthropic Messages API adapter (e.g. Claude Code as a client).
-        # Not supported together with the harmony chat path (gpt-oss).
-        if not self.use_harmony:
-            self.app.add_api_route("/v1/messages",
-                                   self.anthropic_messages,
-                                   methods=["POST"])
-            # Claude Code calls this before most turns to decide whether to
-            # compact its context. Leaving it unregistered 404s every call,
-            # which the client cannot act on.
-            self.app.add_api_route("/v1/messages/count_tokens",
-                                   self.anthropic_count_tokens,
-                                   methods=["POST"])
-            # Message Batches. Registered before /v1/messages/{...} would be,
-            # so the literal paths win; FastAPI matches in registration order.
-            self.app.add_api_route("/v1/messages/batches",
-                                   self.anthropic_create_batch,
-                                   methods=["POST"])
-            self.app.add_api_route("/v1/messages/batches",
-                                   self.anthropic_list_batches,
-                                   methods=["GET"])
-            self.app.add_api_route("/v1/messages/batches/{batch_id}",
-                                   self.anthropic_get_batch,
-                                   methods=["GET"])
-            self.app.add_api_route("/v1/messages/batches/{batch_id}",
-                                   self.anthropic_delete_batch,
-                                   methods=["DELETE"])
-            self.app.add_api_route("/v1/messages/batches/{batch_id}/cancel",
-                                   self.anthropic_cancel_batch,
-                                   methods=["POST"])
-            self.app.add_api_route("/v1/messages/batches/{batch_id}/results",
-                                   self.anthropic_batch_results,
-                                   methods=["GET"])
         self.app.add_api_route("/v1/responses",
                                self.openai_responses,
                                methods=["POST"])
@@ -1998,9 +1865,8 @@ class OpenAIServer(_VideoRoutesMixin):
         stack mode, source paths, and each request makes every rank build a
         report next to its executor loop. The route therefore takes the
         runtime-control request signing, like ``/memory_status``, and exists
-        only when full mode is requested (for LLM, via
-        ``memory_monitor_config``, which folds ``TLLM_MEM_MONITOR`` into it;
-        for VisualGen, via ``TLLM_MEM_MONITOR``) and a runtime-control key is
+        only when full mode is requested (via ``memory_monitor_config``, which
+        folds ``TLLM_MEM_MONITOR`` into it) and a runtime-control key is
         set. Sleep mode is not needed. The key is the server's
         ``runtime_control_api_key`` or, failing that,
         ``TRTLLM_RUNTIME_CONTROL_API_KEY``. With several frontends the route
@@ -2008,25 +1874,18 @@ class OpenAIServer(_VideoRoutesMixin):
         frontend is rank 0 and serves every rank's report, so
         ``TLLM_MEM_MONITOR_RANKS`` does not decide whether it exists.
         """
-        from tensorrt_llm._torch.memory.monitor.settings import (
-            full_mode_in, full_mode_requested)
+        from tensorrt_llm._torch.memory.monitor.settings import full_mode_in
 
         args = getattr(self.generator, "args", None)
-        is_visual_gen = getattr(self, "_is_visual_gen", False)
-        if is_visual_gen:
-            if not full_mode_requested():
-                return
-        elif not full_mode_in(getattr(args, "memory_monitor_config", None)):
+        if not full_mode_in(getattr(args, "memory_monitor_config", None)):
             return
         api_key = (self._runtime_control_api_key
                    or envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         if not api_key:
-            api_name = ("VisualGen.get_memory_report()"
-                        if is_visual_gen else "LLM.get_memory_report()")
             logger.info(
                 "GET /memory_report is not served: set "
                 "TRTLLM_RUNTIME_CONTROL_API_KEY to serve it with signed "
-                f"requests. {api_name} returns the same reports.")
+                "requests. LLM.get_memory_report() returns the same reports.")
             return
         if getattr(args, "num_serve_frontends", 1) > 1:
             logger.info(
@@ -2253,12 +2112,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     str(e), status_code=HTTPStatus.BAD_REQUEST)
 
             try:
-                for token_ids in token_ids_list:
-                    self.encode_batcher.validate_input(token_ids)
-                outputs = await asyncio.gather(*[
-                    self.encode_batcher.submit(token_ids)
-                    for token_ids in token_ids_list
-                ])
+                outputs = await self.encode_batcher.submit_many(token_ids_list)
             except InputTooLongError as e:
                 return self.create_error_response(
                     str(e), status_code=HTTPStatus.BAD_REQUEST)
@@ -2319,51 +2173,6 @@ class OpenAIServer(_VideoRoutesMixin):
                         raw_request: Request) -> Response:
         del raw_request
         return await self._rerank(request)
-
-    def register_visual_gen_routes(self):
-        """Register routes for diffusion model serving."""
-        self.app.add_api_route("/metrics",
-                               self.get_iteration_stats,
-                               methods=["GET"])
-
-        # Image generation endpoints (OpenAI compatible)
-        self.app.add_api_route("/v1/images/generations",
-                               self.openai_image_generation,
-                               methods=["POST"])
-        self.app.add_api_route("/v1/images/edits",
-                               self.openai_image_edit,
-                               methods=["POST"])
-        self.app.add_api_route("/v1/images/{image_id}/content",
-                               self.get_image_content,
-                               methods=["GET"])
-
-        # Video generation endpoints (Extended OpenAI API)
-        # Asynchronous video generation (returns immediately with job metadata, OpenAI API)
-        self.app.add_api_route("/v1/videos",
-                               self.openai_video_generation_async,
-                               methods=["POST"])
-        # Synchronous video generation (waits for completion, extended API)
-        self.app.add_api_route("/v1/videos/sync",
-                               self.openai_video_generation_sync,
-                               methods=["POST"])
-        # Deprecated alias of /v1/videos/sync, retained for upstream
-        # back-compat after the rename; both hit the same sync handler.
-        self.app.add_api_route("/v1/videos/generations",
-                               self.openai_video_generation_sync,
-                               methods=["POST"],
-                               deprecated=True)
-        # Video management endpoints
-        self.app.add_api_route("/v1/videos", self.list_videos, methods=["GET"])
-        self.app.add_api_route("/v1/videos/{video_id}",
-                               self.get_video_metadata,
-                               methods=["GET"])
-        self.app.add_api_route("/v1/videos/{video_id}/content",
-                               self.get_video_content,
-                               methods=["GET"])
-        self.app.add_api_route("/v1/videos/{video_id}",
-                               self.delete_video,
-                               methods=["DELETE"])
-        self._register_memory_report_route()
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""
@@ -2479,10 +2288,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # its graceful shutdown sequence.  _signal_shutdown_once ensures we
             # only send SIGINT once across repeated health probes and concurrent
             # engine/launcher-loss callbacks.
-            generator = None if self._is_visual_gen else cast(
-                Union[LLM, MultimodalEncoder], self.generator)
-            fatal_error = (None if generator is None else generator.fatal_error)
-            if fatal_error is not None and generator is not None and not generator.shutdown_started:
+            fatal_error = self.generator.fatal_error
+            if fatal_error is not None and not self.generator.shutdown_started:
                 self._signal_shutdown_once(
                     "Health check detected fatal engine error, initiating "
                     f"server shutdown: {fatal_error}")
@@ -2537,20 +2344,13 @@ class OpenAIServer(_VideoRoutesMixin):
             return Response(status_code=500,
                             content=f"Generation health check failed: {str(e)}")
 
-    async def get_iteration_stats(self) -> JSONResponse:
-        # Visual-gen deployments use a separate iteration-stats producer
-        # (see ``DiffusionRemoteClient._iter_stats``).  The LLM PyExecutor
-        # stats queue is empty in visual-gen mode, so route /metrics to the
-        # visual-gen-shaped producer instead. Each snapshot mirrors LLM
-        # field names where it makes sense (numActiveRequests,
-        # numQueuedRequests) so downstream consumers that already parse the
-        # LLM /metrics shape work for visual-gen with minimal changes.
-        if self._is_visual_gen:
-            stats = []
-            async for stat in self.generator.get_stats_async(timeout=None):
-                stats.append(stat)
-            return JSONResponse(content=stats)
+    def _get_model_metadata(self) -> Optional[Dict[str, Any]]:
+        args = getattr(self.generator, "args", None)
+        if args is None:
+            return None
+        return {"speculative_config": speculative_config_info(args)}
 
+    async def get_iteration_stats(self) -> JSONResponse:
         # Without iteration stats the engine produces none, so there is
         # nothing to wait for.
         if not getattr(self.generator.args, "enable_iter_perf_stats", True):
@@ -2669,8 +2469,21 @@ class OpenAIServer(_VideoRoutesMixin):
                                            "server_first_token_time", None):
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
+            engine_clock_cal = None
+            if self._is_external_grpc_engine():
+                executor = getattr(self.generator, "_executor", None)
+                cal_getter = getattr(executor, "clock_calibration_info", None)
+                if callable(cal_getter):
+                    try:
+                        engine_clock_cal = cal_getter(res)
+                    except TypeError:
+                        engine_clock_cal = cal_getter()
             record = build_request_metrics_record(
-                res, raw_request, adjusted_clock=self._adjusted_steady_clock)
+                res,
+                raw_request,
+                adjusted_clock=self._adjusted_steady_clock,
+                engine_clock_calibration=engine_clock_cal,
+            )
             if record is not None and raw_request is not None:
                 raw_request.state.perf_metrics_records.append(record)
         if self.metrics_collector:
@@ -2882,9 +2695,30 @@ class OpenAIServer(_VideoRoutesMixin):
         return await loop.run_in_executor(self._input_proc_executor,
                                           copy_context().run, run)
 
+    @serving_error_boundary(OPENAI,
+                            ladder=CHAT_LADDER,
+                            on_engine_fatal=lambda: None)
     async def openai_chat(self, request: ChatCompletionRequest,
                           raw_request: Request) -> Response:
-        assert not _is_visual_gen_instance(self.generator)
+        result = await self.create_chat_completion(
+            request, RequestContext.from_http(raw_request))
+        if isinstance(result, ChatCompletionResponse):
+            return JSONResponse(content=result.model_dump())
+        return StreamingResponse(content=result, media_type="text/event-stream")
+
+    async def create_chat_completion(
+        self, request: ChatCompletionRequest, ctx: RequestContext
+    ) -> Union[ChatCompletionResponse, AsyncIterator[str]]:
+        """Run one chat completion and return a typed result.
+
+        Returns the ChatCompletionResponse for a non-streaming request, and
+        for a streaming one the SSE stream as strings, ending with
+        "data: [DONE]".
+
+        Raises:
+            DialectNeutralError: The request was rejected.
+            EngineFatalError: The engine failed; SIGINT has been sent.
+        """
 
         def get_role() -> str:
             if request.add_generation_prompt:
@@ -2892,33 +2726,6 @@ class OpenAIServer(_VideoRoutesMixin):
             else:
                 role = request.messages[-1]["role"]
             return role
-
-        async def chat_stream_generator(
-                promise: RequestOutput,
-                postproc_params: PostprocParams) -> AsyncGenerator[str, None]:
-            try:
-                first_response = await anext(promise)
-                raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
-                )
-                pp_results = self._postproc.apply(first_response,
-                                                  postproc_params)
-                for pp_res in pp_results:
-                    yield pp_res
-                # Making sure we can handle the situation where there is only one response
-                res = first_response
-                async for res in promise:
-                    pp_results = self._postproc.apply(res, postproc_params)
-                    for pp_res in pp_results:
-                        yield pp_res
-                yield "data: [DONE]\n\n"
-                await self._extract_metrics(res, raw_request)
-                nvtx_mark("generation ends")
-            except Exception:
-                # Only failures are logged: a consumer that stops reading closes
-                # the stream with GeneratorExit, and a client that disconnects
-                # cancels it, and neither is an error of this stream.
-                logger.error(sanitize_opaque_state_text(traceback.format_exc()))
-                raise
 
         input_started = _start_input_processing()
         try:
@@ -3021,6 +2828,13 @@ class OpenAIServer(_VideoRoutesMixin):
                 tokenizer=self.tokenizer,
                 chat_template_kwargs=request.chat_template_kwargs,
             )
+            add_thinking_bad_words(
+                sampling_params,
+                reasoning_parser=getattr(self.generator.args,
+                                         "reasoning_parser", None),
+                speculative_config=getattr(self.generator.args,
+                                           "speculative_config", None),
+            )
             # Resolve a named tool_choice (OpenAI spec / Azure compat):
             #   tool_choice = {"type": "function", "function": {"name": "X"}}
             # forces the model to call exactly function X. We honor this by
@@ -3037,11 +2851,9 @@ class OpenAIServer(_VideoRoutesMixin):
             if forced_tool_decoding is None and isinstance(
                     request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
-                    return self.create_error_response(
+                    raise InvalidRequestError(
                         message=("tool_choice with a named function requires "
-                                 "`tools` to be set."),
-                        err_type="BadRequestError",
-                        status_code=HTTPStatus.BAD_REQUEST)
+                                 "`tools` to be set."))
                 if (request.prompt_token_ids is not None
                         or request.prompt_token_ids_b64):
                     # Tokenizing and concatenating the ``begin_prefix`` onto a
@@ -3055,12 +2867,10 @@ class OpenAIServer(_VideoRoutesMixin):
                     # testing ``prompt_token_ids`` alone lets a base64 request
                     # through to the pre-tokenized branch, where the begin
                     # prefix is never appended.
-                    return self.create_error_response(
+                    raise InvalidRequestError(
                         message=("tool_choice with a named function is not "
                                  "supported alongside `prompt_token_ids`; pass "
-                                 "`messages` instead."),
-                        err_type="BadRequestError",
-                        status_code=HTTPStatus.BAD_REQUEST)
+                                 "`messages` instead."))
                 if sampling_params.guided_decoding is not None:
                     # A named tool_choice is mandatory by construction: the
                     # begin prefix plus a JSON-schema constraint force the
@@ -3070,12 +2880,10 @@ class OpenAIServer(_VideoRoutesMixin):
                     # instead. Honouring only one of them silently would either
                     # ignore an explicit instruction or emit a tool call whose
                     # arguments are unconstrained text, so reject instead.
-                    return self.create_error_response(
+                    raise InvalidRequestError(
                         message=("tool_choice with a named function cannot be "
                                  "combined with `response_format` or other "
-                                 "guided-decoding settings."),
-                        err_type="BadRequestError",
-                        status_code=HTTPStatus.BAD_REQUEST)
+                                 "guided-decoding settings."))
                 if (self.generator.args.guided_decoding_backend is None
                         and not _parser_extracts_forced_tool_calls(
                             self.tool_parser)):
@@ -3093,14 +2901,11 @@ class OpenAIServer(_VideoRoutesMixin):
                     # ends up reported as ``function.arguments``. Fail loudly
                     # instead of returning a tool call whose arguments are
                     # unconstrained text.
-                    return self.create_error_response(
-                        message=(
-                            "tool_choice with a named function requires the "
-                            "server to be started with a guided decoding "
-                            "backend (set `guided_decoding_backend` to "
-                            "'xgrammar' or 'llguidance')."),
-                        err_type="BadRequestError",
-                        status_code=HTTPStatus.BAD_REQUEST)
+                    raise InvalidRequestError(message=(
+                        "tool_choice with a named function requires the "
+                        "server to be started with a guided decoding "
+                        "backend (set `guided_decoding_backend` to "
+                        "'xgrammar' or 'llguidance')."))
                 forced_tool_name = request.tool_choice.function.name
 
             reasoning_parser_name = self.generator.args.reasoning_parser
@@ -3139,10 +2944,7 @@ class OpenAIServer(_VideoRoutesMixin):
                                     request.tools, self.tool_parser,
                                     forced_tool_name))
                         except ValueError as e:
-                            return self.create_error_response(
-                                message=str(e),
-                                err_type="BadRequestError",
-                                status_code=HTTPStatus.BAD_REQUEST)
+                            raise InvalidRequestError(message=str(e)) from e
                         sampling_params.guided_decoding = forced_guided
                     elif request.tool_choice != "none":
                         # Strict-tools path: structural tags with triggered_tags
@@ -3176,11 +2978,9 @@ class OpenAIServer(_VideoRoutesMixin):
                             sampling_params.guided_decoding = strict_guided
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
-                return self.create_error_response(
+                raise InvalidRequestError(
                     message=("tool_choice with a named function requires the "
-                             "server to be started with --tool_parser."),
-                    err_type="BadRequestError",
-                    status_code=HTTPStatus.BAD_REQUEST)
+                             "server to be started with --tool_parser."))
             # At most one tool call per turn (also Anthropic's
             # disable_parallel_tool_use): generation ends after the first call
             # where the tool-call format allows it; elsewhere this is accepted
@@ -3219,7 +3019,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 # calls in the model output.
                 postproc_args.tools = (postproc_args.tools
                                        or []) + dynamic_tool_params
-            self._validate_internal_disagg_request(request, raw_request)
+            self._validate_internal_disagg_request(request, ctx)
             disaggregated_params = to_llm_disaggregated_params(
                 request.disaggregated_params)
 
@@ -3255,7 +3055,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 )
             except ValidationError:
                 # ValidatorIterator rejects extra fields; fall back to raw JSON.
-                raw_body = await raw_request.json()
+                raw_body = await ctx.json()
                 raw_messages = raw_body.get("messages", [])
                 prompt_embeds_parts = []
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
@@ -3282,13 +3082,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     await mm_coroutines
                     raise
 
-            # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
-            pre_tokenized_prompt: Any = request.prompt_token_ids
-            if pre_tokenized_prompt is None and request.prompt_token_ids_b64:
-                import numpy as np
-                pre_tokenized_prompt = np.frombuffer(base64.b64decode(
-                    request.prompt_token_ids_b64),
-                                                     dtype=np.int32).copy()
+            pre_tokenized_prompt: Any = _relayed_prompt_token_ids(request)
 
             rendered_prompt = None
             mm_data: Any = None
@@ -3476,15 +3270,14 @@ class OpenAIServer(_VideoRoutesMixin):
                 postproc_args=postproc_args,
             )
 
-            trace_headers = (None if raw_request is None else
-                             tracing.extract_trace_headers(raw_request.headers))
+            trace_headers = (None if ctx is None else
+                             tracing.extract_trace_headers(ctx.headers))
 
             resolve_request_conversation_id(
-                request, None if raw_request is None else raw_request.headers)
+                request, None if ctx is None else ctx.headers)
             conversation_params = to_llm_conversation_params(
                 request.conversation_params)
-            scheduling_params = self._get_scheduling_params(
-                request, raw_request)
+            scheduling_params = self._get_scheduling_params(request, ctx)
 
             generate_inputs = prompt
             preprocess_fn = getattr(self.generator, "preprocess", None)
@@ -3504,6 +3297,7 @@ class OpenAIServer(_VideoRoutesMixin):
                         or get_request_conversation_id(request), preprocess)
                 generate_inputs = await self._run_input_processor(preprocess)
 
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
                 inputs=generate_inputs,
                 sampling_params=sampling_params,
@@ -3518,379 +3312,59 @@ class OpenAIServer(_VideoRoutesMixin):
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
             # The engine keeps only the identity of prompt_embeds rows it was given.
             prompt = generate_inputs = None
 
-            asyncio.create_task(self.await_disconnected(raw_request, promise))
-            if raw_request is not None:
+            asyncio.create_task(self.await_disconnected(ctx, promise))
+            if ctx is not None:
                 # The executor client id, which the perf metrics, the
                 # post-processor hook records and the disconnect log carry. A
                 # caller that names its reply after the request (the Anthropic
                 # route) reads it here; a non-streamed chat completion's own id
                 # is random.
-                raw_request.state.executor_client_id = promise.request_id
+                ctx.state.executor_client_id = promise.request_id
             if not self.postproc_worker_enabled:
                 postproc_args.tokenizer = self.tokenizer
                 postproc_args.num_prompt_tokens = _prompt_token_count(promise)
 
             if request.stream:
-                response_generator = chat_stream_generator(
-                    promise, postproc_params)
-                return StreamingResponse(content=response_generator,
-                                         media_type="text/event-stream")
+                return chat_stream_generator(promise,
+                                             postproc_params,
+                                             server=self,
+                                             ctx=ctx)
             else:
                 response = await self._create_chat_response(
-                    promise, postproc_params, raw_request, disaggregated_params)
+                    promise, postproc_params, ctx, disaggregated_params)
                 # Context-only: optionally return prompt_token_ids as a base64
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode
                 # runs here on the context worker (1-of-N), not the orchestrator.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
-                        and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
-                return JSONResponse(content=response.model_dump())
-        except CppExecutorError:
+                return response
+        except DialectNeutralError:
+            raise
+        except CppExecutorError as e:
             logger.error(traceback.format_exc())
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
+            raise EngineFatalError() from e
         except ValueError as e:
             if is_request_rejection(e):
                 _log_request_error(e)
-            return self._create_error_response_for_exception(e)
+            raise self._serving_error_for_exception(e) from e
         except Exception as e:
             _log_request_error(e)
-            return self._create_error_response_for_exception(e)
+            raise self._serving_error_for_exception(e) from e
         finally:
             _record_input_processing("total", input_started)
-
-    async def anthropic_messages(self, request: AnthropicMessagesRequest,
-                                 raw_request: Request) -> Response:
-        """Serve the Anthropic Messages API on top of the openai_chat path.
-
-        The Anthropic request is translated into a ChatCompletionRequest,
-        handed to ``openai_chat`` unchanged (chat template, tool parser and
-        post-processing are reused verbatim), and the OpenAI-shaped result is
-        translated back: JSON body for non-streaming, SSE reframing for
-        streaming.
-        """
-        try:
-            chat_request = convert_anthropic_request(request)
-        except AnthropicRequestError as e:
-            return anthropic_error_response(sanitize_opaque_state_text(str(e)),
-                                            "invalid_request_error", 400)
-        except ValidationError as e:
-            return anthropic_error_response(redact_validation_error(e),
-                                            "invalid_request_error", 400)
-
-        response = await self.openai_chat(chat_request, raw_request)
-        if response is None:
-            return anthropic_error_response("Internal server error",
-                                            "api_error", 500)
-
-        # The reply is named after the request (see anthropic_message_id).
-        executor_client_id = getattr(raw_request.state, "executor_client_id",
-                                     None)
-        if isinstance(response, StreamingResponse):
-            # A prompt the engine rejects as too long is answered with a 400,
-            # not with a stream (see wait_for_stream_start).
-            stream = await wait_for_stream_start(response.body_iterator)
-            if isinstance(stream, JSONResponse):
-                return stream
-            return ClosingStreamingResponse(
-                content=reframe_openai_stream(stream,
-                                              model=self.model,
-                                              request_id=executor_client_id),
-                media_type="text/event-stream",
-            )
-
-        status = getattr(response, "status_code", 500)
-        if status != 200:
-            try:
-                payload = json.loads(response.body)
-                message = payload.get("message") or json.dumps(payload)
-            except (json.JSONDecodeError, AttributeError):
-                message = "Internal server error"
-            return anthropic_chat_error_response(message, status)
-
-        try:
-            chat_response = ChatCompletionResponse(**json.loads(response.body))
-            anthropic_response = convert_chat_response(
-                chat_response, request_id=executor_client_id)
-        except (AnthropicResponseError, ValidationError, json.JSONDecodeError):
-            logger.error("Invalid response from OpenAI chat pipeline:\n"
-                         f"{traceback.format_exc()}")
-            return anthropic_error_response("Internal server error",
-                                            "api_error", 500)
-        return JSONResponse(content=anthropic_response.model_dump(
-            exclude_none=True))
-
-    async def anthropic_count_tokens(
-            self, request: AnthropicCountTokensRequest) -> Response:
-        """Report how many input tokens a Messages request would consume.
-
-        The count is taken over the rendered prompt rather than over the raw
-        messages, so system blocks, tool definitions and the thinking prefix
-        are all included - those are exactly what make a client's own estimate
-        drift from the server's.
-        """
-        try:
-            chat_request = convert_anthropic_count_tokens_request(request)
-        except AnthropicRequestError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-        except ValidationError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-
-        try:
-
-            # Both the render and the encode are synchronous and both scale
-            # with prompt size. Claude Code calls this before most turns with
-            # the whole conversation attached, so running them inline would
-            # block the event loop -- and therefore every other in-flight
-            # request on this server -- for a full template render plus a
-            # tokenizer pass. The chat path avoids this the same way.
-            def _count() -> int:
-                # The count is over the prompt tokens the chat route would
-                # execute: same pipeline, same template, same tokenization.
-                resources = RenderResources.from_server(self)
-                try:
-                    rendered = render_chat(chat_request,
-                                           resources,
-                                           tokenize=True)
-                except (UnsupportedRenderError, HarmonyConversionError):
-                    # Media, an own-processor model or an unconvertible Harmony
-                    # request: count the text, tools and template without the media.
-                    rendered = render_chat_for_length(chat_request, resources)
-                # Reported like the chat route's prompt usage, which leaves out
-                # the rendered tokens the model extension excludes from it.
-                excluded = prompt_tokens_excluded_from_usage(
-                    chat_request, resources)
-                return max(0, len(rendered.token_ids) - excluded)
-
-            input_tokens = await asyncio.to_thread(_count)
-        except Exception:
-            logger.error("count_tokens failed to render the prompt:\n"
-                         f"{traceback.format_exc()}")
-            return anthropic_error_response("Internal server error",
-                                            "api_error", 500)
-
-        return JSONResponse(content=AnthropicCountTokensResponse(
-            input_tokens=input_tokens).model_dump())
-
-    # -- Message Batches ---------------------------------------------------
-
-    @staticmethod
-    def _synthetic_request(body: Dict[str, Any]) -> Request:
-        """A Request for work with no client connection behind it.
-
-        The chat path reads ``raw_request.state`` and may re-read the body via
-        ``.json()``. A batched request has no live connection, so rather than
-        duck-type a stub that drifts as that path evolves, build a real Request
-        over a synthetic ASGI scope - anything the chat path can legitimately
-        do to a Request keeps working.
-        """
-        payload = json.dumps(body).encode()
-
-        async def receive() -> Dict[str, Any]:
-            return {"type": "http.request", "body": payload, "more_body": False}
-
-        return Request(
-            {
-                "type": "http",
-                "http_version": "1.1",
-                "method": "POST",
-                "scheme": "http",
-                "path": "/v1/messages",
-                "raw_path": b"/v1/messages",
-                "query_string": b"",
-                "root_path": "",
-                "headers": [(b"content-type", b"application/json")],
-                "client": None,
-                "server": None,
-                # PerfMetricsMiddleware seeds state["perf_metrics_records"] on a
-                # real connection (see perf_metrics.py). A batched request never
-                # passes through the middleware, so seed it here: with
-                # return_perf_metrics enabled, _extract_metrics appends to this
-                # list unconditionally and every batched request would otherwise
-                # die with AttributeError and come back "errored".
-                # No socket sits behind this request, so await_disconnected
-                # keys off no_client_connection to avoid polling forever on a
-                # connection that can never drop.
-                "state": {
-                    "perf_metrics_records": [],
-                    "no_client_connection": True
-                },
-            },
-            receive,
-        )
-
-    def _batch_store(self) -> AnthropicBatchStore:
-        """Created on first use so servers that never batch pay nothing."""
-        if getattr(self, "_anthropic_batch_store", None) is None:
-            self._anthropic_batch_store = AnthropicBatchStore(
-                runner=self._run_batched_message)
-        return self._anthropic_batch_store
-
-    async def _run_batched_message(
-            self,
-            request: AnthropicMessagesRequest) -> Tuple[str, Dict[str, Any]]:
-        """Run one batched Messages request through the ordinary chat path."""
-        # Streaming makes no sense for a batch: the result is collected, not
-        # watched. Forcing it off here means a client that sets stream=true in
-        # params gets a usable message instead of an SSE body in its .jsonl.
-        request = request.model_copy(update={"stream": False})
-        try:
-            chat_request = convert_anthropic_request(request)
-        except (AnthropicRequestError, ValidationError) as e:
-            return "errored", {
-                "type": "invalid_request_error",
-                "message": str(e)
-            }
-
-        raw_request = self._synthetic_request(
-            chat_request.model_dump(exclude_none=True))
-        if self._collect_perf_metrics:
-            observer = (self.metrics_collector.log_input_processing
-                        if self.metrics_collector else None)
-            with _input_processing_context(raw_request.scope["state"],
-                                           observer):
-                response = await self.openai_chat(chat_request, raw_request)
-            for record in raw_request.state.perf_metrics_records:
-                self._perf_metrics_writer.submit(record)
-        else:
-            response = await self.openai_chat(chat_request, raw_request)
-        if response is None:
-            return "errored", {
-                "type": "api_error",
-                "message": "Internal server error"
-            }
-
-        status = getattr(response, "status_code", 500)
-        if status != 200:
-            try:
-                payload = json.loads(response.body)
-                message = payload.get("message") or json.dumps(payload)
-            except (json.JSONDecodeError, AttributeError):
-                message = "Internal server error"
-            err_type = "invalid_request_error" if 400 <= status < 500 else "api_error"
-            return "errored", {"type": err_type, "message": message}
-
-        try:
-            chat_response = ChatCompletionResponse(**json.loads(response.body))
-            anthropic_response = convert_chat_response(
-                chat_response,
-                request_id=getattr(raw_request.state, "executor_client_id",
-                                   None))
-        except (AnthropicResponseError, ValidationError, json.JSONDecodeError):
-            logger.error(
-                "Invalid response from OpenAI chat pipeline in batch:\n"
-                f"{traceback.format_exc()}")
-            return "errored", {
-                "type": "api_error",
-                "message": "Internal server error"
-            }
-        return "succeeded", anthropic_response.model_dump(exclude_none=True)
-
-    async def anthropic_create_batch(
-            self, request: AnthropicCreateBatchRequest) -> Response:
-        try:
-            batch = self._batch_store().create(request.requests)
-        except BatchStoreFullError as e:
-            # 429, not 400: the request is valid and an identical one will
-            # succeed later, so the client should back off rather than edit it.
-            return anthropic_error_response(str(e), "rate_limit_error", 429)
-        except ValueError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-        return JSONResponse(content=batch.model_dump())
-
-    async def anthropic_list_batches(
-            self,
-            # Validated here rather than clamped in the store: clamping turned
-            # limit=0 into 1 instead of a 400, and bounded the page against the
-            # retention limit, which is an unrelated quantity.
-            limit: int = Query(20, ge=1, le=100),
-            after_id: Optional[str] = None,
-            before_id: Optional[str] = None) -> Response:
-        try:
-            batches, has_more = self._batch_store().list(limit=limit,
-                                                         after_id=after_id,
-                                                         before_id=before_id)
-        except LookupError as e:
-            # Saying so beats an empty page: an empty page is indistinguishable
-            # from a finished walk, so the client stops early having silently
-            # skipped every batch past the cursor.
-            return anthropic_error_response(
-                f"Unknown pagination cursor {e.args[0]!r}. The batch may have "
-                "been deleted or expired; restart the listing without a cursor.",
-                "invalid_request_error", 400)
-        listing = AnthropicBatchList(
-            data=batches,
-            # Reported honestly rather than hardcoded false: a client that
-            # asked for N and received N cannot otherwise tell a full page from
-            # the end of the list, and silently stops early. It pages on with
-            # ?after_id=<last_id>.
-            has_more=has_more,
-            first_id=batches[0].id if batches else None,
-            last_id=batches[-1].id if batches else None,
-        )
-        return JSONResponse(content=listing.model_dump())
-
-    async def anthropic_get_batch(self, batch_id: str) -> Response:
-        batch = self._batch_store().get(batch_id)
-        if batch is None:
-            return self._no_such_batch(batch_id)
-        return JSONResponse(content=batch.model_dump())
-
-    async def anthropic_cancel_batch(self, batch_id: str) -> Response:
-        batch = self._batch_store().cancel(batch_id)
-        if batch is None:
-            return self._no_such_batch(batch_id)
-        return JSONResponse(content=batch.model_dump())
-
-    async def anthropic_delete_batch(self, batch_id: str) -> Response:
-        try:
-            deleted = self._batch_store().delete(batch_id)
-        except ValueError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
-        if not deleted:
-            return self._no_such_batch(batch_id)
-        return JSONResponse(content=AnthropicBatchDeleteResponse(
-            id=batch_id).model_dump())
-
-    async def anthropic_batch_results(self, batch_id: str) -> Response:
-        store = self._batch_store()
-        results = store.results(batch_id)
-        if results is None:
-            if not store.has(batch_id):
-                return self._no_such_batch(batch_id)
-            # Known batch, but not finished. 404 would say "no such batch",
-            # which is wrong and would stop a client from polling.
-            return anthropic_error_response(
-                f"Message Batch {batch_id} is still processing; results are "
-                "available once processing_status is 'ended'",
-                "invalid_request_error", 400)
-        return Response(content=results_to_jsonl(results),
-                        media_type="application/x-ndjson")
-
-    @staticmethod
-    def _no_such_batch(batch_id: str) -> Response:
-        # Batches are held in memory only, so an id from before a restart lands
-        # here. Say so, rather than leaving the caller to wonder.
-        return anthropic_error_response(
-            f"Message Batch {batch_id} not found. Batches are stored in memory "
-            "and do not survive a server restart.", "not_found_error", 404)
 
     async def openai_mm_encoder(self, request: ChatCompletionRequest,
                                 raw_request: Request) -> Response:
@@ -4360,9 +3834,11 @@ class OpenAIServer(_VideoRoutesMixin):
             # Reuse pre-tokenized harmony tokens when forwarded by an upstream
             # context worker (disaggregated serving). Otherwise, run the
             # Harmony adapter on the request messages.
+            harmony_tokens = _relayed_prompt_token_ids(request)
             try:
-                harmony_tokens = tokenize_harmony_chat_request(
-                    request, harmony_adapter=self.harmony_adapter)
+                if harmony_tokens is None:
+                    harmony_tokens = tokenize_harmony_chat_request(
+                        request, harmony_adapter=self.harmony_adapter)
             except Exception:
                 logger.error("messages_dict: %s", request.messages)
                 logger.error("tools: %s", request.tools)
@@ -4420,8 +3896,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 request, raw_request)
 
             # Generate
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
-                inputs=harmony_tokens,
+                # An int32 array, decoded from base64, goes in as token ids.
+                inputs=harmony_tokens if isinstance(harmony_tokens, list) else
+                {"prompt_token_ids": harmony_tokens},
                 sampling_params=sampling_params,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
@@ -4433,6 +3912,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 trace_headers=trace_headers,
                 kv_hints=request.kv_hints,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4451,6 +3931,11 @@ class OpenAIServer(_VideoRoutesMixin):
             else:
                 response = await self._create_chat_response(
                     promise, postproc_params, raw_request, disaggregated_params)
+                # Context-only: the same base64 relay as the chat path.
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
+                    response.prompt_token_ids = None
                 return JSONResponse(response.model_dump())
 
         except ValueError as e:
@@ -4506,9 +3991,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
         async def create_response(
                 promise: RequestOutput,
-                postproc_params: PostprocParams) -> ResponsesResponse:
+                args: ResponsesAPIPostprocArgs) -> ResponsesResponse:
             await promise.aresult()
-            args = postproc_params.postproc_args
             response = await self._postproc.apply_async(
                 promise,
                 lambda: responses_api_create_response(
@@ -4529,9 +4013,7 @@ class OpenAIServer(_VideoRoutesMixin):
             # A postprocessing worker's result has no prompt token ids, and the
             # context-only handoff needs them, so take them from the promise as
             # the chat path does.
-            if (request.disaggregated_params is not None
-                    and request.disaggregated_params.request_type
-                    == "context_only"):
+            if is_context_only_disagg_params(request.disaggregated_params):
                 response.prompt_token_ids = promise.prompt_token_ids
             if not is_context_only_disagg_params(request.disaggregated_params):
                 response = redact_response_opaque_state(response)
@@ -4539,10 +4021,9 @@ class OpenAIServer(_VideoRoutesMixin):
             await self._extract_metrics(promise, raw_request)
             return response
 
-        async def create_streaming_generator(promise: RequestOutput,
-                                             postproc_params: PostprocParams):
-            args = postproc_params.postproc_args
-            streaming_processor = args.streaming_processor
+        async def create_streaming_generator(
+                promise: RequestOutput, postproc_params: PostprocParams,
+                streaming_processor: ResponsesStreamingProcessor):
             initial_responses = streaming_processor.get_initial_responses()
             for initial_response in initial_responses:
                 yield initial_response
@@ -4566,6 +4047,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
         input_started = _start_input_processing()
         try:
+            ensure_request_chat_template_allowed(
+                request, self.allow_request_chat_template)
             if request.background:
                 logger.warning(
                     "Request.background is not supported yet, will fallback to foreground processing."
@@ -4709,6 +4192,15 @@ class OpenAIServer(_VideoRoutesMixin):
                     reasoning_parser_name=self.generator.args.reasoning_parser,
                     tool_parser_name=self.tool_parser,
                     has_tools=bool(request.tools))
+                # The request renders through the chat template, as a chat
+                # request does, so the reply starts in the same place.
+                add_thinking_bad_words(
+                    sampling_params,
+                    reasoning_parser=getattr(self.generator.args,
+                                             "reasoning_parser", None),
+                    speculative_config=getattr(self.generator.args,
+                                               "speculative_config", None),
+                )
             if (single_call_stops and request.tools
                     and request.tool_choice != "none"):
                 # A Responses request sets no stops of its own, so these
@@ -4749,6 +4241,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 request.disaggregated_params)
             conversation_params = to_llm_conversation_params(
                 request.conversation_params)
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
                 inputs=input_tokens,
                 sampling_params=sampling_params,
@@ -4758,6 +4251,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4777,22 +4271,18 @@ class OpenAIServer(_VideoRoutesMixin):
                 return ClosingStreamingResponse(
                     content=keep_responses_stream_alive(
                         guard_responses_stream(
-                            create_streaming_generator(promise,
-                                                       postproc_params),
+                            create_streaming_generator(promise, postproc_params,
+                                                       streaming_processor),
                             streaming_processor.get_stream_failed_events,
                         )),
                     media_type="text/event-stream")
             else:
-                response = await create_response(promise, postproc_params)
+                response = await create_response(promise, postproc_args)
                 # Context-only: the orchestrator may ask for the prompt as a
                 # base64 int32 buffer, as on the chat path.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
-                        and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 # by_alias: e.g. text.format.schema goes out under its wire name.
                 return JSONResponse(content=response.model_dump(by_alias=True))
@@ -5173,408 +4663,6 @@ class OpenAIServer(_VideoRoutesMixin):
                 content["engine"] = engine_block()
         return JSONResponse(content=content)
 
-    async def openai_image_generation(self, request: ImageGenerationRequest,
-                                      raw_request: Request) -> Response:
-        """OpenAI-compatible image generation endpoint.
-
-        Follows the OpenAI Images API specification for image generation,
-        with ``request.format`` extended to accept tensor payloads
-        (``"safetensors"``/``"pt"``) alongside the PNG/WebP/JPEG encoders.
-        """
-        request_received = raw_request.state.server_arrival_time
-        try:
-            image_id = f"image_{uuid.uuid4().hex}"
-
-            path_error = self._reject_disabled_path(request.response_format)
-            if path_error is not None:
-                return path_error
-
-            # Client-side ValueErrors from request translation and
-            # parameter validation are 400. Serialization failures below
-            # (server-side: missing media, inconsistent batch) fall
-            # through to the outer ``except Exception`` → 500 so the
-            # client doesn't get blamed for a server-internal failure.
-            try:
-                params = await self._parse_visual_gen_params(request)
-                logger.info(
-                    f"Generating image: {image_id} with params: {params} and prompt: {request.prompt}"
-                )
-                image_gen_start = time.perf_counter()
-                # Offload the blocking resolve/enqueue off the event loop but
-                # await it (bad params → 400 here); then await generation.
-                handle = await asyncio.to_thread(self.generator.generate_async,
-                                                 request.prompt, params)
-                output = await handle.aresult()
-            except ValueError as exc:
-                logger.error(f"Image request error: {exc}")
-                return self.create_error_response(
-                    message=str(exc),
-                    status_code=HTTPStatus.BAD_REQUEST,
-                )
-
-            if output.image is None:
-                return self.create_error_response(
-                    message="Image generation failed",
-                    err_type="InternalServerError",
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-
-            if is_tensor_format(request.format):
-                # Tensor payloads carry every populated modality in a
-                # single file. Match the image-encoder fan-out by
-                # emitting one ``ImageObject`` per batch item.
-                from tensorrt_llm.media.tensor_payload import infer_batch_size
-
-                ext = f".{request.format}"
-                batch_size = infer_batch_size(output)
-                if request.response_format == "b64_json":
-                    data = [
-                        ImageObject(
-                            b64_json=base64.b64encode(
-                                output._save_bytes(
-                                    request.format,
-                                    batch_index=i)).decode("utf-8"),
-                            revised_prompt=request.prompt,
-                        ) for i in range(batch_size)
-                    ]
-                else:
-                    paths_in = [
-                        self.media_storage_path / f"{image_id}_{i}{ext}"
-                        for i in range(batch_size)
-                    ]
-                    # Report the paths save() actually wrote, not paths_in --
-                    # save() may normalize (e.g. fill a missing extension), so
-                    # its return is the on-disk location the client will open().
-                    saved = output.save(paths_in, format=request.format)
-                    data = [
-                        self._image_object(request, raw_request, image_id, i,
-                                           saved[i]) for i in range(batch_size)
-                    ]
-                response = ImageGenerationResponse(
-                    created=int(time.time()),
-                    data=data,
-                    output_format=request.format,
-                    size=f"{params.width}x{params.height}",
-                )
-            else:
-                output_images = _normalize_image_output(output.image)
-                # Pillow's format name is the upper-case form of our
-                # request token. The on-disk extension matches the
-                # request token directly; ``.jpeg`` is interchangeable
-                # with ``.jpg`` for Pillow, the OS, and the OpenAI API.
-                pil_format = request.format.upper()
-                ext = f".{request.format}"
-                if request.response_format == "b64_json":
-                    data = [
-                        ImageObject(
-                            b64_json=base64.b64encode(
-                                image_to_bytes(
-                                    image, format=pil_format)).decode("utf-8"),
-                            revised_prompt=request.prompt,
-                        ) for image in output_images
-                    ]
-                else:
-                    data = []
-                    for i, image in enumerate(output_images):
-                        path = self.media_storage_path / f"{image_id}_{i}{ext}"
-                        path.write_bytes(
-                            image_to_bytes(image, format=pil_format))
-                        data.append(
-                            self._image_object(request, raw_request, image_id,
-                                               i, path))
-                response = ImageGenerationResponse(
-                    created=int(time.time()),
-                    data=data,
-                    output_format=request.format,
-                    size=f"{params.width}x{params.height}",
-                )
-
-            latency = time.perf_counter() - image_gen_start  # seconds
-            metrics = output.metrics
-            generation = metrics.generation if metrics is not None else 0.0
-            denoise = metrics.denoise if metrics is not None else 0.0
-            logger.info(f"Image {image_id} generated and encoded: "
-                        f"latency={latency:.3f}s generation={generation:.3f}s "
-                        f"denoise={denoise:.3f}s")
-            total = self._adjusted_steady_clock.now() - request_received
-            headers = build_visual_gen_timing_headers(
-                build_visual_gen_server_timings(metrics, total=total))
-
-            return JSONResponse(content=response.model_dump(), headers=headers)
-
-        except Exception as e:
-            logger.error(traceback.format_exc())
-            return self.create_error_response(
-                message=str(e),
-                err_type="InternalServerError",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
-
-    async def get_image_content(
-        self,
-        image_id: str,
-        raw_request: Request,
-        i: int = 0,
-    ) -> Response:
-        """Serve a generated image by ID and batch index.
-
-        ``GET /v1/images/{image_id}/content?i=<batch_index>`` returns
-        the image file the corresponding ``POST /v1/images/generations``
-        wrote into ``media_storage_path``. ``i`` defaults to ``0`` for
-        single-image requests; URL responses for ``n > 1`` requests
-        carry ``?i=N`` per item.
-        """
-        for ext in (".png", ".webp", ".jpg", ".jpeg", ".safetensors", ".pt"):
-            candidate = self.media_storage_path / f"{image_id}_{i}{ext}"
-            if candidate.exists():
-                media_type = ("application/octet-stream"
-                              if ext in (".safetensors", ".pt") else
-                              f"image/{ext.lstrip('.').replace('jpg', 'jpeg')}")
-                return FileResponse(
-                    str(candidate),
-                    media_type=media_type,
-                    filename=candidate.name,
-                )
-        return self.create_error_response(
-            message=f"Image {image_id!r} (batch index {i}) not found",
-            err_type="NotFoundError",
-            status_code=HTTPStatus.NOT_FOUND,
-        )
-
-    @staticmethod
-    def _build_image_content_url(raw_request: Request, image_id: str,
-                                 i: int) -> str:
-        """Return a fetchable HTTP URL for a generated image item."""
-        base = str(raw_request.base_url).rstrip("/")
-        return f"{base}/v1/images/{image_id}/content?i={i}"
-
-    def _reject_disabled_path(
-            self, response_format: Optional[str]) -> Optional[Response]:
-        """Return a 400 when ``response_format='path'`` but it is disabled.
-
-        See :func:`path_response_is_disabled`. Returns ``None`` when allowed.
-        """
-        if response_format != "path":
-            return None
-        if path_response_is_disabled():
-            return self.create_error_response(
-                "response_format='path' is disabled on this server "
-                "(TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1); it returns "
-                "server-side filesystem paths and is only meaningful for "
-                "co-located clients.",
-                err_type="BadRequestError",
-                status_code=HTTPStatus.BAD_REQUEST,
-            )
-        return None
-
-    async def _parse_visual_gen_params(
-        self, request: Union[ImageGenerationRequest, ImageEditRequest,
-                             VideoGenerationRequest]
-    ) -> "VisualGenParams":
-        """Translate a VisualGen request with `parse_visual_gen_params`.
-
-        A request that reads files (a ``format='path'`` reference or an
-        upload) is parsed on the media-load pool, which bounds how many
-        requests read at once; a read keeps its worker until it finishes,
-        even after its request is cancelled. Any other request is parsed
-        inline.
-        """
-        if not request_reads_files(request):
-            return parse_visual_gen_params(request, self.generator)
-        return await asyncio.get_running_loop().run_in_executor(
-            self._media_load_executor, parse_visual_gen_params, request,
-            self.generator)
-
-    def _image_object(self, request: Union[ImageGenerationRequest,
-                                           ImageEditRequest],
-                      raw_request: Request, image_id: str, i: int,
-                      path: Path) -> ImageObject:
-        """Build the per-item ``ImageObject`` for the ``path``/``url`` transports.
-
-        ``b64_json`` is handled separately. Shared by the generation
-        (tensor + encoder) and edit routes so they cannot drift when a
-        transport changes.
-        """
-        if request.response_format == "path":
-            return ImageObject(path=str(path), revised_prompt=request.prompt)
-        return ImageObject(url=self._build_image_content_url(
-            raw_request, image_id, i),
-                           revised_prompt=request.prompt)
-
-    async def _parse_image_edit_request(
-        self,
-        raw_request: Request,
-    ) -> ImageEditRequest:
-        """Parse an image edit request from JSON or multipart form data."""
-        content_type = raw_request.headers.get("content-type", "")
-        normalized_content_type = content_type.lower()
-
-        if "application/json" in normalized_content_type:
-            body = await raw_request.json()
-            if not isinstance(body, dict):
-                raise ValueError(
-                    "JSON image edit request body must be an object")
-            return ImageEditRequest(**body)
-
-        if "multipart/form-data" in normalized_content_type:
-            form = await raw_request.form()
-            data = {}
-            for key in form:
-                values = form.getlist(key)
-                if key == "image":
-                    values = [
-                        value for value in values
-                        if not (isinstance(value, str) and value == "")
-                    ]
-                    if not values:
-                        continue
-                    data[key] = values if len(values) > 1 else values[-1]
-                    continue
-
-                value = values[-1]
-                if key == "extra_params":
-                    if value == "":
-                        continue
-                    if not isinstance(value, str):
-                        raise ValueError(
-                            "'extra_params' must be a JSON object string")
-                    try:
-                        data[key] = json.loads(value)
-                    except (json.JSONDecodeError, TypeError) as exc:
-                        raise ValueError(
-                            f"'extra_params' must be a JSON object string; {exc}"
-                        ) from exc
-                    continue
-                if value == "":
-                    continue
-                data[key] = value
-            return ImageEditRequest(**data)
-
-        raise ValueError(
-            f"Unsupported content-type: {content_type}. Use 'application/json' or 'multipart/form-data'"
-        )
-
-    async def openai_image_edit(self, raw_request: Request) -> Response:
-        """OpenAI-compatible image editing endpoint."""
-        request_received = raw_request.state.server_arrival_time
-        if not self._supports_image_edit():
-            return self._create_not_supported_error(
-                "Image editing is not supported by the loaded visual generation model."
-            )
-
-        try:
-            image_id = f"image_{uuid.uuid4().hex}"
-
-            try:
-                request = await self._parse_image_edit_request(raw_request)
-                path_error = self._reject_disabled_path(request.response_format)
-                if path_error is not None:
-                    return path_error
-                params = await self._parse_visual_gen_params(request)
-                logger.info(
-                    f"Editing image: {image_id} with params: {params} and prompt: {request.prompt}"
-                )
-                image_edit_start = time.perf_counter()
-
-                submission_ready = asyncio.Event()
-
-                async def _submit() -> "VisualGenResult":
-                    await submission_ready.wait()
-                    return await asyncio.to_thread(
-                        self.generator.generate_async, request.prompt, params)
-
-                submission = asyncio.create_task(_submit())
-                self._image_edit_submissions.add(submission)
-                submission.add_done_callback(
-                    self._image_edit_submissions.discard)
-                submission_ready.set()
-
-                async def _submit_and_wait() -> "VisualGenOutput":
-                    handle = await asyncio.shield(submission)
-                    return await handle.aresult()
-
-                # Keep ownership across both awaits even if the request goes
-                # away: generation cannot be cancelled, so consume its result.
-                task = asyncio.create_task(_submit_and_wait())
-                self._image_edit_tasks.add(task)
-                task.add_done_callback(
-                    functools.partial(self._on_image_edit_task_done,
-                                      submission=submission))
-                output = await asyncio.shield(task)
-            except ValidationError as exc:
-                return render_visual_gen_validation_error(
-                    exc, self.create_error_response)
-            except ValueError as exc:
-                logger.error(f"Image edit request error: {exc}")
-                return self.create_error_response(
-                    message=str(exc),
-                    status_code=HTTPStatus.BAD_REQUEST,
-                )
-
-            if output.image is None:
-                return self.create_error_response(
-                    message="Image editing failed",
-                    err_type="InternalServerError",
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-
-            # Model-specific ``extra_params`` stay pipeline-owned. Layered
-            # image-edit models such as Qwen-Image-Layered use
-            # ``save_layers_to_grid`` to pack all layers into one image here.
-            output_images = _normalize_image_output(output.image)
-            output_size = _image_output_size(
-                output_images[0]) if output_images else None
-            pil_format = request.output_format.upper()
-            ext = f".{request.output_format}"
-            if request.response_format == "b64_json":
-                data = [
-                    ImageObject(
-                        b64_json=base64.b64encode(
-                            image_to_bytes(image,
-                                           format=pil_format)).decode("utf-8"),
-                        revised_prompt=request.prompt,
-                    ) for image in output_images
-                ]
-            else:
-                data = []
-                for i, image in enumerate(output_images):
-                    path = self.media_storage_path / f"{image_id}_{i}{ext}"
-                    path.write_bytes(image_to_bytes(image, format=pil_format))
-                    data.append(
-                        self._image_object(request, raw_request, image_id, i,
-                                           path))
-
-            response = ImageGenerationResponse(
-                created=int(time.time()),
-                data=data,
-                output_format=request.output_format,
-                size=output_size,
-            )
-
-            latency = time.perf_counter() - image_edit_start
-            metrics = output.metrics
-            generation = metrics.generation if metrics is not None else 0.0
-            denoise = metrics.denoise if metrics is not None else 0.0
-            logger.info(f"Image {image_id} edited and encoded: "
-                        f"latency={latency:.3f}s generation={generation:.3f}s "
-                        f"denoise={denoise:.3f}s")
-            total = self._adjusted_steady_clock.now() - request_received
-            headers = build_visual_gen_timing_headers(
-                build_visual_gen_server_timings(metrics, total=total))
-
-            return JSONResponse(content=response.model_dump(), headers=headers)
-
-        except ValidationError as exc:
-            return render_visual_gen_validation_error(
-                exc, self.create_error_response)
-        except Exception as e:
-            logger.error(traceback.format_exc())
-            return self.create_error_response(
-                message=str(e),
-                err_type="InternalServerError",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
-
     async def _wait_for_frontend_affinity_ports(self) -> None:
         """Wait for attached affinity listeners before advertising this worker.
 
@@ -5629,21 +4717,27 @@ class OpenAIServer(_VideoRoutesMixin):
             self._frontend_affinity_ready_path.unlink(missing_ok=True)
         # Without graceful_shutdown_timeout, uvicorn keeps its default and
         # waits for every request handler during graceful shutdown.
-        config_kwargs = {}
         shutdown_timeout = self.graceful_shutdown_timeout
         if shutdown_timeout is not None:
-            config_kwargs["timeout_graceful_shutdown"] = shutdown_timeout
             logger.info(f"graceful_shutdown_timeout={shutdown_timeout}: "
                         "uvicorn graceful shutdown cancels request handlers "
                         f"still running after {shutdown_timeout}s")
-        config = uvicorn.Config(self.app,
-                                host=host,
-                                port=port,
-                                log_level="info",
-                                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
-                                **config_kwargs)
-        server = create_uvicorn_server(config)
+        try:
+            await serve_uvicorn(
+                self.app,
+                host=host,
+                port=port,
+                sockets=sockets,
+                log_level="info",
+                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
+                timeout_graceful_shutdown=shutdown_timeout,
+                before_start=self._wait_for_launcher,
+                after_start=self._register_after_serving,
+                startup_failure_message="Server failed to start")
+        finally:
+            self._registration_task = None
 
+    async def _wait_for_launcher(self) -> None:
         if self._launcher_watchdog is not None:
             try:
                 await self._launcher_watchdog.wait_until_ready()
@@ -5651,37 +4745,27 @@ class OpenAIServer(_VideoRoutesMixin):
                 await self._launcher_forwarder.close()
                 raise
 
-        async def _register_after_serving() -> None:
-            with _StartupTimer("http_server_start"):
-                while not server.started:
-                    await asyncio.sleep(0.1)
-            try:
-                await self._wait_for_frontend_affinity_ports()
-                if server.should_exit:
-                    return
-                if (self._multi_frontend is not None
-                        and self._multi_frontend.is_launcher
-                        and self._frontend_affinity_ready_path is not None):
-                    self._frontend_affinity_ready_path.touch()
-                self._frontend_affinity_ready = True
-                if self.disagg_cluster_worker:
-                    with _StartupTimer(
-                            f"service_registration/{self.disagg_cluster_worker.worker_info.worker_id}"
-                    ):
-                        await self.disagg_cluster_worker.register_worker(
-                            validator=lambda: not server.should_exit)
-            except Exception as error:
-                logger.error(f"Frontend startup failed: {error}")
-                server.should_exit = True
-                raise
-
-        registration_task = asyncio.create_task(_register_after_serving())
-        self._registration_task = registration_task
+    async def _register_after_serving(self, server: uvicorn.Server) -> None:
+        self._registration_task = asyncio.current_task()
+        with _StartupTimer("http_server_start"):
+            while not server.started:
+                await asyncio.sleep(0.1)
         try:
-            await serve_uvicorn(server, sockets, "Server failed to start")
-            if registration_task.done() and not registration_task.cancelled():
-                await registration_task
-        finally:
-            registration_task.cancel()
-            await asyncio.gather(registration_task, return_exceptions=True)
-            self._registration_task = None
+            await self._wait_for_frontend_affinity_ports()
+            if server.should_exit:
+                return
+            if (self._multi_frontend is not None
+                    and self._multi_frontend.is_launcher
+                    and self._frontend_affinity_ready_path is not None):
+                self._frontend_affinity_ready_path.touch()
+            self._frontend_affinity_ready = True
+            if self.disagg_cluster_worker:
+                with _StartupTimer(
+                        f"service_registration/{self.disagg_cluster_worker.worker_info.worker_id}"
+                ):
+                    await self.disagg_cluster_worker.register_worker(
+                        validator=lambda: not server.should_exit)
+        except Exception as error:
+            logger.error(f"Frontend startup failed: {error}")
+            server.should_exit = True
+            raise

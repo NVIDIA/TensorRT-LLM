@@ -12,28 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+__extra_import_path__ = ["../disaggregation"]
+
 import dataclasses
 import functools
 import gc
 import os
 import pathlib as _pl
+import pickle
 import types
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from threading import Event
 from typing import Any, Callable, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from coordinator_harness import CoordinatorHarness
 from test_beam_search_util import (BeamSearchTestOutput, DummyConfig,
                                    DummyConfigLoader, DummyWeightLoader,
                                    get_expected_outputs)
 from utils.util import assert_no_cuda_sync
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
+from tensorrt_llm._torch.host_completion import synchronize_stream
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
+from tensorrt_llm._torch.pyexecutor import py_executor
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
                                                         LlmRequestState,
+                                                        LlmRequestType,
                                                         SamplingConfig)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.sampler import (BeamHistory,
@@ -618,9 +627,12 @@ def test_logits_processor_sees_beam_hypotheses(
 
 
 @pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("beam_width_array", [None, [2, 3, 4]],
+                         ids=["fixed", "widening"])
 def test_beam_search_disagg_first_token_is_end_id(
     fixed_params,
     model_kwargs: dict[str, Any],
+    beam_width_array: list[int] | None,
 ) -> None:
     """A context phase that finishes on its only token still hands off.
 
@@ -639,12 +651,15 @@ def test_beam_search_disagg_first_token_is_end_id(
     once to see what the beams sample, then declare beam 0's token the end id
     and rerun, so the context step finishes on its first and only token.
     """
+    if beam_width_array:
+        fixed_params = fixed_params | {"max_beam_width": max(beam_width_array)}
     beam_width = fixed_params["max_beam_width"]
     base_params = SamplingParams(
         max_tokens=fixed_params["max_tokens"],
         n=beam_width,
         best_of=beam_width,
         use_beam_search=True,
+        beam_width_array=beam_width_array,
         end_id=-1,
         include_stop_str_in_output=True,
     )
@@ -1583,6 +1598,286 @@ def test_beam_search_cba_insert_and_slots() -> None:
     assert not m.cba.batch_dones[0].item()
     assert (m.finished_beams[0] == FinishReason.NOT_FINISHED.value).all()
 
+    # Verify fused Triton stage-1 (vocab >= 1024) + fused Triton CBA step match
+    # the eager/compiled reference on CUDA across EOS insertion, harvest latch,
+    # diversity_rate, and length_penalty.
+    if torch.cuda.is_available():
+        K_cu, vocab_cu, end_cu = 4, 4103, 7
+        # Use distinct per-slot prompt lengths with seq_slots=[2, 0] so any
+        # batch-vs-slot indexing bug on prompt_lens diverges from reference.
+        slot_prompt_lens = {2: 6, 0: 3}
+        slot_seq_lens = {2: 10, 0: 8}
+        m_ref = _make_cba_metadata(max_batch=3,
+                                   K=K_cu,
+                                   attn_len=32,
+                                   snap_len=16,
+                                   seq_len=10,
+                                   prompt_len=6,
+                                   end_id=end_cu,
+                                   batch=2)
+        m_ref.seq_slots = torch.tensor([2, 0], dtype=torch.int64)
+        m_ref.seq_lens = torch.tensor([slot_seq_lens[2], slot_seq_lens[0]],
+                                      dtype=torch.int32)
+        for slot, p_len in slot_prompt_lens.items():
+            m_ref.cba.prompt_lens[slot] = p_len
+        for s_idx, slot in enumerate((2, 0)):
+            p_len = slot_prompt_lens[slot]
+            s_len = slot_seq_lens[slot]
+            g_len = s_len - p_len
+            for b in range(K_cu):
+                m_ref.cache_indirection[slot, b, :] = (b + s_idx) % K_cu
+                m_ref.cba.original_tokens[slot, b, p_len:s_len] = (
+                    100 * (slot + 1) + 10 * b +
+                    torch.arange(g_len, dtype=torch.int32))
+                m_ref.cba.original_log_probs[slot, b, p_len:s_len] = (
+                    -0.1 * (b + 1) - 0.01 * torch.arange(g_len))
+            m_ref.cum_log_probs[slot] = torch.tensor([-0.5, -1.0, -1.5, -2.0])
+        m_ref.pending_harvest[0, 1] = True  # exercise harvest path on slot 0
+
+        torch.manual_seed(123)
+        logits_cu = torch.randn((2 * K_cu, vocab_cu),
+                                dtype=torch.float32,
+                                device="cpu")
+        logits_cu[0, end_cu] = 12.0  # slot 2 beam 0 triggers EOS pool insertion
+
+        def _move_meta(meta, dev):
+            from dataclasses import replace
+            cba_m = replace(
+                meta.cba,
+                end_ids=meta.cba.end_ids.to(dev),
+                prompt_lens=meta.cba.prompt_lens.to(dev),
+                original_tokens=meta.cba.original_tokens.to(dev),
+                batch_dones=meta.cba.batch_dones.to(dev),
+                cba_tokens=meta.cba.cba_tokens.to(dev),
+                cba_cum_log_probs=meta.cba.cba_cum_log_probs.to(dev),
+                cba_normed_scores=meta.cba.cba_normed_scores.to(dev),
+                cba_lengths=meta.cba.cba_lengths.to(dev),
+                cba_caps=meta.cba.cba_caps.to(dev),
+                original_log_probs=meta.cba.original_log_probs.to(dev),
+                cba_log_probs=meta.cba.cba_log_probs.to(dev),
+            )
+            return replace(
+                meta,
+                cache_indirection=meta.cache_indirection.to(dev),
+                cum_log_probs=meta.cum_log_probs.to(dev),
+                new_log_probs=meta.new_log_probs.to(dev),
+                seq_slots=meta.seq_slots.to(dev),
+                seq_lens=meta.seq_lens.to(dev),
+                finished_beams=meta.finished_beams.to(dev),
+                pending_harvest=meta.pending_harvest.to(dev),
+                predecessor_beams=meta.predecessor_beams.to(dev),
+                beam_idx_arange=meta.beam_idx_arange.to(dev),
+                cba=cba_m,
+            )
+
+        m_ref = _move_meta(m_ref, "cpu")
+        m_gpu = _move_meta(m_ref, "cuda")
+        tok_ref, _ = beam_search_sampling_batch_cba(
+            logits=logits_cu,
+            beam_width_in=K_cu,
+            beam_width_out=K_cu,
+            beam_search_args=m_ref,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=0.8,
+            diversity_rate=0.25,
+            return_probs=False,
+        )
+        tok_gpu, _ = beam_search_sampling_batch_cba(
+            logits=logits_cu.cuda(),
+            beam_width_in=K_cu,
+            beam_width_out=K_cu,
+            beam_search_args=m_gpu,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=0.8,
+            diversity_rate=0.25,
+            return_probs=False,
+        )
+        torch.testing.assert_close(tok_gpu.cpu(), tok_ref, rtol=0, atol=0)
+        torch.testing.assert_close(m_gpu.predecessor_beams.cpu(),
+                                   m_ref.predecessor_beams,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cache_indirection.cpu(),
+                                   m_ref.cache_indirection,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cum_log_probs.cpu(),
+                                   m_ref.cum_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.new_log_probs.cpu(),
+                                   m_ref.new_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.pending_harvest.cpu(),
+                                   m_ref.pending_harvest,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.finished_beams.cpu(),
+                                   m_ref.finished_beams,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_normed_scores.cpu(),
+                                   m_ref.cba.cba_normed_scores,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.cba.batch_dones.cpu(),
+                                   m_ref.cba.batch_dones,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.original_log_probs.cpu(),
+                                   m_ref.cba.original_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        # Empty (-inf) pool slots tie arbitrarily in torch.topk; compare every
+        # populated (finite-score) CBA entry across both EOS and harvest slots.
+        valid_cba = torch.isfinite(m_ref.cba.cba_normed_scores)
+        assert valid_cba[0].any() and valid_cba[2].any()
+        torch.testing.assert_close(m_gpu.cba.cba_lengths.cpu()[valid_cba],
+                                   m_ref.cba.cba_lengths[valid_cba],
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_tokens.cpu()[valid_cba],
+                                   m_ref.cba.cba_tokens[valid_cba],
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_cum_log_probs.cpu()[valid_cba],
+                                   m_ref.cba.cba_cum_log_probs[valid_cba],
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.cba.cba_log_probs.cpu()[valid_cba],
+                                   m_ref.cba.cba_log_probs[valid_cba],
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+        # Verify large common logit offset (1e9) preserves normalization precision in fused stage-1.
+        from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import \
+            fused_beam_log_softmax_topk
+
+        offset_logits = torch.full((1, 1024),
+                                   1.0e9,
+                                   dtype=torch.float32,
+                                   device="cuda")
+        fused_vals, _ = fused_beam_log_softmax_topk(
+            offset_logits,
+            beam_width_in=1,
+            row_stride=1,
+            top_k=2,
+            slots=torch.zeros((1, ), dtype=torch.int64, device="cuda"),
+            cum_log_probs=torch.zeros((1, 1),
+                                      dtype=torch.float32,
+                                      device="cuda"),
+            pending_harvest=torch.zeros((1, 1), dtype=torch.bool,
+                                        device="cuda"),
+        )
+        ref_val = torch.log_softmax(offset_logits.cpu(),
+                                    dim=-1)[:, :2].unsqueeze(1)
+        torch.testing.assert_close(fused_vals.cpu(),
+                                   ref_val,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+    # Non-fp32 logits (bf16/fp16) must promote to float32 inside beam search so
+    # cum_log_probs, CBA scores, and returned softmax stay float32 and match fp32.
+    for lowp_dtype in (torch.bfloat16, torch.float16):
+        m_low = _make_cba_metadata(max_batch=1,
+                                   K=K,
+                                   attn_len=10,
+                                   snap_len=6,
+                                   seq_len=seq_len,
+                                   prompt_len=prompt,
+                                   end_id=end_id,
+                                   batch=1)
+        for b in range(K):
+            m_low.cache_indirection[0, b, :] = b
+            m_low.cba.original_tokens[0, b, prompt:seq_len] = torch.tensor(
+                [10 * (b + 1), 10 * (b + 1) + 1, 10 * (b + 1) + 2],
+                dtype=torch.int32)
+        m_low.cum_log_probs[0] = torch.tensor([-1.0, -1.2])
+        low_logits = logits.to(lowp_dtype)
+        low_tokens, low_softmax = beam_search_sampling_batch_cba(
+            logits=low_logits,
+            beam_width_in=K,
+            beam_width_out=K,
+            beam_search_args=m_low,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=1.0,
+            return_probs=True,
+        )
+        assert low_softmax is not None and low_softmax.dtype == torch.float32
+        assert m_low.cum_log_probs.dtype == torch.float32
+        assert m_low.cba.cba_cum_log_probs.dtype == torch.float32
+        assert low_tokens[0].tolist() == tokens[0].tolist()
+        torch.testing.assert_close(m_low.cum_log_probs[0],
+                                   m.cum_log_probs[0],
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(m_low.cba.cba_cum_log_probs[0],
+                                   m.cba.cba_cum_log_probs[0],
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+    # Verify float16 logits promote to float32 before non-unit temperature division
+    # (dividing [60000, 59968] by 0.5 in float16 would overflow to inf/NaN).
+    fp16_overflow_logits = torch.full((K, vocab), -100.0, dtype=torch.float16)
+    fp16_overflow_logits[0, end_id] = 60000.0
+    fp16_overflow_logits[0, 1] = 59968.0
+    fp16_overflow_logits[1, 2] = 60000.0
+    m_fp16_t = _make_cba_metadata(max_batch=1,
+                                  K=K,
+                                  attn_len=10,
+                                  snap_len=6,
+                                  seq_len=seq_len,
+                                  prompt_len=prompt,
+                                  end_id=end_id,
+                                  batch=1)
+    m_fp32_t = _make_cba_metadata(max_batch=1,
+                                  K=K,
+                                  attn_len=10,
+                                  snap_len=6,
+                                  seq_len=seq_len,
+                                  prompt_len=prompt,
+                                  end_id=end_id,
+                                  batch=1)
+    for meta_t in (m_fp16_t, m_fp32_t):
+        for b in range(K):
+            meta_t.cache_indirection[0, b, :] = b
+            meta_t.cba.original_tokens[0, b, prompt:seq_len] = torch.tensor(
+                [10 * (b + 1), 10 * (b + 1) + 1, 10 * (b + 1) + 2],
+                dtype=torch.int32)
+        meta_t.cum_log_probs[0] = torch.tensor([-1.0, -1.2])
+    tok_fp16_t, prob_fp16_t = beam_search_sampling_batch_cba(
+        logits=fp16_overflow_logits,
+        beam_width_in=K,
+        beam_width_out=K,
+        beam_search_args=m_fp16_t,
+        temperature=0.5,
+        early_stopping=0,
+        length_penalty=1.0,
+        return_probs=True,
+    )
+    tok_fp32_t, prob_fp32_t = beam_search_sampling_batch_cba(
+        logits=fp16_overflow_logits.float(),
+        beam_width_in=K,
+        beam_width_out=K,
+        beam_search_args=m_fp32_t,
+        temperature=0.5,
+        early_stopping=0,
+        length_penalty=1.0,
+        return_probs=True,
+    )
+    assert prob_fp16_t is not None and torch.isfinite(prob_fp16_t).all()
+    assert torch.isfinite(m_fp16_t.cum_log_probs[0]).all()
+    assert tok_fp16_t[0].tolist() == tok_fp32_t[0].tolist()
+    torch.testing.assert_close(m_fp16_t.cum_log_probs[0],
+                               m_fp32_t.cum_log_probs[0],
+                               atol=1e-4,
+                               rtol=1e-4)
+    torch.testing.assert_close(prob_fp16_t, prob_fp32_t, atol=1e-4, rtol=1e-4)
+
 
 @_kernel_test
 @pytest.mark.parametrize("early_stopping, expect_done", [(0, True), (2, False)])
@@ -1911,6 +2206,544 @@ def test_beam_search_cba_reorders_stop_window() -> None:
     # both window rows must now hold beam 1's history
     assert stop_window[:, 0, 0].tolist() == [200, 200, 200]
     assert stop_window[:, 0, 1].tolist() == [200, 200, 200]
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("speculative_d2h", [False, True])
+@pytest.mark.parametrize("early_eos", [False, True], ids=["length", "eos"])
+def test_beam_search_handoff_keeps_receiving_rank_in_step(
+        speculative_d2h: bool, early_eos: bool) -> None:
+    """A pipeline-parallel rank that does not sample keeps beam search in step.
+
+    Only the last pipeline-parallel rank samples; every other rank updates its
+    requests from the host state that rank hands it. Drive one sampler as the
+    sampling rank and another that only receives that host state, through the
+    context step, the generation steps and the finishing step, and check that
+    after every step the receiver holds the sampler's beams and the cache
+    indirection its next forward reads, and finishes with the same final beams.
+    """
+    beam_width = 3
+    max_tokens = 6
+    vocab_size = 32
+    end_id = vocab_size - 1 if early_eos else -1
+    num_steps = 2 if early_eos else max_tokens
+    prompts = [[1, 2, 3], [4, 5, 6, 7]]
+    sampling_params = SamplingParams(n=beam_width,
+                                     best_of=beam_width,
+                                     use_beam_search=True)
+
+    def make_sampler() -> TorchSampler:
+        return TorchSampler(
+            TorchSampler.Args(
+                max_seq_len=32,
+                max_draft_len=0,
+                max_num_sequences=len(prompts),
+                max_beam_width=beam_width,
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=True,
+                share_beam_search_state=True,
+                enable_speculative_beam_history_d2h=speculative_d2h,
+            ))
+
+    def make_requests() -> list[LlmRequest]:
+        return [
+            LlmRequest(
+                request_id=slot,
+                seq_slot=slot,
+                input_tokens=prompt,
+                max_new_tokens=max_tokens,
+                end_id=end_id,
+                sampling_config=SamplingConfig(
+                    sampling_params._get_sampling_config()),
+                return_log_probs=True,
+                num_logprobs=0,
+                is_streaming=False,
+            ) for slot, prompt in enumerate(prompts)
+        ]
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    logits = [
+        torch.randn(
+            (len(prompts) * (1 if step == 0 else beam_width), vocab_size),
+            device="cuda",
+            generator=generator,
+        ) for step in range(num_steps)
+    ]
+    eos_scores: tuple[list[float], float] | None = None
+    if early_eos:
+        # Start distinct live beams, then fill the completed pool before the
+        # length limit, with no finished beam in the predictor's previous step.
+        logits[0].fill_(-100.0)
+        logits[0][:, :beam_width] = torch.arange(beam_width,
+                                                 0,
+                                                 -1,
+                                                 device="cuda")
+        logits[1].fill_(-100.0)
+        logits[1][:, end_id] = 100.0
+        eos_scores = (
+            logits[0][0].log_softmax(-1)[:beam_width].tolist(),
+            logits[1][0].log_softmax(-1)[end_id].item(),
+        )
+    sampling_rank, receiving_rank = make_sampler(), make_sampler()
+    sampled_requests, received_requests = make_requests(), make_requests()
+    sampled_store = sampling_rank.store.beam_search_store
+    received_store = receiving_rank.store.beam_search_store
+    assert sampled_store is not None and received_store is not None
+    received_store.cache_indirection.fill_(-1)
+
+    for step, step_logits in enumerate(logits):
+        scheduled = ScheduledRequests()
+        if step == 0:
+            scheduled.context_requests_last_chunk = sampled_requests
+        else:
+            scheduled.generation_requests = sampled_requests
+        state = sampling_rank.sample_async(
+            scheduled,
+            model_outputs={"logits": step_logits},
+            num_context_logits_prefix_sum=(list(range(len(prompts) + 1))
+                                           if step == 0 else [0]),
+        )
+        assert state.sampler_event is not None
+        state.sampler_event.synchronize()
+        with patch.object(sampling_rank._beam_search,
+                          "prepare_cba_group_host",
+                          wraps=sampling_rank._beam_search.
+                          prepare_cba_group_host) as snapshot:
+            sampling_rank.prepare_pp_relay(state)
+        if speculative_d2h and early_eos and step == num_steps - 1:
+            assert snapshot.call_count == 1
+            assert snapshot.call_args.args[0] == sampled_requests
+        assert state.host is not None and state.host.beam_relay is not None
+        relay = state.host.beam_relay
+        assert relay.predecessor_beams.shape == (len(prompts), beam_width)
+        # The receiving rank gets only the host state, serialized between processes.
+        relayed = SampleStateTorch(requests=received_requests,
+                                   host=pickle.loads(pickle.dumps(state.host)))
+        sampling_rank.update_requests(state)
+        receiving_rank.update_requests(relayed)
+
+        for sampled, received in zip(sampled_requests, received_requests):
+            assert [
+                received.get_tokens(beam) for beam in range(beam_width)
+            ] == [sampled.get_tokens(beam) for beam in range(beam_width)]
+            assert received.is_finished == sampled.is_finished
+            assert sampled.is_finished == (step == num_steps - 1)
+            # The next forward attends over every position the request holds.
+            num_positions = sampled.max_beam_num_tokens
+            slot = sampled.py_seq_slot
+            assert torch.equal(
+                received_store.cache_indirection[slot, :, :num_positions],
+                sampled_store.cache_indirection[slot, :, :num_positions])
+            for request in (sampled, received):
+                if not request.is_finished:
+                    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+                    request.decoding_iter = request.py_decoding_iter
+
+    for sampled, received in zip(sampled_requests, received_requests):
+        assert sampled.is_finished
+        assert received.py_result.log_probs == sampled.py_result.log_probs
+        assert received.py_result.cum_log_probs == sampled.py_result.cum_log_probs
+        if early_eos:
+            assert eos_scores is not None
+            context_log_probs, eos_log_prob = eos_scores
+            prompt = prompts[sampled.py_seq_slot]
+            for beam in range(beam_width):
+                assert sampled.get_tokens(beam) == prompt + [beam, end_id]
+                log_probs = sampled.py_result.log_probs[beam]
+                assert len(log_probs) == num_steps
+                expected = [context_log_probs[beam], eos_log_prob]
+                assert [
+                    log_probs[0][beam].logprob, log_probs[1][end_id].logprob
+                ] == pytest.approx(expected)
+                assert sampled.py_result.cum_log_probs[beam] == pytest.approx(
+                    sum(expected))
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("beam_width_array", [None, [2, 3, 4]],
+                         ids=["fixed", "widening"])
+def test_beam_search_handoff_returns_context_only_first_tokens(
+    beam_width_array: list[int] | None, ) -> None:
+    """A pipeline-parallel rank that does not sample returns the sampled first tokens.
+
+    A context-only (disaggregated prefill) request ends with its context step
+    and returns each beam's first token with its cumulative log-prob, which
+    the generation server starts its beams from. The first pipeline-parallel
+    rank returns them, but only the last one samples: drive one sampler as the
+    sampling rank and another that only receives its host state, and check
+    that both return the first tokens and log-probs selected by the logits.
+    """
+    beam_width = max(beam_width_array) if beam_width_array else 3
+    active_width = beam_width_array[0] if beam_width_array else beam_width
+    vocab_size = 32
+    prompts = [[1, 2, 3], [4, 5, 6, 7]]
+    request_ids = [71, 29]
+    seq_slots = [2, 0]
+    sampling_params = SamplingParams(n=beam_width,
+                                     best_of=beam_width,
+                                     use_beam_search=True,
+                                     beam_width_array=beam_width_array)
+
+    def make_sampler() -> TorchSampler:
+        return TorchSampler(
+            TorchSampler.Args(
+                max_seq_len=32,
+                max_draft_len=0,
+                max_num_sequences=max(seq_slots) + 1,
+                max_beam_width=beam_width,
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=True,
+                share_beam_search_state=True,
+            ))
+
+    def make_requests(
+        request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        max_new_tokens=1,
+    ) -> list[LlmRequest]:
+        return [
+            LlmRequest(
+                request_id=request_id,
+                seq_slot=slot,
+                input_tokens=prompt,
+                max_new_tokens=max_new_tokens,
+                end_id=-1,
+                sampling_config=SamplingConfig(
+                    sampling_params._get_sampling_config()),
+                is_streaming=False,
+                llm_request_type=request_type,
+            )
+            for request_id, slot, prompt in zip(request_ids, seq_slots, prompts)
+        ]
+
+    sampling_rank, receiving_rank = make_sampler(), make_sampler()
+    received_store = receiving_rank.store.beam_search_store
+    assert received_store is not None
+    # Nothing on a rank that does not sample writes them; make that visible.
+    received_store.cum_log_probs.fill_(float("nan"))
+    sampled_requests, received_requests = make_requests(), make_requests()
+
+    scheduled = ScheduledRequests()
+    scheduled.context_requests_last_chunk = sampled_requests
+    expected_tokens = [[8, 3, 17, 14][:beam_width], [12, 5, 21,
+                                                     18][:beam_width]]
+    logits = torch.full((len(prompts), vocab_size), -10.0)
+    logits[0, expected_tokens[0]] = torch.tensor([4.0, 2.0, 1.0,
+                                                  -2.0][:beam_width])
+    logits[1, expected_tokens[1]] = torch.tensor([1.0, 0.0, -2.0,
+                                                  -3.0][:beam_width])
+    expected_log_probs = logits.log_softmax(-1)
+    state = sampling_rank.sample_async(
+        scheduled,
+        model_outputs={"logits": logits.cuda()},
+        num_context_logits_prefix_sum=list(range(len(prompts) + 1)),
+    )
+    assert state.sampler_event is not None
+    state.sampler_event.synchronize()
+    sampling_rank.prepare_pp_relay(state)
+    # The receiving rank gets only the host state, serialized between processes.
+    relayed = SampleStateTorch(requests=received_requests,
+                               host=pickle.loads(pickle.dumps(state.host)))
+    sampling_rank.update_requests(state)
+    with patch.object(
+            torch.Tensor,
+            "cpu",
+            side_effect=AssertionError("relayed scores must stay on the host")):
+        receiving_rank.update_requests(relayed)
+
+    for row, (sampled,
+              received) in enumerate(zip(sampled_requests, received_requests)):
+        for request in (sampled, received):
+            first_gen_log_probs = request.py_result.first_gen_log_probs
+            assert first_gen_log_probs is not None
+            assert len(first_gen_log_probs) == beam_width
+            for beam, token in enumerate(expected_tokens[row][:active_width]):
+                assert request.get_tokens(beam) == prompts[row] + [token]
+                assert list(first_gen_log_probs[beam]) == [token]
+                assert first_gen_log_probs[beam][
+                    token].logprob == pytest.approx(
+                        expected_log_probs[row, token].item())
+            for beam in range(active_width, beam_width):
+                assert request.get_tokens(beam) == prompts[row]
+                assert list(first_gen_log_probs[beam]) == [prompts[row][-1]]
+                assert first_gen_log_probs[beam][prompts[row]
+                                                 [-1]].logprob == float("-inf")
+            assert request.is_finished_due_to_length
+
+    harness = CoordinatorHarness()
+    harness.send(*received_requests)
+    native_handoffs = []
+    for request in received_requests:
+        assert harness.in_transfer(request)
+        response = request.create_response()
+        assert response is not None
+        handoff = response.result.get_result().context_phase_params
+        assert handoff is not None
+        assert list(handoff.first_gen_tokens) == [
+            request.get_tokens(beam)[-1] for beam in range(beam_width)
+        ]
+        native_handoffs.append(handoff)
+
+    generation_sampler, reference_sampler = make_sampler(), make_sampler()
+    generation_requests = [
+        LlmRequest(
+            request_id=request_id,
+            seq_slot=slot,
+            input_tokens=prompt,
+            max_new_tokens=4,
+            end_id=-1,
+            sampling_config=SamplingConfig(
+                sampling_params._get_sampling_config()),
+            is_streaming=False,
+            llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+            context_phase_params=handoff,
+        ) for request_id, slot, prompt, handoff in zip(request_ids, seq_slots,
+                                                       prompts, native_handoffs)
+    ]
+    admission = ScheduledRequests()
+    admission.context_requests_last_chunk = generation_requests
+    generation_sampler.setup_sampler_step(admission)
+    executor = PyExecutor.__new__(PyExecutor)
+    executor.sampler = generation_sampler
+    for request, context in zip(generation_requests, received_requests):
+        request.py_decoding_iter = request.decoding_iter = 1
+        request.py_disaggregated_params = DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_log_probs=context.py_result.first_gen_log_probs,
+        )
+        assert executor._update_sampler_state_for_disagg_gen_request(
+            request, beam_width, request.context_phase_params.first_gen_tokens)
+        py_executor._import_first_gen_tokens(request, beam_width)
+        for beam in range(active_width, beam_width):
+            assert request.get_tokens(beam) == prompts[request_ids.index(
+                request.py_request_id)]
+
+    reference_requests = make_requests(
+        LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 4)
+    reference_batch = ScheduledRequests()
+    reference_batch.context_requests_last_chunk = reference_requests
+    reference_state = reference_sampler.sample_async(
+        reference_batch,
+        model_outputs={"logits": logits.cuda()},
+        num_context_logits_prefix_sum=list(range(len(prompts) + 1)),
+    )
+    reference_sampler.update_requests(reference_state)
+    generator = torch.Generator(device="cuda").manual_seed(47)
+    for step in range(1, 4):
+        step_logits = torch.randn(
+            (len(prompts) * beam_width, vocab_size),
+            device="cuda",
+            generator=generator,
+        )
+        width = beam_width_array[min(step,
+                                     len(beam_width_array) -
+                                     1)] if beam_width_array else beam_width
+        for sampler, requests in (
+            (reference_sampler, reference_requests),
+            (generation_sampler, generation_requests),
+        ):
+            for request in requests:
+                request.state = LlmRequestState.GENERATION_IN_PROGRESS
+                request.decoding_iter = request.py_decoding_iter
+            batch = ScheduledRequests()
+            batch.generation_requests = requests
+            sampled = sampler.sample_async(
+                batch,
+                model_outputs={"logits": step_logits},
+                num_context_logits_prefix_sum=[0],
+            )
+            assert sampled.sampler_event is not None
+            sampled.sampler_event.synchronize()
+            assert sampled.host.beam_relay.beam_widths == [width] * len(prompts)
+            sampler.prepare_pp_relay(sampled)
+            sampler.update_requests(sampled)
+        for generated, reference in zip(generation_requests,
+                                        reference_requests):
+            assert [
+                generated.get_tokens(beam) for beam in range(beam_width)
+            ] == [reference.get_tokens(beam) for beam in range(beam_width)]
+            assert torch.equal(
+                generation_sampler.store.beam_search_store.cum_log_probs[
+                    generated.py_seq_slot, :width],
+                reference_sampler.store.beam_search_store.cum_log_probs[
+                    reference.py_seq_slot, :width],
+            )
+    assert all(request.is_finished for request in generation_requests)
+
+
+@pytest.fixture
+def beam_relay_finishing_step(
+) -> tuple[TorchSampler, TorchSampler, SampleStateTorch, list[LlmRequest]]:
+    beam_width = 2
+    prompts = [[1, 2, 3], [4, 5, 6]]
+    sampling_params = SamplingParams(n=beam_width,
+                                     best_of=beam_width,
+                                     use_beam_search=True)
+
+    def make_sampler() -> TorchSampler:
+        return TorchSampler(
+            TorchSampler.Args(max_seq_len=16,
+                              max_draft_len=0,
+                              max_num_sequences=len(prompts),
+                              max_beam_width=beam_width,
+                              max_total_draft_tokens=0,
+                              disable_overlap_scheduler=True,
+                              share_beam_search_state=True))
+
+    def make_requests() -> list[LlmRequest]:
+        return [
+            LlmRequest(request_id=slot,
+                       seq_slot=slot,
+                       input_tokens=prompt,
+                       max_new_tokens=1,
+                       end_id=-1,
+                       sampling_config=SamplingConfig(
+                           sampling_params._get_sampling_config()),
+                       is_streaming=False)
+            for slot, prompt in enumerate(prompts)
+        ]
+
+    sampling_rank, receiving_rank = make_sampler(), make_sampler()
+    requests = make_requests()
+    scheduled = ScheduledRequests()
+    scheduled.context_requests_last_chunk = requests
+    state = sampling_rank.sample_async(
+        scheduled,
+        model_outputs={
+            "logits":
+            torch.arange(32, dtype=torch.float32, device="cuda").reshape(2, 16)
+        },
+        num_context_logits_prefix_sum=[0, 1, 2],
+    )
+    assert state.sampler_event is not None
+    state.sampler_event.synchronize()
+    return sampling_rank, receiving_rank, state, make_requests()
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batched"])
+def test_beam_search_handoff_tolerates_cancellation_during_history_copy(
+    beam_relay_finishing_step: tuple[TorchSampler, TorchSampler,
+                                     SampleStateTorch, list[LlmRequest]],
+    batched: bool,
+) -> None:
+    sampling_rank, receiving_rank, state, received_requests = beam_relay_finishing_step
+    cancelled_request = state.requests[0]
+    tokens_before = [
+        cancelled_request.get_tokens(beam)
+        for beam in range(cancelled_request.py_beam_width)
+    ]
+    assert state.beam_history_builders is not None
+    state.beam_history_builders[
+        0] = sampling_rank._beam_search._speculative_builder(cancelled_request)
+    state.beam_histories_deferred = batched
+    copy_wait_started, cancellation_done = Event(), Event()
+
+    # The history copy's wait (synchronize_stream, which may wait on a
+    # blocking event rather than the stream) holds until the cancellation.
+    def wait_for_cancellation(stream: torch.cuda.Stream, kind: str,
+                              **kwargs: Any) -> None:
+        copy_wait_started.set()
+        assert cancellation_done.wait(timeout=10)
+        synchronize_stream(stream, kind, **kwargs)
+
+    def cancel_request() -> None:
+        try:
+            assert copy_wait_started.wait(timeout=10)
+            cancelled_request.finish_by_reason(FinishReason.CANCELLED)
+        finally:
+            cancellation_done.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        cancellation = executor.submit(cancel_request)
+        with patch(
+                "tensorrt_llm._torch.pyexecutor.sampler.beam_search."
+                "synchronize_stream", wait_for_cancellation):
+            sampling_rank.prepare_pp_relay(state)
+        cancellation.result(timeout=10)
+
+    relayed = SampleStateTorch(requests=received_requests,
+                               host=pickle.loads(pickle.dumps(state.host)))
+    # PP ranks process the preceding batch's cancellation before this batch's update.
+    received_requests[0].finish_by_reason(FinishReason.CANCELLED)
+    for sampler, sample_state in ((sampling_rank, state), (receiving_rank,
+                                                           relayed)):
+        sampler.update_requests(sample_state)
+        cancelled, healthy = sample_state.requests
+        assert cancelled.state == LlmRequestState.GENERATION_COMPLETE
+        assert [
+            cancelled.get_tokens(beam)
+            for beam in range(cancelled.py_beam_width)
+        ] == tokens_before
+        assert healthy.is_finished
+        assert [
+            healthy.get_tokens(beam) for beam in range(healthy.py_beam_width)
+        ] == [[4, 5, 6, 15], [4, 5, 6, 14]]
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batched"])
+@pytest.mark.parametrize(
+    "missing_history, error_message",
+    [(False, "beam snapshot allocation failed"),
+     (True, "Final beam builder returned no history")],
+    ids=["exception", "missing_history"],
+)
+def test_prepare_pp_relay_raises_builder_errors(
+    beam_relay_finishing_step: tuple[TorchSampler, TorchSampler,
+                                     SampleStateTorch, list[LlmRequest]],
+    missing_history: bool,
+    error_message: str,
+    batched: bool,
+) -> None:
+    sampling_rank, _, state, _ = beam_relay_finishing_step
+    assert state.beam_history_builders is not None
+
+    def fail_snapshot() -> BeamHistory | None:
+        if missing_history:
+            return None
+        raise torch.OutOfMemoryError("beam snapshot allocation failed")
+
+    state.beam_history_builders[0] = fail_snapshot
+    state.beam_histories_deferred = batched
+
+    def fail_batch(_requests: list[LlmRequest]) -> list[BeamHistory | None]:
+        return [fail_snapshot(), None]
+
+    with patch.object(sampling_rank._beam_search,
+                      "build_deferred_beam_histories", fail_batch):
+        with pytest.raises(RuntimeError, match=error_message):
+            sampling_rank.prepare_pp_relay(state)
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_beam_search_handoff_requires_final_history(
+    beam_relay_finishing_step: tuple[TorchSampler, TorchSampler,
+                                     SampleStateTorch, list[LlmRequest]],
+) -> None:
+    sampling_rank, receiving_rank, state, received_requests = beam_relay_finishing_step
+    sampling_rank.prepare_pp_relay(state)
+    relayed = SampleStateTorch(requests=received_requests,
+                               host=pickle.loads(pickle.dumps(state.host)))
+    assert relayed.host is not None and relayed.host.beam_relay is not None
+    histories = relayed.host.beam_relay.beam_histories
+    assert histories is not None
+    del histories[received_requests[0].py_request_id]
+    with pytest.raises(RuntimeError,
+                       match="Missing relayed final beam history"):
+        receiving_rank.update_requests(relayed)
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_beam_search_handoff_requires_request_order(
+    beam_relay_finishing_step: tuple[TorchSampler, TorchSampler,
+                                     SampleStateTorch, list[LlmRequest]],
+) -> None:
+    sampling_rank, receiving_rank, state, received_requests = beam_relay_finishing_step
+    sampling_rank.prepare_pp_relay(state)
+    relayed = SampleStateTorch(requests=list(reversed(received_requests)),
+                               host=pickle.loads(pickle.dumps(state.host)))
+    with pytest.raises(AssertionError, match="relay request order"):
+        receiving_rank.update_requests(relayed)
 
 
 def create_default_sampler(test_params: GeneralTestParams) -> TorchSampler:
@@ -2682,19 +3515,22 @@ def test_cba_group_host_gathers_generated_window_independent_of_prompt_spread(
         py_beam_width=ctx_only.py_beam_width,
         is_context_only_request=True,
     )
-    builders, side_event = handler.prepare_beam_histories(
+    builders, side_event, snapshot_deferred = handler.prepare_beam_histories(
         [cast(LlmRequest, ctx_only_stub)],
         store.first_finish_reasons,
     )
     assert builders == [None]
     assert side_event is None
+    assert not snapshot_deferred
     assert copied_tensors == []
 
-    mixed_builders, _ = handler.prepare_beam_histories(
+    mixed_builders, mixed_side_event, mixed_snapshot_deferred = handler.prepare_beam_histories(
         [cast(LlmRequest, ctx_only_stub), req_long],
         store.first_finish_reasons,
     )
     assert len(mixed_builders) == 2
+    assert mixed_side_event is None
+    assert not mixed_snapshot_deferred
     assert mixed_builders[0] is None
     assert mixed_builders[1] is not None
     h_mixed = mixed_builders[1]()

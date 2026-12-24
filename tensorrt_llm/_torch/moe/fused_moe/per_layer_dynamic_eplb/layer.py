@@ -24,7 +24,7 @@ def _append_note(error: BaseException, note: str) -> None:
     notes = getattr(error, "__notes__", None)
     if type(notes) is not list:
         notes = []
-        error.__notes__ = notes
+        setattr(error, "__notes__", notes)
     notes.append(note)
 
 
