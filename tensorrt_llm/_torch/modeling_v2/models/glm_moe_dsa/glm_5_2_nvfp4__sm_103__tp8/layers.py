@@ -716,6 +716,7 @@ class GlmDecoderLayer(_AdoptedLayerMixin, _PostAttentionHopMixin, DeepseekV3Deco
             self.post_moe_hop is not None
             and self.fusion_config.POST_MOE_FUSION
             and self.mlp.experts.has_nvfp4
+            and self.mlp.experts.can_return_unfinalized_output(hidden_states.shape[0])
             and self.post_moe_hop.can_run(hidden_states.shape[0])
         )
 
@@ -725,10 +726,11 @@ class GlmDecoderLayer(_AdoptedLayerMixin, _PostAttentionHopMixin, DeepseekV3Deco
             or (
                 not (
                     self.fusion_config.POST_MOE_FUSION
-                    and hidden_states.shape[0] <= self.moe_allreduce.max_token
                     and self.model_config.moe_backend == "TRTLLM"
                     and self.mlp.experts.has_nvfp4
+                    and self.mlp.experts.can_return_unfinalized_output(hidden_states.shape[0])
                     and self.is_p2p_supported
+                    and hidden_states.shape[0] <= self.moe_allreduce.max_token
                 )
             )
         )

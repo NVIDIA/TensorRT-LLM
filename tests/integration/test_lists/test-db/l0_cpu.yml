@@ -138,6 +138,7 @@ l0_cpu:
   # only them. The comm tests run 2 to 8 ranks.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/*
   - unittest/_torch/models/test_qwen3_next_eager_fusion.py::test_sparse_moe_keeps_shared_expert_tokens_unpadded
+  - unittest/_torch/models/test_qwen3_next_eager_fusion.py::test_qwen3_next_post_moe_fold_finalizes_compiled_and_chunked_nvfp4
   # MiniMax-M3 VL input processor and wrapper forward; the CPU stage's -m cpu_only
   # leaves the checkpoint-backed tests out.
   - unittest/_torch/models/test_minimax_m3_vl.py
@@ -355,6 +356,7 @@ l0_cpu:
   # metadata, mocked allocations and a patched draft class.
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_draft_exchange.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/test_modeling_v2_mtp_draft_moe.py
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/test_compiled_post_moe_finalize.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_small_batch_mtp.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/test_mtp_shutdown.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/test_routing.py
@@ -363,6 +365,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/gemm/test_modeling_v2_cute_dsl_tgv_gemm_sync.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/ops/moe/test_modeling_v2_cute_dsl_moe_prefill_gg1_sync.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/test_draft_front_flashinfer_version.py
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/test_compiled_post_moe_finalize.py
   # The GLM TP8 routed-MoE kernel's synchronization source checks: AST reads of the
   # kernel source against the DSL's primitives, no device.
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/moe/test_modeling_v2_cute_dsl_routed_moe_xc_sync.py

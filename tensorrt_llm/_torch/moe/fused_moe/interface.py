@@ -990,6 +990,11 @@ class MoE(MoEExecutionContractMixin, MoEWeightOwnerMixin,
 
     # ``forward_fake`` is implemented in ``MoEExecutionContractMixin``.
 
+    def can_return_unfinalized_output(self, num_tokens: int) -> bool:
+        """Whether a forward of ``num_tokens`` tokens returns unfinalized expert rows."""
+        del num_tokens
+        return self.supports_unfinalized_output()
+
     # Sub class is not allowed to override forward.
     # This is universal interface for all MoE backends
     @final

@@ -974,10 +974,11 @@ class Glm52DecoderLayer(DecoderLayer):
         do_finalize = self.mapping.is_multi_node() or (
             not (
                 self.fusion_config.POST_MOE_FUSION
-                and hidden_states.shape[0] <= self.moe_allreduce.max_token
                 and self.model_config.moe_backend == "TRTLLM"
                 and self.mlp.experts.has_nvfp4
+                and self.mlp.experts.can_return_unfinalized_output(hidden_states.shape[0])
                 and self.is_p2p_supported
+                and hidden_states.shape[0] <= self.moe_allreduce.max_token
             )
         )
 

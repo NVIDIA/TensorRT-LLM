@@ -1026,3 +1026,110 @@ def test_moe_block_with_dp_padding_feeds_bf16_to_shared_expert(monkeypatch) -> N
     assert shared_input.dtype == torch.bfloat16
     torch.testing.assert_close(shared_input, bf16, atol=0.0, rtol=0.0)
     assert out.shape == bf16.shape
+
+
+@pytest.mark.cpu_only
+def test_qwen3_next_post_moe_fold_finalizes_compiled_and_chunked_nvfp4() -> None:
+    """Cache refresh under compile keeps eager unfinalized fold; compiled/chunked finalize; dense adapter pickles."""
+    import io
+
+    from tensorrt_llm._torch.models.modeling_qwen3_next import _DenseMlpAdapter
+    from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_nvfp4 import TrtllmTrtllmGenNvfp4Impl
+    from tensorrt_llm._torch.utils import torch_compiling
+
+    # Verify _DenseMlpAdapter stays serializable under torch.save.
+    dense_adapter = _DenseMlpAdapter(nn.Linear(4, 4), SimpleNamespace(enable_attention_dp=False))
+    torch.save(dense_adapter, io.BytesIO())
+
+    backend = TrtllmTrtllmGenNvfp4Impl.__new__(TrtllmTrtllmGenNvfp4Impl)
+    nn.Module.__init__(backend)
+    backend.quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    backend._weights_created = True
+    backend.use_dp = False
+    backend.parallel_size = 2
+    backend.layer_load_balancer = None
+    backend.routing_method = SimpleNamespace(requires_separated_routing=False)
+
+    experts = ConfigurableMoE.__new__(ConfigurableMoE)
+    nn.Module.__init__(experts)
+    experts.backend = backend
+    experts.unfinalized_combine_fn = None
+    experts.comm = None
+    experts.layer_load_balancer = None
+    experts.reduce_results = False
+    experts.moe_max_num_tokens = 4
+    experts.routing_method = backend.routing_method
+
+    block = _moe_block()
+    block.mapping = SimpleNamespace(tp_size=2)
+    block.experts = experts
+    with torch_compiling(True):
+        block.cache_derived_state()
+    assert block.can_defer_finalize is True
+
+    next_norm = RMSNorm(hidden_size=_HIDDEN, eps=1e-6, dtype=torch.bfloat16, use_gemma=True)
+    for compiling, rows, expect_do_finalize in [
+        (True, 2, True),
+        (False, 2, False),
+        (False, 6, True),
+    ]:
+        hidden_states = torch.randn(rows, _HIDDEN, dtype=torch.bfloat16)
+        residual = torch.randn_like(hidden_states)
+        routed = torch.randn_like(hidden_states)
+        fc2 = torch.randn(rows * 2, _HIDDEN, dtype=torch.bfloat16)
+        scales = torch.rand(rows, 2, dtype=torch.bfloat16)
+        perm = torch.zeros(rows, 2, dtype=torch.int32)
+        seen_do_finalize: list[bool] = []
+
+        def experts_forward(h, logits, *, do_finalize, **kwargs):
+            seen_do_finalize.append(do_finalize)
+            return routed if do_finalize else [fc2, scales, perm]
+
+        experts.forward = experts_forward
+        allreduce = MagicMock(
+            side_effect=lambda x, *, all_reduce_params: (x, all_reduce_params.residual)
+        )
+        allreduce.supports_moe_fold.return_value = True
+        layer = SimpleNamespace(
+            layer_idx=0,
+            hidden_size=_HIDDEN,
+            input_layernorm=MagicMock(),
+            mixer_forward=MagicMock(
+                side_effect=lambda pos, h, md, sm, lora, all_reduce_params, **kw: (
+                    h,
+                    all_reduce_params.residual,
+                )
+            ),
+            post_attention_layernorm=RMSNorm(
+                hidden_size=_HIDDEN, eps=1e-6, dtype=torch.bfloat16, use_gemma=True
+            ),
+            next_layer_layernorm=next_norm,
+            next_layer_input_scale=None,
+            next_layer_reads_bf16=False,
+            next_layer_prefetch_weight=None,
+            post_moe_norm_fold=False,
+            allreduce_fp8_payload=False,
+            fusion_config=SimpleNamespace(PRE_MOE_FUSION=True, POST_MOE_FUSION=True),
+            disable_attn_allreduce=True,
+            allreduce=allreduce,
+            mlp=block,
+            mapping=SimpleNamespace(tp_size=2),
+        )
+        with torch_compiling(compiling):
+            _Qwen3NextDecoderLayerBase.forward(
+                layer,
+                position_ids=torch.arange(rows),
+                hidden_states=hidden_states,
+                attn_metadata=SimpleNamespace(all_rank_num_tokens=None),
+                residual=residual,
+            )
+        assert seen_do_finalize == [expect_do_finalize]
+        params = allreduce.call_args.kwargs["all_reduce_params"]
+        assert isinstance(params, MoEAllReduceParams)
+        if expect_do_finalize:
+            assert allreduce.call_args.args[0] is routed
+            assert params.expanded_idx_to_permuted_idx is None
+        else:
+            assert allreduce.call_args.args[0] is fc2
+            assert params.expanded_idx_to_permuted_idx is perm
