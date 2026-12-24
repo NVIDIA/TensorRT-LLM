@@ -15,9 +15,14 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.mark.parametrize(
     "sampled,k,expected",
-    [("C", 2, ["A", "B"]), ("B", 2, ["A", "B"]), ("C", 1, ["A"]), ("C", 0, [])],
+    [
+        ("C", 2, [("A", -0.5), ("B", -2.0)]),
+        ("B", 2, [("A", -0.5), ("B", -2.0)]),
+        ("C", 1, [("A", -0.5)]),
+        ("C", 0, []),
+    ],
 )
-def test_chat_top_logprobs(sampled: str, k: int, expected: list[str]) -> None:
+def test_chat_top_logprobs(sampled: str, k: int, expected: list[tuple[str, float]]) -> None:
     request = ChatCompletionRequest(
         model="m", messages=[{"role": "user", "content": "hi"}], logprobs=True, top_logprobs=k
     )
@@ -30,10 +35,11 @@ def test_chat_top_logprobs(sampled: str, k: int, expected: list[str]) -> None:
     )
     (chosen,) = result.content
     assert (chosen.token, chosen.logprob) == (sampled, -2.0)
-    assert [item.token for item in chosen.top_logprobs or []] == expected
+    assert [(item.token, item.logprob) for item in chosen.top_logprobs or []] == expected
 
 
 def test_chat_top_logprobs_without_ranks() -> None:
     entries = {2: Logprob(-3.0), 1: Logprob(-1.0)}
     result = create_logprobs([2], SimpleNamespace(decode=str), [entries], top_logprobs=1)
-    assert [item.token for item in result.content[0].top_logprobs] == ["1"]
+    (candidate,) = result.content[0].top_logprobs
+    assert (candidate.token, candidate.logprob) == ("1", -1.0)
