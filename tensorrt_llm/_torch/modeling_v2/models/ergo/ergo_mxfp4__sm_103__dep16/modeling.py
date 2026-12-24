@@ -50,7 +50,6 @@ class DecodeTarget(StagedDecodeTarget):
     _verify_expert_plan: DecodeExpertPlan | None = None
     _verify_batch_limit = 12
     _verify_rows = range(QUERY_ROWS, _verify_batch_limit * QUERY_ROWS + 1, QUERY_ROWS)
-    _exchange_rows = _verify_rows
 
     def __init__(
         self,
@@ -110,7 +109,7 @@ class DecodeTarget(StagedDecodeTarget):
             rows = range(QUERY_ROWS, batch * QUERY_ROWS + 1, QUERY_ROWS)
         core.comm = prepare_expert_exchange(core, plan is not None, rows[-1])
         if core.comm is not None:
-            self._exchange_rows = rows
+            self._verify_rows = rows
         if plan is not None:
             self._verify_sms = plan.num_sms
             self._dp_verify_experts = functools.partial(
@@ -163,7 +162,7 @@ class DecodeTarget(StagedDecodeTarget):
         captured: bool,
         collective: CollectiveResidualPlan | None,
     ) -> bool:
-        return captured and dp_sizes is None and num_tokens in self._exchange_rows
+        return captured and dp_sizes is None and num_tokens in self._verify_rows
 
 
 class ModelingV2ErgoDep16(ErgoModel):
