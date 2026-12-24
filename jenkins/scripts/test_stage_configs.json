@@ -685,6 +685,17 @@
       "runWithSbatch": true
     },
     {
+      "name": "VR200-PyTorch-Post-Merge",
+      "arch": "SBSA",
+      "slurm": true,
+      "platform": "auto:vr200-x1",
+      "testDB": "l0_vr200",
+      "splits": 1,
+      "maxSplits": 1,
+      "gpuCount": 1,
+      "nodeCount": 1
+    },
+    {
       "name": "GB200-8_GPUs-2_Nodes-PyTorch",
       "arch": "SBSA",
       "slurm": true,
