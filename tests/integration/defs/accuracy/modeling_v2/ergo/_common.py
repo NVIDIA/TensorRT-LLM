@@ -22,7 +22,12 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
 from ....conftest import llm_models_root
-from ...accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance_length_for_llm
+from ...accuracy_core import (
+    GSM8K,
+    LlmapiAccuracyTestHarness,
+    acceptance_length_from_iteration_stats,
+    assert_acceptance_length,
+)
 from .._env import scoped_env_overrides
 
 skip_not_sm103 = pytest.mark.skipif(
@@ -82,8 +87,11 @@ class _ErgoTarget(LlmapiAccuracyTestHarness):
                 extra_evaluator_kwargs=dict(apply_chat_template=True, fewshot_as_multiturn=True),
             )
             if dspark:
-                # Each layout keeps its own acceptance baseline for the eight-token drafter.
-                assert_acceptance_length_for_llm(self.DSPARK8_KEY, llm)
+                # The worker serializes the entire GSM8K iteration history in one RPC.
+                stats = llm.get_stats(timeout=30)
+                acceptance_length = acceptance_length_from_iteration_stats(stats)
+                print(f"[AL] {self.DSPARK8_KEY} acceptance_length = {acceptance_length:.6f}")
+                assert_acceptance_length(self.DSPARK8_KEY, acceptance_length)
 
     def _bf16_gsm8k(
         self, monkeypatch: pytest.MonkeyPatch, world_size: int, attention_dp: bool
