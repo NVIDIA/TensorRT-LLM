@@ -13,6 +13,7 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 
+from ..cache_manager import ErgoKVCacheManager
 from ..core import (
     _MOE_MAX_ROWS,
     ErgoModel,
@@ -28,6 +29,7 @@ from ..ops.moe.context_experts import ContextExperts
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig
 
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
 
@@ -156,6 +158,14 @@ class ContextDecoder(StagedDecoder):
         return [[max(0, min(width, n - start)) for n in counts] for start in range(0, peak, width)]
 
 
+class _ContextCacheManager(ErgoKVCacheManager):
+    """Reuse host slots between large prefix transfers on DEP8 context workers."""
+
+    def _build_cache_config(self, config: KVCacheManagerConfig) -> KVCacheManagerConfig:
+        config._batch_host_restores = True
+        return config
+
+
 class ModelingV2ErgoPagedAttentionDP(PagedModel):
     """Share global heads and protect reusable prefixes on the context worker."""
 
@@ -163,8 +173,10 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
     runtime_hooks = replace(
         PagedModel.runtime_hooks,
         prefer_cached_prefix=True,
+        lend_prefix_wait_budget=True,
         retain_prefix_windows=True,
         kv_fabric_write=True,
+        kv_cache_manager_cls=_ContextCacheManager,
     )
 
     def __init__(self, model_config: ModelConfig) -> None:

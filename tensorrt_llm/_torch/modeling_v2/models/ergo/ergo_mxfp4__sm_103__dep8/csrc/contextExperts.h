@@ -18,19 +18,24 @@ constexpr int kHidden = 8192;
 constexpr int kIntermediate = 4096;
 constexpr int kExpertsPerRank = 32;
 
+//! Size and input offsets for one rank's expert workspace, in bytes.
 struct ContextLayout
 {
-    int64_t bytes;
-    int64_t activation;
-    int64_t scales;
-    int64_t expertIds;
-    int64_t weights;
+    int64_t bytes;      //!< Total workspace size, including expert normalization data.
+    int64_t activation; //!< MXFP8 token data offset.
+    int64_t scales;     //!< Token scale offset.
+    int64_t expertIds;  //!< Expert index offset.
+    int64_t weights;    //!< Routing weight offset.
 };
 
+//! Return the workspace layout for the DEP8 expert kernel.
 ContextLayout contextLayout();
+
+//! Check tensor maps and concurrent cluster residency on the current device.
 bool supportsContextExperts(void* scratch);
 
-cudaError_t invokeContextExperts(std::array<int64_t, kRanks> const& peers, int rank, void const* fc1,
+//! Launch the routed experts with workspace addresses in rank order.
+cudaError_t invokeContextExperts(std::array<int64_t, kRanks> const& addresses, int rank, void const* fc1,
     void const* fc1Scales, void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon,
     unsigned timeoutSeconds, void* output, cudaStream_t stream);
 } // namespace kernels

@@ -6618,6 +6618,7 @@ def create_py_executor_resources(
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
             store_lease_touch=model_hooks.store_lease_touch,
+            lend_prefix_wait_budget=model_hooks.lend_prefix_wait_budget,
             block_aligned_context_chunks=(
                 model_hooks.block_aligned_context_chunks),
             enable_context_only_preemption=model_hooks.ctx_only_preemption,
