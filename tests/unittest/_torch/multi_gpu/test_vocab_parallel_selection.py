@@ -32,7 +32,7 @@ from typing import Callable
 import cloudpickle
 import pytest
 import torch
-from _torch.helpers import CollectiveChecks, dspark_markov_chain_logits_reference
+from _torch.helpers import collective_checks, dspark_markov_chain_logits_reference
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 from utils.util import skip_pre_hopper
@@ -393,94 +393,90 @@ def _worker_argmax_check(rank, tp, mnnvl):
     mapping = lm_head.mapping
     key_exchange = TPKeyExchange.create(mapping, max_rows=512)
     assert key_exchange is not None, "no peer memory for the key exchange"
-    checks = CollectiveChecks(rank)
-    for use_key_exchange in (True, False):
-        worker = _Worker()
-        checks.require(
-            worker.enable_vocab_parallel_argmax(
+    with collective_checks(
+        rank, barrier=MPI.COMM_WORLD.barrier, close=key_exchange.close
+    ) as checks:
+        for use_key_exchange in (True, False):
+            worker = _Worker()
+            assert worker.enable_vocab_parallel_argmax(
                 lm_head, key_exchange if use_key_exchange else None
-            ),
-            ("enable_vocab_parallel_argmax", use_key_exchange),
-        )
-        checks.require(
-            (worker.key_exchange is not None) == use_key_exchange,
-            ("key_exchange_flag", use_key_exchange),
-        )
-        checks.require(worker._target_head_mapping is mapping, ("mapping", use_key_exchange))
-        worker.mapping = mapping  # the draft head's TP rank
-        for rows in (1, 7, 64, 300):
-            gen = torch.Generator(device="cuda").manual_seed(rows)
-            full = torch.randint(-4, 4, (rows, vocab), device="cuda", generator=gen).to(
+            )
+            assert (worker.key_exchange is not None) == use_key_exchange
+            assert worker._target_head_mapping is mapping
+            worker.mapping = mapping  # the draft head's TP rank
+            for rows in (1, 7, 64, 300):
+                gen = torch.Generator(device="cuda").manual_seed(rows)
+                full = torch.randint(-4, 4, (rows, vocab), device="cuda", generator=gen).to(
+                    torch.bfloat16
+                )
+                if rows >= 5:
+                    full = _special_rows(full)
+                    # NaN logits do not occur in decoding; the key exchange
+                    # orders them by their bit pattern.
+                    full[2] = 0.0
+                expected = torch.argmax(full.float(), dim=-1).to(torch.int32)
+                checks.require(
+                    torch.equal(worker._sharded_argmax(_shard(full, rank)), expected),
+                    ("sharded_argmax", use_key_exchange, rows),
+                )
+
+            # Through target_logits and the target sampler, from the real head.
+            md = SimpleNamespace(
+                is_all_greedy_sample=True,
+                temperature_only=False,
+                enable_penalty=False,
+                sharded_target_logits=False,
+                is_cuda_graph=False,
+                is_ragged_verify=False,
+            )
+            hidden = torch.randn(48, HIDDEN, device="cuda").to(torch.bfloat16)
+            expected = torch.argmax(lm_head(hidden).float(), dim=-1).to(torch.int32)
+
+            def target_tokens():
+                logits = worker.target_logits(hidden, lm_head, LogitsProcessor(), None, md, None)
+                checks.require(
+                    md.sharded_target_logits and logits.shape[-1] == SHARD,
+                    ("target_logits_shape", use_key_exchange),
+                )
+                return worker._sample_tokens_for_batch(logits, md, 0, hidden.shape[0])
+
+            checks.require(
+                torch.equal(target_tokens(), expected), ("target_tokens", use_key_exchange)
+            )
+            graph, out = _capture(target_tokens, hidden)
+            for replay in range(3):
+                graph.replay()
+                torch.cuda.synchronize()
+                checks.require(
+                    torch.equal(out, expected), ("target_tokens_replay", use_key_exchange, replay)
+                )
+
+            # Greedy draft tokens of a vocab-sharded draft head, then d2t.
+            gen = torch.Generator(device="cuda").manual_seed(3)
+            full = torch.randint(-4, 4, (33, vocab), device="cuda", generator=gen).to(
                 torch.bfloat16
             )
-            if rows >= 5:
-                full = _special_rows(full)
-                # NaN logits do not occur in decoding; the key exchange
-                # orders them by their bit pattern.
-                full[2] = 0.0
-            expected = torch.argmax(full.float(), dim=-1).to(torch.int32)
-            checks.require(
-                torch.equal(worker._sharded_argmax(_shard(full, rank)), expected),
-                ("sharded_argmax", use_key_exchange, rows),
+            full[0] = 1.0  # tied across every shard: id 0
+            full[1, SHARD - 1] = full[1, vocab - 1] = 9.0  # tied across shards: id SHARD - 1
+            worker._d2t = torch.arange(vocab, device="cuda") % 7
+            draft_md = SimpleNamespace(
+                wants_advanced_draft_sampling=False,
+                draft_vocab_size=vocab,
+                vocab_size=vocab,
+                is_cuda_graph=False,
             )
-
-        # Through target_logits and the target sampler, from the real head.
-        md = SimpleNamespace(
-            is_all_greedy_sample=True,
-            temperature_only=False,
-            enable_penalty=False,
-            sharded_target_logits=False,
-            is_cuda_graph=False,
-            is_ragged_verify=False,
-        )
-        hidden = torch.randn(48, HIDDEN, device="cuda").to(torch.bfloat16)
-        expected = torch.argmax(lm_head(hidden).float(), dim=-1).to(torch.int32)
-
-        def target_tokens():
-            logits = worker.target_logits(hidden, lm_head, LogitsProcessor(), None, md, None)
+            greedy = torch.argmax(full.float(), dim=-1)
+            checks.require(greedy[:2].tolist() == [0, SHARD - 1], ("draft_ties", use_key_exchange))
+            draft = worker.sample_draft_tokens(_shard(full, rank), draft_md, full.shape[0])
             checks.require(
-                md.sharded_target_logits and logits.shape[-1] == SHARD,
-                ("target_logits_shape", use_key_exchange),
+                torch.equal(draft, (greedy + worker._d2t[greedy]).to(torch.int32)),
+                ("draft_d2t", use_key_exchange),
             )
-            return worker._sample_tokens_for_batch(logits, md, 0, hidden.shape[0])
-
-        checks.require(torch.equal(target_tokens(), expected), ("target_tokens", use_key_exchange))
-        graph, out = _capture(target_tokens, hidden)
-        for replay in range(3):
-            graph.replay()
-            torch.cuda.synchronize()
+            gathered = MPI.COMM_WORLD.allgather(draft.cpu())
             checks.require(
-                torch.equal(out, expected), ("target_tokens_replay", use_key_exchange, replay)
+                all(torch.equal(g, gathered[0]) for g in gathered),
+                ("draft_allgather", use_key_exchange),
             )
-
-        # Greedy draft tokens of a vocab-sharded draft head, then d2t.
-        gen = torch.Generator(device="cuda").manual_seed(3)
-        full = torch.randint(-4, 4, (33, vocab), device="cuda", generator=gen).to(torch.bfloat16)
-        full[0] = 1.0  # tied across every shard: id 0
-        full[1, SHARD - 1] = full[1, vocab - 1] = 9.0  # tied across shards: id SHARD - 1
-        worker._d2t = torch.arange(vocab, device="cuda") % 7
-        draft_md = SimpleNamespace(
-            wants_advanced_draft_sampling=False,
-            draft_vocab_size=vocab,
-            vocab_size=vocab,
-            is_cuda_graph=False,
-        )
-        greedy = torch.argmax(full.float(), dim=-1)
-        checks.require(greedy[:2].tolist() == [0, SHARD - 1], ("draft_ties", use_key_exchange))
-        draft = worker.sample_draft_tokens(_shard(full, rank), draft_md, full.shape[0])
-        checks.require(
-            torch.equal(draft, (greedy + worker._d2t[greedy]).to(torch.int32)),
-            ("draft_d2t", use_key_exchange),
-        )
-        gathered = MPI.COMM_WORLD.allgather(draft.cpu())
-        checks.require(
-            all(torch.equal(g, gathered[0]) for g in gathered),
-            ("draft_allgather", use_key_exchange),
-        )
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.barrier()
-    key_exchange.close()
-    checks.raise_if_failed()
 
 
 @torch.inference_mode()
@@ -515,106 +511,108 @@ def _worker_temperature_check(rank, tp, mnnvl):
     lm_head = head.lm_head
     key_exchange = TPKeyExchange.create(lm_head.mapping, max_rows=512)
     assert key_exchange is not None, "no peer memory for the key exchange"
-    checks = CollectiveChecks(rank)
-    worker = _Worker()
-    # The opt-in switch is read once, when the path is enabled; the pooled MPI worker runs
-    # later tasks, so it is restored right away.
-    with mock.patch.dict(os.environ, {VOCAB_PARALLEL_TEMPERATURE_ENV_VAR: "1"}):
-        checks.require(
-            worker.enable_vocab_parallel_argmax(lm_head, key_exchange),
-            "enable_vocab_parallel_argmax",
-        )
-    checks.require(worker.samples_sharded_temperature, "samples_sharded_temperature")
-    worker.cache_derived_state()
+    with collective_checks(
+        rank, barrier=MPI.COMM_WORLD.barrier, close=key_exchange.close
+    ) as checks:
+        worker = _Worker()
+        # The opt-in switch is read once, when the path is enabled; the pooled MPI worker runs
+        # later tasks, so it is restored right away.
+        with mock.patch.dict(os.environ, {VOCAB_PARALLEL_TEMPERATURE_ENV_VAR: "1"}):
+            assert worker.enable_vocab_parallel_argmax(lm_head, key_exchange)
+        assert worker.samples_sharded_temperature
+        worker.cache_derived_state()
 
-    def metadata(greedy):
-        return SimpleNamespace(
-            is_all_greedy_sample=greedy,
-            temperature_only=not greedy,
-            enable_penalty=False,
-            sharded_target_logits=False,
-            is_cuda_graph=False,
-            is_ragged_verify=False,
-            temperatures=temps,
-        )
-
-    # Four groups of identical rows: a near-greedy, a moderate and a large
-    # temperature, and greedy rows (sentinel temperature) inside the batch.
-    rows, groups = 256, 4
-    group_temps = torch.tensor([0.05, 1.0, 20.0, 1e-5], device="cuda")
-    temps = group_temps.repeat_interleave(rows // groups)
-    gen = torch.Generator(device="cuda").manual_seed(13)
-    # The near-greedy group's logits are scaled down to the same spread of logits / T.
-    scale = torch.tensor([0.05, 4.0, 4.0, 4.0], device="cuda")[:, None]
-    hidden = (torch.randn(groups, HIDDEN, device="cuda", generator=gen) * scale).to(torch.bfloat16)
-    hidden = hidden.repeat_interleave(rows // groups, dim=0)
-    gathered = lm_head(hidden)
-    greedy_tokens = torch.argmax(gathered.float(), dim=-1).to(torch.int32)
-    greedy_md, temperature_md = metadata(True), metadata(False)
-
-    def target_tokens(md):
-        logits = worker.target_logits(hidden, lm_head, LogitsProcessor(), None, md, None)
-        checks.require(
-            md.sharded_target_logits and logits.shape[-1] == SHARD, "target_logits_shape"
-        )
-        return worker._sample_tokens_for_batch(logits, md, 0, rows)
-
-    def expected_draw():
-        return gumbel_max_reference(
-            gathered, temps, worker._gumbel_seed, GREEDY_TEMPERATURE_THRESHOLD
-        )
-
-    sampled_rows = temps >= GREEDY_TEMPERATURE_THRESHOLD
-    for step in (1, 2):
-        tokens = target_tokens(temperature_md)
-        checks.require(int(worker._gumbel_seed) == step, ("seed", step))
-        checks.require(torch.equal(tokens, expected_draw()), ("expected_draw", step))
-        checks.require(
-            torch.equal(tokens[~sampled_rows], greedy_tokens[~sampled_rows]),
-            ("greedy_rows", step),
-        )
-        gathered_tokens = MPI.COMM_WORLD.allgather(tokens.cpu())
-        checks.require(
-            all(torch.equal(t, gathered_tokens[0]) for t in gathered_tokens),
-            ("allgather", step),
-        )
-    checks.require(torch.equal(target_tokens(greedy_md), greedy_tokens), "greedy_md")
-    checks.require(int(worker._gumbel_seed) == 2, "seed_after_greedy")
-
-    # One graph per key, replayed interleaved as mixed traffic would.
-    greedy_graph, greedy_out = _capture(lambda: target_tokens(greedy_md), hidden)
-    temperature_graph, temperature_out = _capture(lambda: target_tokens(temperature_md), hidden)
-    seed = int(worker._gumbel_seed)
-    counts = torch.zeros((groups - 1, vocab), dtype=torch.int64, device="cuda")
-    for step, graph in enumerate("gttgtgtt" + "t" * 40):
-        if graph == "g":
-            greedy_graph.replay()
-            torch.cuda.synchronize()
-            checks.require(torch.equal(greedy_out, greedy_tokens), ("greedy_replay", step))
-            checks.require(int(worker._gumbel_seed) == seed, ("greedy_seed", step))
-            continue
-        temperature_graph.replay()
-        torch.cuda.synchronize()
-        seed += 1
-        checks.require(int(worker._gumbel_seed) == seed, ("temp_seed", step))
-        checks.require(torch.equal(temperature_out, expected_draw()), ("temp_replay", step))
-        for group in range(groups - 1):
-            counts[group] += torch.bincount(
-                temperature_out.view(groups, -1)[group].long(), minlength=vocab
+        def metadata(greedy):
+            return SimpleNamespace(
+                is_all_greedy_sample=greedy,
+                temperature_only=not greedy,
+                enable_penalty=False,
+                sharded_target_logits=False,
+                is_cuda_graph=False,
+                is_ragged_verify=False,
+                temperatures=temps,
             )
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.barrier()
-    key_exchange.close()
-    checks.require(
-        torch.equal(temperature_out[~sampled_rows], greedy_tokens[~sampled_rows]),
-        "replay_greedy_rows",
-    )
-    for group in range(groups - 1):
-        row = group * (rows // groups)
-        probs = torch.softmax(gathered[row].double() / group_temps[group].double(), dim=-1)
-        stat, crit = chi_square(counts[group].cpu(), probs.cpu())
-        checks.require(stat < crit, (float(group_temps[group]), stat, crit))
-    checks.raise_if_failed()
+
+        # Four groups of identical rows: a near-greedy, a moderate and a large
+        # temperature, and greedy rows (sentinel temperature) inside the batch.
+        rows, groups = 256, 4
+        group_temps = torch.tensor([0.05, 1.0, 20.0, 1e-5], device="cuda")
+        temps = group_temps.repeat_interleave(rows // groups)
+        gen = torch.Generator(device="cuda").manual_seed(13)
+        # The near-greedy group's logits are scaled down to the same spread of logits / T.
+        scale = torch.tensor([0.05, 4.0, 4.0, 4.0], device="cuda")[:, None]
+        hidden = (torch.randn(groups, HIDDEN, device="cuda", generator=gen) * scale).to(
+            torch.bfloat16
+        )
+        hidden = hidden.repeat_interleave(rows // groups, dim=0)
+        gathered = lm_head(hidden)
+        greedy_tokens = torch.argmax(gathered.float(), dim=-1).to(torch.int32)
+        greedy_md, temperature_md = metadata(True), metadata(False)
+
+        def target_tokens(md):
+            logits = worker.target_logits(hidden, lm_head, LogitsProcessor(), None, md, None)
+            checks.require(
+                md.sharded_target_logits and logits.shape[-1] == SHARD, "target_logits_shape"
+            )
+            return worker._sample_tokens_for_batch(logits, md, 0, rows)
+
+        def expected_draw():
+            return gumbel_max_reference(
+                gathered, temps, worker._gumbel_seed, GREEDY_TEMPERATURE_THRESHOLD
+            )
+
+        sampled_rows = temps >= GREEDY_TEMPERATURE_THRESHOLD
+        for step in (1, 2):
+            tokens = target_tokens(temperature_md)
+            checks.require(int(worker._gumbel_seed) == step, ("seed", step))
+            checks.require(torch.equal(tokens, expected_draw()), ("expected_draw", step))
+            checks.require(
+                torch.equal(tokens[~sampled_rows], greedy_tokens[~sampled_rows]),
+                ("greedy_rows", step),
+            )
+            gathered_tokens = MPI.COMM_WORLD.allgather(tokens.cpu())
+            checks.require(
+                all(torch.equal(t, gathered_tokens[0]) for t in gathered_tokens),
+                ("allgather", step),
+            )
+        checks.require(torch.equal(target_tokens(greedy_md), greedy_tokens), "greedy_md")
+        checks.require(int(worker._gumbel_seed) == 2, "seed_after_greedy")
+
+        # One graph per key, replayed interleaved as mixed traffic would.
+        greedy_graph, greedy_out = _capture(lambda: target_tokens(greedy_md), hidden)
+        temperature_graph, temperature_out = _capture(lambda: target_tokens(temperature_md), hidden)
+        seed = int(worker._gumbel_seed)
+        counts = torch.zeros((groups - 1, vocab), dtype=torch.int64, device="cuda")
+        for step, graph in enumerate("gttgtgtt" + "t" * 40):
+            if graph == "g":
+                greedy_graph.replay()
+                torch.cuda.synchronize()
+                checks.require(torch.equal(greedy_out, greedy_tokens), ("greedy_replay", step))
+                checks.require(int(worker._gumbel_seed) == seed, ("greedy_seed", step))
+                continue
+            temperature_graph.replay()
+            torch.cuda.synchronize()
+            seed += 1
+            checks.require(int(worker._gumbel_seed) == seed, ("temp_seed", step))
+            checks.require(torch.equal(temperature_out, expected_draw()), ("temp_replay", step))
+            if (
+                temperature_out.numel()
+                and int(temperature_out.min()) >= 0
+                and int(temperature_out.max()) < vocab
+            ):
+                for group in range(groups - 1):
+                    counts[group] += torch.bincount(
+                        temperature_out.view(groups, -1)[group].long(), minlength=vocab
+                    )
+        checks.require(
+            torch.equal(temperature_out[~sampled_rows], greedy_tokens[~sampled_rows]),
+            "replay_greedy_rows",
+        )
+        for group in range(groups - 1):
+            row = group * (rows // groups)
+            probs = torch.softmax(gathered[row].double() / group_temps[group].double(), dim=-1)
+            stat, crit = chi_square(counts[group].cpu(), probs.cpu())
+            checks.require(stat < crit, (float(group_temps[group]), stat, crit))
 
 
 FUSED_HIDDEN = 2560  # a multiple of 512, not of 1024: the 512-element pipeline stages
@@ -671,101 +669,99 @@ def _fused_draft_head_body(rank, tp):
     lm_head.weight.data.copy_(full[rank * FUSED_SHARD : (rank + 1) * FUSED_SHARD])
     key_exchange = TPKeyExchange.create(mapping, max_rows=512)
     assert key_exchange is not None, "no peer memory for the key exchange"
-    checks = CollectiveChecks(rank)
-    worker = _Worker()
-    checks.require(
-        worker.enable_vocab_parallel_argmax(lm_head, key_exchange),
-        "enable_vocab_parallel_argmax",
-    )
-    worker.mapping = mapping  # the draft head's TP rank
-    worker.build_fused_draft_head(SimpleNamespace(lm_head=lm_head))
-    head = worker.fused_draft_head
-    assert head is not None
-    checks.require(head.max_rows == 8, ("max_rows", head.max_rows))
-    draft_md = SimpleNamespace(
-        wants_advanced_draft_sampling=False,
-        draft_vocab_size=vocab,
-        vocab_size=vocab,
-        is_cuda_graph=False,
-    )
-
-    def gemm_path(x):
-        return worker.sample_draft_tokens(lm_head(x, gather_output=False), draft_md, x.shape[0])
-
-    for rows in range(1, head.max_rows + 1):
-        gen = torch.Generator(device="cuda").manual_seed(rows)
-        x = torch.randint(-3, 4, (rows, FUSED_HIDDEN), device="cuda", generator=gen).to(
-            torch.bfloat16
+    with collective_checks(
+        rank, barrier=MPI.COMM_WORLD.barrier, close=key_exchange.close
+    ) as checks:
+        worker = _Worker()
+        assert worker.enable_vocab_parallel_argmax(lm_head, key_exchange)
+        worker.mapping = mapping  # the draft head's TP rank
+        worker.build_fused_draft_head(SimpleNamespace(lm_head=lm_head))
+        head = worker.fused_draft_head
+        assert head is not None
+        checks.require(head.max_rows == 8, ("max_rows", head.max_rows))
+        draft_md = SimpleNamespace(
+            wants_advanced_draft_sampling=False,
+            draft_vocab_size=vocab,
+            vocab_size=vocab,
+            is_cuda_graph=False,
         )
-        x[0] = 1.0  # rows 3, FUSED_SHARD - 1 and vocab - 1 tie at the maximum: id 3
-        expected = torch.argmax(lm_head(x).float(), dim=-1).to(torch.int32)
-        checks.require(expected[0].item() == 3, ("tie_expected", rows))
-        checks.require(worker._fused_draft_head_for(rows, draft_md) is head, ("head_for", rows))
-        if rank == rows % tp:
-            torch.cuda._sleep(5_000_000)  # a late rank: the others poll for its keys
-        # The fused head and the GEMM path take turns on the same exchange channel.
-        fused = worker._fused_draft_tokens(head, x)
-        checks.require(torch.equal(gemm_path(x), expected), ("gemm_path", rows))
-        checks.require(torch.equal(fused, expected), (rows, fused, expected))
-        gathered = MPI.COMM_WORLD.allgather(fused.cpu())
+
+        def gemm_path(x):
+            return worker.sample_draft_tokens(lm_head(x, gather_output=False), draft_md, x.shape[0])
+
+        for rows in range(1, head.max_rows + 1):
+            gen = torch.Generator(device="cuda").manual_seed(rows)
+            x = torch.randint(-3, 4, (rows, FUSED_HIDDEN), device="cuda", generator=gen).to(
+                torch.bfloat16
+            )
+            x[0] = 1.0  # rows 3, FUSED_SHARD - 1 and vocab - 1 tie at the maximum: id 3
+            expected = torch.argmax(lm_head(x).float(), dim=-1).to(torch.int32)
+            checks.require(expected[0].item() == 3, ("tie_expected", rows))
+            checks.require(worker._fused_draft_head_for(rows, draft_md) is head, ("head_for", rows))
+            if rank == rows % tp:
+                torch.cuda._sleep(5_000_000)  # a late rank: the others poll for its keys
+            # The fused head and the GEMM path take turns on the same exchange channel.
+            fused = worker._fused_draft_tokens(head, x)
+            checks.require(torch.equal(gemm_path(x), expected), ("gemm_path", rows))
+            checks.require(torch.equal(fused, expected), (rows, fused, expected))
+            gathered = MPI.COMM_WORLD.allgather(fused.cpu())
+            checks.require(
+                all(torch.equal(g, gathered[0]) for g in gathered), ("fused_allgather", rows)
+            )
+
+        # Strided rows, a caller's output buffer, and d2t after the global argmax.
+        x = torch.randn(16, FUSED_HIDDEN, device="cuda").to(torch.bfloat16)[::2]
+        expected = torch.argmax(lm_head(x).float(), dim=-1)
+        out = torch.empty(x.shape[0], dtype=torch.int32, device="cuda")
+        checks.require(worker._fused_draft_tokens(head, x, out=out) is out, "caller_out_buffer")
+        checks.require(torch.equal(out, expected.to(torch.int32)), "caller_out_values")
+        worker._d2t = torch.arange(vocab, device="cuda") % 7
         checks.require(
-            all(torch.equal(g, gathered[0]) for g in gathered), ("fused_allgather", rows)
+            torch.equal(
+                worker._fused_draft_tokens(head, x),
+                (expected + worker._d2t[expected]).to(torch.int32),
+            ),
+            "d2t_values",
         )
+        checks.require(torch.equal(worker._fused_draft_tokens(head, x), gemm_path(x)), "d2t_gemm")
+        worker._d2t = None
 
-    # Strided rows, a caller's output buffer, and d2t after the global argmax.
-    x = torch.randn(16, FUSED_HIDDEN, device="cuda").to(torch.bfloat16)[::2]
-    expected = torch.argmax(lm_head(x).float(), dim=-1)
-    out = torch.empty(x.shape[0], dtype=torch.int32, device="cuda")
-    checks.require(worker._fused_draft_tokens(head, x, out=out) is out, "caller_out_buffer")
-    checks.require(torch.equal(out, expected.to(torch.int32)), "caller_out_values")
-    worker._d2t = torch.arange(vocab, device="cuda") % 7
-    checks.require(
-        torch.equal(
-            worker._fused_draft_tokens(head, x), (expected + worker._d2t[expected]).to(torch.int32)
-        ),
-        "d2t_values",
-    )
-    checks.require(torch.equal(worker._fused_draft_tokens(head, x), gemm_path(x)), "d2t_gemm")
-    worker._d2t = None
+        # CUDA-graph replay of both paths on the shared channel.
+        x = torch.randn(4, FUSED_HIDDEN, device="cuda").to(torch.bfloat16)
+        expected = torch.argmax(lm_head(x).float(), dim=-1).to(torch.int32)
+        graph, outs = _capture(
+            lambda: (worker._fused_draft_tokens(head, x), gemm_path(x), head.sample(x)), x
+        )
+        for replay in range(3):
+            graph.replay()
+            torch.cuda.synchronize()
+            checks.require(all(torch.equal(o, expected) for o in outs), ("graph_replay", replay))
+        # A weight refit (in place, then the rebuild) keeps the head the graph holds: replays
+        # see the new weights.
+        lm_head.weight.data.neg_()
+        worker.build_fused_draft_head(SimpleNamespace(lm_head=lm_head))
+        checks.require(worker.fused_draft_head is head, "refit_keeps_head")
+        expected = torch.argmax(lm_head(x).float(), dim=-1).to(torch.int32)
+        for replay in range(2):
+            graph.replay()
+            torch.cuda.synchronize()
+            checks.require(all(torch.equal(o, expected) for o in outs), ("refit_replay", replay))
+        lm_head.weight.data.neg_()
 
-    # CUDA-graph replay of both paths on the shared channel.
-    x = torch.randn(4, FUSED_HIDDEN, device="cuda").to(torch.bfloat16)
-    expected = torch.argmax(lm_head(x).float(), dim=-1).to(torch.int32)
-    graph, outs = _capture(
-        lambda: (worker._fused_draft_tokens(head, x), gemm_path(x), head.sample(x)), x
-    )
-    for replay in range(3):
-        graph.replay()
-        torch.cuda.synchronize()
-        checks.require(all(torch.equal(o, expected) for o in outs), ("graph_replay", replay))
-    # A weight refit (in place, then the rebuild) keeps the head the graph holds: replays
-    # see the new weights.
-    lm_head.weight.data.neg_()
-    worker.build_fused_draft_head(SimpleNamespace(lm_head=lm_head))
-    checks.require(worker.fused_draft_head is head, "refit_keeps_head")
-    expected = torch.argmax(lm_head(x).float(), dim=-1).to(torch.int32)
-    for replay in range(2):
-        graph.replay()
-        torch.cuda.synchronize()
-        checks.require(all(torch.equal(o, expected) for o in outs), ("refit_replay", replay))
-    lm_head.weight.data.neg_()
-
-    # Fallbacks: more rows than a launch takes, advanced draft sampling, guided decoding.
-    checks.require(worker._fused_draft_head_for(head.max_rows + 1, draft_md) is None, "max_rows+1")
-    draft_md.wants_advanced_draft_sampling = True
-    checks.require(worker._fused_draft_head_for(1, draft_md) is None, "advanced_sampling")
-    draft_md.wants_advanced_draft_sampling = False
-    worker.guided_decoder = object()
-    checks.require(worker._fused_draft_head_for(1, draft_md) is None, "guided_decoder")
-    worker.guided_decoder = None
-    # Without the vocab-parallel argmax (kill switch), no fused head is built.
-    plain = _Worker()
-    plain.build_fused_draft_head(SimpleNamespace(lm_head=lm_head))
-    checks.require(plain.fused_draft_head is None, "kill_switch")
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.barrier()
-    key_exchange.close()
-    checks.raise_if_failed()
+        # Fallbacks: more rows than a launch takes, advanced draft sampling, guided decoding.
+        checks.require(
+            worker._fused_draft_head_for(head.max_rows + 1, draft_md) is None, "max_rows+1"
+        )
+        draft_md.wants_advanced_draft_sampling = True
+        checks.require(worker._fused_draft_head_for(1, draft_md) is None, "advanced_sampling")
+        draft_md.wants_advanced_draft_sampling = False
+        worker.guided_decoder = object()
+        checks.require(worker._fused_draft_head_for(1, draft_md) is None, "guided_decoder")
+        worker.guided_decoder = None
+        # Without the vocab-parallel argmax (kill switch), no fused head is built.
+        plain = _Worker()
+        plain.build_fused_draft_head(SimpleNamespace(lm_head=lm_head))
+        checks.require(plain.fused_draft_head is None, "kill_switch")
 
 
 @pytest.mark.timeout(300, method="thread")

@@ -21,7 +21,6 @@ import re
 import signal
 import subprocess
 import sys
-import threading
 import time
 import traceback
 import warnings
@@ -29,30 +28,6 @@ from collections.abc import Generator
 from typing import List, Optional
 
 import psutil
-
-_ACTIVE_PROCESSES_LOCK = threading.Lock()
-_ACTIVE_PROCESSES: dict[int, tuple[subprocess.Popen, bool]] = {}
-_BLOCK_NEW_PROCESSES = False
-
-
-def _register_active_process(p: subprocess.Popen, has_session: bool) -> bool:
-    with _ACTIVE_PROCESSES_LOCK:
-        if _BLOCK_NEW_PROCESSES:
-            return False
-        _ACTIVE_PROCESSES[p.pid] = (p, has_session)
-        return True
-
-
-def _unregister_active_process(p: subprocess.Popen) -> None:
-    with _ACTIVE_PROCESSES_LOCK:
-        _ACTIVE_PROCESSES.pop(p.pid, None)
-
-
-def _ensure_spawn_allowed() -> None:
-    with _ACTIVE_PROCESSES_LOCK:
-        if _BLOCK_NEW_PROCESSES:
-            raise RuntimeError("Process is terminating after timeout.")
-
 
 # Match env-var names / CLI flag names that carry credentials, used to redact
 # values from subprocess invocation logs (env dumps + `--flag=value` args).
@@ -190,10 +165,10 @@ if is_linux():
 
         return pids
 
-    def _collect_tree_pids(p: subprocess.Popen,
-                           has_session: bool,
-                           include_root: bool = False) -> set[int]:
-        target_pids: set[int] = set()
+    def cleanup_process_tree(p: subprocess.Popen,
+                             has_session=False,
+                             verbose_message=False):
+        target_pids = set()
         if has_session:
             # Session ID is the pid of the leader process
             target_pids.update(list_process_sid(p.pid))
@@ -206,62 +181,10 @@ if is_linux():
         except psutil.Error:
             pass
 
-        if include_root and p.poll() is None:
-            target_pids.add(p.pid)
-        return target_pids
-
-    def _terminate_process_tree_fast(p: subprocess.Popen, has_session: bool,
-                                     grace_period: float) -> None:
-        target_pids = _collect_tree_pids(p, has_session, include_root=True)
-        for pid in sorted(target_pids):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-
-        alive_pids: set[int] = set()
-        if target_pids and grace_period > 0:
-            procs = []
-            for pid in sorted(target_pids):
-                try:
-                    procs.append(psutil.Process(pid))
-                except psutil.Error:
-                    pass
-            if procs:
-                _, alive = psutil.wait_procs(procs, timeout=grace_period)
-                alive_pids = {proc.pid for proc in alive}
-        else:
-            alive_pids = set(target_pids)
-
-        remaining = _collect_tree_pids(p, has_session, include_root=True)
-        remaining.update(alive_pids)
-        for pid in sorted(remaining):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        p.kill()
-        try:
-            p.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
-
-    def cleanup_process_tree(p: subprocess.Popen,
-                             has_session=False,
-                             verbose_message=False,
-                             *,
-                             sigterm_first: bool = False,
-                             grace_period: float = 5.0):
-        if sigterm_first:
-            _terminate_process_tree_fast(p, has_session, grace_period)
-            return
-
-        target_pids = _collect_tree_pids(p, has_session)
-
         persist_pids = []
         if target_pids:
             # Grace period
-            time.sleep(grace_period)
+            time.sleep(5)
 
             lines = []
             torch_inductors = []
@@ -411,68 +334,16 @@ def _timeout_with_output(p: subprocess.Popen, exc: subprocess.TimeoutExpired):
                                     stderr=stderr)
 
 
-def _cleanup_single_process(p: subprocess.Popen, has_session: bool,
-                            grace_period: float) -> None:
-    cleanup = globals().get("cleanup_process_tree")
-    try:
-        if cleanup is None:
-            if has_session and hasattr(os, "killpg"):
-                try:
-                    os.killpg(p.pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
-                try:
-                    p.wait(timeout=grace_period)
-                except subprocess.TimeoutExpired:
-                    pass
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
-            p.kill()
-        elif is_linux():
-            cleanup(p,
-                    has_session,
-                    sigterm_first=True,
-                    grace_period=grace_period)
-        else:
-            cleanup(p, has_session)
-    except Exception:
-        try:
-            p.kill()
-        except Exception:
-            pass
-
-
-def cleanup_active_process_trees(grace_period: float = 2.0,
-                                 *,
-                                 block_new: bool = False) -> None:
-    """Terminate all active subprocess trees tracked by ``popen`` and ``check_output``."""
-    global _BLOCK_NEW_PROCESSES
-    with _ACTIVE_PROCESSES_LOCK:
-        if block_new:
-            _BLOCK_NEW_PROCESSES = True
-        active = list(_ACTIVE_PROCESSES.values())
-        _ACTIVE_PROCESSES.clear()
-
-    for p, has_session in active:
-        _cleanup_single_process(p, has_session, grace_period)
-
-
 @contextlib.contextmanager
 def popen(*popenargs,
           start_new_session=True,
           suppress_output_info=False,
           **kwargs) -> Generator[subprocess.Popen]:
-    _ensure_spawn_allowed()
     if not suppress_output_info:
         print(f"Start subprocess with popen({redact_popenargs(popenargs)}, "
               f"{redact_kwargs(kwargs)})")
 
     with Popen(*popenargs, start_new_session=start_new_session, **kwargs) as p:
-        if not _register_active_process(p, start_new_session):
-            _cleanup_single_process(p, start_new_session, grace_period=0.5)
-            raise RuntimeError("Process is terminating after timeout.")
         try:
             yield p
             if start_new_session:
@@ -490,8 +361,6 @@ def popen(*popenargs,
                 print("Process timed out.")
                 raise _timeout_with_output(p, e) from e
             raise
-        finally:
-            _unregister_active_process(p)
 
 
 def call(*popenargs,
@@ -537,32 +406,23 @@ def check_call(*popenargs, **kwargs):
 
 
 def check_output(*popenargs, timeout=None, start_new_session=True, **kwargs):
-    _ensure_spawn_allowed()
     print(f"Start subprocess with check_output({redact_popenargs(popenargs)}, "
           f"{redact_kwargs(kwargs)})")
     with Popen(*popenargs,
                stdout=subprocess.PIPE,
                start_new_session=start_new_session,
                **kwargs) as process:
-        if not _register_active_process(process, start_new_session):
-            _cleanup_single_process(process,
-                                    start_new_session,
-                                    grace_period=0.5)
-            raise RuntimeError("Process is terminating after timeout.")
         try:
-            try:
-                stdout, stderr = process.communicate(None, timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                cleanup_process_tree(process, start_new_session)
-                raise _timeout_with_output(process, exc) from None
-            except:
-                cleanup_process_tree(process, start_new_session)
-                raise
-            retcode = process.poll()
-            if start_new_session:
-                cleanup_process_tree(process, True, True)
-        finally:
-            _unregister_active_process(process)
+            stdout, stderr = process.communicate(None, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            cleanup_process_tree(process, start_new_session)
+            raise _timeout_with_output(process, exc) from None
+        except:
+            cleanup_process_tree(process, start_new_session)
+            raise
+        retcode = process.poll()
+        if start_new_session:
+            cleanup_process_tree(process, True, True)
         if retcode:
             raise CalledProcessErrorWithOutput(retcode,
                                                process.args,

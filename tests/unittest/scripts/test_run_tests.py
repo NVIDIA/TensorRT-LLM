@@ -25,6 +25,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -807,7 +808,8 @@ class RunPytestTest(unittest.TestCase):
 
                 def _track_popen(*args, **kwargs):
                     proc = real_popen(*args, **kwargs)
-                    spawned.append(proc)
+                    if kwargs.get("shell"):
+                        spawned.append(proc)
                     return proc
 
                 class _TimerStartSigterm(threading.Timer):
@@ -868,20 +870,34 @@ class RunPytestTest(unittest.TestCase):
             with self.subTest(hold_stdout=hold_stdout):
                 output_dir = _tmp_dir(self)
                 orphan_pid_file = output_dir / "orphan.pid"
+                orphan_ready_file = output_dir / "orphan.ready"
                 stdio_args = (
                     ""
                     if hold_stdout
                     else "    stdout=subprocess.DEVNULL,\n    stderr=subprocess.DEVNULL,\n"
                 )
+                child_script = (
+                    "import pathlib, signal, sys, time\n"
+                    "def _on_term(_sig, _frame):\n"
+                    "    sys.stdout.write('ORPHAN_CLEANUP_BYE\\n')\n"
+                    "    sys.stdout.flush()\n"
+                    "    sys.exit(0)\n"
+                    "signal.signal(signal.SIGTERM, _on_term)\n"
+                    f"pathlib.Path({str(orphan_ready_file)!r}).write_text('ready')\n"
+                    "time.sleep(60)\n"
+                )
                 script = (
-                    "import os, pathlib, subprocess, sys\n"
+                    "import os, pathlib, subprocess, sys, time\n"
                     "child = subprocess.Popen(\n"
-                    "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+                    f"    [sys.executable, '-c', {child_script!r}],\n"
                     "    start_new_session=True,\n"
                     "    stdin=subprocess.DEVNULL,\n"
                     f"{stdio_args}"
                     ")\n"
                     f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(child.pid))\n"
+                    "deadline = time.monotonic() + 5.0\n"
+                    f"while not pathlib.Path({str(orphan_ready_file)!r}).exists() and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.01)\n"
                     "print('ORPHAN_READY', flush=True)\n"
                     "os._exit(1)\n"
                 )
@@ -900,9 +916,19 @@ class RunPytestTest(unittest.TestCase):
                     self.assertTrue(orphan_pid_file.is_file())
                     orphan_pid = int(orphan_pid_file.read_text().strip())
                     self._assert_pid_not_live(orphan_pid)
-                    self.assertIn("ORPHAN_READY", captured.getvalue())
-                    self.assertIn("[ORPHAN-CLEANUP]", captured.getvalue())
+                    out = captured.getvalue()
+                    self.assertIn("ORPHAN_READY", out)
+                    self.assertIn("[ORPHAN-CLEANUP]", out)
+                    self.assertIn(str(orphan_pid), out)
+                    self.assertIn("sending SIGTERM", out)
+                    if hold_stdout:
+                        self.assertIn("ORPHAN_CLEANUP_BYE", out)
                 finally:
+                    if orphan_pid is None and orphan_pid_file.is_file():
+                        try:
+                            orphan_pid = int(orphan_pid_file.read_text().strip())
+                        except ValueError:
+                            orphan_pid = None
                     if orphan_pid is not None:
                         try:
                             os.kill(orphan_pid, signal.SIGKILL)
@@ -913,6 +939,9 @@ class RunPytestTest(unittest.TestCase):
         self._require_tagged_process_scan()
         output_dir = _tmp_dir(self)
         orphan_pid_file = output_dir / "orphan.pid"
+        orphan_ready_file = output_dir / "orphan.ready"
+        orphan_sigterm_file = output_dir / "orphan.sigterm"
+        leader_sigterm_file = output_dir / "leader.sigterm"
         interrupted = False
 
         class _InterruptOnReady(io.StringIO):
@@ -924,18 +953,40 @@ class RunPytestTest(unittest.TestCase):
                     raise KeyboardInterrupt()
                 return n
 
+        child_script = (
+            "import pathlib, signal, sys, time\n"
+            "def _on_term(_sig, _frame):\n"
+            f"    pathlib.Path({str(orphan_sigterm_file)!r}).write_text('SIGTERM')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, _on_term)\n"
+            f"pathlib.Path({str(orphan_ready_file)!r}).write_text('ready')\n"
+            "time.sleep(60)\n"
+        )
         script = (
-            "import os, pathlib, subprocess, sys, time\n"
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "def _on_leader_term(_sig, _frame):\n"
+            f"    with open({str(leader_sigterm_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write('SIGTERM\\n')\n"
+            "        fh.flush()\n"
+            "signal.signal(signal.SIGTERM, _on_leader_term)\n"
             "child = subprocess.Popen(\n"
-            "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            f"    [sys.executable, '-c', {child_script!r}],\n"
             "    start_new_session=True,\n"
             "    stdin=subprocess.DEVNULL,\n"
             "    stdout=subprocess.DEVNULL,\n"
             "    stderr=subprocess.DEVNULL,\n"
             ")\n"
             f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(child.pid))\n"
+            "deadline = time.monotonic() + 5.0\n"
+            f"while not pathlib.Path({str(orphan_ready_file)!r}).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
             "print('ORPHAN_READY', flush=True)\n"
-            "time.sleep(60)\n"
+            "end = time.monotonic() + 60.0\n"
+            "while time.monotonic() < end:\n"
+            f"    if pathlib.Path({str(leader_sigterm_file)!r}).exists():\n"
+            "        time.sleep(0.3)\n"
+            "        os._exit(0)\n"
+            "    time.sleep(0.02)\n"
         )
         cmd = f"{sys.executable} -c {shlex.quote(script)}"
         orphan_pid = None
@@ -947,12 +998,109 @@ class RunPytestTest(unittest.TestCase):
             self.assertTrue(orphan_pid_file.is_file())
             orphan_pid = int(orphan_pid_file.read_text().strip())
             self._assert_pid_not_live(orphan_pid)
+            self.assertTrue(orphan_sigterm_file.is_file())
+            self.assertEqual(orphan_sigterm_file.read_text(), "SIGTERM")
+            self.assertTrue(leader_sigterm_file.is_file())
+            self.assertEqual(leader_sigterm_file.read_text().splitlines(), ["SIGTERM"])
         finally:
+            if orphan_pid is None and orphan_pid_file.is_file():
+                try:
+                    orphan_pid = int(orphan_pid_file.read_text().strip())
+                except ValueError:
+                    orphan_pid = None
             if orphan_pid is not None:
                 try:
                     os.kill(orphan_pid, signal.SIGKILL)
                 except OSError:
                     pass
+
+    def test_collect_proc_candidates_filters_by_min_starttime_and_uid(self) -> None:
+        uid = os.getuid()
+        self_pid = os.getpid()
+
+        class _FakeEntry:
+            def __init__(self, st_uid: int) -> None:
+                self._st_uid = st_uid
+
+            def stat(self):
+                return SimpleNamespace(st_uid=self._st_uid)
+
+        entries = [
+            (self_pid, _FakeEntry(uid), self_pid, 500),
+            (1001, _FakeEntry(uid), 1001, 499),
+            (1002, _FakeEntry(uid + 1), 1002, 500),
+            (1003, _FakeEntry(uid), 1003, 500),
+            (1004, _FakeEntry(uid), 1004, 650),
+        ]
+        with mock.patch.object(execution, "_iter_live_proc_entries", return_value=iter(entries)):
+            self.assertEqual(execution._collect_proc_candidates(min_starttime=500), [1003, 1004])
+
+    def test_scan_proc_candidates_with_helper_bounds_stalled_scan(self) -> None:
+        stalled_script = (
+            "import sys, time\nsys.stdout.write('4242\\n')\nsys.stdout.flush()\ntime.sleep(30)\n"
+        )
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen] = []
+
+        def _fake_helper_popen(*args, **kwargs):
+            proc = real_popen(
+                [sys.executable, "-S", "-c", stalled_script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            spawned.append(proc)
+            return proc
+
+        captured = io.StringIO()
+        t0 = time.monotonic()
+        with (
+            mock.patch.object(execution, "_TAGGED_SCAN_TIMEOUT_SECS", 0.25),
+            mock.patch.object(execution.subprocess, "Popen", side_effect=_fake_helper_popen),
+            mock.patch.object(execution.sys, "stdout", captured),
+        ):
+            matched = execution._scan_proc_candidates_with_helper([4242, 4243], b"K=V")
+        elapsed = time.monotonic() - t0
+        self.assertEqual(matched, [4242])
+        self.assertLess(elapsed, 3.0)
+        self.assertIn("Tagged process scan timed out", captured.getvalue())
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
+
+    def test_kill_process_tree_signals_group_first_and_skips_in_group_duplicate_sigterm(
+        self,
+    ) -> None:
+        events: list[tuple[str, object]] = []
+        fake_proc = mock.Mock()
+        fake_proc.pid = 5000
+        fake_proc.wait.return_value = 0
+
+        def _fake_killpg(pgid: int, sig: int) -> None:
+            events.append(("killpg", (pgid, sig)))
+
+        def _fake_find_tagged(run_tag, min_starttime=None):
+            events.append(("find_tagged", (run_tag, min_starttime)))
+            return [5000, 5001, 6000] if len(events) == 2 else []
+
+        def _fake_getpgid(pid: int) -> int:
+            return 5000 if pid in (5000, 5001) else 6000
+
+        def _fake_signal_pids(pids, sig: int) -> None:
+            events.append(("signal_pids", (list(pids), sig)))
+
+        with (
+            mock.patch.object(execution.os, "killpg", side_effect=_fake_killpg),
+            mock.patch.object(execution.os, "getpgid", side_effect=_fake_getpgid),
+            mock.patch.object(execution, "_find_tagged_pids", side_effect=_fake_find_tagged),
+            mock.patch.object(execution, "_record_proc_starttimes", return_value={}),
+            mock.patch.object(execution, "_signal_pids", side_effect=_fake_signal_pids),
+            mock.patch.object(execution, "_process_group_has_live_members", return_value=False),
+        ):
+            execution._kill_process_tree(fake_proc, run_tag="tag-1", min_starttime=12345)
+
+        self.assertEqual(events[0], ("killpg", (5000, signal.SIGTERM)))
+        self.assertEqual(events[1], ("find_tagged", ("tag-1", 12345)))
+        self.assertEqual(events[2], ("signal_pids", ([6000], signal.SIGTERM)))
 
 
 class AppendTargetFilesTest(unittest.TestCase):

@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import math
 from types import SimpleNamespace
-from typing import Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 import pytest
 import torch
@@ -716,9 +717,36 @@ class CollectiveChecks:
                 fn()
             return True
         except (AssertionError, pytest.fail.Exception) as exc:
-            self._failures.append(f"rank {self._rank}: {detail or exc}")
+            msg = f"{detail}: {exc}" if detail else str(exc)
+            self._failures.append(f"rank {self._rank}: {msg}")
             return False
 
     def raise_if_failed(self) -> None:
         if self._failures:
             raise AssertionError("; ".join(self._failures))
+
+
+@contextlib.contextmanager
+def collective_checks(
+    rank: int,
+    *,
+    barrier: Optional[Callable[[], object]] = None,
+    close: Optional[Callable[[], object]] = None,
+    sync_cuda: bool = True,
+) -> Iterator[CollectiveChecks]:
+    """Yield a ``CollectiveChecks`` and run collective cleanup before raising.
+
+    On a normal exit from the ``with`` block, synchronize CUDA when requested,
+    run ``barrier`` and ``close``, then raise any recorded check failures. An
+    unexpected exception raised inside the ``with`` block propagates without
+    entering ``barrier``.
+    """
+    checks = CollectiveChecks(rank)
+    yield checks
+    if sync_cuda:
+        torch.cuda.synchronize()
+    if barrier is not None:
+        barrier()
+    if close is not None:
+        close()
+    checks.raise_if_failed()

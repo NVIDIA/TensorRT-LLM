@@ -20,7 +20,7 @@ import traceback
 import cloudpickle
 import pytest
 import torch
-from _torch.helpers import CollectiveChecks
+from _torch.helpers import collective_checks
 from mpi4py import MPI
 
 import tensorrt_llm
@@ -165,52 +165,53 @@ def _kv_replica(tp):
     max_bytes, max_merge_rows = _kv_replica_exchange_sizes(128, 7, HQ, D)
     ex = TPGroupExchange.create(mapping, tp, max_bytes, max_merge_rows)
     assert ex is not None, "no peer memory for the exchange"
-    checks = CollectiveChecks(rank)
-    # The segmented partials (kv_replica_decode) run the layer's native trtllm-gen generation, so they are
-    # covered through an attention layer, not here.
-    plans = set()
-    for lens, q_len in (
-        ([5000, 70, 1300], 7),
-        ([9000, 64, 130, 4100, 70, 12000], 1),
-        # The push channel with the wide (33-64 requests) and two-slot (above 64) plans.
-        ([64 + (i * 97) % 1200 for i in range(40)], 7),
-        ([7 + (i * 131) % 900 for i in range(100)], 7),
-    ):
-        if kv_replica_fused_supported(q_len, tp, HQ, len(lens), sms):
-            plans.add(_plan(len(lens), sms))
-        kv, tables, seq, q, gate = _inputs(lens, q_len, tp, rank)
-        ref = _reference(kv, tables, lens, q, gate, q_len)
-        for enable_pdl in (False, True):
-            args = (q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl)
-            outs = _decode_all(ex, *args)
-            if "fused_fp8" in outs:
-                # The merge writing o_proj's E4M3 input: the bytes of the BF16 result's static quant.
-                # static_quantize_e4m3_per_tensor: FP32(BF16) x (1 / s), round to nearest.
-                out_scale = torch.tensor([_OUT_SCALE], dtype=torch.float32, device="cuda")
-                expected_fp8 = (outs["fused"].float() * (1.0 / out_scale)).to(torch.float8_e4m3fn)
-                checks.require(
-                    torch.equal(
-                        outs.pop("fused_fp8").view(torch.uint8), expected_fp8.view(torch.uint8)
-                    ),
-                    ("fused_fp8", lens, q_len, enable_pdl),
-                )
-            if "fused_fresh" in outs:
-                checks.require(
-                    torch.equal(
-                        outs.pop("fused_fresh").view(torch.uint8), outs["fused"].view(torch.uint8)
-                    ),
-                    ("fused_fresh", lens, q_len, enable_pdl),
-                )
-            for name, out in outs.items():
-                # FP8 P / partials: a few percent of the row max per element
-                err = (out.float() - ref.float()).abs().amax(dim=-1)
-                scale = ref.float().abs().amax(dim=-1).clamp_min(1e-3)
-                checks.require((err / scale).amax().item() < 0.08, (name, lens, q_len, enable_pdl))
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.barrier()
-    ex.close()
-    checks.require({"lane", "wide", "two"} <= plans, plans)
-    checks.raise_if_failed()
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
+        # The segmented partials (kv_replica_decode) run the layer's native trtllm-gen generation, so they are
+        # covered through an attention layer, not here.
+        plans = set()
+        for lens, q_len in (
+            ([5000, 70, 1300], 7),
+            ([9000, 64, 130, 4100, 70, 12000], 1),
+            # The push channel with the wide (33-64 requests) and two-slot (above 64) plans.
+            ([64 + (i * 97) % 1200 for i in range(40)], 7),
+            ([7 + (i * 131) % 900 for i in range(100)], 7),
+        ):
+            if kv_replica_fused_supported(q_len, tp, HQ, len(lens), sms):
+                plans.add(_plan(len(lens), sms))
+            kv, tables, seq, q, gate = _inputs(lens, q_len, tp, rank)
+            ref = _reference(kv, tables, lens, q, gate, q_len)
+            for enable_pdl in (False, True):
+                args = (q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl)
+                outs = _decode_all(ex, *args)
+                if "fused_fp8" in outs:
+                    # The merge writing o_proj's E4M3 input: the bytes of the BF16 result's static quant.
+                    # static_quantize_e4m3_per_tensor: FP32(BF16) x (1 / s), round to nearest.
+                    out_scale = torch.tensor([_OUT_SCALE], dtype=torch.float32, device="cuda")
+                    expected_fp8 = (outs["fused"].float() * (1.0 / out_scale)).to(
+                        torch.float8_e4m3fn
+                    )
+                    checks.require(
+                        torch.equal(
+                            outs.pop("fused_fp8").view(torch.uint8), expected_fp8.view(torch.uint8)
+                        ),
+                        ("fused_fp8", lens, q_len, enable_pdl),
+                    )
+                if "fused_fresh" in outs:
+                    checks.require(
+                        torch.equal(
+                            outs.pop("fused_fresh").view(torch.uint8),
+                            outs["fused"].view(torch.uint8),
+                        ),
+                        ("fused_fresh", lens, q_len, enable_pdl),
+                    )
+                for name, out in outs.items():
+                    # FP8 P / partials: a few percent of the row max per element
+                    err = (out.float() - ref.float()).abs().amax(dim=-1)
+                    scale = ref.float().abs().amax(dim=-1).clamp_min(1e-3)
+                    checks.require(
+                        (err / scale).amax().item() < 0.08, (name, lens, q_len, enable_pdl)
+                    )
+        checks.require({"lane", "wide", "two"} <= plans, plans)
 
 
 def _worker(tp):

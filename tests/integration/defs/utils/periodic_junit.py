@@ -26,9 +26,7 @@ import json
 import math
 import os
 import platform
-import select
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -38,7 +36,7 @@ import xml.etree.ElementTree as ET
 from argparse import Namespace
 from contextlib import nullcontext
 from datetime import datetime
-from typing import TYPE_CHECKING, BinaryIO, Optional, TextIO
+from typing import TYPE_CHECKING, BinaryIO, Callable, Optional, TextIO
 
 import pytest
 from pytest import Item
@@ -58,7 +56,7 @@ except ImportError:
 _TIMEOUT_EVIDENCE_MARKER = "TRTLLM_PYTEST_TIMEOUT "
 _TIMEOUT_ATTEMPT_MARKER = "TRTLLM_PYTEST_ATTEMPT "
 _TIMEOUT_EVIDENCE_PLUGIN_NAME = "trtllm_pytest_timeout_evidence"
-_GIL_WATCHDOG_MAX_GRACE_S = 5.0
+_GIL_WATCHDOG_MAX_GRACE_S = 60.0
 _TIMEOUT_CLEANUP_WATCHDOG_S = 15.0
 
 _SIGEV_SIGNAL = 0
@@ -111,7 +109,8 @@ def _make_itimerspec(delay: float) -> _ITimerSpec:
     return _ITimerSpec(it_value=_TimeSpec(tv_sec=sec, tv_nsec=nsec))
 
 
-def _load_posix_timer_api():
+def _load_posix_timer_api() -> Optional[tuple[Callable[..., int], Callable[
+    ..., int], Callable[..., int]]]:
     """Return (timer_create, timer_settime, timer_delete) on 64-bit Linux, else None."""
     if (not sys.platform.startswith("linux")
             or ctypes.sizeof(ctypes.c_void_p) != 8
@@ -147,66 +146,6 @@ def _load_posix_timer_api():
 
 _POSIX_TIMER_API = _load_posix_timer_api()
 
-_WATCHDOG_CHILD_SCRIPT = (
-    "import os, select, signal, sys, time\n"
-    "ppid = int(sys.argv[1])\n"
-    "sig = int(sys.argv[2])\n"
-    "deadline = None\n"
-    "buf = b''\n"
-    "def handle_cmds():\n"
-    "    global buf, deadline\n"
-    "    data = os.read(0, 4096)\n"
-    "    if not data:\n"
-    "        return False\n"
-    "    buf += data\n"
-    "    while b'\\n' in buf:\n"
-    "        line, buf = buf.split(b'\\n', 1)\n"
-    "        parts = line.split()\n"
-    "        if not parts:\n"
-    "            continue\n"
-    "        if parts[0] == b'A' and len(parts) == 2:\n"
-    "            deadline = time.monotonic() + float(parts[1])\n"
-    "        elif parts[0] == b'C':\n"
-    "            deadline = None\n"
-    "            ack = b'K ' + parts[1] + b'\\n' if len(parts) == 2 else b'K\\n'\n"
-    "            try:\n"
-    "                os.write(1, ack)\n"
-    "            except OSError:\n"
-    "                return False\n"
-    "    return True\n"
-    "while True:\n"
-    "    if os.getppid() != ppid:\n"
-    "        break\n"
-    "    wait_s = 1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic()))\n"
-    "    r, _, _ = select.select([0], [], [], wait_s)\n"
-    "    if r:\n"
-    "        if not handle_cmds():\n"
-    "            break\n"
-    "        continue\n"
-    "    if deadline is not None and time.monotonic() >= deadline:\n"
-    "        if select.select([0], [], [], 0)[0]:\n"
-    "            if not handle_cmds():\n"
-    "                break\n"
-    "            continue\n"
-    "        if os.getppid() != ppid:\n"
-    "            break\n"
-    "        try:\n"
-    "            os.kill(ppid, sig)\n"
-    "        except OSError:\n"
-    "            break\n"
-    "        end = time.monotonic() + 1.0\n"
-    "        while time.monotonic() < end:\n"
-    "            if os.getppid() != ppid:\n"
-    "                break\n"
-    "            time.sleep(0.02)\n"
-    "        else:\n"
-    "            if os.getppid() == ppid:\n"
-    "                try:\n"
-    "                    os.kill(ppid, signal.SIGKILL)\n"
-    "                except OSError:\n"
-    "                    pass\n"
-    "        break\n")
-
 
 def _sigusr2_is_usable() -> bool:
     if (not hasattr(signal, "SIGUSR2")
@@ -222,7 +161,8 @@ def _sigusr2_is_usable() -> bool:
 
 
 def _delete_posix_timer(
-        timer_ref: list[Optional[tuple[object, ctypes.c_void_p]]]) -> None:
+    timer_ref: list[Optional[tuple[Callable[..., int], ctypes.c_void_p]]],
+) -> None:
     entry = timer_ref[0]
     timer_ref[0] = None
     if entry is None:
@@ -230,86 +170,54 @@ def _delete_posix_timer(
     delete_fn, timer_id = entry
     try:
         delete_fn(timer_id)
-    except (OSError, TypeError, ValueError):
+    except (ctypes.ArgumentError, OSError, TypeError, ValueError):
         pass
 
 
-def _shutdown_watchdog_proc(proc_ref: list[Optional[subprocess.Popen]],
-                            *,
-                            force_kill: bool = False) -> None:
-    proc = proc_ref[0]
-    proc_ref[0] = None
-    if proc is None:
-        return
-    if force_kill:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    for stream in (proc.stdin, proc.stdout):
-        if stream is not None:
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
-    try:
-        proc.wait(timeout=1.0 if force_kill else 2.0)
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=1.0)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    except OSError:
-        pass
+class _NativeWatchdog:
+    """Run a native fatal watchdog for GIL-held hangs.
 
+    Select backends in order:
+    1. A 64-bit Linux kernel POSIX timer (``CLOCK_MONOTONIC`` -> ``SIGUSR2``)
+       with C-level ``faulthandler.register`` when ``SIGUSR2`` is free.
+    2. ``faulthandler.dump_traceback_later(..., exit=True)`` as fallback.
+    """
 
-def _cleanup_watchdog_resources(
-    timer_ref: list[Optional[tuple[object, ctypes.c_void_p]]],
-    proc_ref: list[Optional[subprocess.Popen]],
-) -> None:
-    _delete_posix_timer(timer_ref)
-    _shutdown_watchdog_proc(proc_ref)
-
-
-class _ProcessWatchdog:
-    """Fatal GIL-independent watchdog isolated from faulthandler's global timer."""
-
-    def __init__(self, *, use_posix_timer: bool = True) -> None:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._use_posix_timer = use_posix_timer
-        self._timer_ref: list[Optional[tuple[object, ctypes.c_void_p]]] = [None]
-        self._proc_ref: list[Optional[subprocess.Popen]] = [None]
+        self._timer_ref: list[Optional[tuple[Callable[..., int],
+                                             ctypes.c_void_p]]] = [None]
         self._mode: Optional[str] = None
         self._sig_registered = False
-        self._cancel_seq = 0
+        self._logged_fallback = False
+        self._last_posix_error = ""
         self._fallback_target: object = 2
-        self._finalizer = weakref.finalize(self, _cleanup_watchdog_resources,
-                                           self._timer_ref, self._proc_ref)
-        _ACTIVE_WATCHDOGS.add(self)
+        self._finalizer = weakref.finalize(self, _delete_posix_timer,
+                                           self._timer_ref)
+        _active_watchdogs.add(self)
+
+    def _log_fallback_once(self, reason: str) -> None:
+        if self._logged_fallback:
+            return
+        self._logged_fallback = True
+        try:
+            sys.stderr.write(
+                f"[periodic-junit] Native watchdog using faulthandler fallback ({reason}).\n"
+            )
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
 
     def _reset_after_fork(self) -> None:
         self._timer_ref[0] = None
-        proc = self._proc_ref[0]
-        self._proc_ref[0] = None
         self._mode = None
-        self._cancel_seq = 0
         self._lock = threading.Lock()
         self._unregister_signal()
-        if proc is not None:
-            for stream in (proc.stdin, proc.stdout):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except (OSError, ValueError):
-                        pass
 
     def _arm_posix_timer_locked(self, delay: float) -> bool:
-        api = _POSIX_TIMER_API if self._use_posix_timer else None
+        api = _POSIX_TIMER_API
         if api is None:
+            self._last_posix_error = "POSIX timer API unavailable"
             return False
         create_fn, settime_fn, delete_fn = api
         entry = self._timer_ref[0]
@@ -320,29 +228,42 @@ class _ProcessWatchdog:
             )
             timer_id = ctypes.c_void_p()
             try:
-                if create_fn(time.CLOCK_MONOTONIC, ctypes.byref(sev),
-                             ctypes.byref(timer_id)) != 0:
-                    return False
-            except (OSError, TypeError, ValueError):
+                ctypes.set_errno(0)
+                rc = create_fn(time.CLOCK_MONOTONIC, ctypes.byref(sev),
+                               ctypes.byref(timer_id))
+            except (ctypes.ArgumentError, OSError, TypeError,
+                    ValueError) as exc:
+                self._last_posix_error = f"timer_create error: {exc}"
+                return False
+            if rc != 0:
+                err = ctypes.get_errno()
+                self._last_posix_error = f"timer_create failed (rc={rc}, errno={err})"
                 return False
             entry = (delete_fn, timer_id)
             self._timer_ref[0] = entry
         _, timer_id = entry
         try:
             spec = _make_itimerspec(delay)
-            if settime_fn(timer_id, 0, ctypes.byref(spec), None) != 0:
-                _delete_posix_timer(self._timer_ref)
-                return False
-            return True
-        except (OSError, OverflowError, TypeError, ValueError):
+            ctypes.set_errno(0)
+            rc = settime_fn(timer_id, 0, ctypes.byref(spec), None)
+        except (ctypes.ArgumentError, OSError, OverflowError, TypeError,
+                ValueError) as exc:
             _delete_posix_timer(self._timer_ref)
+            self._last_posix_error = f"timer_settime error: {exc}"
             return False
+        if rc != 0:
+            err = ctypes.get_errno()
+            _delete_posix_timer(self._timer_ref)
+            self._last_posix_error = f"timer_settime failed (rc={rc}, errno={err})"
+            return False
+        self._last_posix_error = ""
+        return True
 
     def _disarm_posix_timer_locked(self) -> None:
         entry = self._timer_ref[0]
         if entry is None:
             return
-        api = _POSIX_TIMER_API if self._use_posix_timer else None
+        api = _POSIX_TIMER_API
         if api is None:
             _delete_posix_timer(self._timer_ref)
             return
@@ -352,102 +273,14 @@ class _ProcessWatchdog:
         try:
             if settime_fn(timer_id, 0, ctypes.byref(zero), None) != 0:
                 _delete_posix_timer(self._timer_ref)
-        except (OSError, TypeError, ValueError):
+        except (ctypes.ArgumentError, OSError, TypeError, ValueError):
             _delete_posix_timer(self._timer_ref)
-
-    def _ensure_process_locked(self) -> Optional[subprocess.Popen]:
-        proc = self._proc_ref[0]
-        if (proc is not None and proc.poll() is None and proc.stdin is not None
-                and proc.stdout is not None):
-            return proc
-        if proc is not None:
-            _shutdown_watchdog_proc(self._proc_ref)
-        try:
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-S",
-                    "-c",
-                    _WATCHDOG_CHILD_SCRIPT,
-                    str(os.getpid()),
-                    str(int(signal.SIGUSR2)),
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-                close_fds=True,
-            )
-        except OSError:
-            return None
-        self._proc_ref[0] = proc
-        return proc
-
-    def _write_command_locked(self, command: bytes) -> bool:
-        proc = self._ensure_process_locked()
-        if proc is None or proc.stdin is None:
-            return False
-        try:
-            os.write(proc.stdin.fileno(), command)
-            return True
-        except (OSError, ValueError):
-            _shutdown_watchdog_proc(self._proc_ref, force_kill=True)
-            return False
-
-    def _wait_for_cancel_ack_locked(self,
-                                    proc: subprocess.Popen,
-                                    expected: bytes,
-                                    timeout: float = 2.0) -> bool:
-        if proc.stdout is None:
-            return False
-        fd = proc.stdout.fileno()
-        deadline = time.monotonic() + timeout
-        buf = b""
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            try:
-                ready, _, _ = select.select([fd], [], [], remaining)
-            except (OSError, ValueError):
-                return False
-            if not ready:
-                return False
-            try:
-                chunk = os.read(fd, 64)
-            except OSError:
-                return False
-            if not chunk:
-                return False
-            buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                if line + b"\n" == expected:
-                    return True
-
-    def _cancel_process_locked(self) -> None:
-        proc = self._proc_ref[0]
-        if proc is None or proc.poll() is not None or proc.stdin is None:
-            _shutdown_watchdog_proc(self._proc_ref)
-            return
-        self._cancel_seq += 1
-        seq = self._cancel_seq
-        expected = f"K {seq}\n".encode("ascii")
-        try:
-            os.write(proc.stdin.fileno(), f"C {seq}\n".encode("ascii"))
-            acked = self._wait_for_cancel_ack_locked(proc, expected)
-        except (OSError, ValueError):
-            acked = False
-        if not acked:
-            _shutdown_watchdog_proc(self._proc_ref, force_kill=True)
 
     def _disarm_active_locked(self) -> None:
         mode = self._mode
         self._mode = None
         if mode == "posix_timer":
             self._disarm_posix_timer_locked()
-        elif mode == "process":
-            self._cancel_process_locked()
         elif mode == "faulthandler":
             try:
                 faulthandler.cancel_dump_traceback_later()
@@ -486,6 +319,7 @@ class _ProcessWatchdog:
         with self._lock:
             self._fallback_target = dump_target
             prev_mode = self._mode
+            fallback_reason = ""
             if _sigusr2_is_usable():
                 can_register = True
                 try:
@@ -494,24 +328,22 @@ class _ProcessWatchdog:
                                           all_threads=True,
                                           chain=True)
                     self._sig_registered = True
-                except (OSError, RuntimeError, ValueError):
+                except (OSError, RuntimeError, ValueError) as exc:
                     can_register = False
+                    fallback_reason = f"faulthandler.register(SIGUSR2) failed: {exc}"
                 if can_register:
                     if prev_mode == "faulthandler":
                         self._disarm_active_locked()
                     if self._arm_posix_timer_locked(delay):
-                        if prev_mode == "process":
-                            self._cancel_process_locked()
                         self._mode = "posix_timer"
                         return True
-                    if self._write_command_locked(
-                            f"A {delay:.6f}\n".encode("ascii")):
-                        if prev_mode == "posix_timer":
-                            self._disarm_posix_timer_locked()
-                        self._mode = "process"
-                        return True
+                    fallback_reason = (self._last_posix_error
+                                       or "POSIX timer unavailable")
+            else:
+                fallback_reason = "SIGUSR2 unavailable or customized"
             self._disarm_active_locked()
             self._unregister_signal()
+            self._log_fallback_once(fallback_reason)
             return self._arm_faulthandler_fallback_locked(delay, dump_target)
 
     def extend(self, delay: float) -> bool:
@@ -523,11 +355,8 @@ class _ProcessWatchdog:
                     return True
                 self._disarm_posix_timer_locked()
                 self._mode = None
-            elif self._mode == "process":
-                if self._write_command_locked(
-                        f"A {delay:.6f}\n".encode("ascii")):
-                    return True
-                self._mode = None
+                self._log_fallback_once(self._last_posix_error
+                                        or "POSIX timer extend failed")
             return self._arm_faulthandler_fallback_locked(
                 delay, self._fallback_target)
 
@@ -546,66 +375,117 @@ class _ProcessWatchdog:
                 except (OSError, RuntimeError, ValueError):
                     pass
             _delete_posix_timer(self._timer_ref)
-            _shutdown_watchdog_proc(self._proc_ref,
-                                    force_kill=(mode == "process"))
             self._unregister_signal()
 
 
-_ACTIVE_WATCHDOGS: "weakref.WeakSet[_ProcessWatchdog]" = weakref.WeakSet()
+_active_watchdogs: "weakref.WeakSet[_NativeWatchdog]" = weakref.WeakSet()
+_hang_dump_registrations: dict[int, object] = {}
 
 
-def _reset_watchdogs_after_fork() -> None:
-    for watchdog in list(_ACTIVE_WATCHDOGS):
+def _reset_after_fork() -> None:
+    for watchdog in list(_active_watchdogs):
         watchdog._reset_after_fork()
+    registrations = list(_hang_dump_registrations.items())
+    _hang_dump_registrations.clear()
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for signum, expected_handler in registrations:
+        try:
+            if signal.getsignal(signum) == expected_handler:
+                faulthandler.unregister(signum)
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            pass
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_watchdogs_after_fork)
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def _gil_watchdog_grace(timeout: float) -> float:
-    """Delay the C watchdog past the Python timeout timer for normal teardown."""
+    """Delay the native watchdog past the Python timer for normal timeout handling."""
     return min(_GIL_WATCHDOG_MAX_GRACE_S, max(0.2, timeout * 0.1))
 
 
-def _cleanup_active_subprocesses(*, block_new: bool = True) -> None:
-    """Terminate active subprocess trees before os._exit() bypasses Python teardown."""
-    seen: set[int] = set()
-    for name in (
-            "defs.trt_test_alternative",
-            "integration.defs.trt_test_alternative",
-            "trt_test_alternative",
-    ):
-        mod = sys.modules.get(name)
-        if mod is None or id(mod) in seen:
-            continue
-        seen.add(id(mod))
-        cleanup = getattr(mod, "cleanup_active_process_trees", None)
-        if callable(cleanup):
-            try:
-                cleanup(block_new=block_new)
-            except Exception:
-                pass
+def _hang_traceback_path(
+    xmlpath: Optional[str] = None,
+    *,
+    output_dir: Optional[str] = None,
+    worker_id: Optional[str] = None,
+) -> Optional[str]:
+    """Build a per-process hang-traceback path from JUnit XML path and worker id."""
+    if xmlpath:
+        abs_xml = os.path.abspath(xmlpath)
+        base_dir = os.path.dirname(abs_xml)
+        stem = os.path.splitext(os.path.basename(abs_xml))[0]
+        prefix = f"{stem}.hang_traceback" if stem else "hang_traceback"
+    elif output_dir:
+        base_dir = os.path.abspath(output_dir)
+        prefix = "hang_traceback"
+    else:
+        return None
+    if worker_id:
+        safe_id = str(worker_id).replace(os.sep, "_")
+        filename = f"{prefix}.{safe_id}.txt"
+    else:
+        filename = f"{prefix}.txt"
+    return os.path.join(base_dir, filename)
 
 
-def _resolve_hang_traceback_path(config) -> Optional[str]:
-    """Return the hang_traceback.txt path when --periodic-hang-traceback is enabled."""
+def _config_hang_traceback_path(config: object) -> Optional[str]:
+    """Return this process's hang-traceback path when --periodic-hang-traceback is set."""
     try:
         if not config.getoption("--periodic-hang-traceback", default=False):
             return None
     except (AttributeError, KeyError, ValueError):
         return None
-    for opt in ("--periodic-junit-xmlpath", "--output-dir"):
+    workerinput = getattr(config, "workerinput", None)
+    worker_id = (workerinput.get("workerid")
+                 if isinstance(workerinput, dict) else None)
+    xmlpath = None
+    output_dir = None
+    try:
+        xmlpath = config.getoption("--periodic-junit-xmlpath", default=None)
+    except (AttributeError, KeyError, ValueError):
+        pass
+    if not xmlpath:
         try:
-            value = config.getoption(opt, default=None)
+            output_dir = config.getoption("--output-dir", default=None)
         except (AttributeError, KeyError, ValueError):
-            value = None
-        if not value:
-            continue
-        base_dir = (os.path.dirname(os.path.abspath(value)) if opt
-                    == "--periodic-junit-xmlpath" else os.path.abspath(value))
-        return os.path.join(base_dir, "hang_traceback.txt")
-    return None
+            pass
+    return _hang_traceback_path(xmlpath,
+                                output_dir=output_dir,
+                                worker_id=worker_id)
+
+
+def _open_and_register_hang_dump(path: str) -> tuple[TextIO, list[int]]:
+    """Open ``path`` and register C-level SIGINT/SIGTERM faulthandler dumps into it."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    handle = open(path, "a", encoding="utf-8")
+    registered: list[int] = []
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        try:
+            py_handler = signal.getsignal(signum)
+            faulthandler.register(signum,
+                                  file=handle,
+                                  all_threads=True,
+                                  chain=True)
+            _hang_dump_registrations[signum] = py_handler
+            registered.append(signum)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return handle, registered
+
+
+def _unregister_hang_dump_signals(signals: list[int]) -> None:
+    """Unregister recorded hang-dump signals."""
+    for signum in signals:
+        _hang_dump_registrations.pop(signum, None)
+        try:
+            faulthandler.unregister(signum)
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            pass
 
 
 def _stream_has_fileno(stream) -> bool:
@@ -658,14 +538,24 @@ def _emit_timeout_event(marker, item, attempt, timeout=None) -> None:
 
 
 class _PytestTimeoutEvidencePlugin:
-    """Preserve pytest-timeout behavior while adding exact nodeid evidence."""
+    """Preserve pytest-timeout behavior and emit exact nodeid evidence.
 
-    def __init__(self):
-        self._attempts = {}
+    Under ``--timeout-method=thread``, arm a native watchdog at
+    ``timeout + grace`` where ``grace`` caps at 60 s. If native code holds the
+    GIL past ``timeout + grace``, the watchdog exits the process without
+    writing ``TRTLLM_PYTEST_TIMEOUT``. CI then reports that run as
+    ``terminated_unexpectedly``, which stops ``refresh_test_waives.py`` from
+    reclassifying the stage. When the Python timer runs, it extends the native
+    watchdog by ``max(15 s, grace)`` while ``pytest-timeout`` dumps stacks and
+    exits.
+    """
+
+    def __init__(self) -> None:
+        self._attempts: dict[str, int] = {}
         self._worker_hang_file: Optional[TextIO] = None
         self._worker_hang_signals: list[int] = []
         self._fallback_stderr_file: Optional[BinaryIO] = None
-        self._c_watchdog = _ProcessWatchdog()
+        self._c_watchdog = _NativeWatchdog()
 
     def _ensure_fallback_stderr_file(self, config) -> Optional[BinaryIO]:
         """Duplicate the uncaptured stderr descriptor for native watchdog dumps."""
@@ -701,24 +591,16 @@ class _PytestTimeoutEvidencePlugin:
             return self._worker_hang_file
         if not hasattr(config, "workerinput"):
             return None
-        path = _resolve_hang_traceback_path(config)
+        path = _config_hang_traceback_path(config)
         if not path:
             return None
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            self._worker_hang_file = open(path, "a", encoding="utf-8")
+            handle, registered = _open_and_register_hang_dump(path)
         except OSError:
             self._worker_hang_file = None
             return None
-        for signum in (signal.SIGINT, signal.SIGTERM):
-            try:
-                faulthandler.register(signum,
-                                      file=self._worker_hang_file,
-                                      all_threads=True,
-                                      chain=True)
-                self._worker_hang_signals.append(signum)
-            except (OSError, RuntimeError, ValueError):
-                pass
+        self._worker_hang_file = handle
+        self._worker_hang_signals = registered
         return self._worker_hang_file
 
     def _c_watchdog_dump_target(self, config) -> object:
@@ -742,11 +624,7 @@ class _PytestTimeoutEvidencePlugin:
 
     def pytest_unconfigure(self, config) -> None:
         self._c_watchdog.close()
-        for signum in self._worker_hang_signals:
-            try:
-                faulthandler.unregister(signum)
-            except (OSError, RuntimeError, ValueError):
-                pass
+        _unregister_hang_dump_signals(self._worker_hang_signals)
         self._worker_hang_signals.clear()
         if self._worker_hang_file is not None:
             try:
@@ -824,13 +702,16 @@ class _PytestTimeoutEvidencePlugin:
                     return
                 expiring.set()
                 if c_watchdog_armed:
-                    # The timer thread holds the GIL, so extend the native
-                    # watchdog while bounded subprocess cleanup completes.
-                    self._c_watchdog.extend(_TIMEOUT_CLEANUP_WATCHDOG_S)
+                    # Extend the native deadline while pytest-timeout dumps
+                    # stacks and exits so it cannot fire before os._exit().
+                    extend_delay = max(
+                        _TIMEOUT_CLEANUP_WATCHDOG_S,
+                        _gil_watchdog_grace(settings.timeout),
+                    )
+                    self._c_watchdog.extend(extend_delay)
                 _emit_timeout_event(_TIMEOUT_EVIDENCE_MARKER, item,
                                     self._attempts.get(item.nodeid, 1),
                                     settings.timeout)
-                _cleanup_active_subprocesses(block_new=True)
                 pytest_timeout.timeout_timer(item, settings)
 
             timer = threading.Timer(settings.timeout, expire)
@@ -867,7 +748,6 @@ def report_test_timeout(item: "Item", timeout: float) -> None:
     reporter = manager.getplugin("periodic_junit")
     if isinstance(reporter, PeriodicJUnitXML):
         reporter.dump_hang(item.nodeid)
-    _cleanup_active_subprocesses(block_new=True)
 
 
 def register_pytest_timeout_evidence(config) -> None:
@@ -936,7 +816,7 @@ class PeriodicJUnitXML:
         Optional[
             str] = None,  # Override the unfinished_test.txt location; defaults to xmlpath's directory
             dump_hang_traceback:
-        bool = False,  # Dump a thread traceback to output-dir/hang_traceback.txt on a hang if True
+        bool = False,  # Dump a thread traceback to <xml-stem>.hang_traceback.txt on a hang if True
             hang_dump_fraction:
         float = 0.9,  # Fraction of a test's timeout after which to dump the hang traceback
     ):
@@ -959,9 +839,9 @@ class PeriodicJUnitXML:
                 instead of a copy under the redirected xmlpath's directory that nothing
                 reads.
             dump_hang_traceback: If True, dump every thread's stack to
-                output-dir/hang_traceback.txt when a test overruns its timeout or the
-                process is signalled. Watchdog dumps fall back to stderr if the
-                sidecar is unavailable or writing to it fails.
+                ``<xml-stem>.hang_traceback.txt`` when a test overruns its
+                timeout or the process receives a signal. Watchdog dumps fall
+                back to stderr if the sidecar is unavailable or writing fails.
             hang_dump_fraction: Dump the traceback after this fraction of a test's
                 timeout elapses (default: 0.9), i.e. just before the test is killed.
         """
@@ -977,6 +857,7 @@ class PeriodicJUnitXML:
         # Kept open for the process lifetime so faulthandler can write to it from the
         # watchdog thread or a signal handler (both need a valid, live file object).
         self._hang_file: Optional[TextIO] = None
+        self._hang_signals: list[int] = []
         # Per-test watchdog timer. A private threading.Timer is used instead of
         # faulthandler.dump_traceback_later() on purpose: the latter is a single
         # process-global timer shared with pytest-timeout / pytest's own faulthandler
@@ -1028,6 +909,8 @@ class PeriodicJUnitXML:
 
     def pytest_configure(self, config: Config):
         """Configure and initialize the reporter."""
+        if self.config is config:
+            return
         # Store config for later use
         self.config = config
 
@@ -1340,8 +1223,13 @@ class PeriodicJUnitXML:
             raise
 
     def _hang_traceback_path(self) -> str:
-        """Path of the sidecar file that captures thread stacks on a hang."""
-        return os.path.join(os.path.dirname(self.xmlpath), "hang_traceback.txt")
+        """Return the sidecar path that captures thread stacks on a hang."""
+        workerinput = getattr(self.config, "workerinput", None)
+        worker_id = (workerinput.get("workerid") if isinstance(
+            workerinput, dict) else None)
+        path = _hang_traceback_path(self.xmlpath, worker_id=worker_id)
+        assert path is not None
+        return path
 
     def _setup_hang_dump(self) -> None:
         """Open the sidecar file and register a C-level dump on SIGINT/SIGTERM.
@@ -1356,25 +1244,15 @@ class PeriodicJUnitXML:
         deliberately NOT called -- it is a process-wide redirect of fatal-signal
         dumps that would override pytest's own crash handling.
         """
+        path = self._hang_traceback_path()
         try:
-            os.makedirs(os.path.dirname(self.xmlpath), exist_ok=True)
-            self._hang_file = open(self._hang_traceback_path(),
-                                   "a",
-                                   encoding="utf-8")
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    faulthandler.register(signum,
-                                          file=self._hang_file,
-                                          all_threads=True,
-                                          chain=True)
-                except (OSError, RuntimeError, ValueError):
-                    pass
-            self._log_info(
-                f"Hang-traceback dumping enabled -> {self._hang_traceback_path()}"
-            )
+            self._hang_file, self._hang_signals = _open_and_register_hang_dump(
+                path)
+            self._log_info(f"Hang-traceback dumping enabled -> {path}")
         except OSError as e:
             self._log_warning(f"Could not enable hang-traceback dumping: {e}")
             self._hang_file = None
+            self._hang_signals = []
 
     def _effective_timeout(self, item: "Item") -> Optional[float]:
         """Resolve the timeout (seconds) in force for this test, or None.
@@ -1465,9 +1343,14 @@ class PeriodicJUnitXML:
 
     def _register_signal_handlers(self):
         """Register signal handlers for graceful shutdown on interruption."""
+        installer_pid = os.getpid()
 
         def signal_handler(signum, frame):
             """Handle interrupt signals by saving current progress before exit."""
+            if os.getpid() != installer_pid:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+                return
             signal_name = signal.Signals(signum).name
             self._log_warning(
                 f"\n\nReceived {signal_name} signal. Saving test results before exit..."

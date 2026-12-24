@@ -282,8 +282,8 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help=
-        "Dump every thread's stack to hang_traceback.txt shortly before a test timeout. "
-        "Only used with --periodic-junit.",
+        "Dump every thread's stack to <xml-stem>.hang_traceback[.<workerid>].txt "
+        "shortly before a test timeout. Only used with --periodic-junit.",
     )
     # S3 upload options — must be registered here so they are recognized when
     # pytest is run with unittest paths (integration test_unittests.py spawns such a run).
