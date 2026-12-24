@@ -682,6 +682,12 @@ class UlyssesAttention(AttentionBackend):
                 exchange.unavailable_reason or "the CE exchange declined before communication"
             )
             return None
+        # Head-group backends (Vanilla, cuDNN, CuTe) ignore modality tags.
+        ce_kwargs = {
+            key: value
+            for key, value in kwargs.items()
+            if key not in ("token_tags", "kv_token_tags")
+        }
         output = ulysses_ce_exchange(
             transport,
             q,
@@ -690,7 +696,7 @@ class UlyssesAttention(AttentionBackend):
             groups,
             self.inner_backend.forward_head_group,
             heads_first=self.inner_backend.preferred_layout == AttentionTensorLayout.HND,
-            **kwargs,
+            **ce_kwargs,
         )
         exchange.finish(capturing=capturing)
         if not capturing:
@@ -736,6 +742,8 @@ class UlyssesAttention(AttentionBackend):
             "seq_len_kv",
             "attention_mask",
             "timestep",
+            "token_tags",
+            "kv_token_tags",
             *scales,
         )
         backend = self.inner_backend
