@@ -235,6 +235,9 @@ def _finish_cases() -> list:
         cases.append(_FinishCase(fmt, "error", "read_to_eof", (delta,), False, failed_turn))
         cases.append(_FinishCase(fmt, "disconnect", "close_at_end", (delta,), False, failed_turn))
         if not responses:
+            # [DONE] and the start of the frame after it arrive in one read; the consumer closes there.
+            more = (delta, _chat_end("stop") + b"event: ")
+            cases.append(_FinishCase(fmt, "completed", "close_after_more", more, True, None))
             # A worker that fails mid-stream sends an error event, then [DONE] twice. Closed one byte past the
             # first [DONE], the stream still succeeded.
             in_band = (delta, _CHAT_ERROR, _DONE)

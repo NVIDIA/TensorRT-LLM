@@ -86,6 +86,7 @@ from tensorrt_llm.serve.router import (
     CoordinatorDelegatingRouter,
     KeyedRouter,
     KvCacheAwareRouter,
+    PooledLoadBalancingRouter,
     ReservationNotFoundError,
     Router,
     build_disagg_routers,
@@ -644,7 +645,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
         async with self._reservation_lock(reservation_key):
             self._disarm_reservation(reservation_key)
             router = self._keyed_router_for_role(normalized_role)
-            if turn_completed is not None and router.sizes_turns:
+            if (
+                turn_completed is not None
+                and isinstance(router, PooledLoadBalancingRouter)
+                and router.sizes_turns
+            ):
                 await router.finish_request_by_id(req_id, success, turn_completed=turn_completed)
             else:
                 # Only a router that sizes turns takes turn_completed.

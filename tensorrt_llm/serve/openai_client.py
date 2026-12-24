@@ -91,7 +91,7 @@ MSGPACK_HEADERS = {"Content-Type": "application/json", "X-TRTLLM-Msgpack": "1"}
 _SSE_DONE_EVENT = b"data: [DONE]\n\n"
 
 
-# The last bytes of a stream that has carried a whole [DONE] event, one that starts a line.
+# A whole [DONE] event, one that starts a line.
 _SSE_DONE_TAIL = b"\n" + _SSE_DONE_EVENT
 
 
@@ -893,9 +893,10 @@ class OpenAIHttpClient(OpenAIClient):
     ) -> AsyncGenerator[Any, None]:
         success = False
         renew_task: Optional[asyncio.Task[None]] = None
-        # The stream's last len(_SSE_DONE_TAIL) bytes; the stream start counts as a line start.
+        # The previous reads' last bytes, enough to find a [DONE] split across reads; the stream
+        # start counts as a line start.
         tail = b"\n"
-        tail_len = len(_SSE_DONE_TAIL)
+        keep = len(_SSE_DONE_TAIL) - 1
         # Only a router that sizes turns reads how the turn ended.
         turn_scan = _TurnEndScan() if self._sizes_turns() else None
         try:
@@ -910,8 +911,8 @@ class OpenAIHttpClient(OpenAIClient):
                 async for chunk in response_generator:
                     # A stream that has carried a whole [DONE] succeeded, whatever follows it.
                     if not success:
-                        tail = chunk if len(chunk) >= tail_len else (tail + chunk)[-tail_len:]
-                        success = tail.endswith(_SSE_DONE_TAIL)
+                        success = _SSE_DONE_TAIL in chunk or _SSE_DONE_TAIL in tail + chunk[:keep]
+                        tail = chunk[-keep:] if len(chunk) >= keep else (tail + chunk)[-keep:]
                     if turn_scan is not None:
                         turn_scan.feed(chunk)
                     yield chunk
