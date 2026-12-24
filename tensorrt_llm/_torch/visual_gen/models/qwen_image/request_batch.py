@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.visual_gen.utils import Modality, modality_tags
+
 
 @dataclass(frozen=True)
 class QwenImageBatchLayout:
@@ -81,7 +83,12 @@ class QwenImageBatchLayout:
                 parts = torch.cat(parts, dim=-1).split(
                     [q.shape[-1], k.shape[-1], v.shape[-1]], dim=-1
                 )
-            kwargs = {}
+            token_tags = modality_tags(
+                (Modality.TEXT, length),
+                (Modality.VISUAL, parts[0].shape[1] - length),
+                device=q.device,
+            )
+            kwargs = {"token_tags": token_tags}
             if not mask_is_none:
                 if attention_mask is None:
                     raise ValueError("Qwen batch layout requires the original attention mask")

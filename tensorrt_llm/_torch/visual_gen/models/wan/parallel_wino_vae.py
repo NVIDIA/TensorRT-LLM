@@ -37,6 +37,11 @@ class ParallelWinoVae(ParallelVAEBase):
 
     make_spec = staticmethod(ParallelVAE_Wan.make_spec)
 
+    @staticmethod
+    def validate_spatial_split(size: int, world_size: int, scale_factor: int) -> None:
+        """Require at least one spatial compression unit per rank."""
+        shard_extents(size, world_size, scale_factor)
+
     def _parallelize_modules(self) -> None:
         axis = "h" if self.spec.split_dim == "height" else "w"
         self.shard = Shard(

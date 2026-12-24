@@ -444,6 +444,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
     _watermark: WatermarkHandler | None = None
     # Created by _process_requests on the first biased request.
     _embedding_bias_cache: EmbeddingBiasCache | None = None
+    # True on the rank that samples (last PP rank); non-last PP ranks leave CBA unallocated.
+    _is_sampling_rank: bool = True
 
     @override
     def get_cache_indirection(self) -> torch.Tensor | None:
@@ -506,6 +508,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 max_num_sequences=self.max_num_sequences,
                 max_beam_width=self.max_beam_width,
             )
+            if self._is_sampling_rank:
+                beam_search_store.ensure_cba()
         return self.Store(
             new_tokens=new_tokens,
             log_probs_store=log_probs_store,
@@ -526,6 +530,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         share_beam_search_state: bool = False
         """Whether other pipeline-parallel ranks consume this sampler's
         beam-search state (``SampleStateTensorsHostTorch.beam_relay``)."""
+        is_sampling_rank: bool = True
+        """Whether this rank runs sampling (the last pipeline-parallel rank).
+        Only the sampling rank allocates beam-search CBA tensors."""
         has_speculative_draft_tokens: Optional[bool] = None
 
     def __init__(self, args: Args):
@@ -626,6 +633,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # What was staged for the batch the buffers above hold, so a repeated
         # batch is not restaged; see stage_in_graph_sampling.
         self._staged_batch: _StagedBatch | None = None
+        self._is_sampling_rank: bool = args.is_sampling_rank
 
         # The sampler can be created in inference mode, which disallows
         # in-place mutation of new_tokens. Temporarily exit inference mode.
@@ -718,6 +726,13 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             copy_to_host=self._copy_to_host,
             make_side_stream_copier=self._make_side_stream_copier,
         )
+
+        # Register weak-reference runtime attribution so lazily allocated
+        # serving-time buffers (PenaltyStore, EmbeddingBiasCache) report under
+        # Category.SAMPLER instead of unattributed live memory.
+        from ...memory.monitor.claims import claim_sampler_runtime
+
+        claim_sampler_runtime(self)
 
     @property
     def _use_beam_search(self) -> bool:
@@ -1503,9 +1518,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         if self._use_beam_search:
             beam_search_store = self.store.beam_search_store
             assert beam_search_store is not None
-            # Allocate the CBA tensors on the first beam-search request: every
-            # early_stopping mode runs on that path.
-            beam_search_store.ensure_cba()
             prepare_beam_search(
                 beam_search_store,
                 self.store.log_probs_store,

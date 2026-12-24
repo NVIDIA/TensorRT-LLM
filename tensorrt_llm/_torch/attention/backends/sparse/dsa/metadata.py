@@ -7,7 +7,7 @@ from __future__ import annotations
 import functools
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Tuple
+from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Protocol, Tuple
 
 import numpy as np
 import torch
@@ -54,6 +54,26 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.speculative.interface import SpecMetadata
     from tensorrt_llm._torch.speculative.spec_tree_manager import SpecTreeManager
 
+    from ..offload import SparseOffloadCacheMixin
+    from .backend import _PageIndexProvider
+    from .cache_manager import DSACacheManagerV2
+
+    class _IndexerFormat(Protocol):
+        index_head_dim: int
+        use_fp4: bool
+
+    class _IndexerPages(Protocol):
+        indexer_k_cache_page_scale: int
+
+        def get_pool_block_indices(
+            self,
+            num_seqs: int,
+            *,
+            request_ids: Optional[List[int]],
+            num_contexts: int,
+            beam_width: int,
+        ) -> torch.Tensor: ...
+
 
 @functools.lru_cache(maxsize=1)
 def _fused_dsa_meta_enabled() -> bool:
@@ -80,6 +100,9 @@ def build_req_idx_per_token(seq_lens: torch.Tensor, num_tokens: int) -> torch.Te
 @dataclass(init=False)
 class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     """Attention metadata for DSA (Dense Sparse Attention) with indexer state."""
+
+    if TYPE_CHECKING:
+        _inline_scale_pool: tuple[int, torch.Tensor]
 
     # Sparse attention redirects the selected rows of the mixed-precision high pool itself.
     mixed_precision_block_offsets_redirect: ClassVar[bool] = False
@@ -168,6 +191,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     # cross-step state).
     needs_gvr_prior: bool = field(default=False, init=False)
     gvr_prior_indices: Optional[torch.Tensor] = field(default=None, init=False)
+    # Per-executor zeroed scratch for adaptive-split self-sampling GVR (>256K).
+    gvr_workspace: Optional[torch.Tensor] = field(default=None, init=False)
     # Query tokens per generation request for a uniform runtime tier. Zero
     # falls back to the static draft-token ceiling.
     runtime_tokens_per_gen_step: int = 0
@@ -323,6 +348,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             and not self.use_self_sampling_topk
         )
 
+        if self.use_self_sampling_topk and not capture_graph and self.gvr_workspace is None:
+            from tensorrt_llm._torch.kernels.blackwell.top_k import (
+                gvr_topk_decode_self_sampling_host as ss_host,
+            )
+
+            # Graph metadata inherits this tensor by shallow copy. Other executors
+            # need separate split counters, even on the same device.
+            if self.get_indexer_max_seq_len() > ss_host._ADAPTIVE_SPLIT_MIN_N:
+                self.gvr_workspace = torch.zeros(
+                    ss_host.WS_BYTES // 4, dtype=torch.int32, device="cuda"
+                )
+
         self.create_buffers_for_mla_rope_append(capture_graph=capture_graph)
         self.create_buffers_for_indexer(capture_graph=capture_graph)
         self._create_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
@@ -356,7 +393,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_start_event = torch.cuda.Event()
         self.sparse_offload_write_event = torch.cuda.Event()
         self.sparse_offload_fetch_event = torch.cuda.Event()
-        manager = self.kv_cache_manager
+        manager: "DSACacheManagerV2" = self.kv_cache_manager
         layers = get_sparse_offload_metadata_layers(self)
         local_layers = manager.pp_layers
         indexer_mask = manager.indexer_k_cache_local_layer_mask
@@ -413,7 +450,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._validate_ragged_verification()
         if self.sparse_offload_state is not None:
             self._validate_dsa_sparse_offload_batch()
-            self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
+            manager: "SparseOffloadCacheMixin" = self.kv_cache_manager
+            manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
         self._invalidate_pool_view_cache()
 
@@ -455,7 +493,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         Indexer.prepare(metadata=self)
 
         if self.sparse_offload_state is not None:
-            self.kv_cache_manager.prepare_sparse_offload(
+            manager = self.kv_cache_manager
+            manager.prepare_sparse_offload(
                 self.sparse_offload_state, self.request_ids, beam_width=self.beam_width
             )
 
@@ -657,6 +696,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # The helper takes max_seq_len in KV-token space;
         # get_indexer_max_seq_len is compressed, so multiply it back as at
         # the dispatch seam.
+        adaptive_kw = {"adaptive_split": True} if self.gvr_workspace is not None else {}
         try:
             _ss_host.warmup_varlen(
                 int(top_k),
@@ -666,7 +706,26 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 num_rows_list=tuple(sorted(rows)),
                 row_stride=row_stride,
                 **det_kw,
+                **adaptive_kw,
             )
+            remap_bs = int(getattr(self.kv_cache_manager, "tokens_per_block", 0))
+            if (
+                remap_bs > 0
+                and getattr(self, "shared_topk_indices", None) is None
+                and not getattr(self, "enable_helix", False)
+                and not getattr(self.sparse_metadata_params, "enable_kv_cache_offload", False)
+            ):
+                _ss_host.warmup_varlen(
+                    int(top_k),
+                    msl_c * cr,
+                    compress_ratio=cr,
+                    next_n=int(next_n),
+                    num_rows_list=tuple(sorted(rows)),
+                    row_stride=row_stride,
+                    remap_block_size=remap_bs,
+                    **det_kw,
+                    **adaptive_kw,
+                )
         except torch.cuda.OutOfMemoryError:
             # warmup is best-effort: the dispatch works without it (engines
             # JIT lazily outside capture), so do not fail engine init
@@ -747,8 +806,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 self.token_positions_cuda[: self.num_tokens] = global_positions.to(torch.int32)
             # Honor MXFP4 indexer K cache layout (½ byte per value vs FP8's
             # 1 byte) when the cache manager exposes a use_fp4 flag.
-            index_head_dim = self.kv_cache_manager.index_head_dim
-            use_fp4 = getattr(self.kv_cache_manager, "use_fp4", False)
+            indexer: "_IndexerFormat" = self.kv_cache_manager
+            index_head_dim = indexer.index_head_dim
+            use_fp4 = getattr(indexer, "use_fp4", False)
             data_bytes_per_token = index_head_dim // 2 if use_fp4 else index_head_dim
             fp8_indices, scale_indices = _compute_slot_mappings(
                 global_positions,
@@ -874,8 +934,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             f"fused DSA metadata expects num_seqs ({num_seqs}) == "
             f"num_generations ({self.num_generations})"
         )
-        index_head_dim = self.kv_cache_manager.index_head_dim
-        use_fp4 = getattr(self.kv_cache_manager, "use_fp4", False)
+        indexer: "_IndexerFormat" = self.kv_cache_manager
+        index_head_dim = indexer.index_head_dim
+        use_fp4 = getattr(indexer, "use_fp4", False)
         data_bytes_per_token = index_head_dim // 2 if use_fp4 else index_head_dim
 
         fused_dsa_decode_metadata(
@@ -1432,7 +1493,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
     def _update_indexer_k_cache_block_offsets(self) -> torch.Tensor:
         """Refresh INDEX_KEY offsets and return their physical pool slots."""
-        cache_manager = self.kv_cache_manager
+        cache_manager: "_IndexerPages" = self.kv_cache_manager
         # Raw block IDs can exceed the primary pool after host-cache offload;
         # the manager resolves their current physical slots.
         pool_indices = cache_manager.get_pool_block_indices(
@@ -1601,7 +1662,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         stride_factor). Singleton / non-uniform groups fall back to the
         per-layer single-op path (identical to flag-off behavior).
         """
-        kvm = self.kv_cache_manager
+        kvm: "_PageIndexProvider" = self.kv_cache_manager
         if self._group_remap_struct is not None and self._group_remap_struct_kv_id == id(kvm):
             return self._group_remap_struct
 
@@ -1806,7 +1867,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
         if self.expand_for_dsl and self.num_generations > 0:
             next_n = self.gen_token_stride
-            kernel_atoms = (1, 2, 3) if self.kv_cache_manager.use_fp4 else (1, 2, 3, 4)
+            indexer: "_IndexerFormat" = self.kv_cache_manager
+            kernel_atoms = (1, 2, 3) if indexer.use_fp4 else (1, 2, 3, 4)
             gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
             max_ctx = int(gen_kv_lens.max().item()) if gen_kv_lens.numel() else 0
             expand_factor, atom, kernel_split_atoms = _pick_dsl_split(
