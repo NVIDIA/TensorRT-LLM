@@ -2063,3 +2063,47 @@ def test_mpi_session_del_suppresses_errors_only_during_finalization(
         assert len(calls) == 3
     finally:
         session.shutdown_abort = lambda: None
+
+
+_EXIT_SCRIPT = """\
+import threading
+
+from tensorrt_llm.executor.ipc import FusedIpcQueue
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+
+class Owner:
+
+    def __init__(self):
+        self.session = MpiPoolSession(n_workers=1)
+        self.queue = FusedIpcQueue(is_server=True)
+
+    def pre_shutdown(self):
+        pass
+
+
+owner = Owner()
+# GenerationExecutorProxy registers pre_shutdown the same way. CPython keeps the
+# callback until it clears the threading module. It clears that module after the
+# tensorrt_llm modules, so the destructors run with module globals set to None.
+threading._register_atexit(owner.pre_shutdown)
+owner.queue.close()
+owner.session.shutdown()
+del owner
+print("SCRIPT_DONE", flush=True)
+"""
+
+
+@pytest.mark.cpu_only
+def test_destructors_silent_after_module_teardown_at_exit() -> None:
+    """A shut-down MpiPoolSession and FusedIpcQueue freed at exit write no traceback."""
+    result = subprocess.run(  # nosec B603
+        [sys.executable, "-c", _EXIT_SCRIPT],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "SCRIPT_DONE" in result.stdout, result.stdout
+    assert "Exception ignored" not in result.stderr, result.stderr

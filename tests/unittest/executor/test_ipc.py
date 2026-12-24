@@ -2052,6 +2052,34 @@ class TestDestructorFinalization:
         queue.__del__()
         assert closed == [True]
 
+    def test_fused_ipc_queue_close_with_cleared_debug_helper(self, monkeypatch):
+        """close() must not call enable_llm_debug after module teardown cleared it."""
+        import types
+
+        from tensorrt_llm.executor import ipc
+
+        closed = []
+        queue = ipc.FusedIpcQueue.__new__(ipc.FusedIpcQueue)
+        queue.queue = types.SimpleNamespace(close=lambda: closed.append(True))
+        queue._send_thread = None
+        queue._skip_del_close = True
+        monkeypatch.setattr(ipc, "enable_llm_debug", None)
+
+        queue.close()
+        assert closed == [True]
+
+    def test_fused_ipc_queue_print_fuse_stats_with_cleared_print_colored(self, monkeypatch):
+        """print_fuse_stats() must not call print_colored after module teardown cleared it."""
+        from tensorrt_llm.executor import ipc
+
+        queue = ipc.FusedIpcQueue.__new__(ipc.FusedIpcQueue)
+        queue._message_counter = 1
+        queue._obj_counter = 2
+        queue._skip_del_close = True
+        monkeypatch.setattr(ipc, "print_colored", None)
+
+        queue.print_fuse_stats()
+
     def test_zeromq_queue_del_with_cleared_globals(self, monkeypatch):
         """ZeroMqQueue.__del__/close() still bounds linger when zmq/CLOSE_LINGER_MS are None."""
         import types
@@ -2092,9 +2120,7 @@ class TestDestructorFinalization:
         TestIpcBasics._close_within(sender, timeout=10)
 
     @pytest.mark.parametrize("queue_cls_name", ["ZeroMqQueue", "FusedIpcQueue"])
-    def test_ipc_del_suppresses_errors_only_during_finalization(
-        self, monkeypatch, queue_cls_name
-    ):
+    def test_ipc_del_suppresses_errors_only_during_finalization(self, monkeypatch, queue_cls_name):
         """__del__ suppresses teardown exceptions during finalization, but propagates normally."""
         import types
 
@@ -2102,9 +2128,7 @@ class TestDestructorFinalization:
 
         queue_cls = getattr(ipc, queue_cls_name)
         queue = queue_cls.__new__(queue_cls)
-        monkeypatch.setattr(
-            queue, "close", lambda: (_ for _ in ()).throw(RuntimeError("boom"))
-        )
+        monkeypatch.setattr(queue, "close", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
 
         try:
             # Finalization with module global sys cleared to None.
@@ -2112,15 +2136,11 @@ class TestDestructorFinalization:
             queue.__del__()
 
             # Finalization while sys is still available and is_finalizing() is True.
-            monkeypatch.setattr(
-                ipc, "sys", types.SimpleNamespace(is_finalizing=lambda: True)
-            )
+            monkeypatch.setattr(ipc, "sys", types.SimpleNamespace(is_finalizing=lambda: True))
             queue.__del__()
 
             # Normal runtime: unexpected teardown exceptions still propagate.
-            monkeypatch.setattr(
-                ipc, "sys", types.SimpleNamespace(is_finalizing=lambda: False)
-            )
+            monkeypatch.setattr(ipc, "sys", types.SimpleNamespace(is_finalizing=lambda: False))
             with pytest.raises(RuntimeError, match="boom"):
                 queue.__del__()
         finally:
