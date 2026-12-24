@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._errors import ResourceError
+from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._startup_errors import classify_startup_error
+from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm.executor import startup_checks
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi.llm_args import Nvfp4GemmConfig, _ParallelConfig
@@ -132,7 +133,6 @@ def _quant_args(quant_algo=None, kv_cache_quant_algo=None, nvfp4_backends=None):
     "sm, quant_algo, kv_cache_quant_algo, backends",
     [
         (80, QuantAlgo.FP8, None, None),
-        (80, QuantAlgo.FP8_BLOCK_SCALES, None, None),
         (80, QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN, None, None),
         (90, QuantAlgo.NVFP4, None, None),
         (80, QuantAlgo.NVFP4, None, ["marlin"]),
@@ -159,8 +159,10 @@ def test_quantization_below_minimum_is_unsupported(
     "sm, quant_algo, kv_cache_quant_algo, backends",
     [
         (89, QuantAlgo.FP8, None, None),
-        # FP8 block-scale and rowwise GEMMs dispatch on Ada (SM89).
+        # FP8 block-scale MoE experts run weight-only on Ampere.
+        (80, QuantAlgo.FP8_BLOCK_SCALES, None, None),
         (89, QuantAlgo.FP8_BLOCK_SCALES, None, None),
+        # FP8 rowwise GEMMs dispatch on Ada (SM89).
         (89, QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN, None, None),
         (100, QuantAlgo.NVFP4, None, None),
         (90, QuantAlgo.NVFP4, None, ["cutlass", "marlin"]),
@@ -181,6 +183,17 @@ def test_quantization_at_or_above_minimum_passes(
     startup_checks.check_quantization_compute_capability(
         _quant_args(quant_algo, kv_cache_quant_algo, backends)
     )
+
+
+def test_fp8_block_scale_linear_rejects_ampere(monkeypatch):
+    monkeypatch.setattr("tensorrt_llm._torch.modules.linear.get_sm_version", lambda: 86)
+    with pytest.raises(UnsupportedError, match="Linear layers require SM89 or newer, got SM86"):
+        Linear(
+            128,
+            128,
+            bias=False,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+        )
 
 
 def test_nvfp4_on_hopper_suggests_marlin(fake_gpus):

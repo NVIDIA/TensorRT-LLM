@@ -34,6 +34,9 @@ l0_a100:
     - unittest/llmapi/test_mpi_session.py ISOLATION
     - unittest/llmapi/test_memory_profiling.py::test_profile_kvcache # profile kvcache for vision encoder
     - unittest/llmapi/test_memory_profiling.py::test_pyexecutor_and_kvcache_share_execution_stream # test that PyExecutor and KVCacheManager share the same execution_stream
+    - unittest/_torch/kernels/test_triton_fp8.py
+    - unittest/_torch/moe/impls/test_trtllm_triton_grouped_gemm.py
+    - unittest/_torch/modules/test_qwen4_exp_ple_offload.py
     # executor
     - unittest/executor/test_base_worker.py ISOLATION
     - unittest/executor/test_rpc_proxy.py

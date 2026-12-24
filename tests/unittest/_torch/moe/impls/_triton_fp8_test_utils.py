@@ -17,8 +17,8 @@ from tensorrt_llm._torch.moe.fused_moe.interface import ActivationType
 from tensorrt_llm._utils import get_sm_version, is_sm_120f
 
 skip_unsupported = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_sm_120f(),
-    reason="Requires CUDA SM120 for the Triton FP8 block-scale MoE path",
+    not torch.cuda.is_available() or not (get_sm_version() < 89 or is_sm_120f()),
+    reason="Requires CUDA SM80-SM88 or SM120 for the Triton FP8 block-scale MoE path",
 )
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 

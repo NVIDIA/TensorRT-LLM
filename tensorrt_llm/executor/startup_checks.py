@@ -29,7 +29,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 # the kernel, not on a lower bound.
 _MIN_SM_BY_QUANT_ALGO = {
     QuantAlgo.FP8: 89,
-    QuantAlgo.FP8_BLOCK_SCALES: 89,
+    # For MoE experts. Linear layers need SM89 and check it themselves.
+    QuantAlgo.FP8_BLOCK_SCALES: 80,
     QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN: 89,
     QuantAlgo.W4A8_AWQ: 89,
     QuantAlgo.NVFP4: 100,

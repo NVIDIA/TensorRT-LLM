@@ -465,7 +465,7 @@ for the actual layer and deployment.
 
 | Family | Code | Hardware | Scenario | Scheduler |
 |------|------|----------|----------|-----------|
-| `CUTLASS` | `cutlass/` | SM80+ | High throughput, widest quant support, default fallback (`CutlassMoELoraMixin` on `none`/`fp8`; FP8 block scales run DeepGEMM/Triton on SM90 and Triton on SM120/121) | `EXTERNAL_COMM` |
+| `CUTLASS` | `cutlass/` | SM80+ | High throughput, widest quant support, default fallback (`CutlassMoELoraMixin` on `none`/`fp8`; FP8 block scales run DeepGEMM/Triton on SM90 and Triton on SM80-SM88 and SM120/121) | `EXTERNAL_COMM` |
 | `TRTLLM` | `trtllm_gen/` | SM100/SM103/SM107 | Min-latency and high-throughput on Blackwell/Rubin (`fp4_block_scale.py`, `fp8_block_scale.py`, and native BF16 cubins) | `EXTERNAL_COMM` |
 | `DEEPGEMM` | [`DeepgemmCudaFp8BlockScalesImpl`](fused_moe_deepgemm.py), [FP8 core](../core/deepgemm_fp8_block_scales.py) | SM100/SM103/SM107 | FP8 Block Scales on Blackwell/Rubin | `EXTERNAL_COMM` |
 | `DENSEGEMM` | `cutedsl/dense_gemm.py` | SM100/SM103 | NVFP4 min-latency; packs all experts into one dense GEMM for small token counts. The default FC2 requires `intermediate_size_per_partition % 256 == 0` | `EXTERNAL_COMM` |
@@ -509,7 +509,7 @@ leaf, hardware configuration, activation or load-balancing mode is eligible.
 - **§ `TrtllmTrtllmGenBf16Impl`**: BF16 SwiGLU/Relu2 without expert bias or activation constants; requires `hidden_size % 128 == 0`, `intermediate_size_per_partition % 128 == 0`, `num_slots <= 2048`, and `top_k <= 32`. Fallback depends on the request and candidate eligibility.
 - **¶ SM107 CuteDSL**: requires `MoEDep.CUTEDSL_RUBIN` and fused finalize (`FINALIZE_FUSION_REQUIRED`); BF16 grouped GEMM is unclamped SwiGLU-only; locality domains exclude EPLB and leave DWDP unmanaged (`TRTLLM_LOCALITY_DOMAIN_MXFP8_MOE=1` opts in Rubin MXFP8 decode locality domains). On SM120/121, `CUTEDSL` NVFP4 / W4A16_NVFP4 resolve to the FlashInfer B12x leaves (`flashinfer` dep, BF16 activations, single-GPU-shaped topology, no dynamic quant).
 - **※ `NVFP4_PLUS`**: selected via `OVERRIDE_QUANT_ALGO=NVFP4_PLUS` on bias-free SwiGLU MXFP4 checkpoints (converts E8M0 scales in `[2^-17, 2^16]` to UE5M3); requires `hidden_size % 512 == 0` and `intermediate_size_per_partition % 128 == 0`.
-- **‡ `FP8 Block Scales`**: owned by `DEEPGEMM` and `TRTLLM` on SM100/103/107 and `CUTLASS` on SM90/SM120/121; an explicit `moe_backend="CUTEDSL"` on SM100 fails resolution because Cutlass has no SM100 FP8-block-scale leaf.
+- **‡ `FP8 Block Scales`**: owned by `DEEPGEMM` and `TRTLLM` on SM100/103/107 and `CUTLASS` on SM80-SM88/SM90/SM120/121; an explicit `moe_backend="CUTEDSL"` on SM100 fails resolution because Cutlass has no SM100 FP8-block-scale leaf.
 
 ### Activation Support
 
