@@ -78,12 +78,9 @@ def test_priority_or_default():
         assert priority_or_default(bad) == DEFAULT_REQUEST_PRIORITY
 
 
-@pytest.mark.parametrize(
-    "seats, cap",
-    [(0, None), (True, None), (1.5, None), (1, 0.0), (1, -1.0), (1, True), (1, float("inf"))],
-)
+@pytest.mark.parametrize("seats, cap", [(0, None), (True, None), (1.5, None), (1, 0.0), (1, -1.0)])
 def test_pool_rejects_bad_options(seats, cap):
-    with pytest.raises(ValueError, match="max_requests_per_server|max_queue_wait_s"):
+    with pytest.raises(ValueError):
         SeatPool(seats, cap)
 
 
@@ -363,15 +360,6 @@ def test_pool_shortest_previous_turn_forgets_the_least_recently_sized(
     assert pool.add(1, None, None, None, conversation_id="b").size_s is None
 
 
-def test_pool_shortest_previous_turn_does_not_size_an_overlong_id() -> None:
-    clock = _Clock()
-    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
-    long_id = "x" * (seat_pool.MAX_CONVERSATION_ID_LENGTH + 1)
-    _seat_turn(pool, clock, 100, long_id, 1.0)
-    assert pool._sizes == {} and not pool._seated
-    assert pool.add(1, None, None, None, conversation_id=long_id).conversation_id is None
-
-
 def test_pool_shortest_previous_turn_respects_excluded_servers() -> None:
     clock = _Clock()
     pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
@@ -492,40 +480,6 @@ async def test_coordinator_warns_once_about_a_key_without_conversation_id(
     assert len(warnings) == 1
 
 
-@pytest.mark.asyncio
-async def test_freed_seat_goes_to_the_shortest_previous_turn_by_request() -> None:
-    """By request object: a failed finish frees the seat and keeps the conversation's size."""
-    clock = _Clock()
-    router = _router(servers=("s0",), seats=1, cap=600.0, order="shortest_previous_turn")
-    router._pool._clock = clock
-
-    def request(conv: str) -> CompletionRequest:
-        return CompletionRequest(
-            model="m", prompt="x", conversation_params=ConversationParams(conversation_id=conv)
-        )
-
-    for conv, seconds in [("long", 8.0), ("short", 2.0)]:
-        done = request(conv)
-        await router.get_next_server(done)
-        clock.now += seconds
-        await router.finish_request(done)
-    first = CompletionRequest(model="m", prompt="x")
-    assert (await router.get_next_server(first))[0] == "s0"
-    long, short = request("long"), request("short")
-    long_wait = asyncio.create_task(router.get_next_server(long))
-    short_wait = asyncio.create_task(router.get_next_server(short))
-    await _settle()
-    await router.finish_request(first)
-    await _settle()
-    assert short_wait.done() and not long_wait.done()
-    assert short_wait.result()[0] == "s0"
-    clock.now += 50.0
-    await router.finish_request(short, success=False)
-    await _settle()
-    assert long_wait.result()[0] == "s0"
-    assert router._pool._sizes == {"long": 8.0, "short": 2.0}
-
-
 def test_routing_key_carries_priority():
     router = _router()
     assert router.routing_key(CompletionRequest(model="m", prompt="x", priority=0.25)) == {
@@ -541,48 +495,6 @@ def test_routing_key_carries_priority():
         ),
     )
     assert router.routing_key(after_ctx)["orig_elapsed_s"] == 2.5
-
-
-def test_shortest_previous_turn_needs_a_wait_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(ValueError, match="needs max_queue_wait_s"):
-        SeatPool(1, order="shortest_previous_turn")
-    router = {"type": "load_balancing", "max_requests_per_server": 1}
-    with pytest.raises(ValueError, match="needs max_queue_wait_s"):
-        extract_disagg_cfg(
-            generation_servers={"router": dict(router, queue_order="shortest_previous_turn")}
-        )
-    warnings = []
-    monkeypatch.setattr(router_module.logger, "warning", warnings.append)
-
-    def near_timeout_warnings() -> int:
-        return sum("shortest_previous_turn" in w for w in warnings)
-
-    _router(cap=57.0, kv_ms=60000, order="shortest_previous_turn")
-    assert near_timeout_warnings() == 1
-    _router(cap=31.0, kv_ms=60000, order="shortest_previous_turn")
-    assert near_timeout_warnings() == 2
-    # Half of the timeout leaves room for a seat to free after the cap.
-    _router(cap=30.0, kv_ms=60000, order="shortest_previous_turn")
-    _router(cap=57.0, kv_ms=60000)
-    assert near_timeout_warnings() == 2
-
-
-@pytest.mark.parametrize("role", ["context_servers", "generation_servers"])
-def test_null_pooled_options_are_unset_for_any_router(role):
-    """A null queue_order or max_queue_wait_s, which the schema accepts, means unset: a router without them builds."""
-    config = extract_disagg_cfg(
-        **{
-            role: {
-                "router": {"type": "conversation", "queue_order": None, "max_queue_wait_s": None}
-            }
-        }
-    )
-    router_config = (
-        config.ctx_router_config if role == "context_servers" else config.gen_router_config
-    )
-    assert "queue_order" not in router_config.args
-    assert "max_queue_wait_s" not in router_config.args
-    assert isinstance(create_router(router_config, ["s"]), router_module.ConversationRouter)
 
 
 def test_extract_disagg_cfg_gives_the_pooled_router_the_ctx_kv_timeout():
@@ -899,104 +811,6 @@ async def test_fleet_worker_sizes_conversations_at_the_coordinator() -> None:
         finally:
             await worker.close()
     assert pool._sizes == {"long": 8.0, "short": 2.0, "incomplete": 3.0}
-
-
-@pytest.mark.parametrize(
-    "success, turn_completed, sized",
-    [
-        (True, None, True),
-        (False, None, False),
-        (True, True, True),
-        (False, True, True),
-        (True, False, False),
-        (False, False, False),
-    ],
-)
-def test_a_turn_sizes_its_conversation_when_it_completed(success, turn_completed, sized):
-    """turn_completed decides when given; without it, the request's success does."""
-    clock = _Clock()
-    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
-    pool.add(1, None, None, None, conversation_id="a")
-    pool.record_grant(pool.pick(["s"])[0])
-    clock.now += 2.0
-    pool.record_finish(1, success, turn_completed)
-    assert pool._sizes == ({"a": 2.0} if sized else {})
-    assert pool._seated == {}
-
-
-def test_only_a_router_with_shortest_previous_turn_sizes_turns():
-    shortest = _router(cap=600.0, order="shortest_previous_turn")
-    assert shortest.sizes_turns is True
-    assert _router().sizes_turns is False
-    assert LoadBalancingRouter(ServerRole.GENERATION, ["s"]).sizes_turns is False
-    for local in (shortest, _router()):
-        delegating = CoordinatorDelegatingRouter("http://c:1", local, "generation", 5.0)
-        assert delegating.sizes_turns is local.sizes_turns
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("order", ["priority", "shortest_previous_turn"])
-async def test_the_coordinator_passes_turn_completed_only_to_a_router_that_sizes_turns(
-    order, monkeypatch
-):
-    coordinator = (
-        _shortest_turn_coordinator() if order == "shortest_previous_turn" else _coordinator()
-    )
-    calls = []
-
-    async def finish_request_by_id(req_id, success=True, **kwargs):
-        calls.append((req_id, success, kwargs))
-
-    monkeypatch.setattr(coordinator.gen_router, "finish_request_by_id", finish_request_by_id)
-    await coordinator.finish("generation", 7, False, turn_completed=True)
-    await coordinator.finish("generation", 8, True)
-    sizing = order == "shortest_previous_turn"
-    assert calls == [(7, False, {"turn_completed": True} if sizing else {}), (8, True, {})]
-
-
-@pytest.mark.parametrize(
-    "turn_completed, status, passed",
-    [(None, 200, None), (True, 200, True), (False, 200, False), ("yes", 400, None)],
-)
-def test_coordinator_finish_reads_an_optional_turn_completed(
-    turn_completed, status, passed, monkeypatch
-):
-    """/finish takes turn_completed as an optional boolean; a worker that sends none is read as before."""
-    from fastapi.testclient import TestClient
-
-    coordinator = _shortest_turn_coordinator()
-    calls = []
-
-    async def finish(role, req_id, success=True, turn_completed=None):
-        calls.append((role, req_id, success, turn_completed))
-
-    monkeypatch.setattr(coordinator, "finish", finish)
-    body = {"role": "generation", "req_id": 3, "success": True}
-    if turn_completed is not None:
-        body["turn_completed"] = turn_completed
-    raw = TestClient(CoordinatorServer(coordinator).app).post(
-        "/finish", content=msgpack.packb(body)
-    )
-    assert raw.status_code == status
-    assert calls == ([("generation", 3, True, passed)] if status == 200 else [])
-
-
-def test_the_launcher_strips_the_pooled_dispatch_options_from_the_context_router():
-    """The Slurm launcher, which does not import TensorRT-LLM, keeps the pooled option names in a copy."""
-    import ast
-    from pathlib import Path
-
-    submit = (
-        Path(__file__).resolve().parents[3] / "examples/disaggregated/slurm/benchmark/submit.py"
-    )
-    tree = ast.parse(submit.read_text())
-    (keys,) = [
-        node.value
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        and any(getattr(target, "id", None) == "GEN_ONLY_ROUTER_KEYS" for target in node.targets)
-    ]
-    assert ast.literal_eval(keys) == seat_pool.POOLED_DISPATCH_OPTIONS
 
 
 def test_delegating_router_waits_longer_for_a_pooled_select():

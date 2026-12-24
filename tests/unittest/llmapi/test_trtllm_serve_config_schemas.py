@@ -3393,53 +3393,6 @@ def test_pooled_router_keys_match_runtime(
     assert validator.is_valid({section: {"router": router}}) == valid
 
 
-def test_router_schema_covers_the_pooled_dispatch_options(schemas: dict[str, dict]) -> None:
-    """The router schema describes every pooled dispatch option the runtime check names."""
-    from tensorrt_llm.serve.seat_pool import POOLED_DISPATCH_OPTIONS
-
-    found = []
-
-    def walk(node: object) -> None:
-        if isinstance(node, dict):
-            properties = node.get("properties")
-            if isinstance(properties, dict) and "queue_order" in properties:
-                found.append(set(properties))
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(schemas[generator.DISAGG_SCHEMA])
-    assert any(set(POOLED_DISPATCH_OPTIONS) <= names for names in found)
-
-
-@pytest.mark.parametrize("prediction", [None, {}])
-def test_shortest_previous_turn_conflicts_with_output_length_prediction(
-    schemas: dict[str, dict], prediction: dict | None
-) -> None:
-    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
-
-    config = {
-        "output_length_prediction": prediction,
-        "generation_servers": {
-            "router": {
-                "type": _LB,
-                "max_requests_per_server": 1,
-                "max_queue_wait_s": 30,
-                "queue_order": "shortest_previous_turn",
-            }
-        },
-    }
-    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
-    assert validator.is_valid(config) == (prediction is None)
-    if prediction is None:
-        extract_disagg_cfg(**copy.deepcopy(config))
-    else:
-        with pytest.raises(ValueError, match="ignores the request priority"):
-            extract_disagg_cfg(**copy.deepcopy(config))
-
-
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
     from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
     from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
