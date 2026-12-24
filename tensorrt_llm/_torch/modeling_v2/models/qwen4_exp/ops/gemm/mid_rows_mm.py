@@ -84,10 +84,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-from tensorrt_llm._torch.kernels.tmem_pipeline import (
-    mbarrier_wait_acquire_cluster,
-    release_accumulator_warp,
-)
+from tensorrt_llm._torch.kernels.tmem_pipeline import release_accumulator_warp
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 
@@ -1374,8 +1371,14 @@ class _MidMm:
                 # shared::cluster is the ISA's acquire pattern for it. Unlike .acquire.cluster on
                 # the wait itself it makes ptxas emit no L1 invalidate (the mailbox is shared
                 # memory, which never lives in L1).
-                mbarrier_wait_acquire_cluster(red_mbar_ptr, 0)
-
+                while not prims.mbarrier_try_wait_parity(
+                    red_mbar_ptr,
+                    0,
+                    scope=prims.MBarrierScope.CLUSTER,
+                    order=prims.MemOrder.RELAXED,
+                ):
+                    pass
+                prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
                 sw2 = cutlass.Float32(1.0)
                 if const_expr(self.w_mode == 1):
                     sw2 = _ldg_f32(sw_base)
