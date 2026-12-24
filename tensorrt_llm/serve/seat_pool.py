@@ -134,28 +134,25 @@ _Entry = TypeVar("_Entry", Tuple[_Rank, int, Waiter], Tuple[float, int, Waiter])
 
 
 class _Bucket:
-    """The waiters that exclude one server: by (-priority, seq) and by (arrival, seq).
+    """The waiters that exclude one server: by (rank, seq), and all of them by (arrival, seq).
 
-    ranked holds the (-priority, seq) entries. With by_size, it holds ((size, arrival), seq)
-    entries of the waiters with a size instead, and unsized holds the others by (arrival, seq).
+    ranked holds the waiters with a rank (see SeatPool.rank); unsized holds the others, the waiters
+    without a size under shortest_previous_turn, by (arrival, seq).
     """
 
-    __slots__ = ("ranked", "by_arrival", "unsized", "by_size", "live")
+    __slots__ = ("ranked", "by_arrival", "unsized", "live")
 
-    def __init__(self, by_size: bool = False) -> None:
+    def __init__(self) -> None:
         self.ranked: List[Tuple[_Rank, int, Waiter]] = []
         self.by_arrival: List[Tuple[float, int, Waiter]] = []
         self.unsized: List[Tuple[float, int, Waiter]] = []
-        self.by_size = by_size
         self.live = 0
 
-    def push(self, waiter: Waiter) -> None:
-        if not self.by_size:
-            heapq.heappush(self.ranked, (-waiter.priority, waiter.seq, waiter))
-        elif waiter.size_s is None:
+    def push(self, waiter: Waiter, rank: Optional[_Rank]) -> None:
+        if rank is None:
             heapq.heappush(self.unsized, (waiter.arrival, waiter.seq, waiter))
         else:
-            heapq.heappush(self.ranked, ((waiter.size_s, waiter.arrival), waiter.seq, waiter))
+            heapq.heappush(self.ranked, (rank, waiter.seq, waiter))
         heapq.heappush(self.by_arrival, (waiter.arrival, waiter.seq, waiter))
         self.live += 1
 
@@ -195,15 +192,8 @@ class _Bucket:
                 return oldest
         return None
 
-    def first(self, now: float, max_wait_s: Optional[float]) -> Optional[Waiter]:
-        """Its first waiter: the earliest arrival if that one is aged, else the highest priority."""
-        oldest = self.aged(now, max_wait_s)
-        if oldest is not None:
-            return oldest
-        return self._top(self.ranked)
-
-    def shortest(self) -> Tuple[Optional[Waiter], Optional[Waiter]]:
-        """With by_size: its shortest sized waiter and its earliest unsized one."""
+    def tops(self) -> Tuple[Optional[Waiter], Optional[Waiter]]:
+        """Its first ranked waiter and its earliest waiter without a rank."""
         return self._top(self.ranked), self._top(self.unsized)
 
 
@@ -343,8 +333,8 @@ class SeatPool:
         self._waiters[rid] = waiter
         bucket = self._buckets.get(exclude)
         if bucket is None:
-            bucket = self._buckets[exclude] = _Bucket(self._by_size)
-        bucket.push(waiter)
+            bucket = self._buckets[exclude] = _Bucket()
+        bucket.push(waiter, self.rank(waiter))
         if deadline is not None:
             heapq.heappush(self._deadlines, (deadline, waiter.seq, waiter))
         return waiter
@@ -402,72 +392,55 @@ class SeatPool:
     def _is_aged(self, waiter: Waiter, now: float) -> bool:
         return self.max_wait_s is not None and now - waiter.arrival >= self.max_wait_s
 
+    def rank(self, waiter: Waiter) -> Optional[_Rank]:
+        """A waiter's place among those not aged, smaller first.
+
+        It is -priority, or (size, arrival) with shortest_previous_turn. None for a waiter without a
+        size, which keeps its arrival position instead.
+        """
+        if not self._by_size:
+            return -waiter.priority
+        return None if waiter.size_s is None else (waiter.size_s, waiter.arrival)
+
     def sort_key(self, waiter: Waiter, now: float) -> Tuple:
-        """Smaller goes first: aged waiters by (arrival, seq), then the rest by (-priority, seq)."""
+        """Smaller goes first: aged waiters by (arrival, seq), then ranked waiters by (rank, seq)."""
         if self._is_aged(waiter, now):
             return (0, waiter.arrival, waiter.seq)
-        return (1, -waiter.priority, waiter.seq)
+        return (1, self.rank(waiter), waiter.seq)
 
     def pick(self, free_servers: Sequence[str]) -> Optional[Tuple[Waiter, List[str]]]:
         """The first waiter in order that may use one of ``free_servers``, with those servers."""
         if not self._waiters or not free_servers:
             return None
         now = self._pick_now = self._clock()
-        if self._by_size:
-            return self._pick_shortest(free_servers, now)
         best, best_key, best_servers = None, None, None
+        # The earliest waiter without a rank, which no later arrival may pass.
+        early, early_servers = None, None
         for exclude, bucket in self._buckets.items():
             servers = (
                 list(free_servers) if exclude is None else [s for s in free_servers if s != exclude]
             )
             if not servers:
                 continue
-            waiter = bucket.first(now, self.max_wait_s)
+            waiter = bucket.aged(now, self.max_wait_s)
+            if waiter is None:
+                waiter, unranked = bucket.tops()
+                if unranked is not None and (
+                    early is None or (unranked.arrival, unranked.seq) < (early.arrival, early.seq)
+                ):
+                    early, early_servers = unranked, servers
             if waiter is None:
                 continue
             key = self.sort_key(waiter, now)
             if best_key is None or key < best_key:
                 best, best_key, best_servers = waiter, key, servers
+        if early is not None and (
+            best is None or (best_key[0] == 1 and early.arrival <= best.arrival)
+        ):
+            return early, early_servers
         if best is None:
             return None
         return best, best_servers
-
-    def _pick_shortest(
-        self, free_servers: Sequence[str], now: float
-    ) -> Optional[Tuple[Waiter, List[str]]]:
-        """:meth:`pick` for shortest_previous_turn.
-
-        Aged waiters go first, earliest arrival first. Otherwise the shortest sized waiter goes,
-        unless an unsized waiter arrived no later than it: the earliest such one goes then.
-        """
-        aged, sized, unsized = [], [], []
-        for exclude, bucket in self._buckets.items():
-            servers = (
-                list(free_servers) if exclude is None else [s for s in free_servers if s != exclude]
-            )
-            if not servers:
-                continue
-            oldest = bucket.aged(now, self.max_wait_s)
-            if oldest is not None:
-                aged.append(((oldest.arrival, oldest.seq), oldest, servers))
-                continue
-            shortest, earliest = bucket.shortest()
-            if shortest is not None:
-                sized.append(((shortest.size_s, shortest.arrival, shortest.seq), shortest, servers))
-            if earliest is not None:
-                unsized.append(((earliest.arrival, earliest.seq), earliest, servers))
-        if aged:
-            _, waiter, servers = min(aged, key=lambda c: c[0])
-            return waiter, servers
-        best_sized = min(sized, key=lambda c: c[0]) if sized else None
-        best_unsized = min(unsized, key=lambda c: c[0]) if unsized else None
-        if best_unsized is not None and (
-            best_sized is None or best_unsized[1].arrival <= best_sized[1].arrival
-        ):
-            return best_unsized[1], best_unsized[2]
-        if best_sized is not None:
-            return best_sized[1], best_sized[2]
-        return None
 
     def record_finish(self, rid: int, success: bool, turn_completed: Optional[bool] = None) -> None:
         """A seated request finished; its seat time sizes its conversation if the turn completed.

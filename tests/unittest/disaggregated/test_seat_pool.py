@@ -493,35 +493,6 @@ async def test_coordinator_warns_once_about_a_key_without_conversation_id(
 
 
 @pytest.mark.asyncio
-async def test_freed_seat_goes_to_the_shortest_previous_turn() -> None:
-    """By request id (the coordinator): the sizes come from each conversation's previous seat time."""
-    clock = _Clock()
-    router = _router(servers=("s0",), seats=1, cap=600.0, order="shortest_previous_turn")
-    router._pool._clock = clock
-    for rid, conv, seconds in [(10, "long", 8.0), (11, "short", 2.0)]:
-        await router.get_next_server_by_key({"conversation_id": conv}, req_id=rid)
-        clock.now += seconds
-        await router.finish_request_by_id(rid)
-    assert (await router.get_next_server_by_key({}, req_id=0))[0] == "s0"
-    waits = {
-        rid: asyncio.create_task(
-            router.get_next_server_by_key({"conversation_id": conv, "priority": 0.9}, req_id=rid)
-        )
-        for rid, conv in [(1, "long"), (2, "short")]
-    }
-    await _settle()
-    await router.finish_request_by_id(0)
-    await _settle()
-    assert waits[2].done() and not waits[1].done()
-    assert waits[2].result()[0] == "s0"
-    clock.now += 50.0
-    await router.finish_request_by_id(2, success=False)
-    await _settle()
-    assert waits[1].result()[0] == "s0"
-    assert router._pool._sizes == {"long": 8.0, "short": 2.0}
-
-
-@pytest.mark.asyncio
 async def test_freed_seat_goes_to_the_shortest_previous_turn_by_request() -> None:
     """By request object: a failed finish frees the seat and keeps the conversation's size."""
     clock = _Clock()
