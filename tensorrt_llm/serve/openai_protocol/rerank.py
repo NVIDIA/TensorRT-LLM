@@ -19,7 +19,7 @@
 import uuid
 from typing import Literal
 
-from pydantic import Field, NonNegativeInt, PositiveInt
+from pydantic import Field, NonNegativeInt, PositiveInt, field_validator
 
 from tensorrt_llm.serve.openai_protocol.common import OpenAIBaseModel
 
@@ -102,6 +102,15 @@ class RerankV2Request(OpenAIBaseModel):
         default=None,
         description="TensorRT-LLM task-instruction extension for Qwen3-Reranker."
     )
+
+    @field_validator("max_tokens_per_doc", mode="before")
+    @classmethod
+    def default_null_max_tokens_per_doc(cls, value):
+        # Cohere reads an explicit null as unset. LangChain's CohereRerank
+        # always sends it.
+        if value is None:
+            return cls.model_fields["max_tokens_per_doc"].default
+        return value
 
 
 class RerankV2Result(OpenAIBaseModel):

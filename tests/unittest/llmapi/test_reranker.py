@@ -239,6 +239,13 @@ def test_request_schema_limit_validation():
             documents=["document"],
             priority=1000,
         )
+    with pytest.raises(ValueError):
+        RerankV2Request(
+            model="reranker",
+            query="query",
+            documents=["document"],
+            max_tokens_per_doc=0,
+        )
 
 
 @pytest.mark.asyncio
@@ -408,6 +415,29 @@ async def test_v2_rejects_nonzero_priority(tmp_path):
         response = await server._rerank(request)
 
         assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_v2_null_max_tokens_per_doc_uses_default(tmp_path):
+    # LangChain's CohereRerank always sends "max_tokens_per_doc": null. Cohere reads it as unset.
+    document = "d" * 5000
+    request = RerankV2Request.model_validate(
+        {
+            "model": "reranker",
+            "query": "query",
+            "documents": [document],
+            "top_n": 3,
+            "max_tokens_per_doc": None,
+        }
+    )
+    assert request.max_tokens_per_doc == 4096
+    with _server(tmp_path, [0.0], max_seq_len=8192, max_num_tokens=8192) as server:
+        response = await server._rerank(request)
+
+        assert response.status_code == 200
+        assert server.tokenizer.decode(
+            server.encode_batcher.inputs[0]
+        ) == format_qwen3_rerank_prompt("query", document[:4096])
 
 
 @pytest.mark.asyncio
