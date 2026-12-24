@@ -103,7 +103,9 @@ class RerankV2Request(OpenAIBaseModel):
         description="TensorRT-LLM task-instruction extension for Qwen3-Reranker."
     )
 
-    @field_validator("max_tokens_per_doc", mode="before")
+    @field_validator("max_tokens_per_doc",
+                     mode="before",
+                     json_schema_input_type=PositiveInt | None)
     @classmethod
     def default_null_max_tokens_per_doc(cls, value):
         # Cohere reads an explicit null as unset. LangChain's CohereRerank

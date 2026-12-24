@@ -431,6 +431,8 @@ async def test_v2_null_max_tokens_per_doc_uses_default(tmp_path):
         }
     )
     assert request.max_tokens_per_doc == 4096
+    schema = RerankV2Request.model_json_schema(mode="validation")
+    assert {"type": "null"} in schema["properties"]["max_tokens_per_doc"]["anyOf"]
     with _server(tmp_path, [0.0], max_seq_len=8192, max_num_tokens=8192) as server:
         response = await server._rerank(request)
 
