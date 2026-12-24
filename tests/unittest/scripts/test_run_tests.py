@@ -1017,6 +1017,7 @@ class RunPytestTest(unittest.TestCase):
     def test_collect_proc_candidates_filters_by_min_starttime_and_uid(self) -> None:
         uid = os.getuid()
         self_pid = os.getpid()
+        base_pid = max(self_pid + 1000, 1000)
 
         class _FakeEntry:
             def __init__(self, st_uid: int) -> None:
@@ -1027,45 +1028,125 @@ class RunPytestTest(unittest.TestCase):
 
         entries = [
             (self_pid, _FakeEntry(uid), self_pid, 500),
-            (1001, _FakeEntry(uid), 1001, 499),
-            (1002, _FakeEntry(uid + 1), 1002, 500),
-            (1003, _FakeEntry(uid), 1003, 500),
-            (1004, _FakeEntry(uid), 1004, 650),
+            (base_pid + 1, _FakeEntry(uid), base_pid + 1, 499),
+            (base_pid + 2, _FakeEntry(uid + 1), base_pid + 2, 500),
+            (base_pid + 3, _FakeEntry(uid), base_pid + 3, 500),
+            (base_pid + 4, _FakeEntry(uid), base_pid + 4, 650),
         ]
         with mock.patch.object(execution, "_iter_live_proc_entries", return_value=iter(entries)):
-            self.assertEqual(execution._collect_proc_candidates(min_starttime=500), [1003, 1004])
+            self.assertEqual(
+                execution._collect_proc_candidates(min_starttime=500),
+                [base_pid + 3, base_pid + 4],
+            )
 
-    def test_scan_proc_candidates_with_helper_bounds_stalled_scan(self) -> None:
-        stalled_script = (
-            "import sys, time\nsys.stdout.write('4242\\n')\nsys.stdout.flush()\ntime.sleep(30)\n"
-        )
+    def test_scan_proc_candidates_with_helper_isolates_stalled_candidate_and_reports_errors(
+        self,
+    ) -> None:
+        import selectors
+
+        proc_root = _tmp_dir(self) / "proc"
+        (proc_root / "101").mkdir(parents=True)
+        (proc_root / "102").mkdir(parents=True)
+        os.mkfifo(proc_root / "101" / "environ")
+        (proc_root / "102" / "environ").write_bytes(b"OTHER=1\x00K=V\x00")
+
         real_popen = subprocess.Popen
         spawned: list[subprocess.Popen] = []
 
-        def _fake_helper_popen(*args, **kwargs):
-            proc = real_popen(
-                [sys.executable, "-S", "-c", stalled_script],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
+        def _popen_after_match_ready(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
             spawned.append(proc)
+            assert proc.stdout is not None
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
+                ready = sel.select(timeout=5.0)
+            self.assertTrue(ready, "helper did not emit match past blocked candidate in time")
             return proc
 
         captured = io.StringIO()
-        t0 = time.monotonic()
+        try:
+            with (
+                mock.patch.object(execution, "_TAGGED_SCAN_TIMEOUT_SECS", 0.25),
+                mock.patch.object(
+                    execution.subprocess, "Popen", side_effect=_popen_after_match_ready
+                ),
+                mock.patch.object(execution.sys, "stdout", captured),
+            ):
+                t0 = time.monotonic()
+                result = execution._scan_proc_candidates_with_helper(
+                    [101, 102], b"K=V", proc_root=str(proc_root)
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(result, execution._TaggedScanResult([102], False))
+            self.assertLess(elapsed, 3.0)
+            self.assertIn("Tagged process scan timed out", captured.getvalue())
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(spawned[0].poll())
+
+            # Helper spawn failures and non-zero exits must report an incomplete scan
+            # immediately without falling back to an unbounded in-process /proc read.
+            def _failing_helper_popen(*args, **kwargs):
+                proc = real_popen(
+                    [
+                        sys.executable,
+                        "-S",
+                        "-c",
+                        "import sys; sys.stdout.write('102\\n'); sys.stdout.flush(); sys.exit(1)",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                spawned.append(proc)
+                return proc
+
+            for label, popen_side_effect, expected_pids, expected_log in (
+                (
+                    "oserror",
+                    OSError("spawn failed"),
+                    [],
+                    "Tagged process scan helper failed to start",
+                ),
+                (
+                    "nonzero_exit",
+                    _failing_helper_popen,
+                    [102],
+                    "Tagged process scan helper exited with status 1",
+                ),
+            ):
+                with self.subTest(error=label):
+                    err_captured = io.StringIO()
+                    with (
+                        mock.patch.object(
+                            execution.subprocess, "Popen", side_effect=popen_side_effect
+                        ),
+                        mock.patch.object(execution.sys, "stdout", err_captured),
+                    ):
+                        t0 = time.monotonic()
+                        err_result = execution._scan_proc_candidates_with_helper(
+                            [101, 102], b"K=V", proc_root=str(proc_root)
+                        )
+                    self.assertEqual(err_result, execution._TaggedScanResult(expected_pids, False))
+                    self.assertLess(time.monotonic() - t0, 3.0)
+                    self.assertIn(expected_log, err_captured.getvalue())
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+    def test_cleanup_leftover_tagged_processes_warns_on_incomplete_scan(self) -> None:
+        captured = io.StringIO()
         with (
-            mock.patch.object(execution, "_TAGGED_SCAN_TIMEOUT_SECS", 0.25),
-            mock.patch.object(execution.subprocess, "Popen", side_effect=_fake_helper_popen),
+            mock.patch.object(
+                execution,
+                "_scan_tagged_pids",
+                return_value=execution._TaggedScanResult([], False),
+            ),
             mock.patch.object(execution.sys, "stdout", captured),
         ):
-            matched = execution._scan_proc_candidates_with_helper([4242, 4243], b"K=V")
-        elapsed = time.monotonic() - t0
-        self.assertEqual(matched, [4242])
-        self.assertLess(elapsed, 3.0)
-        self.assertIn("Tagged process scan timed out", captured.getvalue())
-        self.assertEqual(len(spawned), 1)
-        self.assertIsNotNone(spawned[0].poll())
+            execution._cleanup_leftover_tagged_processes("tag-1", min_starttime=12345)
+        self.assertIn("Tagged process scan was incomplete", captured.getvalue())
 
     def test_kill_process_tree_signals_group_first_and_skips_in_group_duplicate_sigterm(
         self,
@@ -1074,13 +1155,18 @@ class RunPytestTest(unittest.TestCase):
         fake_proc = mock.Mock()
         fake_proc.pid = 5000
         fake_proc.wait.return_value = 0
+        fake_psutil = SimpleNamespace(
+            Process=mock.Mock(return_value=SimpleNamespace(children=lambda recursive=True: [])),
+            Error=Exception,
+            wait_procs=mock.Mock(return_value=([], [])),
+        )
 
         def _fake_killpg(pgid: int, sig: int) -> None:
             events.append(("killpg", (pgid, sig)))
 
-        def _fake_find_tagged(run_tag, min_starttime=None):
-            events.append(("find_tagged", (run_tag, min_starttime)))
-            return [5000, 5001, 6000] if len(events) == 2 else []
+        def _fake_scan_tagged(run_tag, min_starttime=None):
+            events.append(("scan_tagged", (run_tag, min_starttime)))
+            return execution._TaggedScanResult([5000, 5001, 6000] if len(events) == 2 else [], True)
 
         def _fake_getpgid(pid: int) -> int:
             return 5000 if pid in (5000, 5001) else 6000
@@ -1089,17 +1175,19 @@ class RunPytestTest(unittest.TestCase):
             events.append(("signal_pids", (list(pids), sig)))
 
         with (
+            mock.patch.dict(sys.modules, {"psutil": fake_psutil}),
             mock.patch.object(execution.os, "killpg", side_effect=_fake_killpg),
             mock.patch.object(execution.os, "getpgid", side_effect=_fake_getpgid),
-            mock.patch.object(execution, "_find_tagged_pids", side_effect=_fake_find_tagged),
+            mock.patch.object(execution, "_scan_tagged_pids", side_effect=_fake_scan_tagged),
             mock.patch.object(execution, "_record_proc_starttimes", return_value={}),
             mock.patch.object(execution, "_signal_pids", side_effect=_fake_signal_pids),
             mock.patch.object(execution, "_process_group_has_live_members", return_value=False),
         ):
             execution._kill_process_tree(fake_proc, run_tag="tag-1", min_starttime=12345)
 
+        fake_psutil.Process.assert_called_once_with(5000)
         self.assertEqual(events[0], ("killpg", (5000, signal.SIGTERM)))
-        self.assertEqual(events[1], ("find_tagged", ("tag-1", 12345)))
+        self.assertEqual(events[1], ("scan_tagged", ("tag-1", 12345)))
         self.assertEqual(events[2], ("signal_pids", ([6000], signal.SIGTERM)))
 
 

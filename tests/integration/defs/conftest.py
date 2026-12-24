@@ -1192,6 +1192,7 @@ def pytest_configure(config):
     _prefetch_hooks.pytest_configure(config)
     _split_by_model.register_if_enabled(config)
     os.environ.setdefault("TRTLLM_NO_USAGE_STATS", "1")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
 
     # avoid thread leak of tqdm's TMonitor
     tqdm.tqdm.monitor_interval = 0

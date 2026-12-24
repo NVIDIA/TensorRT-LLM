@@ -312,10 +312,11 @@ def _fast_gumbel_sample(tp):
                 all(torch.equal(t, gathered[0]) for t in gathered), ("fast_gumbel_allgather", step)
             )
             if m == rows:
-                for group in range(groups - 1):
-                    counts[group] += torch.bincount(
-                        tokens.view(groups, -1)[group].long(), minlength=vocab
-                    )
+                if tokens.numel() and int(tokens.min()) >= 0 and int(tokens.max()) < vocab:
+                    for group in range(groups - 1):
+                        counts[group] += torch.bincount(
+                            tokens.view(groups, -1)[group].long(), minlength=vocab
+                        )
                 greedy = torch.argmax(full.float(), dim=-1).to(torch.int32)
                 checks.require(
                     torch.equal(tokens.view(groups, -1)[-1], greedy.view(groups, -1)[-1]),

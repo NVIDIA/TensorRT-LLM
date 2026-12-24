@@ -23,6 +23,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Generator
 
+# Disable Ray OpenTelemetry before importing ray so ray_constants caches it.
+os.environ.setdefault("RAY_enable_open_telemetry", "0")
+
 try:
     import ray
 except ModuleNotFoundError:
@@ -64,6 +67,7 @@ def dump_threads(signum, frame):
 def pytest_configure(config):
     _prefetch_hooks.pytest_configure(config)
     os.environ.setdefault("TRTLLM_NO_USAGE_STATS", "1")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
 
     # avoid thread leak of tqdm's TMonitor
     tqdm.tqdm.monitor_interval = 0
@@ -404,6 +408,7 @@ def pytest_sessionstart(session):
         os.environ["TLLM_DISABLE_MPI"] = "1"
         os.environ["TLLM_RAY_FORCE_LOCAL_CLUSTER"] = "1"
         os.environ["RAY_raylet_start_wait_time_s"] = "120"
+        os.environ.setdefault("RAY_enable_open_telemetry", "0")
 
     # To counter TransformerEngine v2.3's lazy_compile deferral,
     # which will cause Pytest thinks there's a thread leakage.
@@ -592,6 +597,7 @@ def setup_ray_cluster() -> Generator[int, None, None]:
     import time
 
     os.environ.setdefault("RAY_raylet_start_wait_time_s", "120")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
     runtime_env = {
         "env_vars": {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1"

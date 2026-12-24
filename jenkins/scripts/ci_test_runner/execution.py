@@ -29,6 +29,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import test_rerun
 
@@ -57,19 +58,45 @@ FAILURE_EVIDENCE_LOG = "failure_evidence.log"
 _RUN_TAG_ENV = "TRTLLM_CI_RUN_TAG"
 _ORPHAN_PIPE_EOF_GRACE_SECS = 2.0
 _TAGGED_SCAN_TIMEOUT_SECS = 2.0
+_TAGGED_SCAN_MAX_WORKERS = 16
 _TAGGED_ENV_SCAN_SCRIPT = (
-    "import sys\n"
-    "needle = sys.argv[1].encode('utf-8')\n"
-    "for raw_pid in sys.argv[2:]:\n"
-    "    try:\n"
-    "        with open(f'/proc/{raw_pid}/environ', 'rb') as fh:\n"
-    "            raw = fh.read()\n"
-    "    except OSError:\n"
-    "        continue\n"
-    "    if needle in raw.split(b'\\x00'):\n"
-    "        sys.stdout.write(raw_pid + '\\n')\n"
-    "        sys.stdout.flush()\n"
+    "import queue, sys, threading\n"
+    "proc_root = sys.argv[1]\n"
+    "needle = sys.argv[2].encode('utf-8')\n"
+    "pids = sys.argv[3:]\n"
+    "work = queue.SimpleQueue()\n"
+    "for raw_pid in pids:\n"
+    "    work.put(raw_pid)\n"
+    "lock = threading.Lock()\n"
+    "def worker():\n"
+    "    while True:\n"
+    "        try:\n"
+    "            raw_pid = work.get_nowait()\n"
+    "        except queue.Empty:\n"
+    "            return\n"
+    "        try:\n"
+    "            with open(f'{proc_root}/{raw_pid}/environ', 'rb') as fh:\n"
+    "                raw = fh.read()\n"
+    "        except OSError:\n"
+    "            continue\n"
+    "        if needle in raw.split(b'\\x00'):\n"
+    "            with lock:\n"
+    "                sys.stdout.write(raw_pid + '\\n')\n"
+    "                sys.stdout.flush()\n"
+    "workers = [\n"
+    "    threading.Thread(target=worker, daemon=True)\n"
+    f"    for _ in range(min(len(pids), {_TAGGED_SCAN_MAX_WORKERS}))\n"
+    "]\n"
+    "for t in workers:\n"
+    "    t.start()\n"
+    "for t in workers:\n"
+    "    t.join()\n"
 )
+
+
+class _TaggedScanResult(NamedTuple):
+    pids: list[int]
+    complete: bool
 
 
 @dataclass
@@ -169,21 +196,13 @@ def _collect_proc_candidates(min_starttime: int | None) -> list[int]:
     return sorted(candidates)
 
 
-def _scan_proc_candidates_in_process(candidate_pids: list[int], needle: bytes) -> list[int]:
-    """Read ``/proc/<pid>/environ`` in-process for ``candidate_pids``."""
-    matched: list[int] = []
-    for pid in candidate_pids:
-        try:
-            raw_env = Path(f"/proc/{pid}/environ").read_bytes()
-        except OSError:
-            continue
-        if needle in raw_env.split(b"\x00"):
-            matched.append(pid)
-    return sorted(matched)
-
-
-def _scan_proc_candidates_with_helper(candidate_pids: list[int], needle: bytes) -> list[int]:
-    """Read ``/proc/<pid>/environ`` in a timed helper subprocess to bound kernel lock stalls."""
+def _scan_proc_candidates_with_helper(
+    candidate_pids: list[int],
+    needle: bytes,
+    *,
+    proc_root: str = "/proc",
+) -> _TaggedScanResult:
+    """Read ``<proc_root>/<pid>/environ`` in a timed helper subprocess to bound lock stalls."""
     helper_env = {k: v for k, v in os.environ.items() if k != _RUN_TAG_ENV}
     try:
         helper = subprocess.Popen(
@@ -192,6 +211,7 @@ def _scan_proc_candidates_with_helper(candidate_pids: list[int], needle: bytes) 
                 "-S",
                 "-c",
                 _TAGGED_ENV_SCAN_SCRIPT,
+                proc_root,
                 needle.decode("utf-8"),
                 *(str(pid) for pid in candidate_pids),
             ],
@@ -200,8 +220,13 @@ def _scan_proc_candidates_with_helper(candidate_pids: list[int], needle: bytes) 
             stderr=subprocess.DEVNULL,
             env=helper_env,
         )
-    except OSError:
-        return _scan_proc_candidates_in_process(candidate_pids, needle)
+    except OSError as exc:
+        print(
+            f"[ORPHAN-CLEANUP] Tagged process scan helper failed to start ({exc}); "
+            "skipping in-process /proc scan.",
+            flush=True,
+        )
+        return _TaggedScanResult([], False)
 
     assert helper.stdout is not None
     fd = helper.stdout.fileno()
@@ -244,12 +269,13 @@ def _scan_proc_candidates_with_helper(candidate_pids: list[int], needle: bytes) 
             helper.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
             pass
+        result = sorted(set(matched))
         print(
             f"[ORPHAN-CLEANUP] Tagged process scan timed out after "
-            f"{_TAGGED_SCAN_TIMEOUT_SECS:.1f}s; continuing with {len(matched)} matched pid(s).",
+            f"{_TAGGED_SCAN_TIMEOUT_SECS:.1f}s; continuing with {len(result)} matched pid(s).",
             flush=True,
         )
-        return sorted(set(matched))
+        return _TaggedScanResult(result, False)
 
     try:
         rc = helper.wait(timeout=1.0)
@@ -262,23 +288,35 @@ def _scan_proc_candidates_with_helper(candidate_pids: list[int], needle: bytes) 
             helper.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
             pass
-        return sorted(set(matched))
+        result = sorted(set(matched))
+        print(
+            f"[ORPHAN-CLEANUP] Tagged process scan helper failed to exit after EOF; "
+            f"continuing with {len(result)} matched pid(s).",
+            flush=True,
+        )
+        return _TaggedScanResult(result, False)
+    result = sorted(set(matched))
     if rc != 0:
-        return _scan_proc_candidates_in_process(candidate_pids, needle)
-    return sorted(set(matched))
+        print(
+            f"[ORPHAN-CLEANUP] Tagged process scan helper exited with status {rc}; "
+            f"continuing with {len(result)} matched pid(s).",
+            flush=True,
+        )
+        return _TaggedScanResult(result, False)
+    return _TaggedScanResult(result, True)
 
 
-def _find_tagged_pids(
+def _scan_tagged_pids(
     run_tag: str | None,
     min_starttime: int | None = None,
-) -> list[int]:
-    """Return live non-zombie PIDs carrying ``TRTLLM_CI_RUN_TAG=<run_tag>``."""
+) -> _TaggedScanResult:
+    """Return live non-zombie PIDs carrying ``TRTLLM_CI_RUN_TAG=<run_tag>`` and completeness."""
     if not run_tag:
-        return []
+        return _TaggedScanResult([], True)
     if Path("/proc").is_dir():
         candidates = _collect_proc_candidates(min_starttime)
         if not candidates:
-            return []
+            return _TaggedScanResult([], True)
         needle = f"{_RUN_TAG_ENV}={run_tag}".encode()
         return _scan_proc_candidates_with_helper(candidates, needle)
 
@@ -287,7 +325,7 @@ def _find_tagged_pids(
     try:
         import psutil
     except ImportError:
-        return []
+        return _TaggedScanResult([], True)
     pids: list[int] = []
     for proc in psutil.process_iter(["pid", "status", "uids"]):
         pid = proc.info["pid"]
@@ -301,7 +339,7 @@ def _find_tagged_pids(
                 pids.append(pid)
         except psutil.Error:
             continue
-    return sorted(pids)
+    return _TaggedScanResult(sorted(pids), True)
 
 
 def _record_proc_starttimes(pids: list[int]) -> dict[int, int]:
@@ -378,13 +416,52 @@ def _signal_pids(pids: list[int] | set[int], sig: int) -> None:
             pass
 
 
+def _wait_for_tagged_exit(
+    run_tag: str | None,
+    min_starttime: int | None,
+    tracked: dict[int, int],
+    *,
+    timeout: float,
+    poll_interval: float = 0.02,
+    check_pgid: int | None = None,
+) -> tuple[bool, _TaggedScanResult | None]:
+    """Wait until tracked PIDs (and optional process group) exit and a scan finds none."""
+    last_scan: _TaggedScanResult | None = None
+    next_scan_at = 0.0
+
+    def _done() -> bool:
+        nonlocal last_scan, next_scan_at
+        if check_pgid is not None and _process_group_has_live_members(check_pgid):
+            return False
+        if _has_live_known_pids(tracked):
+            return False
+        if time.monotonic() < next_scan_at:
+            return False
+        last_scan = _scan_tagged_pids(run_tag, min_starttime=min_starttime)
+        if not last_scan.complete or not last_scan.pids:
+            return True
+        next_scan_at = time.monotonic() + 0.1
+        return False
+
+    finished = _wait_until(_done, timeout=timeout, poll_interval=poll_interval)
+    verified = finished and (last_scan is not None and last_scan.complete and not last_scan.pids)
+    return verified, last_scan
+
+
 def _cleanup_leftover_tagged_processes(
     run_tag: str | None,
     min_starttime: int | None = None,
 ) -> None:
     """Terminate surviving detached descendants tagged with ``run_tag``."""
-    leftover = _find_tagged_pids(run_tag, min_starttime=min_starttime)
+    initial_scan = _scan_tagged_pids(run_tag, min_starttime=min_starttime)
+    leftover = initial_scan.pids
     if not leftover:
+        if not initial_scan.complete:
+            print(
+                "[ORPHAN-CLEANUP] WARNING: Tagged process scan was incomplete; "
+                "surviving descendants could not be verified.",
+                flush=True,
+            )
         return
     known_starttimes = _record_proc_starttimes(leftover)
     details = ", ".join(_describe_pid(pid) for pid in leftover)
@@ -394,17 +471,16 @@ def _cleanup_leftover_tagged_processes(
         flush=True,
     )
     _signal_pids(leftover, signal.SIGTERM)
-    if not _wait_until(
-        lambda: (
-            not _has_live_known_pids(known_starttimes)
-            and not _find_tagged_pids(run_tag, min_starttime=min_starttime)
-        ),
-        timeout=2.0,
-    ):
-        survivors = _merge_live_known_pids(
-            _find_tagged_pids(run_tag, min_starttime=min_starttime),
-            known_starttimes,
+    verified, last_scan = _wait_for_tagged_exit(
+        run_tag, min_starttime, known_starttimes, timeout=2.0
+    )
+    if not verified:
+        rescan = (
+            last_scan
+            if last_scan is not None
+            else _scan_tagged_pids(run_tag, min_starttime=min_starttime)
         )
+        survivors = _merge_live_known_pids(rescan.pids, known_starttimes)
         if survivors:
             survivor_starttimes = {
                 **known_starttimes,
@@ -417,13 +493,20 @@ def _cleanup_leftover_tagged_processes(
                 flush=True,
             )
             _signal_pids(survivors, signal.SIGKILL)
-            _wait_until(
-                lambda: (
-                    not _has_live_known_pids(survivor_starttimes)
-                    and not _find_tagged_pids(run_tag, min_starttime=min_starttime)
-                ),
-                timeout=2.0,
-                poll_interval=0.01,
+            cleaned, _ = _wait_for_tagged_exit(
+                run_tag, min_starttime, survivor_starttimes, timeout=2.0, poll_interval=0.01
+            )
+            if not cleaned:
+                print(
+                    "[ORPHAN-CLEANUP] WARNING: Descendant cleanup did not confirm full exit "
+                    "after SIGKILL.",
+                    flush=True,
+                )
+        elif not rescan.complete:
+            print(
+                "[ORPHAN-CLEANUP] WARNING: Tagged process rescan was incomplete; "
+                "surviving descendants could not be verified.",
+                flush=True,
             )
 
 
@@ -453,7 +536,8 @@ def _kill_process_tree(
         pg_signaled = True
     except (ProcessLookupError, OSError):
         pass
-    tagged_pids = _find_tagged_pids(run_tag, min_starttime=min_starttime)
+    tagged_scan = _scan_tagged_pids(run_tag, min_starttime=min_starttime)
+    tagged_pids = tagged_scan.pids
     known_starttimes = _record_proc_starttimes(tagged_pids)
     extra_sigterm = _filter_outside_pgid(tagged_pids, proc.pid) if pg_signaled else tagged_pids
     if extra_sigterm:
@@ -467,14 +551,9 @@ def _kill_process_tree(
         proc.wait(timeout=max(0.0, grace_deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         pass
-    if tagged_pids:
-        _wait_until(
-            lambda: (
-                not _has_live_known_pids(known_starttimes)
-                and not _find_tagged_pids(run_tag, min_starttime=min_starttime)
-            ),
-            timeout=max(0.0, grace_deadline - time.monotonic()),
-        )
+    remaining_grace = grace_deadline - time.monotonic()
+    if tagged_pids and remaining_grace > 0:
+        _wait_for_tagged_exit(run_tag, min_starttime, known_starttimes, timeout=remaining_grace)
     if psutil is not None:
         for child in children:
             try:
@@ -488,7 +567,7 @@ def _kill_process_tree(
     except OSError:
         proc.kill()
     remaining_tagged = _merge_live_known_pids(
-        _find_tagged_pids(run_tag, min_starttime=min_starttime),
+        _scan_tagged_pids(run_tag, min_starttime=min_starttime).pids,
         known_starttimes,
     )
     if remaining_tagged:
@@ -506,15 +585,19 @@ def _kill_process_tree(
     # Wait briefly for any reparented non-zombie descendants in the process
     # group to exit after SIGKILL (e.g. a worker still holding stdout after its
     # leader exited), without waiting on unreaped zombies under non-reaping PID 1.
-    _wait_until(
-        lambda: (
-            not _process_group_has_live_members(proc.pid)
-            and not _has_live_known_pids(known_starttimes)
-            and not _find_tagged_pids(run_tag, min_starttime=min_starttime)
-        ),
+    cleaned, _ = _wait_for_tagged_exit(
+        run_tag,
+        min_starttime,
+        known_starttimes,
         timeout=2.0,
         poll_interval=0.01,
+        check_pgid=proc.pid,
     )
+    if not cleaned:
+        print(
+            "[ORPHAN-CLEANUP] WARNING: Descendant cleanup did not confirm full exit after SIGKILL.",
+            flush=True,
+        )
 
 
 class _StdoutLineReader:

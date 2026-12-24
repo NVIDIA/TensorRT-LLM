@@ -1179,21 +1179,37 @@ def test_forked_child_unregisters_hang_dump_and_skips_parent_sigterm_handler(
     xml_path = tmp_path / "results.xml"
     hang_path = tmp_path / "results.hang_traceback.txt"
     script = f"""
-import os, signal, sys, time
+import os, signal, sys, time, types
+import pytest
 sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
 sys.path.insert(0, {str(repo_root / "tests")!r})
 from periodic_junit import PeriodicJUnitXML
 
 reporter = PeriodicJUnitXML({str(xml_path)!r}, dump_hang_traceback=True)
-reporter._setup_hang_dump()
-reporter._register_signal_handlers()
+reporter.pytest_configure(types.SimpleNamespace(option=types.SimpleNamespace()))
+reporter.pending_reports.append(
+    pytest.TestReport(
+        nodeid="pkg/test_ok.py::test_pending",
+        location=("pkg/test_ok.py", 1, "test_pending"),
+        keywords={{}},
+        outcome="passed",
+        longrepr=None,
+        when="call",
+    )
+)
 
+r_fd, w_fd = os.pipe()
 pid = os.fork()
 if pid == 0:
+    os.close(r_fd)
+    os.write(w_fd, b"R")
+    os.close(w_fd)
     time.sleep(30)
     os._exit(0)
 
-time.sleep(0.1)
+os.close(w_fd)
+assert os.read(r_fd, 1) == b"R"
+os.close(r_fd)
 os.kill(pid, signal.SIGTERM)
 _, status = os.waitpid(pid, 0)
 assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, status
@@ -1210,6 +1226,7 @@ if reporter._hang_file is not None:
     assert hang_path.is_file()
     assert hang_path.read_text(encoding="utf-8") == ""
     assert not xml_path.exists()
+    assert "Saving test results" not in proc.stdout
 
 
 def test_report_test_timeout_emits_evidence_and_dumps_hang() -> None:
