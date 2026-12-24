@@ -65,10 +65,10 @@ _B12X_CAPABILITIES = MoEStaticCapability(
 )
 
 # Pinned rather than inherited, so a change in the CUTLASS parent cannot
-# retarget these leaves. ``B12xMoEWrapper`` keeps one workspace across calls
-# (FlashInfer caches it by shape even without CUDA graphs) and, with CUDA
-# graphs, returns a view of its output buffer, which ``_SHARED_MOE_OUTPUT_BUF``
-# also shares across layers.
+# retarget these leaves. With CUDA graphs, ``B12xMoEWrapper`` pre-allocates
+# workspace and output buffers per instance; ``_SHARED_B12X_STATIC_WORKSPACE``,
+# ``_SHARED_B12X_DYNAMIC_WORKSPACE``, and ``_SHARED_MOE_OUTPUT_BUF`` share them
+# across layers.
 _B12X_INPUT_REQUIREMENT = MoEInputRequirement(
     routing_scales_dtype=torch.float32, run_moe_reuses_buffers=True
 )
@@ -100,6 +100,20 @@ def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
 # tensor alive, so the pool drops an entry automatically once all strong
 # references are gone.
 _SHARED_MOE_OUTPUT_BUF: WeakValueDictionary[tuple[int, int, torch.dtype, str], torch.Tensor] = (
+    WeakValueDictionary()
+)
+
+# Shared B12x CUDA-graph workspace pools, keyed by
+# (num_local_experts, num_experts, top_k, hidden_size, intermediate_size,
+# max_num_tokens, quant_mode, activation, device). MoE layers execute
+# sequentially on one CUDA stream, so matching layers reuse one static
+# workspace and one dynamic workspace. Weak values release each entry when
+# every owning wrapper is collected.
+_B12xWorkspaceKey = tuple[int, int, int, int, int, int, str, str, str]
+_SHARED_B12X_STATIC_WORKSPACE: WeakValueDictionary[_B12xWorkspaceKey, object] = (
+    WeakValueDictionary()
+)
+_SHARED_B12X_DYNAMIC_WORKSPACE: WeakValueDictionary[_B12xWorkspaceKey, object] = (
     WeakValueDictionary()
 )
 
@@ -230,6 +244,7 @@ class CuteDslB12xFusedMoEBase:
     """
 
     layer_idx: int | None
+    moe_max_num_tokens: int
 
     #: ``None`` on this family class, which no layer runs on. Each leaf
     #: declares its own; one that did not would get this ``None`` rather than
@@ -360,6 +375,11 @@ class CuteDslB12xFusedMoEBase:
 
         self._b12x_weights: dict | None = None
         self.b12x_wrapper = None
+
+    @property
+    def _b12x_max_num_tokens(self) -> int:
+        """Return the maximum token count that the b12x wrapper must support."""
+        return self.moe_max_num_tokens
 
     def _get_quant_method(self) -> object:
         """The b12x-aware NVFP4 quant method; its ``transform_weights`` attaches
@@ -506,6 +526,11 @@ class FlashinferCutedslNvfp4Impl(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl
     # decode (m=1) and stays robust against future chunked-prefill splits
     # that might shrink prefill chunk size.
     _PREFILL_VIA_CUTLASS_THRESHOLD = 64
+
+    @property
+    def _b12x_max_num_tokens(self) -> int:
+        """Cap the b12x wrapper capacity below the CUTLASS prefill threshold."""
+        return max(1, min(self.moe_max_num_tokens, self._PREFILL_VIA_CUTLASS_THRESHOLD - 1))
 
     def _route_to_cutlass(self, x) -> bool:
         """Return ``True`` iff this call should take the inherited CUTLASS path.

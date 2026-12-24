@@ -29,6 +29,8 @@ import torch
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassNvfp4Impl
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x import (
+    _SHARED_B12X_DYNAMIC_WORKSPACE,
+    _SHARED_B12X_STATIC_WORKSPACE,
     _SHARED_MOE_OUTPUT_BUF,
     CuteDslB12xFusedMoE,
     FlashinferCutedslNvfp4Impl,
@@ -1087,3 +1089,272 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
         assert len(_SHARED_MOE_OUTPUT_BUF) == 0
     finally:
         _SHARED_MOE_OUTPUT_BUF.clear()
+
+
+def _install_fake_flashinfer_with_workspaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, list]:
+    """Install a fake flashinfer package whose ``B12xMoEWrapper`` mirrors the
+    shared workspace and output constructor parameters."""
+
+    class _FakeWorkspace:
+        def __init__(self, kind: str, max_num_tokens: int) -> None:
+            self.kind = kind
+            self.max_num_tokens = max_num_tokens
+
+    records: dict[str, list] = {
+        "calls": [],
+        "static_allocs": [],
+        "dynamic_allocs": [],
+        "output_allocs": [],
+    }
+
+    class _FakeB12xWrapper:
+        def __init__(
+            self,
+            *,
+            num_experts: int,
+            top_k: int,
+            hidden_size: int,
+            intermediate_size: int,
+            use_cuda_graph: bool = False,
+            max_num_tokens: int = 4096,
+            activation: str = "silu",
+            quant_mode: str = "nvfp4",
+            shared_static_workspace: object | None = None,
+            shared_dynamic_workspace: object | None = None,
+            shared_output: torch.Tensor | None = None,
+        ) -> None:
+            records["calls"].append(
+                {
+                    "num_experts": num_experts,
+                    "top_k": top_k,
+                    "hidden_size": hidden_size,
+                    "intermediate_size": intermediate_size,
+                    "use_cuda_graph": use_cuda_graph,
+                    "max_num_tokens": max_num_tokens,
+                    "activation": activation,
+                    "quant_mode": quant_mode,
+                    "shared_static_workspace": shared_static_workspace,
+                    "shared_dynamic_workspace": shared_dynamic_workspace,
+                    "shared_output": shared_output,
+                }
+            )
+            if not use_cuda_graph:
+                assert shared_static_workspace is None
+                assert shared_dynamic_workspace is None
+                assert shared_output is None
+                self._static_workspace = None
+                self._dynamic_workspace = None
+                self._moe_output = None
+                return
+
+            if shared_static_workspace is None:
+                shared_static_workspace = _FakeWorkspace("static", max_num_tokens)
+                records["static_allocs"].append(shared_static_workspace)
+            self._static_workspace = shared_static_workspace
+
+            if quant_mode != "w4a16" and max_num_tokens >= 64:
+                if shared_dynamic_workspace is None:
+                    shared_dynamic_workspace = _FakeWorkspace("dynamic", max_num_tokens)
+                    records["dynamic_allocs"].append(shared_dynamic_workspace)
+                self._dynamic_workspace = shared_dynamic_workspace
+            else:
+                self._dynamic_workspace = shared_dynamic_workspace
+
+            if shared_output is None:
+                shared_output = torch.empty((max_num_tokens, hidden_size), dtype=torch.bfloat16)
+                records["output_allocs"].append(shared_output)
+            self._moe_output = shared_output
+
+    def _convert_sf_to_mma_layout(scales, *, m, k, num_groups):
+        del m, k, num_groups
+        return scales
+
+    flashinfer = types.ModuleType("flashinfer")
+    flashinfer.__version__ = "0.7.3"
+    flashinfer.B12xMoEWrapper = _FakeB12xWrapper
+    cute_dsl = types.ModuleType("flashinfer.cute_dsl")
+    utils = types.ModuleType("flashinfer.cute_dsl.utils")
+    utils.convert_sf_to_mma_layout = _convert_sf_to_mma_layout
+    monkeypatch.setitem(sys.modules, "flashinfer", flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl", cute_dsl)
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.utils", utils)
+    return records
+
+
+def _clear_b12x_shared_pools() -> None:
+    _SHARED_MOE_OUTPUT_BUF.clear()
+    _SHARED_B12X_STATIC_WORKSPACE.clear()
+    _SHARED_B12X_DYNAMIC_WORKSPACE.clear()
+
+
+def test_nvfp4_leaf_caps_b12x_max_num_tokens_below_cutlass_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``FlashinferCutedslNvfp4Impl`` routes ``>= 64`` tokens to CUTLASS, so its
+    wrapper caps ``max_num_tokens`` below the threshold; W4A16 keeps full capacity."""
+    records = _install_fake_flashinfer_with_workspaces(monkeypatch)
+    _clear_b12x_shared_pools()
+    try:
+        nvfp4_large = _build_b12x_leaf(
+            leaf_cls=FlashinferCutedslNvfp4Impl,
+            quant_algo=QuantAlgo.NVFP4,
+            max_num_tokens=8192,
+            use_cuda_graph=True,
+        )
+        nvfp4_small = _build_b12x_leaf(
+            leaf_cls=FlashinferCutedslNvfp4Impl,
+            quant_algo=QuantAlgo.NVFP4,
+            max_num_tokens=32,
+            use_cuda_graph=True,
+        )
+        w4a16_large = _build_b12x_leaf(
+            leaf_cls=FlashinferCutedslW4a16Nvfp4Impl,
+            quant_algo=QuantAlgo.W4A16_NVFP4,
+            max_num_tokens=8192,
+            use_cuda_graph=True,
+        )
+
+        expected_cap = FlashinferCutedslNvfp4Impl._PREFILL_VIA_CUTLASS_THRESHOLD - 1
+        assert records["calls"][0]["max_num_tokens"] == expected_cap
+        assert nvfp4_large.b12x_wrapper._dynamic_workspace is None
+        assert records["calls"][1]["max_num_tokens"] == 32
+        assert records["calls"][2]["max_num_tokens"] == 8192
+        assert w4a16_large.b12x_wrapper._moe_output.shape[0] == 8192
+        assert nvfp4_small.b12x_wrapper._moe_output.shape[0] == 32
+    finally:
+        _clear_b12x_shared_pools()
+
+
+@pytest.mark.parametrize("leaf_cls,quant_algo", B12X_LEAVES, ids=LEAF_IDS)
+def test_shared_workspaces_reused_across_layers_refit_and_released(
+    leaf_cls: type[FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl],
+    quant_algo: QuantAlgo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching CUDA-graph layers pass shared workspaces and output buffers into
+    ``B12xMoEWrapper``, preserve them across refit, and release them on teardown."""
+    records = _install_fake_flashinfer_with_workspaces(monkeypatch)
+    _clear_b12x_shared_pools()
+    try:
+        non_graph = _build_b12x_leaf(
+            leaf_cls=leaf_cls,
+            quant_algo=quant_algo,
+            max_num_tokens=128,
+            use_cuda_graph=False,
+        )
+        assert non_graph.b12x_wrapper._static_workspace is None
+        assert len(_SHARED_B12X_STATIC_WORKSPACE) == 0
+        assert len(_SHARED_B12X_DYNAMIC_WORKSPACE) == 0
+        assert len(_SHARED_MOE_OUTPUT_BUF) == 0
+
+        layer_one = _build_b12x_leaf(
+            leaf_cls=leaf_cls,
+            quant_algo=quant_algo,
+            max_num_tokens=128,
+            use_cuda_graph=True,
+        )
+        layer_two = _build_b12x_leaf(
+            leaf_cls=leaf_cls,
+            quant_algo=quant_algo,
+            max_num_tokens=128,
+            use_cuda_graph=True,
+        )
+
+        # Second layer receives the pooled buffers before wrapper construction,
+        # so only one static workspace and one output buffer are allocated.
+        assert len(records["static_allocs"]) == 1
+        assert len(records["output_allocs"]) == 1
+        assert (
+            records["calls"][-1]["shared_static_workspace"]
+            is layer_one.b12x_wrapper._static_workspace
+        )
+        assert records["calls"][-1]["shared_output"] is layer_one.b12x_wrapper._moe_output
+        assert layer_two.b12x_wrapper._static_workspace is layer_one.b12x_wrapper._static_workspace
+        assert layer_two.b12x_wrapper._moe_output is layer_one.b12x_wrapper._moe_output
+        assert len(_SHARED_B12X_STATIC_WORKSPACE) == 1
+        assert len(_SHARED_MOE_OUTPUT_BUF) == 1
+
+        ws_ref = weakref.ref(layer_one.b12x_wrapper._static_workspace)
+        out_ref = weakref.ref(layer_one.b12x_wrapper._moe_output)
+        del layer_two
+        gc.collect()
+
+        # Same-layer refit reuses the live pooled workspace and output buffer.
+        with (
+            patch.object(
+                NVFP4CutlassFusedMoEMethod, "load_expert_weights_to_dst", return_value=None
+            ),
+            patch.object(NVFP4CutlassFusedMoEMethod, "load_quant_scales", return_value=None),
+            patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
+        ):
+            layer_one.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)
+            layer_one.post_load_weights()
+
+        assert len(records["static_allocs"]) == 1
+        assert len(records["output_allocs"]) == 1
+        assert layer_one.b12x_wrapper._static_workspace is ws_ref()
+        assert layer_one.b12x_wrapper._moe_output is out_ref()
+
+        # Drop records' strong refs so teardown collects the pooled objects.
+        records["calls"].clear()
+        records["static_allocs"].clear()
+        records["dynamic_allocs"].clear()
+        records["output_allocs"].clear()
+        del layer_one
+        gc.collect()
+        assert ws_ref() is None
+        assert out_ref() is None
+        assert len(_SHARED_B12X_STATIC_WORKSPACE) == 0
+        assert len(_SHARED_B12X_DYNAMIC_WORKSPACE) == 0
+        assert len(_SHARED_MOE_OUTPUT_BUF) == 0
+    finally:
+        _clear_b12x_shared_pools()
+
+
+def test_shared_dynamic_workspace_reused_and_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ``B12xMoEWrapper`` allocates a dynamic workspace, matching layers
+    reuse it through ``shared_dynamic_workspace`` and release it on teardown."""
+    records = _install_fake_flashinfer_with_workspaces(monkeypatch)
+    _clear_b12x_shared_pools()
+    try:
+        # Raise the cutlass threshold above 64 so the fake wrapper allocates a
+        # dynamic workspace as FlashInfer does for large token capacities.
+        monkeypatch.setattr(FlashinferCutedslNvfp4Impl, "_PREFILL_VIA_CUTLASS_THRESHOLD", 256)
+        layer_one = _build_b12x_leaf(
+            leaf_cls=FlashinferCutedslNvfp4Impl,
+            quant_algo=QuantAlgo.NVFP4,
+            max_num_tokens=256,
+            use_cuda_graph=True,
+        )
+        layer_two = _build_b12x_leaf(
+            leaf_cls=FlashinferCutedslNvfp4Impl,
+            quant_algo=QuantAlgo.NVFP4,
+            max_num_tokens=256,
+            use_cuda_graph=True,
+        )
+
+        assert len(records["dynamic_allocs"]) == 1
+        assert (
+            records["calls"][-1]["shared_dynamic_workspace"]
+            is layer_one.b12x_wrapper._dynamic_workspace
+        )
+        assert (
+            layer_two.b12x_wrapper._dynamic_workspace is layer_one.b12x_wrapper._dynamic_workspace
+        )
+        assert len(_SHARED_B12X_DYNAMIC_WORKSPACE) == 1
+
+        dyn_ref = weakref.ref(layer_one.b12x_wrapper._dynamic_workspace)
+        records["calls"].clear()
+        records["static_allocs"].clear()
+        records["dynamic_allocs"].clear()
+        records["output_allocs"].clear()
+        del layer_one, layer_two
+        gc.collect()
+        assert dyn_ref() is None
+        assert len(_SHARED_B12X_DYNAMIC_WORKSPACE) == 0
+    finally:
+        _clear_b12x_shared_pools()
