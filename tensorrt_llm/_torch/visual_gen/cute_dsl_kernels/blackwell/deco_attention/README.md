@@ -229,11 +229,12 @@ keys that far below its maximum loses that mass. V smoothing subtracts from V it
 the cast and adds them back weighted by the block sums of P.
 
 **Key ordering.** On all kernel families and PV formats (`fp8` and `nvfp4`), preparation gathers K and V through a
-deterministic seed-0 permutation (`key_order`) shared across all heads. Valid visual keys (`tag == 0`, or all valid
-keys when no `key_tags` are supplied) come first in seed-0 random order, valid non-visual keys (`tag > 0`, e.g. text
-or audio) follow in caller order, and any padded keys past `valid_seq_lens`/`valid_kv_lens` remain in the tail in
-caller order. Keys and values move together, so exact attention is unchanged while dominant non-visual sinks stay at
-the end of the valid sequence and local video spikes are dispersed.
+deterministic intra-modal seed-0 permutation (`key_order`) shared across all heads. Valid keys are grouped strictly by
+modality tag in ascending order (`tag == 0` visual first, followed by each distinct non-visual modality `tag > 0` such
+as text, audio, or action without mixing modalities), and keys within every modality are shuffled in seed-0 random
+order. Padded keys (`tag < 0` or past `valid_seq_lens`/`valid_kv_lens`) remain in the tail in caller order. Keys and
+values move together, so exact attention is unchanged while dominant non-visual sinks stay after visual keys and
+local spikes within every modality are dispersed.
 
 ## Layout
 

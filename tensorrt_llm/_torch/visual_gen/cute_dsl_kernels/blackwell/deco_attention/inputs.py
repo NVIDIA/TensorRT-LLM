@@ -364,17 +364,17 @@ def key_order(
     * Shape is ``[1, seq_len_kv]`` when ``valid_kv_lens`` is ``None`` (shared across batch and
       heads) and ``[B, seq_len_kv]`` when ``valid_kv_lens`` is provided (per batch element,
       shared across heads).
-    * Valid visual keys (``tag == 0``, or all valid keys when ``key_tags`` is ``None``) come
-      first in seed-0 random order (matching ``torch.randperm(seq_len_kv, seed=0)``).
-    * Valid non-visual keys (``tag > 0``) follow in caller order.
-    * Padded keys (``pos >= valid_kv_lens[b]``, or ``tag < 0`` when unmasked) remain in the tail
-      in caller order so prefix masking is preserved.
+    * Valid keys are grouped strictly by modality tag (``tag >= 0``, ascending: ``VISUAL = 0``,
+      then ``TEXT = 1``, ``AUDIO = 2``, ``ACTION = 3``, ...) without mixing modalities, and
+      randomly ordered within each modality using the seed-0 permutation rank
+      (``torch.randperm(seq_len_kv, seed=0)``). Without ``key_tags``, all valid keys share one
+      modality.
+    * Padded keys (``pos >= valid_kv_lens[b]``, or ``tag < 0``) remain after valid keys in caller
+      order so prefix masking is preserved.
     """
     device = _indexed(device)
     if key_tags is not None and key_tags.numel() != seq_len_kv:
-        raise ValueError(
-            f"key_tags must hold {seq_len_kv} tags, got {tuple(key_tags.shape)}"
-        )
+        raise ValueError(f"key_tags must hold {seq_len_kv} tags, got {tuple(key_tags.shape)}")
     if seq_len_kv == 0:
         batch = 1 if valid_kv_lens is None else valid_kv_lens.shape[0]
         return torch.empty((batch, 0), dtype=torch.int32, device=device)
@@ -400,17 +400,18 @@ def key_order(
         pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
         keys = torch.where(pos < clamped[:, None], rank[None], seq_len_kv)
     else:
-        tags = key_tags.to(device).reshape(-1)
-        if valid_kv_lens is None:
-            keys = torch.where(tags == 0, rank, seq_len_kv).masked_fill(tags < 0, seq_len_kv + 1)[
-                None
-            ]
-        else:
+        # Pack (tag, seed-0 rank) into int64 so modalities stay disjoint in ascending tag order
+        # while keys within each modality (visual, text, audio, ...) are shuffled by rank.
+        tags64 = key_tags.to(device=device, dtype=torch.int64).reshape(-1)
+        rank64 = rank.to(torch.int64)
+        pad_tag = 1 << 62
+        keys = torch.where(tags64 >= 0, (tags64.clamp(max=(1 << 31) - 1) << 31) | rank64, pad_tag)[
+            None
+        ]
+        if valid_kv_lens is not None:
             clamped = valid_kv_lens.to(device=device, dtype=torch.int32).clamp(0, seq_len_kv)
             pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
-            valid = pos < clamped[:, None]
-            keys = torch.where(tags == 0, rank, seq_len_kv)[None]
-            keys = torch.where(valid, keys, seq_len_kv + 1)
+            keys = torch.where(pos < clamped[:, None], keys, pad_tag + 1)
     perm = torch.argsort(keys, dim=-1, stable=True).to(torch.int32).contiguous()
     if cache_key is not None:
         _cached_store(_key_orders, _KEPT_ORDERS, (key_tags, valid_kv_lens), cache_key, perm, device)
@@ -430,7 +431,9 @@ def prefix_lengths(tokens: torch.Tensor, device: torch.device) -> torch.Tensor:
     if cache_key is not None:
         # Keep a version counter so downstream caches (key_order) can hit under inference_mode.
         with torch.inference_mode(False):
-            lengths = tokens.clone().to(device=device, dtype=torch.bool).sum(dim=1, dtype=torch.int32)
+            lengths = (
+                tokens.clone().to(device=device, dtype=torch.bool).sum(dim=1, dtype=torch.int32)
+            )
         _cached_store(_prefix_lengths, _KEPT_DRAWS, (tokens,), cache_key, lengths, device)
         return lengths
     return tokens.to(device=device, dtype=torch.bool).sum(dim=1, dtype=torch.int32)
