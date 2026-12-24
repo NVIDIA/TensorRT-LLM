@@ -136,7 +136,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm i
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-from tensorrt_llm._utils import mpi_disabled, normalize_disagg_role
+from tensorrt_llm._utils import MPI, mpi_disabled, normalize_disagg_role
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
@@ -172,8 +172,8 @@ from .ops.dsa._hist_topk import (
     ISS_WORLD_SIZES,
     MAX_SHARD,
     SHARD_ALIGN,
+    create_hist_topk_workspace,
     default_iss_min_ctx_len,
-    get_hist_topk_workspace,
     hist_topk_supported,
     shard_capacity,
     should_use_iss,
@@ -409,6 +409,18 @@ def _layer_views(core: "MistralLarge4TpModelingV2") -> list[SimpleNamespace]:
     return layers
 
 
+def _free_owned_hist_comm(comm: object) -> None:
+    free = getattr(comm, "Free", None)
+    if not callable(free):
+        return
+    try:
+        if MPI.Is_finalized():
+            return
+        free()
+    except Exception:
+        pass
+
+
 class MistralLarge4TpModelingV2(DecoderModel):
     def __init__(self, model_config: ModelConfig):
         super().__init__(model_config)
@@ -494,10 +506,52 @@ class MistralLarge4TpModelingV2(DecoderModel):
         spec_cfg = self.model_config.spec_config
         draft_headroom = int(spec_cfg.max_draft_len or 0) if spec_cfg is not None else 0
         iss_reachable = self.rope_rows <= 0 or (self.rope_rows + draft_headroom) > iss_l_thresh
-        # Agree on ISS eligibility and allocate its collective workspace while every TP worker is
-        # present, before rank-local kernel compilation can fail and leave healthy peers waiting.
+        # Complete the ISS eligibility vote and any collective histogram workspace allocation
+        # before rank-local kernel compilation starts so failures in build_kernels or
+        # build_lamport_workspace cannot strand peers in the histogram vote or allocation.
+        # Borrow the validated full-world TP communicator when possible (zero Create_group calls),
+        # release any owned sub-world subgroup on failure or workspace teardown, keep the
+        # workspace deployment-scoped, and register the exit summary only after load succeeds.
+        hist_workspace = None
+        hist_finalizer = None
         if self.tp_size in ISS_WORLD_SIZES and iss_reachable and hist_topk_supported(mapping):
-            self._hist_workspace = get_hist_topk_workspace(mapping)
+            from tensorrt_llm._torch.distributed.ops import _resolve_tp_collective_comm
+
+            hist_comm, owns_comm = _resolve_tp_collective_comm(mapping)
+            if hist_comm is None:
+                raise RuntimeError(
+                    "DSA histogram top-k workspace requires a validated TP communicator"
+                )
+            try:
+                hist_workspace = create_hist_topk_workspace(mapping, comm=hist_comm)
+            except Exception:
+                if owns_comm:
+                    _free_owned_hist_comm(hist_comm)
+                raise
+            if owns_comm:
+                hist_finalizer = weakref.finalize(hist_workspace, _free_owned_hist_comm, hist_comm)
+        try:
+            dev = torch.cuda.current_device()
+            self.build_kernels(dev)
+            self._lamport = build_lamport_workspace(
+                self.hidden,
+                self.eps,
+                self.max_num_tokens,
+                self.tp_rank,
+                self.tp_size,
+                add_second_input=True,
+            )
+            self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
+            self._prefill = PrefillTarget(self)
+            self._decode = DecodeTarget(self)
+            self._decode_low_m = LowMDecodeTarget(self, self._decode)
+        except Exception:
+            hist_workspace = None
+            if hist_finalizer is not None:
+                hist_finalizer()
+            raise
+        if hist_workspace is not None:
+            self._hist_workspace = hist_workspace
             if self.tp_rank == 0:
                 logger.info(
                     f"[ML4-ISS] workspace ready: tp_size={self.tp_size}, l_thresh={iss_l_thresh}"
@@ -525,20 +579,6 @@ class MistralLarge4TpModelingV2(DecoderModel):
                         pass
 
                 atexit.register(_log_iss_exit)
-        dev = torch.cuda.current_device()
-        self.build_kernels(dev)
-        self._lamport = build_lamport_workspace(
-            self.hidden,
-            self.eps,
-            self.max_num_tokens,
-            self.tp_rank,
-            self.tp_size,
-            add_second_input=True,
-        )
-        self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
-        self._prefill = PrefillTarget(self)
-        self._decode = DecodeTarget(self)
-        self._decode_low_m = LowMDecodeTarget(self, self._decode)
 
     def build_kernels(self, dev: int) -> None:
         """Compile rank-local RoPE tables, SparseMLA decode, prefill scorer, and K-cache ops."""

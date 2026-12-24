@@ -1416,9 +1416,21 @@ def test_mistral_hist_topk_supported_agrees_when_rank0_lacks_optional_op(monkeyp
     assert split_out == [False] * 8
     assert parent.allreduce_calls == calls_before + 16
 
-    # Mistral post_load_weights (through normal __init__) completes both ISS eligibility agreement
-    # and collective workspace allocation before rank-local compilation, so a rank-0 failure in
-    # build_lamport_workspace never strands healthy peers on either denied or enabled paths.
+    # Mistral post_load_weights (through normal __init__) completes the ISS eligibility vote and
+    # any collective histogram workspace allocation before rank-local compilation starts, so a
+    # failure in build_kernels / build_lamport_workspace cannot strand peers in the histogram
+    # vote or allocation, never leaks into module-level _WORKSPACES, defers rank 0's atexit
+    # summary until rank 0's local initialization succeeds, borrows the full-world TP
+    # communicator (or creates/releases an owned sub-world subgroup while MPI is unfinalized,
+    # even if TLLM_DISABLE_MPI=1 is later set for Ray) without repeating the capture query,
+    # allocates fresh workspaces on retry with clean teardown, and propagates a rank-0
+    # NativeLoadError without entering allocation.
+    import gc
+    import weakref
+
+    from tensorrt_llm._torch.modeling_v2._native import NativeLoadError
+    from tensorrt_llm.mapping import MpiTopology
+
     mistral_mod = importlib.import_module(
         "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
         "mistral_large_4_nvfp4__sm_107__tp.modeling"
@@ -1429,7 +1441,12 @@ def test_mistral_hist_topk_supported_agrees_when_rank0_lacks_optional_op(monkeyp
         "MODEL_WEIGHTS",
         SimpleNamespace(dims=lambda core: {}, declare=lambda dims: {}),
     )
-    monkeypatch.setattr(mistral_mod, "atexit", SimpleNamespace(register=lambda fn: None))
+    atexit_callbacks: list[object] = []
+    monkeypatch.setattr(
+        mistral_mod,
+        "atexit",
+        SimpleNamespace(register=lambda fn: atexit_callbacks.append(fn)),
+    )
     mistral_cfg = SimpleNamespace(
         torch_dtype=torch.bfloat16,
         num_hidden_layers=1,
@@ -1465,59 +1482,330 @@ def test_mistral_hist_topk_supported_agrees_when_rank0_lacks_optional_op(monkeyp
     monkeypatch.setattr(mistral_mod, "DecodeTarget", lambda core: object())
     monkeypatch.setattr(mistral_mod, "LowMDecodeTarget", lambda core, dec: object())
 
+    def _make_mistral_core(rank: int, *, mpi_rank_offset: int = 0):
+        mapping = (
+            MpiTopology(
+                world_size=8,
+                rank=rank + mpi_rank_offset,
+                gpus_per_node=4,
+                tp_size=8,
+                mpi_rank_offset=mpi_rank_offset,
+            )
+            if mpi_rank_offset
+            else Mapping(world_size=8, rank=rank, gpus_per_node=4, tp_size=8)
+        )
+        return mistral_mod.MistralLarge4TpModelingV2(
+            SimpleNamespace(
+                mapping=mapping,
+                pretrained_config=mistral_cfg,
+                max_num_tokens=128,
+                max_seq_len=524288,
+                spec_config=None,
+                quant_config=None,
+                quant_config_dict=None,
+                extra_attrs={},
+            )
+        )
+
+    class _FakeHistMcastHandle:
+        def get_uc_buffer(self, tp_rank, shape, dtype, offset):
+            del tp_rank, offset
+            return torch.empty(shape, dtype=dtype)
+
+    orig_torch_zeros = torch.zeros
+
+    def _cpu_safe_zeros(*args, **kwargs):
+        dev = kwargs.get("device")
+        if isinstance(dev, torch.device) and dev.type == "cuda":
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_torch_zeros(*args, **kwargs)
+
+    alloc_records: list[tuple[object, int]] = []
+
+    def _fake_make_mcast_buf(comm, size_bytes, mapping, use_fabric_handle=False):
+        del size_bytes, use_fabric_handle
+        alloc_records.append((comm, mapping.tp_rank))
+        return _FakeHistMcastHandle()
+
+    monkeypatch.setattr(dist_ops, "_make_mnnvl_mcast_buffer", _fake_make_mcast_buf)
+    monkeypatch.setattr(torch, "zeros", _cpu_safe_zeros)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    hist_mod._WORKSPACES.clear()
+    attempt1_ws_refs: list[weakref.ref] = []
     for enabled in (False, True):
         reached_prefill: list[int] = []
-        ws_entrants: list[int] = []
-        ws_group = BoundedGroupComm(8)
-
-        def _fake_get_hist_ws(mapping, g=ws_group, entrants=ws_entrants):
-            entrants.append(mapping.tp_rank)
-            assert g.allreduce(1) == 8
-            return hist_mod.HistTopkWorkspace(
-                group_size=8,
-                handle=None,
-                comm_buffer=torch.zeros(1, dtype=torch.int32),
-                state=torch.zeros(4, dtype=torch.int32),
-                comm=None,
-            )
+        alloc_records.clear()
+        atexit_callbacks.clear()
 
         monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
         monkeypatch.setattr(dist_ops, "mcast_device_supported", lambda *a, e=enabled, **k: e)
-        monkeypatch.setattr(mistral_mod, "get_hist_topk_workspace", _fake_get_hist_ws)
         monkeypatch.setattr(
             mistral_mod,
             "PrefillTarget",
             lambda core, arr=reached_prefill: (arr.append(core.tp_rank), object())[1],
         )
 
-        def _run_post_load(rank: int) -> bool:
+        def _run_post_load(rank: int):
             rank_tls.rank = rank
             parent.set_rank(rank)
-            core = mistral_mod.MistralLarge4TpModelingV2(
-                SimpleNamespace(
-                    mapping=Mapping(world_size=8, rank=rank, gpus_per_node=4, tp_size=8),
-                    pretrained_config=mistral_cfg,
-                    max_num_tokens=128,
-                    max_seq_len=524288,
-                    spec_config=None,
-                    quant_config=None,
-                    quant_config_dict=None,
-                    extra_attrs={},
-                )
-            )
+            core = _make_mistral_core(rank)
             core.build_kernels = lambda dev: None
             core.post_load_weights()
-            return core._hist_workspace is not None
+            return core._hist_workspace
 
         vals, errs = run_ranks(
             [lambda r=r: _run_post_load(r) for r in range(8)],
-            on_error=lambda: (parent.abort(), ws_group.abort()),
+            on_error=parent.abort,
             allow_errors=True,
         )
         assert isinstance(errs[0], RuntimeError) and "late Lamport kernel compile failed" in str(
             errs[0]
         )
         assert errs[1:] == [None] * 7
-        assert vals[1:] == [enabled] * 7
+        assert [(ws is not None) for ws in vals[1:]] == [enabled] * 7
+        if enabled:
+            assert all(ws.comm is parent for ws in vals[1:])
+            attempt1_ws_refs = [weakref.ref(ws) for ws in vals[1:]]
         assert sorted(reached_prefill) == list(range(1, 8))
-        assert sorted(ws_entrants) == (list(range(8)) if enabled else [])
+        assert sorted(r for _, r in alloc_records) == (list(range(8)) if enabled else [])
+        assert all(c is parent for c, _ in alloc_records)
+        assert parent.create_group_calls == 0
+        assert parent.free_calls == 0
+        assert hist_mod._WORKSPACES == {}
+        assert atexit_callbacks == []
+        del vals, errs
+        gc.collect()
+        if enabled:
+            assert all(ref() is None for ref in attempt1_ws_refs)
+
+    # Rank-0 failure in build_kernels also leaves _WORKSPACES empty and registers no exit summary.
+    with monkeypatch.context() as mp_kern:
+        atexit_callbacks.clear()
+        alloc_records.clear()
+        mp_kern.setattr(mistral_mod, "build_lamport_workspace", lambda *a, **k: SimpleNamespace())
+        mp_kern.setattr(mistral_mod, "PrefillTarget", lambda core: object())
+
+        def _run_kern_fail(rank: int):
+            rank_tls.rank = rank
+            parent.set_rank(rank)
+            core = _make_mistral_core(rank)
+            core.build_kernels = (
+                (lambda dev: (_ for _ in ()).throw(RuntimeError("rank 0 kernel compile failed")))
+                if rank == 0
+                else (lambda dev: None)
+            )
+            core.post_load_weights()
+            return core._hist_workspace
+
+        _, kern_errs = run_ranks(
+            [lambda r=r: _run_kern_fail(r) for r in range(8)],
+            on_error=parent.abort,
+            allow_errors=True,
+        )
+        assert isinstance(kern_errs[0], RuntimeError) and "rank 0 kernel compile failed" in str(
+            kern_errs[0]
+        )
+        assert kern_errs[1:] == [None] * 7
+        assert sorted(r for _, r in alloc_records) == list(range(8))
+        assert all(c is parent for c, _ in alloc_records)
+        assert parent.create_group_calls == 0
+        assert hist_mod._WORKSPACES == {}
+        assert atexit_callbacks == []
+
+    # Same-process retry with an equivalent Mapping and a new communicator exercises the real
+    # factory without repeating is_current_stream_capturing(), allocates 8 fresh workspaces over
+    # retry_parent with zero Create_group calls, registers the summary once, and releases cleanly.
+    with monkeypatch.context() as mp_retry:
+        atexit_callbacks.clear()
+        alloc_records.clear()
+        retry_parent = FullWorldMpiParent(8)
+        r0_capture_calls = 0
+
+        def _single_capture_check():
+            nonlocal r0_capture_calls
+            if retry_parent.Get_rank() == 0:
+                r0_capture_calls += 1
+                if r0_capture_calls > 1:
+                    raise RuntimeError("redundant rank-0 capture query would strand peers")
+            return False
+
+        mp_retry.setattr(dist_ops, "mpi_comm", lambda: retry_parent)
+        mp_retry.setattr(torch.cuda, "is_available", lambda: True)
+        mp_retry.setattr(torch.cuda, "is_current_stream_capturing", _single_capture_check)
+        mp_retry.setattr(mistral_mod, "build_lamport_workspace", lambda *a, **k: SimpleNamespace())
+        mp_retry.setattr(mistral_mod, "PrefillTarget", lambda core: object())
+
+        def _run_retry(rank: int):
+            rank_tls.rank = rank
+            retry_parent.set_rank(rank)
+            core = _make_mistral_core(rank)
+            core.build_kernels = lambda dev: None
+            core.post_load_weights()
+            return core
+
+        retry_cores = run_ranks(
+            [lambda r=r: _run_retry(r) for r in range(8)],
+            on_error=retry_parent.abort,
+        )
+        retry_ws = [c._hist_workspace for c in retry_cores]
+        assert r0_capture_calls == 1
+        assert sorted(r for _, r in alloc_records) == list(range(8))
+        assert all(c is retry_parent for c, _ in alloc_records)
+        assert retry_parent.create_group_calls == 0
+        assert retry_parent.free_calls == 0
+        assert all(ws is not None and ws.comm is retry_parent for ws in retry_ws)
+        assert hist_mod._WORKSPACES == {}
+        assert len(atexit_callbacks) == 1
+        ws_refs = [weakref.ref(ws) for ws in retry_ws]
+        del retry_ws, retry_cores
+        gc.collect()
+        assert all(ref() is None for ref in ws_refs)
+        assert retry_parent.free_calls == 0
+
+    # Rank-0 NativeLoadError from load_dsa_native_ops() on an otherwise eligible multi-node TP8
+    # deployment preserves NativeLoadError on rank 0, raises failed-vote RuntimeError on ranks 1-7,
+    # and never enters histogram workspace allocation.
+    with monkeypatch.context() as mp_native_err:
+        atexit_callbacks.clear()
+        alloc_records.clear()
+        mp_native_err.setattr(
+            hist_mod,
+            "load_dsa_native_ops",
+            lambda: (
+                (_ for _ in ()).throw(
+                    NativeLoadError("missing ml4_dsa_hist_topk schema in fake_ops.py")
+                )
+                if rank_tls.rank == 0
+                else SimpleNamespace(ml4_dsa_hist_topk=object(), ml4_dsa_hist_shard_meta=object())
+            ),
+        )
+        mp_native_err.setattr(
+            mistral_mod, "build_lamport_workspace", lambda *a, **k: SimpleNamespace()
+        )
+        mp_native_err.setattr(mistral_mod, "PrefillTarget", lambda core: object())
+
+        def _run_native_err(rank: int):
+            rank_tls.rank = rank
+            parent.set_rank(rank)
+            core = _make_mistral_core(rank)
+            core.build_kernels = lambda dev: None
+            core.post_load_weights()
+            return core._hist_workspace
+
+        _, native_errs = run_ranks(
+            [lambda r=r: _run_native_err(r) for r in range(8)],
+            on_error=parent.abort,
+            allow_errors=True,
+        )
+        assert isinstance(native_errs[0], NativeLoadError) and "fake_ops.py" in str(native_errs[0])
+        assert all(
+            isinstance(e, RuntimeError)
+            and not isinstance(e, threading.BrokenBarrierError)
+            and "hist_topk_supported" in str(e)
+            for e in native_errs[1:]
+        ), native_errs
+        assert alloc_records == []
+        assert parent.create_group_calls == 0
+        assert hist_mod._WORKSPACES == {}
+        assert atexit_callbacks == []
+
+    # Sub-world TP8 (ranks 4..11 of a 12-rank MPI parent): allocates over exact subgroup ranks,
+    # releases owned subgroup communicators on allocation failure, post-allocation init failure,
+    # and live-MPI teardown (including after TLLM_DISABLE_MPI=1 selects Ray), allocates fresh
+    # workspaces on retry, and skips Free() once MPI is finalized.
+    with monkeypatch.context() as mp_sub:
+        atexit_callbacks.clear()
+        alloc_records.clear()
+        sub_parent = BoundedMpiParent(12)
+        mp_sub.setattr(sub_parent, "Get_rank", lambda: rank_tls.global_rank, raising=False)
+        mp_sub.setattr(dist_ops, "mpi_comm", lambda: sub_parent)
+        mp_sub.setattr(mistral_mod, "PrefillTarget", lambda core: object())
+
+        def _run_sub(local_rank: int):
+            rank_tls.rank = local_rank
+            rank_tls.global_rank = 4 + local_rank
+            core = _make_mistral_core(local_rank, mpi_rank_offset=4)
+            core.build_kernels = lambda dev: None
+            core.post_load_weights()
+            return core
+
+        # Attempt 0: workspace device-allocation failure on rank 0 releases all owned subgroups
+        # before any finalizer is registered.
+        with monkeypatch.context() as mp_alloc_fail:
+            mp_alloc_fail.setattr(
+                dist_ops,
+                "_make_mnnvl_mcast_buffer",
+                lambda comm, size_bytes, mapping, use_fabric_handle=False: (
+                    (_ for _ in ()).throw(RuntimeError("simulated McastGPUBuffer alloc failure"))
+                    if mapping.tp_rank == 0
+                    else _FakeHistMcastHandle()
+                ),
+            )
+            _, alloc_errs = run_ranks(
+                [lambda r=r: _run_sub(r) for r in range(8)],
+                on_error=sub_parent.abort,
+                allow_errors=True,
+            )
+            assert all(
+                isinstance(e, RuntimeError) and "workspace construction failed" in str(e)
+                for e in alloc_errs
+            ), alloc_errs
+            assert hist_mod._WORKSPACES == {}
+            assert atexit_callbacks == []
+            assert set(sub_parent.created_groups) == {tuple(range(4, 12))}
+            assert sub_parent.free_calls == len(sub_parent.created_groups)
+
+        # Attempt 1: rank 0 fails in build_lamport_workspace after subgroup allocation.
+        sub_vals1, sub_errs1 = run_ranks(
+            [lambda r=r: _run_sub(r) for r in range(8)],
+            on_error=sub_parent.abort,
+            allow_errors=True,
+        )
+        assert isinstance(sub_errs1[0], RuntimeError) and "late Lamport" in str(sub_errs1[0])
+        assert sub_errs1[1:] == [None] * 7
+        assert hist_mod._WORKSPACES == {}
+        assert atexit_callbacks == []
+        sub_ws1_comm = sub_vals1[1]._hist_workspace.comm
+        sub_ws1_refs = [weakref.ref(c._hist_workspace) for c in sub_vals1[1:]]
+        del sub_vals1, sub_errs1
+        gc.collect()
+        assert all(ref() is None for ref in sub_ws1_refs)
+        assert set(sub_parent.created_groups) == {tuple(range(4, 12))}
+        assert sub_parent.free_calls == len(sub_parent.created_groups)
+
+        # Attempt 2 (retry): all 8 ranks succeed with fresh workspaces; switching to Ray
+        # (TLLM_DISABLE_MPI=1) while MPI is still live still releases all owned subgroups.
+        alloc_records.clear()
+        mp_sub.setattr(mistral_mod, "build_lamport_workspace", lambda *a, **k: SimpleNamespace())
+        sub_cores2 = run_ranks(
+            [lambda r=r: _run_sub(r) for r in range(8)],
+            on_error=sub_parent.abort,
+        )
+        sub_ws2 = [c._hist_workspace for c in sub_cores2]
+        assert sorted(r for _, r in alloc_records) == list(range(8))
+        assert all(ws is not None and ws.comm is not sub_ws1_comm for ws in sub_ws2)
+        assert len({ws.comm for ws in sub_ws2}) == 1
+        assert hist_mod._WORKSPACES == {}
+        assert len(atexit_callbacks) == 1
+        sub_ws2_refs = [weakref.ref(ws) for ws in sub_ws2]
+        with monkeypatch.context() as mp_ray:
+            mp_ray.setenv("TLLM_DISABLE_MPI", "1")
+            del sub_ws2, sub_cores2
+            gc.collect()
+        assert all(ref() is None for ref in sub_ws2_refs)
+        assert set(sub_parent.created_groups) == {tuple(range(4, 12))}
+        assert sub_parent.free_calls == len(sub_parent.created_groups)
+
+        # Attempt 3: teardown after MPI_Finalize skips Free() instead of aborting.
+        sub_cores3 = run_ranks(
+            [lambda r=r: _run_sub(r) for r in range(8)],
+            on_error=sub_parent.abort,
+        )
+        free_before_finalize = sub_parent.free_calls
+        mp_sub.setattr(mistral_mod, "MPI", SimpleNamespace(Is_finalized=lambda: True))
+        sub_ws3_refs = [weakref.ref(c._hist_workspace) for c in sub_cores3]
+        del sub_cores3
+        gc.collect()
+        assert all(ref() is None for ref in sub_ws3_refs)
+        assert sub_parent.free_calls == free_before_finalize
