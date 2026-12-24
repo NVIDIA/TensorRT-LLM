@@ -35,7 +35,7 @@ import subprocess
 import sys
 import time
 
-ENTRY_POINTS = ("gpu_lend_mount", "gpu_lend_retire", "gpu_lend_endpoint")
+ENTRY_POINTS = ("gpu_lend_mount", "gpu_lend_retire", "gpu_lend_released", "gpu_lend_endpoint")
 
 
 def store_library():
@@ -115,7 +115,7 @@ def check(library):
         )
         if status != -1 or b"typed Mooncake PyClient capsule" not in error.value:
             raise RuntimeError(f"an invalid capsule was not rejected: {status}")
-        status = bridge.gpu_lend_retire(capsule, 0, 0, error, len(error))
+        status = bridge.gpu_lend_retire(capsule, 0, 0, 0, error, len(error))
         if status != -2:
             raise RuntimeError(f"retiring an unknown segment did not fail natively: {status}")
         status = store.close()

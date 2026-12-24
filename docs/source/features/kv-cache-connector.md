@@ -1247,6 +1247,21 @@ next to it (`<path>.mooncake_store.sha256`) names the library the server loaded.
 startup refuses the setting. The KV cache does not plan for the lend: lower
 `kv_cache_config.free_gpu_memory_fraction` to leave it free.
 
+```bash
+# Once per runtime image: the Mooncake commit and store library the image ships.
+examples/disaggregated/mooncake_gpu_lend/build_bridge.sh <mooncake commit> <store sha256> <out dir>
+python3 examples/disaggregated/mooncake_gpu_lend/check_bridge.py <out dir>/mooncake_gpu_lend_bridge.so
+```
+
+At shutdown the bridge retires the lent segment with a 10 s grace period. The master keeps the
+segment readable for that time and then removes it. The client releases the memory about 10 s
+later, and the server frees the buffer only after that release. So a peer read that started
+before the removal finishes first, and a later read finds nothing and recomputes. A release that
+does not come within a minute keeps the buffer until the process exits. Without the bridge, the
+binding refuses a grace period for caller memory, so the segment goes at once. A peer read in
+flight at that moment then fails, and the KV connector treats the failure as fatal. Use the
+bridge when other servers keep reading the pool while a server that lends GPU memory restarts.
+
 ### Asynchronous loads
 
 By default a prefix the pool serves is loaded inside the executor iteration that schedules the

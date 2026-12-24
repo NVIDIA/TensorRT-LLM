@@ -102,10 +102,16 @@ class BridgeStore(LendStore):
 
 
 class Bridge:
-    """The native bridge: mounts and retires through the client's capsule."""
+    """The native bridge: mounts and retires through the client's capsule.
 
-    def __init__(self, journal, *, mount_status=0):
+    A segment retired with a grace period is released after ``release_after``
+    polls (None: never), as Mooncake's client deregisters it once the master
+    removed it. ``on_poll`` runs at each poll, so a test can finish a peer read.
+    """
+
+    def __init__(self, journal, *, mount_status=0, release_after=1, on_poll=None):
         self.journal, self.mount_status, self.retire_status = journal, mount_status, 0
+        self.release_after, self.on_poll, self.polls = release_after, on_poll, 0
 
     def gpu_lend_mount(self, capsule, pointer, size, protocol, high, low, error, length):
         assert capsule == "capsule"
@@ -114,11 +120,20 @@ class Bridge:
         error.value = b"refused" if self.mount_status else b""
         return self.mount_status
 
-    def gpu_lend_retire(self, capsule, high, low, error, length):
+    def gpu_lend_retire(self, capsule, high, low, grace_ms, error, length):
         assert capsule == "capsule"
-        self.journal.append(("retire", high, low))
+        self.journal.append(("retire", high, low, grace_ms))
         error.value = b"busy" if self.retire_status else b""
         return self.retire_status
+
+    def gpu_lend_released(self, high, low):
+        self.polls += 1
+        if self.on_poll is not None:
+            self.on_poll()
+        if self.release_after is None or self.polls < self.release_after:
+            return 0
+        self.journal.append(("released", high, low))
+        return 1
 
 
 class Buffer:
@@ -133,6 +148,7 @@ class Buffer:
 
 @pytest.fixture(autouse=True)
 def reset(monkeypatch):
+    monkeypatch.setattr(lend_mod, "_RELEASE_POLL_S", 0)
     LendStore.instances = []
     monkeypatch.setattr(shd, "_ACTIVE", None)
     monkeypatch.setattr(shd, "NODE_LOCK_PATH", None)
@@ -226,11 +242,7 @@ def test_a_bridge_mounts_and_retires_in_order(logs):
     ]
     (record,) = tagged(logs, "MOUNTED")
     assert record["bytes"] == 16 * GIB and record["segment_ids"] == ["7-9"]
-    # The bridge retires at once, so it refuses a grace period before any retire.
     journal.clear()
-    with pytest.raises(ValueError, match="grace_period_seconds=5"):
-        lend._mounter.unmount_segment(["7-9"], grace_period_seconds=5)
-    assert journal == []
     # A failed retire keeps the buffer and the client; a later close retires them.
     bridge.retire_status = -2
     assert not lend.close() and lend.buffer is not None
@@ -238,9 +250,57 @@ def test_a_bridge_mounts_and_retires_in_order(logs):
     assert failed["status"] == "-2: busy" and failed["segment_ids"] == ["7-9"]
     bridge.retire_status = 0
     assert lend.close()
-    # The segment goes before the memory behind it, the client last.
-    assert journal[1:] == [("retire", *SEGMENT_ID), ("free", POINTER), ("close",)]
+    # The segment retires with a grace period, and its memory is freed only
+    # once the client released it; the client goes last.
+    grace_ms = lend_mod.RETIRE_GRACE_S * 1000
+    assert journal[1:] == [
+        ("retire", *SEGMENT_ID, grace_ms),
+        ("released", *SEGMENT_ID),
+        ("free", POINTER),
+        ("close",),
+    ]
     assert lend.close()
+
+
+def test_a_gen_shutdown_keeps_the_buffer_until_a_ctx_read_in_flight_ends(logs, monkeypatch):
+    # A CTX peer is reading the lent segment when this GEN server shuts down.
+    # Its read ends during the grace period; the memory is released after it,
+    # and only then freed.
+    journal = []
+    reads = []
+
+    def peer_read_ends():
+        if reads == ["read started"]:
+            assert ("free", POINTER) not in journal
+            reads.append("read ended")
+            journal.append(("peer read ended",))
+
+    bridge = Bridge(journal, release_after=3, on_poll=peer_read_ends)
+    lend = make_bridged_lend(journal, bridge)
+    lend.mount("10.0.0.2")
+    reads.append("read started")
+    journal.clear()
+    assert lend.close()
+    assert [entry[0] for entry in journal] == [
+        "retire",
+        "peer read ended",
+        "released",
+        "free",
+        "close",
+    ]
+    # Memory the client does not release in time is kept until the process
+    # exits, rather than freed under a read that may still be running.
+    monkeypatch.setattr(lend_mod, "RELEASE_TIMEOUT_S", -lend_mod.RETIRE_GRACE_S - 1)
+    journal.clear()
+    stuck = make_bridged_lend(journal, Bridge(journal, release_after=None))
+    stuck.mount("10.0.0.2")
+    assert not stuck.close() and stuck.buffer is not None and ("free", POINTER) not in journal
+    assert any("not released in time" in line for line in logs)
+    # A failed mount served no reads, so it retires at once.
+    journal.clear()
+    failed = make_bridged_lend(journal, Bridge(journal))
+    failed._mounter = None
+    assert failed._grace_seconds() == 0
 
 
 def test_a_refused_bridge_takes_nothing_and_a_failed_bridge_mount_keeps_the_buffer(logs):
@@ -290,6 +350,7 @@ def test_the_bridge_must_be_built_for_the_loaded_store(tmp_path, monkeypatch):
         return SimpleNamespace(
             gpu_lend_mount=SimpleNamespace(),
             gpu_lend_retire=SimpleNamespace(),
+            gpu_lend_released=SimpleNamespace(),
             gpu_lend_endpoint=SimpleNamespace(),
         )
 
@@ -570,4 +631,8 @@ def test_the_donor_lends_through_the_bridge(monkeypatch, egm):
         ("mount", POINTER, 16 * GIB, protocol.encode()),
     ]
     assert shd.close_active_donor()
-    assert journal[-2:] == [("retire", *SEGMENT_ID), ("free", POINTER)]
+    assert journal[-3:] == [
+        ("retire", *SEGMENT_ID, lend_mod.RETIRE_GRACE_S * 1000),
+        ("released", *SEGMENT_ID),
+        ("free", POINTER),
+    ]

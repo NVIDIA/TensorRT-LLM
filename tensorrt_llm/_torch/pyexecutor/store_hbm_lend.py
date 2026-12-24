@@ -23,6 +23,15 @@ caller memory (``buffer_ptr``). The buffer stays allocated until the segment
 is unmounted at shutdown. If unmounting fails, the process keeps the buffer
 until it exits, so the store never points at freed memory.
 
+At shutdown the bridge (below) retires the segment with a grace period: the
+master keeps it readable for ``RETIRE_GRACE_S`` seconds and then removes it,
+and the client deregisters the memory only after that, so a peer read that
+started before the removal finishes first. The buffer is freed once the
+client reports the release. The binding refuses a grace period for caller
+memory, so without the bridge the segment goes at once and a peer read in
+flight can fail; the KV connector treats such a failure as fatal. Use the
+bridge where other servers keep reading the pool while this one restarts.
+
 The KV cache does not plan for the lend: it takes its share of GPU memory
 first. Lower ``kv_cache_config.free_gpu_memory_fraction`` so that the lend
 and a reserve stay free.
@@ -48,6 +57,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
@@ -55,6 +65,13 @@ from tensorrt_llm.logger import logger
 LOG_TAG = "STORE_HBM_LEND"
 #: GPU memory that must stay free after the lend.
 RESERVE_BYTES = 8 << 30
+#: Seconds a segment retired through the bridge stays readable before the
+#: master removes it; Mooncake's default read lease is about as long.
+RETIRE_GRACE_S = 10
+#: Seconds past the grace period to wait for the client to deregister the
+#: memory; Mooncake checks about 10 s after the grace period, with retries.
+RELEASE_TIMEOUT_S = 50.0
+_RELEASE_POLL_S = 0.5
 #: Mooncake's FABRIC allocator, shipped in the ``mooncake`` package.
 NVLINK_ALLOCATOR = "nvlink_allocator.so"
 #: Written next to the bridge by its build: the sha256 and path of the
@@ -232,8 +249,17 @@ def load_bridge(path: str, store: Any) -> Any:
         ctypes.c_size_t,
     ]
     lib.gpu_lend_mount.restype = ctypes.c_int
-    lib.gpu_lend_retire.argtypes = [ctypes.py_object, u64, u64, ctypes.c_char_p, ctypes.c_size_t]
+    lib.gpu_lend_retire.argtypes = [
+        ctypes.py_object,
+        u64,
+        u64,
+        u64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
     lib.gpu_lend_retire.restype = ctypes.c_int
+    lib.gpu_lend_released.argtypes = [u64, u64]
+    lib.gpu_lend_released.restype = ctypes.c_int
     # For the bridge's own check (check_bridge.py next to build_bridge.sh).
     lib.gpu_lend_endpoint.argtypes = [
         ctypes.py_object,
@@ -283,20 +309,29 @@ class BridgeMount:
         return {"ret": 0, "segment_ids": [f"{high.value}-{low.value}"]}
 
     def unmount_segment(self, segment_ids: List[str], grace_period_seconds: int = 0) -> Any:
-        """Retire ``segment_ids`` at once: 0, or the first failure with the
-        bridge's message. The bridge has no grace period, so it refuses one."""
-        if grace_period_seconds != 0:
-            raise ValueError(
-                f"{LOG_TAG}: the bridge retires at once; it cannot keep a segment for "
-                f"grace_period_seconds={grace_period_seconds}"
-            )
+        """Retire ``segment_ids``: 0, or the first failure with the bridge's message.
+
+        With a grace period the segments are only retiring when this returns:
+        free their memory once `released` reports them.
+        """
         for segment_id in segment_ids:
-            high, low = (int(part) for part in segment_id.split("-"))
+            high, low = _segment_halves(segment_id)
             error = ctypes.create_string_buffer(_ERROR_BYTES)
-            status = self._bridge.gpu_lend_retire(self._capsule, high, low, error, len(error))
+            status = self._bridge.gpu_lend_retire(
+                self._capsule, high, low, int(grace_period_seconds * 1000), error, len(error)
+            )
             if status != 0:
                 return f"{status}: {error.value.decode(errors='replace')}"
         return 0
+
+    def released(self, segment_id: str) -> bool:
+        """Whether a segment retired with a grace period has its memory deregistered."""
+        return self._bridge.gpu_lend_released(*_segment_halves(segment_id)) == 1
+
+
+def _segment_halves(segment_id: str) -> Tuple[int, int]:
+    high, low = (int(part) for part in segment_id.split("-"))
+    return high, low
 
 
 def _default_allocate(size: int, device: int, protocol: str) -> Any:
@@ -382,6 +417,8 @@ class StoreHbmLend:
         self.record: Optional[Dict[str, Any]] = None
         #: A mount call raised, so whether the store points at the buffer is unknown.
         self._mount_unknown = False
+        #: Segments retired with a grace period whose memory is not yet released.
+        self._retiring: List[str] = []
 
     def mount(self, hostname: str) -> None:
         """Lend the buffer under ``hostname``."""
@@ -513,29 +550,59 @@ class StoreHbmLend:
             self.store = self._mounter = None
         return status in (0, None), str(status)
 
+    def _grace_seconds(self) -> int:
+        """The grace period this lend retires its segments with.
+
+        Only the bridge can wait for a graceful retirement to release the
+        memory; the binding refuses a grace period for caller memory. A lend
+        that never finished mounting has served no reads.
+        """
+        if self.record is None or not callable(getattr(self._mounter, "released", None)):
+            return 0
+        return RETIRE_GRACE_S
+
+    def _wait_released(self) -> bool:
+        """Wait until every retiring segment's memory is deregistered."""
+        deadline = time.monotonic() + RETIRE_GRACE_S + RELEASE_TIMEOUT_S
+        while True:
+            self._retiring = [s for s in self._retiring if not self._mounter.released(s)]
+            if not self._retiring or time.monotonic() > deadline:
+                return not self._retiring
+            time.sleep(_RELEASE_POLL_S)
+
     def close(self) -> bool:
         """Unmount the segment, then free the buffer. Idempotent.
 
-        Returns False when the segment could not be unmounted; the buffer and
-        the client are then kept until the process exits.
+        Through the bridge the segments retire with a grace period: the
+        master stops placing objects in them and keeps them readable for
+        `RETIRE_GRACE_S`, then removes them, and the client deregisters the
+        memory only after that. A peer read that started before the removal
+        then finishes before the buffer is freed. Through the binding, which
+        refuses a grace period for caller memory, the segments go at once,
+        and a peer read in flight can fail.
+
+        Returns False when the segment could not be unmounted, or its memory
+        was not released in time; the buffer and the client are then kept
+        until the process exits.
         """
         if self.store is None:
             return True
         if self._mount_unknown:
             return False
+        grace = self._grace_seconds()
         status: Any = 0
         # One call per segment: a batch can free some and still fail, and a
         # retry must not name the ones already gone.
         for segment_id in list(self.segment_ids):
             try:
-                # No grace period: the master drops the segment and its
-                # replicas before it returns, so no new read can find them.
-                status = self._mounter.unmount_segment([segment_id], grace_period_seconds=0)
+                status = self._mounter.unmount_segment([segment_id], grace_period_seconds=grace)
             except Exception as error:  # noqa: BLE001 - reported, memory retained
                 status = f"{type(error).__name__}: {error}"
             if not _unmounted(status):
                 break
             self.segment_ids.remove(segment_id)
+            if grace:
+                self._retiring.append(segment_id)
         record = {"rank": self.rank, "segment_ids": self.segment_ids, "status": str(status)}
         if not _unmounted(status):
             logger.error(
@@ -544,6 +611,13 @@ class StoreHbmLend:
             )
             return False
         self.segment_ids = []
+        if self._retiring and not self._wait_released():
+            record["retiring"] = self._retiring
+            logger.error(
+                f"{LOG_TAG}_RETIRE_FAILED {json.dumps(record, sort_keys=True)}; the memory "
+                "was not released in time, so it is retained until process exit"
+            )
+            return False
         closed, close_status = self._release()
         if self.buffer is not None:
             # The buffer could not be freed; it and the client are kept.

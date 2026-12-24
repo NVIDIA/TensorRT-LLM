@@ -23,9 +23,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "pyclient.h"
 
@@ -37,6 +41,10 @@ extern "C" void* PyCapsule_GetPointer(PyObject*, char const*);
 namespace
 {
 constexpr char const* kCapsuleName = "mooncake.PyClient.shared_ptr";
+
+// Segments whose graceful retirement finished: the master removed them and the client deregistered their memory.
+std::mutex gReleasedMutex;
+std::set<std::pair<uint64_t, uint64_t>> gReleased;
 
 std::shared_ptr<mooncake::PyClient> getClient(PyObject* capsule)
 {
@@ -105,14 +113,26 @@ extern "C" int gpu_lend_mount(PyObject* capsule, uint64_t address, uint64_t byte
     }
 }
 
-// Unmount a segment mounted by gpu_lend_mount, after every native put and get on it has completed.
+// Unmount a segment mounted by gpu_lend_mount. With graceMs 0 it is gone when this returns 0. With graceMs > 0 the
+// master stops placing objects in it, keeps it readable for graceMs, then removes it; the client deregisters the memory
+// once the master no longer lists it, which is when gpu_lend_released reports it. Free the allocation only then.
 // On failure the caller must keep the allocation alive.
-extern "C" int gpu_lend_retire(PyObject* capsule, uint64_t high, uint64_t low, char* error, size_t errorSize) noexcept
+extern "C" int gpu_lend_retire(
+    PyObject* capsule, uint64_t high, uint64_t low, uint64_t graceMs, char* error, size_t errorSize) noexcept
 {
     try
     {
         auto owner = getClient(capsule);
-        auto result = owner->client_->UnmountSegmentById({high, low}, 0);
+        std::function<void(mooncake::UUID const&)> released;
+        if (graceMs)
+        {
+            released = [](mooncake::UUID const& id)
+            {
+                std::lock_guard<std::mutex> lock(gReleasedMutex);
+                gReleased.insert({id.first, id.second});
+            };
+        }
+        auto result = owner->client_->UnmountSegmentById({high, low}, graceMs, std::move(released));
         if (!result)
         {
             message(error, errorSize, "Native retire failed: retain allocation");
@@ -130,6 +150,14 @@ extern "C" int gpu_lend_retire(PyObject* capsule, uint64_t high, uint64_t low, c
         message(error, errorSize, "Unknown native retire exception: retain allocation");
         return -3;
     }
+}
+
+// 1 once a segment that gpu_lend_retire retired with a grace period is released (its memory deregistered), else 0.
+// Reports each release once.
+extern "C" int gpu_lend_released(uint64_t high, uint64_t low) noexcept
+{
+    std::lock_guard<std::mutex> lock(gReleasedMutex);
+    return gReleased.erase({high, low}) ? 1 : 0;
 }
 
 // The transfer endpoint of the client that owns the mounted segments.
