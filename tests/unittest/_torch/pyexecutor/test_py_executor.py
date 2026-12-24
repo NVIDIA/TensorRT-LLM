@@ -3200,8 +3200,7 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
             ex._multistep = None
             ex._overlap_loop_stream_scope = lambda: contextlib.nullcontext()
             ex._profiler = lambda: contextlib.nullcontext(lambda: None)
-            ex.hang_detector = contextlib.nullcontext()
-            ex.hang_detector.checkpoint = lambda: None
+            ex.hang_detector = MagicMock()
             ex._postlaunch_admission_scope = lambda: contextlib.nullcontext()
             ex._stage_begin = lambda: None
             ex._stage_mark = lambda *a, **kw: None
