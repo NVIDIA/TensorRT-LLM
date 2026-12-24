@@ -37,6 +37,7 @@ from test_beam_search_util import (BeamSearchTestOutput, DummyConfig,
 from utils.util import assert_no_cuda_sync
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
+from tensorrt_llm._torch.host_completion import synchronize_stream
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
 from tensorrt_llm._torch.pyexecutor import py_executor
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
@@ -2636,12 +2637,14 @@ def test_beam_search_handoff_tolerates_cancellation_during_history_copy(
         0] = sampling_rank._beam_search._speculative_builder(cancelled_request)
     state.beam_histories_deferred = batched
     copy_wait_started, cancellation_done = Event(), Event()
-    synchronize = torch.cuda.Stream.synchronize
 
-    def wait_for_cancellation(stream: torch.cuda.Stream) -> None:
+    # The history copy's wait (synchronize_stream, which may wait on a
+    # blocking event rather than the stream) holds until the cancellation.
+    def wait_for_cancellation(stream: torch.cuda.Stream, kind: str,
+                              **kwargs: Any) -> None:
         copy_wait_started.set()
         assert cancellation_done.wait(timeout=10)
-        synchronize(stream)
+        synchronize_stream(stream, kind, **kwargs)
 
     def cancel_request() -> None:
         try:
@@ -2652,8 +2655,9 @@ def test_beam_search_handoff_tolerates_cancellation_during_history_copy(
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         cancellation = executor.submit(cancel_request)
-        with patch.object(torch.cuda.Stream, "synchronize",
-                          wait_for_cancellation):
+        with patch(
+                "tensorrt_llm._torch.pyexecutor.sampler.beam_search."
+                "synchronize_stream", wait_for_cancellation):
             sampling_rank.prepare_pp_relay(state)
         cancellation.result(timeout=10)
 
