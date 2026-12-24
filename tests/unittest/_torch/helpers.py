@@ -738,8 +738,12 @@ def collective_checks(
 
     On a normal exit from the ``with`` block, synchronize CUDA when requested,
     run ``barrier`` and ``close``, then raise any recorded check failures. An
-    unexpected exception raised inside the ``with`` block propagates without
-    entering ``barrier``.
+    unexpected exception raised inside the ``with`` block or in
+    ``torch.cuda.synchronize()`` propagates immediately without running
+    ``barrier``. Peer ranks then wait in their next exchange, MPI collective,
+    or the epilogue ``barrier`` until ``pytest-timeout`` fires. Under a
+    module-scoped worker pool, that timeout can land on a later test in the
+    module. Each suite's worker wrapper prints the traceback, not this helper.
     """
     checks = CollectiveChecks(rank)
     yield checks

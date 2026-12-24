@@ -716,9 +716,12 @@ def test_gil_hang_under_fd_capture():
     assert "test_gil_hang_under_fd_capture" in proc.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX signals")
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="trt_test_alternative.call requires Linux"
+)
 def test_thread_timeout_does_not_record_hung_subprocess_test_as_passed(tmp_path: Path) -> None:
     """Thread-mode timeout exits via pytest-timeout without recording a hung subprocess test as PASSED."""
+    pytest.importorskip("psutil")
     repo_root = Path(__file__).resolve().parents[3]
     xml_path = tmp_path / "results.xml"
     unfinished_path = tmp_path / "unfinished_test.txt"
@@ -728,10 +731,15 @@ def test_thread_timeout_does_not_record_hung_subprocess_test_as_passed(tmp_path:
         f"""
 import sys, time
 sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests/integration/defs")!r})
 sys.path.insert(0, {str(repo_root / "tests")!r})
 import pytest_timeout
 import periodic_junit
+import trt_test_alternative
 from periodic_junit import PeriodicJUnitXML, register_pytest_timeout_evidence
+
+sys.modules.setdefault("defs.trt_test_alternative", trt_test_alternative)
+sys.modules.setdefault("integration.defs.trt_test_alternative", trt_test_alternative)
 
 periodic_junit._gil_watchdog_grace = lambda _timeout: 5.0
 _orig_timeout_timer = pytest_timeout.timeout_timer
@@ -758,13 +766,12 @@ def pytest_configure(config):
     test_file = tmp_path / "test_hung_subproc.py"
     test_file.write_text(
         f"""
-import pathlib, subprocess, sys
+import trt_test_alternative
 
 def test_hangs_in_subprocess():
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    pathlib.Path({str(child_pid_file)!r}).write_text(str(proc.pid), encoding="utf-8")
-    rc = proc.wait()
-    assert rc == 0
+    trt_test_alternative.call(
+        ["sh", "-c", 'echo "$$" > "$1"; exec sleep 60', "sh", {str(child_pid_file)!r}]
+    )
 """,
         encoding="utf-8",
     )
@@ -964,7 +971,7 @@ def test_thread_timeout_expire_extends_watchdog_and_respects_debugger_suppressio
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
 def test_native_watchdog_falls_back_when_sigusr2_has_custom_handler(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     """Preserve custom SIGUSR2 handlers by falling back to faulthandler's timer."""
     armed: list[tuple[float, object, bool]] = []
@@ -998,16 +1005,17 @@ def test_native_watchdog_falls_back_when_sigusr2_has_custom_handler(
     finally:
         wd.close()
         signal.signal(signal.SIGUSR2, prev)
-    assert "faulthandler fallback" in capsys.readouterr().err
+    assert "faulthandler fallback" in capfd.readouterr().err
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
 def test_native_watchdog_logs_posix_error_and_falls_back_to_faulthandler(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     """POSIX timer creation failure unregisters SIGUSR2, logs errno, and falls back."""
     armed: list[tuple[float, object, bool]] = []
+    sig_events: list[tuple[str, int]] = []
     monkeypatch.setattr(
         faulthandler,
         "dump_traceback_later",
@@ -1016,6 +1024,16 @@ def test_native_watchdog_logs_posix_error_and_falls_back_to_faulthandler(
         ),
     )
     monkeypatch.setattr(faulthandler, "cancel_dump_traceback_later", lambda: None)
+    monkeypatch.setattr(
+        faulthandler,
+        "register",
+        lambda signum, *a, **kw: sig_events.append(("register", signum)),
+    )
+    monkeypatch.setattr(
+        faulthandler,
+        "unregister",
+        lambda signum: sig_events.append(("unregister", signum)),
+    )
 
     def _fail_create(clockid, sevp, timer_id_ptr):
         ctypes.set_errno(12)
@@ -1033,11 +1051,14 @@ def test_native_watchdog_logs_posix_error_and_falls_back_to_faulthandler(
         assert wd.arm(2.0, 2)
         assert wd._mode == "faulthandler"
         assert armed == [(2.0, 2, True)]
-        assert not faulthandler.unregister(signal.SIGUSR2)
+        assert sig_events == [
+            ("register", signal.SIGUSR2),
+            ("unregister", signal.SIGUSR2),
+        ]
     finally:
         wd.close()
         signal.signal(signal.SIGUSR2, prev)
-    err = capsys.readouterr().err
+    err = capfd.readouterr().err
     assert "timer_create failed" in err
     assert "errno=12" in err
 
@@ -1165,7 +1186,7 @@ def test_forked_child_unregisters_hang_dump_and_skips_parent_sigterm_handler(
     xml_path = tmp_path / "results.xml"
     hang_path = tmp_path / "results.hang_traceback.txt"
     script = f"""
-import os, signal, sys, time, types
+import os, signal, sys, types
 import pytest
 sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
 sys.path.insert(0, {str(repo_root / "tests")!r})
@@ -1184,19 +1205,11 @@ reporter.pending_reports.append(
     )
 )
 
-r_fd, w_fd = os.pipe()
 pid = os.fork()
 if pid == 0:
-    os.close(r_fd)
-    os.write(w_fd, b"R")
-    os.close(w_fd)
-    time.sleep(30)
+    signal.raise_signal(signal.SIGTERM)
     os._exit(0)
 
-os.close(w_fd)
-assert os.read(r_fd, 1) == b"R"
-os.close(r_fd)
-os.kill(pid, signal.SIGTERM)
 _, status = os.waitpid(pid, 0)
 assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, status
 if reporter._hang_file is not None:

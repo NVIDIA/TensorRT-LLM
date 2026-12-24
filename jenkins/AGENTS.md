@@ -105,9 +105,10 @@ is outside this setting's scope; a shared pod CPU limit is not a per-rank budget
   Phase-2 pytest invocation also bounds collection with the same 1800-second
   deadline: on timeout it sends `SIGTERM` (allowing `periodic_junit` to dump
   stacks), escalates to `SIGKILL`, and raises `SetupError` (exit code `2`) so
-  Jenkins retries the stage as an infra setup failure. `run_pytest` exports a
-  unique `TRTLLM_CI_RUN_TAG` per session, bounds post-exit stdout draining to
-  2 seconds, and sweeps surviving tagged descendants after pytest exits. Under
+  Jenkins retries the stage as an infra setup failure. `run_pytest` exports
+  `TRTLLM_CI_RUN_TAG` and `SPT_NOENV=1` per session so `setproctitle` preserves
+  `/proc/<pid>/environ`. It bounds post-exit stdout draining to 2 seconds and
+  sweeps surviving tagged descendants after pytest exits. Under
   `--timeout-method=thread`, `periodic_junit` uses `SIGUSR2` when free with a
   kernel POSIX timer as a GIL-independent watchdog. Tests must not rely on
   descendants outliving their pytest session or expect `SIGUSR2` to remain

@@ -181,6 +181,11 @@ class _NativeWatchdog:
     1. A 64-bit Linux kernel POSIX timer (``CLOCK_MONOTONIC`` -> ``SIGUSR2``)
        with C-level ``faulthandler.register`` when ``SIGUSR2`` is free.
     2. ``faulthandler.dump_traceback_later(..., exit=True)`` as fallback.
+
+    In the ``faulthandler`` fallback, CPython holds its global timer lock across
+    ``os.fork()``. Forked children must exit with ``os._exit()`` or ``exec`` and
+    must not arm or cancel ``faulthandler``'s timer. Other callers of
+    ``dump_traceback_later`` replace or cancel this fallback watchdog.
     """
 
     def __init__(self) -> None:

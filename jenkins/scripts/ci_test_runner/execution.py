@@ -57,6 +57,7 @@ _OUTPUT_TAIL_BYTES = 2 * 1024 * 1024
 FAILURE_EVIDENCE_LOG = "failure_evidence.log"
 _RUN_TAG_ENV = "TRTLLM_CI_RUN_TAG"
 _ORPHAN_PIPE_EOF_GRACE_SECS = 2.0
+_POST_SIGKILL_WAIT_SECS = 2.0
 _TAGGED_SCAN_TIMEOUT_SECS = 2.0
 _TAGGED_SCAN_MAX_WORKERS = 16
 _TAGGED_ENV_SCAN_SCRIPT = (
@@ -413,17 +414,12 @@ def _wait_for_tagged_exit(
     """Wait until tracked PIDs (and optional process group) exit and a scan finds none."""
     signaled = dict(tracked)
     last_scan: _TaggedScanResult | None = None
-    next_scan_at = 0.0
+    next_scan_at: float | None = None
 
-    def _done() -> bool:
+    def _run_scan() -> _TaggedScanResult:
         nonlocal last_scan, next_scan_at
-        if check_pgid is not None and _process_group_has_live_members(check_pgid):
-            return False
-        if _live_known_pids(signaled):
-            return False
-        if time.monotonic() < next_scan_at:
-            return False
         last_scan = _scan_tagged_pids(run_tag, min_starttime=min_starttime)
+        next_scan_at = time.monotonic() + 0.1
         if on_new_signal is not None and last_scan.pids:
             new_starttimes = _record_proc_starttimes(last_scan.pids)
             new_pids = [
@@ -437,10 +433,27 @@ def _wait_for_tagged_exit(
                     if pid in new_starttimes:
                         signaled[pid] = new_starttimes[pid]
                 _signal_pids(new_pids, on_new_signal)
-        if not last_scan.complete or not last_scan.pids:
-            return True
-        next_scan_at = time.monotonic() + 0.1
-        return False
+        return last_scan
+
+    def _done() -> bool:
+        if on_new_signal is not None:
+            if next_scan_at is None or time.monotonic() >= next_scan_at:
+                _run_scan()
+            if check_pgid is not None and _process_group_has_live_members(check_pgid):
+                return False
+            if _live_known_pids(signaled):
+                return False
+            assert last_scan is not None
+            return not last_scan.complete or not last_scan.pids
+
+        if check_pgid is not None and _process_group_has_live_members(check_pgid):
+            return False
+        if _live_known_pids(signaled):
+            return False
+        if next_scan_at is not None and time.monotonic() < next_scan_at:
+            return False
+        scan = _run_scan()
+        return not scan.complete or not scan.pids
 
     finished = _wait_until(_done, timeout=timeout, poll_interval=poll_interval)
     verified = finished and (last_scan is not None and last_scan.complete and not last_scan.pids)
@@ -496,7 +509,7 @@ def _cleanup_leftover_tagged_processes(
                 run_tag,
                 min_starttime,
                 survivor_starttimes,
-                timeout=2.0,
+                timeout=_POST_SIGKILL_WAIT_SECS,
                 poll_interval=0.01,
                 on_new_signal=signal.SIGKILL,
             )
@@ -594,7 +607,7 @@ def _kill_process_tree(
         run_tag,
         min_starttime,
         known_starttimes,
-        timeout=2.0,
+        timeout=_POST_SIGKILL_WAIT_SECS,
         poll_interval=0.01,
         check_pgid=proc.pid,
         on_new_signal=signal.SIGKILL,
@@ -724,7 +737,14 @@ def run_pytest(
     # PYTHONUNBUFFERED=1 prevents pytest from block-buffering stdout when
     # it detects a pipe (non-tty), which would otherwise delay or lose
     # collection-error output before the process exits.
-    env = {**os.environ, "PYTHONUNBUFFERED": "1", _RUN_TAG_ENV: run_tag}
+    # SPT_NOENV=1 stops setproctitle (used by pytest-xdist and Ray workers)
+    # from clearing /proc/<pid>/environ and hiding TRTLLM_CI_RUN_TAG.
+    env = {
+        **os.environ,
+        "PYTHONUNBUFFERED": "1",
+        "SPT_NOENV": "1",
+        _RUN_TAG_ENV: run_tag,
+    }
     collection_lock = threading.Lock()
     collection_timed_out = threading.Event()
     collection_done = False

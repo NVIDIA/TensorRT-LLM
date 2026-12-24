@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import importlib
 import io
 import json
@@ -866,8 +867,13 @@ class RunPytestTest(unittest.TestCase):
 
     def test_post_exit_sweep_kills_detached_session_orphan(self) -> None:
         self._require_tagged_process_scan()
-        for hold_stdout in (False, True):
-            with self.subTest(hold_stdout=hold_stdout):
+        for hold_stdout, set_title in ((False, False), (True, False), (False, True)):
+            with self.subTest(hold_stdout=hold_stdout, set_title=set_title):
+                if set_title:
+                    try:
+                        import setproctitle  # noqa: F401
+                    except ImportError:
+                        self.skipTest("requires setproctitle")
                 output_dir = _tmp_dir(self)
                 orphan_pid_file = output_dir / "orphan.pid"
                 orphan_ready_file = output_dir / "orphan.ready"
@@ -876,6 +882,12 @@ class RunPytestTest(unittest.TestCase):
                     if hold_stdout
                     else "    stdout=subprocess.DEVNULL,\n    stderr=subprocess.DEVNULL,\n"
                 )
+                set_title_stmt = (
+                    "import setproctitle\n"
+                    "setproctitle.setproctitle('[pytest-xdist running] test_orphan')\n"
+                    if set_title
+                    else ""
+                )
                 child_script = (
                     "import pathlib, signal, sys, time\n"
                     "def _on_term(_sig, _frame):\n"
@@ -883,6 +895,7 @@ class RunPytestTest(unittest.TestCase):
                     "    sys.stdout.flush()\n"
                     "    sys.exit(0)\n"
                     "signal.signal(signal.SIGTERM, _on_term)\n"
+                    f"{set_title_stmt}"
                     f"pathlib.Path({str(orphan_ready_file)!r}).write_text('ready')\n"
                     "time.sleep(60)\n"
                 )
@@ -905,8 +918,14 @@ class RunPytestTest(unittest.TestCase):
                 cmd = f"{sys.executable} -c {shlex.quote(script)}"
                 captured = io.StringIO()
                 orphan_pid = None
+                env_ctx = (
+                    mock.patch.dict(os.environ, {"SPT_NOENV": ""})
+                    if set_title
+                    else contextlib.nullcontext()
+                )
                 try:
                     with (
+                        env_ctx,
                         mock.patch.object(execution, "_ORPHAN_PIPE_EOF_GRACE_SECS", 0.3),
                         mock.patch.object(execution.sys, "stdout", captured),
                     ):
@@ -1198,56 +1217,80 @@ class RunPytestTest(unittest.TestCase):
         self.assertEqual(sigterm_targets, [[6000]])
 
     def test_kill_process_tree_sigkills_worker_discovered_during_verification(self) -> None:
-        signaled: list[tuple[list[int], int]] = []
-        fake_proc = mock.Mock()
-        fake_proc.pid = 5000
-        fake_proc.wait.return_value = 0
-        fake_psutil = SimpleNamespace(
-            Process=mock.Mock(return_value=SimpleNamespace(children=lambda recursive=True: [])),
-            Error=Exception,
-            wait_procs=mock.Mock(return_value=([], [])),
-        )
-        # Scan 1 (SIGTERM), Scan 2 (pre-SIGKILL), Scan 3 (verification finds new PID 7000),
-        # Scan 4 (post-SIGKILL confirms empty).
-        scan_results = iter(
-            [
-                execution._TaggedScanResult([], True),
-                execution._TaggedScanResult([], True),
-                execution._TaggedScanResult([7000], True),
-                execution._TaggedScanResult([], True),
-            ]
-        )
-        killed_pids: set[int] = set()
+        for slow_tracked_pid in (False, True):
+            with self.subTest(slow_tracked_pid=slow_tracked_pid):
+                signaled: list[tuple[list[int], int]] = []
+                fake_proc = mock.Mock()
+                fake_proc.pid = 5000
+                fake_proc.wait.return_value = 0
+                fake_psutil = SimpleNamespace(
+                    Process=mock.Mock(
+                        return_value=SimpleNamespace(children=lambda recursive=True: [])
+                    ),
+                    Error=Exception,
+                    wait_procs=mock.Mock(return_value=([], [])),
+                )
+                scan_calls = 0
 
-        def _fake_signal_pids(pids, sig: int) -> None:
-            pid_list = list(pids)
-            signaled.append((pid_list, sig))
-            if sig == signal.SIGKILL:
-                killed_pids.update(pid_list)
+                def _fake_scan(_run_tag, min_starttime=None):
+                    nonlocal scan_calls
+                    scan_calls += 1
+                    if not slow_tracked_pid:
+                        if scan_calls == 3:
+                            return execution._TaggedScanResult([7000], True)
+                        return execution._TaggedScanResult([], True)
+                    if scan_calls == 1:
+                        return execution._TaggedScanResult([], True)
+                    if scan_calls == 2:
+                        return execution._TaggedScanResult([6000], True)
+                    if scan_calls == 3:
+                        return execution._TaggedScanResult([6000, 7000], True)
+                    return execution._TaggedScanResult([6000], True)
 
-        def _fake_record_starttimes(pids):
-            return {pid: 999 for pid in pids if pid not in killed_pids}
+                killed_pids: set[int] = set()
 
-        def _fake_live_known(known):
-            return [pid for pid in known if pid not in killed_pids]
+                def _fake_signal_pids(pids, sig: int) -> None:
+                    pid_list = list(pids)
+                    signaled.append((pid_list, sig))
+                    if sig == signal.SIGKILL:
+                        killed_pids.update(pid_list)
 
-        captured = io.StringIO()
-        with (
-            mock.patch.dict(sys.modules, {"psutil": fake_psutil}),
-            mock.patch.object(execution.os, "killpg"),
-            mock.patch.object(execution, "_scan_tagged_pids", side_effect=scan_results),
-            mock.patch.object(
-                execution, "_record_proc_starttimes", side_effect=_fake_record_starttimes
-            ),
-            mock.patch.object(execution, "_live_known_pids", side_effect=_fake_live_known),
-            mock.patch.object(execution, "_signal_pids", side_effect=_fake_signal_pids),
-            mock.patch.object(execution, "_process_group_has_live_members", return_value=False),
-            mock.patch.object(execution.sys, "stdout", captured),
-        ):
-            execution._kill_process_tree(fake_proc, run_tag="tag-1", min_starttime=12345)
+                def _fake_record_starttimes(pids):
+                    return {pid: 999 for pid in pids if pid not in killed_pids or pid == 6000}
 
-        self.assertEqual(signaled, [([7000], signal.SIGKILL)])
-        self.assertNotIn("did not confirm full exit", captured.getvalue())
+                def _fake_live_known(known):
+                    return [
+                        pid
+                        for pid in known
+                        if (slow_tracked_pid and pid == 6000) or pid not in killed_pids
+                    ]
+
+                captured = io.StringIO()
+                with (
+                    mock.patch.dict(sys.modules, {"psutil": fake_psutil}),
+                    mock.patch.object(execution, "_POST_SIGKILL_WAIT_SECS", 0.25),
+                    mock.patch.object(execution.os, "killpg"),
+                    mock.patch.object(execution, "_scan_tagged_pids", side_effect=_fake_scan),
+                    mock.patch.object(
+                        execution, "_record_proc_starttimes", side_effect=_fake_record_starttimes
+                    ),
+                    mock.patch.object(execution, "_live_known_pids", side_effect=_fake_live_known),
+                    mock.patch.object(execution, "_signal_pids", side_effect=_fake_signal_pids),
+                    mock.patch.object(
+                        execution, "_process_group_has_live_members", return_value=False
+                    ),
+                    mock.patch.object(execution.sys, "stdout", captured),
+                ):
+                    execution._kill_process_tree(fake_proc, run_tag="tag-1", min_starttime=12345)
+
+                if not slow_tracked_pid:
+                    self.assertEqual(signaled, [([7000], signal.SIGKILL)])
+                    self.assertNotIn("did not confirm full exit", captured.getvalue())
+                else:
+                    self.assertEqual(signaled, [([6000], signal.SIGKILL), ([7000], signal.SIGKILL)])
+                    self.assertGreaterEqual(scan_calls, 3)
+                    self.assertLessEqual(scan_calls, 8)
+                    self.assertIn("did not confirm full exit", captured.getvalue())
 
 
 class AppendTargetFilesTest(unittest.TestCase):
