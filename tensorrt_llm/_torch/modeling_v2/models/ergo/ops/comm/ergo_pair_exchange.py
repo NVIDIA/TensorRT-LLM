@@ -85,7 +85,12 @@ class ErgoPairExchange(OpWrapper):
         )
         assert slot_bytes % 256 == 0 and x.nbytes <= (2 if scatter else 1) * slot_bytes
         assert 0 < min(local, remote) and local % 256 == remote % 256 == 0
-        assert abs(local - remote) >= 2 * slot_bytes + 512
+        channel_bytes = 2 * slot_bytes + 512
+        assert abs(local - remote) >= channel_bytes
+        start = x.data_ptr()
+        assert start % 32 == 0
+        for base in (local, remote):
+            assert start + x.nbytes <= base or base + channel_bytes <= start
         assert state.device == x.device and state.dtype == torch.int32
         assert state.is_contiguous() and state.shape == (2,)
         assert state.data_ptr() == local + 2 * slot_bytes + 256

@@ -45,7 +45,8 @@ import math
 import random
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -496,15 +497,24 @@ class ADPRouter(ABC):
                     "disaggregated server. Falling back to load-based attention-DP routing."
                 )
 
+        enabled = (
+            attention_dp_config is not None and attention_dp_config.enable_kv_balanced_admission
+        )
+        request_tokens = None
+        if enabled and kv_balanced_admission_planner is not None:
+            bind = getattr(kv_balanced_admission_planner, "bind_completion_budget", None)
+            if bind is not None:
+                kv_balanced_admission_planner = bind(kv_cache_manager, dist)
+                if kv_balanced_admission_planner is not None:
+                    request_tokens = kv_balanced_admission_planner.request_tokens
         router = DefaultADPRouter(
             dist=dist,
             has_seq_slot_headroom=has_seq_slot_headroom,
-            kv_balanced_admission=(
-                attention_dp_config is not None and attention_dp_config.enable_kv_balanced_admission
-            ),
+            kv_balanced_admission=enabled,
             kv_balanced_admission_planner=kv_balanced_admission_planner,
             cuda_graph_batch_sizes=cuda_graph_batch_sizes,
         )
+        router._request_tokens = request_tokens
         if bucket_routing_requested and not router._cuda_graph_batch_sizes:
             logger.warning_once(
                 "attention_dp_config.enable_cuda_graph_bucket_routing is True "
@@ -587,12 +597,15 @@ class ADPRouter(ABC):
             # The iteration payload carries a float hit rate and a KV snapshot
             # that only some ranks hold, so its width and types differ between
             # ranks; only the object gather carries that.
-            return [RankState.deserialize(data=resp) for resp in self.dist.tp_allgather(serialized)]
+            return [
+                type(local_state).deserialize(data=resp)
+                for resp in self.dist.tp_allgather(serialized)
+            ]
         # Without iteration stats the serialized RankState is a fixed-size flat
         # int list: one int64 gather instead of an object allgather's size
         # exchange plus pickling, on the per-iteration hot path.
         responses = self.dist.tp_allgather_int64(serialized)
-        return [RankState.deserialize(data=resp.tolist()) for resp in responses]
+        return [type(local_state).deserialize(data=resp.tolist()) for resp in responses]
 
     def gather_all_rank_states_with_extras(
         self,
@@ -619,7 +632,7 @@ class ADPRouter(ABC):
         state_ints = local_state.serialize(include_kv_cache_load)
         width = len(state_ints)
         rows = self.dist.allgather_ints([*state_ints, *extra_ints])
-        states = [RankState.deserialize(data=row[:width]) for row in rows]
+        states = [type(local_state).deserialize(data=row[:width]) for row in rows]
         extras = [list(row[width:]) for row in rows]
         return states, extras
 
@@ -806,6 +819,23 @@ class ADPRouter(ABC):
         raise NotImplementedError
 
 
+@dataclass
+class _CompletionRankState(RankState):
+    """Append the completion budget only on workers that enable bounded admission."""
+
+    reserved_tokens: int = 0
+
+    def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
+        return [*super().serialize(include_kv_cache_load), self.reserved_tokens]
+
+    @classmethod
+    def deserialize(cls, data: list[int | float]) -> _CompletionRankState:
+        state = super().deserialize(data[:-1])
+        assert isinstance(state, cls)
+        state.reserved_tokens = int(data[-1])
+        return state
+
+
 class DefaultADPRouter(ADPRouter):
     """Default heap-based request router.
 
@@ -846,6 +876,7 @@ class DefaultADPRouter(ADPRouter):
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self.kv_balanced_admission = kv_balanced_admission
+        self._request_tokens: Callable[[int, int], int] | None = None
         # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
         # and plan_kv_balanced_admission below.
         self._kv_balanced_admission_planner = kv_balanced_admission_planner
@@ -887,6 +918,17 @@ class DefaultADPRouter(ADPRouter):
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
         else:
             num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
+        charge = self._request_tokens
+        if charge is not None:
+            # Warmup, benchmark fill and mixed windows still route by prompt length.
+            return _CompletionRankState(
+                rank=self.dist.tp_rank,
+                num_active_requests=len(active_requests),
+                num_active_tokens=num_active_tokens,
+                reserved_tokens=sum(
+                    charge(r.py_orig_prompt_len, r.py_max_new_tokens) for r in active_requests
+                ),
+            )
         return RankState(
             rank=self.dist.tp_rank,
             num_active_requests=len(active_requests),
@@ -925,12 +967,26 @@ class DefaultADPRouter(ADPRouter):
             )
 
         skipped_rounds = self._kv_balance_skipped_rounds
+        if self._request_tokens is not None:
+            rank_tokens = []
+            for state in all_rank_states:
+                assert isinstance(state, _CompletionRankState)
+                rank_tokens.append(state.reserved_tokens)
+            tokens = []
+            for item in window:
+                assert item.request is not None
+                tokens.append(
+                    self._request_tokens(_item_num_input_tokens(item), item.request.max_tokens)
+                )
+        else:
+            rank_tokens = [s.num_active_tokens for s in all_rank_states]
+            tokens = [_item_num_input_tokens(item) for item in window]
         plan = (planner.plan if planner is not None else plan_kv_balanced_admission)(
-            candidate_tokens=[_item_num_input_tokens(item) for item in window],
+            candidate_tokens=tokens,
             candidate_forced=[
                 skipped_rounds.get(item.id, 0) >= KV_BALANCE_MAX_SKIPPED_ROUNDS for item in window
             ],
-            rank_tokens=[s.num_active_tokens for s in all_rank_states],
+            rank_tokens=rank_tokens,
             rank_num_requests=[s.num_active_requests for s in all_rank_states],
             max_requests_per_rank=max_num_active_requests,
             max_new_requests=max_new_requests,

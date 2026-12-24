@@ -7,7 +7,7 @@ from __future__ import annotations
 import functools
 import os
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -18,6 +18,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
+from ..cache_manager import ErgoKVCacheManager
 from ..core import (
     ErgoDecoder,
     ErgoModel,
@@ -41,6 +42,7 @@ from ..ops.residual.ergo_gated_residual import VerifyResidualPlan, ergo_feed_for
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
 
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
@@ -351,11 +353,153 @@ def _shared_expert_group(config: ModelConfig) -> list[int] | None:
     return list(range(first, first + 2))
 
 
+@dataclass(frozen=True)
+class _GenerationAdmission:
+    """Keep space for output growth in the fixed full-attention pool."""
+
+    capacity: int = 0
+    max_seq_len: int = 0
+    lead: int = 0
+    block: int = 0
+
+    def bind_completion_budget(
+        self, cache: object, dist: Distributed
+    ) -> _GenerationAdmission | None:
+        """Use the smallest full-attention pool reported by any rank."""
+        local = _GenerationAdmission(capacity=-1)
+        try:
+            local = self._local_limit(cache)
+        finally:
+            # Report local failures before propagating the original exception.
+            limits = dist.tp_allgather_int64(
+                [local.capacity, local.max_seq_len, local.lead, local.block], prefer_cpu=True
+            ).tolist()
+        failed = [i for i, row in enumerate(limits) if row[0] < 0]
+        if failed:
+            raise RuntimeError(f"Cannot determine generation KV capacity on ranks {failed}")
+        if any(not row[0] or row[1:] != limits[0][1:] for row in limits):
+            return None
+        return replace(local, capacity=min(row[0] for row in limits))
+
+    def _local_limit(self, cache: object) -> _GenerationAdmission:
+        if not isinstance(cache, ErgoKVCacheManager) or cache.is_estimating_kv_cache:
+            return self
+        if (
+            cache.enable_block_reuse
+            or cache.can_evict
+            or cache.enable_kv_pool_rebalance
+            or cache.max_beam_width != 1
+            or cache.num_locality_domains != 1
+        ):
+            return self
+        # The full-attention layers must use one dedicated physical GPU pool.
+        groups = {
+            cache.layer_to_pool_mapping_dict.get(i)
+            for i, page in enumerate(cache._e4m3_attention_pages)
+            if page is not None
+        }
+        if len(groups) != 1:
+            return self
+        group = groups.pop()
+        if group is None:
+            return self
+        ids = cache.impl.get_life_cycle_pool_group_indices()
+        pool = ids[group]
+        if ids.count(pool) != 1:
+            return self
+        # Available slots exclude permanent pages. Reserve space for graph padding and idle ranks.
+        available = int(cache.impl.get_storage_statistics()[pool].available)
+        padding = (cache.max_batch_size + 1) * cache._adp_dummy_completion_blocks()
+        block = cache.tokens_per_block
+        capacity = (available - padding) * block
+        # A receiving request carries placeholder drafts. Overlap can issue another step before rewind.
+        lead = cache._generation_kv_capacity_headroom + cache.max_total_draft_tokens
+        if not cache._disable_overlap_scheduler:
+            lead += QUERY_ROWS
+        if capacity < cache.max_seq_len + lead:
+            return self
+        return _GenerationAdmission(capacity, cache.max_seq_len, lead, block)
+
+    def request_tokens(self, prompt: int, output: int) -> int:
+        """Round each request independently. Requests cannot share partial tail pages."""
+        end = min(self.max_seq_len, prompt + max(0, output))
+        return ((end + self.lead + self.block - 1) // self.block) * self.block
+
+    def window(self, max_new_requests: int, free_slots: int) -> int:
+        from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import KV_BALANCE_WINDOW
+
+        return max(KV_BALANCE_WINDOW, min(max_new_requests, free_slots))
+
+    def plan(
+        self,
+        *,
+        candidate_tokens: list[int],
+        candidate_forced: list[bool],
+        rank_tokens: list[int],
+        rank_num_requests: list[int],
+        max_requests_per_rank: int,
+        max_new_requests: int,
+        candidate_groups: list[int],
+    ) -> list[tuple[int, int]]:
+        """Keep the regular placements that fit. Defer a blocked group before taking a later one."""
+        from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import plan_kv_balanced_admission
+
+        selected = plan_kv_balanced_admission(
+            candidate_tokens,
+            candidate_forced,
+            rank_tokens,
+            rank_num_requests,
+            max_requests_per_rank,
+            max_new_requests,
+            candidate_groups,
+        )
+        loads = rank_tokens.copy()
+        for idx, rank in selected:
+            loads[rank] += candidate_tokens[idx]
+        if not selected or max(loads) <= self.capacity:
+            return selected
+
+        # Reconsider the same queue window. A blocked group keeps priority over later groups.
+        loads = rank_tokens.copy()
+        counts = rank_num_requests.copy()
+        result: list[tuple[int, int]] = []
+        blocked = None
+        order = sorted(
+            range(len(candidate_tokens)),
+            key=lambda i: (candidate_groups[i], not candidate_forced[i]),
+        )
+        for idx in order:
+            if len(result) == len(selected) or (
+                blocked is not None and candidate_groups[idx] != blocked
+            ):
+                break
+            tokens = candidate_tokens[idx]
+            valid = [
+                r
+                for r, n in enumerate(counts)
+                if n < max_requests_per_rank and loads[r] + tokens <= self.capacity
+            ]
+            if not valid:
+                if candidate_forced[idx]:
+                    break
+                blocked = candidate_groups[idx]
+                continue
+            rank = min(valid, key=lambda r: (loads[r], counts[r], r))
+            loads[rank] += tokens
+            counts[rank] += 1
+            result.append((idx, rank))
+        return result
+
+
 class ModelingV2ErgoPagedAttentionDP(PagedModel):
     """Reserve global KV staging at load for the longest context the worker admits."""
 
     step_targets = (PrefillTarget, DecodeTarget)
-    runtime_hooks = replace(PagedModel.runtime_hooks, kv_fabric_write=True)
+    runtime_hooks = replace(
+        PagedModel.runtime_hooks,
+        kv_fabric_write=True,
+        kv_balanced_admission_planner=_GenerationAdmission(),
+    )
 
     def post_load_weights(self) -> None:
         super().post_load_weights()

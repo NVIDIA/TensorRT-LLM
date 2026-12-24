@@ -273,6 +273,29 @@ def test_attention_dp_over_several_nodes_matches(monkeypatch, layout):
     )
 
 
+def test_dep16_waits_for_decode_capacity() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__dep16.modeling import (
+        _GenerationAdmission,
+    )
+
+    planner = _GenerationAdmission(capacity=1536, max_seq_len=1024, lead=34, block=32)
+
+    def place(rank1_requests: int) -> list[tuple[int, int]]:
+        return planner.plan(
+            candidate_tokens=[planner.request_tokens(prompt=448, output=64)],
+            candidate_forced=[True],
+            candidate_groups=[0],
+            rank_tokens=[1024, rank1_requests * 512],
+            rank_num_requests=[1, rank1_requests],
+            max_requests_per_rank=2,
+            max_new_requests=1,
+        )
+
+    # Rank 0 has 512 tokens free. The prompt fits, but decoding needs 576 tokens.
+    assert place(2) == []
+    assert place(1) == [(0, 1)]
+
+
 @pytest.mark.parametrize("layout", [_TEP8_ONE_NODE, _DEP8_ONE_NODE], ids=["tep8", "dep8"])
 def test_eight_ranks_of_one_node_match(monkeypatch, layout):
     """An eight-GPU node needs no multi-node NVLink."""
