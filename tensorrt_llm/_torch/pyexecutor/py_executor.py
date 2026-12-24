@@ -2955,21 +2955,33 @@ class PyExecutor:
             return e
         return None
 
+    def _terminate_published_requests(self,
+                                      requests: Iterable[LlmRequest],
+                                      *,
+                                      per_request: bool = False) -> None:
+        """Terminate requests after their terminal responses were published."""
+        if (getattr(self, "_has_stage_disk_poison_sync", False) is True
+                and getattr(self, "_pending_disk_error", None) is not None):
+            self._terminate_requests_deferring_disk_poison(requests)
+            return
+        try:
+            if per_request:
+                for request in requests:
+                    self._terminate_request(request)
+            else:
+                self._terminate_requests(requests)
+        except CorruptedError:
+            world_size = getattr(getattr(self, "dist", None), "world_size", 1)
+            if isinstance(world_size, int) and world_size > 1:
+                self._unaligned_disk_fatal = True
+            raise
+
     def _publish_responses_and_terminate(
             self, responses: list[tuple[int, LlmResponse]],
             requests: Iterable[LlmRequest]) -> None:
         """Publish at the caller's collective boundary before removing routing."""
         self._enqueue_responses(responses)
-        if (getattr(self, "_has_stage_disk_poison_sync", False) is True
-                and getattr(self, "_pending_disk_error", None) is not None):
-            self._terminate_requests_deferring_disk_poison(requests)
-        else:
-            try:
-                self._terminate_requests(requests)
-            except CorruptedError:
-                if self.dist.world_size > 1:
-                    self._unaligned_disk_fatal = True
-                raise
+        PyExecutor._terminate_published_requests(self, requests)
 
     def _merge_pending_transfer_responses(self) -> bool:
         """Defer the buffered responses to the next _enqueue_responses call.
@@ -8885,6 +8897,7 @@ class PyExecutor:
     def _finish_connector_load_termination(self, request: LlmRequest) -> None:
         """Finish a cancelled load or reclaim a load whose error was reported."""
         defer_termination = False
+        published_response = False
         if not request.is_finished:
             request.py_kv_transfer_timed_out = False
             request.finish_by_reason(FinishReason.CANCELLED)
@@ -8898,6 +8911,7 @@ class PyExecutor:
                     defer_termination = True
                 else:
                     self._enqueue_responses([(request.py_request_id, response)])
+                    published_response = True
         self.active_requests[:] = [
             req for req in self.active_requests if req is not request
         ]
@@ -8910,7 +8924,11 @@ class PyExecutor:
                 if req_id != cancel_id
             ]
         if not defer_termination:
-            self._terminate_request(request)
+            if published_response:
+                PyExecutor._terminate_published_requests(self, [request],
+                                                         per_request=True)
+            else:
+                self._terminate_request(request)
 
     def _is_preemption_pending(self, request: LlmRequest) -> bool:
         """True while *request* is a preemption victim awaiting its connector.
@@ -9763,29 +9781,38 @@ class PyExecutor:
                                     scheduled_batch, spec_metadata)
 
                         self._update_request_states(scheduled_batch)
+                        self._deferred_multistep_corrupted_error = None
                         self._update_requests(
                             sample_state,
                             self.resource_manager,
-                            check_disk_poison=not stage_disk_sync)
-                        if self.speculation_gate is not None:
-                            self._update_batch_acceptance_rate(
-                                scheduled_batch,
-                                sample_state,
-                                iteration_id=self.iter_counter)
+                            defer_disk_poison_check=stage_disk_sync)
+                        deferred_sample_corrupted = (
+                            self._deferred_multistep_corrupted_error)
+                        self._deferred_multistep_corrupted_error = None
+                        if deferred_sample_corrupted is not None:
+                            deferred_poison_error = (
+                                poison_reason()
+                                or str(deferred_sample_corrupted))
+                        if deferred_poison_error is None:
+                            if self.speculation_gate is not None:
+                                self._update_batch_acceptance_rate(
+                                    scheduled_batch,
+                                    sample_state,
+                                    iteration_id=self.iter_counter)
 
-                        if self._is_kv_manager_v2:
-                            # Finalize V2 KV before transfer/response handling can
-                            # terminate the request.
-                            try:
-                                self._update_v2_context_resources(
-                                    scheduled_batch)
-                                self._update_v2_generation_resources(
-                                    scheduled_batch)
-                            except CorruptedError as e:
-                                if not stage_disk_sync:
-                                    raise
-                                deferred_poison_error = (poison_reason()
-                                                         or str(e))
+                            if self._is_kv_manager_v2:
+                                # Finalize V2 KV before transfer/response handling can
+                                # terminate the request.
+                                try:
+                                    self._update_v2_context_resources(
+                                        scheduled_batch)
+                                    self._update_v2_generation_resources(
+                                        scheduled_batch)
+                                except CorruptedError as e:
+                                    if not stage_disk_sync:
+                                        raise
+                                    deferred_poison_error = (poison_reason()
+                                                             or str(e))
                         if stage_disk_sync:
                             reason = self._check_kv_cache_disk_poison_after_sample(
                                 local_poison_override=deferred_poison_error)
@@ -16560,8 +16587,13 @@ class PyExecutor:
                 pending + list(error_responses.items()), pending_terminations)
 
         if not defer_termination:
-            for request in failed_requests:
-                self._terminate_request(request)
+            if publish_immediately:
+                PyExecutor._terminate_published_requests(self,
+                                                         failed_requests,
+                                                         per_request=True)
+            else:
+                for request in failed_requests:
+                    self._terminate_request(request)
 
         if self._fatal_error is not None:
             self.executor_request_queue.enqueue_shutdown_request()
@@ -17360,20 +17392,15 @@ class PyExecutor:
     @nvtx_range("_enqueue_responses")
     def _enqueue_responses(self, responses: Iterable[Tuple[int, LlmResponse]]):
         merged, self._merged_transfer_flush = self._merged_transfer_flush, None
-        stage_disk_sync = (getattr(self, "_has_stage_disk_poison_sync", False)
-                           is True)
         if merged is None:
             self._gather_and_publish_responses(responses)
             return
         # A merged transfer flush: its responses go first in the gather and its
         # requests terminate after the gather has published them.
         self._gather_and_publish_responses(merged[0] + list(responses))
-        if (stage_disk_sync
-                and getattr(self, "_pending_disk_error", None) is not None):
-            self._terminate_requests_deferring_disk_poison(merged[1])
-            return
-        for request in merged[1]:
-            self._terminate_request(request)
+        PyExecutor._terminate_published_requests(self,
+                                                 merged[1],
+                                                 per_request=True)
 
     def _gather_and_publish_responses(self,
                                       responses: Iterable[Tuple[int,
