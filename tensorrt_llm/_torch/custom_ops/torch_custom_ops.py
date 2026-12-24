@@ -33,7 +33,7 @@ from tensorrt_llm._torch.distributed.allreduce_helper import \
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
-from tensorrt_llm.quantization.utils import fp8_quantize
+from tensorrt_llm.quantization.utils import fp8_quantize, fp8_utils
 
 from ..autotuner import (AutoTuner, BuildStrategy, ConstraintSpec,
                          DistributedTuningStrategy, DynamicTensorSpec,
@@ -2282,13 +2282,12 @@ def _fp8_quantize_1x128_ue8m0(input: torch.Tensor, tactic: int):
         a_sf = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(
             a_sf.transpose(0, 1))
         return a, a_sf
-    if _USE_FUSED_FP8_QUANT_PACK and get_sm_version() >= 100:
+    if _USE_FUSED_FP8_QUANT_PACK and is_sm_100f():
         # Legacy MN-major packed layout, requested explicitly.
         a, a_sf = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(input, False)
         return a, a_sf
-    a, a_sf = torch.ops.trtllm.fp8_quantize_1x128(input, use_ue8m0=True)
-    a_sf = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(
-        a_sf.transpose(0, 1))
+    a, a_sf = fp8_utils.fp8_quantize_1x128_sf_transpose(input, use_ue8m0=True)
+    a_sf = deep_gemm.get_mn_major_tma_aligned_packed_ue8m0_tensor(a_sf)
     return a, a_sf
 
 
