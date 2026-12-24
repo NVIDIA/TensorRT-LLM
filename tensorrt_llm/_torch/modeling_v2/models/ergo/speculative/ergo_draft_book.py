@@ -16,14 +16,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 import triton
 import triton.language as tl
-
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.speculative.interface import SpecMetadata
 
 
 @triton.jit
@@ -362,18 +357,3 @@ def refresh(
         offsets[pool, 0, 0], tables, counts, width, offsets.stride(-1), divisor, TILE=2048
     )
     return True
-
-
-def write_greedy_proposals(metadata: SpecMetadata, tokens: torch.Tensor) -> None:
-    """Publish the point masses of an argmax step before a later sampled step reuses its slot."""
-    probs = metadata.draft_probs
-    if probs is None or metadata.batch_slot_ids is None:
-        return
-    slots = metadata.batch_slot_ids[:1]
-    width = tokens.shape[1]
-    probs[slots, :width] = 0
-    positions = torch.arange(width, device=probs.device)
-    columns = tokens.long().clamp(0, probs.shape[-1] - 1)
-    probs[slots[:, None], positions, columns] = 1
-    if metadata.draft_probs_last_dim <= 0:
-        metadata.draft_probs_last_dim = probs.shape[-1]

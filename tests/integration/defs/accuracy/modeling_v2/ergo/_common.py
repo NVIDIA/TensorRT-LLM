@@ -82,7 +82,7 @@ class _ErgoTarget(LlmapiAccuracyTestHarness):
                 extra_evaluator_kwargs=dict(apply_chat_template=True, fewshot_as_multiturn=True),
             )
             if dspark:
-                # Both layouts use the same eight-token drafter and the same acceptance floor.
+                # Each layout keeps its own acceptance baseline for the eight-token drafter.
                 assert_acceptance_length_for_llm(self.DSPARK8_KEY, llm)
 
     def _bf16_gsm8k(

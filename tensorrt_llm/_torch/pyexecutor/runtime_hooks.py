@@ -466,7 +466,7 @@ class RuntimeHooks:
     prefer_cached_prefix: bool = field(default=False, kw_only=True)
     # Let runnable requests use the slots and tokens of requests waiting for an active prefix.
     lend_prefix_wait_budget: bool = field(default=False, kw_only=True)
-    # Release stale sliding windows when later prefills extend the same prefix.
+    # Keep the last two committed sliding windows on each continuing prefix.
     retain_prefix_windows: bool = field(default=False, kw_only=True)
     # The prefill kernels accept KV-block boundaries within a scheduler chunk unit.
     # MV2-EXCEPTION(modelcore): the V2 scheduler assigns the chunk before the model sees its rows.

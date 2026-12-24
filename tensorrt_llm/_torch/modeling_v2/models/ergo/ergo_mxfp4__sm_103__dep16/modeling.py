@@ -15,7 +15,6 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._utils import mpi_disabled
-from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 
 from ..core import (
@@ -39,6 +38,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
+    from ..kernels.routed_experts import DecodeExpertPlan
     from ..paged_attention import PagedGlobalAttention
 
 
@@ -47,6 +47,7 @@ class DecodeTarget(StagedDecodeTarget):
 
     overlap = True
     _verify_sms = 0
+    _verify_expert_plan: DecodeExpertPlan | None = None
     _verify_batch_limit = 12
     _verify_rows = range(QUERY_ROWS, _verify_batch_limit * QUERY_ROWS + 1, QUERY_ROWS)
     _exchange_rows = _verify_rows
@@ -70,30 +71,32 @@ class DecodeTarget(StagedDecodeTarget):
             and (d.hidden, d.inter, d.top_k, d.local_experts, d.num_experts)
             == (8192, 4096, 8, 16, 256)
         )
-        plan = None
-        error = None
         if enabled:
-            # Every rank must reach the setup vote even if the DSL import or compilation fails.
-            try:
-                from cutlass.base_dsl.common import DSLBaseError
-            except (ImportError, OSError, RuntimeError) as exc:
-                error = exc
-            else:
-                try:
-                    from ..kernels.routed_experts import DecodeExpertPlan
+            from ..kernels.routed_experts import DecodeExpertPlan
 
-                    plan = DecodeExpertPlan.build(
-                        core.w["final_norm"].device, d.local_experts, enable_pdl=self._enable_pdl
-                    )
-                except (
-                    DSLBaseError,
-                    ImportError,
-                    OSError,
-                    RuntimeError,
-                    MemoryError,
-                    ValueError,
-                ) as exc:
-                    error = exc
+            self._verify_expert_plan = DecodeExpertPlan.build(
+                core.w["final_norm"].device, d.local_experts, enable_pdl=self._enable_pdl
+            )
+        if (
+            enabled
+            and core.window == 512
+            and (d.heads_q, d.heads_kv, core.checkpoint.head_dim) == (64, 8, 128)
+        ):
+            device = core.w["final_norm"].device
+            plans = {
+                s: SlidingAttention(device, self._enable_pdl, kv_heads=8, splits=s)
+                for s in (2, 5, 6)
+            }
+            # Larger batches need fewer CTAs per head to share a wave on SM103.
+            self._sliding = {
+                batch: plans[6 if batch <= 5 else 5 if batch <= 7 else 2] for batch in range(2, 10)
+            }
+
+    def prepare_communication(self) -> None:
+        core = self.core
+        if self._shared_stream is None or not core.attention_dp:
+            return
+        plan = self._verify_expert_plan
         # Size the exchange for the padded graph, including all source ranks.
         rows = self._verify_rows
         batch = core.model_config.max_batch_size
@@ -105,7 +108,7 @@ class DecodeTarget(StagedDecodeTarget):
             and self._verify_batch_limit < batch <= DEP16_MAX_VERIFY_BATCH
         ):
             rows = range(QUERY_ROWS, batch * QUERY_ROWS + 1, QUERY_ROWS)
-        core.comm = prepare_expert_exchange(core, plan is not None, rows[-1], plan_error=error)
+        core.comm = prepare_expert_exchange(core, plan is not None, rows[-1])
         if core.comm is not None:
             self._exchange_rows = rows
         if plan is not None:
@@ -113,6 +116,8 @@ class DecodeTarget(StagedDecodeTarget):
             self._dp_verify_experts = functools.partial(
                 ergo_mxfp4_experts, decode_plan=plan, dep16_verify=True, exchange=core.comm
             )
+            from cutlass.base_dsl.common import DSLBaseError
+
             device = core.w["final_norm"].device
             if (
                 self._enable_pdl
@@ -133,21 +138,6 @@ class DecodeTarget(StagedDecodeTarget):
                     ValueError,
                 ) as exc:
                     logger.warning(f"Using the Triton verification join: {exc}")
-
-        if (
-            enabled
-            and core.window == 512
-            and (d.heads_q, d.heads_kv, core.checkpoint.head_dim) == (64, 8, 128)
-        ):
-            device = core.w["final_norm"].device
-            plans = {
-                s: SlidingAttention(device, self._enable_pdl, kv_heads=8, splits=s)
-                for s in (2, 5, 6)
-            }
-            # Larger batches need fewer CTAs per head to share a wave on SM103.
-            self._sliding = {
-                batch: plans[6 if batch <= 5 else 5 if batch <= 7 else 2] for batch in range(2, 10)
-            }
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         global_attention, local = super()._step_attention(md)
@@ -234,16 +224,7 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
             and not torch.are_deterministic_algorithms_enabled()
             and os.environ.get("FORCE_DETERMINISTIC") != "1"
         )
-        spec = self.spec_config
-        sample = (
-            spec is not None
-            and spec.use_rejection_sampling
-            and spec.rejection_sample_method == "block"
-            and spec.advanced_sampling_mode is AdvancedSamplingMode.FULL
-            and self.spec_worker is not None
-            and self.draft_model is not None
-            and self.spec_worker.can_bind_ancestral_sampler(self.draft_model)
-        )
+        sample = ready and self._can_bind_ancestral_sampler()
         votes = MnnvlMemory.get_comm(mapping).allgather((ready, sample))
         if not all(available for available, _ in votes):
             return

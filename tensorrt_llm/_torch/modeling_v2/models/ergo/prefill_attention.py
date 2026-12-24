@@ -17,7 +17,7 @@ class PrefillAttentionReplay:
     """The graph keeps the bucket tensors and layer index, never the step's manager or plan."""
 
     def __init__(self) -> None:
-        self._active: ContextVar[tuple[int, LayerAttention] | None] = ContextVar(
+        self._active: ContextVar[tuple[int, LayerAttention, bool] | None] = ContextVar(
             "ergo_prefill_attention", default=None
         )
 
@@ -27,7 +27,7 @@ class PrefillAttentionReplay:
             raise ValueError("A prefill step needs at least one live row")
         if self._active.get() is not None:
             raise RuntimeError("Cannot nest prefill steps on one target")
-        token = self._active.set((rows, attend))
+        token = self._active.set((rows, attend, False))
         try:
             yield
         finally:
@@ -37,14 +37,17 @@ class PrefillAttentionReplay:
         step = self._active.get()
         if step is None:
             raise RuntimeError("Prefill attention replay has no live step")
-        rows, attend = step
+        rows, attend, padding_cleared = step
         if qkv.size(0) != out.size(0) or rows > out.size(0):
             raise ValueError("Prefill attention bucket does not cover the live rows")
         if rows == out.size(0):
             attend(qkv, out, layer)
         else:
             attend(qkv[:rows], out[:rows], layer)
-            out[rows:].zero_()
+            # The layer loop reuses one output buffer and writes only the live rows.
+            if not padding_cleared:
+                out[rows:].zero_()
+                self._active.set((rows, attend, True))
 
     def layer(self, qkv: torch.Tensor, out: torch.Tensor, layer: int) -> torch.Tensor:
         eager_on_graph(qkv, out, layer, inner=self._apply)

@@ -710,8 +710,8 @@ class ErgoMxfp4Experts(OpWrapper):
         passes the kernel-layout copies to `__call__`. `scale_ones`, `num_experts`,
         `intermediate_size` and `enable_pdl` are not read.
 
-        For the exchange, the test initializes the default PyTorch process group in EP order.
-        Gather the inputs and reduce the partial sums independently of the NVLink exchange.
+        With an exchange, the default PyTorch process group must follow EP rank order.
+        The reference gathers inputs and reduces partial sums with PyTorch collectives.
         """
         x_q, x_sf = x if isinstance(x, tuple) else mxfp8_quantize.reference(x, False, 32)
         local_tokens = x_q.shape[0]

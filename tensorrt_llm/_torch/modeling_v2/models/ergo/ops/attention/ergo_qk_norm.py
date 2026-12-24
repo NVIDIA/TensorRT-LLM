@@ -187,7 +187,11 @@ class ErgoQkNorm(OpWrapper):
         base: float = 1_000_000.0,
         group_rows: bool = False,
     ) -> torch.Tensor:
-        """fp64 per head, rounded once to `qkv`'s dtype; a new tensor, `qkv` is not written."""
+        """Normalize each Q and K head in FP64, then round to the input dtype.
+
+        With position IDs, apply RoPE in FP64 to the rounded values and round again.
+        Return a new tensor without modifying ``qkv``.
+        """
         tokens = qkv.shape[0]
         q_end, k_end = heads_q * head_dim, (heads_q + heads_k) * head_dim
 

@@ -32,7 +32,8 @@ def _store_expert_input(values, data, scales, row, HIDDEN: tl.constexpr):
         is_pure=True,
         pack=1,
     )
-    q = tl.maximum(tl.minimum(v * inv[:, None], 448.0), -448.0)
+    # Saturating E4M3 conversion preserves NaNs in individual lanes.
+    q = v * inv[:, None]
     bi = tl.arange(0, blocks)
     tl.store(scales + row * blocks + bi, code.to(tl.uint8))
     tl.store(
@@ -72,7 +73,9 @@ def persistent_gated_residual(
     next_weight = tl.load(next_weight_ptr + offs, mask=mask, other=0.0)
 
     for row in tl.range(tl.program_id(0), num_rows, tl.num_programs(0), num_stages=3):
-        base = row * HIDDEN + offs
+        # At width 8192, row 262144 starts at element 2**31.
+        row64 = row.to(tl.int64)
+        base = row64 * HIDDEN + offs
         raw = tl.load(branch_ptr + base, mask=mask, other=0.0)
         branch = raw.to(tl.float32)
         if HAS_SHARED:
@@ -93,4 +96,4 @@ def persistent_gated_residual(
         nxt = nxt.to(next_ptr.dtype.element_ty)
         tl.store(next_ptr + base, nxt, mask=mask)
         if WRITE_MXFP8:
-            _store_expert_input(nxt, expert_data, expert_scales, row, HIDDEN)
+            _store_expert_input(nxt, expert_data, expert_scales, row64, HIDDEN)

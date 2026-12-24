@@ -12,6 +12,7 @@ import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
+from cutlass.base_dsl.common import DSLBaseError
 
 from tensorrt_llm._torch.distributed.ops import (
     _get_mnnvl_workspace_comm,
@@ -326,10 +327,15 @@ class CollectiveResidualPlan:
                 MappingProxyType(launchers),
                 row_plan,
             )
-        except (
-            Exception
-        ) as exc:  # All ranks must make the same decision before entering the first exchange.
+        except (DSLBaseError, ImportError, MemoryError, OSError, RuntimeError, ValueError) as exc:
             failure = exc
+        finally:
+            # An unexpected error must stop all peers instead of triggering a partial retry.
+            recoverable = _mnnvl_workspace_all_succeeded(
+                comm, result is not None or failure is not None
+            )
+        if not recoverable:
+            raise RuntimeError("A peer failed during collective residual setup")
         if not _mnnvl_workspace_all_succeeded(comm, result is not None):
             if wide:
                 logger.warning(

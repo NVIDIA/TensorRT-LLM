@@ -60,7 +60,7 @@ def _row_barrier(ctr_ptr, target):
 def _weight_group(s, row_max, phi, valid, NG: tl.constexpr):
     """Each of the first 15 groups spans four binary exponents. The last holds the tail."""
     w = libdevice.fast_expf(s - row_max)
-    live = valid & (w >= phi)
+    live = valid & (w > 0) & (w >= phi)
     bits = w.to(tl.int32, bitcast=True)
     octave = tl.maximum(127 - (bits >> 23), 0)
     group = tl.minimum(octave >> 2, NG - 1)
@@ -300,7 +300,7 @@ def _hist_final(
     cum_m = tl.sum(tl.load(mass_ptr + tiles, mask=tmask, other=0.0, volatile=True), 0)
     z = _pick(cum_m, gid, NG - 1)
     n_live = tl.sum(tot_c, 0)
-    need_k = (top_k > 0) & (top_k < n_cols) & (n_live > top_k)
+    need_k = (top_k > 0) & (top_k < n_cols) & (n_live >= top_k)
     need_p = top_p < 1.0
     target = top_p * z
     cum_c = tl.cumsum(tot_c, 0)
@@ -420,7 +420,8 @@ def _select_chunk(
             s = tl.load(src_row + cols) * t_inv
             w, live, group = _weight_group(s, row_max, phi, m, NG)
             fbin = (w.to(tl.int32, bitcast=True) - lo_bits) >> FSH
-            mem = live & (group == lo_g) & (fbin == f0)
+            # The final threshold is at least phi. A tie at phi needs no further refinement.
+            mem = live & (w > phi) & (group == lo_g) & (fbin == f0)
             n_mem = tl.sum(mem.to(tl.int32), 0)
             if n_mem > 0:
                 slot = tl.atomic_add(app_ptr, n_mem, sem="relaxed", scope="gpu")
@@ -441,6 +442,36 @@ def _select_chunk(
             pos = start + tl.cumsum(member.to(tl.int32), 0) - 1
             tl.store(cand_row + pos, w, mask=member)
             start += tl.sum(member.to(tl.int32), 0)
+
+
+@triton.jit
+def _parallel_kth(
+    x, t_inv, row_max, k, hist, counter, cta, V: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr
+):
+    """Count four bytes of the positive FP32 keys in descending order across the resident CTAs."""
+    tl.static_assert(V % (G * BLOCK) == 0 and V >= G * 256)
+    buckets = tl.arange(0, 256)
+    prefix = tl.full([], 0, tl.int32)
+    remaining = k
+    for stage in range(4):
+        shift = 24 - 8 * stage
+        totals = tl.zeros((256,), tl.int32)
+        for first in range(0, V, G * BLOCK):
+            cols = first + cta * BLOCK + tl.arange(0, BLOCK)
+            values = libdevice.fast_expf(tl.load(x + cols) * t_inv - row_max)
+            digit = (values.to(tl.int32, bitcast=True) >> shift) - (prefix >> shift)
+            live = (digit >= 0) & (digit < 256)
+            totals += tl.histogram(digit & 255, 256, mask=live)
+        tl.store(hist + cta * 256 + buckets, totals)
+        _row_barrier(counter, (2 * stage + 1) * G)
+        index = tl.arange(0, G)[:, None] * 256 + buckets[None, :]
+        freq = tl.sum(tl.load(hist + index, volatile=True), 0)
+        suffix = tl.cumsum(freq, 0, reverse=True)
+        digit_k = tl.max(tl.where(suffix >= remaining, buckets, 0), 0)
+        remaining -= tl.sum(tl.where(buckets > digit_k, freq, 0), 0)
+        prefix = prefix | (digit_k << shift)
+        _row_barrier(counter, (2 * stage + 2) * G)
+    return prefix.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -693,6 +724,36 @@ def _target_probs_kernel(
         z, target, base_m, mode, lo_g, hi_g, n_cand = _hist_final(
             counts, mass, top_k, top_p, row, V, NC, NG, NC
         )
+        if (mode == 2) & (n_cand > 4096) & (malformed == 0):
+            # At least k weights pass min-p. The kth weight in the whole row is therefore
+            # the joint inclusive cutoff. Use the as-yet unwritten output for integer bins.
+            phi = _parallel_kth(
+                x, t_inv, row_max, top_k, out.to(tl.pointer_type(tl.int32)), bar + 3, c, V, G, BLOCK
+            )
+            mode = tl.full([], 0, tl.int32)
+            if (top_p < 1.0) & (phi < 1.0):
+                # Apply top-p to the retained mass, including every tie at the cutoff.
+                for i in range(CPC):
+                    _hist_chunk(
+                        x,
+                        t_inv,
+                        row_max,
+                        phi,
+                        lower,
+                        counts,
+                        mass,
+                        row,
+                        c * CPC + i,
+                        V,
+                        NC,
+                        CHUNK,
+                        SUB,
+                        NG,
+                    )
+                _row_barrier(bar + 3, 9 * G)
+                z, target, base_m, mode, lo_g, hi_g, n_cand = _hist_final(
+                    counts, mass, 0, top_p, row, V, NC, NG, NC
+                )
         theta = phi
         inv_k = libdevice.div_rn(one, z)
         if mode == 1:

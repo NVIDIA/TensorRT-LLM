@@ -196,7 +196,11 @@ class ErgoContextWindows:
             owner._remove_kv_cache(rid)
 
         # Health probes and sizing requests can reuse a common prefix without replay.
-        eligible = self.has_window_capacity and self._can_replay_context(req)
+        eligible = (
+            self.has_window_capacity
+            and self._can_replay_context(req)
+            and req not in owner._refused_windows
+        )
         admission = matches.open(lookup, discard, limit=reuse_limit, eligible=eligible)
         if admission is None:
             return None, None
@@ -250,6 +254,7 @@ class ErgoContextWindows:
             if not self._can_replay_context(req):
                 raise RuntimeError("Request no longer permits its selected recovery")
             if not self.try_admit_window(req, admission):
+                owner._refused_windows.add(req)
                 return False
         else:
             if not admission.resume(kv_cache, owner._cache_stream(rid)):

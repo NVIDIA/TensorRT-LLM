@@ -124,6 +124,59 @@ def test_several_rows_a_request_without_speculative_decoding_are_refused():
         modeling._rows_per_generation(_step(contexts=(12,), generations=(9, 9)), None)
 
 
+def test_target_setup_reports_peer_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+
+    comm = MagicMock()
+    comm.allgather.return_value = [None, "MemoryError: workspace", None, None]
+    monkeypatch.setattr(TpMnnvlMemory, "get_comm", lambda mapping: comm)
+    core = MagicMock(model_config=_model_config(_TEP4))
+    core.w["final_norm"].is_cuda = True
+    with pytest.raises(RuntimeError, match="rank 1: MemoryError: workspace"):
+        with modeling._TargetSetup(core):
+            pass
+    comm.allgather.assert_called_once_with(None)
+
+
+def test_refused_window_retries_the_common_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    import weakref
+
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default.window_manager import (
+        ErgoContextWindows,
+        WindowRing,
+    )
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+
+    owner = MagicMock(
+        is_estimating_kv_cache=False,
+        enable_swa_scratch_reuse=False,
+        _refused_windows=weakref.WeakSet(),
+    )
+    req = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[1] * 128,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+    )
+    cache = MagicMock(id=1, manager=owner.impl, num_committed_tokens=96)
+    owner.kv_cache_map = {1: cache}
+    policy = ErgoContextWindows(owner)
+    matches = policy._window_matches = MagicMock(manager=owner.impl)
+    claim = matches.open.return_value.claim
+    claim.cache, claim.matched, claim.selection.recovery.start = cache, 96, 32
+    monkeypatch.setattr(WindowRing, "try_admit", lambda *args: None)
+
+    policy.match(req, None, owner._create_kv_cache)
+    assert matches.open.call_args.kwargs["eligible"] is True
+    assert policy.resume(req, cache) is False
+    policy.before_remove(1)
+    policy.match(req, None, owner._create_kv_cache)
+    assert matches.open.call_args.kwargs["eligible"] is False
+
+
 # --- the row counts of the ranks under attention DP
 
 
@@ -251,7 +304,7 @@ def _moe_feed_forward(core, tokens: int, dp_sizes: list[int] | None):
 
     Returns the input rows and the routed and shared rows the residual join is given.
     """
-    core.post_load_weights()
+    core.prepare_targets()
     target = core._prefill
     x = _rows(tokens, core.rank)
     routed, shared = target._moe_feed_forward(

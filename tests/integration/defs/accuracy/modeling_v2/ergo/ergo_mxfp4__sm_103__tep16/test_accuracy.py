@@ -27,6 +27,8 @@ from .._common import _ErgoTarget, skip_not_sm103
 
 
 class TestModelingV2ErgoMxfp4Sm103Tep16(_ErgoTarget):
+    DSPARK8_KEY = "ModelingV2ErgoMxfp4Sm103Tep16::dspark8"
+
     @skip_not_sm103
     @pytest.mark.skip_less_mpi_world_size(16)
     def test_dspark8_gsm8k_and_acceptance(self, monkeypatch: pytest.MonkeyPatch) -> None:

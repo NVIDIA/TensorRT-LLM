@@ -114,7 +114,13 @@ class ErgoPagedPrefill(OpWrapper):
         )
         assert table.ndim == 2 and table.size(0) == lengths.numel() > 0 and lengths.ndim == 1
         assert cu_q.shape == cu_kv.shape == (1 + lengths.numel(),)
-        assert 0 < max_q <= max_kv <= table.size(1) * k.size(2)
+        assert 0 < max_q <= max_kv
+        assert table.size(1) == 4 * ((max_kv + 127) // 128)
+        assert ((table >= 0) & (table < k.size(0))).all()
+        for row, length in zip(table.unbind(), lengths.tolist(), strict=True):
+            assert 0 < length <= max_kv
+            last = (length - 1) // k.size(2)
+            assert (row[last:] == row[last]).all()
         assert (
             workspace.dtype == counter.dtype == torch.uint8
             and workspace.is_contiguous()

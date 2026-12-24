@@ -66,8 +66,8 @@ class ModelingV2ErgoDep8(ErgoModel):
 class ContextDecoder(StagedDecoder):
     """Both step targets use the same EP group, including ranks with a single dummy row."""
 
-    def post_load_weights(self) -> None:
-        super().post_load_weights()
+    def prepare_targets(self) -> None:
+        super().prepare_targets()
         d = self.dims
         enabled = (
             get_env_enable_pdl()

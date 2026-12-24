@@ -890,6 +890,11 @@ class _BalancedSlots:
             st_g_s32(out + Int64(tid) * 4, slot)
 
 
+_BalancedSlots.kernel.set_name_prefix(
+    _BalancedSlots.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 @dataclass(frozen=True)
 class BalancedSlotPlan:
     """Compile once per paged TP8 decoder before graph capture."""

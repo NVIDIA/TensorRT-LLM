@@ -199,15 +199,13 @@ class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
         super().post_load_weights()
         if self.spec_worker is None or self.spec_config is None or not self._tp16_draft:
             return
+        from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+
         from ..speculative.ll_logits_ag import bind_tp16_logits_gather
 
         spec = self.spec_config
         if spec.enable_penalty:
             bind_tp16_logits_gather(self)
-        if (
-            spec.use_rejection_sampling
-            and spec.rejection_sample_method == "block"
-            and spec.use_ancestral_draft_sampling
-            and spec.advanced_sampling_mode is AdvancedSamplingMode.FULL
-        ):
+        comm = TpMnnvlMemory.get_comm(self.model.model_config.mapping)
+        if all(comm.allgather(self._can_bind_ancestral_sampler())):
             self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)

@@ -119,6 +119,8 @@ class ErgoKVCacheManager(KVCacheManagerV2):
             if self.kv_cache_map.keys() - _RESERVED_REQUEST_IDS:
                 raise ValueError("Bind context cache plans before serving any requests")
             policy = plan.bind(self)
+            # A failed first chunk releases the cache, but the request survives to retry.
+            self._refused_windows: weakref.WeakSet[LlmRequest] = weakref.WeakSet()
             device = self._device_attention_op_converters.device
             self._window_rows = torch.empty_like(self.host_kv_cache_block_offsets, device=device)
             self._window_indices = torch.arange(
@@ -375,6 +377,17 @@ class ErgoKVCacheManager(KVCacheManagerV2):
             self._context_cache_policy.check_reuse_limit(req, reuse_limit)
         return super().prepare_context_cache(req, reuse_limit)
 
+    def resize_context(self, req: LlmRequest, num_tokens: int) -> bool:
+        resized = super().resize_context(req, num_tokens)
+        if (
+            not resized
+            and self._context_cache_policy is not None
+            and req.is_first_context_chunk
+            and self._context_cache_policy.context_replay_tokens(req) is not None
+        ):
+            self._refused_windows.add(req)
+        return resized
+
     def _first_context_position(self, req: LlmRequest, matched: int) -> int:
         if self._context_cache_policy is not None:
             return self._context_cache_policy.first_position(req, matched)
@@ -401,6 +414,8 @@ class ErgoKVCacheManager(KVCacheManagerV2):
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False) -> None:
         if self._context_cache_policy is not None:
             self._context_cache_policy.check_request_owner(request)
+            if request.is_finished:
+                self._refused_windows.discard(request)
         super().free_resources(request, pin_on_release=pin_on_release)
 
     def _remove_kv_cache(self, request_id: int) -> None:
@@ -412,4 +427,5 @@ class ErgoKVCacheManager(KVCacheManagerV2):
         self._e4m3_attention_pages = ()
         if self._context_cache_policy is not None:
             self._context_cache_policy.close()
+            self._refused_windows.clear()
         super()._shutdown_caches()

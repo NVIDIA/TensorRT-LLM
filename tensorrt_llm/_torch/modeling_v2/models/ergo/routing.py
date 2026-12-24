@@ -210,6 +210,10 @@ def _validate_paged_worker(
     if config.max_seq_len is not None and not 0 < config.max_seq_len <= cfg.max_position_embeddings:
         raise NoTarget("Paged Ergo requires max_seq_len within the checkpoint position limit")
 
+    if recover and cache.block_reuse_config.policy != "all_reusable":
+        raise NoTarget(
+            "Ergo window recovery requires kv_cache_config.block_reuse_config.policy=all_reusable"
+        )
     if recover and not (
         prefill
         and args.disable_overlap_scheduler
@@ -521,6 +525,9 @@ def route(
     every = checkpoint.get("global_attention_every_n_layers")
     window = checkpoint.get("local_attention_window")
     if mixed_global or paged:
+        # The initial defaults pass supplies neither serving limit.
+        if model_config.max_batch_size is not None and model_config.max_seq_len is None:
+            raise NoTarget("Ergo global FP8 KV requires a resolved max_seq_len")
         layers = pretrained_config.num_hidden_layers
         if not (
             isinstance(every, int)

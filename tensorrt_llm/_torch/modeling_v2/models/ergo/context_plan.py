@@ -205,7 +205,8 @@ class Call:
 
     @property
     def width(self) -> int:
-        return ceildiv(max(p.visible_keys for p in self.pieces), PAGE_TOKENS)
+        # Masked lanes in the last 128-token tile can still fetch a page index.
+        return 4 * ceildiv(max(p.visible_keys for p in self.pieces), 4 * PAGE_TOKENS)
 
     @property
     def query_offsets(self) -> tuple[int, ...]:
@@ -331,8 +332,11 @@ class ContextPlan:
     def pack_tables(self, arena: torch.Tensor, ordinals: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Write disjoint dense tables into caller-owned CPU storage; ordinals is arange(max_pages)."""
         calls = tuple(c for s in self.stages for c in s.calls)
-        width = max((c.width for c in calls), default=0)
-        for t, needed in ((arena, self.table_words), (ordinals, width)):
+        # Only live pages consume ordinals. Padding repeats the final page.
+        pages = max(
+            (ceildiv(p.visible_keys, PAGE_TOKENS) for c in calls for p in c.pieces), default=0
+        )
+        for t, needed in ((arena, self.table_words), (ordinals, pages)):
             if (
                 t.device.type != "cpu"
                 or t.dtype != torch.int32
