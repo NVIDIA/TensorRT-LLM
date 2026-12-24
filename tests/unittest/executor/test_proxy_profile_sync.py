@@ -1535,7 +1535,6 @@ def test_llm_shutdown_retains_rpc_and_ray_executor_until_rpc_client_closes(
         executor = object.__new__(GenerationExecutorRpcProxy)
         executor._shutdown_event = threading.Event()
         executor._shutdown_lock = threading.Lock()
-        executor._admission_lock = threading.Lock()
         executor._results = {}
         executor._error_queue = queue.Queue()
         executor._fatal_error = None
@@ -1556,7 +1555,6 @@ def test_llm_shutdown_retains_rpc_and_ray_executor_until_rpc_client_closes(
         executor = object.__new__(RayExecutor)
         executor._shutdown_event = threading.Event()
         executor._shutdown_lock = threading.Lock()
-        executor._admission_lock = threading.Lock()
         executor._results = {}
         executor._error_queue = queue.Queue()
         executor._fatal_error = None
