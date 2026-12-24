@@ -62,7 +62,6 @@ from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.kernels.tmem_pipeline import (
     make_accumulator_pipeline,
-    mbarrier_wait_acquire_cluster,
     release_accumulator_warp,
 )
 
@@ -1193,8 +1192,14 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
                     # not order the async-proxy reads below. A relaxed cluster-scope wait
                     # followed by an acquire fence restricted to shared::cluster orders them
                     # without the L1 invalidation an acquire-qualified try_wait incurs.
-                    mbarrier_wait_acquire_cluster(b_mbar + kb, 0)
-
+                    while not prims.mbarrier_try_wait_parity(
+                        b_mbar + kb,
+                        0,
+                        scope=prims.MBarrierScope.CLUSTER,
+                        order=prims.MemOrder.RELAXED,
+                    ):
+                        pass
+                    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
                     ring.consumer_wait(ring_state)
                     cute.copy(
                         copy_s2t_sfa,
@@ -1228,8 +1233,14 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
             if rho < rounds:
                 # this round's FC2 operand: the four FC1 tiles of the cluster, released by
                 # the peers' cluster-scope arrivals (same wait form as the FC1 operand)
-                mbarrier_wait_acquire_cluster(b_mbar + B2_BAR + rho, 0)
-
+                while not prims.mbarrier_try_wait_parity(
+                    b_mbar + B2_BAR + rho,
+                    0,
+                    scope=prims.MBarrierScope.CLUSTER,
+                    order=prims.MemOrder.RELAXED,
+                ):
+                    pass
+                prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
                 ptx.fence_proxy_async_shared()
                 if cutlass.const_expr(rho == 0):
                     if lane0:
@@ -1332,8 +1343,14 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
             # dumps B / SFB
             for k2 in cutlass.range_constexpr(FC1_KB):
                 # peers' bulk copies complete these barriers (same wait form as above)
-                mbarrier_wait_acquire_cluster(b_mbar + k2, 0)
-
+                while not prims.mbarrier_try_wait_parity(
+                    b_mbar + k2,
+                    0,
+                    scope=prims.MBarrierScope.CLUSTER,
+                    order=prims.MemOrder.RELAXED,
+                ):
+                    pass
+                prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
             qt = warp_idx * 32 + lane
             if warp_idx > TMA_WARP:
                 qt = qt - 64

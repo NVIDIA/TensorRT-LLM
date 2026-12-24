@@ -65,8 +65,6 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.experimental import primitives as prims
 
-from tensorrt_llm._torch.kernels.tmem_pipeline import mbarrier_wait_acquire_cluster
-
 
 class WorkTileInfo(NamedTuple):
     """Which output tile this CTA processes.
@@ -1200,8 +1198,14 @@ class TgvGemmKernel:
             # must be ordered by a cluster-scope acquire: a relaxed cluster-scope wait
             # followed by an acquire fence restricted to shared::cluster. The fence
             # avoids the L1 invalidation that an acquire-qualified try_wait incurs.
-            mbarrier_wait_acquire_cluster(dsmem_mailbox_mbar, 0)
-
+            while not prims.mbarrier_try_wait_parity(
+                dsmem_mailbox_mbar,
+                0,
+                scope=prims.MBarrierScope.CLUSTER,
+                order=prims.MemOrder.RELAXED,
+            ):
+                pass
+            prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
             # reduce: accumulate received shards with our own partial
             my_shard_start = split_rank * shard_ept
             for s in range(self.split_k - 1):
