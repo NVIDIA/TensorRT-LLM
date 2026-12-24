@@ -7799,6 +7799,12 @@ def buildMultiNodeSBSAConfigs() {
         // High concurrency (con360): 2P1D DEP4 ctx (2 nodes, 8 GPUs) + 1x DEP8 gen (2 nodes, 8 GPUs) = 16 GPUs
         "GB300-16_GPUs-4_Nodes-PyTorch-Disagg-PerfSanity-CTX2-NODE1-GPU4-GEN1-NODE2-GPU8-AgentX-MistralLarge4-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx2_node1_gpu4_gen1_node2_gpu8_mistral_large4_agentx", 1, 1, 16, 4],
     ]
+    // Qwen4-35B-A3B NVFP4 modeling_v2 AgentX high-throughput Pareto point (con352), run once every
+    // 4 post-merge builds (slot 4 of 4). Each worker takes a whole node.
+    multiNodesSBSAConfigs += [
+        // High throughput (con352): 1x TP1 ctx (1 node) + 1x TP1 gen (1 node) = 2 nodes, 8 GPUs
+        "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU1-GEN1-NODE1-GPU1-AgentX-Qwen4-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu1_gen1_node1_gpu1_qwen4_agentx", 1, 1, 8, 2],
+    ]
     // GB300 Kimi K3.1 Pro MXFP4 PerfSanity post-merge: aggregated (2-node TEP8, 4-node DEP16)
     // and disaggregated (standard 8k1k + AgentX Pareto points).
     multiNodesSBSAConfigs += buildStageConfigs(
@@ -8124,6 +8130,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "auto:gb300-x4",
         "l0_gb300_multi_gpus_perf_sanity_glm53_agentx",
         3,
+        4,
+        1, true
+    )
+    // Qwen4-35B-A3B NVFP4 modeling_v2 AgentX con352 single-server component cases
+    // (ctx_only and gen_only_no_context): one case per split, each case every 4 post-merge builds.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-AgentX-Qwen4-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_qwen4_agentx",
+        2,
         4,
         1, true
     )
