@@ -726,10 +726,13 @@ def _check_pooled_router_args(ctx_args: dict, gen_args: dict,
     # Imported here: seat_pool pulls in the executor request types.
     from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
                                               ORDER_SHORTEST_PREVIOUS_TURN,
+                                              POOLED_DISPATCH_OPTIONS,
                                               QUEUE_ORDERS, is_positive_number)
 
+    # The options that need max_requests_per_server.
+    seat_options = POOLED_DISPATCH_OPTIONS[1:]
     for args in (ctx_args, gen_args):
-        for pooled_key in ("max_queue_wait_s", "queue_order"):
+        for pooled_key in seat_options:
             if pooled_key in args and args[pooled_key] is None:
                 del args[pooled_key]
     for role, args in (("context_servers", ctx_args), ("generation_servers",
@@ -744,7 +747,7 @@ def _check_pooled_router_args(ctx_args: dict, gen_args: dict,
             del args["queue_order"]
         else:
             args["queue_order"] = order.lower()
-    for pooled_key in ("max_queue_wait_s", "queue_order"):
+    for pooled_key in seat_options:
         if ctx_args.get(pooled_key) is not None:
             raise ValueError(
                 f"context_servers.router.{pooled_key} is a generation router "

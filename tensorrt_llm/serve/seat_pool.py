@@ -68,6 +68,10 @@ _COMPACT_SLACK = 64
 ORDER_PRIORITY = "priority"
 ORDER_SHORTEST_PREVIOUS_TURN = "shortest_previous_turn"
 QUEUE_ORDERS = (ORDER_PRIORITY, ORDER_SHORTEST_PREVIOUS_TURN)
+# The generation router options of pooled dispatch: max_requests_per_server turns it on, and the others
+# need it. The disaggregated config check, its schema and the Slurm launcher's generation-only keys use
+# these names.
+POOLED_DISPATCH_OPTIONS = ("max_requests_per_server", "max_queue_wait_s", "queue_order")
 # The most conversations shortest_previous_turn keeps a seat time for; the least recently updated
 # one is dropped first.
 MAX_SIZED_CONVERSATIONS = 100000
@@ -465,10 +469,14 @@ class SeatPool:
             return best_sized[1], best_sized[2]
         return None
 
-    def record_finish(self, rid: int, success: bool) -> None:
-        """A seated request finished; if it succeeded, its seat time sizes its conversation."""
+    def record_finish(self, rid: int, success: bool, turn_completed: Optional[bool] = None) -> None:
+        """A seated request finished; its seat time sizes its conversation if the turn completed.
+
+        `turn_completed` says whether the turn completed, apart from how its transport ended; None means
+        the turn completed if it succeeded.
+        """
         seated = self._seated.pop(rid, None)
-        if seated is None or not success:
+        if seated is None or not (success if turn_completed is None else turn_completed):
             return
         conversation_id, placed_at = seated
         self._sizes[conversation_id] = max(0.0, self._clock() - placed_at)

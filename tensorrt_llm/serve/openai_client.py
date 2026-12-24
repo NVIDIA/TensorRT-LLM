@@ -99,6 +99,10 @@ _SSE_DONE_TAIL = b"\n" + _SSE_DONE_EVENT
 _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progress"))
 
 
+# The Responses statuses of a completed turn: incomplete is a token-limit stop.
+_COMPLETED_RESPONSES_STATUSES = frozenset(("completed", "incomplete"))
+
+
 class _ResponsesTerminalScan:
     """The whole terminal event a Responses stream has carried, if any.
 
@@ -316,11 +320,14 @@ class OpenAIClient(ABC):
         request: UCompletionRequest,
         success: bool = True,
         req_id: Optional[int] = None,
+        turn_completed: Optional[bool] = None,
     ) -> None:
         """Finish the request in the router.
 
         ``success`` lets the router distinguish completed vs failed requests
-        (e.g. for routed-block tracking).
+        (e.g. for routed-block tracking). ``turn_completed``, for a router that
+        sizes turns only, says whether the turn completed; None leaves it to
+        ``success``.
         """
         ...
 
@@ -689,7 +696,7 @@ class OpenAIHttpClient(OpenAIClient):
             # async generator would otherwise leave the router reservation live.
             await resp_generator.__anext__()
             return resp_generator
-        ended = False
+        success = False
         response = None
         renew_task = self._pending_renewals.pop(req_id, None) if req_id is not None else None
         try:
@@ -704,35 +711,40 @@ class OpenAIHttpClient(OpenAIClient):
                         else:
                             hooks.on_first_token(server, request)
                             hooks.on_resp_done(server, request, response)
-            ended = True
+            success = True
             return response
         finally:
-            responses_completed = (
-                response.status == "completed" if isinstance(response, ResponsesResponse) else None
+            turn_completed = self._turn_completed(
+                request, response.status if isinstance(response, ResponsesResponse) else None
             )
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
-                if not ended:
+                if not success:
                     self._metrics_collector.error_requests.inc()
                 await self._finish_request(
-                    request,
-                    success=self._finish_success(ended, responses_completed),
-                    req_id=req_id,
+                    request, success=success, req_id=req_id, turn_completed=turn_completed
                 )
 
-    def _finish_success(self, ended: bool, responses_completed: Optional[bool]) -> bool:
-        """The success flag the router's finish gets.
+    def _sizes_turns(self, request: UCompletionRequest) -> bool:
+        """Whether the router sizes this request's turn from a turn_completed of its own."""
+        return (
+            isinstance(request, ResponsesRequest)
+            and getattr(self._router, "sizes_turns", False) is True
+        )
 
-        A pooled router sizes the conversation's turn from it, so for that router a Responses turn counts only
-        when it completed, whether streamed or not. Other routers get whether the request ended normally.
-        `responses_completed` is None for a request that is not a Responses request.
+    def _turn_completed(
+        self, request: UCompletionRequest, responses_status: Optional[str]
+    ) -> Optional[bool]:
+        """Whether a Responses turn completed, for a router that sizes turns; else None.
+
+        A Responses turn completes with status completed or incomplete (a token limit). A failed
+        one, or one without a terminal status, does not. Other requests take None: their turn
+        completes when the request succeeds.
         """
-        if not ended:
-            return False
-        if responses_completed is not None and getattr(self._router, "pooled", False) is True:
-            return responses_completed
-        return True
+        if not self._sizes_turns(request):
+            return None
+        return responses_status in _COMPLETED_RESPONSES_STATUSES
 
     def _reservation_renewal_interval_s(self) -> Optional[float]:
         interval = getattr(self._router, "reservation_renewal_interval_s", None)
@@ -865,14 +877,15 @@ class OpenAIHttpClient(OpenAIClient):
         *,
         placement_started_at: Optional[float] = None,
     ) -> AsyncGenerator[Any, None]:
-        ended = False
+        success = False
         renew_task: Optional[asyncio.Task[None]] = None
         # The last bytes of the stream, at least len(_SSE_DONE_TAIL) of them once that many
         # arrived; the stream start counts as a line start.
         tail = b"\n"
         tail_len = len(_SSE_DONE_TAIL)
-        # A Responses stream ends with its terminal event, not [DONE].
-        responses_scan = _ResponsesTerminalScan() if isinstance(request, ResponsesRequest) else None
+        # A Responses stream ends with its terminal event, not [DONE]. Only a router that sizes
+        # turns reads it.
+        responses_scan = _ResponsesTerminalScan() if self._sizes_turns(request) else None
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
@@ -887,26 +900,25 @@ class OpenAIHttpClient(OpenAIClient):
                     if responses_scan is not None:
                         responses_scan.feed(chunk)
                     yield chunk
-            ended = True
+            success = True
         finally:
-            # A consumer may close the stream as soon as it reads the last event a worker
-            # sends: [DONE], or a Responses stream's terminal event.
-            if not ended and (
-                tail.endswith(_SSE_DONE_TAIL)
-                or (responses_scan is not None and responses_scan.kind is not None)
-            ):
-                ended = True
-            success = self._finish_success(
-                ended, None if responses_scan is None else responses_scan.kind == "completed"
+            # A consumer may close the stream as soon as it reads [DONE], the last event a
+            # worker sends.
+            if not success and tail.endswith(_SSE_DONE_TAIL):
+                success = True
+            turn_completed = self._turn_completed(
+                request, None if responses_scan is None else responses_scan.kind
             )
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
                 # Own the logical request, including errors before response headers
                 # and cancellation. Individual HTTP attempts must not release it.
-                if not ended:
+                if not success:
                     self._metrics_collector.error_requests.inc()
-                await self._finish_request(request, success=success, req_id=req_id)
+                await self._finish_request(
+                    request, success=success, req_id=req_id, turn_completed=turn_completed
+                )
 
     async def _post_with_retry(
         self,
@@ -1290,13 +1302,16 @@ class OpenAIHttpClient(OpenAIClient):
         request: UCompletionRequest,
         success: bool = True,
         req_id: Optional[int] = None,
+        turn_completed: Optional[bool] = None,
     ) -> None:
         self._metrics_collector.completed_requests.inc()
+        # Only a router that sizes turns takes turn_completed.
+        extra = {} if turn_completed is None else {"turn_completed": turn_completed}
         if req_id is None:
-            await self._router.finish_request(request, self._session, success=success)
+            await self._router.finish_request(request, self._session, success=success, **extra)
         else:
             await self._router.finish_request(
-                request, self._session, success=success, req_id=req_id
+                request, self._session, success=success, req_id=req_id, **extra
             )
 
     async def shutdown(self) -> None:

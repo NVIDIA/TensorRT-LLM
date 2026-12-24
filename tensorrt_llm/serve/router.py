@@ -393,6 +393,9 @@ class Router(ABC):
     # then runs its select outside the reservation lock that its finish takes, waits for it longer
     # (POOLED_SELECT_TIMEOUT_S), and fails its waiters (fail_waiters) when it stops.
     pooled: bool = False
+    # True for a router that sizes a conversation's turns from their finish: it takes a
+    # turn_completed argument in finish_request and finish_request_by_id. No other router gets it.
+    sizes_turns: bool = False
 
     def __init__(
             self,
@@ -1499,7 +1502,14 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                         waiter.future.cancel()
             raise
 
-    async def _release_locked(self, rid: int, success: bool = True) -> None:
+    @property
+    def sizes_turns(self) -> bool:
+        return self._by_previous_turn
+
+    async def _release_locked(self,
+                              rid: int,
+                              success: bool = True,
+                              turn_completed: Optional[bool] = None) -> None:
         server = self._req_routing_table.pop(rid, None)
         if server is None:
             # Finished before its placement: drop it from the queue.
@@ -1509,7 +1519,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                     ValueError(
                         "generation request finished while waiting for a seat"))
             return
-        self._pool.record_finish(rid, success)
+        self._pool.record_finish(rid, success, turn_completed)
         # Release on the state the seat was taken from, even if its server has
         # left (and maybe rejoined) since.
         state = self._seat_state.pop(rid, None)
@@ -1538,10 +1548,11 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                              request: OpenAIRequest,
                              session: Optional[aiohttp.ClientSession] = None,
                              success: bool = True,
-                             req_id: Optional[int] = None) -> None:
+                             req_id: Optional[int] = None,
+                             turn_completed: Optional[bool] = None) -> None:
         del session, req_id
         async with self._lock:
-            await self._release_locked(id(request), success)
+            await self._release_locked(id(request), success, turn_completed)
 
     async def get_next_server_by_key(
             self,
@@ -1574,14 +1585,16 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             "server_info": self._server_info.get(server, {})
         }, req_id
 
-    async def finish_request_by_id(self,
-                                   req_id: Optional[int],
-                                   success: bool = True) -> None:
+    async def finish_request_by_id(
+            self,
+            req_id: Optional[int],
+            success: bool = True,
+            turn_completed: Optional[bool] = None) -> None:
         if req_id is None:
             return
         async with self._lock:
             self._remember_finished_locked(req_id)
-            await self._release_locked(req_id, success)
+            await self._release_locked(req_id, success, turn_completed)
 
     def _remember_finished_locked(self, rid: int) -> None:
         now = time.monotonic()
@@ -3349,6 +3362,7 @@ class CoordinatorDelegatingRouter(Router):
         self._request_timeout_s = request_timeout_s
         # A pooled router's /select waits in the coordinator for a free seat.
         self.pooled = local_router.pooled
+        self.sizes_turns = local_router.sizes_turns
         self._select_timeout_s = (POOLED_SELECT_TIMEOUT_S
                                   if self.pooled else request_timeout_s)
         # Ask /select for the output-length prediction (output_length_prediction).
@@ -3602,7 +3616,8 @@ class CoordinatorDelegatingRouter(Router):
                              request: OpenAIRequest,
                              session: Optional[aiohttp.ClientSession] = None,
                              success: bool = True,
-                             req_id: Optional[int] = None):
+                             req_id: Optional[int] = None,
+                             turn_completed: Optional[bool] = None):
         # /finish only releases coordinator bookkeeping, so enqueue it off the
         # request path. A fixed worker pool bounds tasks and connections during a
         # coordinator outage; overflow relies on coordinator-side expiration.
@@ -3610,7 +3625,7 @@ class CoordinatorDelegatingRouter(Router):
         req_id = self._request_id(request, req_id)
         self._ensure_finish_workers()
         try:
-            self._finish_queue.put_nowait((req_id, success))
+            self._finish_queue.put_nowait((req_id, success, turn_completed))
         except asyncio.QueueFull:
             # Non-pooled only (the pooled queue is unbounded).
             self._dropped_finishes += 1
@@ -3685,9 +3700,8 @@ class CoordinatorDelegatingRouter(Router):
                     for _ in batch:
                         self._finish_queue.task_done()
             else:
-                req_id, success = first
                 try:
-                    await self._finish_async(req_id, success)
+                    await self._finish_async(*first)
                 finally:
                     self._finish_queue.task_done()
 
@@ -3700,14 +3714,18 @@ class CoordinatorDelegatingRouter(Router):
             body = raw_body.decode(errors="replace")
         return body.get("error", body) if isinstance(body, dict) else body
 
-    async def _finish_batch_async(self, batch: list[tuple[int, bool]]) -> None:
-        """POST a batched ``/finish`` payload with retries and single-item fallback."""
+    async def _finish_batch_async(self, batch: list[tuple]) -> None:
+        """POST a batched ``/finish`` payload with retries and single-item fallback.
+
+        Each item is ``(req_id, success)`` or ``(req_id, success, turn_completed)``. Only a router that
+        is not pooled batches, so no batched item has a turn_completed to send.
+        """
         _t0 = time.monotonic()
         try:
             payload = msgpack.packb(
                 {
                     "role": self._role,
-                    "items": [[rid, ok] for rid, ok in batch],
+                    "items": [[item[0], item[1]] for item in batch],
                 },
                 use_bin_type=True,
             )
@@ -3740,8 +3758,8 @@ class CoordinatorDelegatingRouter(Router):
                             f"coordinator /finish batch returned {resp.status}: {error}"
                         )
                 if fallback_single:
-                    for rid, ok in batch:
-                        await self._finish_async(rid, ok)
+                    for item in batch:
+                        await self._finish_async(*item)
                     return
                 self._finish_batch_lat.record(time.monotonic() - _t0)
                 return
@@ -3759,7 +3777,10 @@ class CoordinatorDelegatingRouter(Router):
                     f"{attempt} failed: {e}; retrying")
                 await asyncio.sleep(delay)
 
-    async def _finish_async(self, req_id: int, success: bool):
+    async def _finish_async(self,
+                            req_id: int,
+                            success: bool,
+                            turn_completed: Optional[bool] = None):
         """POST /finish with retries.
 
         A non-pooled finish only corrects a soft load counter and gives up after
@@ -3778,9 +3799,16 @@ class CoordinatorDelegatingRouter(Router):
                         f"{self._coordinator_url}/finish",
                         data=msgpack.packb(
                             {
-                                "role": self._role,
-                                "req_id": req_id,
-                                "success": success
+                                "role":
+                                self._role,
+                                "req_id":
+                                req_id,
+                                "success":
+                                success,
+                                # Only a router that sizes turns sends it.
+                                **({} if turn_completed is None else {
+                                       "turn_completed": turn_completed
+                                   }),
                             },
                             use_bin_type=True),
                         headers=_MSGPACK_HEADERS,

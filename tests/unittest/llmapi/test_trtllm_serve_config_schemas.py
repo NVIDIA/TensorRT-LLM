@@ -3359,6 +3359,17 @@ _LB = "load_balancing"
         ("context_servers", {"type": _LB, "queue_order": "priority"}, True),
         ("context_servers", {"type": _LB, "queue_order": None}, True),
         ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        # null means unset, also for a router that takes neither option.
+        (
+            "context_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
     ],
 )
 def test_pooled_router_keys_match_runtime(
@@ -3380,6 +3391,27 @@ def test_pooled_router_keys_match_runtime(
             start()
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     assert validator.is_valid({section: {"router": router}}) == valid
+
+
+def test_router_schema_covers_the_pooled_dispatch_options(schemas: dict[str, dict]) -> None:
+    """The router schema describes every pooled dispatch option the runtime check names."""
+    from tensorrt_llm.serve.seat_pool import POOLED_DISPATCH_OPTIONS
+
+    found = []
+
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            properties = node.get("properties")
+            if isinstance(properties, dict) and "queue_order" in properties:
+                found.append(set(properties))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(schemas[generator.DISAGG_SCHEMA])
+    assert any(set(POOLED_DISPATCH_OPTIONS) <= names for names in found)
 
 
 @pytest.mark.parametrize("prediction", [None, {}])

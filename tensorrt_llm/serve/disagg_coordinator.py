@@ -632,7 +632,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 self._reaper_wakeup = None
                 self._reaper_next_deadline = float("inf")
 
-    async def finish(self, role: str, req_id, success: bool = True) -> None:
+    async def finish(
+        self, role: str, req_id, success: bool = True, turn_completed: Optional[bool] = None
+    ) -> None:
         _t0 = time.monotonic()
         normalized_role = self._normalize_role(role)
         reservation_key = (normalized_role, req_id)
@@ -641,7 +643,13 @@ class DisaggCoordinatorService(DisaggCoordinator):
             self._prediction_keys.pop(req_id, None)
         async with self._reservation_lock(reservation_key):
             self._disarm_reservation(reservation_key)
-            await self._keyed_router_for_role(normalized_role).finish_request_by_id(req_id, success)
+            router = self._keyed_router_for_role(normalized_role)
+            if turn_completed is not None and router.sizes_turns:
+                await router.finish_request_by_id(req_id, success, turn_completed=turn_completed)
+            else:
+                # A router that does not size turns (one configured without
+                # shortest_previous_turn) takes no turn_completed.
+                await router.finish_request_by_id(req_id, success)
         self._api_lat(f"finish[{role}]").record(time.monotonic() - _t0)
 
     async def finish_batch(self, role: str, items: Sequence[tuple[int, bool]]) -> None:

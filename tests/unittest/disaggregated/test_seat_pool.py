@@ -868,12 +868,17 @@ async def _until(condition) -> None:
 
 @pytest.mark.asyncio
 async def test_fleet_worker_sizes_conversations_at_the_coordinator() -> None:
-    """Worker routing key -> /select -> coordinator queue; /finish sizes on success only."""
+    """Worker routing key -> /select -> coordinator queue; /finish sizes a turn that completed.
+
+    A turn_completed from the worker decides; without one, the request's success does.
+    """
     from aiohttp import web
     from aiohttp.test_utils import TestServer
 
     coordinator = _shortest_turn_coordinator()
-    pool = coordinator.gen_router._pool
+    gen_router = coordinator.gen_router
+    assert isinstance(gen_router, PooledLoadBalancingRouter)
+    pool = gen_router._pool
     clock = _Clock()
     pool._clock = clock
 
@@ -887,9 +892,10 @@ async def test_fleet_worker_sizes_conversations_at_the_coordinator() -> None:
 
     async def finish(request):
         body = msgpack.unpackb(await request.read(), raw=False)
-        items = body.get("items") or [[body["req_id"], body.get("success", True)]]
-        for req_id, success in items:
-            await coordinator.finish(body["role"], req_id, success)
+        assert "items" not in body  # a pooled router never batches
+        await coordinator.finish(
+            body["role"], body["req_id"], body.get("success", True), body.get("turn_completed")
+        )
         return web.Response(body=msgpack.packb({}), content_type="application/msgpack")
 
     app = web.Application()
@@ -903,21 +909,123 @@ async def test_fleet_worker_sizes_conversations_at_the_coordinator() -> None:
             5.0,
         )
         try:
-            for rid, conv, seconds, success in [
-                (1, "long", 8.0, True),
-                (2, "short", 2.0, True),
-                (3, "failed", 1.0, False),
+            for rid, conv, seconds, success, turn_completed in [
+                (1, "long", 8.0, True, None),
+                (2, "short", 2.0, True, None),
+                (3, "failed", 1.0, False, None),
+                # Responses turns: closed right after a whole response.incomplete, and failed.
+                (4, "incomplete", 3.0, False, True),
+                (5, "responses_failed", 1.0, True, False),
             ]:
                 request = _gen_request(rid)
                 request.conversation_params = ConversationParams(conversation_id=conv)
                 assert (await worker.get_next_server(request))[0] == "g:1"
                 assert pool._seated[rid][0] == conv
                 clock.now += seconds
-                await worker.finish_request(request, success=success)
+                extra = {} if turn_completed is None else {"turn_completed": turn_completed}
+                await worker.finish_request(request, success=success, **extra)
                 await _until(lambda: rid not in pool._seated)
         finally:
             await worker.close()
-    assert pool._sizes == {"long": 8.0, "short": 2.0}
+    assert pool._sizes == {"long": 8.0, "short": 2.0, "incomplete": 3.0}
+
+
+@pytest.mark.parametrize(
+    "success, turn_completed, sized",
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, True, True),
+        (False, True, True),
+        (True, False, False),
+        (False, False, False),
+    ],
+)
+def test_a_turn_sizes_its_conversation_when_it_completed(success, turn_completed, sized):
+    """turn_completed decides when given; without it, the request's success does."""
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
+    pool.add(1, None, None, None, conversation_id="a")
+    pool.record_grant(pool.pick(["s"])[0])
+    clock.now += 2.0
+    pool.record_finish(1, success, turn_completed)
+    assert pool._sizes == ({"a": 2.0} if sized else {})
+    assert pool._seated == {}
+
+
+def test_only_a_router_with_shortest_previous_turn_sizes_turns():
+    shortest = _router(cap=600.0, order="shortest_previous_turn")
+    assert shortest.sizes_turns is True
+    assert _router().sizes_turns is False
+    assert LoadBalancingRouter(ServerRole.GENERATION, ["s"]).sizes_turns is False
+    for local in (shortest, _router()):
+        delegating = CoordinatorDelegatingRouter("http://c:1", local, "generation", 5.0)
+        assert delegating.sizes_turns is local.sizes_turns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["priority", "shortest_previous_turn"])
+async def test_the_coordinator_passes_turn_completed_only_to_a_router_that_sizes_turns(
+    order, monkeypatch
+):
+    coordinator = (
+        _shortest_turn_coordinator() if order == "shortest_previous_turn" else _coordinator()
+    )
+    calls = []
+
+    async def finish_request_by_id(req_id, success=True, **kwargs):
+        calls.append((req_id, success, kwargs))
+
+    monkeypatch.setattr(coordinator.gen_router, "finish_request_by_id", finish_request_by_id)
+    await coordinator.finish("generation", 7, False, turn_completed=True)
+    await coordinator.finish("generation", 8, True)
+    sizing = order == "shortest_previous_turn"
+    assert calls == [(7, False, {"turn_completed": True} if sizing else {}), (8, True, {})]
+
+
+@pytest.mark.parametrize(
+    "turn_completed, status, passed",
+    [(None, 200, None), (True, 200, True), (False, 200, False), ("yes", 400, None)],
+)
+def test_coordinator_finish_reads_an_optional_turn_completed(
+    turn_completed, status, passed, monkeypatch
+):
+    """/finish takes turn_completed as an optional boolean; a worker that sends none is read as before."""
+    from fastapi.testclient import TestClient
+
+    coordinator = _shortest_turn_coordinator()
+    calls = []
+
+    async def finish(role, req_id, success=True, turn_completed=None):
+        calls.append((role, req_id, success, turn_completed))
+
+    monkeypatch.setattr(coordinator, "finish", finish)
+    body = {"role": "generation", "req_id": 3, "success": True}
+    if turn_completed is not None:
+        body["turn_completed"] = turn_completed
+    raw = TestClient(CoordinatorServer(coordinator).app).post(
+        "/finish", content=msgpack.packb(body)
+    )
+    assert raw.status_code == status
+    assert calls == ([("generation", 3, True, passed)] if status == 200 else [])
+
+
+def test_the_launcher_strips_the_pooled_dispatch_options_from_the_context_router():
+    """The Slurm launcher, which does not import TensorRT-LLM, keeps the pooled option names in a copy."""
+    import ast
+    from pathlib import Path
+
+    submit = (
+        Path(__file__).resolve().parents[3] / "examples/disaggregated/slurm/benchmark/submit.py"
+    )
+    tree = ast.parse(submit.read_text())
+    (keys,) = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(getattr(target, "id", None) == "GEN_ONLY_ROUTER_KEYS" for target in node.targets)
+    ]
+    assert ast.literal_eval(keys) == seat_pool.POOLED_DISPATCH_OPTIONS
 
 
 def test_delegating_router_waits_longer_for_a_pooled_select():
