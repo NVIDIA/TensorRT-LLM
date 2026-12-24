@@ -49,10 +49,9 @@ pip3 install -r ${TensorRT-LLM_PATH}/requirements-dev.txt
 This directory contains various test configuration files:
 
 ### Functional Test Lists
-- `functional/llm_function_core.txt` - Primary test list for single node multi-GPU scenarios (all new test cases should be added here)
+- `functional/llm_function_core.txt` - Primary test list for single-node multi-GPU scenarios, including stress tests. Add new cases here.
 - `functional/llm_function_multinode.yml` - Multi-node functional test cases with per-case launch parameters
 - `functional/llm_function_rtx6k.txt` - RTX 6000 series specific tests
-- `functional/llm_function_stress.txt` - Functional stress test cases
 
 Test lists whose names start with `llm_function` belong in `functional/`.
 The pinned `trt-test-db` reader scans `qa/*.yml` without recursion and parses every

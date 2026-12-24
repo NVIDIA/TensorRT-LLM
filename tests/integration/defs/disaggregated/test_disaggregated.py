@@ -417,9 +417,7 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_llama4_kv_cache_overflow.yaml",
         "deepseek_v3_lite_bf16_tllm_gen_helix":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp1cp2_deepseek_v3_lite_bf16_tllm_gen.yaml",
-        "qwen3_5_4b_fp8_stress":
-        f"{test_configs_root}/disagg_config_ctxtp1_gentp1_qwen3_5_4b_fp8_tllm.yaml",
-        "qwen3_32b_fp8_stress":
+        "qwen3_32b_fp8":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
         "glm5_2_nvfp4_tp4_ep4_dp_mtp_stress":
         f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_2_nvfp4_dp_mtp_tllm.yaml",
@@ -3042,7 +3040,7 @@ def test_disaggregated_qwen3_32b_fp8(disaggregated_test_root,
     # Cold-cache startup on B200 takes 544-700s, mostly autotuner warmup, past
     # the 300s default (https://nvbugs/6888251).
     run_disaggregated_test(disaggregated_example_root,
-                           "qwen3_32b_fp8_stress",
+                           "qwen3_32b_fp8",
                            env=llm_venv._new_env,
                            model_path=model_dir,
                            cwd=llm_venv.get_working_directory(),
@@ -3306,24 +3304,6 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
 # pytest-timeout applies the first timeout marker of an item. A function marker
 # comes before the case markers and before the TIMEOUT value of a test list.
 @pytest.mark.parametrize("test_config", [
-    pytest.param(TestConfig(model_path='Qwen3.5-4B-FP8',
-                            test_desc='qwen3_5_4b_fp8_stress',
-                            request_count=3000,
-                            accuracy_threshold=0.72,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.timeout(12600),
-                        pytest.mark.skip_less_device(2), skip_no_hopper)),
-    pytest.param(TestConfig(
-        model_path='Qwen3/Qwen3-32B-FP8',
-        test_desc='qwen3_32b_fp8_stress',
-        request_count=10000,
-        accuracy_threshold=0.42,
-        speculative_model_path='Zhi-Create-Qwen3-32B-Eagle3',
-        cancellation_rate=10,
-        cancellation_delay=0.5),
-                 marks=(pytest.mark.timeout(12600),
-                        pytest.mark.skip_less_device(8), skip_pre_hopper)),
     pytest.param(
         TestConfig(model_path='GLM-5.2-NVFP4',
                    tokenizer_path='GLM-5-NVFP4',

@@ -75,6 +75,7 @@ def test_all_marathon_yamls_parse_and_validate() -> None:
         StressConfig.from_yaml_path(path)
 
 
+@pytest.mark.skip_less_device(8)
 @pytest.mark.parametrize("config_filename", _MARATHON_CONFIGS)
 def test_disagg_cancellation_marathon(
     config_filename: str, monkeypatch: pytest.MonkeyPatch
