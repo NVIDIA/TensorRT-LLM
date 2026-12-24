@@ -2131,6 +2131,11 @@ class PyExecutor:
         # GEN slot preemption (scheduler_config.gen_preemption).
         self._gen_preemption = create_gen_preemption(
             self, getattr(self, "_gen_preemption_settings", None))
+        if (v2 is not None and not v2.recover_lost_kv_per_rank and
+            (v2.reserves_handoff_seat or self._gen_preemption is not None)):
+            self._note_decode_forward = v2.note_decode_forward
+        else:
+            self._note_decode_forward = None
 
         self.control_request_barrier = threading.Event()
         self.control_action_done = threading.Event()
@@ -13593,8 +13598,8 @@ class PyExecutor:
                     or rid in self.inflight_req_ids):
                 continue
             if displaced and policy is not None and req.py_batch_idx is not None:
-                # Only a forced resume consumes policy pause credit. Harvest
-                # the displaced sample without scheduling a new forward.
+                # Preserve the draft even when the displaced decode cannot
+                # take a policy pause. Harvest its sample without a new forward.
                 req.py_batch_idx = None
                 policy.record_displaced(req)
                 retained.add(rid)
@@ -15289,6 +15294,9 @@ class PyExecutor:
             new_tensors_device: Optional[SampleStateTensors] = None,
             *,
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
+        notify = getattr(self, "_note_decode_forward", None)
+        if notify is not None and scheduled_requests.generation_requests:
+            notify()
         # A scheduled retry can still be vetoed by an ADP peer. Only a
         # request entering the forward can stop relying on its saved slot.
         if getattr(self, "_kv_blocked_drafts", None):

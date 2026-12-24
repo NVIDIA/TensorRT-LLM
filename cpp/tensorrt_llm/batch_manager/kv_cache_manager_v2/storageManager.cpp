@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -4078,10 +4079,6 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
     }
 
-    // A displaced RDMA source keeps its slot until the read finishes. Exclude
-    // it from both the count and victim selection so incoming pages can fall
-    // through to a lower tier when there is no other slot.
-    std::set<Page const*> excluded;
     TypedVec<PoolGroupIndex, SlotCount> numToEvict(numPoolGroups(lvlId), 0);
     PagesByLifeCycle heldPages(numLifeCycles());
 
@@ -4090,15 +4087,9 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         SlotCount const goal = goals.at(lvlId).at(pgIdx);
         SlotCount const fallen = countPages(pgIdx, fallenPages);
         SlotCount const oldFree = isFailed ? 0 : freeSlots(pgIdx);
-        SlotCount evictableCount = isFailed ? 0 : ctrl.numEvictablePages(pgIdx, domainFilter);
+        SlotCount const evictableCount = isFailed ? 0 : ctrl.numEvictablePages(pgIdx, domainFilter);
         SlotCount const required = goal + fallen;
         SlotCount const shortage = required > oldFree ? required - oldFree : 0;
-        if (shortage && evictableCount && !isLast && mRemotePrefetch)
-        {
-            auto const before = excluded.size();
-            collectPrefetchSources(lvlId, pgIdx, domainFilter, excluded);
-            evictableCount -= slotCountValueFromSize(excluded.size() - before);
-        }
         numToEvict.at(pgIdx) = std::min(shortage, evictableCount);
 
         SlotCount fallenHeld = 0;
@@ -4133,7 +4124,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
     }
 
-    auto evicted = ctrl.evict(numToEvict, domainFilter, excluded.empty() ? nullptr : &excluded);
+    auto evicted = ctrl.evict(numToEvict, domainFilter);
     auto rescheduleEvictedPagesOnFailure = makeEvictionRollbackGuard(evicted);
     TypedVec<LifeCycleId, std::vector<SharedPtr<Page>>> acceptedPages(numLifeCycles());
 
@@ -4391,15 +4382,15 @@ struct RemotePrefetchRead
     {
         SharedPtr<Block> block;
         SharedPtr<PageHolder> holder;
+        std::optional<FuncGuard<std::function<void()>>> retentionBorrow;
         Slot displacedSlot;
-        bool retain = false;
     };
 
     std::map<SlotId, Source> sources;
     std::vector<SharedPtr<Page>> pages;
     bool displaced = false;
 
-    bool retire(CacheLevel src, PoolGroupIndex pg, Slot& slot, bool retain)
+    bool retire(CacheLevel src, PoolGroupIndex pg, Slot& slot)
     {
         if (src != level || pg != group)
         {
@@ -4411,29 +4402,10 @@ struct RemotePrefetchRead
             return false;
         }
         it->second.displacedSlot = std::move(slot);
-        it->second.retain = retain;
         displaced = true;
         return true;
     }
 };
-
-void StorageManager::collectPrefetchSources(CacheLevel level, PoolGroupIndex group,
-    std::optional<LocalityDomainId> domain, std::set<Page const*>& excluded) const
-{
-    auto const& read = *mRemotePrefetch;
-    if (read.level != level || read.group != group)
-    {
-        return;
-    }
-    for (auto const& page : read.pages)
-    {
-        if (page->cacheLevel == level && page->scheduledForEviction() && read.sources.count(page->slotId())
-            && (!domain || page->localityDomainId() == domain))
-        {
-            excluded.insert(page.get());
-        }
-    }
-}
 
 void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level,
     std::vector<SharedPtr<Page>> const& pages, std::optional<LocalityDomainId> domain)
@@ -4494,6 +4466,7 @@ void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLeve
         auto& source = read->sources.try_emplace(page->slotId()).first->second;
         source.block = block->sharedFromThis();
         source.holder = page->hold();
+        source.retentionBorrow.emplace(page->borrowRetentionForCopy());
         progress.completion->waitEvent(page->readyEvent);
     }
     progress.read = mRemotePrefetch = std::move(read);
@@ -4526,30 +4499,11 @@ void StorageManager::finishRemotePrefetch(BackgroundPrefetch& progress, bool pub
     retireRemotePrefetch();
     if (read->displaced)
     {
-        // A concurrent demand restore can still retain its immutable source.
-        // Never publish the slot while an RDMA read might still be using it.
-        auto release = FuncGuard(
-            [&]()
-            {
-                for (auto& [id, source] : read->sources)
-                {
-                    if (source.displacedSlot.hasValidSlot())
-                    {
-                        poolGroup(read->level, read->group).release(std::move(source.displacedSlot));
-                    }
-                }
-            });
-        if (!read->client->failed())
+        for (auto& [id, source] : read->sources)
         {
-            for (auto& [id, source] : read->sources)
+            if (source.displacedSlot.hasValidSlot())
             {
-                auto& page = *source.holder->page;
-                if (source.retain && page.cacheLevel < read->level && !source.block->isOrphan()
-                    && source.block->holdsPage(static_cast<CommittedPage const&>(page))
-                    && !mRetainedByPage.count(&page))
-                {
-                    addRetainedCopy(page, read->level, read->group, std::move(source.displacedSlot));
-                }
+                poolGroup(read->level, read->group).release(std::move(source.displacedSlot));
             }
         }
         return;
@@ -4861,7 +4815,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 // A demand restore can displace a background read. Keep its
                 // source slot alive until the read finishes.
                 bool const retain = retainSrcCopy && hasFinalContent(*srcPages.at(i));
-                if (!mRemotePrefetch || !mRemotePrefetch->retire(srcLevel, srcPgIdx, srcSlot, retain))
+                if (!mRemotePrefetch || !mRemotePrefetch->retire(srcLevel, srcPgIdx, srcSlot))
                 {
                     if (retain)
                     {
@@ -5075,6 +5029,15 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
             bool const staged = background && needsHostStaging(level);
             if (staged)
             {
+                // Intermediate pages can migrate. Retained copies must be
+                // immediately reusable, including while demand displaces a read.
+                if (!isLastLevel(level) || mKeepCopyAfterRestoreAt.at(level))
+                {
+                    TLLM_LOG_WARNING_ONCE("kv-prefetch-host-staged",
+                        "Background GPU prefetch skips host-staged remote tiers that are intermediate or keep "
+                        "copies after restore. Demand restores and copy retention remain enabled.");
+                    continue;
+                }
                 auto const pg = getPoolGroupIndex(dstLevel, lifeCycle);
                 auto const domain = resolveLocalityDomain(dstLevel, dstLocalityDomainId);
                 if (mRemotePrefetch)
@@ -6663,16 +6626,20 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
 
     TLLM_CHECK_DEBUG(isLastLevel(level) || persistentPages == nullptr);
 
-    // A staged source cannot move until RDMA retires. A ratio change can
-    // shrink its group even when the level's total quota grows.
-    if (mRemotePrefetch && level == mRemotePrefetch->level)
+    // Shrinking a hotter group can spill held pages into the pinned group.
+    // Reject before changing any target or reclaiming a retained copy.
+    if (mRemotePrefetch)
     {
-        auto const pg = mRemotePrefetch->group;
-        for (LocalityDomainId domain{0}; domain < numDomains; ++domain)
+        auto const& read = *mRemotePrefetch;
+        for (auto const lc : poolGroupMapping(read.level).lifeCycles(read.group))
         {
-            if (newNumSlots[pg] < lvlStorage.numSlots(pg, domain))
+            auto const pg = getPoolGroupIndex(level, lc);
+            for (LocalityDomainId domain{0}; domain < numDomains; ++domain)
             {
-                throw ResourceBusyError("Retry KV pool shrink after the background read completes");
+                if (newNumSlots[pg] < lvlStorage.numSlots(pg, domain))
+                {
+                    throw ResourceBusyError("Retry KV pool shrink after the background read completes");
+                }
             }
         }
     }

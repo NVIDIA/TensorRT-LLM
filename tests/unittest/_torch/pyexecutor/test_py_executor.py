@@ -6601,8 +6601,11 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     elif failure_stage == "conversation_clear":
         failing_step = manager.conversation_manager.clear
     elif failure_stage == "helper":
-        manager._host_helper = Mock()
-        failing_step = manager._host_helper.raise_pending_error
+        with patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.KvHostHelper"
+        ) as helper:
+            manager.enable_host_helper(None, releases=True, start_thread=False)
+        failing_step = helper.return_value.raise_pending_error
     else:
         manager.event_manager = Mock(spec=StreamingKVCacheEventManager)
         manager.flush_iteration_events = Mock()

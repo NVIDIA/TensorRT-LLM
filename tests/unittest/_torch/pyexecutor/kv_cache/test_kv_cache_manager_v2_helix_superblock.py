@@ -650,6 +650,8 @@ def test_disagg_helix_allocation_failure_closes_deferred_releases_first(
     sched = _failing_gen_scheduler(enable_recompute_pause=False, ladder_calls=ladder_calls)
     closed = []
     mgr = sched.kv_cache_manager
+    mgr._prefetches = {}
+    mgr._failed_deferred_closes = deque()
     mgr._deferred_closes = deque([SimpleNamespace(close=lambda: closed.append(9))])
     mgr._sharing = None
     mgr.impl = SimpleNamespace(clear_stats_excluded=lambda request_id: None)
@@ -668,6 +670,7 @@ def test_disagg_helix_allocation_failure_closes_deferred_releases_first(
             _schedule_failing_gen(sched, _gen_request())
     assert closed == [9]
     assert not mgr._deferred_closes
+    assert not mgr._failed_deferred_closes
     assert ladder_calls == []
 
 

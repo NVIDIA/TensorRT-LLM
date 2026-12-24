@@ -217,8 +217,10 @@ class GenPreemption:
         return num_active
 
     def record_displaced(self, req) -> None:
-        """Charge an unscheduled live decode interval as a bounded pause."""
-        if req.py_request_id not in self._paused:
+        """A missed forward is a policy pause only if this decode can yield."""
+        if len(self._paused) >= self.max_paused or not self._eligible(req):
+            return
+        if not self.slo or self._slo_victim([req], allow_sacrifice=False) is not None:
             self._pause(req)
 
     def observe(self, active_requests, now: Optional[float], target_ready: bool = False) -> None:
@@ -368,7 +370,7 @@ class GenPreemption:
             else min(candidates, key=self._key, default=None)
         )
 
-    def _slo_victim(self, candidates: list):
+    def _slo_victim(self, candidates: list, *, allow_sacrifice: bool = True):
         """The largest laxity (>= 0.02 D), else the longest resident request
         already below the target, else a new sacrifice if the credit allows."""
         min_laxity = self.laxity_min_frac * (self.mean_decode_s or 0.0)
@@ -387,7 +389,7 @@ class GenPreemption:
             return min(lax, key=lambda e: e[0])[1]
         if below:
             return min(below, key=self._key)
-        if fresh and self.credit >= 1.0:
+        if allow_sacrifice and fresh and self.credit >= 1.0:
             victim = min(fresh, key=self._key)
             self._reqs[victim.py_request_id].sacrificed = True
             self.credit -= 1.0

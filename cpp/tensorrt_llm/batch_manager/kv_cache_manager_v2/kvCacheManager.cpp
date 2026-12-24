@@ -1024,18 +1024,13 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
     std::optional<LocalityDomainId> localityDomainId, BackgroundPrefetch* background)
 {
     KVCM2_API_GUARD();
-    std::shared_ptr<KvCache> cache;
-    auto close = FuncGuard(
+    auto discardRead = FuncGuard(
         [&]()
         {
             if (background && !background->read.expired())
             {
                 auto const apiLock = lockExclusive();
                 mStorage->finishRemotePrefetch(*background, false);
-            }
-            if (cache)
-            {
-                cache->close();
             }
         });
     bool success;
@@ -1054,18 +1049,16 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
         {
             return true;
         }
-        cache = std::make_shared<KvCache>(*this, std::move(reuseScope), localityDomainId, std::move(reuseMatch),
+        auto cache = std::make_shared<KvCache>(*this, std::move(reuseScope), localityDomainId, std::move(reuseMatch),
             std::nullopt, KvCache::PriorityCb{}, std::nullopt, knownNoDigest, false, std::nullopt, /*isPrefetch=*/true);
+        // Only the staged pages may outlive the setup lock, including on failure.
+        auto close = FuncGuard([&]() { cache->close(); });
         success = cache->prefetch(target, background);
+        close.run();
         if (!background || background->read.expired())
         {
-            close.run();
             return success;
         }
-        // The read owns just its sources. Release the rest of the match before
-        // dropping the API lock so that demand can use those slots immediately.
-        cache->close();
-        cache.reset();
         version = mReuseStateVersion;
     }
 
@@ -1076,7 +1069,7 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
     // A tree clear or a preserving sleep invalidates the read's generation.
     bool const current = !mShutDown && mMemoryState == MemoryState::kActive && mReuseStateVersion == version;
     mStorage->finishRemotePrefetch(*background, publish && current);
-    close.run();
+    discardRead.cancel();
     return success;
 }
 

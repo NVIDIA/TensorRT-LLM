@@ -646,6 +646,30 @@ def test_kv_block_recycled_id_does_not_inherit_a_policy_pause():
     assert p._reqs[1].pauses == 0
 
 
+def test_displaced_decode_respects_pause_limits():
+    p = policy(max_per_request=1, max_paused=1)
+    a, b = running(p)
+    p.record_displaced(a)
+    p.record_displaced(b)
+    assert p.paused_ids == {0}
+    for now, displaced in [(108.0, b), (116.0, a)]:
+        p.step([a, b], now, 1, 2, None)
+        displaced.py_decoding_iter += p.hysteresis_iters
+        p.record_displaced(displaced)
+    assert not p.paused_ids
+    assert p.stats["paused"] == p.stats["resumed"] == 2
+
+
+def test_displacement_cannot_spend_slo_credit():
+    p = policy(SLO)
+    reqs = running(p)
+    p.credit = 1.0
+    p.observe(reqs, 102.5)
+    assert p.laxity(reqs[0]) == 0.0
+    p.record_displaced(reqs[0])
+    assert not p.paused_ids and p.credit == 1.0 and not p._reqs[0].sacrificed
+
+
 def test_kv_block_drops_draft_protection_when_ownership_ends():
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
@@ -698,6 +722,8 @@ def test_forced_resume_accounting_and_drafter_lifecycle(kind, settings):
     worker._ctx_len[slots[2]] = 77
     for now, expected, paused in [(108.0, [1], {2}), (110.0, [1], {2}), (116.0, [2], {1})]:
         if now == 116.0:
+            # Eight seconds of decoding make the first request eligible again.
+            reqs[0].py_decoding_iter += p.hysteresis_iters
             assert p.step(reqs, now, 1, 2, queue()) == 2
             assert p.stats["forced"] == 2 and p._reqs[2].paused_total == 8.0
         else:

@@ -1388,6 +1388,30 @@ class TestInflightPrefixWait:
         out = sched.schedule_request(reqs, set())
         assert ids(out.context_requests) == [0]
 
+    def test_source_refusal_replans_only_ordinary_prefix_waiters(self):
+        mgr = self.make_manager(resize_context_fn=lambda req, n: req.py_request_id != 0)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=100000,
+            ctx_chunk_config=(None, 64),
+            context_demote_uncached_tokens=16384,
+            enable_recompute_pause=False,
+        )
+        source, owner, waiter = (self.make_request(i) for i in range(3))
+        for req in (source, owner, waiter):
+            req.py_uncached_prefill_tokens = self.PROMPT_LEN
+        source.py_csa2_remote_tail_mode = "source"
+        out = sched.schedule_request([source, owner, waiter], set())
+        assert ids(out.context_requests) == [1]
+        assert mgr.request_prefix_snapshot.call_args.args[0] is owner
+        self.run_chunk(owner)
+        # Each exclusive retry leaves the ordinary cohort's wait count intact.
+        for _ in range(MAX_WAIT_PASSES - 1):
+            out = sched.schedule_request([source, owner, waiter], {owner.request_id})
+            assert not out.context_requests
+        out = sched.schedule_request([source, owner, waiter], {owner.request_id})
+        assert ids(out.context_requests) == [2]
+
     def test_request_does_not_wait_for_a_new_request_left_queued(self):
         # Request 0 does not get its pages, so it prefills nothing this pass.
         mgr = self.make_manager(resize_context_fn=lambda req, n: req.py_request_id != 0)
@@ -5103,6 +5127,33 @@ class TestGenHandoffSeat:
             assert out.failed_requests and not out.generation_requests
         assert not sched.retry_paused_decode
 
+    def test_lockstep_decode_order_ignores_local_init_results(self):
+        for fits in (False, True):
+            mgr = make_kv_cache_manager(
+                can_evict=True,
+                prepare_disagg_gen_init_fn=lambda req, ok=fits: ok,
+            )
+            mgr.has_remote_cache_level = False
+            mgr.try_allocate_generation.side_effect = lambda r: r.py_request_id == 2
+            sched = make_scheduler(
+                mgr, max_batch_size=1, recover_lost_kv_per_rank=False, enable_recompute_pause=False
+            )
+            sched.set_gen_paused_ids(frozenset())
+            decodes = [make_gen_request(1), make_gen_request(2)]
+            pending = make_disagg_request(3)
+            out = sched.schedule_request([pending, *decodes], set())
+            assert bool(out.fitting_disagg_gen_init_requests) == fits
+            assert not out.generation_requests
+            # Neither rank dispatched a forward. Give the tail a turn even
+            # if the first rank could locally admit the INIT.
+            out = sched.schedule_request([*decodes, make_gen_request(4)], set())
+            assert ids(out.generation_requests) == [2]
+            mgr.try_allocate_generation.side_effect = lambda r: True
+            # Overlap can dispatch twice before the sampler updates its cursor.
+            for _ in range(2):
+                sched.note_decode_forward()
+                assert sched.schedule_request(decodes, set()).generation_requests == decodes[:1]
+
     def test_lockstep_init_refusal_waits_for_the_shared_resume_deadline(self) -> None:
         from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
             GenPreemption,
@@ -7584,6 +7635,27 @@ class TestLongContextDemotionExact:
         req.py_uncached_prefill_probed = False
         return req
 
+    def test_refused_remote_sources_share_one_stall_decision_with_fallback(self):
+        sched, mgr = self._make(exact=False, enable_recompute_pause=False)
+        sched._DEADLOCK_STALL_ITERS = 2
+        mgr.can_evict = True
+        held = self._limit_pool(mgr, capacity=512)
+        sources = [self._req(i, 128, 384, prompt_len=384) for i in (1, 2)]
+        for req in sources:
+            req.py_csa2_remote_tail_mode = "source"
+            req.context_current_position = 256
+            req.is_first_context_chunk = False
+            held[req.py_request_id] = 256
+            mgr.kv_cache_map[req.py_request_id].is_active = True
+        destination = self._req(3, 128, 128)
+        destination.py_csa2_remote_tail_mode = "destination"
+        active = [*sources, destination]
+        assert not sched.schedule_request(active, set()).failed_requests
+        assert sched._stalled_schedules == 1
+        assert ids(sched.schedule_request(active, set()).failed_requests) == [2]
+        mgr.free_resources(sources[1])
+        assert self._advance(sched, sources[:1]) == [1]
+
     def test_constructor_arguments_win_over_the_environment(self):
         env = {"TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS": "4096", "TLLM_V2_CTX_DEMOTE_MAX_ITERS": "3"}
         with patch.dict("os.environ", env):
@@ -7924,7 +7996,13 @@ class TestLongContextDemotionExact:
         assert (short.context_chunk_size, holder.context_chunk_size) == (64, 960)
         assert active == [holder]
 
-    def test_one_aging_seat_does_not_promote_the_entire_tail(self, monkeypatch) -> None:
+    @pytest.mark.parametrize(
+        "remaining, fresh, domain, expected",
+        [(128, 64, 1, 2), (896, 256, 1, 1), (896, 256, 2, 2)],
+    )
+    def test_one_aging_seat_does_not_promote_the_entire_tail(
+        self, monkeypatch, remaining, fresh, domain, expected
+    ) -> None:
         monkeypatch.setenv("TLLM_CTX_SRPT_MAX_WAIT_PASSES", "2")
         sched, mgr = self._make(
             exact=False,
@@ -7933,16 +8011,147 @@ class TestLongContextDemotionExact:
             context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
         )
         mgr.can_evict = True
-        holder = self._req(0, 128, 1152, prompt_len=1152)
+        holder = self._req(0, remaining, 1024 + remaining, prompt_len=1024 + remaining)
         holder.context_current_position = 1024
         holder.is_first_context_chunk = False
         holder.py_locality_domain_id = 0
-        waiter, short = self._req(1, 384, 384), self._req(2, 64, 64)
-        waiter.py_locality_domain_id = short.py_locality_domain_id = 1
+        waiter, short = self._req(1, 384, 384), self._req(2, fresh, fresh)
+        waiter.py_locality_domain_id = 1
+        short.py_locality_domain_id = domain
         sched._ctx_srpt_pass = 3
         sched._ctx_srpt_waiting_since = {0: 0, 1: 0}
         out = sched.schedule_request([holder, waiter, short], set())
-        assert ids(out.context_requests) == [0, 2]
+        assert ids(out.context_requests) == [0, expected]
+        assert out.context_requests[1].context_chunk_size == min(1024 - remaining, fresh)
+
+    @pytest.mark.parametrize("mixed, holder_aged", [(False, False), (False, True), (True, True)])
+    def test_funded_prerequisite_keeps_its_decoder_turn(self, mixed, holder_aged):
+        sched, mgr = self._make(
+            exact=False,
+            enable_recompute_pause=True,
+            context_demote_max_iters=2,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+            max_batch_size=1 if mixed else 8,
+            no_schedule_until_state=LlmRequestState.ENCODER_INIT,
+        )
+        mgr.can_evict = True
+        mgr.any_remote_level_failed = False
+        sched._sched_iter = 30
+        holder = self._req(0, 128, 256, prompt_len=256)
+        holder.context_current_position = 128
+        holder.is_first_context_chunk = False
+        mgr.kv_cache_map[0].is_active = True
+        waiter = self._req(1, 1024, 1024)
+        holder.py_locality_domain_id = waiter.py_locality_domain_id = 0
+        holder.py_ctx_sched_since_iter = 0 if holder_aged else 30
+        waiter.py_ctx_sched_since_iter = 1
+        if mixed:
+            batch = [self._req(2, 64, 64), make_encoder_request(3, 64), holder, waiter]
+        else:
+            others = [self._req(i, 256, 256) for i in range(2, 6)]
+            for req in others:
+                req.py_locality_domain_id = 1
+                req.py_ctx_sched_since_iter = 3
+            batch = [holder, waiter, *others]
+        out = sched.schedule_request(batch, set())
+        assert out.context_requests[0] is holder
+        assert holder.context_chunk_size == 128
+        if not mixed:
+            first_independent = batch[2]
+            assert first_independent in out.context_requests
+            assert first_independent.context_chunk_size == 256
+            assert sum(r.context_chunk_size for r in out.context_requests) <= 1024
+
+    def test_aged_holder_keeps_its_indivisible_chunk_when_moved_forward(self):
+        sched, mgr = self._make(
+            exact=False,
+            max_batch_size=1,
+            recover_lost_kv_per_rank=False,
+            context_demote_max_iters=2,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+        )
+        mgr.can_evict = True
+        mgr.any_remote_level_failed = False
+        sched._sched_iter = 30
+        waiter = self._req(1, 1600, 1600)
+        holder = self._req(0, 768, 896, prompt_len=896)
+        holder.context_current_position = 128
+        holder.is_first_context_chunk = False
+        holder.py_multimodal_data = {
+            "mm_bidirectional_blocks": True,
+            "multimodal_embed_mask_cumsum": TestMultimodalAwareChunkingV2._build_cumsum(
+                896, [(128, 894)]
+            ),
+        }
+        mgr.kv_cache_map[0].is_active = True
+        waiter.py_locality_domain_id = holder.py_locality_domain_id = 0
+        other = self._req(2, 64, 64)
+        other.py_locality_domain_id = 1
+        # Only the holder's own 768-token share fits its next block. If it
+        # shrinks to the waiter's 256, unrelated arrivals win every turn.
+        for age, req in enumerate((waiter, holder, other), start=1):
+            req.py_ctx_sched_since_iter = age
+        out = sched.schedule_request([holder, waiter, other], set())
+        assert out.context_requests == [holder]
+        assert holder.context_chunk_size == 768
+
+    def test_short_final_share_cannot_fund_a_continuation(self):
+        sched, mgr = self._make(
+            exact=False,
+            enable_recompute_pause=True,
+            context_demote_max_iters=2,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+        )
+        mgr.can_evict = True
+        mgr.any_remote_level_failed = False
+        sched._sched_iter = 30
+        holder = self._req(0, 128, 256, prompt_len=256)
+        holder.context_current_position = 128
+        holder.is_first_context_chunk = False
+        mgr.kv_cache_map[0].is_active = True
+        short = self._req(1, 32, 32)
+        holder.py_locality_domain_id = short.py_locality_domain_id = 0
+        short.py_ctx_sched_since_iter = 1
+        # The other domain owns all remaining tokens. Only the short
+        # request can use 32 tokens when the chunk unit is 64.
+        others = [self._req(i, n, n) for i, n in enumerate((224, 256, 256, 256), start=2)]
+        for req in others:
+            req.py_locality_domain_id = 1
+            req.py_ctx_sched_since_iter = 3
+        out = sched.schedule_request([holder, short, *others], set())
+        assert out.context_requests == [short, *others]
+        assert short.context_chunk_size == 32
+
+    @pytest.mark.parametrize("text_prefix, expected", [(0, 896), (128, 128)])
+    def test_aged_image_reservation_respects_runnable_text(self, text_prefix, expected):
+        sched, mgr = self._make(
+            exact=False,
+            reused={0: 0},
+            context_demote_max_iters=2,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+            max_batch_size=20,
+            context_chunk_cap=ContextChunkCapConfig(
+                max_tokens_per_request=128, min_waiting_requests=2
+            ),
+        )
+        mgr.can_evict = True
+        sched._sched_iter = 30
+        image = self._req(0, 1280, 1280)
+        image.py_ctx_sched_since_iter = 1
+        image.py_multimodal_data = {
+            "mm_bidirectional_blocks": True,
+            "multimodal_embed_mask_cumsum": TestMultimodalAwareChunkingV2._build_cumsum(
+                1280, [(text_prefix, 896)]
+            ),
+        }
+        short = [self._req(i, 64, 64) for i in range(1, 15)]
+        out = sched.schedule_request([image, *short], set())
+        assert image in out.context_requests and image.context_chunk_size == expected
+        assert sum(r.context_chunk_size for r in out.context_requests) == 1024
 
     def test_aged_image_keeps_an_indivisible_first_block(self) -> None:
         sched, mgr = self._make(
@@ -9149,9 +9358,7 @@ class TestGenInitPauseAfterRelease:
         loops = []
 
         def recording_loop(*args, **kwargs):
-            loops.append(
-                (kwargs.get("defer_remote_tail_context", False), kwargs.get("pause_gen_init"))
-            )
+            loops.append((kwargs.get("replay_refusals") is not None, kwargs.get("pause_gen_init")))
             return real_loop(*args, **kwargs)
 
         sched._schedule_loop = recording_loop

@@ -740,6 +740,14 @@ It needs V2, block reuse, overlap and eager context forwards. A prefix whose
 whole charge exceeds the remaining budget is skipped. Check the number of
 restored and subsequently used blocks before increasing this budget.
 
+For remote tiers that need host staging, background GPU prefetch reads only
+from a final tier with `keep_copy_after_restore` disabled. Intermediate pages
+can migrate during a read, and a retained copy must be immediately available
+to demand. The worker warns once and restores these pages on demand.
+Copy retention and directly mapped transfers are unaffected. Retry a strict
+pool shrink after an active read finishes if the group can spill into the
+pinned remote pool.
+
 Both scheduler options below require FCFS order, chunked prefill, and
 `TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` greater than zero.
 
