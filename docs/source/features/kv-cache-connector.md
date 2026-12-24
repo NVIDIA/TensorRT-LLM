@@ -932,7 +932,8 @@ kv_connector_config:
 Both are per-server settings like `transfer_batch_size`, rendered into the client config and read
 back from an inherited `MOONCAKE_CONFIG_PATH`. Servers sharing a pool should agree on
 `soft_pin_ttl_ms`, since the master evicts unpinned pages first. With `group_blocks`, the
-`host_tier_chain` puts keep the store's defaults, so `soft_pin_ttl_ms` does not apply to them.
+`host_tier_chain` puts keep the store's defaults, so neither `soft_pin_ttl_ms` nor the eviction
+groups apply to them.
 
 With `host_tier_chain`, `exclusive_pool: true` removes the pool copy of a block that a load brought
 back into GPU pages, so each block lives in one tier. The removal starts `exclusive_delete_delay_s`
@@ -1258,12 +1259,14 @@ startup refuses the setting. The KV cache does not plan for the lend: lower
 
 ```bash
 # Once per runtime image: the Mooncake commit and store library the image ships.
-examples/disaggregated/mooncake_gpu_lend/build_bridge.sh <mooncake commit> <store sha256> <out dir>
+THIRD_PARTY_SOURCE_DIR=/third-party-source \
+    examples/disaggregated/mooncake_gpu_lend/build_bridge.sh <mooncake commit> <store sha256> <out dir>
 python3 examples/disaggregated/mooncake_gpu_lend/check_bridge.py <out dir>/mooncake_gpu_lend_bridge.so
 ```
 
-When you build the bridge into an image, set `THIRD_PARTY_SOURCE_DIR` for `build_bridge.sh`: it
-then keeps an archive of the sources it downloads there, as `3rdparty/cpp-thirdparty.md` asks.
+`THIRD_PARTY_SOURCE_DIR` keeps an archive of every source the build downloads, as
+`3rdparty/cpp-thirdparty.md` asks of an image build; `/third-party-source` is the directory the
+image's other third-party sources use.
 
 At shutdown the bridge retires the lent segment with a 10 s grace period. The master keeps the
 segment readable for that time and then removes it. The client deregisters the memory once it sees

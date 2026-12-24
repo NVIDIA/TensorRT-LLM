@@ -1277,8 +1277,10 @@ def _create_py_executor(
     dist = Distributed.get(mapping)
 
     # Registers on background threads while the model loads.
-    store_host_donor = _start_store_host_donor(llm_args.store_host_donor, dist,
-                                               mapping.rank)
+    store_host_donor = _start_store_host_donor(llm_args.store_host_donor,
+                                               dist,
+                                               mapping.rank,
+                                               environ=_donor_environ(llm_args))
 
     vm_pools = {}
     sleep_config = llm_args.sleep_config
@@ -2198,13 +2200,33 @@ def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:
                            "; ".join(failures))
 
 
-def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
-                            dist: Distributed,
-                            rank: int) -> Optional[StoreHostDonor]:
+def _donor_environ(llm_args: TorchLlmArgs) -> Optional[dict]:
+    """The environment the donor resolves its pool in, or None for the process's.
+
+    A rank that an external launcher started finds the KV connector's client
+    config in `mooncake_store.run_dir`, not in `MOONCAKE_CONFIG_PATH`. The
+    donor reads the same file, so it checks the pool's protocol before it
+    registers anything.
+    """
+    from .connectors.mooncake_store.config import (CONFIG_PATH_ENV, pool_config,
+                                                   provisioned_config_path)
+    if os.environ.get(CONFIG_PATH_ENV):
+        return None
+    pool = pool_config(llm_args)
+    path = provisioned_config_path(pool.run_dir if pool is not None else None)
+    return None if not path else {**os.environ, CONFIG_PATH_ENV: path}
+
+
+def _start_store_host_donor(
+        config: Optional["StoreHostDonorConfig"],
+        dist: Distributed,
+        rank: int,
+        environ: Optional[dict] = None) -> Optional[StoreHostDonor]:
     """Start the donor on every rank, or fail every rank before model loading.
 
     The vote runs only when the (rank-uniform) config is set, so executors
-    without a donor make no extra collective.
+    without a donor make no extra collective. ``environ`` replaces the
+    process environment for the donor; see `_donor_environ`.
     """
     if config is None:
         return None
@@ -2263,7 +2285,8 @@ def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
                                        rank=rank,
                                        local_rank=node_rank,
                                        local_size=node_size,
-                                       numa_nodes=numa_nodes)
+                                       numa_nodes=numa_nodes,
+                                       environ=environ)
         owned = getattr(_construction_donors, "donors", None)
         if owned is not None and donor is not None:
             owned.append(donor)

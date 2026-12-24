@@ -1870,6 +1870,27 @@ def test_fleet_vote_and_late_phase():
     assert len(gathered) == 1 and gathered[0].startswith("rank 0:")
 
 
+def test_the_donor_reads_the_client_config_an_external_launcher_provisioned(monkeypatch, tmp_path):
+    """A rank without MOONCAKE_CONFIG_PATH finds the connector's config in run_dir."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import config as store_config
+
+    creator = _creator()
+    run_dir = tmp_path
+    rendered = run_dir / store_config.CLIENT_CONFIG_NAME
+    rendered.write_text("{}")
+    llm_args = SimpleNamespace(
+        kv_connector_config=SimpleNamespace(mooncake_store=SimpleNamespace(run_dir=str(run_dir)))
+    )
+    monkeypatch.delenv(store_config.CONFIG_PATH_ENV, raising=False)
+    environ = creator._donor_environ(llm_args)
+    assert environ[store_config.CONFIG_PATH_ENV] == str(rendered)
+    # An inherited config wins, and a server without the block changes nothing.
+    monkeypatch.setenv(store_config.CONFIG_PATH_ENV, "/elsewhere.json")
+    assert creator._donor_environ(llm_args) is None
+    monkeypatch.delenv(store_config.CONFIG_PATH_ENV)
+    assert creator._donor_environ(SimpleNamespace(kv_connector_config=None)) is None
+
+
 def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
     creator = _creator()
     monkeypatch.setattr(creator, "mpi_disabled", lambda: False)
