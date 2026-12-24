@@ -1992,15 +1992,16 @@ def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
 }
 // End of Methods to run Slurm job with Jenkins Agent
 
-def getNodeArgs(int nodeCount, int gpuCount, boolean setSegment = false) {
+// A multi-node job runs one task per GPU, or one task per node when oneTaskPerNode is set.
+def getNodeArgs(int nodeCount, int gpuCount, boolean setSegment = false, boolean oneTaskPerNode = false) {
     int gpusPerNode = ((gpuCount / nodeCount) as BigDecimal).setScale(0, BigDecimal.ROUND_CEILING).intValue()
     def args = nodeCount == 1 ? [
         "--nodes=${nodeCount}",
         "--gpus-per-node=${gpuCount}"
     ] : [
         "--nodes=${nodeCount}",
-        "--ntasks=${gpuCount}",
-        "--ntasks-per-node=${gpusPerNode}",
+        "--ntasks=${oneTaskPerNode ? nodeCount : gpuCount}",
+        "--ntasks-per-node=${oneTaskPerNode ? 1 : gpusPerNode}",
         "--gpus-per-node=${gpusPerNode}",
     ]
     if (setSegment && gpuCount > 1) {
@@ -2455,8 +2456,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     def singleNvlinkDomainMode = stageName.contains("SingleNvlinkDomain")
     // ModelExpress stages run Redis and the ModelExpress server as job steps beside the tests.
     def modelExpress = isModelExpressStage(stageName)
-    if (modelExpress && (nodeCount > 1 || disaggMultiNodeMode || aggMultiNodeMode)) {
-        error "ModelExpress stages support single-node Slurm jobs only: ${stageName}"
+    // A two-node ModelExpress stage runs pytest on one node, like a single-node stage.
+    // mx_peer_agent.py runs on the other node and starts the donors of the cross-node rows.
+    def mxTwoNodeMode = modelExpress && nodeCount == 2
+    if (modelExpress && (nodeCount > 2 || disaggMultiNodeMode || aggMultiNodeMode)) {
+        error "ModelExpress stages support Slurm jobs of one or two nodes only: ${stageName}"
     }
     def infraDryRun = isInfraDryRun()
     if (infraDryRun) {
@@ -2513,6 +2517,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def scriptProfilerEnvPathNode = "${jobWorkspace}/${jobUID}-slurm_profiler_env.sh"
             def scriptMxServicesLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_model_express_services.sh"
             def scriptMxServicesPathNode = "${jobWorkspace}/${jobUID}-slurm_model_express_services.sh"
+            def scriptMxPeerLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_model_express_peer.sh"
+            def scriptMxPeerPathNode = "${jobWorkspace}/${jobUID}-slurm_model_express_peer.sh"
             // Registry credentials for the ModelExpress service images, kept apart from
             // enrootConfigDirNode, which the srun prologue deletes for a fat sqsh.
             def mxEnrootConfigDirNode = "${jobWorkspace}/mx-enroot-config"
@@ -2554,8 +2560,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // Multi-node and PerfSanity stages eval pytestCommand as one pytest session:
             // trtllm-llmapi-launch must wrap a single pytest process on every rank,
             // perf/submit.py derives its per-role commands from pytestCommand, and
-            // perf results must not be rerun.
-            def useRunTests = nodeCount <= 1 && !stageName.contains("PerfSanity")
+            // perf results must not be rerun. A two-node ModelExpress stage runs pytest
+            // on one node only, like a single-node stage. jenkins/config/rerun_policy.yml
+            // turns off its reruns.
+            def useRunTests = (nodeCount <= 1 || mxTwoNodeMode) && !stageName.contains("PerfSanity")
 
             stage("Initialize Test") {
                 println("Selected Cluster: ${cluster.name}")
@@ -2600,6 +2608,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 ]
                 if (modelExpress) {
                     jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode, mode: "755", label: "Script for the ModelExpress services"]]
+                }
+                if (mxTwoNodeMode) {
+                    jobFiles += [[local: scriptMxPeerLocalPath, remote: scriptMxPeerPathNode, mode: "755", label: "Script for the ModelExpress peer agent"]]
                 }
                 if (cluster.fatBuilderArgs != null) {
                     def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
@@ -2711,7 +2722,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 jobFiles += [[local: "${llmPath}/.coveragerc", remote: coverageConfigFile, mode: "644"]]
 
                 String pytestUtil = ""
-                if (nodeCount > 1) {
+                if (nodeCount > 1 && !mxTwoNodeMode) {
                     pytestUtil = "$llmSrcNode/tensorrt_llm/llmapi/trtllm-llmapi-launch"
                 }
                 def uploadPath = "${env.JOB_NAME}/${env.BUILD_NUMBER}"
@@ -2765,7 +2776,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
                 // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
-                String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
+                // Each node of a two-node ModelExpress stage runs one task with all its GPUs.
+                String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode, mxTwoNodeMode)
                 if (taskArgs == null) {
                     error "Invalid Slurm test stage name is set"
                 }
@@ -3034,12 +3046,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         --cluster-name ${partition.clusterName}
                     """
                 } else {
-                    if(nodeCount > 1) {
+                    if(nodeCount > 1 && !mxTwoNodeMode) {
                         srunArgs.add("--mpi=pmix")
                     }
 
                     // Redis and the ModelExpress server start as srun steps beside the test step.
                     def mxServicesLaunch = ""
+                    def testStepArgs = srunArgs
                     if (modelExpress) {
                         // The two service steps run with --overlap, so they do not count against the
                         // job's allocation and the test step still gets all of its CPUs, GPUs and
@@ -3048,20 +3061,38 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         def mxEnroot = cluster.containerRuntime.toString() == "ENROOT"
                         // enroot addresses an image as host#path.
                         def mxImage = { String image -> mxEnroot ? image.replaceFirst("/", "#") : image }
+                        // On two nodes, the ModelExpress server listens on every interface of the
+                        // batch host, so that the donors on the other node reach it.
                         mxServicesLaunch = """
                             export MX_REDIS_IMAGE="${mxImage(MODEL_EXPRESS_REDIS_IMAGE.toString())}"
                             export MX_SERVER_IMAGE="${mxImage(MODEL_EXPRESS_SERVER_IMAGE.toString())}"
                             export MX_SERVICES_ENROOT=${mxEnroot ? 1 : 0}
                             export MX_CONTAINER_DIR="${cluster.scratchPath}/users/svc_tensorrt/containers"
                             export MX_ENROOT_CONFIG_PATH="${mxEnrootConfigDirNode}"
+                            ${mxTwoNodeMode ? "export MX_SERVER_BIND=0.0.0.0" : ""}
                             source ${scriptMxServicesPathNode}
                             mx_services_start
                         """
+                        if (mxTwoNodeMode) {
+                            // The test step and the services share the batch host. The peer step
+                            // runs mx_peer_agent.py in the test container on the other node. Both
+                            // nodes install the package in one step first, as the disaggregated
+                            // stages do, so slurm_install.sh deletes the netrc once both have
+                            // downloaded, before any test code runs. The spool must not match the
+                            // model_express* copy-back pattern: scp -r would follow the checkpoint
+                            // links of the donor snapshots in it.
+                            mxServicesLaunch += """
+                                srun --kill-on-bad-exit=1 --nodes=2 --ntasks-per-node=1 ${srunArgs.join(" ")} ${scriptInstallPathNode}
+                                export MX_E2E_PEER_DIR="${jobWorkspace}/mx_peer_spool"
+                                mx_peer_start ${srunArgs.join(" ")} ${scriptMxPeerPathNode}
+                            """
+                            testStepArgs = ["--nodes=1", "--ntasks=1", "--nodelist=\${SLURMD_NODENAME}"] + srunArgs
+                        }
                     }
                     def scriptContent = """
                         ${scriptLaunchPrefix}
                         ${mxServicesLaunch}
-                        srun --kill-on-bad-exit=1 ${srunArgs.join(" ")} ${scriptRunPathNode}
+                        srun --kill-on-bad-exit=1 ${testStepArgs.join(" ")} ${scriptRunPathNode}
                     """.replaceAll("(?m)^\\s*", "")
                     pipeline.writeFile(file: scriptLaunchPathLocal, text: scriptContent)
                 }
@@ -3079,6 +3110,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     scriptFetchHelperPathNode,
                     scriptProfilerEnvPathNode,
                     scriptMxServicesPathNode,
+                    scriptMxPeerPathNode,
                     artifactoryNetrcPathNode,
                     fatArtifactoryNetrcPathNode,
                     scriptLaunchPathNode,
@@ -7706,6 +7738,10 @@ def buildMultiNodeSBSAConfigs() {
         "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-1": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 1, 3, 16, 4],
         "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-2": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 2, 3, 16, 4],
         "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-3": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 3, 3, 16, 4],
+        // On demand only: the cross-node rows of l0_model_express. The donor runs on one node
+        // and the receiver on the other, with Redis and the ModelExpress server as job steps
+        // (jenkins/scripts/slurm_model_express_services.sh).
+        "GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1": ["auto:gb300-flex", "l0_model_express", 1, 1, 8, 2, true],
     ]
     // PerfSanity post-merge stages: -k_of_N build slots as for the GB300 single-node stages above.
     // PerfSanity post-merge aggregated
@@ -7881,8 +7917,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         // In this Kubernetes map only, an optional 6th element `true` attaches the Redis +
         // ModelExpress server sidecars and the CI ModelExpress env to the pod
         // (`createKubernetesPodConfig(..., values[5])`). The Slurm maps read slot 6 as the
-        // node count and slot 7 as `runWithSbatch` instead. The Blackwell ModelExpress stage is in
-        // the Slurm map below, where the services run as job steps.
+        // node count and slot 7 as `runWithSbatch` instead. The B200 and the two-node GB300
+        // ModelExpress stages are in the Slurm maps below, where the services run as job steps.
         "DGX_H100-2_GPUs-PyTorch-ModelExpress-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
         "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 4, true],
         // The TP=4 rows: a TP=4 donor and a TP=4 receiver need eight GPUs, so they run on 8xH200.

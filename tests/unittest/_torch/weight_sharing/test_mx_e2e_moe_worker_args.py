@@ -17,7 +17,8 @@
 Every role of one donor/receiver row must load the model with the same MoE
 partition, finalize setting, and checkpoint config overrides (`model_kwargs`),
 and rows without MoE settings pass no MoE keyword arguments to `LLM`. The harness then reads the final weight manifests
-to check that every rank realized the partition the row names.
+to check that every rank realized the partition the row names. Every role of a
+cross-node row also runs without the autotuner.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ import pytest
 
 from tensorrt_llm._torch.weight_sharing.weight_manifest import WeightManifest, WeightManifestEntry
 from tensorrt_llm.llmapi import MoeConfig
+from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 __extra_import_path__ = ["~/tests/integration"]
 from defs.model_express import mx_e2e_worker  # noqa: E402
@@ -40,6 +42,7 @@ from defs.model_express.mx_harness import (  # noqa: E402
     ROLES,
     MxE2ECase,
     assert_moe_partition,
+    comparison_worker_args,
     model_worker_args,
     moe_worker_args,
 )
@@ -189,6 +192,38 @@ def test_model_kwargs_reach_every_role(role: str) -> None:
     assert kwargs == {**_llm_kwargs(_parse_args(argv)), "model_kwargs": {"num_hidden_layers": 4}}
     assert "model_kwargs" not in _llm_kwargs(_parse_args(argv))
     assert model_worker_args(_moe_row(1)) == ()
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_only_cross_node_rows_turn_off_the_autotuner_in_every_role(role: str) -> None:
+    """The donor of a cross-node row cannot load the baseline's autotuner cache, so no role tunes."""
+    case = MxE2ECase(
+        model_env="TRTLLM_MX_TEST_MODEL",
+        default_model_subdir="model",
+        repository_cache_prefix="models--trtllm-mx-e2e--test-tp2",
+        tp_size=2,
+        moe_ep_size=2,
+        moe_disable_finalize_fusion=True,
+        model_kwargs={"num_hidden_layers": 4},
+    )
+    argv = ["--role", role, "--model", "/model", "--tp-size", "2", "--output", "/out.json"]
+    if role != "baseline":
+        argv.extend(("--mx-url", "http://mx:8001"))
+
+    one_node_args = comparison_worker_args(case, cross_node=False)
+    two_node_args = comparison_worker_args(case, cross_node=True)
+    one_node = _llm_kwargs(_parse_args([*argv, *one_node_args]))
+    two_nodes = _llm_kwargs(_parse_args([*argv, *two_node_args]))
+
+    assert one_node_args == (
+        "--exact-token-comparison",
+        *moe_worker_args(case),
+        *model_worker_args(case),
+    )
+    assert two_node_args == ("--exact-token-comparison", "--disable-autotuner", *one_node_args[1:])
+    assert "enable_autotuner" not in one_node
+    assert two_nodes == {**one_node, "enable_autotuner": False}
+    assert "enable_autotuner" in TorchLlmArgs.model_fields
 
 
 # A small MoE checkpoint: 8 experts of intermediate size 64 over hidden size 32.

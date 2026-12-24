@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import importlib.util
+import os
 import socket
 import subprocess
 import sys
@@ -130,6 +131,54 @@ def test_get_ucx_tls_cmd_uses_base_unset_for_unknown_cluster(
     command = cluster_env_module.get_ucx_tls_cmd(cluster_name, "GB300")
 
     assert command == f"{cluster_env_module.BASE_UCX_UNSET} &&"
+
+
+_SLURM_ENV_SETUP_PATH = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
+
+
+@pytest.mark.parametrize(
+    "cluster_name, expected",
+    [
+        pytest.param(
+            "oci-aga-slurm-1",
+            "UCX_TLS=cuda_ipc,cuda_copy,sm,self,tcp UCX_TCP_AF_PRIO=inet UCX_NET_DEVICES=<unset>",
+            id="listed-cluster",
+        ),
+        pytest.param(
+            "",
+            "UCX_TLS=<unset> UCX_TCP_AF_PRIO=<unset> UCX_NET_DEVICES=<unset>",
+            id="unlisted-cluster",
+        ),
+    ],
+)
+def test_slurm_steps_apply_the_cluster_rule(cluster_name: str, expected: str) -> None:
+    """The two-node ModelExpress steps apply the same commands as the PerfSanity workers."""
+    script = (
+        f'source "{_SLURM_ENV_SETUP_PATH}"\n'
+        "slurm_apply_cluster_ucx_env > /dev/null\n"
+        'echo "UCX_TLS=${UCX_TLS-<unset>} UCX_TCP_AF_PRIO=${UCX_TCP_AF_PRIO-<unset>}" '
+        '"UCX_NET_DEVICES=${UCX_NET_DEVICES-<unset>}"\n'
+    )
+    environment = {
+        "PATH": os.environ["PATH"],
+        "llmSrcNode": str(REPO_ROOT),
+        "stageName": "GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1",
+        "SLURM_CLUSTER_NAME": cluster_name,
+        # The cluster injects these; the rules clear them.
+        "UCX_TLS": "all",
+        "UCX_NET_DEVICES": "mlx5_0:1",
+    }
+
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
 
 
 def test_perf_scripts_share_the_rule_table(perf_cluster_env_module: ModuleType) -> None:
