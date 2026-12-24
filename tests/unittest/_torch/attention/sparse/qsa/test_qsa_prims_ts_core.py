@@ -1101,3 +1101,230 @@ def test_dsa_mqa_logits_pools_register_with_memory_monitor(monkeypatch: pytest.M
     assert len(created_pools) == 2
     assert registered == [((0, 700), "dsa_mqa_logits"), ((0, 701), "dsa_mqa_logits")]
     assert len(used_pools) == 3
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("context_rows", "num_seqs", "rows"),
+    [
+        (True, 1, 512),
+        (True, 2, 1024),
+        (False, 32, 32),
+    ],
+)
+def test_select_qsa_paged_tokens_slices_block_table_for_prims_ts_indexer(
+    monkeypatch: pytest.MonkeyPatch,
+    context_rows: bool,
+    num_seqs: int,
+    rows: int,
+) -> None:
+    """select_qsa_paged_tokens slices qsa_block_table to [:num_seqs] for PrimTS indexing."""
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import module as qsa_module
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_indexer
+
+    seen_tables: list[torch.Tensor] = []
+
+    def fake_prims_ts_scores(
+        q,
+        index_cache,
+        block_table,
+        query_positions,
+        request_indices,
+        *,
+        tokens_per_block,
+        compress_ratio,
+        only_visible_blocks,
+    ):
+        seen_tables.append(block_table)
+        max_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
+        return torch.zeros((q.shape[0], max_blocks), dtype=torch.float32)
+
+    monkeypatch.setattr(prims_ts_core, "use_prims_ts_indexer", lambda *a, **k: True)
+    monkeypatch.setattr(prims_ts_indexer, "prims_ts_qsa_index_scores", fake_prims_ts_scores)
+
+    max_num_seqs = 512
+    max_pages = 8
+    block_table = torch.arange(max_num_seqs * max_pages, dtype=torch.int32).view(
+        max_num_seqs, max_pages
+    )
+    metadata = SimpleNamespace(
+        num_seqs=num_seqs,
+        qsa_block_table=block_table,
+        kv_cache_manager=SimpleNamespace(tokens_per_block=PAGE_SIZE),
+    )
+    q = torch.zeros((rows, 4, 128), dtype=torch.bfloat16)
+    index_cache = torch.zeros((4, PAGE_SIZE, 1, 128), dtype=torch.bfloat16)
+    positions = torch.full((rows,), 64, dtype=torch.int64)
+    seq_lens = torch.full((rows,), 65, dtype=torch.int64)
+    req_idx = torch.zeros((rows,), dtype=torch.int32)
+
+    out = qsa_module.select_qsa_paged_tokens(
+        q,
+        index_cache,
+        positions,
+        seq_lens,
+        req_idx,
+        metadata,
+        _params(token_topk=8),
+        context_rows=context_rows,
+        expand_blocks=False,
+    )
+    assert out.shape == (rows, 2)
+    assert len(seen_tables) == 1
+    assert seen_tables[0].shape == (num_seqs, max_pages)
+    assert torch.equal(seen_tables[0], block_table[:num_seqs])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("seq_lens", "expected_is_decode", "expected_boundaries"),
+    [
+        ([1, 1], True, None),
+        ([2, 2], True, None),
+        ([1, 2], False, (0, 1, 3)),
+        ([1, 3], False, (0, 1, 4)),
+    ],
+)
+def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
+    monkeypatch: pytest.MonkeyPatch,
+    seq_lens: list[int],
+    expected_is_decode: bool,
+    expected_boundaries: tuple[int, ...] | None,
+) -> None:
+    """Ragged generation batches use packed PrimTS routing instead of fixed decode view."""
+    from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import module as qsa_module
+    from tensorrt_llm._torch.attention.backends.sparse.qsa.metadata import QSAAttentionMetadata
+
+    calls: list[dict[str, object]] = []
+
+    def fake_prims_ts_sparse_gqa(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        selected,
+        request_indices=None,
+        query_positions=None,
+        *,
+        page_size,
+        max_seq_len_kv,
+        softmax_scale,
+        is_decode,
+        seq_lens=None,
+        request_boundaries=None,
+        out=None,
+    ):
+        calls.append(
+            {
+                "block_table_rows": block_table.shape[0],
+                "is_decode": is_decode,
+                "seq_lens": seq_lens,
+                "request_indices": request_indices,
+                "query_positions": query_positions,
+                "request_boundaries": request_boundaries,
+            }
+        )
+        return torch.zeros_like(q)
+
+    monkeypatch.setattr(prims_ts_core, "resolve_sparse_core_backend", lambda *a, **k: "prims_ts")
+    monkeypatch.setattr(prims_ts_core, "prims_ts_sparse_gqa", fake_prims_ts_sparse_gqa)
+    monkeypatch.setattr(
+        qsa_module,
+        "select_qsa_paged_tokens",
+        lambda q_idx, *a, **k: torch.zeros((q_idx.shape[0], 2), dtype=torch.int32),
+    )
+    monkeypatch.setattr(qsa_module, "_store_paged_kv_reference", lambda *a, **k: None)
+
+    num_seqs = len(seq_lens)
+    num_tokens = sum(seq_lens)
+    head_dim = 64
+    num_heads = 2
+    num_kv_heads = 1
+
+    class _FakeMetadata(QSAAttentionMetadata):
+        @property
+        def num_tokens(self) -> int:
+            return num_tokens
+
+        @property
+        def num_seqs(self) -> int:
+            return num_seqs
+
+        def __init__(self) -> None:
+            self.num_contexts = 0
+            self._seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
+            self.kv_lens_runtime = torch.tensor([64] * num_seqs, dtype=torch.int32)
+            self.kv_lens_cuda_runtime = torch.tensor([64] * num_seqs, dtype=torch.int32)
+            self.qsa_block_table = torch.zeros((8, 4), dtype=torch.int32)
+            self.qsa_req_idx_per_token = torch.repeat_interleave(
+                torch.arange(num_seqs, dtype=torch.int32), self._seq_lens
+            )
+            self.qsa_logical_positions = torch.arange(num_tokens, dtype=torch.int64)
+            self.qsa_sequence_lengths = torch.full((num_tokens,), 64, dtype=torch.int64)
+            self.qsa_topk_indices = torch.zeros((num_tokens, 2), dtype=torch.int32)
+            self.qsa_topk_row_starts = torch.zeros((num_tokens,), dtype=torch.int32)
+            self.qsa_visible_blocks = torch.full((num_tokens,), 16, dtype=torch.int32)
+            self.qsa_in_mtp_draft_loop = False
+            from tensorrt_llm.bindings import DataType
+
+            kv_pool = torch.zeros((2, 2, num_kv_heads, PAGE_SIZE, head_dim), dtype=torch.bfloat16)
+            index_cache = torch.zeros((2, PAGE_SIZE, 1, 128), dtype=torch.bfloat16)
+            self.kv_cache_manager = SimpleNamespace(
+                dtype=DataType.BF16,
+                tokens_per_block=PAGE_SIZE,
+                get_buffers=lambda layer_idx, kv_layout: kv_pool,
+                get_index_k_buffer=lambda layer_idx: index_cache,
+            )
+
+    q_tensor = torch.zeros((num_tokens, num_heads * head_dim), dtype=torch.bfloat16)
+    kv_tensor = torch.zeros((num_tokens, num_kv_heads * head_dim), dtype=torch.bfloat16)
+    attention = SimpleNamespace(
+        head_dim=head_dim,
+        num_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        q_scaling=1.0,
+        layer_idx=0,
+        sparse_params=_params(token_topk=8, seq_len_threshold=8),
+        indexer=SimpleNamespace(
+            project_and_update_cache=lambda *a, **k: torch.zeros(
+                (num_tokens, 4, 128), dtype=torch.bfloat16
+            ),
+            top_k=None,
+        ),
+        split_qkv=lambda q, k, v: (q, k, v),
+    )
+
+    hooks = qsa_module.QSASparseHooks()
+    out = hooks.forward(
+        attention,
+        q_tensor,
+        kv_tensor,
+        kv_tensor,
+        _FakeMetadata(),
+        PredefinedAttentionMask.CAUSAL,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        False,
+        None,
+        qsa_index_hidden_states=torch.zeros((num_tokens, 16), dtype=torch.bfloat16),
+        qsa_position_ids=torch.arange(num_tokens, dtype=torch.int64),
+    )
+    assert out is not None and out.shape == (num_tokens, num_heads * head_dim)
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["block_table_rows"] == num_seqs
+    assert call["is_decode"] is expected_is_decode
+    if expected_is_decode:
+        assert call["seq_lens"] is not None
+        assert call["request_indices"] is None
+        assert call["request_boundaries"] is None
+    else:
+        assert call["seq_lens"] is None
+        assert call["request_indices"] is not None
+        assert call["query_positions"] is not None
+        assert call["request_boundaries"] == expected_boundaries
