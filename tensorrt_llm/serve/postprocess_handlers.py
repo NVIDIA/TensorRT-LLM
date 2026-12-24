@@ -128,7 +128,7 @@ class ChatPostprocArgs(PostprocArgs):
     tool_choice: Optional[Union[Literal["none", "auto", "required"],
                                 ChatCompletionNamedToolChoiceParam]] = None
     return_logprobs: bool = False
-    top_logprobs: bool = False
+    top_logprobs: int = 0
     stream_options: Optional[StreamOptions] = None
     last_message_content: Optional[str] = None
     reasoning_parser: Optional[str] = None
@@ -176,7 +176,7 @@ class ChatPostprocArgs(PostprocArgs):
             tool_choice=request.tool_choice,
             stream_options=request.stream_options,
             return_logprobs=bool(request.logprobs),
-            top_logprobs=bool(request.top_logprobs),
+            top_logprobs=request.top_logprobs or 0,
             chat_template_kwargs=request.chat_template_kwargs,
             ctx_usage=None if request.disaggregated_params is None else
             request.disaggregated_params.ctx_usage,
@@ -276,7 +276,7 @@ def _carries_stream_output(choice: ChatCompletionResponseStreamChoice) -> bool:
 
 def create_logprobs(token_ids: List[int], tokenizer: TransformersTokenizer,
                     logprobs: List[float] | TokenLogprobs,
-                    top_logprobs: bool) -> ChatCompletionLogProbs:
+                    top_logprobs: int) -> ChatCompletionLogProbs:
     assert len(token_ids) == len(logprobs), \
             "token_ids and logprobs have different lengths"
     content: List[ChatCompletionLogProbsContent] = []
@@ -291,12 +291,18 @@ def create_logprobs(token_ids: List[int], tokenizer: TransformersTokenizer,
             if token_id in logprob:
                 chat_logprob.logprob = max(logprob[token_id].logprob, -9999.0)
                 if top_logprobs:
+                    # The sampler puts the sampled token first, even outside
+                    # the top k. Use its reported rank to break score ties.
+                    candidates = sorted(
+                        logprob.items(),
+                        key=lambda item:
+                        (-item[1].logprob, item[1].rank or float("inf")))
                     chat_logprob.top_logprobs = [
                         ChatCompletionLogProbsContent(
                             token=(tk := tokenizer.decode(tid)),
-                            logprob=max(logprob.logprob, -9999.0),
+                            logprob=max(candidate.logprob, -9999.0),
                             bytes=list(tk.encode("utf-8", errors="replace")))
-                        for tid, logprob in logprob.items()
+                        for tid, candidate in candidates[:top_logprobs]
                     ]
         else:
             chat_logprob.logprob = max(logprob, -9999.0)
