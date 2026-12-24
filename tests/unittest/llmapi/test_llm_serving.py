@@ -4,10 +4,13 @@
 import asyncio
 import contextlib
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.responses import StreamingResponse
 from starlette.requests import ClientDisconnect
+from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import ScriptedOutput
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor import GenerationResultBase
@@ -396,15 +399,43 @@ def test_merge_generators_aclose_error_closes_remaining_and_preserves_original_e
     asyncio.run(asyncio.wait_for(run(), timeout=1.0))
 
 
+def test_merge_generators_propagates_independent_cancelled_error_and_cancels_siblings() -> None:
+    async def run():
+        sibling_cancelled = False
+
+        async def cancelling_prompt():
+            yield "before-cancel"
+            await asyncio.sleep(0.01)
+            raise asyncio.CancelledError("sub-generator cancelled")
+
+        async def slow_sibling():
+            nonlocal sibling_cancelled
+            try:
+                await asyncio.sleep(10.0)
+                yield "never"
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+
+        collected = []
+        with pytest.raises(asyncio.CancelledError):
+            async for chunk in OpenAIServer._merge_generators(
+                [cancelling_prompt(), slow_sibling()]
+            ):
+                collected.append(chunk)
+
+        assert collected == ["before-cancel"]
+        assert sibling_cancelled is True
+
+    asyncio.run(asyncio.wait_for(run(), timeout=1.0))
+
+
 @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
 def test_openai_completion_list_prompt_disconnect_during_send_cleans_up_streams(
+    tmp_path,
     spec_version: str,
 ) -> None:
     class _ConnectedRawRequest(_FakeRawRequest):
-        def __init__(self):
-            super().__init__()
-            self.state.no_client_connection = True
-
         async def is_disconnected(self):
             return False
 
@@ -412,11 +443,16 @@ def test_openai_completion_list_prompt_disconnect_during_send_cleans_up_streams(
         def __init__(self, result, prompt_token_ids, waiting: asyncio.Event):
             super().__init__(result, prompt_token_ids)
             self._waiting = waiting
+            self._done = False
             self.cleaned_up = False
 
         @property
         def finished(self):
-            return self.cleaned_up
+            return self._done
+
+        def abort(self):
+            super().abort()
+            self._done = True
 
         async def __anext__(self):
             if not self._yielded:
@@ -429,87 +465,87 @@ def test_openai_completion_list_prompt_disconnect_during_send_cleans_up_streams(
                 self.cleaned_up = True
             raise StopAsyncIteration
 
-    class _BlockingCompletionGenerator(_FakeCompletionGenerator):
-        def __init__(self):
-            super().__init__()
-            self.waiting_events: list[asyncio.Event] = []
-            self.promises: list[_BlockingCompletionPromise] = []
-
-        def generate_async(
-            self, inputs, sampling_params, _postproc_params, streaming, **_kwargs
-        ):
-            assert streaming
-            result_id = 100 + len(self.postproc_args)
-            result = _FakeCompletionStreamResult(result_id, sampling_params)
-            result._done = False
-
-            output = result._outputs[0]
-            output.text = f"text-{result_id}"
-            output.token_ids = [result_id]
-            output.finish_reason = None
-
-            self.postproc_args.append(_postproc_params.postproc_args)
-            waiting = asyncio.Event()
-            promise = _BlockingCompletionPromise(result, inputs["prompt_token_ids"], waiting)
-            self.waiting_events.append(waiting)
-            self.promises.append(promise)
-            return promise
-
     async def run_request():
-        generator = _BlockingCompletionGenerator()
-        server = object.__new__(OpenAIServer)
-        server.generator = generator
-        server.model = "test-model"
-        server.model_config = _FakeModelConfig()
-        server.tokenizer = None
-        server.metrics_collector = None
-        server._collect_perf_metrics = False
-        server._input_proc_executor = None
-        server._adjusted_steady_clock = AdjustedSteadyClock()
+        with isolated_serve_env(tmp_path) as env:
+            server = env.build_openai_server(AggConfig(model_name="test-model"))
+            waiting_events: list[asyncio.Event] = []
+            promises: list[_BlockingCompletionPromise] = []
+            disconnect_cancelled: list[int] = []
 
-        request = CompletionRequest(model="test-model", prompt=["A", "B"], stream=True)
-        response = await server.openai_completion(request, _ConnectedRawRequest())
-        assert isinstance(response, ClosingStreamingResponse)
+            def generate_async(inputs, sampling_params, _postproc_params, streaming, **_kwargs):
+                assert streaming
+                result_id = 100 + len(promises)
+                result = _FakeCompletionStreamResult(result_id, sampling_params)
+                result._done = False
 
-        first_body = asyncio.Event()
-        bodies = 0
+                output = result._outputs[0]
+                output.text = f"text-{result_id}"
+                output.token_ids = [result_id]
+                output.finish_reason = None
 
-        async def send(message):
-            nonlocal bodies
-            if message["type"] != "http.response.body":
-                return
-            bodies += 1
-            if bodies == 1:
-                await asyncio.wait_for(
-                    asyncio.gather(*(event.wait() for event in generator.waiting_events)),
-                    timeout=1.0,
-                )
-                first_body.set()
-                if spec_version == "2.4":
-                    raise OSError("connection reset")
-                await asyncio.Event().wait()
+                waiting = asyncio.Event()
+                promise = _BlockingCompletionPromise(result, inputs["prompt_token_ids"], waiting)
+                waiting_events.append(waiting)
+                promises.append(promise)
+                return promise
 
-        async def receive():
-            await first_body.wait()
-            return {"type": "http.disconnect"}
+            orig_await_disconnected = server.await_disconnected
 
-        scope = {"type": "http", "asgi": {"spec_version": spec_version}}
-        with contextlib.suppress(ClientDisconnect):
-            await asyncio.wait_for(response(scope, receive, send), timeout=2.0)
+            async def tracked_await_disconnected(raw_req, promise):
+                try:
+                    await orig_await_disconnected(raw_req, promise)
+                except asyncio.CancelledError:
+                    disconnect_cancelled.append(promise.request_id)
+                    raise
 
-        assert bodies == 1
-        assert len(generator.promises) == 2
-        assert all(promise.cleaned_up for promise in generator.promises)
+            server.generator.generate_async = generate_async
+            server.await_disconnected = tracked_await_disconnected
+
+            request = CompletionRequest(model="test-model", prompt=["hi", "hello"], stream=True)
+            response = await server.openai_completion(request, _ConnectedRawRequest())
+            assert isinstance(response, ClosingStreamingResponse)
+
+            first_body = asyncio.Event()
+            bodies = 0
+
+            async def send(message):
+                nonlocal bodies
+                if message["type"] != "http.response.body":
+                    return
+                bodies += 1
+                if bodies == 1:
+                    await asyncio.wait_for(
+                        asyncio.gather(*(event.wait() for event in waiting_events)),
+                        timeout=1.0,
+                    )
+                    first_body.set()
+                    if spec_version == "2.4":
+                        raise OSError("connection reset")
+                    await asyncio.Event().wait()
+
+            async def receive():
+                await first_body.wait()
+                return {"type": "http.disconnect"}
+
+            scope = {"type": "http", "asgi": {"spec_version": spec_version}}
+            with contextlib.suppress(ClientDisconnect):
+                await asyncio.wait_for(response(scope, receive, send), timeout=2.0)
+
+            await asyncio.sleep(0)
+
+            assert bodies == 1
+            assert len(promises) == 2
+            assert all(promise.cleaned_up for promise in promises)
+            assert all(promise.aborted for promise in promises)
+            assert len(disconnect_cancelled) == 2
 
     asyncio.run(run_request())
 
 
-def test_openai_completion_list_prompt_error_cancels_sibling_and_emits_single_done() -> None:
+def test_openai_completion_list_prompt_error_cancels_sibling_and_emits_single_done(
+    tmp_path,
+) -> None:
     class _ConnectedRawRequest(_FakeRawRequest):
-        def __init__(self):
-            super().__init__()
-            self.state.no_client_connection = True
-
         async def is_disconnected(self):
             return False
 
@@ -517,6 +553,15 @@ def test_openai_completion_list_prompt_error_cancels_sibling_and_emits_single_do
         def __init__(self, result, prompt_token_ids, sibling_waiting: asyncio.Event):
             super().__init__(result, prompt_token_ids)
             self._sibling_waiting = sibling_waiting
+            self._done = False
+
+        @property
+        def finished(self):
+            return self._done
+
+        def abort(self):
+            super().abort()
+            self._done = True
 
         async def __anext__(self):
             if not self._yielded:
@@ -529,12 +574,17 @@ def test_openai_completion_list_prompt_error_cancels_sibling_and_emits_single_do
         def __init__(self, result, prompt_token_ids, waiting: asyncio.Event):
             super().__init__(result, prompt_token_ids)
             self._waiting = waiting
+            self._done = False
             self.cancelled = False
             self.cleaned_up = False
 
         @property
         def finished(self):
-            return self.cleaned_up
+            return self._done
+
+        def abort(self):
+            super().abort()
+            self._done = True
 
         async def __anext__(self):
             self._waiting.set()
@@ -547,66 +597,72 @@ def test_openai_completion_list_prompt_error_cancels_sibling_and_emits_single_do
             finally:
                 self.cleaned_up = True
 
-    class _FailingMultiPromptGenerator(_FakeCompletionGenerator):
-        def __init__(self):
-            super().__init__()
-            self.sibling_waiting = asyncio.Event()
-            self.sibling_promise: _BlockedSiblingPromise | None = None
-
-        def generate_async(
-            self, inputs, sampling_params, _postproc_params, streaming, **_kwargs
-        ):
-            assert streaming
-            idx = len(self.postproc_args)
-            result_id = 100 + idx
-            result = _FakeCompletionStreamResult(result_id, sampling_params)
-            result._done = False
-
-            output = result._outputs[0]
-            output.text = f"text-{result_id}"
-            output.token_ids = [result_id]
-            output.finish_reason = None
-
-            self.postproc_args.append(_postproc_params.postproc_args)
-            if idx == 0:
-                return _FailingCompletionPromise(
-                    result, inputs["prompt_token_ids"], self.sibling_waiting
-                )
-            promise = _BlockedSiblingPromise(
-                result, inputs["prompt_token_ids"], self.sibling_waiting
-            )
-            self.sibling_promise = promise
-            return promise
-
-    async def run_request():
-        generator = _FailingMultiPromptGenerator()
-        server = object.__new__(OpenAIServer)
-        server.generator = generator
-        server.model = "test-model"
-        server.model_config = _FakeModelConfig()
-        server.tokenizer = None
-        server.metrics_collector = None
-        server._collect_perf_metrics = False
-        server._input_proc_executor = None
-        server._adjusted_steady_clock = AdjustedSteadyClock()
-
-        request = CompletionRequest(model="test-model", prompt=["A", "B"], stream=True)
-        response = await server.openai_completion(request, _ConnectedRawRequest())
-        assert isinstance(response, ClosingStreamingResponse)
-
-        chunks = await asyncio.wait_for(
-            _collect_chunks(response.body_iterator), timeout=1.0
-        )
-        return generator, chunks
-
     async def _collect_chunks(iterator):
         return [chunk async for chunk in iterator]
 
-    generator, chunks = asyncio.run(run_request())
+    async def run_request():
+        with isolated_serve_env(tmp_path) as env:
+            server = env.build_openai_server(AggConfig(model_name="test-model"))
+            sibling_waiting = asyncio.Event()
+            promises: list[_FakeCompletionPromise] = []
+            sibling_promise: _BlockedSiblingPromise | None = None
+            disconnect_cancelled: list[int] = []
 
-    assert generator.sibling_promise is not None
-    assert generator.sibling_promise.cancelled is True
-    assert generator.sibling_promise.cleaned_up is True
+            def generate_async(inputs, sampling_params, _postproc_params, streaming, **_kwargs):
+                nonlocal sibling_promise
+                assert streaming
+                idx = len(promises)
+                result_id = 100 + idx
+                result = _FakeCompletionStreamResult(result_id, sampling_params)
+                result._done = False
+
+                output = result._outputs[0]
+                output.text = f"text-{result_id}"
+                output.token_ids = [result_id]
+                output.finish_reason = None
+
+                if idx == 0:
+                    promise: _FakeCompletionPromise = _FailingCompletionPromise(
+                        result, inputs["prompt_token_ids"], sibling_waiting
+                    )
+                else:
+                    sibling_promise = _BlockedSiblingPromise(
+                        result, inputs["prompt_token_ids"], sibling_waiting
+                    )
+                    promise = sibling_promise
+                promises.append(promise)
+                return promise
+
+            orig_await_disconnected = server.await_disconnected
+
+            async def tracked_await_disconnected(raw_req, promise):
+                try:
+                    await orig_await_disconnected(raw_req, promise)
+                except asyncio.CancelledError:
+                    disconnect_cancelled.append(promise.request_id)
+                    raise
+
+            server.generator.generate_async = generate_async
+            server.await_disconnected = tracked_await_disconnected
+
+            request = CompletionRequest(model="test-model", prompt=["hi", "hello"], stream=True)
+            response = await server.openai_completion(request, _ConnectedRawRequest())
+            assert isinstance(response, ClosingStreamingResponse)
+
+            chunks = await asyncio.wait_for(
+                _collect_chunks(response.body_iterator), timeout=1.0
+            )
+            await asyncio.sleep(0)
+            return promises, sibling_promise, disconnect_cancelled, chunks
+
+    promises, sibling_promise, disconnect_cancelled, chunks = asyncio.run(run_request())
+
+    assert sibling_promise is not None
+    assert sibling_promise.cancelled is True
+    assert sibling_promise.cleaned_up is True
+    assert sibling_promise.aborted is True
+    assert all(promise.aborted for promise in promises)
+    assert len(disconnect_cancelled) == 2
 
     done_indices = [i for i, chunk in enumerate(chunks) if chunk == "data: [DONE]\n\n"]
     assert done_indices == [len(chunks) - 1]
@@ -621,48 +677,63 @@ def test_openai_completion_list_prompt_error_cancels_sibling_and_emits_single_do
 
 @pytest.mark.parametrize("fail_after_first", [False, True])
 def test_openai_completion_single_prompt_error_emits_single_done(
+    tmp_path,
     fail_after_first: bool,
 ) -> None:
+    class _ConnectedRawRequest(_FakeRawRequest):
+        async def is_disconnected(self):
+            return False
+
     class _SingleFailingPromise(_FakeCompletionPromise):
+        def __init__(self, result, prompt_token_ids):
+            super().__init__(result, prompt_token_ids)
+            self._done = False
+
+        @property
+        def finished(self):
+            return self._done
+
+        def abort(self):
+            super().abort()
+            self._done = True
+
         async def __anext__(self):
             if fail_after_first and not self._yielded:
                 self._yielded = True
                 return self._result
             raise RuntimeError("single prompt failed")
 
-    class _SingleFailingGenerator(_FakeCompletionGenerator):
-        def generate_async(
-            self, inputs, sampling_params, _postproc_params, streaming, **_kwargs
-        ):
-            assert streaming
-            result_id = 100 + len(self.postproc_args)
-            result = _FakeCompletionStreamResult(result_id, sampling_params)
-            result._done = False
-            output = result._outputs[0]
-            output.text = f"text-{result_id}"
-            output.token_ids = [result_id]
-            output.finish_reason = None
-            self.postproc_args.append(_postproc_params.postproc_args)
-            return _SingleFailingPromise(result, inputs["prompt_token_ids"])
-
     async def run_request():
-        generator = _SingleFailingGenerator()
-        server = object.__new__(OpenAIServer)
-        server.generator = generator
-        server.model = "test-model"
-        server.model_config = _FakeModelConfig()
-        server.tokenizer = None
-        server.metrics_collector = None
-        server._collect_perf_metrics = False
-        server._input_proc_executor = None
-        server._adjusted_steady_clock = AdjustedSteadyClock()
+        with isolated_serve_env(tmp_path) as env:
+            server = env.build_openai_server(AggConfig(model_name="test-model"))
+            promises: list[_SingleFailingPromise] = []
 
-        request = CompletionRequest(model="test-model", prompt="A", stream=True)
-        response = await server.openai_completion(request, _FakeRawRequest())
-        assert isinstance(response, ClosingStreamingResponse)
-        return [chunk async for chunk in response.body_iterator]
+            def generate_async(inputs, sampling_params, _postproc_params, streaming, **_kwargs):
+                assert streaming
+                result_id = 100 + len(promises)
+                result = _FakeCompletionStreamResult(result_id, sampling_params)
+                result._done = False
+                output = result._outputs[0]
+                output.text = f"text-{result_id}"
+                output.token_ids = [result_id]
+                output.finish_reason = None
+                promise = _SingleFailingPromise(result, inputs["prompt_token_ids"])
+                promises.append(promise)
+                return promise
 
-    chunks = asyncio.run(asyncio.wait_for(run_request(), timeout=1.0))
+            server.generator.generate_async = generate_async
+
+            request = CompletionRequest(model="test-model", prompt="hi", stream=True)
+            response = await server.openai_completion(request, _ConnectedRawRequest())
+            assert isinstance(response, ClosingStreamingResponse)
+            chunks = [chunk async for chunk in response.body_iterator]
+            await asyncio.sleep(0)
+            return promises, chunks
+
+    promises, chunks = asyncio.run(asyncio.wait_for(run_request(), timeout=1.0))
+
+    assert len(promises) == 1
+    assert promises[0].aborted is True
 
     done_indices = [i for i, chunk in enumerate(chunks) if chunk == "data: [DONE]\n\n"]
     assert done_indices == [len(chunks) - 1]
@@ -677,3 +748,25 @@ def test_openai_completion_single_prompt_error_emits_single_done(
         assert len(payloads) == 2
     else:
         assert len(payloads) == 1
+
+
+def test_openai_completion_empty_stream_emits_single_done_without_metrics(tmp_path) -> None:
+    async def run_request():
+        with isolated_serve_env(tmp_path) as env:
+            server = env.build_openai_server(AggConfig(model_name="test-model"))
+            server.generator.script(ScriptedOutput(steps=()))
+            extract_metrics = AsyncMock()
+            server._extract_metrics = extract_metrics
+
+            request = CompletionRequest(model="test-model", prompt="hi", stream=True)
+            response = await server.openai_completion(request, _FakeRawRequest())
+            assert isinstance(response, ClosingStreamingResponse)
+            chunks = [chunk async for chunk in response.body_iterator]
+            await asyncio.sleep(0)
+            return chunks, extract_metrics
+
+    chunks, extract_metrics = asyncio.run(asyncio.wait_for(run_request(), timeout=1.0))
+
+    assert chunks == ["data: [DONE]\n\n"]
+    assert _stream_payloads_from_chunks(chunks) == []
+    extract_metrics.assert_not_awaited()

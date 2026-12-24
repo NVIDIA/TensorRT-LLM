@@ -3860,8 +3860,10 @@ class OpenAIServer:
             try:
                 async for output in generator:
                     result_queue.put_nowait((_item, output))
-            except Exception as exc:
+            except BaseException as exc:
                 result_queue.put_nowait((_error, exc))
+                if not isinstance(exc, Exception):
+                    raise
             finally:
                 result_queue.put_nowait((_done, None))
 
@@ -3981,9 +3983,20 @@ class OpenAIServer:
                 yield f"data: {error_data}\n\n"
                 yield "data: [DONE]\n\n"
             finally:
-                aclose = getattr(generator, "aclose", None)
-                if aclose is not None:
-                    await aclose()
+                try:
+                    aclose = getattr(generator, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
+                finally:
+                    for task in disconnect_tasks:
+                        task.cancel()
+                    for promise in promises:
+                        if not promise.finished:
+                            try:
+                                promise.abort()
+                            except Exception as exc:
+                                logger.warning(
+                                    "Failed to abort completion: %s", exc)
 
         promises: list[RequestOutput] = []
         disconnect_tasks: list[asyncio.Task[None]] = []
