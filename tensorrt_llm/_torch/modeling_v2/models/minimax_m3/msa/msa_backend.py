@@ -324,6 +324,10 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     # layer.
     _msa_prefill_proxy_plan: Optional[tuple] = None
     _msa_prefill_proxy_kv_indices: Optional[torch.Tensor] = None
+    # A segmented proxy plan's page table as positions in the flattened page order (None: the plan is unsplit).
+    # The plan is planned on the 0..n-1 positions over msa_kv_indices (built once).
+    _msa_prefill_proxy_positions: Optional[torch.Tensor] = None
+    _msa_page_positions: Optional[torch.Tensor] = None
     _msa_prefill_gqa_plan: Optional[tuple] = None
     _msa_prefill_dense_plan: Optional[tuple] = None
     # MSA_LAZY_DENSE_PLAN / MSA_LAZY_PROXY_PLAN: this step's deferred dense plan and proxy plans (None: built, or not
@@ -444,7 +448,11 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             return
         self._first_plan_read("TRTLLM_M31_DISABLE_MSA_LAZY_PROXY_PLAN")
         self._msa_prefill_proxy_plan_thunk = None
-        self._msa_prefill_proxy_plan, self._msa_prefill_proxy_kv_indices = thunk()
+        (
+            self._msa_prefill_proxy_plan,
+            self._msa_prefill_proxy_kv_indices,
+            self._msa_prefill_proxy_positions,
+        ) = thunk()
 
     @property
     def msa_prefill_proxy_plan(self) -> Optional[tuple]:
@@ -458,6 +466,15 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         self._ensure_proxy_plan()
         kv_indices = self._msa_prefill_proxy_kv_indices
         return self.msa_kv_indices if kv_indices is None else kv_indices
+
+    @property
+    def msa_prefill_proxy_positions(self) -> Optional[torch.Tensor]:
+        """A segmented msa_prefill_proxy_plan's page table as positions in the flattened page order, or None.
+
+        A step that scores a copy of its pages gathered in that order (NVFP4 index-K) reads the plan with these.
+        """
+        self._ensure_proxy_plan()
+        return self._msa_prefill_proxy_positions
 
     @property
     def msa_prefill_gqa_plan(self) -> Optional[tuple]:
@@ -1244,6 +1261,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         """
         self._msa_prefill_proxy_plan = None
         self._msa_prefill_proxy_kv_indices = None
+        self._msa_prefill_proxy_positions = None
         self._msa_prefill_proxy_plan_thunk = None
         self._msa_prefill_gqa_plan = None
         self._msa_prefill_dense_plan = None
@@ -1336,19 +1354,28 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         proxy_kwargs = self._msa_proxy_plan_kwargs
 
         def build_proxy_plans() -> tuple:
-            """(proxy plan, its page table or None for msa_kv_indices)."""
+            """(proxy plan, its page table or None for msa_kv_indices, that table's page positions or None)."""
+            # A segmented plan is planned over page positions, and the pool page table is gathered from them.
+            # So a step that scores a copy of its pages in the flattened order (NVFP4 index-K) reads the same plan.
+            positions = self._msa_page_positions
+            if positions is None or positions.shape != step_kv_indices.shape:
+                positions = torch.arange(
+                    int(step_kv_indices.shape[0]), dtype=torch.int32, device=step_kv_indices.device
+                )
+                self._msa_page_positions = positions
             segmented = proxy_rows is not None and segmented_proxy_plan(
                 fmha_sm100,
                 qo_lens_cpu[: proxy_rows[1]],
                 qo_offset_cpu[: proxy_rows[1]],
                 num_index_heads=num_index_heads,
                 page_size=page_size,
-                kv_indices=step_kv_indices,
+                kv_indices=positions,
             )
             if segmented:
-                plan, plan_kv_indices = segmented
+                plan, plan_positions = segmented
+                plan_kv_indices = step_kv_indices.index_select(0, plan_positions)
             else:
-                plan_kv_indices = None
+                plan_kv_indices = plan_positions = None
                 plan = plan_for(
                     proxy_rows,
                     num_qo_heads=num_index_heads,
@@ -1356,7 +1383,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
                     output_maxscore=True,
                     **proxy_kwargs(fmha_sm100, qo_lens_cpu, kv_lens_cpu, proxy_rows, page_size),
                 )
-            return plan, plan_kv_indices
+            return plan, plan_kv_indices, plan_positions
 
         if (
             _LAZY_PROXY_PLAN
@@ -1369,7 +1396,11 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             # (see _ensure_proxy_plan).
             self._msa_prefill_proxy_plan_thunk = build_proxy_plans
         else:
-            self._msa_prefill_proxy_plan, self._msa_prefill_proxy_kv_indices = build_proxy_plans()
+            (
+                self._msa_prefill_proxy_plan,
+                self._msa_prefill_proxy_kv_indices,
+                self._msa_prefill_proxy_positions,
+            ) = build_proxy_plans()
         attn_rows = self._msa_attn_plan_rows()
         # Sparse layers: kv_block_num=topk limits attention to top-k blocks.
         # NVFP4 sparse layers run the MSA CSR kernel, which takes no plan.
@@ -2040,6 +2071,10 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
                 return table
         if kv_indices is None:
             kv_indices = metadata.msa_prefill_proxy_kv_indices
+        elif metadata.msa_prefill_proxy_positions is not None:
+            # NVFP4: the gathered copy holds the pages in the flattened order, so a segmented plan reads it by position.
+            # The plan gives each segment its own copy of its row's pages.
+            kv_indices = metadata.msa_prefill_proxy_positions
         block_table = None
         seq_lens_cuda = None
         decode_query_len = None
