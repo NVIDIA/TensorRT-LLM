@@ -211,7 +211,9 @@ async def test_fleet_public_cluster_info_hides_topology_only_with_auth_key(tmp_p
     with isolated_serve_env(tmp_path) as env:
         server = env.build_disagg_server(DisaggConfig(fleet=True))
         server._coordinator.is_ready = AsyncMock(return_value=True)
-        server._coordinator.cluster_info = AsyncMock(return_value=full_info)
+        server._coordinator.cluster_info = AsyncMock(
+            return_value={**full_info, "static_generation_route": {"server_info": {"internal": 1}}}
+        )
 
         # Unauthenticated fleet keeps existing full response.
         server._config.internal_request_auth_key = None

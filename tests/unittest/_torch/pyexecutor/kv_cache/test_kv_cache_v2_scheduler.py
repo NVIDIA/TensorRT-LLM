@@ -137,7 +137,7 @@ def test_deferred_release_closes_generation_only_request_on_flush() -> None:
     cache.close.assert_called_once_with()
 
 
-def test_deferred_close_that_raises_still_forgets_its_request() -> None:
+def test_deferred_close_failure_drains_later_caches_and_allows_retry() -> None:
     manager, cache = _manager_for_release(7)
     manager.enable_deferred_close(True)
     manager.free_resources(_finished_request(7))
@@ -149,9 +149,14 @@ def test_deferred_close_that_raises_still_forgets_its_request() -> None:
     with pytest.raises(RuntimeError, match="close failed"):
         manager.flush_deferred_closes()
 
-    manager.impl.clear_stats_excluded.assert_called_once_with(7)
-    later.close.assert_not_called()
-    assert list(manager._deferred_closes) == [(8, later)]
+    manager.impl.clear_stats_excluded.assert_called_once_with(8)
+    later.close.assert_called_once_with()
+    assert list(manager._deferred_closes) == [(7, cache)]
+    cache.close.side_effect = None
+    manager.enable_deferred_close(False)
+    assert cache.close.call_count == 2
+    manager.impl.clear_stats_excluded.assert_called_with(7)
+    assert not manager._deferred_closes
 
 
 def test_an_id_reused_before_the_flush_keeps_its_own_early_free() -> None:
