@@ -8016,7 +8016,7 @@ class PyExecutor:
 
             # Check if draft_len=0 → immediately disable
             # self.max_total_draft_tokens==0 is only possible when draft_len_schedule is provided
-            # for example, draft_len_schedule = {1:4, 4:2, 8:0}, batch_size >= 8 will set self.max_draft_len = 0
+            # for example, draft_len_schedule = {1:4, 4:2, 8:0}, batch_size > 4 will set self.max_draft_len = 0
             if self.drafter.draft_len_schedule is not None and self.max_total_draft_tokens == 0:
                 self.use_spec_decode = False
             elif getattr(self, 'speculation_permanently_disabled', False):

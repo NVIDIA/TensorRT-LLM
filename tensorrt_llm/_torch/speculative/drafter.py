@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from bisect import bisect_right
+from bisect import bisect_left
 from typing import Dict, List, Optional, final
 
 from tensorrt_llm.logger import logger
@@ -111,32 +111,31 @@ class Drafter(ABC):
     def get_draft_len_for_batch_size(self, batch_size: int) -> int:
         """
         Get the appropriate draft length for the given batch size using binary search.
+
+        Each key of draft_len_schedule is the largest batch size that uses its
+        draft length, as in speculative.utils.get_draft_len_for_batch_size:
+        {4: 4, 8: 2, 32: 1} gives 4 for batch sizes 1-4, 2 for 5-8, 1 for 9-32
+        and 0 (speculation disabled) above 32.
+
         Args:
             batch_size: Current batch size (has been sorted by config validator)
         Returns:
             The draft length to use for this batch size
         """
 
-        # Binary search to find the largest threshold <= batch_size
+        # Binary search to find the smallest threshold >= batch_size
         # draft_len_schedule is already sorted by config validator
         thresholds = list(self.draft_len_schedule.keys())
 
-        # bisect_right finds where to insert batch_size to keep list sorted
-        # The element before insertion point is the largest threshold <= batch_size
-        idx = bisect_right(thresholds, batch_size)
+        # bisect_left finds where to insert batch_size to keep list sorted
+        # The element at the insertion point is the smallest threshold >= batch_size
+        idx = bisect_left(thresholds, batch_size)
 
-        if idx == 0:
-            # batch_size is smaller than smallest threshold (batch_size smaller than 1)
-            # This shouldn't happen in practice, but handle defensively
-            logger.warning(
-                f"get_draft_len_for_batch_size called with batch_size={batch_size} < 1. "
-                f"This is unexpected. Disabling speculation (returning draft_len=0)."
-            )
+        if idx == len(thresholds):
+            # batch_size is above the largest threshold: speculation disabled
             return 0
 
-        # Return draft_len for the largest threshold <= batch_size
-        threshold = thresholds[idx - 1]
-        return self.draft_len_schedule[threshold]
+        return self.draft_len_schedule[thresholds[idx]]
 
     def update_max_total_draft_tokens(self,
                                       new_max_total_draft_tokens: int) -> None:

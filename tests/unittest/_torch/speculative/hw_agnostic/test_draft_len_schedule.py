@@ -491,3 +491,22 @@ def test_static_draft_length_resolution_preserves_proposals():
     assert resolve_draft_len(None, batch, max_draft_len=3, static_draft_len=5) == 5
     assert request.py_draft_tokens == [7]
     assert not request.py_needs_onehot_draft_probs
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("schedule", [{4: 4, 8: 2, 32: 1}, {1: 4, 4: 2, 8: 0}, {4: 2}])
+def test_drafter_draft_len_matches_schedule_upper_bounds(schedule):
+    # Each key is the largest batch size that uses its draft length; past the
+    # largest key speculation is off. The two-model path (Drafter) must pick
+    # the same draft length as the one-model path.
+    from tensorrt_llm._torch.speculative.drafter import Drafter
+
+    drafter = SimpleNamespace(draft_len_schedule=schedule)
+    max_draft_len = schedule[min(schedule)]
+    for batch_size in range(1, 2 * max(schedule) + 1):
+        expected = get_draft_len_for_batch_size(schedule, batch_size, max_draft_len)
+        assert Drafter.get_draft_len_for_batch_size(drafter, batch_size) == expected
+
+    if schedule == {4: 4, 8: 2, 32: 1}:
+        got = [Drafter.get_draft_len_for_batch_size(drafter, bs) for bs in (1, 4, 5, 8, 9, 32, 33)]
+        assert got == [4, 4, 2, 2, 1, 1, 0]
