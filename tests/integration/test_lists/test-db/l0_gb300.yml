@@ -217,6 +217,27 @@ l0_gb300:
   # native DSpark (GSM8K + AL), MMMU, and multimodal panel with block reuse on one engine
   # (~12-15m on 4xGB300). dep4/tp4/llguidance run post-merge (l0_gb300_multi_gpus).
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tep::test_accuracy[tep4-quick]
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=trtllm_gen-mtp_nextn=0-ep4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=True-torch_compile=False]
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Flash::test_nvfp4_4gpus_static_eplb[moe_tactic=trtllm_gen] TIMEOUT (120)
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Flash::test_nvfp4_4gpus_static_eplb[moe_tactic=deepgemm.mega_moe] TIMEOUT (120)
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=2-tp2pp2-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=False]
+  # Helix zero-local-KV coverage needs two GPUs, Blackwell for most cases, and must run
+  # before merge.
+  - unittest/_torch/attention/multi_gpu/test_helix_zero_kv.py TIMEOUT (30)
+  # MiniMax-H3 Ulysses peer-write exchange on SM103: one 4-rank parity case against the
+  # all-to-all (the full matrix runs on DGX B200).
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_ulysses_peer_write_multi_gpu.py::test_peer_write_matches_the_all_to_all_exchange[4gpu]
+  # ------------- MoE: multi-GPU module tests ---------------
+  # The SM103-specific kernels of the pre-merge subset (_MULTI_GPU_PREMERGE_CASES in
+  # test_moe_module.py): CuteDSL NVFP4, TRTLLM W4A8_NVFP4_FP8 and MegaMoE CuteDSL. The other
+  # cases run on GB200 and DGX H100 before merge, and on DGX B300 post-merge.
+  - unittest/_torch/moe/test_moe_module.py::test_moe_multi_gpu_premerge
+  # ------------- MoE: EPLB (Expert Load Balancing) tests ---------------
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb[parallel=DEP-comm=NVLINK_ONE_SIDED-e8_k2_h512_i512-slots=16-dtype=torch.bfloat16-impl=trtllm.trtllm_gen.fused_moe.nvfp4-quant=NVFP4-routing=Renormalize]
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb -k "deepgemm.cuda.mega_moe."
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb -k "trtllm.cutedsl.mega_moe."
+  # Both MegaMoE backends under online EPLB: where each issues the statistic-allreduce wait.
+  - unittest/_torch/moe/features/test_megamoe_online_eplb.py::test_online_eplb_statistic_wait_order
 
 # K3 collectives, decode-path exchanges and the dep16 MegaMoE at EP4, four ranks in one
 # NVLink domain.

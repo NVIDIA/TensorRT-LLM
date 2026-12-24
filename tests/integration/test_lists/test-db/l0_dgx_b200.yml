@@ -85,74 +85,13 @@ l0_dgx_b200:
   tests:
   # Modeling V2 all-reduce off MNNVL (x86 B200): the Kimi K3 all-reduce module reaches the runtime module's own all-reduce.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/comm/test_modeling_v2_k3_allreduce_fallback_op_matrix.py
-  # Both late-KV cancellation profiles run on two B200s; their TP2 cases remain available by node ID.
-  - unittest/disaggregated/test_transfer_lifecycle_gpu.py -k "test_transfer_lifecycle_gpu and not [cancel_late_kv]"
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py -k "test_h3_partial_vae_groups or test_h3_tensor_parallel[VANILLA-4-1] or test_h3_tensor_parallel[FA4-4-1] or test_h3_tensor_parallel[VANILLA-2-2] or test_h3_tensor_parallel[FA4-2-2]"
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world4]
-  - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -m "gpu4"
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py -k "not (2gpu or TestHaloExchangeValidation or TestSpatialChannelsLastFormat)"
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_wino_vae.py -k "not 2gpu"
-  - unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "TestTPAttention or test_tp_ulysses_combined"
-  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and not [2] and not [8]"
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "not (TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay)"
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_head_chunked_exchange[4]
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_whole_group_dynamic_fp8
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups"
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -m "not gpu2 and not gpu8"
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "not (test_wan_vsa_gates_follow_ulysses_aligned_tp_q_shard or (TestWanT2VTP and not TestWanT2VTPUlyssesCombined) or TestWanI2VTP)"
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "not 8gpu"
-  # Synthetic weights cover Engram head/row shards and TP/EP shared-expert collectives.
-  - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
-  # Vocab-parallel token selection over TP2/TP4 vocab shards (default all-reduce),
-  # and the pair exchange next to large bf16 one-shot all-reduces.
-  - unittest/_torch/multi_gpu/test_vocab_parallel_selection.py
-  - unittest/_torch/multi_gpu/test_group_sharded_sampling.py
-  - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
-  - disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_120b_harmony[gpt_oss/gpt-oss-120b]
-  # Aggregated Helix TP2 x CP2 with FP8 KV and chunk-aware MLA profiling.
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_agg_helix_tp2cp2 TIMEOUT (60)
-  - unittest/_torch/modeling/test_modeling_deepseekv4.py
-  # GLM-5.3-Flash modeling_v2 targets (SM100 only): the split target with vanilla MTP and the
-  # MTP-fused target with MTP-Eagle.
-  - accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm100Default::test_gsm8k_mtp_vanilla
-  - accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm100DefaultMtpFused::test_gsm8k_mtp
   # GLM-5.3-Flash FP8 modeling_v2 target: the fused all-reduce + mHC boundary, one 4-rank matrix
   # (it skips with fewer than 4 GPUs, so the l0_b200 directory entry cannot run it), and the whole
   # model with MTP-3: GSM8K, its acceptance length and the metadata contract.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
   - accuracy/modeling_v2/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_accuracy.py::TestModelingV2Glm53FlashFp8Sm10xTp4::test_gsm8k_mtp3
-  # Exercise VisualGen worker-failure containment with live CUDA allocations
-  # spread across four local processes.
-  - unittest/_torch/visual_gen/test_executor_lifecycle_multi_gpu.py::test_sigkill_one_worker_contains_real_multi_gpu_group
-  # ------------- NVBug 6025177: trtllm-serve cross-request KV contamination (OpenAI) ---------------
-  - test_e2e.py::test_openai_kv_cache_contamination TIMEOUT (120)
-- condition:
-    ranges:
-      system_gpu_count:
-        gte: 4
-        lte: 4
-    wildcards:
-      gpu:
-      - '*b200*'
-      linux_distribution_name: ubuntu*
-      cpu: x86_64
-    terms:
-      stage: pre_merge
-      backend: pytorch
-      orchestrator: mpi
-  tests:
-  # ------------- MoE: multi-GPU module tests ---------------
-  # Pre-merge EPLB tests run on DGX B300 because DGX B200 lacks host-accessible device memory.
-  - unittest/_torch/moe/test_moe_module.py::test_moe_multi_gpu_premerge
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NVLINK_ONE_SIDED-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_fp8-quant=W4A8_MXFP4_FP8-routing=Renormalize]
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NVLINK_TWO_SIDED-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_fp8-quant=W4A8_MXFP4_FP8-routing=Renormalize]
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=ALLGATHER-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.trtllm_gen.fused_moe.w4a8_mxfp4_fp8-quant=W4A8_MXFP4_FP8-routing=Renormalize]
-  # GPT-OSS MXFP4/FP8 reference checks for DEP/DeepEP and TTP (aligned and padded shards).
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_MXFP4_FP8 and 1.702 and bfloat16 and Renormalize and ((DEP and DEEPEP and not DEEPEPLOWLATENCY and e60_k4_h2048_i1408) or (TTP and NVLINK_ONE_SIDED and (e8_k1_h512_i512 or e60_k4_h2048_i1408)))"
-  # MegaMoE CuteDSL on four ranks drops padding rows under every combine format.
-  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py::test_megamoe_cutedsl_drops_padding_rows
 - condition:
     ranges:
       system_gpu_count:
