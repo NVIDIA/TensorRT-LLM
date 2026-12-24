@@ -163,6 +163,7 @@ if TYPE_CHECKING:
     from .kernels.routed_experts import DecodeExpertPlan
     from .kernels.small_projection import SharedProjectionPlan
     from .ops.moe.context_experts import ContextExperts
+    from .ops.residual.ergo_gated_residual import VerifyResidualPlan
     from .paged_attention import PagedGlobalAttention as AggregateGlobalAttention
 
 
@@ -695,6 +696,7 @@ class LayerTarget:
     _bind_context_batch = False
     _group_context_qk = False
     _use_prefill_experts = False
+    _verify_residual: VerifyResidualPlan | None = None
     _use_row_join = False
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
@@ -1051,6 +1053,16 @@ class LayerTarget:
         attn_opts = join_options
         if captured and pdl and self._collective is not None and num_tokens in self._pdl_join_rows:
             attn_opts = {"enable_pdl": True}
+        uniform_verify = (
+            captured
+            and num_tokens in self._verify_rows
+            and not attn_metadata.num_contexts
+            and not attn_metadata.is_spec_dec_tree
+            and num_tokens == attn_metadata.num_seqs * QUERY_ROWS
+        )
+        expert_opts = attn_opts
+        if uniform_verify and expert_join_sms and pdl and self._verify_residual is not None:
+            expert_opts = {"enable_pdl": True, "verify_plan": self._verify_residual}
         projections = self._projections if captured and num_tokens == QUERY_ROWS else None
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)
         projected = self._projected_attention(attn_metadata, x, pos)
@@ -1061,13 +1073,7 @@ class LayerTarget:
             and (d.heads_q, d.heads_kv, head_dim, d.dtype) == (64, 8, 128, torch.bfloat16)
             and core.theta == 1_000_000.0
             and (
-                (
-                    captured
-                    and not attn_metadata.num_contexts
-                    and not attn_metadata.is_spec_dec_tree
-                    and num_tokens in self._verify_rows
-                    and num_tokens == attn_metadata.num_seqs * QUERY_ROWS
-                )
+                uniform_verify
                 or (
                     self._group_context_qk
                     and not captured
@@ -1079,17 +1085,13 @@ class LayerTarget:
         fuse_local_rope = self._fuse_local_rope or group_qk_rows
         # The joint projection keeps the full-grid exchange off concurrent auxiliary streams.
         whole_rows = (
-            captured
+            uniform_verify
             and pdl
             and self._row_join is not None
             and self._balance_plan is not None
             and num_tokens in self._balance_rows
             and self._shared_projection is not None
             and num_tokens in self._shared_projection.rows
-            and num_tokens in self._verify_rows
-            and not attn_metadata.num_contexts
-            and not attn_metadata.is_spec_dec_tree
-            and num_tokens == attn_metadata.num_seqs * QUERY_ROWS
         )
         for i, L in enumerate(self._layers):
             collective = self._row_join if whole_rows and L.router is not None else short_join
@@ -1157,7 +1159,7 @@ class LayerTarget:
                         eps,
                         expert_join_sms,
                         expert_output=expert_output,
-                        **attn_opts,
+                        **expert_opts,
                     )
                     expert_input = (data, scales)
                 else:
