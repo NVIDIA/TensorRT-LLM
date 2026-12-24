@@ -463,11 +463,11 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
+                        cpu: '1'
                         memory: 5Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
@@ -482,11 +482,11 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     resources:
                       requests:
                         cpu: '2'
-                        memory: 20Gi
+                        memory: 8Gi
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '2'
-                        memory: 20Gi
+                        memory: 8Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -529,12 +529,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                 qosClass: Guaranteed
                 volumes:
@@ -1958,10 +1958,15 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/parameter.py",
         "tensorrt_llm/serve/__init__.py",
         "tensorrt_llm/serve/_base/",
+        // The disaggregated /v1/messages runs through the Anthropic serving class.
+        "tensorrt_llm/serve/api/anthropic/api_router.py",
+        "tensorrt_llm/serve/api/anthropic/serving.py",
         "tensorrt_llm/serve/api/ops/",
         "tensorrt_llm/serve/cluster_storage.py",
         "tensorrt_llm/serve/disagg_auto_scaling.py",
         "tensorrt_llm/serve/envs.py",
+        // The error renderers both apps install; the disaggregated frontend runs them.
+        "tensorrt_llm/serve/exception_handling/",
         "tensorrt_llm/serve/extensions/",
         "tensorrt_llm/serve/metadata_server.py",
         "tensorrt_llm/serve/middleware/",

@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -2093,6 +2093,7 @@ class Indexer(nn.Module):
         q_scale: Optional[torch.Tensor] = None,
         is_generation: Optional[bool] = None,
         decode_topk_start_event: Optional[torch.cuda.Event] = None,
+        gvr_remap: Optional[dict] = None,
     ) -> torch.Tensor:
         """Run the indexer TopK kernel for one phase or the full batch.
 
@@ -2558,14 +2559,31 @@ class Indexer(nn.Module):
             scan_lengths = metadata.gen_indexer_kv_lens_cuda_runtime
             assert scan_lengths is not None
 
-            gvr_ext_kwargs = (
-                {
+            gvr_ext_kwargs: Optional[dict[str, Any]] = None
+            if gvr_prior_indices is not None:
+                gvr_ext_kwargs = {
                     "gvr_prior_indices": gvr_prior_indices[:num_generations],
                     "gvr_row_order": metadata.kv_lens_row_reorder,
                 }
-                if gvr_prior_indices is not None
-                else None
-            )
+            else:
+                ext: dict[str, Any] = {}
+                if (
+                    gvr_remap is not None
+                    and is_generation is True
+                    and not metadata.is_ragged_verify
+                    and not (self.mtp_index_share and metadata.in_mtp_draft_loop)
+                ):
+                    ext["gvr_remap"] = gvr_remap
+                gvr_workspace = getattr(metadata, "gvr_workspace", None)
+                if (
+                    gvr_workspace is not None
+                    and self._use_self_sampling_topk
+                    and not metadata.is_ragged_verify
+                ):
+                    ext["gvr_workspace"] = gvr_workspace
+                    ext["gvr_adaptive_split"] = True
+                if ext:
+                    gvr_ext_kwargs = ext
             assert metadata.radix_aux_indices is not None
             assert metadata.radix_aux_logits is not None
             if decode_topk_start_event is not None:
@@ -2834,12 +2852,15 @@ class Indexer(nn.Module):
         hidden_states: torch.Tensor,
         indexer_intermediates: List[torch.Tensor],
         is_generation: Optional[bool] = None,
+        gvr_remap: Optional[dict] = None,
     ) -> torch.Tensor:
         """Run sparse prediction from graph-captured indexer projections.
 
         Projected inputs cover the full batch. Phase-specific prediction slices
         Q-side inputs here while retaining the full-batch K inputs needed by
-        context prediction.
+        context prediction. For eligible decode rows, ``gvr_remap`` supplies
+        the request IDs and page table for KV-pool conversion. Its ``done``
+        flag tells the backend whether it still needs to convert local indices.
         """
         if is_generation is None:
             phase_start = 0
@@ -2856,6 +2877,7 @@ class Indexer(nn.Module):
         weights_phase = weights[phase_start:phase_end]
         q_scale_phase = q_scale[phase_start:phase_end] if q_scale is not None else None
 
+        remap_kwargs = {"gvr_remap": gvr_remap} if gvr_remap is not None else {}
         return self.sparse_attn_indexer(
             metadata,
             hidden_states,
@@ -2865,6 +2887,7 @@ class Indexer(nn.Module):
             weights_phase,
             q_scale=q_scale_phase,
             is_generation=is_generation,
+            **remap_kwargs,
         )
 
     @torch.inference_mode()

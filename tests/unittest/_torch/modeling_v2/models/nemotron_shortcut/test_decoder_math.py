@@ -1109,7 +1109,7 @@ def test_pp_non_last_forward_returns_empty_dict_and_validates_spec(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Non-last PP stage skips dummy LMHead logits allocation and validates spec_metadata symmetrically."""
-    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayers
+    from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayers
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
 
     super_calls = 0

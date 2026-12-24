@@ -64,8 +64,8 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing as r1_routing
 from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
-from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer
-from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import MOE_LOAD_BALANCER_MODES
+from tensorrt_llm._torch.moe.core import moe_load_balancer
+from tensorrt_llm._torch.moe.core.moe_load_balancer import MOE_LOAD_BALANCER_MODES
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     DeepSeekSparseAttentionConfig,
@@ -540,6 +540,29 @@ def test_adaptive_eplb_is_a_mode_of_its_own(monkeypatch):
     assert moe_load_balancer.moe_load_balancer_mode(config, config.mapping) == "adaptive"
     with pytest.raises(ValueError, match="_TargetWithStaticEplb does not support adaptive EPLB"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_eplb_factory_recognizes_the_same_architecture_as_the_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import (
+        PerLayerDynamicMoeLoadBalancer,
+    )
+    from tensorrt_llm._torch.pyexecutor.model_loader import maybe_create_moe_load_balancer
+
+    _balance_the_claimed_arch(monkeypatch)
+    config = _balanced(
+        _claimed_by(monkeypatch, _TargetWithStaticEplb, **_DEP4), "per_layer_dynamic"
+    )
+    assert _router_index.moe_eplb_mode(config) == "per_layer_dynamic"
+    # The V2 target declines this mode, and the factory creates a per-layer dynamic balancer.
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with maybe_create_moe_load_balancer(config, config.mapping) as balancer:
+        assert balancer is not None
+        try:
+            assert isinstance(balancer, PerLayerDynamicMoeLoadBalancer)
+        finally:
+            balancer.shutdown()
 
 
 @pytest.mark.parametrize(

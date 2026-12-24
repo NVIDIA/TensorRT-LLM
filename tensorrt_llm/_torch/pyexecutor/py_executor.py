@@ -98,6 +98,7 @@ from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
+from ..host_completion import host_completion_event, synchronize_stream
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import triggers as monitor_triggers
@@ -183,10 +184,10 @@ from .request_utils import (RequestBroadcaster,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests,
                             queued_prompt_length)
-from .resource_manager import (BaseResourceManager, KVCacheManager,
-                               NoFreeSlotsError, ResourceManager,
-                               ResourceManagerType, is_context_only_kv_cache,
-                               request_context)
+from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
+                               KVCacheManager, NoFreeSlotsError,
+                               ResourceManager, ResourceManagerType,
+                               is_context_only_kv_cache, request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
@@ -1069,6 +1070,7 @@ class PyExecutor:
     # True while the overlap loop runs with the execution stream current
     # (_overlap_loop_stream_scope).
     _loop_on_execution_stream = False
+    _on_context_chunk_end: Optional[Callable[[List[LlmRequest]], None]] = None
     # Whether the model opted into running the overlap loop on the execution
     # stream (RuntimeHooks.loop_on_execution_stream); read once at construction.
     _execution_stream_loop_armed = False
@@ -1647,6 +1649,10 @@ class PyExecutor:
             ResourceManagerType.KV_CACHE_MANAGER)
         self.draft_kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
+        compression = self.resource_manager.resource_managers.get(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        self._on_context_chunk_end = getattr(compression,
+                                             "on_context_chunk_end", None)
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
         # A request its transferred first token ends never decodes, so its
@@ -3864,6 +3870,7 @@ class PyExecutor:
                 preserve_kv_cache_managers=preserve_kv_cache_managers):
             raise RuntimeError(
                 "Cannot release resources after an executor hang")
+        self._on_context_chunk_end = None
         self.resource_manager = None
         self.scheduler = None
         self.kv_cache_manager = None
@@ -3981,6 +3988,14 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+            # Sizing finished, but serving did not acquire the borrowed observer.
+            args = getattr(self, "llm_args", None)
+            observer = getattr(args, "extra_resource_managers", {}).get(
+                ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+            if isinstance(observer, KVCacheCompressionManager):
+                from ..kv_cache_compression.runtime import \
+                    release_compression_manager
+                release_compression_manager(observer)
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
@@ -4189,6 +4204,14 @@ class PyExecutor:
         if self.kv_cache_transceiver is not None:
             self.kv_cache_transceiver.prepare_shutdown()
         if self.resource_manager is not None:
+            key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+            compression = self.resource_manager.resource_managers.get(key)
+            if compression is not None:
+                from ..kv_cache_compression.runtime import \
+                    release_compression_manager
+                profile = None if release_model_owned_graphs else self.llm_args
+                release_compression_manager(compression, profiling_args=profile)
+                del self.resource_manager.resource_managers[key]
             if preserve_kv_cache_managers:
                 preserved_types = (
                     ResourceManagerType.KV_CACHE_MANAGER,
@@ -10035,10 +10058,10 @@ class PyExecutor:
             ranks pulled in        8.1 ms  = 0.3 drain + 7.3 sync/agree +  0.5 rebalance
 
         So an uninvolved rank pays ~8 ms, not the 0.04 ms its no-op ``adjust()``
-        suggests, and the dominant term is the pre-existing
-        ``torch.cuda.current_stream().synchronize()`` below rather than anything
-        this agreement adds -- a check that decides *not* to rebalance, which
-        skips that sync, costs 0.1-1.5 ms.
+        suggests, and the dominant term is the pre-existing wait for the
+        current stream below (``synchronize_stream``) rather than anything this
+        agreement adds -- a check that decides *not* to rebalance, which skips
+        that wait, costs 0.1-1.5 ms.
 
         Note the cooldown couples too: ``adjust()`` stamps
         ``_last_adjustment_time`` unconditionally, so a rank dragged into a peer's
@@ -10149,7 +10172,7 @@ class PyExecutor:
         if not self._agreed_need_adjustment():
             return
 
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         self._consume_previous_batch_for_rebalance()
         self._rebalance_kv_pools_now()
 
@@ -10267,11 +10290,11 @@ class PyExecutor:
             self._pp_rebalance_drain_iters = None
             return
 
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         if self.pp_multi_stream_sample:
             # Sampling for the last microbatch runs on its own stream; its
             # writes must land before pages move underneath them.
-            self.sample_stream.synchronize()
+            synchronize_stream(self.sample_stream, "result")
         self._rebalance_kv_pools_now()
         self._pp_rebalance_drain_iters = None
 
@@ -11056,7 +11079,7 @@ class PyExecutor:
         with self.perf_manager.record_perf_events(gpu_forward_start,
                                                   gpu_forward_end):
             self._forward_step(scheduled_batch, microbatch_id=microbatch_id)
-        sampler_event = torch.cuda.Event()
+        sampler_event = host_completion_event("result")
         sampler_event.record()
         self._update_request_states(scheduled_batch)
         sampling_requests = scheduled_batch.context_requests_last_chunk + scheduled_batch.generation_requests
@@ -13974,7 +13997,7 @@ class PyExecutor:
                     resource_manager=self.resource_manager,
                 ))
 
-        ready_event = torch.cuda.Event()
+        ready_event = host_completion_event("result")
         ready_event.record(self.encoder_stream)
         return EncoderStepResult(
             hidden_states=encoder_hidden_states,
@@ -15285,7 +15308,6 @@ class PyExecutor:
                             for req in scheduled_requests.all_requests())):
                 self._scheduler_progress_since_vote = True
 
-            return outputs
         except SegmentReplayError:
             # The rank-crash watchdog releases peers waiting for this rank's generation.
             raise
@@ -15309,6 +15331,21 @@ class PyExecutor:
                 self._kv_connector_fail(error_msg)
             self._handle_errors(error_msg)
             return None
+
+        # Observe completed chunks before overlap advances their positions.
+        if (self._on_context_chunk_end is not None and num_ctx_tokens
+                and not self.is_warmup):
+            # Intermediate pipeline stages can complete without local logits.
+            if outputs is None and (microbatch_id is None
+                                    or self.dist.is_last_pp_rank):
+                return None
+            chunks = [
+                req for req in scheduled_requests.context_requests
+                if not req.is_dummy and req.context_chunk_size > 0
+            ]
+            if chunks:
+                self._on_context_chunk_end(chunks)
+        return outputs
 
     def _update_generation_requests_that_will_complete_next_iteration(
             self, generation_requests: list[LlmRequest]):

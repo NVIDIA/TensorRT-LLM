@@ -416,8 +416,11 @@ def test_an_async_load_comes_back_byte_identical(mooncake_pool, stage_through_ho
         save_page(worker, request_id=1, page_index=page_index)
         buffer.zero_()
         # The zeroing has to retire before the load thread writes the page,
-        # which is what the KV cache manager's allocation fence promises.
-        worker.bind_allocation_fence(lambda _request_ids: torch.cuda.synchronize())
+        # which is what the KV cache manager's allocation fence promises. A load
+        # thread passes the fence the kind of its wait (wait_kind="background").
+        worker.bind_allocation_fence(
+            lambda _request_ids, *, wait_kind="result": torch.cuda.synchronize()
+        )
         worker.bind_connector_meta(
             MooncakeStoreMetadata(
                 async_loads=_page_transfers(2, page_index, tuple(range(NUM_GROUPS)))

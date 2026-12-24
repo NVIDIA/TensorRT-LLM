@@ -63,6 +63,8 @@ import triton.language as tl
 
 from tensorrt_llm._utils import prefer_pinned
 
+from ..host_completion import host_completion_event
+
 
 # One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
 # new kernel when a step's pack first holds a new number of copies, after the warm-up.
@@ -163,10 +165,6 @@ class StepInputPack:
     ALIGN = 16
     # The pinned window a graph's prologue copies (in_graph): the header, the descriptors and up to ~10 KB of data.
     GRAPH_WINDOW = 1 << 14
-    # A model's own pack (RuntimeHooks.step_input_pack_factory) may set this on its class; the stock pack keeps it
-    # off. The engine then issues the pack right after the step's input preparation, before it records the
-    # input-copy event, instead of at the graph replay, and the uploads routed through ``copy_metadata_`` join it.
-    issue_after_prepare = False
 
     def __init__(
         self,
@@ -225,7 +223,7 @@ class StepInputPack:
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
-            self.ghost_free = torch.cuda.Event(external=True)
+            self.ghost_free = host_completion_event("fence", external=True)
         self.host = [
             host_empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
@@ -415,7 +413,7 @@ class StepInputPack:
             torch.ops.trtllm.step_inputs_scatter(self.dev)
         event = self.events[self.parity]
         if event is None:
-            event = self.events[self.parity] = torch.cuda.Event()
+            event = self.events[self.parity] = host_completion_event("fence")
         event.record()
         self.parity = (self.parity + 1) % self.RING
         self._release_after_submission(self.staged)
@@ -497,14 +495,7 @@ def copy_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
 
 
 def copy_metadata_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
-    """Copy metadata, allowing an open early pack to defer the copy to the end of input preparation.
-
-    The same staging contract as ``copy_`` applies. Callers must allow the destination to be updated as
-    late as the end of preparation. With a replay pack or no open pack, this is a direct nonblocking copy.
-    """
-    pack = _active.get()
-    if pack is not None and pack.open and pack.issue_after_prepare:
-        return copy_(dst, src)
+    """Copy step metadata directly from host to device."""
     return dst.copy_(src, non_blocking=True)
 
 
