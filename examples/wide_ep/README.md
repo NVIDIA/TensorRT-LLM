@@ -71,7 +71,7 @@ Configuration for MoE load balancing, users can directly set `num_slots` and `la
 
 EPLB is only set up when all of the following hold. Otherwise a `standard` `load_balancer` section is silently ignored, while `mode: per_layer_dynamic` raises an error:
 
-* The model architecture is listed in `moe_model_arch_list` in [`moe_load_balancer.py`](../../tensorrt_llm/_torch/moe/fused_moe/moe_load_balancer.py) — DeepSeek-V3/V3.2/V4, GLM MoE DSA, GPT-OSS, Kimi K2.5, Mixtral, Llama 4, Nemotron-H, Qwen2/Qwen3/Qwen3.5 MoE, and the Qwen3-VL / Qwen3.5 MoE conditional-generation wrappers.
+* The model architecture is listed in `moe_model_arch_list` in [`moe_load_balancer.py`](../../tensorrt_llm/_torch/moe/core/moe_load_balancer.py) — DeepSeek-V3/V3.2/V4, GLM MoE DSA, GPT-OSS, Kimi K2.5, Mixtral, Llama 4, Nemotron-H, Qwen2/Qwen3/Qwen3.5 MoE, and the Qwen3-VL / Qwen3.5 MoE conditional-generation wrappers.
 * Expert parallelism is enabled (`moe_expert_parallel_size` greater than 1).
 * The MoE smart router is not in use (`moe_cluster_size` equal to 1).
 
@@ -79,10 +79,11 @@ Attention DP (`enable_attention_dp: true`) is not part of this gate, so EPLB is 
 
 #### `mode`
 
-Load-balancing mode, `standard` or `per_layer_dynamic`. Configs without `mode` are treated as `standard`.
+Load-balancing mode, `standard`, `per_layer_dynamic` or `adaptive`. Configs without `mode` are treated as `standard`.
 
 * `standard`: offline or online EPLB, selected by [`layer_updates_per_iter`](#layer_updates_per_iter).
 * `per_layer_dynamic`: per-layer dynamic EPLB, which re-plans the expert replicas of every MoE layer on every forward pass from that pass's routing. It requires the `MEGAMOE_CUTEDSL` backend (`AUTO` resolves to it) and accepts only `num_slots`, `auxiliary_sms`, `helper_slot_mode` and `planner` besides `mode`. See [Per-Layer Dynamic EP Load Balancer](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#per-layer-dynamic-ep-load-balancer) for an example and its constraints.
+* `adaptive`: adaptive EPLB, which replicates hot experts into spare slots while decoding, when a calibrated time model predicts that the copy pays off. It requires the `MEGAMOE_CUTEDSL` backend (`AUTO` resolves to it) and accepts only `num_slots`, `balance`, `rows_per_expert`, `time_model` and `calibration_cache_dir` besides `mode`. See [Adaptive EP Load Balancer](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#adaptive-ep-load-balancer) for an example and its constraints.
 
 #### `num_slots`
 

@@ -14,6 +14,9 @@ import PIL.Image
 import pytest
 import torch
 from diffusers.models.autoencoders.autoencoder_kl_flux2 import AutoencoderKLFlux2
+from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
 from flux3_test_utils import (
     LATENT_CHANNELS,
     TEXT_DIM,
@@ -73,6 +76,7 @@ from tensorrt_llm.visual_gen.args import (
     SkipSoftmaxAttentionConfig,
     SolAttentionConfig,
     TorchCompileConfig,
+    VCQuantAttentionConfig,
     VideoSparseAttentionConfig,
     VisualGenArgs,
 )
@@ -89,7 +93,7 @@ requires_sm100 = pytest.mark.skipif(
 )
 # The documented FLUX 3 SOL and VC-Attention recipes.
 SOL_SETTINGS = dict(tau=1.0, disabled_until_timestep=0.96)
-VC_SETTINGS = dict(qk_dtype="fp8", v_dtype="fp8", vc_attention=True, vc_repair_budget=0.005)
+VC_SETTINGS = dict(qk_dtype="fp8", v_dtype="fp8", repair_budget=0.005)
 
 
 # =============================================================================
@@ -341,7 +345,7 @@ def test_reference_slot_accepts_at_most_ten_images():
                 attention=SimpleNamespace(
                     backend="TRTLLM",
                     sparse_attention_config=None,
-                    quant_attention_config=SimpleNamespace(vc_attention=True, vc_repair_budget=0.0),
+                    quant_attention_config=VCQuantAttentionConfig(),
                 ),
                 torch_compile=SimpleNamespace(enable=False),
                 visual_gen_mapping=VisualGenMapping(world_size=2, rank=0, ulysses_size=2),
@@ -393,11 +397,29 @@ def test_runtime_lora_is_accepted_without_tensor_parallelism(mapping):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("ulysses_size", [2, 4, 8])
-def test_sequence_parallel_sizes_that_divide_heads_and_text_windows_load(ulysses_size):
+@pytest.mark.parametrize(
+    "ulysses_size, quant",
+    [
+        pytest.param(2, None, id="2"),
+        pytest.param(4, None, id="4"),
+        pytest.param(8, None, id="8"),
+        pytest.param(2, QuantAttentionConfig(qk_dtype="fp8"), id="fp8"),
+        pytest.param(2, VCQuantAttentionConfig(repair_budget=0.005), id="vc_repair"),
+    ],
+)
+def test_sequence_parallel_sizes_that_divide_heads_and_text_windows_load(ulysses_size, quant):
     mapping = VisualGenMapping(world_size=ulysses_size, rank=0, ulysses_size=ulysses_size)
     for cls in (Flux3Pipeline, Flux3DistilledPipeline):
-        cls._check_pipeline_config(config_stub(cls.flow_map, visual_gen_mapping=mapping))
+        cls._check_pipeline_config(
+            config_stub(
+                cls.flow_map,
+                visual_gen_mapping=mapping,
+                attention=SimpleNamespace(
+                    backend="TRTLLM", sparse_attention_config=None, quant_attention_config=quant
+                ),
+                torch_compile=SimpleNamespace(enable=False),
+            )
+        )
 
 
 class RecordingCacheAccelerator:
@@ -423,6 +445,7 @@ def test_each_request_refreshes_the_cache_before_its_first_step(cls):
     pipeline.cache_accelerator = RecordingCacheAccelerator(pipeline.transformer.calls)
     for _ in range(2):
         pipeline.forward("a cat", height=64, width=64, num_inference_steps=3, seed=0)
+    assert isinstance(pipeline.cache_accelerator, RecordingCacheAccelerator)
     assert pipeline.cache_accelerator.refreshes == [(3, 0), (3, 3)]
 
 
@@ -491,7 +514,10 @@ def test_quantized_attention_passes_the_check_unless_trtllm_is_compiled_and_grap
     cls = Flux3DistilledPipeline if flow_map else Flux3Pipeline
 
     def load(
-        backend: str, quant: QuantAttentionConfig, compile: bool, graphs: bool
+        backend: str,
+        quant: QuantAttentionConfig | VCQuantAttentionConfig,
+        compile: bool,
+        graphs: bool,
     ) -> DiffusionPipelineConfig:
         # The attention config validates the recipe against the GPU, so patch it to SM100.
         with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=100):
@@ -503,7 +529,7 @@ def test_quantized_attention_passes_the_check_unless_trtllm_is_compiled_and_grap
             )
 
     fp8 = dict(qk_dtype="fp8", v_dtype="fp8")
-    for quant in (QuantAttentionConfig(**VC_SETTINGS), QuantAttentionConfig(**fp8)):
+    for quant in (VCQuantAttentionConfig(**VC_SETTINGS), QuantAttentionConfig(**fp8)):
         cls._check_pipeline_config(load("TRTLLM", quant, compile=True, graphs=False))
         cls._check_pipeline_config(load("TRTLLM", quant, compile=False, graphs=True))
         with pytest.raises(
@@ -736,7 +762,8 @@ def test_reference_decoding_rejects_16_bit_grayscale():
 )
 def test_scheduler_matches_diffusers_flux3_recipe(num_steps, second_sigma, last_sigma):
     scheduler = flux3_scheduler()
-    assert scheduler.config.shift == SCHEDULER_SHIFT == 6.93
+    assert isinstance(scheduler, FlowMatchEulerDiscreteScheduler)
+    assert scheduler.config["shift"] == SCHEDULER_SHIFT == 6.93
     timesteps = set_flux3_timesteps(scheduler, num_steps, torch.device("cpu"))
     linear = np.linspace(1.0, 1.0 / num_steps, num_steps).astype(np.float32)
     shifted = SCHEDULER_SHIFT * linear / (1 + (SCHEDULER_SHIFT - 1) * linear)
@@ -1441,7 +1468,7 @@ def test_sol_pipeline_keeps_the_dense_prefix_and_graphs_match_eager(
 def test_vc_attention_follows_the_denoise_schedule(tmp_path, monkeypatch, flow_map):
     """Every attention call of every step prepares VC operands at that step."""
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
-    quant = QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8", vc_attention=True)
+    quant = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     write_gpu_checkpoint(tmp_path, flow_map, **HEAD_DIM_128)
     pipeline = load_gpu_pipeline(
         tmp_path,

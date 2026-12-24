@@ -35,6 +35,9 @@ from tensorrt_llm._torch.configs import (
     Inkling2Config,
     Inkling2TextConfig,
     Inkling2VisionConfig,
+    KimiK31TextConfig,
+    KimiLinearConfig,
+    MistralLarge4Config,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -164,6 +167,94 @@ _INKLING2_MIN_CONFIG = {
     "mtp_config": {"num_hidden_layers": 5, "block_size": 8, "markov_head_type": "rnn_hidden"},
     "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"},
 }
+
+
+@pytest.mark.parametrize("config_type", [dict, KimiLinearConfig])
+def test_kimi_k31_dsa_indexer_config(config_type: type[dict] | type[KimiLinearConfig]) -> None:
+    dsa = {
+        "dsa_layers": [2],
+        "index_k_norm_type": "layernorm",
+        "index_num_heads": 8,
+        "index_head_dim": 64,
+        "index_topk": 128,
+        "index_rope_dim": 32,
+    }
+    text_config = config_type(dsa_config=dsa, rms_norm_eps=1e-5)
+    config = AutoConfig.for_model("kimi_k31", text_config=text_config)
+    indexer = config.text_config
+    assert isinstance(indexer, KimiK31TextConfig)
+    assert indexer.model_type == "kimi_linear"
+    assert not indexer.is_dsa_layer(0)
+    assert indexer.is_dsa_layer(1)
+    assert indexer.index_n_heads == 8
+    assert indexer.index_head_dim == 64
+    assert indexer.index_topk == 128
+    assert indexer.index_rope_dim == 32
+    assert indexer.index_k_norm_eps == 1e-5
+
+
+def test_kimi_k31_mla_layers_build_their_own_indexers() -> None:
+    from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig
+
+    # The first MLA layer has no earlier indexer from which to reuse top-k results.
+    dsa = {
+        "dsa_layers": [4, 8],
+        "index_k_norm_type": "layernorm",
+        "index_topk_freq": 4,
+        "index_skip_topk_offset": 2,
+    }
+    text = KimiK31TextConfig(num_hidden_layers=8, dsa_config=dsa)
+    sparse = DeepSeekSparseAttentionConfig(index_n_heads=32, index_head_dim=128, index_topk=2048)
+    for layer in dsa["dsa_layers"]:
+        params = sparse.to_sparse_params(pretrained_config=text, layer_idx=layer - 1)
+        assert params.is_full_indexer_layer
+
+
+@pytest.mark.parametrize("config_type", [dict, KimiLinearConfig])
+def test_kimi_k31_without_dsa(config_type: type[dict] | type[KimiLinearConfig]) -> None:
+    config = AutoConfig.for_model("kimi_k31", text_config=config_type())
+    text = config.text_config
+    assert isinstance(text, KimiK31TextConfig)
+    assert not text.is_dsa_layer(0)
+    assert text.index_n_heads is None
+    assert text.index_head_dim is None
+    assert text.index_topk is None
+    assert text.index_rope_dim is None
+    assert text.index_k_norm_eps is None
+
+
+def test_kimi_k31_rejects_null_dsa_layers() -> None:
+    with pytest.raises(ValueError, match=r"dsa_config\.dsa_layers"):
+        KimiK31TextConfig(dsa_config={"dsa_layers": None})
+
+
+def test_kimi_k31_index_override_names_checkpoint_field() -> None:
+    text = AutoConfig.for_model("kimi_k31", text_config={}).text_config
+    with pytest.raises(ValueError, match=r"dsa_config\.index_topk"):
+        text.update({"index_topk": 128})
+
+
+@pytest.mark.parametrize("norm", [{}, {"index_k_norm_type": "rmsnorm"}], ids=["omitted", "rmsnorm"])
+def test_kimi_k31_rejects_unsupported_index_key_norm(norm: dict[str, str]) -> None:
+    with pytest.raises(NotImplementedError, match="index_k_norm_type='rmsnorm'"):
+        AutoConfig.for_model("kimi_k31", text_config={"dsa_config": {"dsa_layers": [1], **norm}})
+
+
+@pytest.mark.parametrize(
+    "arch", [{}, {"architectures": ["KimiLinearForCausalLM"]}], ids=["omitted", "text_architecture"]
+)
+def test_kimi_k31_normalizes_checkpoint_architecture_for_processor(
+    tmp_path: Path, arch: dict[str, list[str]]
+) -> None:
+    from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_input_processor
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import K31InputProcessor
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "kimi_k31", "text_config": {}, **arch})
+    )
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert config.architectures == ["KimiK31ForConditionalGeneration"]
+    assert modeling_v2_input_processor(config) is K31InputProcessor
 
 
 def _verify_autoconfig_from_pretrained(cfg, model_type: str, config_cls) -> None:
@@ -787,3 +878,9 @@ assert worker.decode([3, 4, 5]) == "latest user turn"
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_mistral_large4_index_sharing_rejects_unknown_role():
+    cfg = MistralLarge4Config(index_sharing=["full", "partial"])
+    with pytest.raises(ValueError, match="'full' or 'shared'"):
+        _ = cfg.index_topk_pattern

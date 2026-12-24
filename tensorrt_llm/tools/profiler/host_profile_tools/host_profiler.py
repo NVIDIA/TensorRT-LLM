@@ -33,11 +33,22 @@ import os
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Protocol, TextIO
 
 from tensorrt_llm.logger import logger
 
-# Environment variable to enable line_profiler output path.
+if TYPE_CHECKING:
+
+    class _LineProfiler(Protocol):
+        functions: list[Callable]
+
+        def add_function(self, func: Callable) -> None: ...
+        def enable(self) -> None: ...
+        def disable(self) -> None: ...
+        def print_stats(self, *, stream: TextIO) -> None: ...
+
+
+# The optional {pid} in the output path gives each worker its own report.
 LINE_PROFILER_PATH_ENV_VAR = "TLLM_LINE_PROFILER_PATH"
 
 # Environment variable to specify functions to profile (comma-separated).
@@ -411,9 +422,10 @@ class HostProfiler:
                      uses DEFAULT_PROFILE_TARGETS.
             use_defaults: Whether to include default profile targets.
         """
-        self.output_path = output_path or os.environ.get(LINE_PROFILER_PATH_ENV_VAR)
+        env_path = os.environ.get(LINE_PROFILER_PATH_ENV_VAR)
+        self.output_path = output_path or (env_path and env_path.replace("{pid}", str(os.getpid())))
         self.targets: List[ProfileTarget] = []
-        self._line_profiler = None
+        self._line_profiler: Optional["_LineProfiler"] = None
         self._enabled = False
         # Whether line_profiler tracing is currently active (toggled per iteration)
         self._tracing_active = False
@@ -645,7 +657,8 @@ class HostProfiler:
         try:
             from line_profiler import LineProfiler
 
-            self._line_profiler = LineProfiler()
+            profiler: "_LineProfiler" = LineProfiler()
+            self._line_profiler = profiler
 
             # Add all target functions
             resolved_count = 0
@@ -655,7 +668,7 @@ class HostProfiler:
                     logger.info(
                         f"line profiler func code ID: {id(func.__code__)}, target: {target.full_path}"
                     )
-                    self._line_profiler.add_function(func)
+                    profiler.add_function(func)
                     resolved_count += 1
 
             if resolved_count == 0:
@@ -677,7 +690,7 @@ class HostProfiler:
                 )
             else:
                 # Enable immediately — profile the entire event loop
-                self._line_profiler.enable()
+                profiler.enable()
                 self._tracing_active = True
                 logger.info(
                     f"Line profiler enabled with {resolved_count}/{len(self.targets)} targets. "

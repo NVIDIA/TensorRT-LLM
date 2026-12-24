@@ -45,6 +45,7 @@ from tensorrt_llm._torch.attention.backends.fp4_mla.cache_layout import Fp4MlaCa
 from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import Fp4MlaKVCacheManagerV2
 from tensorrt_llm._torch.attention.backends.fp4_mla.config import (
     fp4_mla_generation_backend_supported,
+    validate_fp4_mla_backend,
 )
 from tensorrt_llm._torch.attention.backends.fp4_mla.state import Fp4MlaState
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -368,6 +369,12 @@ def test_fp4_mla_rope_generation_forwards_helix_cache_ownership(
     assert spec_helix_kwargs["helix_position_offsets"] is helix_position_offsets
     assert spec_helix_kwargs["helix_is_inactive_rank"] is metadata.helix_is_inactive_rank
     assert len(calls) == 3
+
+
+@pytest.mark.cpu_only
+def test_fp4_mla_accepts_retired_prepack_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRTLLM_FP4_MLA_PREPACK_V", "1")
+    validate_fp4_mla_backend(103, context_only=True, helix=False)
 
 
 @pytest.mark.cpu_only
@@ -882,6 +889,10 @@ def test_fp4_mla_chunked_prefill_attends_cached_partitions_then_current_chunk(
         num_context_heads=heads,
         v_head_dim=v_dim,
         _project_context_kv=lambda x: torch.zeros(x.shape[0], heads * (nope + v_dim)),
+        _use_kvbproj_strided_out=lambda: False,
+    )
+    module._expand_context_kv = lambda compressed, k_pe: MLA._expand_context_kv(
+        module, compressed, k_pe
     )
     metadata = SimpleNamespace(
         num_ctx_tokens=tokens,
@@ -3950,6 +3961,10 @@ class _MlaContextStub:
     """The MLA module state that the FP4 MLA cached-context path reads."""
 
     forward_context_with_chunked_prefill_fp4 = MLA.forward_context_with_chunked_prefill_fp4
+    _expand_context_kv = MLA._expand_context_kv
+    _use_kvbproj_strided_out = MLA._use_kvbproj_strided_out
+    _get_kvbproj_head_weights = MLA._get_kvbproj_head_weights
+    _project_context_kv_strided = MLA._project_context_kv_strided
 
     def __init__(self, mha, kv_b_weight: torch.Tensor) -> None:
         self.mha = mha
@@ -3962,6 +3977,7 @@ class _MlaContextStub:
         self.v_head_dim = _CACHED_CONTEXT_V_HEAD_DIM
         self.out_scale = None
         self.kv_b_weight = kv_b_weight
+        self.kv_b_proj = SimpleNamespace(weight=kv_b_weight, bias=None)
 
     def _project_context_kv(self, compressed_kv: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.linear(compressed_kv, self.kv_b_weight)
@@ -4369,7 +4385,6 @@ def test_fp4_mla_block_reuse_claims_whole_blocks(monkeypatch) -> None:
             sampling_config=SamplingParams()._get_sampling_config(),
             is_streaming=False,
         )
-        request.paged_kv_block_ids = []
         return request
 
     def run_context(request: LlmRequest) -> int:

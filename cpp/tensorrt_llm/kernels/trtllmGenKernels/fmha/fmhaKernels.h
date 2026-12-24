@@ -28,8 +28,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <regex>
+#include <optional>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 #include <unistd.h>
 #include <unordered_map>
@@ -39,6 +40,7 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/packageLocation.h"
 #include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
 
 #include "cubin/kernelMetaInfo.h"
@@ -160,6 +162,9 @@ public:
     using KernelParams = fmha::KernelParams;
     using StageKvKernelMeta = TllmGenFmhaStageKvKernelMetaInfo;
 
+    // Page size of the dense paged-KV cubin table (stage-KV cubins carry their own page size); NVRTC generates others.
+    static constexpr int kCubinNumTokensPerPage = 32;
+
 private:
     struct KernelInfo
     {
@@ -188,6 +193,7 @@ public:
         , mNumEltsPerSageAttnBlkP(numEltsPerSageAttnBlkP)
         , mNumEltsPerSageAttnBlkV(numEltsPerSageAttnBlkV)
     {
+        suppressTrtllmGenVerboseLogging();
     }
 
     void loadKernels()
@@ -269,14 +275,14 @@ public:
         }
     }
 
-    // NVRTC for the configurations shouldUseNvrtc picks and for caller-fixed options the cubin tables do not hold.
+    // Caller-fixed staged kernels come from the stage-KV cubin table; other kernels follow shouldUseNvrtc.
     bool usesNvrtc(RunnerParams const& params, FmhaOptions const& options) const
     {
-        if (shouldUseNvrtc(options))
+        if (params.mHeadDimPerStageKv > 0)
         {
-            return true;
+            return findCubinKernel(options, params.mHeadDimPerStageKv) == nullptr;
         }
-        return params.mHeadDimPerStageKv > 0 && findCubinKernel(options, params.mHeadDimPerStageKv) == nullptr;
+        return shouldUseNvrtc(options);
     }
 
     // Whether run() would compile the kernel it selects for these params (their batch, lengths and SM count) with
@@ -307,32 +313,55 @@ public:
             return false;
         }
 #endif // TLLM_RUBIN_FEATURES
-       // The cubin table has no dense paged-KV kernels for 128-token pages, and the page size is
-       // part of the kernel hash. On SM107, generate those BF16/E4M3 context and KeepsMmaAb
-       // generation kernels for the actual cache layout instead.
-        constexpr int kPageSize128 = 128;
-        if (mSM == kSM_107
-            && (isContextKernel(options.mFmhaKernelType) || isKeepsMmaAbForGenerationKernel(options.mFmhaKernelType))
-            && !options.mIsMlaGen && !isTokenSparse(options.mSparseType) && isPagedKv(options.mQkvLayout)
-            && options.mNumTokensPerPage == kPageSize128 && options.mDtypeQ == options.mDtypeKv
-            && (options.mDtypeQ == tg::Dtype::Bfloat16 || options.mDtypeQ == tg::Dtype::E4m3)
-            && options.mDtypeOut == tg::Dtype::Bfloat16)
-        {
-            return true;
-        }
-        // Sparse MQA/GQA uses NVRTC path for now because no model really uses it.
+       // Sparse MQA/GQA uses NVRTC path for now because no model really uses it.
         if (isStaticTokenSparse(options.mSparseType) && !options.mIsMlaGen)
         {
             return true;
         }
-        // Dynamic sparse MLA uses cubin as a compiler issue in NVRTC path.
-        // This constraint can be removed when CUDA version upgrades to 13.2 or later.
-        if (isDynamicTokenSparse(options.mSparseType))
+        // The page size is part of the kernel hash, and the cubin table carries dense paged-KV
+        // kernels for kCubinNumTokensPerPage only. Generate the kernels of any other page size
+        // for the actual cache layout.
+        if (!isTokenSparse(options.mSparseType) && isPagedKv(options.mQkvLayout)
+            && options.mNumTokensPerPage != kCubinNumTokensPerPage)
         {
-            return false;
+            return true;
+        }
+        // The cubin table does not carry every dense paged-KV context or generation variant the
+        // selector can pick (e.g. FP8-KV spec-decoding generation with tileSizeQ=64, or non-cubin
+        // NVFP4-KV variants). Generate the missing ones; NVFP4 KV keeps its precompiled cubins
+        // where present, and non-paged callers (e.g. fmha_dense_fp8, PackedQkv variable-window)
+        // stay on precompiled cubins so unsupported shapes fail fast as before.
+        if (!isTokenSparse(options.mSparseType) && isPagedKv(options.mQkvLayout) && !hasCubinKernel(options))
+        {
+            return true;
         }
         return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
             && options.mDtypeKv != tg::Dtype::E2m1;
+    }
+
+    // The dynamic sparse MLA kernels compiled here have no precompiled fallback, and NVRTC 13.0 cannot build them: it
+    // lowers the __launch_bounds__ and __block_size__ attributes of the cluster-size-1 variants to both .maxntid and
+    // .reqntid, which ptxas rejects. Returns why the loaded NVRTC cannot compile the kernel for these options, or
+    // nothing if it can.
+    static std::optional<std::string> nvrtcUnsupportedReason(FmhaOptions const& options)
+    {
+        constexpr int kMinNvrtcVersionForDynamicSparse = 13010;
+        if (!isDynamicTokenSparse(options.mSparseType))
+        {
+            return std::nullopt;
+        }
+        static int const nvrtcVersion = tg::CudaRunner::getNvRtcVersion();
+        if (nvrtcVersion >= kMinNvrtcVersionForDynamicSparse)
+        {
+            return std::nullopt;
+        }
+        std::string const prefix = "TRTLLM-Gen dynamic sparse MLA kernels require NVRTC 13.1 or later, but ";
+        if (nvrtcVersion == 0)
+        {
+            return prefix + "NVRTC could not be loaded or its version could not be queried.";
+        }
+        return prefix + "the loaded NVRTC version is " + std::to_string(nvrtcVersion / 1000) + "."
+            + std::to_string((nvrtcVersion % 1000) / 10) + ".";
     }
 
     std::pair<bool, std::string> checkIfKernelExist(RunnerParams const& params) const
@@ -370,6 +399,10 @@ public:
 
         if (usesNvrtc(params, options))
         {
+            if (auto const reason = nvrtcUnsupportedReason(options))
+            {
+                return std::make_pair(false, *reason);
+            }
             // For the NVRTC path, we return supported as long as autotuner successfully selected a kernel config.
             return std::make_pair(true, "NVRTC path is supported");
         }
@@ -394,6 +427,14 @@ public:
         {
             options.mMaskType = TrtllmGenAttentionMaskType::Causal;
         }
+    }
+
+    // Whether the cubin table carries the kernel that the cubin path of run() would load for these options.
+    bool hasCubinKernel(FmhaOptions options) const
+    {
+        algoFilterForCubinPath(options);
+        auto const& functions = getFunctions(options.mFusesDsv4InvRopeFp8Quant, options.mUsesDsv4Ue8m0ScaleO);
+        return functions.find(hashIdFromFmhaOptions(options)) != functions.end();
     }
 
 private:
@@ -499,7 +540,7 @@ private:
             // Compile exactly what run() compiles (same target arch), so the warmed kernel is the one run() hits.
             FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
-            mFmhaInterface.generateAndCompileKernel(fmhaConfig);
+            getFmhaInterface().generateAndCompileKernel(fmhaConfig);
             auto const compileElapsed = std::chrono::steady_clock::now() - compileStart;
             auto const compileElapsedMs = std::chrono::duration<double, std::milli>(compileElapsed).count();
             if (compileElapsedMs > 1000.0) // FIXME: Change to return cache status from FmhaInterface
@@ -563,9 +604,11 @@ private:
         }
         if (isContextKernel(runnerParams.mKernelType))
         {
-            // Only SM107 needs the dense paged-context NVRTC warmup grid.
-            // Other architectures retain their precompiled context path.
-            if (mSM != kSM_107)
+            // Context kernels come from the cubin table except on SM107 and for paged KV on a page
+            // size the table does not carry (shouldUseNvrtc); only those need the NVRTC warmup grid.
+            bool const usesNvrtcPageSize
+                = isPagedKv(runnerParams.mQkvLayout) && runnerParams.mNumTokensPerPage != kCubinNumTokensPerPage;
+            if (mSM != kSM_107 && !usesNvrtcPageSize)
             {
                 return;
             }
@@ -705,12 +748,19 @@ public:
         setFmhaData(params, options, fmhaData);
         fmha::checkSkipCorrThreshold(options, fmhaData.mMetaData.skipCorrThreshold);
 
+        // WAR for unit-scale kernels. Clear the device scale so the separate reduction uses 1.
+        if (options.mSkipsSoftmaxScale)
+        {
+            fmhaData.mScales.scaleSoftmaxLog2D = nullptr;
+            fmhaData.mScales.softmaxScale = 1.0F;
+        }
+
         if (usesNvrtc(params, options))
         {
             // nvrtc path - uses mFmhaInterface member for kernel caching
             FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
-            mFmhaInterface.generateAndCompileKernel(fmhaConfig);
+            getFmhaInterface().generateAndCompileKernel(fmhaConfig);
             auto const compileElapsed = std::chrono::steady_clock::now() - compileStart;
             auto const compileElapsedMs = std::chrono::duration<double, std::milli>(compileElapsed).count();
             if (compileElapsedMs > 1000.0) // FIXME: Change to return cache status from FmhaInterface
@@ -721,7 +771,7 @@ public:
                     "batchSize=%d, maxSeqLenQ=%d, maxSeqLenKv=%d. This could affect performance measurement.",
                     compileElapsedMs, kernelName.c_str(), params.mBatchSize, params.mMaxSeqLenQ, params.mMaxSeqLenKv);
             }
-            mFmhaInterface.run(fmhaConfig, fmhaData, params.stream, params.mMultiProcessorCount, 0);
+            getFmhaInterface().run(fmhaConfig, fmhaData, params.stream, params.mMultiProcessorCount, 0);
         }
         else
         {
@@ -807,6 +857,8 @@ private:
     // The NVRTC config for the selected options; shared by run() and warmupOneKernel() so both produce the same kernel.
     FmhaConfig makeNvrtcConfig(FmhaOptions const& options, int32_t ctaDim, tg::CudaRunner::Grid const& grid) const
     {
+        auto const unsupportedReason = nvrtcUnsupportedReason(options);
+        TLLM_CHECK_WITH_INFO(!unsupportedReason.has_value(), "%s", unsupportedReason.value_or("").c_str());
         FmhaOptions const nvrtcOptions = nvrtcCompileOptions(options);
         FmhaConfig fmhaConfig;
         fmhaConfig.mOptions = nvrtcOptions;
@@ -905,8 +957,11 @@ private:
         // changed autotuner choices without fixing a known failure mode on those GPUs.
         if (mSM != kSM_107)
         {
+            int32_t ctaDim = 512;
             FmhaAutoTuner autoTuner(options, optionsFromArgs, multiProcessorCount);
-            return autoTuner.selectKernel();
+            std::tie(options, optionsFromArgs, ctaDim) = autoTuner.selectKernel();
+            useInKernelReductionForSwapsMmaAb(options);
+            return {options, optionsFromArgs, ctaDim};
         }
 
         if (isGmemReduction(options.mMultiCtasKvMode) && options.mTileScheduler == TileScheduler::Static)
@@ -923,8 +978,21 @@ private:
         int32_t ctaDim = 512;
         FmhaAutoTuner autoTuner(options, optionsFromArgs, multiProcessorCount);
         std::tie(options, optionsFromArgs, ctaDim) = autoTuner.selectKernel();
+        useInKernelReductionForSwapsMmaAb(options);
         limitCgaSmemReductionCtasKv(options);
         return {options, optionsFromArgs, ctaDim};
+    }
+
+    // The autotuner picks GmemReductionWithSeparateKernel for every headDimV=512 GQA generation
+    // kernel, but runFmhaReduction only implements it for KeepsMmaAb kernels. A SwapsMmaAb kernel
+    // (e.g. Gemma4 global layers, few Q heads per KV head) reduces its KV splits in-kernel instead.
+    static void useInKernelReductionForSwapsMmaAb(FmhaOptions& options)
+    {
+        if (isSwapsMmaAbForGenerationKernel(options.mFmhaKernelType)
+            && isGmemReductionWithSeparateKernel(options.mMultiCtasKvMode))
+        {
+            options.mMultiCtasKvMode = tensorrt_llm::kernels::MultiCtasKvMode::GmemReduction;
+        }
     }
 
     static void configurePaddedMlaTile(FmhaOptions& options, FmhaOptionsFromArgs& optionsFromArgs)
@@ -937,13 +1005,13 @@ private:
         int const numHeads = options.mNumHeadsQPerKv;
         TLLM_CHECK_WITH_INFO(numHeads > 0, "The MLA Q heads per KV head must be positive.");
         // Power-of-two groups of at least eight heads already have legal Q tiles.
-        if (numHeads >= 64 || (numHeads >= 8 && (numHeads & (numHeads - 1)) == 0))
+        if (numHeads >= 8 && (numHeads & (numHeads - 1)) == 0)
         {
             return;
         }
         bool const isSparse = isTokenSparse(options.mSparseType);
         // These selections already contain the whole head group in a legal Q8/Q16/Q64 tile.
-        if ((!isSparse && numHeads <= 16) || (isSparse && numHeads > 32))
+        if ((!isSparse && numHeads <= 16) || (isSparse && numHeads > 32 && numHeads < 64))
         {
             return;
         }
@@ -954,9 +1022,27 @@ private:
         }
 
         int paddedTileSizeQ = 8;
-        while (paddedTileSizeQ < numHeads)
+        if (numHeads > 64)
         {
-            paddedTileSizeQ *= 2;
+            // A head group larger than one Q tile is split over several CTAs, which needs a
+            // tile that divides the head count. The default sparse selection is a Q64 tile, so
+            // groups that are not a multiple of 64 (e.g. 96 heads under attention DP)
+            // use their largest power-of-two divisor instead: three CTAs of 32 heads for 96.
+            // Dense MLA keeps its own selection.
+            if (!isSparse || numHeads % 64 == 0)
+            {
+                return;
+            }
+            paddedTileSizeQ = numHeads & -numHeads;
+            TLLM_CHECK_WITH_INFO(
+                paddedTileSizeQ >= 8, "Sparse MLA needs the Q heads per KV head (%d) to be a multiple of 8.", numHeads);
+        }
+        else
+        {
+            while (paddedTileSizeQ < numHeads)
+            {
+                paddedTileSizeQ *= 2;
+            }
         }
         bool const useSwapsMmaAb = paddedTileSizeQ <= 32;
         options.mFmhaKernelType
@@ -1067,12 +1153,36 @@ private:
             kernelMeta.mGroupsTokensHeadsQ, numInstsQ, numInstsKv, kernelMeta.mFp16Softmax, kernelMeta.mUsesSpcompress);
     }
 
-    std::pair<uint64_t, std::string> hashFromFmhaOptions(FmhaOptions const& options) const
+    uint64_t hashIdFromFmhaOptions(FmhaOptions const& options) const
     {
         // uses2CtaMma: "2CTA MMA kernel variant" (MLA KeepsMmaAb with clusterDimX=2).
         // CGA scaling (clusterDimX *= mMaxNumCtasKv) is applied only at launch time in launchFmhaKernel,
         // so options.mClusterDimX here is the unscaled value from the autotuner.
-        bool uses2CtaMma = (options.mClusterDimX == 2);
+        bool const uses2CtaMma = (options.mClusterDimX == 2);
+        // The fp16-softmax and 2:4 activation-sparsity variants are Rubin-only kernel selectors; the
+        // FmhaOptions fields carrying them exist only under TLLM_RUBIN_FEATURES. They must be hashed
+        // consistently with hashID(KernelMeta) so the Sm107a plain/fp16/spcompress siblings dispatch to
+        // distinct cubins (and register without hashId collisions).
+#ifdef TLLM_RUBIN_FEATURES
+        bool const fp16Softmax = options.mEnablesFp16Softmax;
+        bool const usesSpcompress = options.mUsesSpcompress;
+#else
+        bool const fp16Softmax = false;
+        bool const usesSpcompress = false;
+#endif
+        return hashID(static_cast<int>(options.mQkvLayout), static_cast<int>(options.mMaskType),
+            static_cast<int>(options.mFmhaKernelType), static_cast<int>(options.mTileScheduler),
+            static_cast<int>(options.mMultiCtasKvMode), static_cast<int>(options.mHeadDimPerCtaV),
+            static_cast<int>(options.mHeadDimQk), static_cast<int>(options.mHeadDimV),
+            static_cast<int>(options.mTileSizeQ), static_cast<int>(options.mTileSizeKv),
+            static_cast<int>(options.mNumTokensPerPage), options.mReuseSmemKForV, uses2CtaMma,
+            static_cast<int>(options.mSparseType), options.mSkipsSoftmaxWhenPossible, options.mGroupsHeadsQ,
+            options.mGroupsTokensHeadsQ, options.mNumInstsQ, options.mNumInstsKv, fp16Softmax, usesSpcompress);
+    }
+
+    std::pair<uint64_t, std::string> hashFromFmhaOptions(FmhaOptions const& options) const
+    {
+        bool const uses2CtaMma = (options.mClusterDimX == 2);
         // Debug info.
         std::string info = "dtypeQ=" + std::to_string(static_cast<int>(mDtypeQ)) + ", dtypeK="
             + std::to_string(static_cast<int>(mDtypeK)) + ", dtypeV=" + std::to_string(static_cast<int>(mDtypeV))
@@ -1101,160 +1211,48 @@ private:
 
         TLLM_LOG_DEBUG("Searching for kernel traits: " + info);
 
-        // The fp16-softmax and 2:4 activation-sparsity variants are Rubin-only kernel selectors; the
-        // FmhaOptions fields carrying them exist only under TLLM_RUBIN_FEATURES. They must be hashed
-        // consistently with hashID(KernelMeta) so the Sm107a plain/fp16/spcompress siblings dispatch to
-        // distinct cubins (and register without hashId collisions).
-#ifdef TLLM_RUBIN_FEATURES
-        bool const fp16Softmax = options.mEnablesFp16Softmax;
-        bool const usesSpcompress = options.mUsesSpcompress;
-#else
-        bool const fp16Softmax = false;
-        bool const usesSpcompress = false;
-#endif
-        return std::make_pair(
-            hashID(static_cast<int>(options.mQkvLayout), static_cast<int>(options.mMaskType),
-                static_cast<int>(options.mFmhaKernelType), static_cast<int>(options.mTileScheduler),
-                static_cast<int>(options.mMultiCtasKvMode), static_cast<int>(options.mHeadDimPerCtaV),
-                static_cast<int>(options.mHeadDimQk), static_cast<int>(options.mHeadDimV),
-                static_cast<int>(options.mTileSizeQ), static_cast<int>(options.mTileSizeKv),
-                static_cast<int>(options.mNumTokensPerPage), options.mReuseSmemKForV, uses2CtaMma,
-                static_cast<int>(options.mSparseType), options.mSkipsSoftmaxWhenPossible, options.mGroupsHeadsQ,
-                options.mGroupsTokensHeadsQ, options.mNumInstsQ, options.mNumInstsKv, fp16Softmax, usesSpcompress),
-            info);
+        return std::make_pair(hashIdFromFmhaOptions(options), info);
     }
 
     std::string const& getExecPath() const
     {
-        static std::string execPathStr;
-        if (execPathStr.empty())
-        {
-            // Get build directory relative path from CMake macro
-            // This is the relative path from project root to build directory
-            std::string buildRelPath = "cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha";
+        static constexpr std::string_view kDefaultBuildRelPath = "cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha";
 #ifdef TRTLLM_FMHA_BUILD_DIR
-            // Try to extract relative path from absolute path
-            // TRTLLM_FMHA_BUILD_DIR is the absolute build directory path
-            std::string buildAbsDir = TRTLLM_FMHA_BUILD_DIR;
-            // Extract relative path by finding "cpp/build" in the absolute path
-            size_t pos = buildAbsDir.find("cpp/build");
-            if (pos != std::string::npos)
-            {
-                buildRelPath = buildAbsDir.substr(pos);
-            }
-#endif
-
-            // Always use pip show to find installation location at runtime
-            char const* cmd = "pip show tensorrt_llm 2>/dev/null";
-
-            // Buffer to store the output
-            std::array<char, 128> buffer;
-            std::string result;
-            // Open pipe to command
-#ifdef _MSC_VER
-            FILE* pipe = _popen(cmd, "r");
+        static constexpr std::string_view kBuildAbsDir = TRTLLM_FMHA_BUILD_DIR;
+        static constexpr std::size_t kPos = kBuildAbsDir.find("cpp/build");
+        static constexpr std::string_view kBuildRelPath
+            = (kPos != std::string_view::npos) ? kBuildAbsDir.substr(kPos) : kDefaultBuildRelPath;
 #else
-            FILE* pipe = popen(cmd, "r");
+        static constexpr std::string_view kBuildAbsDir{};
+        static constexpr std::string_view kBuildRelPath = kDefaultBuildRelPath;
 #endif
-            if (pipe)
+        return tensorrt_llm::common::getFmhaExecPath(kBuildRelPath, kBuildAbsDir);
+    }
+
+    static void suppressTrtllmGenVerboseLogging()
+    {
+        static std::once_flag sOnce;
+        std::call_once(sOnce,
+            []()
             {
-                // Read the output
-                while (fgets(buffer.data(), buffer.size(), pipe) != nullptr)
-                {
-                    result += buffer.data();
-                }
-// Close the pipe
-#ifdef _MSC_VER
-                _pclose(pipe);
-#else
-                pclose(pipe);
-#endif
-                // Parse the location using regex
-                // `pip show tensorrt_llm` will output something like:
-                // Location: /usr/local/lib/python3.12/dist-packages
-                // Editable project location: /code
-                std::regex locationRegex("(Location|Editable project location): (.+)");
-                // Find all matches
-                auto match_begin = std::sregex_iterator(result.begin(), result.end(), locationRegex);
-                auto match_end = std::sregex_iterator();
+                // GenLog in libTrtLlmGen.a defaults to INFO verbosity; silence per-call
+                // FmhaAutoTuner selection messages on cubin paths without resolving NVRTC headers.
+                FmhaInterface interface("/", /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                    /*enableDiskCache=*/false);
+                interface.setVerbose(false);
+            });
+    }
 
-                // Get the number of matches
-                auto match_count = std::distance(match_begin, match_end);
-
-                if (match_count > 0)
-                {
-                    std::string location;
-                    bool foundEditable = false;
-
-                    // First, try to find "Editable project location" (preferred)
-                    for (auto it = match_begin; it != match_end; ++it)
-                    {
-                        std::string matchType = it->str(1);
-                        if (matchType == "Editable project location")
-                        {
-                            location = it->str(2);
-                            foundEditable = true;
-                            break;
-                        }
-                    }
-
-                    // If not found, use "Location" as fallback
-                    if (!foundEditable)
-                    {
-                        for (auto it = match_begin; it != match_end; ++it)
-                        {
-                            std::string matchType = it->str(1);
-                            if (matchType == "Location")
-                            {
-                                location = it->str(2);
-                                break;
-                            }
-                        }
-                    }
-
-                    // If still not found, use the last match as fallback
-                    if (location.empty())
-                    {
-                        TLLM_LOG_WARNING("No location found, using the last match as fallback.");
-                        auto last_match_iter = match_begin;
-                        std::advance(last_match_iter, match_count - 1);
-                        location = last_match_iter->str(2);
-                    }
-
-                    // Trim whitespace
-                    location.erase(location.find_last_not_of(" \n\r\t") + 1);
-
-                    // Build the exec path: try candidate paths in order of priority.
-                    std::vector<std::filesystem::path> candidatePaths;
-                    if (foundEditable)
-                    {
-                        candidatePaths.push_back(std::filesystem::path(location) / buildRelPath);
-                    }
-                    auto fmhaIncludeSuffix
-                        = std::filesystem::path("tensorrt_llm") / "include" / "trtllm_gen_kernels" / "fmha";
-                    candidatePaths.push_back(std::filesystem::path(location) / fmhaIncludeSuffix);
-
-                    bool pathFound = false;
-                    for (auto const& candidate : candidatePaths)
-                    {
-                        if (std::filesystem::exists(candidate))
-                        {
-                            execPathStr = (candidate / "numb").string();
-                            pathFound = true;
-                            break;
-                        }
-                    }
-                    TLLM_CHECK_WITH_INFO(pathFound,
-                        "FMHA NVRTC kernel headers not found in any candidate path. "
-                        "FMHA JIT compilation may fail. Please check the installation of TensorRT-LLM.");
-                }
-            }
-            else
+    FmhaInterface& getFmhaInterface() const
+    {
+        std::call_once(mFmhaInterfaceOnce,
+            [this]()
             {
-                TLLM_LOG_WARNING("Failed to find TensorRT-LLM installation, NVRTC FMHA path will be unavailable.");
-            }
-        }
-        return execPathStr;
+                mFmhaInterface.emplace(std::filesystem::path(getExecPath()).parent_path().string(),
+                    /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                    /*enableDiskCache=*/tensorrt_llm::common::getIntEnv("TRTLLM_TG_JIT_CACHE_ENABLE").value_or(1) != 0);
+            });
+        return *mFmhaInterface;
     }
 
     // Prepare pointers for TMA descriptors.
@@ -1540,14 +1538,6 @@ private:
             writeCompileDef("-DTLLM_EXPORT_CUBIN");
         }
 
-        // Set compile flags for E2M1 KV kernel benchmark.
-        // NOTE(tizheng): This is to be removed after compiler fixes PTX exposure of QMUL4. See Fp4Utils.h for details.
-        if (options.mChecksResults == 0 && options.mDtypeKv == tg::Dtype::E2m1)
-        {
-            TLLM_LOG_INFO("Forcing -DTLLM_BENCHMARK_E2M1_KV_CACHE for E2m1 Kv. The results are not correct.");
-            writeCompileDef("-DTLLM_BENCHMARK_E2M1_KV_CACHE");
-        }
-
         // SwapsMmaAb NVRTC kernels already emit __launch_bounds__; avoid a CUDA 13 .reqntid/.maxntid conflict.
         if (shouldUseNvrtc(options) && options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration)
         {
@@ -1787,7 +1777,8 @@ private:
     std::map<std::pair<uint64_t, int>, KernelInfo> mStageKvFunctions;
     std::once_flag mStageKvLoaded;
 
-    FmhaInterface mFmhaInterface{false, 1};
+    mutable std::once_flag mFmhaInterfaceOnce;
+    mutable std::optional<FmhaInterface> mFmhaInterface;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -107,7 +107,7 @@ Default selection (`AUTO`)
 ├─ TRTLLM_FORCE_COMM_METHOD set              → that method
 │     (forced: no fallback if it fails to initialize)
 │
-└─ else, try in order — keep the first that initializes on this platform
+└─ else, try in order — keep the first supported strategy
        │
        ├─ NVLINK_ONE_SIDED     needs MNNVL, and moe_ep_size == world_size
        │
@@ -115,12 +115,16 @@ Default selection (`AUTO`)
        │     (candidates below are skipped when not divisible)
        │
        ├─ NVLINK_TWO_SIDED     needs MNNVL
-       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations
+       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NVLink P2P between EP ranks on one host (AUTO only; else ALLGATHER), NCCL Device API and GIN between LSA teams
        ├─ DEEPEP               needs BF16 activations
        ├─ DEEPEPLOWLATENCY     needs BF16 activations, top_k <= 16
        │
        └─ ALLGATHER            final fallback
 ```
+
+NCCL EP requires NCCL Device API support and, across multiple load/store-accessible (LSA) teams (NVLink load/store domains), GPU-Initiated Networking (GIN). Unsupported capabilities skip NCCL EP and log the reason at INFO as `NCCL EP disabled: ...`. A communicator initialization or capability-query error aborts AUTO selection; set `TRTLLM_FORCE_COMM_METHOD` to another method to skip NCCL EP. Capability selection assumes uniform NCCL configuration and platform capabilities across EP ranks.
+
+In `AUTO` mode, NCCL EP also requires NVLink P2P between every pair of EP ranks sharing an NCCL host key (`NCCL_HOSTID` from the process environment if set, else hostname plus kernel boot ID). When any colocated pair lacks NVLink P2P, or when NVML fails or cannot see a colocated peer's GPU (for example across containers that share a hostname and boot ID but isolate GPUs), `AUTO` logs `NCCL EP disabled for AUTO selection: ...` at INFO and selects `ALLGATHER` directly without falling through to DeepEP. A collective error during this check aborts `AUTO` selection. Setting `TRTLLM_FORCE_COMM_METHOD=NCCL_EP` skips the colocated NVLink P2P check.
 
 To override the default, set `TRTLLM_FORCE_COMM_METHOD` on every rank:
 
@@ -131,6 +135,27 @@ TRTLLM_FORCE_COMM_METHOD=DEEPEPLOWLATENCY \
 ```
 
 The value must be one of the strategy names in the table above.
+
+##### Opt-in prefill ReduceScatter tuning
+
+The MPI-based NCCL ReduceScatter operators can use a separate communicator with a minimum of 64 CTAs for equal-split BF16 outputs from 2 to 16 MiB on SM103 groups of exactly eight ranks with NVLS disabled. Selection depends on dtype and output size, not the prefill/decode phase: in-window decode messages can use it, and out-of-window prefill messages do not. This tuning is disabled by default. To enable it, set these variables consistently on every rank before starting the workers:
+
+```bash
+export TRTLLM_ENABLE_PREFILL_REDUCESCATTER=1
+export NCCL_LAUNCH_ORDER_IMPLICIT=1
+```
+
+Only the value `1` enables `TRTLLM_ENABLE_PREFILL_REDUCESCATTER`; leaving it unset or setting it to `0` keeps the base communicator without the extra allocation or eligibility vote. The vote also requires implicit launch ordering (`NCCL_LAUNCH_ORDER_IMPLICIT=1`) and NCCL NVLS off on every rank. TRT-LLM sets `NCCL_NVLS_ENABLE=0` when the variable is unset and its NVLS fabric probe fails; otherwise, NVLS must already be off for another reason.
+
+Where TRT-LLM leaves NCCL NVLS on, for example on IMEX-provisioned GB300 NVL72, do not set `NCCL_NVLS_ENABLE=0` just to enable this tuning. It turns NVLS off for every NCCL collective in the process, and that configuration has not been measured against the NVLS-on default. The vote reads the environment, not NCCL's active transport state; if another component initializes NCCL first, do not infer that NVLS is off from TRT-LLM's later environment update.
+
+`NCCL_LAUNCH_ORDER_IMPLICIT=1` orders launches across communicators, including the AllGather and ReduceScatter operations that chunked MoE schedules on different streams. It affects every NCCL user in the process, not just this operator. Unless every rank logs `ReduceScatter tuning enabled` (an INFO line, normally during warmup; set `TLLM_LOG_LEVEL=INFO` if your log level hides it), unset both variables in the recipe, because implicit ordering otherwise adds process-wide launch ordering without enabling the tuning. Benchmark the representative workload before opting in.
+
+The tuned communicator is created at the first eager ReduceScatter of each eligible group, regardless of that message's dtype or size, and stays allocated when later messages bypass it. KV-cache sizing accounts for it only when that allocation occurs in the KV-cache estimation run. If estimation is skipped (`TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`, or the startup log says KV-cache estimation is disabled), it instead consumes memory left free after the KV cache is sized. Leave room in whichever limit controls the cache (`free_gpu_memory_fraction`, `max_tokens`, or `max_gpu_total_bytes`); there is no separate serve/API warm-up step before final sizing. Compare the memory monitor's `NCCL communicators` item with the option off and on (`TLLM_MEM_MONITOR=1`), using `TLLM_MEM_MONITOR_INTERVAL` for later reports if the first eager ReduceScatter happens after startup.
+
+`NCCL_MIN_CTAS` and the deprecated `NCCL_MIN_NCHANNELS` override communicator-level CTA hints. With either set, this option cannot establish a higher channel floor than the base communicator and can add memory without that benefit. Avoid the extra communicator in that configuration. Reported latency and memory measurements use a single eight-B300 node with NVLS disabled; they do not establish results for NVLS-enabled, larger, or multi-node groups.
+
+Runtime eligibility is limited to NCCL versions greater than or equal to 2.31.0 and less than 2.32.7. The upper bound is the first unverified release, not a release known to fix the upstream regression. Ragged reductions, other dtypes, outputs outside the size window, and groups that fail eligibility retain the base path. The setting is ignored when MPI is disabled (`TLLM_DISABLE_MPI=1`, including the Ray executor), where the frontend uses process-group operators instead.
 
 ##### `NVLINK_ONE_SIDED`: how arrival is detected
 
@@ -147,7 +172,7 @@ The value must be one of the strategy names in the table above.
 - `fence`: fence only.
 - `sentinel`: same as `auto`, but logs a warning naming the reason when sentinel cannot be used.
 
-A step is carried by sentinel when its busiest rank sends at most `sentinel_max_tokens` tokens, it gathers no EPLB statistics, and its payload matches the layer's format (BF16, MXFP8 or NVFP4 rows). Sentinel is off for FP8 low-precision combine (`use_low_precision_moe_combine`), for communicators with the AlltoAll watchdog or EP-group health, for more than 64 EP ranks, and for the FP8 per-tensor, `W4A8_MXFP4_FP8` and `W4A8_NVFP4_FP8` activation formats.
+Sentinel carries a step, with or without EPLB statistics, when its busiest rank sends at most `sentinel_max_tokens` tokens. The payload must also match the layer's format (BF16, MXFP8 or NVFP4 rows). Sentinel is off for FP8 low-precision combine (`use_low_precision_moe_combine`), for communicators with the AlltoAll watchdog or EP-group health, for more than 64 EP ranks, and for the FP8 per-tensor, `W4A8_MXFP4_FP8` and `W4A8_NVFP4_FP8` activation formats.
 
 The default `sentinel_max_tokens` is between 159 and 512 tokens per rank (capped at `max_num_tokens_per_rank`); `TRTLLM_NVLINK_ONE_SIDED_A2A_SENTINEL_MAX_TOKENS` overrides it. The sentinel landing rows are added to the workspace, `ep_size × sentinel_max_tokens` of them per rank: for hidden 7168, top-8 BF16 rows this is about 52 / 105 / 210 / 419 MiB per rank at EP 8 / 16 / 32 / 64. If a `TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB` override cannot hold them, sentinel is turned off with a warning.
 
@@ -184,7 +209,15 @@ moe_config:
 
 The *Backend Capability Matrix* and *Quantization Support* tables: [`MOE_DEVELOPER_GUIDE.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md).
 
-For DeepSeek-V4 and DeepSeek-V4.1 on `MEGAMOE_CUTEDSL`, `moe_config.megamoe_fuse_shared_expert: true` (prototype) runs the model's single FP8 block-scale shared expert inside the MegaMoE kernel instead of as a separate MLP. It applies on SM100 / SM103 under attention DP with `moe_tensor_parallel_size` 1, to the target, one-model MTP and draft MoE layers together: either all of them fuse or none does. Otherwise the shared expert stays separate, and on `MEGAMOE_CUTEDSL` a warning names the reason.
+The built-in `MEGAMOE_CUTEDSL` backend and DeepSeek-V4.1 Modeling V2 on SM103 use BF16 combine by default. Set `moe_config.use_low_precision_moe_combine: true` for 16 FP4 values per BF16 scale (`16e2m1xbf16`). The output stays BF16. Measure accuracy and throughput before deployment.
+`MEGAMOE_COMBINE_FORMAT` overrides this choice. Set `bf16`, `32e4m3xe8m0` or `16e2m1xbf16` on all EP ranks. SM107 uGPU layouts `expert_half` and `n_split` keep BF16 and reject explicit quantized formats. On SM107, Modeling V2 uses BF16 for Kimi K3 DEP16 and GLM-5.2 high-throughput generation buckets.
+
+Speculative MegaMoE drafts always use BF16. Quantized targets need separate symmetric buffers even with identical expert layouts. Blackwell allocates each layout at 256, 1024 and 4096 tokens below the per-rank cap, plus the cap itself.
+On eight GB300 GPUs, the DeepSeek-V4.1 Flash 1017 DSpark-3 draft used 571.22 MiB per GPU at an 8192-token cap. Its different top-k already required separate buffers with a BF16 target.
+
+On DeepSeek-V4 and DeepSeek-V4.1, `moe_config.megamoe_fuse_shared_expert: true` (prototype) requests fusion of the single FP8 block-scale shared expert. Fusion requires BF16 combine, SM100 or SM103, attention DP and `moe_tensor_parallel_size` 1. Layers with quantized combine run the shared expert separately.
+On DeepSeek-V4.1 Modeling V2 SM103, quantized combine requires one shared expert with hidden and intermediate widths divisible by 128.
+To restore BF16, set `MEGAMOE_COMBINE_FORMAT=bf16` on every EP rank. Fusion requires both the hidden width and twice the intermediate width to be divisible by 512. Otherwise, also set `moe_config.megamoe_fuse_shared_expert: false`.
 
 ##### How to pin an implementation with `tactic`? (prototype)
 
@@ -413,7 +446,8 @@ Communication
 > - Coverage: B300 at `world_size` 4/8; GB300 and Vera Rubin NVL72 at 4/8/16/32, within one NVLink domain. All five models cover NVFP4 and W4A8_MXFP4_MXFP8.
 > - `MEGAMOE_*` requires `num_slots % moe_ep_size == 0` (`num_slots == num_experts` without EPLB).
 > - For MiniMax M3.1 Flash W4A8 attention-DP prefill at 16/32 GPUs, NVLINK_TWO_SIDED was faster than NVLINK_ONE_SIDED on GB300 and Rubin.
-> - The sweeps use balanced routing and request `--use_low_precision_moe_combine`. Real routing imbalance can change latency and backend rankings.
+> - The balanced sweeps requested `--use_low_precision_moe_combine`. MegaMoE CuTeDSL still used BF16 at that revision.
+>   Reruns with that flag, including the example below, now use FP4 where supported. Real routing imbalance can change backend rankings.
 > - The decision tree is a fit to those sweeps, and may not be optimal for a specific workload. Meanwhile, results can become outdated as kernels and autotuning change. To push performance further, test the options yourself with `bench_moe`, as described in *Tuning a Specific Workload*.
 
 ### Hints for Making the Choice
@@ -550,6 +584,8 @@ It is recommended to enable EPLB on MoE models when expert parallelism is large 
 
 EPLB can use an offline plan or recompute the placement online. Offline EPLB is suitable when the traffic pattern is known and stable. Online EPLB is for production when the traffic mix can drift, because hot experts differ across datasets and requests. The online path follows that drift without regenerating a placement. The cost is a full host copy of the experts, background weight-update threads, and platform requirements (GDRCopy, huge pages). At small per-GPU batches, the statistics and update work may not hide behind the MoE GEMMs.
 
+Online EPLB sets host copy threads per GPU to `min(16, max(4, cpu_count_per_gpu / 2))` by default. Set `TLLM_LOAD_BALANCE_NUM_COPY_THREADS` to override this count. For DeepSeek-R1 NVFP4 at `dep32` (9 slots per rank, `layer_updates_per_iter: 1`) on a GB300 generation server, `TLLM_LOAD_BALANCE_NUM_COPY_THREADS=8` reduces CPU contention. The safe thread count depends on expert bytes copied per iteration (`slots_per_rank × layer_updates_per_iter × bytes_per_expert`). Do not lower this cap for larger slot counts, `layer_updates_per_iter > 1`, or larger dtypes (FP8/BF16) without measuring copy stalls.
+
 Usage: [`examples/wide_ep/ep_load_balancer/README.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/wide_ep/ep_load_balancer/README.md).
 
 ### Distributed Weight Data Parallelism (DWDP)
@@ -618,9 +654,9 @@ Every server of a DWDP group must set the same `enable_dense`: setup compares it
 
 ### MoE Perf Dashboard
 
-The **MoE Perf Dashboard** publishes MoE performance of typical workloads on key models. The recommended configuration in this guide is summarized from these sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
+The **MoE Perf Dashboard** publishes the latest sweep results for typical workloads on key models. The backend recommendations in this guide are based on the `1.4.0rc3` sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
 
-Covered Models with MoE Configuration:
+MoE configurations used for the `1.4.0rc3` backend recommendations
 
 | Model | `num_experts` | `top_k` | `hidden_size` | `intermediate_size` |
 |---|---|---|---|---|

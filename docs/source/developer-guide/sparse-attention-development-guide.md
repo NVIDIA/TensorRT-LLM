@@ -178,15 +178,28 @@ block_sparse_inputs = self.block_sparse_attn_predict(q, k, v, metadata, forward_
 ```
 
 `prepare_sparse_runtime_params` in `sparse/hooks.py` runs all three hooks once
-per call regardless of whether the backend carries `SparseParams`, applies the
-SkipSoftmax threshold schedule when the backend carries `SkipSoftmaxParams`,
-and returns a new per-call `SparseRuntimeParams` built from the caller's
-`AttentionForwardArgs.sparse_runtime_params` plus the hook results. The core
-forward assigns the returned carrier back to that field before FMHA dispatch.
-Backends that need runtime state outside the three hooks (DSA's auxiliary pool
-pointer, DeepSeek-V4's per-token KV lengths) write it into the caller's carrier
-before or inside their hooks, and `prepare_sparse_runtime_params` carries those
-fields over.
+per call, even when the backend has no `SparseParams`. The hooks return
+predictions. Preparation writes them to `forward_args.sparse_runtime_params`
+in place, clears missing predictions and applies the SkipSoftmax thresholds
+last. It preserves other fields that backends set, such as DSA's auxiliary
+pool pointer and DeepSeek V4's per-token KV lengths.
+
+Give each backend call its own `AttentionForwardArgs` and `SparseRuntimeParams`,
+including retries after a failed call. To preserve a template, copy both
+objects before the call.
+
+```python
+from dataclasses import replace
+
+args = replace(template, sparse_runtime_params=replace(template.sparse_runtime_params))
+```
+
+This shallow copy still shares tensor storage.
+Clone views such as RocketKV offsets before the next step reuses their buffer.
+
+Only read fields back from the original arguments if the backend writes them
+there. For DeepSeek V4, use the returned output.
+
 `AttentionForwardArgs.sparse_backend_args` carries
 algorithm inputs from the module to the backend, while
 `AttentionForwardArgs.sparse_runtime_params` carries the complete lowered state

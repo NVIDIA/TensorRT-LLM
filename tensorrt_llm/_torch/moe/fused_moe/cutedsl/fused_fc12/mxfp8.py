@@ -28,6 +28,8 @@ Its weights are the Cutlass MXFP8 layout plus a gate/up interleave of FC1
 FC12 kernel the NVFP4 leaf runs, so the two share no code here.
 """
 
+from typing import ClassVar, NamedTuple
+
 import torch
 
 from tensorrt_llm._utils import get_sm_version
@@ -35,7 +37,11 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from .....autotuner import AutoTuner
-from .....cute_dsl_utils import MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS
+from .....cute_dsl_utils import (
+    MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS,
+    MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS,
+    MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
+)
 from .....locality_domain.policy import PartitionPlan
 from .....locality_domain_utils import (
     _copy_to_new_cuda_allocation,
@@ -43,6 +49,9 @@ from .....locality_domain_utils import (
 )
 from .....model_config import ModelConfig
 from .....utils import ActivationType, AuxStreamType, swizzle_sf, unswizzle_sf
+from ....core.cutedsl.autotune.runners.mxfp8 import CuteDslFusedMoEMxfp8Runner
+from ....core.cutedsl.experts.fused_fc12.mxfp8 import fused_fc12_mxfp8_experts, prepare_mxfp8_output
+from ....core.cutedsl.routing import moe_sort
 from ...activation import (
     DEFAULT_MOE_ACTIVATION,
     ActivationParamShape,
@@ -74,7 +83,52 @@ from ...routing import BaseMoeRoutingMethod
 from ..identity import KERNEL_FUSED_FC12, PROVIDER_TRTLLM, TECHNIQUE_CUTEDSL
 from ..kernel_inputs import finalize_routing_scales
 from ..locality_domain import CuteDslLocalityDomainMixin
-from ..runners import CuteDslFusedMoEMxfp8Runner
+
+
+class Mxfp8FusedFc12SmSpec(NamedTuple):
+    """How the MXFP8 fused FC12 leaf runs on one SM version."""
+
+    # The ``torch.ops.trtllm`` op of the full-GPU path.
+    op_name: str
+    # The CuTe DSL dependencies ``can_implement`` requires, each with what it
+    # provides (for the rejection message).
+    deps: tuple[tuple[MoEDep, str], ...]
+    # Whether the op's workspace reset quantizes raw BF16/FP16 input, so
+    # ``quantize_input`` can leave it raw.
+    fuses_input_quant: bool
+
+
+# Older Rubin CuTe DSL builds miscompile the kernel's MXFP8 path.
+_RUBIN_SPEC = Mxfp8FusedFc12SmSpec(
+    op_name="cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
+    deps=(
+        (MoEDep.CUTEDSL_RUBIN, "the Rubin helpers"),
+        (
+            MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN,
+            "the cutlass.memory / cutlass.tensor_utils submodules",
+        ),
+    ),
+    fuses_input_quant=True,
+)
+# The SM100 port needs the same submodules plus the Blackwell helpers, and its
+# op quantizes raw input in a separate launch.
+_BLACKWELL_SPEC = Mxfp8FusedFc12SmSpec(
+    op_name="cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell",
+    deps=(
+        (
+            MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL,
+            "the cutlass.memory / cutlass.tensor_utils submodules and Blackwell helpers",
+        ),
+    ),
+    fuses_input_quant=False,
+)
+# SM version -> how the leaf runs there, built from the per-op SM tuples in
+# cute_dsl_utils.py that the runners check. To add an SM, add it there and to
+# ``descriptor.doc`` below.
+_SM_SPECS: dict[int, Mxfp8FusedFc12SmSpec] = {
+    **{sm: _RUBIN_SPEC for sm in MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS},
+    **{sm: _BLACKWELL_SPEC for sm in MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS},
+}
 
 
 @register_moe_impl
@@ -104,6 +158,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         identity=MoEImplId(PROVIDER_TRTLLM, TECHNIQUE_CUTEDSL, KERNEL_FUSED_FC12, "mxfp8"),
         scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
         capabilities=MoEStaticCapability(
+            supports_graph_padding_trim=True,
             supports_apply_router_weight_on_input=True,
         ),
         # The persistent FC2 tiles wait on FC1 tiles of the same grid.
@@ -115,7 +170,12 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         "finalize persistent CuTe DSL grouped GEMM.",
     )
 
-    sm_support = SmSupport(allowed=frozenset({100, 103, 107}))
+    # SM version -> op, dependencies and input-quantization fusion. Eligibility,
+    # the full-GPU dispatch and the tests' gates read this table; the
+    # locality-domain split op is Rubin-only and needs no row (its plan is
+    # never enabled off SM107).
+    sm_specs: ClassVar[dict[int, Mxfp8FusedFc12SmSpec]] = _SM_SPECS
+    sm_support = SmSupport(allowed=frozenset(sm_specs))
     # The kernel writes a bfloat16 output.
     supported_dtypes = BF16_ONLY
 
@@ -218,24 +278,8 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
                 f"{cls.__name__} only has a fused-finalize FC2",
             )
 
-        # Older Rubin CuTe DSL builds miscompile the kernel's MXFP8 path; the
-        # SM100 port needs the same submodules plus the Blackwell helpers.
-        if d.env.sm == 107:
-            deps = (
-                (MoEDep.CUTEDSL_RUBIN, "the Rubin helpers"),
-                (
-                    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_RUBIN,
-                    "the cutlass.memory / cutlass.tensor_utils submodules",
-                ),
-            )
-        else:
-            deps = (
-                (
-                    MoEDep.CUTEDSL_MXFP8_FUSED_FC12_BLACKWELL,
-                    "the cutlass.memory / cutlass.tensor_utils submodules and Blackwell helpers",
-                ),
-            )
-        for dep, needs in deps:
+        # check_sm admitted the SM, so the table has it.
+        for dep, needs in cls.sm_specs[d.env.sm].deps:
             if not d.env.has_dep(dep):
                 return _reject(
                     MoERejectReason.DEP_MISSING,
@@ -295,13 +339,25 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         self.tune_max_num_tokens = moe_tune_max_num_tokens(
             model_config, self.num_slots, routing_method.get_experts_per_token()
         )
-        # SM107 runs the Rubin kernel, SM100/SM103 its Blackwell port; both ops
-        # share the input contract.
+        # Selects the row of ``sm_specs`` (``_sm_spec``): SM107 runs the Rubin
+        # kernel, SM100/SM103 its Blackwell port; both ops share the input
+        # contract.
         self._sm_version = get_sm_version()
         self._init_output_memset_and_locality_domain(model_config)
         self._weights_created = False
         if not model_config.skip_create_weights_in_init:
             self.create_weights()
+
+    @property
+    def _sm_spec(self) -> Mxfp8FusedFc12SmSpec:
+        """This GPU's row of ``sm_specs``."""
+        spec = type(self).sm_specs.get(self._sm_version)
+        if spec is None:
+            raise ValueError(
+                f"{type(self).__name__} supports SM {sorted(type(self).sm_specs)}, "
+                f"got SM {self._sm_version}"
+            )
+        return spec
 
     def create_weights(self) -> None:
         if self._weights_created:
@@ -380,10 +436,11 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
 
         Only the Rubin kernel fuses the quantization into its reset launch;
         the Blackwell op quantizes raw input in a separate launch, so on
-        SM100/SM103 the native quantizer is used directly.
+        SM100/SM103 the native quantizer is used directly
+        (``Mxfp8FusedFc12SmSpec.fuses_input_quant``).
         """
         return (
-            self._sm_version == 107
+            self._sm_spec.fuses_input_quant
             and x.dtype in (torch.bfloat16, torch.float16)
             and x.dim() == 2
             and x.is_contiguous()
@@ -534,34 +591,6 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         )
         return runner(inputs, tactic=best_tactic)
 
-    def _memset_moe_output(
-        self,
-        moe_output: torch.Tensor,
-        tile_idx_to_mn_limit: torch.Tensor,
-        expanded_idx_to_permuted_idx: torch.Tensor,
-        permuted_idx_to_expanded_idx: torch.Tensor,
-        num_non_exiting_tiles: torch.Tensor,
-        tile_size: int,
-        top_k: int,
-        enable_alltoall: bool,
-    ) -> None:
-        """Zero the rows this rank finalizes.
-
-        It runs on the current stream: it reads ``moe_sort``'s outputs and the
-        fused op needs it at once, so an aux-stream fork would overlap nothing.
-        """
-        torch.ops.trtllm.moe_output_memset_inplace(
-            input=moe_output,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
-            tile_tokens_dim=tile_size,
-            top_k=top_k,
-            ep_size=self.mapping.moe_ep_size,
-            enable_alltoall=enable_alltoall,
-        )
-
     def _run_moe_mxfp8_locality_domain(
         self,
         x: torch.Tensor,
@@ -586,14 +615,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         slot_start = self.slot_start
         shards = self._locality_domain_weight_shards
 
-        (
-            tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx,
-            total_num_padded_tokens,
-            num_non_exiting_tiles,
-        ) = torch.ops.trtllm.moe_sort(
+        tables = moe_sort(
             token_selected_experts=token_selected_experts,
             token_final_scales=token_final_scales,
             num_experts=self.num_slots,
@@ -603,24 +625,15 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             tile_tokens_dim=tile_size,
         )
 
-        # Same rule as run_moe_mxfp8_impl: in the dense case the op's parent
-        # reset launch clears the whole output for both shards before the
-        # fork; alltoall with ep > top_k, or an output past the reset kernel's
-        # Int32 element count, keeps the row memset.
-        zero_output_in_kernel = (
-            not enable_alltoall or self.mapping.moe_ep_size <= effective_top_k
-        ) and moe_output.numel() <= self._ZERO_OUTPUT_MAX_ELEMENTS
-        if not zero_output_in_kernel:
-            self._memset_moe_output(
-                moe_output,
-                tile_idx_to_mn_limit,
-                expanded_idx_to_permuted_idx,
-                permuted_idx_to_expanded_idx,
-                num_non_exiting_tiles,
-                tile_size,
-                effective_top_k,
-                enable_alltoall,
-            )
+        zero_output_in_kernel = prepare_mxfp8_output(
+            moe_output,
+            tables,
+            tile_size,
+            effective_top_k,
+            self.mapping.moe_ep_size,
+            enable_alltoall,
+            self._ZERO_OUTPUT_MAX_ELEMENTS,
+        )
 
         fc_alpha, fc1_norm_const = self._fused_fc12_constants(x.device)
         torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_locality_domain_inplace_rubin(
@@ -631,10 +644,10 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             fc1_weight_scale_0=shards[0]["fc31_weight_block_scale"].view(torch.uint8),
             fc1_weight_scale_1=shards[1]["fc31_weight_block_scale"].view(torch.uint8),
             fc1_alpha=fc_alpha,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
+            tile_idx_to_group_idx=tables.tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit=tables.tile_idx_to_mn_limit,
+            permuted_idx_to_expanded_idx=tables.permuted_idx_to_expanded_idx,
+            num_non_exiting_tiles=tables.num_non_exiting_tiles,
             fc1_norm_const=fc1_norm_const,
             fc2_weight_0=shards[0]["w2_weight"],
             fc2_weight_1=shards[1]["w2_weight"],
@@ -668,14 +681,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         esp = self.expert_size_per_partition
         slot_start = self.slot_start
 
-        (
-            tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx,
-            total_num_padded_tokens,
-            num_non_exiting_tiles,
-        ) = torch.ops.trtllm.moe_sort(
+        tables = moe_sort(
             token_selected_experts=token_selected_experts,
             token_final_scales=token_final_scales,
             num_experts=self.num_slots,
@@ -685,62 +691,30 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
             tile_tokens_dim=tile_size,
         )
 
-        # The fused finalize scatter-adds into moe_output, so the rows this
-        # rank produces must be zero on entry. In the dense case (the same
-        # condition under which moe_output_memset_inplace falls back to a full
-        # cudaMemsetAsync) the fused op clears the whole output itself: on
-        # SM107 inside its workspace reset launch, saving the memset launch;
-        # on SM100/SM103 with a full memset ahead of the kernel. Alltoall with
-        # ep > top_k keeps the sparse row memset, and so does an output past
-        # the Rubin reset kernel's Int32 element count.
-        zero_output_in_kernel = (
-            not enable_alltoall or self.mapping.moe_ep_size <= effective_top_k
-        ) and moe_output.numel() <= self._ZERO_OUTPUT_MAX_ELEMENTS
-        if not zero_output_in_kernel:
-            self._memset_moe_output(
-                moe_output,
-                tile_idx_to_mn_limit,
-                expanded_idx_to_permuted_idx,
-                permuted_idx_to_expanded_idx,
-                num_non_exiting_tiles,
-                tile_size,
-                effective_top_k,
-                enable_alltoall,
-            )
-
         fc_alpha, fc1_norm_const = self._fused_fc12_constants(x.device)
-        fused_fc12_op = (
-            torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin
-            if self._sm_version == 107
-            else torch.ops.trtllm.cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell
-        )
-        # The block scales are stored int32-packed (4 UE8M0 per int32 along
-        # K); the kernel reads them as a [E, N, K/32] byte matrix.
-        fused_fc12_op(
-            input=x,
-            fc1_weight=self.w3_w1_weight,
-            input_scale=x_sf,
-            fc1_weight_scale=self.quant_scales.fc31_weight_block_scale.view(torch.uint8),
-            fc1_alpha=fc_alpha,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
-            fc1_norm_const=fc1_norm_const,
-            fc2_weight=self.w2_weight,
-            fc2_weight_scale=self.quant_scales.fc2_weight_block_scale.view(torch.uint8),
-            fc2_alpha=fc_alpha,
-            output=moe_output,
-            token_final_scales=token_final_scales,
+        return fused_fc12_mxfp8_experts(
+            x,
+            x_sf,
+            self.w3_w1_weight,
+            self.quant_scales.fc31_weight_block_scale,
+            self.w2_weight,
+            self.quant_scales.fc2_weight_block_scale,
+            fc_alpha,
+            fc1_norm_const,
+            tables,
+            token_final_scales,
+            moe_output,
+            op_name=self._sm_spec.op_name,
             num_experts=self.num_slots,
-            top_k=effective_top_k,
             num_local_experts=esp,
             local_expert_offset=slot_start,
+            top_k=effective_top_k,
             tile_size=tile_size,
+            ep_size=self.mapping.moe_ep_size,
+            enable_alltoall=enable_alltoall,
+            max_reset_elements=self._ZERO_OUTPUT_MAX_ELEMENTS,
             swiglu_limit=self.act_clamp,
-            zero_output=zero_output_in_kernel,
         )
-        return moe_output
 
     # ------------------------------------------------------------------
     # Locality domain

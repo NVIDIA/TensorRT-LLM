@@ -37,9 +37,11 @@ The deployment guides below provide more detailed instructions for serving speci
    deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.md
    deployment-guide-for-qwen3-on-trtllm.md
    deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.md
-   deployment-guide-for-qwen3.8-flash-next-on-trtllm.md
+   deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.md
    deployment-guide-for-kimi-k3-on-trtllm.md
    deployment-guide-for-kimi-k3.1-pro-on-trtllm.md
    deployment-guide-for-glm-5-on-trtllm.md
    deployment-guide-for-glm-5.3-flash-on-trtllm.md
    deployment-guide-for-minimax-m3-on-trtllm.md
+   deployment-guide-for-mistral-large-4-on-trtllm.md
+   deployment-guide-for-inkling-2-small-on-trtllm.md

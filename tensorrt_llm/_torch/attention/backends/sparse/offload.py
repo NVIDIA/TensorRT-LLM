@@ -49,8 +49,13 @@ from .offload_kernels import select_sparse_history_units
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor import llm_request
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        KVCacheManagerV2 as _OffloadBase,
+    )
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig
+else:
+    _OffloadBase = object
 
 # Attention metadata holding a SparseOffloadState: the eager one, and the CUDA
 # graph metadata, which share theirs through the graph buffer pool.
@@ -343,7 +348,7 @@ class _SparseBatchMember:
     blocks: int
 
 
-class SparseOffloadCacheMixin:
+class SparseOffloadCacheMixin(_OffloadBase):
     """KV cache manager side of sparse KV cache offload, model-agnostic.
 
     Mix in before ``KVCacheManagerV2``. Call ``_init_sparse_offload`` before the
@@ -713,16 +718,27 @@ class SparseOffloadCacheMixin:
         cache again would exceed the sparse cache's one-token bound between
         capacity and history. No growth is recorded, so a skipped step reverts
         nothing.
+
+        A step a KV-moving connector kept (`keep_generation_allocation`) also
+        leaves capacity beyond history, but goes to the base manager, which
+        consumes the retained allocation without growing it.
         """
         if self._enable_kv_cache_offload:
             if self._sparse_batch is not None:
                 self._sparse_batch.wait_published()
             cache = self.kv_cache_map.get(req.py_request_id)
-            if cache is not None and cache.is_active and cache.capacity > cache.history_length:
+            if (
+                cache is not None
+                and cache.is_active
+                and cache.capacity > cache.history_length
+                and req.py_request_id not in self._retained_generation_allocations
+            ):
                 return True
         return super().try_allocate_generation(req)
 
     def revert_allocate_generation(self, req: llm_request.LlmRequest) -> None:
+        # Only the revert shrinks the cache and must wait for the published
+        # batch; keeping a skipped step's allocation frees no page.
         if self._sparse_batch is not None:
             self._sparse_batch.wait_published()
         super().revert_allocate_generation(req)

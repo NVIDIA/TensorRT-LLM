@@ -60,6 +60,7 @@ def _request(mm_data=None):
         sampling_config=None,
         py_multimodal_data=mm_data,
         raise_if_validation_failed=Mock(),
+        child_requests=[],
     )
 
 
@@ -164,6 +165,8 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
         "_handle_canceled_requests",
         "_handle_responses",
         "_handle_guided_decoder_errors",
+        "_handle_nonfinite_logits",
+        "_merge_pending_transfer_responses",
         "_maybe_prefetch_next_iter_mm_encoders",
         "_submit_encoder_step",
         "_run_encoder_step",
@@ -378,9 +381,10 @@ def test_executor_loop_failed_forward_keeps_response_gather_parity(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _error_executor():
+def _error_executor() -> PyExecutor:
     """Executor shell exposing only what the non-ADP _handle_errors path touches."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor._error_budget = Mock()
     executor._fatal_error = None
     executor.enable_attention_dp = False
@@ -644,6 +648,8 @@ def _terminating_executor():
     executor.async_transfer_manager = Mock()
     executor._disagg_pp_termination_handler = None
     executor._do_terminate_request = Mock()
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     return executor
 
 
@@ -655,7 +661,14 @@ def test_terminate_request_defers_free_while_transfer_holds_a_claim():
     _terminate_request, which would otherwise double-free.
     """
     executor = _terminating_executor()
-    request = SimpleNamespace(py_request_id=7, is_dummy_request=False)
+    request = SimpleNamespace(
+        py_request_id=7,
+        is_dummy_request=False,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
+    )
     executor.async_transfer_manager.requests_in_transfer.return_value = {7: request}
 
     PyExecutor._terminate_request(executor, request)

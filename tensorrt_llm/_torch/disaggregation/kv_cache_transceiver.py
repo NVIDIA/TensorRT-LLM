@@ -19,7 +19,7 @@ from tensorrt_llm.mapping import Mapping
 from ..pyexecutor.config_utils import resolve_cache_transceiver_config
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ..pyexecutor.kv_cache.mamba_cache_manager import (
-    BaseMambaCacheManager, CppMambaHybridCacheManager,
+    BaseMambaCacheManager, CppMambaHybridCacheManager, MambaCacheManager,
     MambaHybridCacheManagerV2, MixedMambaHybridCacheManager)
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import KVCacheManager
@@ -112,7 +112,6 @@ def _validate_disagg_inflight_cancel_config(
 
 
 def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
-
     return WorldConfig(tensor_parallelism=mapping.tp_size,
                        pipeline_parallelism=mapping.pp_size,
                        context_parallelism=mapping.cp_size,
@@ -120,6 +119,29 @@ def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
                        gpus_per_node=mapping.gpus_per_node,
                        device_ids=None,
                        enable_attention_dp=mapping.enable_attention_dp)
+
+
+def validate_transfer_mapping(mapping: Mapping) -> None:
+    """Check the cache layout before the C++ transceiver registers its pools.
+
+    Args:
+        mapping: Parallel layout of the local cache.
+    """
+    if mapping.cp_size == 1:
+        return
+    # The C++ transceiver interprets CP ranks as Helix page owners. Ulysses splits heads.
+    if not mapping.has_cp_helix():
+        raise ValueError(
+            f"Unsupported context parallelism for KV transfer "
+            f"(cp_size={mapping.cp_size}, cp_type={mapping.cp_config.get('cp_type')}). "
+            "Transfer supports only cp_size == 1 or helix CP.")
+    # The peer treats recurrent state as replicated when attention DP uses
+    # multiple TP ranks. It cannot identify a shard within the local CP group.
+    if (mapping.enable_attention_dp and mapping.tp_size > 1
+            and mapping.helix_adp_local_tp):
+        raise ValueError(
+            "Helix KV transfer does not support helix_adp_local_tp=True "
+            "with attention DP and tp_size > 1.")
 
 
 def create_kv_cache_transceiver(
@@ -478,6 +500,10 @@ class KvCacheTransceiver(ABC):
         """Return True when no receive-side transfer remains in flight."""
         raise NotImplementedError
 
+    def has_pending_gen_receives(self) -> bool:
+        """Check for local generation work without running a collective."""
+        return not self.check_gen_transfer_complete()
+
     @abstractmethod
     def cancel_request(self, req: LlmRequest) -> bool:
         """Best-effort cancellation of ``req``'s in-flight transfers.
@@ -631,6 +657,15 @@ class KvCacheTransceiver(ABC):
         """
         self.shutdown()
 
+    def set_execution_stream(self, stream: Any) -> bool:
+        """Register the stream the model forwards run on (after warmup).
+
+        Implementations that copy received KV on the GPU order those copies
+        on this stream, so a copy never runs concurrently with a forward.
+        Returns whether the stream is in use; no-op (False) by default.
+        """
+        return False
+
     def shutdown(self) -> None:
         """Idempotently stop the transceiver and release registered resources.
 
@@ -641,13 +676,15 @@ class KvCacheTransceiver(ABC):
 
 class BindKvCacheTransceiver(KvCacheTransceiver):
 
-    def __init__(self,
-                 mapping: Mapping,
-                 dist: Distributed,
-                 kv_cache_manager: KVCacheManager,
-                 attention_type: AttentionTypeCpp,
-                 cache_transceiver_config: CacheTransceiverConfig,
-                 mamba_cache_manager: Optional[BaseMambaCacheManager] = None):
+    def __init__(
+        self,
+        mapping: Mapping,
+        dist: Distributed,
+        kv_cache_manager: KVCacheManager,
+        attention_type: AttentionTypeCpp,
+        cache_transceiver_config: CacheTransceiverConfig,
+        mamba_cache_manager: Optional[MambaCacheManager
+                                      | CppMambaHybridCacheManager] = None):
         logger.warning_once(
             "The C++ cache transceiver "
             "(cache_transceiver_config.transceiver_runtime='CPP' or None) is "
@@ -661,6 +698,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             "https://github.com/NVIDIA/TensorRT-LLM#deprecation-policy",
             key="deprecated_cpp_cache_transceiver")
         _validate_disagg_inflight_cancel_config(cache_transceiver_config)
+        validate_transfer_mapping(mapping)
         world_config = mapping_to_world_config(mapping)
         # Filter out mamba/recurrent state layers (kv_heads == 0) so that
         # CacheState::ModelConfig::mNbKvHeadsPerLayer only contains attention
@@ -712,7 +750,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 rnn_layer_num_per_pp_rank = dist.pp_allgather(
                     mamba_cache_manager.local_num_mamba_layers)
             else:
-                # MixedMambaHybridCacheManager with PythonMambaCacheManager.
+                # The standalone manager holds its layer offsets in the Python implementation.
                 rnn_layer_num_per_pp_rank = dist.pp_allgather(
                     len(mamba_cache_manager._impl.mamba_layer_offsets))
                 logger.info(
@@ -722,6 +760,24 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
         if cache_transceiver_config.kv_cache_bounce_size_mb > 0:
             logger.warning(
                 "kv_cache_bounce_size_mb (the transfer-agent bounce buffer) is only supported by "
+                "the Python (v2) transceiver; ignored on the C++ transceiver path"
+            )
+        explicit_fields = getattr(cache_transceiver_config, "model_fields_set",
+                                  ())
+        ignored_nixl_fields = sorted(field for field in (
+            "nixl_progress_thread_delay_us",
+            "nixl_num_workers",
+            "enable_nixl_numa_affinity",
+        ) if field in explicit_fields or (
+            field == "nixl_num_workers"
+            and cache_transceiver_config.nixl_num_workers is not None
+        ) or (
+            field == "nixl_progress_thread_delay_us" and
+            cache_transceiver_config.nixl_progress_thread_delay_us is not None))
+        if ignored_nixl_fields:
+            logger.warning(
+                f"{', '.join(ignored_nixl_fields)} "
+                f"{'is' if len(ignored_nixl_fields) == 1 else 'are'} only supported by "
                 "the Python (v2) transceiver; ignored on the C++ transceiver path"
             )
 

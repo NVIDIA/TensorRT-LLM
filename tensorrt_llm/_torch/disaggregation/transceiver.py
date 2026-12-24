@@ -56,6 +56,7 @@ from tensorrt_llm._torch.disaggregation.native.retirement import (
     RetirementDeadline,
 )
 from tensorrt_llm._torch.disaggregation.native.transfer import (
+    RankInfoRegistration,
     ReceiveAdmissionFenced,
     RxSession,
     TransferWorker,
@@ -73,16 +74,22 @@ from tensorrt_llm._torch.disaggregation.resource.cache_reuse import (
     CacheReuseAdapter,
     create_cache_reuse_adapter,
 )
-from tensorrt_llm._torch.disaggregation.resource.utils import get_pool_view_slot_bytes
+from tensorrt_llm._torch.disaggregation.resource.dkv import get_dkv_layout
+from tensorrt_llm._torch.disaggregation.resource.utils import (
+    get_pool_view_slot_bytes,
+    is_standalone_draft_group,
+)
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.pyexecutor import hang_detector
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
     KVCacheManagerV2,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    CacheTypeCpp,
+    cache_keeps_recurrent_state,
+)
 from tensorrt_llm._utils import ENABLE_MULTI_DEVICE, mpi_comm, mpi_disabled, nvtx_range
 from tensorrt_llm.bindings import DataType, LlmRequestState
 from tensorrt_llm.bindings.executor import ContextPhaseParams
@@ -336,7 +343,7 @@ def _select_lifecycle_ownership(
 
 
 def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
-    """This rank's (paged, STATE) KV bytes in a chunk, as the mappers move them.
+    """This rank's (page-sharded, uniform across CP ranks) bytes in a chunk.
 
     Per view, the valid block count (one slot for STATE) times the view's transferable slot
     region. The sum is expected_write_bytes: verified-reuse admission compares the sender's
@@ -347,7 +354,7 @@ def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
     """
     if page_table is None:
         return 0, 0
-    paged_bytes = state_bytes = 0
+    paged_bytes = uniform_bytes = 0
     for lg_id, block_ids in enumerate(chunk.block_ids_per_layer_groups):
         if block_ids is None or block_ids.size == 0:
             continue
@@ -363,11 +370,14 @@ def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
             if lg.kind == CacheKind.STATE:
                 # STATE: one slot per request; the transfer covers each
                 # view region once regardless of the block count.
-                state_bytes += view_bytes
+                uniform_bytes += view_bytes
+            elif is_standalone_draft_group(lg):
+                # Equal head shards on every CP rank, even for an uneven final target block.
+                uniform_bytes += n * view_bytes
             else:
                 # Paged: n blocks, each covering the view's regions.
                 paged_bytes += n * view_bytes
-    return paged_bytes, state_bytes
+    return paged_bytes, uniform_bytes
 
 
 @dataclass
@@ -421,8 +431,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     # Helix GEN idle probe; _init_sync_policy sets the instance value.
     _gen_idle_probe: bool = False
     _gen_deferred_receives: int = 0
-    _pending_rank_info_admissions: Optional[dict[int, tuple[LlmRequest, Optional[str]]]] = None
+    _pending_rank_info_admissions: (
+        dict[int, tuple[LlmRequest, RankInfoRegistration | str | None]] | None
+    ) = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
+    # Whether the context-side consensus spans TP x CP (Ulysses CP); set by _init_sync_policy.
+    _ctx_sync_over_cp: bool = False
 
     @property
     def consumes_transfer_buffer(self) -> bool:
@@ -525,6 +539,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             f"KvCacheTransceiverV2 setup: rank={rank} creating TransferWorker "
             "(native NIXL agent init + KV memory registration)"
         )
+        from tensorrt_llm._torch.disaggregation.nixl.agent import (
+            NixlTransferAgent as _SelectedAgent,
+        )
+
+        if _SelectedAgent is not None and _SelectedAgent.__name__ != "BindingsNixlTransferAgent":
+            explicit_fields = getattr(cache_transceiver_config, "model_fields_set", ())
+            explicit_nixl_tuning = sorted(
+                field
+                for field in (
+                    "nixl_progress_thread_delay_us",
+                    "nixl_num_workers",
+                    "enable_nixl_numa_affinity",
+                )
+                if field in explicit_fields
+            )
+            if explicit_nixl_tuning and mapping.rank == 0:
+                logger.warning(
+                    f"Pure-Python NIXL agent ignores C++ transfer-agent tuning options "
+                    f"({', '.join(explicit_nixl_tuning)}); use the C++ NIXL bindings agent "
+                    "(TRTLLM_USE_PY_NIXL_KVCACHE=0) to apply them."
+                )
+
         self._transfer_worker = TransferWorker(
             TransferWorkerConfig(
                 kv_cache_manager=kv_cache_manager,
@@ -546,6 +582,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # arena shared by send and receive); 0 disables it.
                 agent_buffer_size_mb=cache_transceiver_config.kv_cache_bounce_size_mb,
                 agent_bounce_params=cache_transceiver_config.agent_bounce_params,
+                agent_progress_thread_delay_us=(
+                    cache_transceiver_config.nixl_progress_thread_delay_us
+                ),
+                agent_num_workers=cache_transceiver_config.nixl_num_workers,
+                agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None
@@ -572,8 +613,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._exchange_rank_info()
         logger.info(f"KvCacheTransceiverV2 setup: rank={rank} complete")
 
-        self._send_sessions: Dict[int, TxSessionBase] = {}
-        self._recv_sessions: Dict[int, RxSessionBase] = {}
+        self._send_sessions: Dict[int, TxSession] = {}
+        self._recv_sessions: Dict[int, RxSession] = {}
         self._send_reqs = {}
         self._recv_reqs = {}
         self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
@@ -675,19 +716,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """
         return 1 if mapping.enable_attention_dp else max(1, mapping.tp_size)
 
-    def _request_kv_bytes(self, req: LlmRequest, paged_bytes: int, state_bytes: int) -> int:
+    def _request_kv_bytes(self, req: LlmRequest, paged_bytes: int, uniform_bytes: int) -> int:
         """KV bytes the request's transfer moves into the TP and CP ranks of this PP stage.
 
         A metric only. The C++ transceiver can sum what every rank received, PP stages
-        included. This computes that sum for this PP stage alone from this rank's paged
-        and STATE bytes (_chunk_bytes_by_kind), with no collective. Both scale by the
-        TP factor. Each CP rank also holds a STATE (recurrent) slot of the same size, so
-        STATE bytes scale by the CP size too. Paged bytes follow the prompt blocks each
-        CP rank holds instead (_request_paged_bytes).
+        included. Recurrent state and complete draft head shards contribute equally on
+        each CP rank. Only the target cache scales with this rank's share of prompt blocks.
         """
         tp_paged = paged_bytes * self._kv_size_rank_factor
-        tp_state = state_bytes * self._kv_size_rank_factor
-        return self._request_paged_bytes(req, tp_paged) + tp_state * self._mapping.cp_size
+        tp_uniform = uniform_bytes * self._kv_size_rank_factor
+        if self._ctx_sync_over_cp:
+            # Ulysses splits heads across TP and CP. Each rank holds all prompt positions.
+            return (tp_paged + tp_uniform) * self._mapping.cp_size
+        return self._request_paged_bytes(req, tp_paged) + tp_uniform * self._mapping.cp_size
 
     def _request_paged_bytes(self, req: LlmRequest, paged_bytes: int) -> int:
         """Request-total paged bytes, given this CP rank's paged bytes times the TP factor.
@@ -709,10 +750,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     def _init_sync_policy(self):
         m = self._mapping
-        # The ctx side never syncs over CP: helix pairs a cp=1 context instance
-        # with a cp=N generation instance (see attention/peer.py check_peer_compatible),
-        # so on the context side the CP group is always a single rank.
-        self._ctx_need_tp_sync = m.tp_size > 1 and not m.enable_attention_dp
+        # The ctx side never syncs over helix CP: helix pairs a cp=1 context instance
+        # with a cp=N generation instance (see attention/peer.py check_peer_compatible).
+        # Ulysses CP ranks hold TP shares of every request, so they sync with the TP ranks.
+        self._ctx_sync_over_cp = m.cp_size > 1 and m.has_cp_ulysses()
+        ctx_sync_size = m.tp_size * (m.cp_size if self._ctx_sync_over_cp else 1)
+        # Ulysses exposes the combined TP and CP ranks as one transfer TP group.
+        self._ctx_need_tp_sync = ctx_sync_size > 1 and not m.enable_attention_dp
         self._ctx_need_pp_sync = m.pp_size > 1
         if m.enable_attention_dp:
             # DP groups schedule independently, but the PP or helix CP ranks of
@@ -761,21 +805,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             and mapping.world_size == mapping.tp_size * mapping.cp_size
         )
 
-    def _any_rank_has_recv_sessions(self) -> bool:
-        """Whether any rank of the group has a receive in progress.
-
-        Counts what the full consensus would act on, as the idle-poll skip does
-        (_consensus_outcome's local_session_count): sessions, receives admitted
-        but not started yet, RankInfo admissions that start their session only
-        inside _poll_rank_info_admissions, and coordinated start failures.
-        """
-        local = (
+    def _local_receive_count(self) -> int:
+        """Count active, deferred, registering and retiring generation receives."""
+        return (
             len(self._recv_sessions)
             + self._gen_deferred_receives
             + len(self._pending_rank_info_admissions or {})
             + len(self._rank_info_start_failures or {})
-            + int(not self._local_agent_ready())
+            + len(self._cancelled_gen_receives)
         )
+
+    def _any_rank_has_recv_sessions(self) -> bool:
+        """Keep polling if a rank owns a receive or its agent needs recovery."""
+        local = self._local_receive_count() + int(not self._local_agent_ready())
         counts = self._dist.tp_cp_allgather_int64([local])
         return bool(counts.any())
 
@@ -859,6 +901,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._close_sessions_for_shutdown()
             self._transfer_worker.prepare_shutdown()
 
+    def set_execution_stream(self, stream) -> bool:
+        """Order the C++ transfer-agent bounce receive scatters on the forward stream ``stream``.
+
+        Call after warmup / CUDA graph capture: from then on each received chunk is copied into the
+        KV pages between two forwards instead of concurrently with one. The network transfer itself
+        still overlaps the forward.
+        """
+        if stream is None:
+            return False
+        return self._transfer_worker.set_scatter_order_stream(int(stream.cuda_stream))
+
     def shutdown(self) -> None:
         with self._get_shutdown_lock():
             self._shutdown_once()
@@ -903,7 +956,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._recv_sessions.clear()
         self._recv_reqs.clear()
         if self._pending_rank_info_admissions is not None:
-            self._pending_rank_info_admissions.clear()
+            for rid in list(self._pending_rank_info_admissions):
+                self._drop_rank_info_admission(rid)
         self._rank_info_start_failures = None
 
     def __enter__(self):
@@ -911,13 +965,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     def __exit__(self, _exc_type, _exc_val, _exc_tb):
         self.shutdown()
-
-    def _get_mamba_slot_for_request(self, req: LlmRequest) -> Optional[int]:
-        """Get the mamba state slot index for a request, or None."""
-        if isinstance(self._kv_cache_manager, MambaHybridCacheManagerV2):
-            if self._kv_cache_manager.local_num_mamba_layers > 0:
-                return self._kv_cache_manager._request_id_to_state_index[req.py_request_id]
-        return None
 
     def _create_chunk(self, req: LlmRequest) -> Chunk:
         """Just the blocks, for the callers that have no use for the rest of the extent."""
@@ -933,15 +980,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _describe_local(self, req: LlmRequest) -> Chunk:
         """The blocks this rank holds, one list per layer group.
 
-        Every paged group gets ``ceil(prompt_len / tpb)`` entries indexed by block ordinal: the
-        local pool slot, or -1 where this side has nothing there. Eviction and allocation state
-        come straight from the cache manager (``get_block_ordinals``), so ctx and gen never have
-        to agree on *when* a block left the window -- the sender simply pairs the ordinals both
-        sides still hold. The only request-derived bound is prompt_len, which drops the
-        speculative tail and the ctx first-token block (num_extra_kv_tokens slots are not
-        transferred; both sides use prompt_len, so the ranges stay consistent). On the receiver
-        the already-cached prefix is masked so the sender skips it. A STATE group carries one
-        slot, or nothing when this rank has none.
+        Target pages span the prompt on this rank. DKV owners leave holes for other ranks.
+        Each draft head spans the global prompt, including on Helix receivers.
+        Both layouts preserve holes for evicted or unallocated pages and mask the cached prefix.
+        A recurrent group contributes one slot when this rank holds its state.
         """
         adapter = self._reuse_adapter
         tpb = adapter.tokens_per_block
@@ -968,16 +1010,45 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         empty = np.array([], dtype=np.int64)
         groups = []
         kinds = [lg.kind for lg in layer_groups]
+        dkv = get_dkv_layout(self._kv_cache_manager)
         for idx, lg in enumerate(layer_groups):
-            if lg.kind == CacheKind.STATE:
-                slot = self._get_mamba_slot_for_request(req) if lg.pool_views else None
-                group = np.array([slot], dtype=np.int64) if slot is not None else empty
+            if is_standalone_draft_group(lg):
+                length = req.total_input_len_cp if self._mapping.has_cp_helix() else req.prompt_len
+                group = self._positional_window(
+                    adapter.get_block_ordinals(req, idx, lg),
+                    (length + tpb - 1) // tpb,
+                    cached_per_lg[idx] // tpb,
+                )
+            elif lg.kind == CacheKind.STATE:
+                if lg.pool_views:
+                    slot = self._kv_cache_manager.get_request_state_slot(
+                        req.py_request_id, layer_group_id=idx
+                    )
+                    if slot is None:
+                        raise RuntimeError(
+                            f"request {req.py_request_id} has no active recurrent-state slot "
+                            f"in layer group {idx}"
+                        )
+                    group = np.array([slot], dtype=np.int64)
+                else:
+                    group = empty
             else:
                 # Block lists carry beam 0 only (beam-search attention reads
                 # prompt positions through beam 0's block table), so the
                 # positional path applies to every beam width.
                 ordinals = adapter.get_block_ordinals(req, idx, lg)
-                group = self._positional_window(ordinals, prompt_blocks, cached_per_lg[idx] // tpb)
+                if dkv is not None and idx in dkv.life_cycles:
+                    group = self._positional_window(
+                        ordinals,
+                        prompt_blocks,
+                        cached_per_lg[idx] // tpb,
+                        rank=dkv.rank,
+                        stride=dkv.size,
+                    )
+                else:
+                    group = self._positional_window(
+                        ordinals, prompt_blocks, cached_per_lg[idx] // tpb
+                    )
             groups.append(group)
 
         return Chunk(
@@ -990,17 +1061,23 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     @staticmethod
     def _positional_window(
-        ordinals: np.ndarray, prompt_blocks: int, cached_blocks: int
+        ordinals: np.ndarray,
+        prompt_blocks: int,
+        cached_blocks: int,
+        *,
+        rank: int = 0,
+        stride: int = 1,
     ) -> np.ndarray:
         """Fit a manager block table into the prompt's ordinal range.
 
-        Pads with -1 when fewer blocks are allocated than the prompt spans
-        (incremental ctx allocation), truncates the speculative / first-token
-        tail, and masks the receiver's cached prefix.
+        Place local page i at position rank + i * stride. Leave other positions at -1.
+        Drop pages past the prompt and mask cached positions across the full window.
         """
         window = np.full(prompt_blocks, -1, dtype=np.int64)
-        n = min(int(ordinals.size), prompt_blocks)
-        window[:n] = ordinals[:n]
+        # Each DKV rank owns one page per stride. Other positions stay empty.
+        owned = window[rank::stride]
+        n = min(int(ordinals.size), owned.size)
+        owned[:n] = ordinals[:n]
         window[: min(cached_blocks, prompt_blocks)] = -1
         return window
 
@@ -1050,11 +1127,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._context_first_ownership_logged = True
         return True
 
+    def _ctx_sync_allgather(self, obj: object) -> list:
+        """Allgather over the context-side sync group: TP, or TP x CP under Ulysses."""
+        if self._ctx_sync_over_cp:
+            return self._dist.tp_cp_allgather(obj)
+        return self._dist.tp_allgather(obj)
+
     def _ctx_consensus(self, local_ids: list) -> list:
         # TP consensus: ensure all TP ranks have peer info
-        sync_size = self._dist.tp_size if self._ctx_need_tp_sync else 1
-        all_ranks = self._dist.tp_allgather(local_ids) if self._ctx_need_tp_sync else [local_ids]
-        ready_ids = _find_consensus_request_ids(all_ranks, sync_size)
+        all_ranks = self._ctx_sync_allgather(local_ids) if self._ctx_need_tp_sync else [local_ids]
+        ready_ids = _find_consensus_request_ids(all_ranks, len(all_ranks))
 
         # PP consensus: ensure all PP ranks have peer info before promoting.
         # In PP, the first PP rank schedules and propagates to others. If a
@@ -1292,15 +1374,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._gen_need_sync,
             locally_retirable,
             locally_verified,
-            local_session_count=(
-                len(sessions)
-                + self._gen_deferred_receives
-                + len(self._pending_rank_info_admissions or {})
-                + len(self._rank_info_start_failures or {})
-                + len(self._cancelled_gen_receives)
-                if idle_skip
-                else None
-            ),
+            local_session_count=self._local_receive_count() if idle_skip else None,
             locally_timed_out=[
                 rid
                 for rid in candidates
@@ -1403,7 +1477,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             cancelled,
             failed,
             completed,
-            self._dist.tp_allgather,
+            self._ctx_sync_allgather,
             self._ctx_need_tp_sync,
             quiesced,
             locally_timed_out=timed_out,
@@ -1503,9 +1577,22 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                             )
                     continue
                 if self._retirement_blocked(session):
+                    self._cancel_unreached_bounce_writers(session)
                     continue
                 failed.append(rid)
         return completed, failed
+
+    @staticmethod
+    def _cancel_unreached_bounce_writers(session: object) -> None:
+        """Cancel the writers of a blocked bounce receive that no cancel has reached yet.
+
+        A broadcast candidate whose group was not selected never writes and
+        reports only when asked to stop.
+        """
+        if isinstance(session, RxSession) and session._bounce_writers_pending():
+            unsent = session.capture_cancel_targets() - session._cancelled_sender_endpoints
+            if unsent:
+                session.notify_cancel(unsent, nonblocking=True)
 
     def _build_to_process(
         self, sessions: dict, consensus: list, wait_num: int, block_all: bool
@@ -1724,7 +1811,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             req.context_phase_params.first_gen_tokens = first_gen_tokens
             req.context_phase_params.draft_tokens = draft_tokens
 
-    def _get_or_create_send_session(self, req: LlmRequest) -> Optional[TxSessionBase]:
+    def _get_or_create_send_session(self, req: LlmRequest) -> Optional[TxSession]:
         self._ever_had_send_session = True
         rid = get_unique_rid(req)
         assert rid is not None
@@ -1739,7 +1826,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._send_sessions[rid] = self._transfer_worker.create_tx_session(req)
         return self._send_sessions[rid]
 
-    def _finalize_send(self, req: LlmRequest, session: TxSessionBase):
+    def _finalize_send(self, req: LlmRequest, session: TxSession):
         """Pack aux and set context phase params. Call after the last slice."""
         rid = get_unique_rid(req)
         assert rid is not None
@@ -1764,6 +1851,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def has_open_send_sessions(self) -> bool:
         """Whether any send session, including a partial one, awaits retirement."""
         return bool(self._send_sessions)
+
+    def is_forward_hot_reload_idle(self) -> bool:
+        """Whether every local transfer and cancelled admission has retired.
+
+        A forward hot reload retires CUDA graphs and may scrub KV pages, so no
+        transfer session, cancelled receive (and its fence) or pending
+        cancellation intent may still own pool memory or await a peer.
+        """
+        return not (
+            self._send_sessions
+            or self._recv_sessions
+            or self._send_reqs
+            or self._recv_reqs
+            or self._wait_reqs
+            or self._gen_deferred_receives
+            or getattr(self, "_cancelled_receive_fences", None)
+            or self._cancelled_gen_receives
+            or self._fatal_gen_admissions
+            or self._receive_cancellation_intents
+            or self._pending_rank_info_admissions
+            or self._rank_info_start_failures
+        )
 
     def has_inflight_transfer(self, req: LlmRequest) -> bool:
         """Whether a transfer session or cancelled admission fence retains resources."""
@@ -1960,18 +2069,18 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         settlement_outcome = None
         try:
             extent = self._create_cache_extent(req)
-            paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
+            paged_bytes, uniform_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
             fetches = self._open_peer_source(req)
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                 with disagg_diagnostics.suppress_diagnostic_errors():
                     diagnostic_transfer_bytes = self._request_kv_bytes(
-                        req, paged_bytes, state_bytes
+                        req, paged_bytes, uniform_bytes
                     )
                     self._emit_receive_start(req, diagnostic_transfer_bytes, timeout_expected=False)
             receive_started = True
             # Same submission the asynchronous entry makes; what differs is who waits. The session
             # underneath is read back for the blocking wait, the auxiliary buffer and the close.
-            fetches.fetch(extent, expected_write_bytes=paged_bytes + state_bytes)
+            fetches.fetch(extent, expected_write_bytes=paged_bytes + uniform_bytes)
             session = self._legacy_session(fetches)
             self._recv_sessions[rid] = session
             self._recv_reqs[rid] = req
@@ -1983,7 +2092,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 req.py_kv_transfer_verified = session.kv_write_verified()
                 # KV-transfer timing setters deferred to #15871 (clock-source consistency); size only.
                 req.set_kv_cache_transfer_local_size(session.kv_cache_size_bytes)
-                req.set_kv_cache_size(self._request_kv_bytes(req, paged_bytes, state_bytes))
+                req.set_kv_cache_size(self._request_kv_bytes(req, paged_bytes, uniform_bytes))
                 if self._need_aux_transfer(req):
                     self._apply_aux(session, req)
                 self._assert_disagg_history_declared(req)
@@ -2033,11 +2142,21 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     "resources remain active"
                 )
 
+    def _drain_rank_info_replies(self) -> None:
+        # CTX can still reply after the last receive has left the coordinator.
+        worker = getattr(self, "_transfer_worker", None)
+        if worker is not None:
+            worker.drain_rank_info_replies()
+
     def reap_sync_receives(self) -> bool:
         """Retry close for synchronous receives left open by the blocking call."""
+        self._drain_rank_info_replies()
         retired = False
         for rid, session in list(self._recv_sessions.items()):
-            if self._retirement_blocked(session) or session.close() is False:
+            if self._retirement_blocked(session):
+                self._cancel_unreached_bounce_writers(session)
+                continue
+            if session.close() is False:
                 continue
             req = self._recv_reqs.pop(rid)
             del self._recv_sessions[rid]
@@ -2051,7 +2170,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return PeerFetch(self._transfer_worker, req)
 
     @staticmethod
-    def _legacy_session(fetches: PeerFetch):
+    def _legacy_session(fetches: PeerFetch) -> RxSession:
         """The native session under the adapter, for the sweep that retires it and for the
         auxiliary buffer.
 
@@ -2109,14 +2228,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         pending = self._pending_rank_info_admissions
         if pending is not None:
             if rid not in pending:
-                error = None
-                try:
-                    self._transfer_worker.prepare_rank_info(req)
-                except Exception as exc:
-                    # Network/decoding failures must also reach the symmetric
-                    # poll instead of skipping a collective on this rank.
-                    error = str(exc)
-                pending[rid] = (req, error)
+                pending[rid] = (req, self._begin_rank_info_admission(req))
                 req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
             return
         try:
@@ -2131,13 +2243,48 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._rank_info_start_failures[rid] = req
         req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
 
+    def _begin_rank_info_admission(self, req: LlmRequest) -> RankInfoRegistration | str | None:
+        try:
+            return self._transfer_worker.begin_rank_info(req)
+        except Exception as exc:
+            return str(exc)
+
+    def _drop_rank_info_admission(self, rid: int) -> tuple[LlmRequest, str | None] | None:
+        pending = self._pending_rank_info_admissions
+        if pending is None or rid not in pending:
+            return None
+        req, admission = pending.pop(rid)
+        if isinstance(admission, RankInfoRegistration):
+            admission.release()
+            return req, admission.error
+        return req, admission
+
     def _poll_rank_info_admissions(self, local_done: list[int]) -> tuple[list[int], list[int]]:
         pending = self._pending_rank_info_admissions
         if pending is None:
             return self._gen_consensus(local_done), []
+        # Advance each CTX handshake once. A missing vote defers only its own requests.
+        finished: dict[RankInfoRegistration, bool] = {}
+        local_admissions: dict[int, str | None] = {}
+        recovery = getattr(self, "_agent_recovery", False)
+        for rid, (req, admission) in pending.items():
+            if recovery and admission is None:
+                # Recovery can invalidate a local success while a remote rank is still voting.
+                admission = self._begin_rank_info_admission(req)
+                if admission is not None:
+                    pending[rid] = (req, admission)
+            if isinstance(admission, RankInfoRegistration):
+                if admission not in finished:
+                    finished[admission] = admission.poll()
+                if not finished[admission]:
+                    continue
+                admission.release()
+                admission = admission.error
+                pending[rid] = (req, admission)
+            local_admissions[rid] = admission
         # Piggyback on the existing status collective, including ranks whose
         # CUDA fence has not admitted any local receive yet.
-        local = (local_done, {rid: error for rid, (_, error) in pending.items()})
+        local = (local_done, local_admissions)
         group_cancel = self.supports_group_receive_cancellation()
         if group_cancel:
             local += (self._cancelled_gen_receive_snapshot(),)
@@ -2186,8 +2333,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _start_async_receive(self, req: LlmRequest) -> None:
         rid = get_unique_rid(req)
         extent = self._create_cache_extent(req)
-        paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
-        req.py_kv_cache_xfer_bytes = self._request_kv_bytes(req, paged_bytes, state_bytes)
+        paged_bytes, uniform_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
+        req.py_kv_cache_xfer_bytes = self._request_kv_bytes(req, paged_bytes, uniform_bytes)
         fetches = self._open_peer_source(req)
         # Claimed to be transferring only once there is something to transfer: a builder that
         # raises above leaves the request where it was, not in a state nothing advances.
@@ -2205,7 +2352,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     )
             # The handle that comes back is the contract's answer about this piece. What retires
             # the request is the sweep over the session tables, as it was before.
-            fetches.fetch(extent, expected_write_bytes=paged_bytes + state_bytes)
+            fetches.fetch(extent, expected_write_bytes=paged_bytes + uniform_bytes)
         except Exception:
             # No session means no publication and nothing the sweep could ever pair the request
             # with, so the registration made here is undone here and the request goes terminal.
@@ -2382,6 +2529,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return CtxTransferStatus(completed, failed, tuple(cancelled), tuple(sorted(backend_failed)))
 
     def check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
+        self._drain_rank_info_replies()
         if not self._ever_had_recv_session and not self._gen_need_sync:
             return GenTransferStatus([], [], [])
         if self._gen_idle_agreed:
@@ -2610,6 +2758,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 session.wait_complete(blocking=False)
             time.sleep(min(0.001, remaining_s))
 
+    def has_pending_gen_receives(self) -> bool:
+        # A receive can wait for peer registration or fail before it has a session.
+        return bool(
+            self._local_receive_count()
+            or self._recv_reqs
+            or self._receive_cancellation_intents
+            or not self.check_gen_transfer_complete()
+        )
+
     def check_gen_transfer_complete(self):
         return (
             not self._recv_sessions
@@ -2819,9 +2976,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         local_id = req.py_request_id
         record = None
         if group_cancel:
-            admission = None
-            if self._pending_rank_info_admissions is not None:
-                admission = self._pending_rank_info_admissions.pop(rid, None)
+            admission = self._drop_rank_info_admission(rid)
             records = self._cancelled_gen_receives
             if rid not in records:
                 session = self._recv_sessions.get(rid)
@@ -2894,6 +3049,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # Native cancellation serializes with result callbacks. Read
                 # its winner after that boundary, not before a failure can race.
                 record.failed_before_cancel |= session_failed
+        self._release_cancelled_gen_reservations(req)
         if record is not None:
             return record.outcome
         if req.py_kv_receive_cancel_disposition is None:
@@ -2903,6 +3059,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 else ReceiveCancellation.CANCELLED
             )
         return req.py_kv_receive_cancel_disposition
+
+    def _release_cancelled_gen_reservations(self, req: LlmRequest) -> None:
+        """Drop what a cancelled receive holds only for a decode it will never run.
+
+        The request's pages stay allocated until physical retirement. Its completion
+        headroom is released now, so a pending cancellation does not block admission
+        of other requests.
+        """
+        release = getattr(
+            getattr(self, "_kv_cache_manager", None), "release_disagg_completion_reservation", None
+        )
+        if callable(release):
+            release(req)
 
     def _cancelled_gen_receive_snapshot(self) -> dict[int, ReceiveCancellationVote]:
         """Snapshot the immutable local outcome and current physical-safety evidence.
@@ -3115,8 +3284,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             return req.py_kv_receive_cancel_outcome is not None
 
         # A pending admission has not published any destination.
-        if self._pending_rank_info_admissions is not None:
-            self._pending_rank_info_admissions.pop(rid, None)
+        self._drop_rank_info_admission(rid)
 
         # Not yet started (generation-first wait queue).
         self._wait_reqs.pop(rid, None)
@@ -3283,13 +3451,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._wait_reqs[rid].state = LlmRequestState.CONTEXT_INIT
             del self._wait_reqs[rid]
 
-    def _check_compatible(self):
+    def _check_compatible(self) -> None:
         m = self._mapping
-        if m.cp_size != 1 and not m.has_cp_helix():
+        if m.cp_size != 1 and not (m.has_cp_helix() or m.has_cp_ulysses()):
             raise ValueError(
-                f"KvCacheTransceiverV2: _check_compatible: unsupported context parallelism "
-                f"(cp_size={m.cp_size}, cp_type={m.cp_config.get('cp_type')}); "
-                f"only cp_size == 1 or helix CP is supported"
+                f"Unsupported context parallelism for Python KV transfer "
+                f"(cp_size={m.cp_size}, cp_type={m.cp_config.get('cp_type')}). "
+                "Python transfer supports only cp_size == 1, Helix or Ulysses CP."
             )
         # Under attention-DP the gen-side completion consensus spans the helix CP
         # ranks of a DP group, so they must admit the same gen-init requests in
@@ -3310,13 +3478,20 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"context parallelism when pp_size > 1 (got pp_size={m.pp_size}). "
                 "Set pipeline_parallel_size=1 or enable_attention_dp=False."
             )
+        if m.has_cp_helix() and m.enable_attention_dp:
+            group = self._kv_cache_manager.get_disagg_head_tp()
+            if group is not None and tuple(group) != (m.cp_size, m.cp_rank):
+                raise ValueError(
+                    "Helix with attention DP requires the draft head group to match "
+                    "the local CP group size and rank."
+                )
 
     def _resolve_pipelined_transfer(self, cfg: CacheTransceiverConfig) -> bool:
         """Return whether this rank supports pipelined KV transfer."""
         if not cfg.enable_pipelined_transfer:
             return False
         blockers = []
-        if isinstance(self._kv_cache_manager, MambaHybridCacheManagerV2):
+        if cache_keeps_recurrent_state(self._kv_cache_manager):
             blockers.append("a Mamba/hybrid cache manager")
         # Refused for the configuration, not for the piece: the per-chunk guard downstream only sees
         # a piece short of the whole prompt, so a prompt that fits one chunk would slip past it.

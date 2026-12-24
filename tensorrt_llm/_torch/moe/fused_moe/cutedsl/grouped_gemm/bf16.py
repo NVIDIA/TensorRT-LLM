@@ -21,6 +21,10 @@ from tensorrt_llm._utils import get_sm_version
 from .....autotuner import AutoTuner
 from .....cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from .....utils import ActivationType, EventType, Fp4QuantizedTensor
+from ....core.cutedsl.autotune.runners.bf16 import CuteDslFusedMoEBF16Runner
+from ....core.cutedsl.experts.grouped_gemm.bf16 import grouped_gemm_bf16_experts
+from ....core.cutedsl.output import clear_output_during_fc1
+from ....core.cutedsl.routing import moe_sort
 from ...activation import MoEActivationSupport
 from ...cutlass.eligibility import SmSupport
 from ...impl_contract import (
@@ -38,7 +42,6 @@ from ...interface import MoESchedulerKind
 from ...quantization import BF16CuteDslFusedMoEMethod
 from ..identity import grouped_gemm_identity
 from ..kernel_inputs import finalize_routing_scales
-from ..runners import CuteDslFusedMoEBF16Runner
 from .base import CuteDslFusedMoEBase
 from .eligibility import check_grouped_gemm_leaf
 
@@ -51,7 +54,9 @@ class TrtllmCutedslGroupedGemmBf16Impl(CuteDslFusedMoEBase):
         identity=grouped_gemm_identity("none"),
         scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
         capabilities=MoEStaticCapability(
-            supports_eplb=True, supports_apply_router_weight_on_input=True
+            supports_graph_padding_trim=True,
+            supports_eplb=True,
+            supports_apply_router_weight_on_input=True,
         ),
         input_requirement=MoEInputRequirement(routing_scales_dtype=torch.float32),
         doc="CuTe DSL BF16 grouped GEMM on Rubin (SM107): gather + FC1 + "
@@ -193,17 +198,9 @@ class TrtllmCutedslGroupedGemmBf16Impl(CuteDslFusedMoEBase):
         FC1: gather + grouped GEMM + SwiGLU fusion
         FC2: grouped GEMM + finalize (scatter-add) fusion
         """
-        output_dtype = x.dtype
         effective_top_k = token_selected_experts.size(-1)
 
-        (
-            tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx,
-            total_num_padded_tokens,
-            num_non_exiting_tiles,
-        ) = torch.ops.trtllm.moe_sort(
+        tables = moe_sort(
             token_selected_experts=token_selected_experts,
             token_final_scales=token_final_scales,
             num_experts=self.num_slots,
@@ -212,81 +209,26 @@ class TrtllmCutedslGroupedGemmBf16Impl(CuteDslFusedMoEBase):
             local_num_experts=self.expert_size_per_partition,
             tile_tokens_dim=tile_size,
         )
-
-        # Overlap the moe_output memset with FC1.
         has_aux = self._has_moe_output_memset_aux_stream()
-        if has_aux:
-            self.event_dict[EventType.Main].record()
-            moe_output.record_stream(self._moe_output_memset_run_stream())
-
-        # Unit per-expert alpha; run_moe_bf16 allocates it before CUDA graph
-        # capture.
-        self._ensure_bf16_alpha(x.device)
-
-        fc1_out = torch.ops.trtllm.cute_dsl_bf16_gather_grouped_gemm_swiglu_rubin(
-            input=x,
-            weight=self.w3_w1_weight,
-            alpha=self._bf16_alpha,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
+        return grouped_gemm_bf16_experts(
+            x,
+            self.w3_w1_weight,
+            self._ensure_bf16_alpha(x.device),
+            self.w2_weight,
+            tables,
+            token_final_scales,
+            moe_output,
             num_experts=self.num_slots,
             top_k=effective_top_k,
+            tile_size=tile_size,
+            ep_size=self.mapping.moe_ep_size,
+            enable_alltoall=enable_alltoall,
             num_local_experts=self.expert_size_per_partition,
             local_expert_offset=self.slot_start,
-            tile_size=tile_size,
-            output_tensor=None,
-            partition_id=-1,
+            memset_stream=self._moe_output_memset_run_stream() if has_aux else None,
+            main_event=self.event_dict[EventType.Main] if has_aux else None,
+            memset_event=self.event_dict[EventType.MoeOutputMemset] if has_aux else None,
         )
-
-        # Zero the moe_output rows the finalize kernel does not write.
-        if has_aux:
-            with torch.cuda.stream(self._moe_output_memset_run_stream()):
-                self.event_dict[EventType.Main].wait()
-                torch.ops.trtllm.moe_output_memset_inplace(
-                    input=moe_output,
-                    tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-                    expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                    permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-                    num_non_exiting_tiles=num_non_exiting_tiles,
-                    tile_tokens_dim=tile_size,
-                    top_k=effective_top_k,
-                    ep_size=self.mapping.moe_ep_size,
-                    enable_alltoall=enable_alltoall,
-                )
-                self.event_dict[EventType.MoeOutputMemset].record()
-            self.event_dict[EventType.MoeOutputMemset].wait()
-        else:
-            torch.ops.trtllm.moe_output_memset_inplace(
-                input=moe_output,
-                tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-                expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-                num_non_exiting_tiles=num_non_exiting_tiles,
-                tile_tokens_dim=tile_size,
-                top_k=effective_top_k,
-                ep_size=self.mapping.moe_ep_size,
-                enable_alltoall=enable_alltoall,
-            )
-
-        torch.ops.trtllm.cute_dsl_bf16_grouped_gemm_finalize_inplace_rubin(
-            input=fc1_out,
-            weight=self.w2_weight,
-            output=moe_output,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
-            token_final_scales=token_final_scales,
-            num_experts=self.num_slots,
-            top_k=effective_top_k,
-            num_local_experts=self.expert_size_per_partition,
-            local_expert_offset=self.slot_start,
-            tile_size=tile_size,
-            output_dtype=output_dtype,
-        )
-        return moe_output
 
     def _run_moe_bf16_locality_domain(
         self,
@@ -304,14 +246,7 @@ class TrtllmCutedslGroupedGemmBf16Impl(CuteDslFusedMoEBase):
         shards = self._locality_domain_weight_shards
         effective_top_k = token_selected_experts.size(-1)
 
-        (
-            tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx,
-            total_num_padded_tokens,
-            num_non_exiting_tiles,
-        ) = torch.ops.trtllm.moe_sort(
+        tables = moe_sort(
             token_selected_experts=token_selected_experts,
             token_final_scales=token_final_scales,
             num_experts=self.num_slots,
@@ -333,7 +268,7 @@ class TrtllmCutedslGroupedGemmBf16Impl(CuteDslFusedMoEBase):
 
         self._ensure_bf16_alpha(x.device)
 
-        m = permuted_idx_to_expanded_idx.size(0)
+        m = tables.permuted_idx_to_expanded_idx.size(0)
         shard_weight_n = shards[0]["w3_w1_weight"].size(1)
         shard_interm = shard_weight_n // 2
         full_interm = shard_interm * num_partitions
@@ -344,55 +279,32 @@ class TrtllmCutedslGroupedGemmBf16Impl(CuteDslFusedMoEBase):
         )
 
         memset_overlapped = overlap_moe_output_memset and self._has_moe_output_memset_aux_stream()
-        if memset_overlapped:
-            memset_stream = self._moe_output_memset_run_stream()
-            self.event_dict[EventType.Main].record()
-            moe_output.record_stream(memset_stream)
-            with torch.cuda.stream(memset_stream):
-                self.event_dict[EventType.Main].wait()
-                torch.ops.trtllm.moe_output_memset_inplace(
-                    input=moe_output,
-                    tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-                    expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                    permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-                    num_non_exiting_tiles=num_non_exiting_tiles,
-                    tile_tokens_dim=tile_size,
-                    top_k=effective_top_k,
-                    ep_size=self.mapping.moe_ep_size,
-                    enable_alltoall=enable_alltoall,
-                )
-                self.event_dict[EventType.MoeOutputMemset].record()
-
-        torch.ops.trtllm.cute_dsl_bf16_gather_grouped_gemm_swiglu_locality_domain_inplace_rubin(
-            input=x,
-            weight_0=shards[0]["w3_w1_weight"],
-            weight_1=shards[1]["w3_w1_weight"],
-            alpha=self._bf16_alpha,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
-            num_experts=self.num_slots,
-            top_k=effective_top_k,
-            num_local_experts=self.expert_size_per_partition,
-            local_expert_offset=self.slot_start,
-            tile_size=tile_size,
-            output_tensor=fc1_out,
-        )
-
-        if memset_overlapped:
-            self.event_dict[EventType.MoeOutputMemset].wait()
-        else:
-            torch.ops.trtllm.moe_output_memset_inplace(
-                input=moe_output,
-                tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-                expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-                num_non_exiting_tiles=num_non_exiting_tiles,
-                tile_tokens_dim=tile_size,
+        with clear_output_during_fc1(
+            moe_output,
+            tables,
+            tile_size,
+            effective_top_k,
+            self.mapping.moe_ep_size,
+            enable_alltoall,
+            self._moe_output_memset_run_stream() if memset_overlapped else None,
+            self.event_dict[EventType.Main] if memset_overlapped else None,
+            self.event_dict[EventType.MoeOutputMemset] if memset_overlapped else None,
+        ):
+            torch.ops.trtllm.cute_dsl_bf16_gather_grouped_gemm_swiglu_locality_domain_inplace_rubin(
+                input=x,
+                weight_0=shards[0]["w3_w1_weight"],
+                weight_1=shards[1]["w3_w1_weight"],
+                alpha=self._bf16_alpha,
+                tile_idx_to_group_idx=tables.tile_idx_to_expert_idx,
+                tile_idx_to_mn_limit=tables.tile_idx_to_mn_limit,
+                permuted_idx_to_expanded_idx=tables.permuted_idx_to_expanded_idx,
+                num_non_exiting_tiles=tables.num_non_exiting_tiles,
+                num_experts=self.num_slots,
                 top_k=effective_top_k,
-                ep_size=self.mapping.moe_ep_size,
-                enable_alltoall=enable_alltoall,
+                num_local_experts=self.expert_size_per_partition,
+                local_expert_offset=self.slot_start,
+                tile_size=tile_size,
+                output_tensor=fc1_out,
             )
 
         torch.ops.trtllm.cute_dsl_bf16_grouped_gemm_finalize_locality_domain_inplace_rubin(
@@ -400,11 +312,11 @@ class TrtllmCutedslGroupedGemmBf16Impl(CuteDslFusedMoEBase):
             weight_0=shards[0]["w2_weight"],
             weight_1=shards[1]["w2_weight"],
             output=moe_output,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
+            tile_idx_to_group_idx=tables.tile_idx_to_expert_idx,
+            tile_idx_to_mn_limit=tables.tile_idx_to_mn_limit,
+            expanded_idx_to_permuted_idx=tables.expanded_idx_to_permuted_idx,
+            permuted_idx_to_expanded_idx=tables.permuted_idx_to_expanded_idx,
+            num_non_exiting_tiles=tables.num_non_exiting_tiles,
             token_final_scales=token_final_scales,
             num_experts=self.num_slots,
             top_k=effective_top_k,

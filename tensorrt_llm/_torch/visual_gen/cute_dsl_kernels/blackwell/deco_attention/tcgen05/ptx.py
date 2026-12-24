@@ -17,14 +17,15 @@
 The module docstring of common/ptx.py states the contract and the names of the wrappers. Here:
     * the encodings of the shared-memory matrix descriptors and of the instruction descriptors;
     * tcgen05.mma of kind::f8f6f4 with A in tensor memory and the means MMA of the attention;
-    * the bounded mbarrier wait of the Q/K pass and tcgen05.commit; E2M1 decoding and an opaque identity;
+    * the bounded mbarrier wait of the Q/K pass and tcgen05.commit; E2M1 decoding, the packed BF16 minimum and
+      maximum and an opaque identity;
     * the load of the score scale by the epilogue warpgroup of the attention.
 """
 
-from cutlass.cute.typing import Float32, Int32, Int64
+from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from ..common.ptx import asm, i32, i64, u32
+from ..common.ptx import asm, f32, i32, i64, u32
 
 
 # -------------------------------------------------------------------------------- MMA and descriptors
@@ -187,6 +188,56 @@ def e2m1x8_to_f32x8(w, *, loc=None, ip=None):
         " cvt.f32.f16 $4, l2;\n cvt.f32.f16 $5, u2;\n cvt.f32.f16 $6, l3;\n cvt.f32.f16 $7, u3; }",
         [u32(w)],
         [Float32] * 8,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def e4m3x4_to_f32x4(w, *, loc=None, ip=None):
+    """Return four f32, unscaled E4M3 values, from a u32 word of four E4M3 bytes (cvt.rn.f16x2.e4m3x2, cvt.f32.f16)."""
+    return asm(
+        "{ .reg .b16 p0, p1; .reg .b32 h0, h1; .reg .f16 l0, u0, l1, u1;\n"
+        " mov.b32 {p0, p1}, $4;\n"
+        " cvt.rn.f16x2.e4m3x2 h0, p0;\n cvt.rn.f16x2.e4m3x2 h1, p1;\n"
+        " mov.b32 {l0, u0}, h0;\n mov.b32 {l1, u1}, h1;\n"
+        " cvt.f32.f16 $0, l0;\n cvt.f32.f16 $1, u0;\n"
+        " cvt.f32.f16 $2, l1;\n cvt.f32.f16 $3, u1; }",
+        [u32(w)],
+        [Float32] * 4,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def min_bf16x2(a, b, *, loc=None, ip=None):
+    """Return the u32 word of the two BF16 minima of the halves of the words a and b (min.bf16x2); no side effects."""
+    return asm(
+        "min.bf16x2 $0, $1, $2;", [u32(a), u32(b)], Uint32, side_effects=False, loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def max_bf16x2(a, b, *, loc=None, ip=None):
+    """Return the u32 word of the two BF16 maxima of the halves of the words a and b (max.bf16x2); no side effects."""
+    return asm(
+        "max.bf16x2 $0, $1, $2;", [u32(a), u32(b)], Uint32, side_effects=False, loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def div_rn_normal(a, b, *, loc=None, ip=None) -> Float32:
+    """Return a / b rounded to nearest for normal a, b and a normal quotient (the fast path of div.rn.f32, which
+    calls a slow path for other operands); no side effects."""
+    return asm(
+        "{ .reg .f32 r, t, q, e, nb;\n neg.f32 nb, $2;\n rcp.approx.ftz.f32 r, $2;\n"
+        " fma.rn.f32 t, nb, r, 0f3F800000;\n fma.rn.f32 r, r, t, r;\n mul.rn.f32 q, $1, r;\n"
+        " fma.rn.f32 e, nb, q, $1;\n fma.rn.f32 $0, r, e, q; }",
+        [f32(a), f32(b)],
+        Float32,
         side_effects=False,
         loc=loc,
         ip=ip,

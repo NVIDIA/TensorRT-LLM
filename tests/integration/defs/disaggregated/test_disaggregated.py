@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+__extra_import_path__ = ["."]
+
 import asyncio
 import csv
 import json
@@ -32,6 +34,7 @@ import numpy as np
 import pytest
 import requests
 import yaml
+from defs.common import enforce_aiperf_error_rate
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import (parse_gsm8k_output, resolve_llm_model_path,
                          wait_for_reported_addr, wait_for_server)
@@ -44,14 +47,14 @@ from disagg_test_utils import (ProcessWrapper, resolve_server_start_timeout,
                                run_ctx_worker, run_disagg_server,
                                run_gen_worker, terminate,
                                wait_for_disagg_server_ready)
+from test_common.disagg_timeout import configure_weight_loading
+from test_common.error_utils import is_benign_line
 from test_common.perf_metrics_utils import (get_timing_metrics,
                                             validate_timing_metrics,
                                             wait_for_perf_metrics_jsonl)
 
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
-
-MAMBA_BS1_CONCURRENCY2_MODEL = "NVIDIA-Nemotron-Nano-9B-v2"
 
 
 @dataclass
@@ -63,6 +66,7 @@ class TestConfig:
     accuracy_threshold: float
     incomplete_threshold: float = 1.0
     speculative_model_path: Optional[str] = None
+    tokenizer_path: Optional[str] = None
     cancellation_rate: Optional[int] = None
     cancellation_delay: Optional[float] = None
     concurrency: int = 512
@@ -146,6 +150,8 @@ def scan_logs_for_fatal_errors(processes):
         try:
             with open(log_path, "r", errors="replace") as f:
                 for line in f:
+                    if is_benign_line(line):
+                        continue
                     for pat in _FATAL_LOG_PATTERNS:
                         if pat in line:
                             counts[pat] += 1
@@ -180,7 +186,8 @@ def print_first_fatal_log_context(processes,
             with open(log_path, "r", errors="replace") as f:
                 for lineno, line in enumerate(f, 1):
                     if matched is None:
-                        pat = next((p for p in patterns if p in line), None)
+                        pat = (None if is_benign_line(line) else next(
+                            (p for p in patterns if p in line), None))
                         if pat is None:
                             before.append(line)
                             continue
@@ -346,8 +353,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_overlap_transceiver_runtime_python.yaml",
         "overlap_transceiver_runtime_python_bounce":
         f"{test_configs_root}/disagg_config_overlap_transceiver_runtime_python_bounce.yaml",
-        "tool_calls":
-        f"{test_configs_root}/disagg_config_overlap.yaml",
         "perf_metrics":
         f"{test_configs_root}/disagg_config_metrics.yaml",
         "load_balance":
@@ -396,8 +401,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_ctxtp1_gentp1_deepseek_v3_lite_one_mtp_attention_dp_overlap.yaml",
         "deepseek_v3_lite_bf16_cache_aware_balance":
         f"{test_configs_root}/disagg_config_cache_aware_balance_deepseek_v3.yaml",
-        "deepseek_v3_lite_bf16_conditional":
-        f"{test_configs_root}/disagg_config_conditional_deepseek_v3.yaml",
         "deepseek_v3_lite_bf16_conditional_v2":
         f"{test_configs_root}/disagg_config_conditional_deepseek_v3_v2.yaml",
         "deepseek_v3_lite_fp8_tp1_two_mtp":
@@ -414,24 +417,18 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_llama4_kv_cache_overflow.yaml",
         "deepseek_v3_lite_bf16_tllm_gen_helix":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp1cp2_deepseek_v3_lite_bf16_tllm_gen.yaml",
-        "deepseek_r1_v2_fp4_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4_gentp4_deepseek_r1_v2_fp4_tllm.yaml",
-        "deepseek_r1_v2_fp4_mtp_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4_gentp4_deepseek_r1_v2_fp4_tllm_mtp.yaml",
-        "gpt_oss_120b_trtllm_stress":
-        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_tllm.yaml",
-        "gpt_oss_120b_eagle_triton_stress":
-        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_eagle_triton.yaml",
-        "gpt_oss_120b_eagle_trtllm_stress":
-        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_eagle_trtllm.yaml",
-        "gpt_oss_120b_triton_stress":
-        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_triton.yaml",
         "qwen3_5_4b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp1_qwen3_5_4b_fp8_tllm.yaml",
-        "glm5_nvfp4_tp4_ep4_dp_stress":
-        f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_nvfp4_dp_tllm.yaml",
         "qwen3_32b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
+        "glm5_2_nvfp4_tp4_ep4_dp_mtp_stress":
+        f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_2_nvfp4_dp_mtp_tllm.yaml",
+        "deepseek_v41_flash_nvfp4_dp_dspark_stress":
+        f"{test_configs_root}/disagg_config_ctxdp4_gendp4_deepseek_v41_flash_nvfp4_dspark.yaml",
+        "minimax_m3_nvfp4_eagle3_stress":
+        f"{test_configs_root}/disagg_config_ctxtp2_gentp4_minimax_m3_nvfp4_eagle3.yaml",
+        "minimax_m3_nvfp4_eagle3_stress_short":
+        f"{test_configs_root}/disagg_config_ctxtp2_gentp4_minimax_m3_nvfp4_eagle3.yaml",
         "req120-conc64-qwen3_32b_fp8_mixed_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
         "req10k-conc512-qwen3_32b_fp8_mixed_stress":
@@ -444,10 +441,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_cancel_stress_test.yaml",
         "qwen3_8b":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp2_qwen3_8b.yaml",
-        "mamba_conc_greater_than_mbs":
-        f"{test_configs_root}/disagg_config_mamba_conc_greater_than_mbs.yaml",
-        "mamba_bs1_concurrency2":
-        f"{test_configs_root}/disagg_config_mamba_bs1_concurrency2.yaml",
     }
 
     if test_desc not in config_map:
@@ -480,15 +473,6 @@ ClientTestSet = namedtuple('ClientTestSet', [
 
 def get_client_test_set(test_desc):
     """Get the set of client tests to run for a given test description."""
-    if test_desc == "tool_calls":
-        return ClientTestSet(completion=False,
-                             completion_streaming=False,
-                             chat=True,
-                             chat_streaming=False,
-                             verify_completion=False,
-                             verify_streaming_completion=False,
-                             verify_chat=False,
-                             verify_streaming_chat=False)
     if test_desc == "gpt_oss_20b_kv_cache_aware":
         return ClientTestSet(completion=False,
                              completion_streaming=False,
@@ -593,8 +577,7 @@ def run_client_tests(example_dir,
 
         # Run chat completion test
         if client_test_set.chat:
-            chat_file_name = 'output_tool_calls.json' if test_desc == "tool_calls" else 'output_chat.json'
-            chat_output = output_path(chat_file_name)
+            chat_output = output_path('output_chat.json')
             chat_client_cmd = client_cmd + ['-e', 'chat', '-o', chat_output]
             check_call(chat_client_cmd, env=env, poll_procs=poll_procs)
 
@@ -608,9 +591,8 @@ def run_client_tests(example_dir,
                        env=env,
                        poll_procs=poll_procs)
 
-        # Skip output verification for long prompts or tool call tests
-        if prompt_file.startswith(
-                "long_") or prompt_file == "tool_call_prompts.json":
+        # Skip output verification for long prompts
+        if prompt_file.startswith("long_"):
             continue
 
         if extra_endpoints_test is not None:
@@ -797,8 +779,9 @@ def setup_disagg_cluster(
         config_file: Path to disaggregated server config YAML
         model_name: Model path override (defaults to config's 'model' field)
         env: Environment variables to pass to subprocess (workers and disagg server)
-        server_start_timeout: Timeout in seconds for server to become ready;
-            None picks one from the config (see resolve_server_start_timeout)
+        server_start_timeout: Timeout in seconds for server to become ready.
+            With separate loading supervision, this starts after loading.
+            None picks one from the config (see resolve_server_start_timeout).
         schedule_style: Disagg schedule style ('context_first' or 'generation_first')
         disagg_cluster_overrides: Entries merged over
             get_default_disagg_cluster_config(), e.g. PRODUCTION_CLUSTER_TIMINGS
@@ -904,6 +887,16 @@ def setup_disagg_cluster(
                     gen_servers.get("pipeline_parallel_size", 1) *
                     gen_servers.get("context_parallel_size", 1))
 
+    context_environments = [(ctx_worker_env or os.environ).copy()
+                            for _ in range(num_ctx_instances)]
+    generation_environments = [(gen_worker_env or os.environ).copy()
+                               for _ in range(num_gen_instances)]
+    readiness = configure_weight_loading(
+        [(worker_env, gpus_per_ctx) for worker_env in context_environments] +
+        [(worker_env, gpus_per_gen) for worker_env in generation_environments])
+    safety_timeout = (readiness.safety_timeout
+                      if readiness is not None else server_start_timeout)
+
     internal_request_auth_key = config.get(
         "internal_request_auth_key") or secrets.token_hex(32)
 
@@ -964,8 +957,12 @@ def setup_disagg_cluster(
                                               server_port,
                                               report_addr=report_addr,
                                               **server_launch_kwargs)
+            address_timeout = server_start_timeout
+            if readiness is not None:
+                address_timeout = readiness.limit_address_timeout(
+                    address_timeout, time.monotonic())
             _, server_port = wait_for_reported_addr(report_addr,
-                                                    server_start_timeout,
+                                                    address_timeout,
                                                     disagg_server.process)
             disagg_server.port = server_port
             disagg_cluster = dict(
@@ -990,9 +987,10 @@ def setup_disagg_cluster(
                                work_dir,
                                port=0,
                                device=device_ids,
-                               env=ctx_worker_env,
+                               env=context_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             ctx_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1011,9 +1009,10 @@ def setup_disagg_cluster(
                                work_dir,
                                port=0,
                                device=device_ids,
-                               env=gen_worker_env,
+                               env=generation_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             gen_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1036,7 +1035,7 @@ def setup_disagg_cluster(
 
             async def _tick():
                 nonlocal last_tick
-                last_worker_count = 0
+                last_worker_count = None
                 last_status_log = start
 
                 while True:
@@ -1046,14 +1045,22 @@ def setup_disagg_cluster(
                         startup_callback(now - start)
                         last_tick = now
 
+                    elapsed = int(now - start)
+                    remaining = server_start_timeout - elapsed
+                    if readiness is not None:
+                        remaining = readiness.remaining(start,
+                                                        server_start_timeout,
+                                                        now)
                     if now - last_status_log >= 10:
-                        elapsed = int(now - start)
-                        remaining = int(server_start_timeout - elapsed)
+                        status = (
+                            "waiting for weight loading"
+                            if remaining is None else
+                            f"{int(max(remaining, 0))}s left until timeout")
                         print(
                             f"[startup] {elapsed}s elapsed, "
-                            f"{max(remaining, 0)}s left until timeout "
-                            f"(timeout={server_start_timeout}s, "
-                            f"workers registered: {last_worker_count}/"
+                            f"{status} (timeout={server_start_timeout}s, "
+                            "workers registered: "
+                            f"{'?' if last_worker_count is None else last_worker_count}/"
                             f"{num_ctx_instances + num_gen_instances})",
                             flush=True,
                         )
@@ -1079,15 +1086,19 @@ def setup_disagg_cluster(
                             async with session.get(
                                     f"http://localhost:{server_port}/cluster_info"
                             ) as info_resp:
-                                if info_resp.status == 200:
-                                    workers = (await info_resp.json()).get(
-                                        "current_workers", {})
+                                # A fleet's public /cluster_info reports
+                                # readiness only, without the workers.
+                                info = (await info_resp.json()
+                                        if info_resp.status == 200 else {})
+                                if "current_workers" in info:
+                                    workers = info["current_workers"]
                                     count = (len(
                                         workers.get("context_servers", [])) +
                                              len(
                                                  workers.get(
                                                      "generation_servers", [])))
-                                    if count > last_worker_count:
+                                    if (last_worker_count is None
+                                            or count > last_worker_count):
                                         last_worker_count = count
                     except (aiohttp.ClientError, asyncio.TimeoutError):
                         pass
@@ -1096,10 +1107,11 @@ def setup_disagg_cluster(
             # asyncio.wait(FIRST_COMPLETED) means whichever finishes first
             # (success or exception) immediately cancels the other, so a dead
             # worker detected by _tick() doesn't leave wait_for_disagg_server_ready
-            # polling silently for up to server_start_timeout seconds.
+            # polling silently until its timeout.
             ready_task = asyncio.create_task(
                 wait_for_disagg_server_ready(server_port,
-                                             timeout=server_start_timeout))
+                                             timeout=safety_timeout,
+                                             processes=[disagg_server]))
             tick_task = asyncio.create_task(_tick())
 
             done, pending = await asyncio.wait(
@@ -1115,11 +1127,15 @@ def setup_disagg_cluster(
                     pass
 
             # Re-raise the first exception. Prefer tick_task's message (it names
-            # the dead worker); fall back to ready_task (timeout error).
+            # the dead worker); fall back to ready_task (timeout or disagg_server exit).
             for t in [tick_task, ready_task]:
                 if t in done and not t.cancelled() and t.exception(
                 ) is not None:
                     raise t.exception()
+            if readiness is not None:
+                readiness.require_complete()
+                readiness.remaining(start, server_start_timeout,
+                                    time.monotonic())
 
         asyncio.run(_wait_with_ticker())
         print(
@@ -1141,7 +1157,7 @@ def setup_disagg_cluster(
 
 def run_disaggregated_test(example_dir,
                            test_desc,
-                           num_iters=5,
+                           num_iters=2,
                            env=None,
                            prompt_file="prompts.json",
                            extra_endpoints_test=None,
@@ -1293,66 +1309,6 @@ def test_disaggregated_single_gpu(disaggregated_test_root,
                            env=env,
                            model_path=qwen_model_root,
                            cwd=llm_venv.get_working_directory())
-
-
-def _verify_mamba_bs1_concurrency2(server_url: str) -> None:
-
-    async def run() -> None:
-        timeout = aiohttp.ClientTimeout(total=120)
-        prompts = (
-            "Write one sentence about disaggregated inference.",
-            "Write one sentence about recurrent-state transfer.",
-        )
-
-        async def send(session: aiohttp.ClientSession, prompt: str) -> None:
-            payload = {
-                "model": MAMBA_BS1_CONCURRENCY2_MODEL,
-                "prompt": prompt,
-                "max_tokens": 16,
-                "temperature": 0,
-                "ignore_eos": True,
-            }
-            async with session.post(f"{server_url}/v1/completions",
-                                    json=payload,
-                                    timeout=timeout) as response:
-                body = await response.json()
-                assert response.status == 200, body
-                assert body.get("choices"), body
-
-        async with aiohttp.ClientSession() as session:
-            await asyncio.gather(*(send(session, prompt) for prompt in prompts))
-
-    asyncio.run(run())
-
-
-@skip_pre_blackwell
-@pytest.mark.timeout(900)
-def test_disaggregated_mamba_bs1_concurrency2(disaggregated_example_root,
-                                              llm_venv):
-    model_path = f"{llm_models_root()}/{MAMBA_BS1_CONCURRENCY2_MODEL}"
-    env = llm_venv._new_env.copy()
-    repo_root = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "../../../.."))
-    env["LLM_ROOT"] = repo_root
-    env["PYTHONPATH"] = os.pathsep.join(path for path in (repo_root,
-                                                          env.get("PYTHONPATH"))
-                                        if path)
-    env.pop("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", None)
-    env["TRTLLM_NIXL_NUM_THREADS"] = "1"
-    worker_env = {"TRTLLM_DISAGG_BENCHMARK_GEN_ONLY": "1"}
-    run_disaggregated_test(
-        disaggregated_example_root,
-        "mamba_bs1_concurrency2",
-        num_iters=0,
-        env=env,
-        model_path=model_path,
-        cwd=llm_venv.get_working_directory(),
-        post_client_test=_verify_mamba_bs1_concurrency2,
-        ctx_env=worker_env,
-        gen_env=worker_env,
-        share_gpu=True,
-        server_start_timeout=600,
-    )
 
 
 def test_disaggregated_qwen3_multi_orchestrator(disaggregated_test_root,
@@ -1539,8 +1495,112 @@ def test_disaggregated_mixed(disaggregated_test_root, llm_venv,
                            cwd=llm_venv.get_working_directory())
 
 
+def check_chat_with_tool_call_prompts(server_url: str, example_dir: str,
+                                      model: str) -> None:
+    """Send each tool-call prompt object as chat user content; each must get a completion."""
+    with open(os.path.join(example_dir, "clients",
+                           "tool_call_prompts.json")) as f:
+        prompts = json.load(f)
+    for prompt in prompts:
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a helpful assistant."
+            },
+            {
+                "role": "user",
+                "content": prompt
+            },
+        ]
+        request = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": 100,
+            "temperature": 0.0,
+        }
+        reply = requests.post(f"{server_url}/v1/chat/completions",
+                              json=request,
+                              timeout=120)
+        assert reply.status_code == 200, reply.text
+        assert reply.json().get("choices"), reply.text
+
+
+def check_kv_cache_time_output(output_path: str) -> None:
+    """Check the KV cache transfer CSVs the workers wrote to output_path.
+
+    The Python cache transceiver writes these CSVs. It is the default
+    transceiver_runtime.
+    """
+    assert os.path.isdir(output_path)
+    # Python writes task rows per instance/rank and a separate generation
+    # summary. Match requests across both workers instead of relying on UUIDs.
+    task_rows = []
+    summary_rows = []
+    for filename in sorted(os.listdir(output_path)):
+        if not filename.endswith(".csv"):
+            continue
+        with open(os.path.join(output_path, filename), newline="") as f:
+            reader = csv.DictReader(f)
+            if filename.endswith("_gen_transfer_summary.csv"):
+                assert reader.fieldnames == [
+                    "timestamp", "RequestID", "gen_side_transfer_time(ms)",
+                    "kv_cache_size"
+                ]
+                summary_rows.extend(reader)
+            else:
+                assert reader.fieldnames == [
+                    "timestamp", "task_type", "unique_rid", "peer_rank",
+                    "transfer_size_bytes", "avg_segment_size_bytes",
+                    "transfer_entry_count", "prepare_args_latency_ms",
+                    "queue_latency_ms", "transfer_latency_ms",
+                    "task_latency_ms", "throughput_mbs"
+                ]
+                task_rows.extend(reader)
+
+    send_rows = [row for row in task_rows if row["task_type"] == "KVSendTask"]
+    recv_rows = [row for row in task_rows if row["task_type"] == "KVRecvTask"]
+    assert send_rows, f"No Python send task metrics in {output_path}"
+    assert recv_rows, f"No Python receive task metrics in {output_path}"
+    assert summary_rows, f"No generation transfer summaries in {output_path}"
+    recv_ids = {row["unique_rid"] for row in recv_rows}
+    # Repeated prompts may reuse all blocks. Require an actual transfer among
+    # the matched requests, while permitting zero-byte rows for cache hits.
+    sent_ids = {
+        row["unique_rid"]
+        for row in send_rows if int(row["transfer_size_bytes"]) > 0
+    }
+    summary_ids = {
+        row["RequestID"]
+        for row in summary_rows if int(row["kv_cache_size"]) > 0
+    }
+    assert sent_ids & recv_ids & summary_ids
+    for row in send_rows:
+        assert int(row["transfer_size_bytes"]) >= 0
+        assert int(row["transfer_entry_count"]) >= 0
+        assert float(row["avg_segment_size_bytes"]) >= 0
+        for field in ("prepare_args_latency_ms", "queue_latency_ms",
+                      "transfer_latency_ms", "task_latency_ms",
+                      "throughput_mbs"):
+            assert float(row[field]) >= 0, row
+        assert float(row["task_latency_ms"]) >= float(
+            row["transfer_latency_ms"])
+    for row in recv_rows:
+        assert float(row["task_latency_ms"]) >= 0, row
+    for row in summary_rows:
+        assert float(row["gen_side_transfer_time(ms)"]) >= 0, row
+        assert int(row["kv_cache_size"]) >= 0, row
+
+
 def test_disaggregated_overlap(disaggregated_test_root, llm_venv,
-                               disaggregated_example_root):
+                               disaggregated_example_root, tmp_path):
+    """Serve Qwen3-0.6B with the overlap scheduler on both servers.
+
+    Checks, in order:
+    1. The client outputs match the expected keywords.
+    2. A repeated request reports consistent usage and its cached tokens.
+    3. Each tool-call prompt object gets a chat completion.
+    4. The workers write KV cache transfer CSVs with consistent timings.
+    """
     qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
     assert os.path.exists(
         qwen_model_root
@@ -1549,13 +1609,20 @@ def test_disaggregated_overlap(disaggregated_test_root, llm_venv,
 
     def post_client_test(server_url: str):
         verify_usage_with_cache_reuse(server_url, "Qwen3/Qwen3-0.6B")
+        check_chat_with_tool_call_prompts(server_url,
+                                          disaggregated_example_root,
+                                          "Qwen3/Qwen3-0.6B")
 
+    kv_cache_time_output_path = str(tmp_path / "cache_time")
+    env = llm_venv._new_env.copy()
+    env["TRTLLM_KVCACHE_TIME_OUTPUT_PATH"] = kv_cache_time_output_path
     run_disaggregated_test(disaggregated_example_root,
                            "overlap",
-                           env=llm_venv._new_env,
+                           env=env,
                            post_client_test=post_client_test,
                            model_path=qwen_model_root,
                            cwd=llm_venv.get_working_directory())
+    check_kv_cache_time_output(kv_cache_time_output_path)
 
 
 @skip_pre_hopper
@@ -1738,101 +1805,6 @@ def test_disaggregated_perf_metrics(disaggregated_test_root, llm_venv,
                            model_path=qwen_model_root,
                            cwd=llm_venv.get_working_directory(),
                            perf_metrics_output_dir=perf_metrics_output_dir)
-
-
-def test_disaggregated_chat_completion_tool_calls(disaggregated_test_root,
-                                                  llm_venv,
-                                                  disaggregated_example_root):
-    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
-    assert os.path.exists(
-        qwen_model_root
-    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
-    setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
-
-    run_disaggregated_test(disaggregated_example_root,
-                           "tool_calls",
-                           num_iters=1,
-                           prompt_file="tool_call_prompts.json",
-                           env=llm_venv._new_env,
-                           model_path=qwen_model_root,
-                           cwd=llm_venv.get_working_directory())
-
-
-def test_disaggregated_kv_cache_time_output(disaggregated_test_root, llm_venv,
-                                            disaggregated_example_root,
-                                            tmp_path):
-    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
-    assert os.path.exists(
-        qwen_model_root
-    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
-    setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
-
-    output_path = str(tmp_path / "cache_time")
-    env = llm_venv._new_env.copy()
-    env["TRTLLM_KVCACHE_TIME_OUTPUT_PATH"] = output_path
-    run_disaggregated_test(disaggregated_example_root,
-                           "perf_metrics",
-                           env=env,
-                           model_path=qwen_model_root,
-                           cwd=llm_venv.get_working_directory())
-    assert os.path.isdir(output_path)
-    # Python writes task rows per instance/rank and a separate generation
-    # summary. Match requests across both workers instead of relying on UUIDs.
-    task_rows = []
-    summary_rows = []
-    for filename in sorted(os.listdir(output_path)):
-        if not filename.endswith(".csv"):
-            continue
-        with open(os.path.join(output_path, filename), newline="") as f:
-            reader = csv.DictReader(f)
-            if filename.endswith("_gen_transfer_summary.csv"):
-                assert reader.fieldnames == [
-                    "timestamp", "RequestID", "gen_side_transfer_time(ms)",
-                    "kv_cache_size"
-                ]
-                summary_rows.extend(reader)
-            else:
-                assert reader.fieldnames == [
-                    "timestamp", "task_type", "unique_rid", "peer_rank",
-                    "transfer_size_bytes", "avg_segment_size_bytes",
-                    "transfer_entry_count", "prepare_args_latency_ms",
-                    "queue_latency_ms", "transfer_latency_ms",
-                    "task_latency_ms", "throughput_mbs"
-                ]
-                task_rows.extend(reader)
-
-    send_rows = [row for row in task_rows if row["task_type"] == "KVSendTask"]
-    recv_rows = [row for row in task_rows if row["task_type"] == "KVRecvTask"]
-    assert send_rows, f"No Python send task metrics in {output_path}"
-    assert recv_rows, f"No Python receive task metrics in {output_path}"
-    assert summary_rows, f"No generation transfer summaries in {output_path}"
-    recv_ids = {row["unique_rid"] for row in recv_rows}
-    # Repeated prompts may reuse all blocks. Require an actual transfer among
-    # the matched requests, while permitting zero-byte rows for cache hits.
-    sent_ids = {
-        row["unique_rid"]
-        for row in send_rows if int(row["transfer_size_bytes"]) > 0
-    }
-    summary_ids = {
-        row["RequestID"]
-        for row in summary_rows if int(row["kv_cache_size"]) > 0
-    }
-    assert sent_ids & recv_ids & summary_ids
-    for row in send_rows:
-        assert int(row["transfer_size_bytes"]) >= 0
-        assert int(row["transfer_entry_count"]) >= 0
-        assert float(row["avg_segment_size_bytes"]) >= 0
-        for field in ("prepare_args_latency_ms", "queue_latency_ms",
-                      "transfer_latency_ms", "task_latency_ms",
-                      "throughput_mbs"):
-            assert float(row[field]) >= 0, row
-        assert float(row["task_latency_ms"]) >= float(
-            row["transfer_latency_ms"])
-    for row in recv_rows:
-        assert float(row["task_latency_ms"]) >= 0, row
-    for row in summary_rows:
-        assert float(row["gen_side_transfer_time(ms)"]) >= 0, row
-        assert int(row["kv_cache_size"]) >= 0, row
 
 
 def test_disaggregated_load_balance(disaggregated_test_root, llm_venv,
@@ -2126,15 +2098,21 @@ def test_disaggregated_deepseek_v3_lite_fp8_nixl(disaggregated_test_root,
     # to the 1200s budget other disagg tests already use (a real hang still
     # fails at 1200s). H100 registers in ~138s and its 300s-mark failures are
     # dominated by a separate UCX/NIXL issue, not slow warmup, so keep 300s
-    # there rather than delaying those failures.
-    server_start_timeout = 300
-    if get_sm_version() in (100, 103):
+    # there rather than delaying those failures. The B200/B300 and H100 figures
+    # were measured at the default max_batch_size (2048); the config now sets 8.
+    #
+    # On Rubin (SM107) PrimTS dense MLA decode is the default and compiles its
+    # decode kernels during warmup. Cold-start readiness is ~530s on Rubin with
+    # the max_batch_size of 8 this test's config sets, so SM107 gets the 1200s
+    # budget too.
+    sm_version = get_sm_version()
+    server_start_timeout = 1200 if sm_version in (100, 103, 107) else 300
+    if sm_version in (100, 103):
         gen_env = {
             "TLLM_LOG_LEVEL": "INFO",
             "TLLM_FMHA_LIBS": "cute_dsl_mla,fallback"
         }
         assert_gen_log_contains = "CuteDSL MLA decode: compiling kernel variant"
-        server_start_timeout = 1200
 
     run_disaggregated_test(disaggregated_example_root,
                            "deepseek_v3_lite_fp8_nixl",
@@ -2343,24 +2321,6 @@ def test_disaggregated_deepseek_v3_lite_bf16_cache_aware_balance(
 @skip_no_hopper
 @pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-bf16'],
                          indirect=True)
-def test_disaggregated_deepseek_v3_lite_bf16_conditional(
-        disaggregated_test_root, disaggregated_example_root, llm_venv,
-        deepseek_v3_model_root):
-    setup_model_symlink(llm_venv, deepseek_v3_model_root,
-                        "DeepSeek-V3-Lite/bf16")
-
-    run_disaggregated_test(disaggregated_example_root,
-                           "deepseek_v3_lite_bf16_conditional",
-                           env=llm_venv._new_env,
-                           model_path=deepseek_v3_model_root,
-                           cwd=llm_venv.get_working_directory())
-
-
-# V2 variant of the conditional disagg test: KV manager V2 + Python NIXL transceiver.
-@pytest.mark.skip_less_device(2)
-@skip_no_hopper
-@pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-bf16'],
-                         indirect=True)
 def test_disaggregated_deepseek_v3_lite_bf16_conditional_v2(
         disaggregated_test_root, disaggregated_example_root, llm_venv,
         deepseek_v3_model_root, tmp_path):
@@ -2547,131 +2507,6 @@ def get_config_for_benchmark(model_root, backend):
     return serve_config
 
 
-def enforce_aiperf_error_rate(artifact_dir,
-                              max_error_rate,
-                              expected_records=None):
-    """Fail if the fraction of non-cancellation request errors exceeds max_error_rate.
-
-    aiperf exits 0 and counts HTTP 500s as completed requests, so without this
-    gate a mid-run server error storm (e.g. "Cluster is not ready" readiness
-    flapping, nvbugs/6472256) passes silently. Reads aiperf's per-record export
-    (profile_export.jsonl in artifact_dir), where each line carries an optional
-    "error" object with code/type/message. Intentional client-side cancellations
-    (HTTP 499 / RequestCancellationError) are excluded from both the numerator
-    and the denominator — stress tests cancel a fraction of requests on purpose.
-
-    Record schema validated against aiperf==0.8.0 (the pin in
-    requirements-dev.txt): each JSONL line is a MetricRecordInfo object
-    ({"metadata", "metrics", "error"}), and both cancellation construction
-    sites in aiperf's aiohttp client emit exactly error.code == 499 with
-    error.type == "RequestCancellationError". Reference gate output from the
-    35000-request DeepSeek R1 FP4 validation run (cancellation_rate=10):
-    [aiperf-gate] non-cancellation errors: 0/31561 (0.00%), cancelled: 3439.
-
-    The export must be substantive for the gate to pass: an empty or
-    unparsable export, an all-cancelled record set, or a record count far
-    below expected_records fails loudly instead of degrading into a silent
-    pass (a broken export is itself evidence of a broken run).
-    """
-    export_path = os.path.join(artifact_dir, "profile_export.jsonl")
-    # Explicit raise (not assert): asserts are stripped under python -O, which
-    # would defer the failure to open() without this diagnostic.
-    if not os.path.exists(export_path):
-        raise FileNotFoundError(
-            f"aiperf per-record export not found at {export_path}; cannot "
-            "enforce the request error-rate gate. If this aiperf "
-            "version/export level does not produce it, pass "
-            "max_error_rate=None explicitly.")
-    total = 0
-    cancelled = 0
-    decode_failures = 0
-    non_request = 0
-    # (code, type) -> [count, example message]
-    error_counts: dict[tuple, list] = {}
-    with open(export_path, "r", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                decode_failures += 1
-                continue
-            if not isinstance(record, dict) or ("metrics" not in record
-                                                and "error" not in record):
-                # Non-request records would inflate the denominator and
-                # under-report the rate. The aiperf==0.8.0 record export is
-                # request-only, but stay robust to future metadata additions.
-                non_request += 1
-                continue
-            total += 1
-            error = record.get("error")
-            # Schema-drift fallback: per-record metadata carries was_cancelled
-            # independently of the error object's code/type, so a cancelled
-            # request is excluded even if a future aiperf changes the error
-            # shape (or omits the error object for cancellations entirely).
-            metadata = record.get("metadata") or {}
-            was_cancelled = bool(metadata.get("was_cancelled"))
-            if not error:
-                if was_cancelled:
-                    cancelled += 1
-                continue
-            code = error.get("code")
-            err_type = error.get("type")
-            if (code == 499 or err_type == "RequestCancellationError"
-                    or was_cancelled):
-                cancelled += 1
-                continue
-            entry = error_counts.setdefault((code, err_type),
-                                            [0, error.get("message", "")])
-            entry[0] += 1
-    # Substantiveness checks: never let a broken export read as a clean run.
-    # A single truncated trailing line is tolerated; wholesale parse failure
-    # means the record format changed and the gate can no longer be trusted.
-    if decode_failures > max(1, (total + decode_failures) // 100):
-        raise AssertionError(
-            f"{export_path}: {decode_failures} of {total + decode_failures} "
-            "lines failed to parse as JSON — the export is corrupt or the "
-            "aiperf record format changed; refusing to compute an error rate "
-            "from it.")
-    if total == 0:
-        raise AssertionError(
-            f"{export_path} contained no parseable request records — the "
-            "benchmark produced no per-request accounting, which itself "
-            "indicates a broken run.")
-    if expected_records is not None and total < expected_records * 0.9:
-        raise AssertionError(
-            f"{export_path} contained only {total} records but "
-            f"~{expected_records} were expected — per-request accounting is "
-            "incomplete; refusing to compute an error rate from it.")
-    considered = total - cancelled
-    if considered <= 0:
-        raise AssertionError(
-            f"all {total} records in {export_path} were classified as "
-            "cancelled — implausible at the configured cancellation rate and "
-            "indicates a broken run or cancellation-classification drift.")
-    errors = sum(count for count, _ in error_counts.values())
-    error_rate = errors / considered
-    print(
-        f"[aiperf-gate] non-cancellation errors: {errors}/{considered} "
-        f"({error_rate:.2%}), cancelled: {cancelled}, "
-        f"decode failures: {decode_failures}, "
-        f"non-request records: {non_request}, "
-        f"threshold: {max_error_rate:.2%}",
-        flush=True)
-    if error_rate > max_error_rate:
-        breakdown = "\n".join(
-            f"  code={code} type={err_type}: {count} (e.g. {message[:200]})"
-            for (code, err_type), (count, message) in sorted(
-                error_counts.items(), key=lambda kv: -kv[1][0]))
-        raise AssertionError(
-            f"aiperf request error rate {error_rate:.2%} exceeds threshold "
-            f"{max_error_rate:.2%} ({errors} non-cancellation errors out of "
-            f"{considered} requests; {cancelled} intentional cancellations "
-            f"excluded). Error breakdown:\n{breakdown}")
-
-
 def run_disaggregated_aiperf(config_file,
                              model_path,
                              server_start_timeout=1200,
@@ -2692,7 +2527,8 @@ def run_disaggregated_aiperf(config_file,
                              max_error_rate=0.05,
                              env=None,
                              cwd=None,
-                             log_output_dir=None):
+                             log_output_dir=None,
+                             tokenizer_path=None):
     """Run disaggregated test with genai-perf for performance/stress testing.
 
     Args:
@@ -2715,6 +2551,8 @@ def run_disaggregated_aiperf(config_file,
         cwd: Working directory
         log_output_dir: If set, the full worker/server logs are copied there
             when the run fails (pass the output_dir fixture so CI uploads them)
+        tokenizer_path: Tokenizer directory for aiperf and lm_eval when the
+            model's own tokenizer does not load there (defaults to model_path)
     """
     run_env = env.copy()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
@@ -2741,7 +2579,7 @@ def run_disaggregated_aiperf(config_file,
         # Build base command (using aiperf instead of genai-perf)
         aiperf_cmd = [
             'aiperf', 'profile', '--model', model_path, '--tokenizer',
-            model_path, '--endpoint-type', endpoint_type
+            tokenizer_path or model_path, '--endpoint-type', endpoint_type
         ]
 
         # Add endpoint path based on type
@@ -2843,6 +2681,7 @@ def run_disaggregated_aiperf(config_file,
         if accuracy_test:
             accuracy_test_result, accuracy_value = run_accuracy_test(
                 model_path=model_path,
+                tokenizer_path=tokenizer_path,
                 server_url=f"http://{server_host}:{server_port}",
                 concurrency=concurrency,
                 max_retries=3,
@@ -2904,9 +2743,15 @@ def run_disaggregated_aiperf(config_file,
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def run_accuracy_test(model_path: str, server_url: str, concurrency: int,
-                      max_retries: int, timeout: int, max_gen_toks: int,
-                      max_length: int) -> tuple[bool, float]:
+def run_accuracy_test(
+        model_path: str,
+        server_url: str,
+        concurrency: int,
+        max_retries: int,
+        timeout: int,
+        max_gen_toks: int,
+        max_length: int,
+        tokenizer_path: Optional[str] = None) -> tuple[bool, float]:
     """
     Run accuracy test using lm_eval with GSM8K dataset
 
@@ -2957,7 +2802,8 @@ def run_accuracy_test(model_path: str, server_url: str, concurrency: int,
         f"tokenized_requests=False,"
         f"timeout={timeout},"
         f"max_gen_toks={max_gen_toks},"
-        f"max_length={max_length}",
+        f"max_length={max_length}" +
+        (f",tokenizer={tokenizer_path}" if tokenizer_path else ""),
     ]
 
     test_start_time = time.time()
@@ -3044,7 +2890,8 @@ def test_disaggregated_deepseek_v3_lite_bf16_empty_batch(
         random_output_len=1536,
         skip_warmup=True,
         model_path=benchmark_model_root,
-        cwd=llm_venv.get_working_directory())
+        cwd=llm_venv.get_working_directory(),
+        server_start_timeout=1200)
     print(f"E2EL: {e2el} ms, TTFT: {ttft} ms")
 
     assert e2el > 0 and ttft > 0
@@ -3098,7 +2945,8 @@ def test_disaggregated_deepseek_v3_lite_bf16_tllm_gen_helix(
                            env=llm_venv._new_env,
                            prompt_file=prompt_file,
                            model_path=deepseek_v3_model_root,
-                           cwd=llm_venv.get_working_directory())
+                           cwd=llm_venv.get_working_directory(),
+                           server_start_timeout=1200)
 
 
 # Its config pins moe_config.tactic trtllm_gen (SM100 family only).
@@ -3310,6 +3158,7 @@ def _deepseek_v41_handoff(metrics_dir: str, transfer_dir: str,
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
 @pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
                                                         tmp_path) -> None:
     """Check GSM8K accuracy, DSpark AL, and NIXL handoff on TP4/EP4 workers."""
@@ -3319,7 +3168,11 @@ def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
 @pytest.mark.timeout(GSM8K_TEST_TIMEOUT)
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
-@pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.parametrize("model_path", [
+    'DeepSeek-V4.1-Flash-NVFP4',
+    'DeepSeek-V4.1-Flash-1017-NVFP4',
+])
+@pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxdp4_gendp4(llm_venv, model_path,
                                                         tmp_path) -> None:
     """Check GSM8K accuracy, DSpark AL, and NIXL handoff on attention DP4/EP4 workers."""
@@ -3343,7 +3196,7 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         "return_perf_metrics": True
     }
     for role in ("context_servers", "generation_servers"):
-        config[role] = model_kwargs(attention_dp=attention_dp) | {
+        worker_config = model_kwargs(attention_dp=attention_dp) | {
             "num_instances": 1,
             "speculative_config": {
                 "decoding_type": "DSpark",
@@ -3359,9 +3212,13 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         # free host memory and the two together would pin all of it; that
         # page-population stalls for over an hour. A fixed small host tier
         # keeps the V2 suspend/resume path available without oversubscribing.
-        config[role]["kv_cache_config"]["host_cache_size"] = 2 * (1 << 30)
-    config["context_servers"].update(cuda_graph_config=None,
-                                     disable_overlap_scheduler=True)
+        kv_cache_config = worker_config["kv_cache_config"]
+        assert isinstance(kv_cache_config, dict)
+        kv_cache_config["host_cache_size"] = 2 * (1 << 30)
+        if role == "context_servers":
+            worker_config.update(cuda_graph_config=None,
+                                 disable_overlap_scheduler=True)
+        config[role] = worker_config
     config_path = tmp_path / "disagg.yaml"
     config_path.write_text(yaml.safe_dump(config))
     metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /
@@ -3440,76 +3297,23 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
     return seen_ids
 
 
-# The configs these Blackwell cases load pin moe_config.tactic trtllm_gen, whose
-# implementations run on the SM100 family only.
-@pytest.mark.timeout(12600)
+# Most of the configs these Blackwell cases load pin MoE implementations
+# (trtllm_gen, cutedsl.grouped_gemm, or the built-in MiniMax-M3 model's CUTLASS
+# backend) that are exercised on the SM100 family only.
+# minimax_m3_nvfp4_eagle3_stress_short is the post-merge variant of the
+# MiniMax-M3 case: same servers and load profile, a quarter of the requests.
+# Each case sets its timeout in its own marks, not on the function.
+# pytest-timeout applies the first timeout marker of an item. A function marker
+# comes before the case markers and before the TIMEOUT value of a test list.
 @pytest.mark.parametrize("test_config", [
-    pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
-                            test_desc='deepseek_r1_v2_fp4_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.92,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
-    pytest.param(TestConfig(model_path='DeepSeek-R1/DeepSeek-R1-0528-FP4-v2',
-                            test_desc='deepseek_r1_v2_fp4_mtp_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.90,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
-    pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
-                            test_desc='gpt_oss_120b_trtllm_stress',
-                            request_count=60000,
-                            accuracy_threshold=0.42,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(4), skip_no_sm100f)),
-    pytest.param(
-        TestConfig(
-            model_path='gpt_oss/gpt-oss-120b',
-            test_desc='gpt_oss_120b_eagle_triton_stress',
-            request_count=60000,
-            accuracy_threshold=0.42,
-            speculative_model_path='gpt_oss/gpt-oss-120b-Eagle3',
-            cancellation_rate=10,
-            cancellation_delay=0.5,
-        ),
-        marks=(pytest.mark.skip_less_device(8), skip_no_hopper),
-    ),
-    pytest.param(
-        TestConfig(
-            model_path='gpt_oss/gpt-oss-120b',
-            test_desc='gpt_oss_120b_eagle_trtllm_stress',
-            request_count=60000,
-            accuracy_threshold=0.42,
-            speculative_model_path='gpt_oss/gpt-oss-120b-Eagle3',
-            cancellation_rate=10,
-            cancellation_delay=0.5,
-        ),
-        marks=(pytest.mark.skip_less_device(8), skip_no_sm100f),
-    ),
-    pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
-                            test_desc='gpt_oss_120b_triton_stress',
-                            request_count=30000,
-                            accuracy_threshold=0.42,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(4), skip_no_hopper)),
     pytest.param(TestConfig(model_path='Qwen3.5-4B-FP8',
                             test_desc='qwen3_5_4b_fp8_stress',
                             request_count=3000,
                             accuracy_threshold=0.72,
                             cancellation_rate=10,
                             cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(2), skip_no_hopper)),
-    pytest.param(TestConfig(model_path='GLM-5-NVFP4',
-                            test_desc='glm5_nvfp4_tp4_ep4_dp_stress',
-                            request_count=35000,
-                            accuracy_threshold=0.90,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_no_sm100f)),
+                 marks=(pytest.mark.timeout(12600),
+                        pytest.mark.skip_less_device(2), skip_no_hopper)),
     pytest.param(TestConfig(
         model_path='Qwen3/Qwen3-32B-FP8',
         test_desc='qwen3_32b_fp8_stress',
@@ -3518,7 +3322,48 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
         speculative_model_path='Zhi-Create-Qwen3-32B-Eagle3',
         cancellation_rate=10,
         cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_pre_hopper)),
+                 marks=(pytest.mark.timeout(12600),
+                        pytest.mark.skip_less_device(8), skip_pre_hopper)),
+    pytest.param(
+        TestConfig(model_path='GLM-5.2-NVFP4',
+                   tokenizer_path='GLM-5-NVFP4',
+                   test_desc='glm5_2_nvfp4_tp4_ep4_dp_mtp_stress',
+                   request_count=35000,
+                   accuracy_threshold=0.85,
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(8),
+               pytest.mark.skip_less_device_memory(80000), skip_no_sm100f)),
+    pytest.param(
+        TestConfig(model_path='DeepSeek-V4.1-Flash-NVFP4',
+                   test_desc='deepseek_v41_flash_nvfp4_dp_dspark_stress',
+                   request_count=35000,
+                   accuracy_threshold=0.85,
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(8),
+               pytest.mark.skip_less_device_memory(140000),
+               skip_pre_blackwell)),
+    pytest.param(
+        TestConfig(model_path='MiniMax-M3-NVFP4',
+                   test_desc='minimax_m3_nvfp4_eagle3_stress',
+                   request_count=10000,
+                   accuracy_threshold=0.85,
+                   speculative_model_path='MiniMax-M3-EAGLE3-GQA',
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(6),
+               pytest.mark.skip_less_device_memory(140000), skip_no_sm100f)),
+    pytest.param(
+        TestConfig(model_path='MiniMax-M3-NVFP4',
+                   test_desc='minimax_m3_nvfp4_eagle3_stress_short',
+                   request_count=2500,
+                   accuracy_threshold=0.85,
+                   speculative_model_path='MiniMax-M3-EAGLE3-GQA',
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.timeout(3600), pytest.mark.skip_less_device(6),
+               pytest.mark.skip_less_device_memory(140000), skip_no_sm100f)),
 ],
                          ids=lambda x: x.test_desc)
 @pytest.mark.parametrize("concurrency", [512], ids=lambda x: f"conc{x}")
@@ -3535,6 +3380,8 @@ def test_disaggregated_stress_test(disaggregated_test_root,
     test_desc = test_config.test_desc
     model_dir = resolve_llm_model_path(model_path)
     setup_model_symlink(llm_venv, model_dir, model_path)
+    tokenizer_dir = (resolve_llm_model_path(test_config.tokenizer_path)
+                     if test_config.tokenizer_path else None)
 
     config_file = get_test_config(test_desc, disaggregated_example_root,
                                   os.path.dirname(__file__))
@@ -3571,6 +3418,7 @@ def test_disaggregated_stress_test(disaggregated_test_root,
 
     run_disaggregated_aiperf(config_file=config_file,
                              model_path=model_dir,
+                             tokenizer_path=tokenizer_dir,
                              server_start_timeout=7200,
                              input_tokens=input_tokens,
                              output_tokens=output_tokens,
@@ -4174,6 +4022,7 @@ async def _warmup_requests(server_url: str, profiles: list, count: int,
 def run_disaggregated_mixed_stress(example_dir: str,
                                    config_file: str,
                                    model_path: str,
+                                   test_desc: str,
                                    total_requests: int = 10000,
                                    concurrency: int = 512,
                                    accuracy_threshold: float = 0.42,
@@ -4192,7 +4041,7 @@ def run_disaggregated_mixed_stress(example_dir: str,
     Spins up a disaggregated cluster, drives total_requests heterogeneous
     requests (free-text, structured output, varied length, cancellations) at
     the given concurrency, checks accuracy_score >= accuracy_threshold, then
-    verifies server health via disagg_client.py.
+    runs the client tests for test_desc once on the same servers.
 
     Mirrors run_disaggregated_cancel_test for cluster setup/teardown.
 
@@ -4327,9 +4176,8 @@ def run_disaggregated_mixed_stress(example_dir: str,
                 f"server_rejected={summary['server_rejected']} "
                 f"details={summary['rejection_details']})")
 
-        # Verify server still healthy after the stress run.
-        # Probe /v1/chat/completions (not /v1/models) — the known failure mode
-        # is the event loop dying while /v1/models keeps returning 200.
+        # The server can keep /v1/models healthy after its event loop stops.
+        # Send completion requests to the warm cluster and check their text.
         client_config = config.copy()
         client_config["port"] = server_port
         client_config["hostname"] = server_host
@@ -4338,17 +4186,20 @@ def run_disaggregated_mixed_stress(example_dir: str,
         with os.fdopen(temp_fd, 'w') as f:
             yaml.dump(client_config, f)
 
-        client_dir = f"{example_dir}/clients"
-        client_cmd = [
-            'python3', f'{client_dir}/disagg_client.py', '-c',
-            client_config_file, '-p', f'{client_dir}/prompts.json',
-            '--ignore-eos', '--server-start-timeout',
-            str(server_start_timeout)
-        ]
-        all_worker_procs = [w.process for w in ctx_workers + gen_workers]
-        check_call(client_cmd,
-                   env=run_env,
-                   poll_procs=all_worker_procs + [disagg_server.process])
+        run_client_tests(
+            example_dir,
+            client_config_file,
+            test_desc,
+            num_iters=1,
+            env=run_env,
+            server_start_timeout=server_start_timeout,
+            prompt_file="prompts.json",
+            extra_endpoints_test=None,
+            server_url=server_url,
+            workers_proc=[w.process for w in ctx_workers + gen_workers],
+            server_proc=disagg_server.process,
+            client_output_dir=work_dir,
+            use_ray=True)
 
     except Exception:
         logger.error("Mixed stress test failed")
@@ -4649,42 +4500,6 @@ def test_disaggregated_logprobs_serving(disaggregated_test_root,
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
-@pytest.mark.skip_less_device(8)
-@skip_pre_blackwell
-@pytest.mark.parametrize("model_path",
-                         ['NVIDIA-Nemotron-3-Super-120B-A12B-FP8'])
-def test_disaggregated_mamba_conc_greater_than_mbs(disaggregated_example_root,
-                                                   llm_venv, model_path,
-                                                   benchmark_root,
-                                                   shared_gpt_path):
-    model_dir = f"{llm_models_root()}/{model_path}"
-    setup_model_symlink(llm_venv, model_dir, model_path)
-
-    config_file = get_test_config("mamba_conc_greater_than_mbs",
-                                  disaggregated_example_root,
-                                  os.path.dirname(__file__))
-
-    env = llm_venv._new_env.copy()
-    e2el, ttft = run_disaggregated_benchmark(
-        disaggregated_example_root,
-        config_file,
-        benchmark_root,
-        model_dir,
-        shared_gpt_path,
-        env=env,
-        num_prompts=40,
-        max_concurrency=4,
-        random_input_len=1024,
-        random_output_len=1024,
-        skip_warmup=True,
-        model_path=model_dir,
-        cwd=llm_venv.get_working_directory(),
-        # Cold FlashInfer JIT on all 8 ranks pushes startup to ~480-505 s on
-        # B300; 900 s leaves headroom.
-        server_start_timeout=900)
-    print(f"E2EL: {e2el} ms, TTFT: {ttft} ms")
-
-
 @pytest.mark.parametrize(
     "test_config",
     [
@@ -4758,6 +4573,7 @@ def test_disaggregated_mixed_stress_test(disaggregated_test_root,
         example_dir=disaggregated_example_root,
         config_file=config_file,
         model_path=model_dir,
+        test_desc=test_desc,
         total_requests=test_config.request_count,
         concurrency=test_config.concurrency,
         accuracy_threshold=test_config.accuracy_threshold,

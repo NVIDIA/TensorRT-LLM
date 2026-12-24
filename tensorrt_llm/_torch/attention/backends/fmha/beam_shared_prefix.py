@@ -38,7 +38,6 @@ rejected at planning time.
 
 from __future__ import annotations
 
-import functools
 import math
 import os
 import weakref
@@ -53,6 +52,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PredefinedAttentionMask,
 )
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -61,6 +61,7 @@ from tensorrt_llm.quantization.mode import QuantMode
 from .fallback import FallbackFmha
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
+from .registry import fmha_lib, is_fmha_lib_enabled
 
 if IS_FLASHINFER_AVAILABLE:
     import flashinfer
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     from .shared_prefix_fa4 import Fa4Prefix, PrefixGroups
 
@@ -157,10 +159,17 @@ class _Config:
 
 def _get_float_workspace(manager: Any, device: torch.device, min_bytes: int = 0) -> torch.Tensor:
     """The manager's FlashInfer float workspace, at least ``min_bytes``; it only grows, and
-    earlier wrappers keep the buffer they were created with so captured CUDA graphs stay valid."""
+    captured CUDA graph wrappers keep the buffer they were created with while eager wrappers
+    rebind to the latest workspace on subsequent steps."""
     workspace = _float_workspace.get(manager)
     if workspace is None or workspace.numel() < min_bytes:
         size = max(_FLOAT_WORKSPACE_BYTES, min_bytes)
+        if workspace is not None:
+            from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+            with release_guard():
+                _float_workspace.pop(manager, None)
+                del workspace
         workspace = torch.empty(size, dtype=torch.uint8, device=device)
         _float_workspace[manager] = workspace
     return workspace
@@ -176,20 +185,6 @@ def _float_workspace_bytes(
         int(getattr(manager, "max_batch_size", 0)) * int(getattr(manager, "max_beam_width", 1)),
     )
     return _SPLIT_KV_WORKSPACE_FACTOR * max_rows * key.num_heads * key.head_dim * key.dtype.itemsize
-
-
-@functools.lru_cache(maxsize=8)
-def _enabled_for(libs_env: Optional[str]) -> bool:
-    """Whether this ``TLLM_FMHA_LIBS`` value enables the library."""
-    from .registry import is_fmha_lib_enabled
-
-    return is_fmha_lib_enabled(LIB_NAME)
-
-
-def _lib_enabled() -> bool:
-    """Whether ``TLLM_FMHA_LIBS`` enables this library; the parse is cached per value since this
-    runs every beam step."""
-    return _enabled_for(os.environ.get("TLLM_FMHA_LIBS"))
 
 
 class _PlanKey:
@@ -309,7 +304,7 @@ class _Fa4Slot:
         staging = tuple(
             torch.zeros(t.shape, dtype=t.dtype, pin_memory=pinned) for t in prefix.table_arrays()
         )
-        return cls(prefix=prefix, rows=rows, staging=staging, copied=torch.cuda.Event())
+        return cls(prefix=prefix, rows=rows, staging=staging, copied=host_completion_event("fence"))
 
     def upload(self, groups: PrefixGroups) -> None:
         """Upload the step's prefix request tables."""
@@ -360,7 +355,7 @@ def _pool_layout(metadata: "TrtllmAttentionMetadata", layer_idx: int) -> tuple[i
     """(pool index, page-index scale, page stride) of a layer's KV pool. The block-offset table
     holds the V2 base page index times the scale; a ``get_buffers`` page is that divided by
     ``kv_factor``."""
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     pool_index = int(manager.layer_to_pool_mapping_dict[manager.layer_offsets[layer_idx]])
     return pool_index, manager.get_layer_page_index_scale(layer_idx), int(manager.kv_factor)
 
@@ -449,7 +444,11 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
         # A step that returns early below must not leave the previous step's plan in place.
         stale.plan = None
         stale.indices = None
-    if metadata.beam_width <= 1 or metadata.num_generations == 0 or not _lib_enabled():
+    if (
+        metadata.beam_width <= 1
+        or metadata.num_generations == 0
+        or not is_fmha_lib_enabled(LIB_NAME)
+    ):
         return
     if metadata.kv_cache_manager is not None and not _is_kv_manager_v2(metadata.kv_cache_manager):
         raise NotImplementedError(
@@ -567,7 +566,28 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
         tail_len=tail_len,
     )
     state.indices = None
-    for key, wrapper in state.wrappers.items():
+    # On eager metadata, if the manager's shared float workspace has grown past what
+    # an existing wrapper was constructed with, rebuild the wrapper against the latest
+    # workspace so stale 128+ MiB buffers are not retained indefinitely.
+    current_workspace = (
+        None if state.is_cuda_graph else _float_workspace.get(metadata.kv_cache_manager)
+    )
+    for key in list(state.wrappers):
+        wrapper = state.wrappers[key]
+        wrapper_ws = getattr(wrapper, "_float_workspace_buffer", None)
+        if (
+            current_workspace is not None
+            and wrapper_ws is not None
+            and wrapper_ws is not current_workspace
+        ):
+            from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+            with release_guard():
+                state.wrappers.pop(key, None)
+                state.planned_step.pop(key, None)
+                del wrapper, wrapper_ws
+            wrapper = _create_wrapper(state, key, metadata)
+            state.wrappers[key] = wrapper
         _plan_wrapper(state, key, wrapper, metadata)
     for key in list(state.fa4_slots):
         _plan_fa4_slot(state, key)
@@ -678,10 +698,29 @@ def _create_wrapper(
         )
     plan = state.plan
     assert plan is not None
+    required_bytes = _float_workspace_bytes(key, metadata, plan.num_requests * plan.beam_width)
+    prev_workspace = _float_workspace.get(metadata.kv_cache_manager)
+    if (
+        not state.is_cuda_graph
+        and prev_workspace is not None
+        and prev_workspace.numel() < required_bytes
+    ):
+        # Release eager wrappers bound to the smaller workspace before allocating the larger one.
+        from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+        with release_guard():
+            for stale_key in list(state.wrappers):
+                if (
+                    getattr(state.wrappers[stale_key], "_float_workspace_buffer", None)
+                    is prev_workspace
+                ):
+                    state.wrappers.pop(stale_key, None)
+                    state.planned_step.pop(stale_key, None)
+        del prev_workspace
     workspace = _get_float_workspace(
         metadata.kv_cache_manager,
         device,
-        _float_workspace_bytes(key, metadata, plan.num_requests * plan.beam_width),
+        required_bytes,
     )
     return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         workspace, "HND", backend=state.config.backend, **kwargs
@@ -814,6 +853,7 @@ def _lse_rows_log2(lse: torch.Tensor, rows: int, lse_scale: float) -> torch.Tens
     return lse[:, :rows].t().contiguous() * lse_scale
 
 
+@fmha_lib(LIB_NAME)
 class BeamSharedPrefixFmha(PhasedFmha):
     """Generation-phase library for wide-beam decoding; see the module docstring."""
 
@@ -827,8 +867,9 @@ class BeamSharedPrefixFmha(PhasedFmha):
         self._pool_views: Dict[int, torch.Tensor] = {}
         # (pool index, page-index scale, page stride) of this layer; fixed for the manager lifetime.
         self._layout: Optional[tuple[int, int, int]] = None
-        # The KV cache manager the cached views and layout belong to.
+        # The KV cache manager and its pool generation that the cached views and layout belong to.
         self._pool_manager: Optional[object] = None
+        self._pool_generation: int = -1
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
@@ -914,13 +955,15 @@ class BeamSharedPrefixFmha(PhasedFmha):
         return True
 
     def _refresh_manager(self, metadata: "TrtllmAttentionMetadata") -> None:
-        """Drop the cached views and layout when the KV cache manager changes: the executor
-        replaces the manager after memory estimation, and the old one's pools are freed."""
+        """Drop the cached views and layout when the KV cache manager changes or grows in place:
+        after memory estimation the executor either replaces the manager or expands its pools."""
         manager = metadata.kv_cache_manager
-        if self._pool_manager is not manager:
+        generation = getattr(manager, "pool_generation", 0)
+        if self._pool_manager is not manager or self._pool_generation != generation:
             self._pool_views.clear()
             self._layout = None
             self._pool_manager = manager
+            self._pool_generation = generation
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         """This layer's KV pool in HND layout, cached per KV cache manager."""
@@ -1187,7 +1230,7 @@ def _check_plan(
             f"{LIB_NAME} check: prefix page ids out of range [0, {num_pages}): "
             f"min {int(indices.min())} max {int(indices.max())} (page stride {state.page_stride})"
         )
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     host_offsets = getattr(manager, "host_kv_cache_block_offsets", None)
     request_ids = metadata.request_ids
     if host_offsets is None or request_ids is None:

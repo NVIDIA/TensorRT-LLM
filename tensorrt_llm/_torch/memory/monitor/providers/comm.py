@@ -34,38 +34,46 @@ import torch
 
 from tensorrt_llm._ipc_utils import IpcMemory
 
-from ..claims import claimed_modules
 from ..schema import Basis, Category, Entry, Placement, Source
+from .components import ComponentProvider
 from .native import optional_trtllm_op
 
 __all__ = ["IpcMemoryProvider", "McastAllReduceProvider", "NcclWindowProvider", "SymmMemProvider"]
 
 
-class SymmMemProvider:
-    """``SymmetricMemoryAllReduce`` buffers, found by walking the model.
+class SymmMemProvider(ComponentProvider[object]):
+    """Requested bytes of live PyTorch symmetric memory buffers, deduplicated by address.
 
-    Each instance belongs to an ``AllReduce`` submodule and there is no
-    registry, so this reuses the model the weights were claimed from. torch
-    symmetric memory bypasses the caching allocator, so these buffers are in
-    device usage but not in ``memory_reserved()``.
+    Covers ``SymmetricMemoryAllReduce`` buffers, ``SymmetricMemoryAllGather``
+    handles (via ``buffer_ptrs[rank]`` and ``buffer_size``), and MegaMoE
+    symmetric buffers. MegaMoE process-cached buffers re-register on cache hits
+    and when a subsequent monitored executor starts.
     """
 
     name = "comm.symm_mem"
     category = Category.COMM_SYMM_MEM
 
-    def available(self) -> bool:
-        return bool(claimed_modules())
-
     def collect(self) -> list[Entry]:
         buffers: dict[int, int] = {}
-        for model in claimed_modules():
-            for module in model.modules():
-                inst = getattr(module, "symm_mem_allreduce", None)
-                buffer = getattr(inst, "buffer", None) if inst is not None else None
-                if buffer is None:
+        for item in self.members():
+            if isinstance(item, torch.Tensor):
+                ptr = item.data_ptr()
+                size = item.numel() * item.element_size()
+            else:
+                # PyTorch _SymmetricMemory handle returned by get_symm_mem_workspace().
+                rank = getattr(item, "rank", 0)
+                ptrs = getattr(item, "buffer_ptrs", None)
+                size = getattr(item, "buffer_size", 0)
+                if (
+                    not ptrs
+                    or not isinstance(rank, int)
+                    or not (0 <= rank < len(ptrs))
+                    or not isinstance(size, int)
+                    or size <= 0
+                ):
                     continue
-                # Deduplicated by address: modules may share an instance.
-                buffers[buffer.data_ptr()] = buffer.numel() * buffer.element_size()
+                ptr = int(ptrs[rank])
+            buffers[ptr] = max(buffers.get(ptr, 0), size)
         if not buffers:
             return []
         return [
@@ -75,7 +83,7 @@ class SymmMemProvider:
                 source=Source.COMPONENT,
                 placement=Placement.NON_TORCH,
                 basis=Basis.REQUESTED,
-                owner="SymmetricMemoryAllReduce",
+                owner="SymmetricMemory",
                 note=f"{len(buffers)} buffer(s); requested size, allocator rounds up",
             )
         ]
@@ -84,11 +92,10 @@ class SymmMemProvider:
 class McastAllReduceProvider:
     """MNNVL/NVLS allreduce multicast workspaces (``McastGPUBuffer``).
 
-    Kept in class-level dicts on ``MNNVLAllReduce``: the active workspace per
-    mapping, and workspaces retired by a resize but kept alive for graphs
-    that still point at them. Sized from each workspace's unicast view, which
-    spans the whole allocation, rather than from a buffer count restated
-    here.
+    Reads class-level dicts on ``MNNVLAllReduce``: active per-mapping
+    workspaces, retired workspaces kept alive for graphs, and fused
+    residual-RMSNorm ``_SlotWorkspace`` buffers. Sized from each workspace's
+    unicast view, which spans the whole allocation.
     """
 
     name = "comm.mcast_allreduce"
@@ -108,12 +115,37 @@ class McastAllReduceProvider:
 
         total = 0
         counted = 0
+        seen_ptrs: set[int] = set()
         for workspace in workspaces:
             view = workspace.get("uc_buffer") if isinstance(workspace, dict) else None
             if view is None:
                 continue
+            ptr = view.data_ptr()
+            if ptr in seen_ptrs:
+                continue
+            seen_ptrs.add(ptr)
             total += view.numel() * view.element_size()
             counted += 1
+
+        # Include mnnvl_fused_allreduce._SlotWorkspace multicast buffers held in fused_norm_kernels.
+        fused_kernels = getattr(MNNVLAllReduce, "fused_norm_kernels", None)
+        if isinstance(fused_kernels, dict):
+            for pair in list(fused_kernels.values()):
+                if not isinstance(pair, tuple):
+                    continue
+                for kernel in pair:
+                    slot = getattr(kernel, "slot", None)
+                    slot_bufs = getattr(slot, "_buffers", None) if slot is not None else None
+                    uc = slot_bufs[0] if isinstance(slot_bufs, tuple) and slot_bufs else None
+                    if not isinstance(uc, torch.Tensor):
+                        continue
+                    ptr = uc.data_ptr()
+                    if ptr in seen_ptrs:
+                        continue
+                    seen_ptrs.add(ptr)
+                    total += uc.numel() * uc.element_size()
+                    counted += 1
+
         if not counted:
             return []
         return [

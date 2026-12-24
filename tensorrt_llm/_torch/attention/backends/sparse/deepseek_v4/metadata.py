@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 
 class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
+    kv_cache_manager: DeepseekV4CacheManager | None
+    _footer_scale_pools: dict[tuple[int, DeepseekV4AttentionType, int, int], torch.Tensor]
     # The set of compress ratios for the layers
     compress_ratio_set: Set[int]
     # The set of (compress ratio, attention type) for the layers
@@ -588,18 +590,17 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         swa_lens_buf[:num_tokens] = kv_lens.clamp(max=window_size).to(torch.int32)
         for compress_ratio in compress_ratios:
             if compress_ratio == 1:
-                total_count = kv_lens.clamp(max=window_size)
-            elif compress_ratio == 4:
+                sparse_mla_topk_lens_bufs[compress_ratio][:num_tokens] = swa_lens_buf[:num_tokens]
+                continue
+            if compress_ratio == 4:
                 compressed_count = (kv_lens // compress_ratio).clamp(max=sparse_mla_topk)
-                total_count = window_size + compressed_count
             elif compress_ratio == 128:
                 compressed_count = kv_lens // compress_ratio
-                total_count = window_size + compressed_count
             else:
                 raise ValueError(f"Unsupported compress_ratio: {compress_ratio}")
+            total_count = window_size + compressed_count
             sparse_mla_topk_lens_bufs[compress_ratio][:num_tokens] = total_count.to(torch.int32)
-            if compress_ratio > 1:
-                extra_lens_bufs[compress_ratio][:num_tokens] = compressed_count.to(torch.int32)
+            extra_lens_bufs[compress_ratio][:num_tokens] = compressed_count.to(torch.int32)
 
     def _build_cache_buffer_data_pointers(
         self, manager: "DeepseekV4CacheManager", compress_ratios_by_layer: list[int]
@@ -754,12 +755,13 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         # its block offsets, and populate the dedicated DSv4 draft sparse table.
         draft_mgr = self.draft_kv_cache_manager
         if draft_mgr is not None and hasattr(draft_mgr, "compute_sliding_block_tables"):
-            draft_mgr.compute_sliding_block_tables(
+            sliding_manager: DeepseekV4CacheManager = draft_mgr
+            sliding_manager.compute_sliding_block_tables(
                 self.request_ids,
                 self.num_contexts,
             )
             if self.draft_sliding_block_tables is not None:
-                draft_mgr.copy_batch_sliding_block_tables(
+                sliding_manager.copy_batch_sliding_block_tables(
                     self.draft_sliding_block_tables,
                     self.request_ids,
                     self.num_contexts,

@@ -16,12 +16,14 @@
  */
 
 #include "kvCacheManagerV2TestUtils.h"
+#include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/storage/config.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -127,6 +129,23 @@ TEST(KvCacheManagerV2ConfigTest, PartialSparseUnitsRequireIndependentSelections)
     EXPECT_THROW(cache.validate(128), std::runtime_error);
     cache.includePartialUnits = false;
     EXPECT_NO_THROW(cache.validate(128));
+}
+
+TEST(KvCacheManagerV2ConfigTest, ReuseMatchAlignmentMustDivideTokensPerBlock)
+{
+    auto config = makeConfig();
+    ASSERT_EQ(config.tokensPerBlock, 4);
+    EXPECT_EQ(config.reuseMatchAlignment, 1);
+    for (int const alignment : {1, 2, 4})
+    {
+        config.reuseMatchAlignment = alignment;
+        EXPECT_NO_THROW(config.validate()) << "alignment " << alignment;
+    }
+    for (int const alignment : {0, -4, 3, 8})
+    {
+        config.reuseMatchAlignment = alignment;
+        EXPECT_THROW(config.validate(), AssertionError) << "alignment " << alignment;
+    }
 }
 
 TEST(KvCacheManagerV2ConfigTest, OneLayerMayMixSparseAndDenseBuffers)
@@ -578,6 +597,88 @@ TEST(KvCacheManagerV2ConfigTest, InvalidRegionsAreRejected)
             other.buffers = {RegionBuffer{.layerId = 1, .buffer = BufferConfig{.role = "count", .size = 64}}};
             c.regions.push_back(std::move(other));
         });
+}
+
+TEST(KvCacheManagerV2ConfigTest, RemoteCacheTierConfigAsyncAndStagingValidation)
+{
+    RemoteCacheTierConfig base;
+    base.quota = 64ULL << 20U;
+    base.path = std::filesystem::temp_directory_path().string();
+    EXPECT_EQ(base.numIoThreads, 0);
+    EXPECT_FALSE(base.keepCopyAfterRestore);
+    EXPECT_FALSE(base.writeThrough);
+    EXPECT_FLOAT_EQ(base.protectedCopyFraction, 1.0F);
+    EXPECT_EQ(base.stagingBufferBytes, 0U);
+    EXPECT_NO_THROW(base.validate());
+
+    auto validAsync = base;
+    validAsync.transfer.transport = RemoteTransport::kNixl;
+    validAsync.numIoThreads = 4;
+    validAsync.keepCopyAfterRestore = true;
+    validAsync.writeThrough = true;
+    validAsync.protectedCopyFraction = 0.5F;
+    validAsync.stagingBufferBytes = 128ULL << 20U;
+    EXPECT_NO_THROW(validAsync.validate());
+
+    auto validFabricKeepCopy = base;
+    validFabricKeepCopy.transfer.transport = RemoteTransport::kFabric;
+    validFabricKeepCopy.keepCopyAfterRestore = true;
+    validFabricKeepCopy.protectedCopyFraction = 0.0F;
+    validFabricKeepCopy.stagingBufferBytes = 64ULL << 20U;
+    EXPECT_NO_THROW(validFabricKeepCopy.validate());
+
+    auto validSmallStaging = base;
+    validSmallStaging.stagingBufferBytes = 4096U;
+    EXPECT_NO_THROW(validSmallStaging.validate());
+
+    auto expectInvalid = [&](std::string const& what, auto&& mutate)
+    {
+        SCOPED_TRACE(what);
+        auto cfg = base;
+        mutate(cfg);
+        EXPECT_THROW(cfg.validate(), std::runtime_error);
+    };
+
+    expectInvalid("negative io threads", [](RemoteCacheTierConfig& c) { c.numIoThreads = -1; });
+    expectInvalid("excessive io threads", [](RemoteCacheTierConfig& c) { c.numIoThreads = 257; });
+    expectInvalid("fabric with async io threads",
+        [](RemoteCacheTierConfig& c)
+        {
+            c.transfer.transport = RemoteTransport::kFabric;
+            c.numIoThreads = 2;
+        });
+    expectInvalid("write_through without io threads", [](RemoteCacheTierConfig& c) { c.writeThrough = true; });
+    expectInvalid("fabric with write_through",
+        [](RemoteCacheTierConfig& c)
+        {
+            c.transfer.transport = RemoteTransport::kFabric;
+            c.writeThrough = true;
+        });
+    expectInvalid(
+        "negative protected_copy_fraction", [](RemoteCacheTierConfig& c) { c.protectedCopyFraction = -0.1F; });
+    expectInvalid("protected_copy_fraction above 1", [](RemoteCacheTierConfig& c) { c.protectedCopyFraction = 1.1F; });
+    expectInvalid("nan protected_copy_fraction",
+        [](RemoteCacheTierConfig& c) { c.protectedCopyFraction = std::numeric_limits<float>::quiet_NaN(); });
+    expectInvalid("inf protected_copy_fraction",
+        [](RemoteCacheTierConfig& c) { c.protectedCopyFraction = std::numeric_limits<float>::infinity(); });
+
+    // Multi-level remote configs must use the same numIoThreads across all remote levels.
+    auto multiLevel = makeConfig();
+    RemoteCacheTierConfig r1 = base;
+    r1.transfer.transport = RemoteTransport::kNixl;
+    r1.numIoThreads = 4;
+    RemoteCacheTierConfig r2 = r1;
+    multiLevel.cacheTiers.emplace_back(r1);
+    multiLevel.cacheTiers.emplace_back(r2);
+    EXPECT_NO_THROW(multiLevel.validate());
+
+    auto mixedZero = multiLevel;
+    std::get<RemoteCacheTierConfig>(mixedZero.cacheTiers.back()).numIoThreads = 0;
+    EXPECT_THROW(mixedZero.validate(), AssertionError);
+
+    auto mixedCounts = multiLevel;
+    std::get<RemoteCacheTierConfig>(mixedCounts.cacheTiers.back()).numIoThreads = 2;
+    EXPECT_THROW(mixedCounts.validate(), AssertionError);
 }
 
 } // namespace

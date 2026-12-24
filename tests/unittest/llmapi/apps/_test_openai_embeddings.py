@@ -132,7 +132,8 @@ def test_dimensions_must_be_positive(server: RemoteEmbeddingServer):
     # `dimensions` is a Pydantic PositiveInt, so a non-positive value fails
     # request-model validation. The server's RequestValidationError handler
     # renders that as a 400 (consistent `{"error": ...}` envelope) rather than
-    # FastAPI's default 422 — see openai_server.validation_exception_handler.
+    # FastAPI's default 422 — see the OpenAI validation renderer in
+    # tensorrt_llm/serve/exception_handling/register.py.
     resp = requests.post(
         server.url_for("v1", "embeddings"),
         json={"model": BERT_MODEL, "input": "x", "dimensions": 0},
@@ -146,6 +147,22 @@ def test_empty_input_returns_400(server: RemoteEmbeddingServer):
         json={"model": BERT_MODEL, "input": []},
     )
     assert resp.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "input_value",
+    [pytest.param([[]], id="token-ids"), pytest.param(["hello", " "], id="whitespace")],
+)
+def test_zero_token_item_returns_400(
+    server: RemoteEmbeddingServer, input_value: list[list[int]] | list[str]
+) -> None:
+    resp = requests.post(
+        server.url_for("v1", "embeddings"),
+        json={"model": BERT_MODEL, "input": input_value, "add_special_tokens": False},
+        timeout=30,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["message"] == "Embedding input must contain at least one token."
 
 
 def test_oversized_input_returns_400(server: RemoteEmbeddingServer):

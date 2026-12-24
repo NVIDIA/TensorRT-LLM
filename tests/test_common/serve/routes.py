@@ -49,6 +49,7 @@ from test_common.serve.app_factory import (
     AggConfig,
     CoordinatorConfig,
     DisaggConfig,
+    VisualGenConfig,
     isolated_serve_env,
 )
 
@@ -149,12 +150,13 @@ def snapshot_routes(app: FastAPI) -> List[str]:
 @dataclass(frozen=True)
 class SnapshotConfig:
     name: str
-    kind: Literal["openai_server", "disagg_server", "coordinator_server"]
-    build: Union[AggConfig, DisaggConfig, CoordinatorConfig]
+    kind: Literal["openai_server", "visual_gen_server", "disagg_server", "coordinator_server"]
+    build: Union[AggConfig, VisualGenConfig, DisaggConfig, CoordinatorConfig]
 
 
 CONFIGS: Tuple[SnapshotConfig, ...] = (
     SnapshotConfig("llm", "openai_server", AggConfig()),
+    SnapshotConfig("llm_checkpoint", "openai_server", AggConfig(checkpoint=True)),
     SnapshotConfig("llm_context", "openai_server", AggConfig(role=ServerRole.CONTEXT)),
     SnapshotConfig("llm_generation", "openai_server", AggConfig(role=ServerRole.GENERATION)),
     SnapshotConfig("llm_gpt_oss", "openai_server", AggConfig(model_type="gpt_oss")),
@@ -239,8 +241,8 @@ CONFIGS: Tuple[SnapshotConfig, ...] = (
 VISUAL_GEN_CONFIGS: Tuple[SnapshotConfig, ...] = (
     SnapshotConfig(
         "visual_gen",
-        "openai_server",
-        AggConfig(role=ServerRole.VISUAL_GEN, model_name="fake-visual-gen"),
+        "visual_gen_server",
+        VisualGenConfig(model_name="fake-visual-gen"),
     ),
 )
 
@@ -251,6 +253,8 @@ def snapshot_config(config: SnapshotConfig, tmp_dir: Path) -> Dict:
         try:
             if config.kind == "openai_server":
                 app = env.build_openai_server(config.build).app
+            elif config.kind == "visual_gen_server":
+                app = env.build_visual_gen_server(config.build).app
             elif config.kind == "disagg_server":
                 app = env.build_disagg_server(config.build).app
             else:
@@ -402,7 +406,10 @@ def format_failure(name: str, differences: Sequence[str]) -> str:
         "If the change is intended, regenerate with "
         "`PYTHONPATH=tests python3 -m test_common.serve.routes --write`, commit the YAML, "
         "and request review from @NVIDIA/trt-llm-noncommitted-api-review-committee "
-        "(owner of tests/unittest/api_stability/). Do not add routes or methods to "
+        "(owner of tests/unittest/api_stability/). New endpoints are a router and a "
+        "serving class under tensorrt_llm/serve/api/<dialect>/<endpoint>/: create the "
+        "router with make_router() and add a RouterSpec to ROUTERS "
+        "(tensorrt_llm/serve/_base/routing.py). Do not add routes or methods to "
         "OpenAIServer; see tensorrt_llm/serve/AGENTS.md."
     )
 

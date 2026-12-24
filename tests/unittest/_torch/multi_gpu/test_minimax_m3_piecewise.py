@@ -11,7 +11,6 @@ import cloudpickle
 import pytest
 import torch
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
@@ -25,6 +24,7 @@ from tensorrt_llm._torch.utils import (
     piecewise_cuda_graph,
     set_per_request_prefill_cuda_graph_flag,
 )
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.mapping import Mapping
 
@@ -195,6 +195,6 @@ def test_minimax_m3_piecewise_empty_adp_rank_preserves_caches() -> None:
     """An empty ADP rank replays PCG without writing main K/V or index-K."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two CUDA devices")
-    with MPIPoolExecutor(max_workers=2) as executor:
+    with create_mpi_pool_executor(max_workers=2) as executor:
         ranks = list(executor.map(_run_empty_adp_rank, [2, 2]))
     assert sorted(ranks) == [0, 1]

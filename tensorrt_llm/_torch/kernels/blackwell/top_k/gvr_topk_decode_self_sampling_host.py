@@ -49,6 +49,7 @@ import operator
 import struct
 import threading
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 
@@ -2080,15 +2081,140 @@ def _varlen_cache_for(dtype: torch.dtype) -> dict:
 # non-split gvr_main as one 1,024-thread CTA per row: twice the loads in flight per row.
 # Rubin's shorter envelopes retain the sampling slab. Same exact Top-K.
 _WIDE_CTA_ROWS = (149, 296)
+_ADAPTIVE_SPLIT_MIN_N = 262144
+_ADAPTIVE_SPLIT_MAX_ROWS = 160
 
 
-def _varlen_key_flags(det: bool, wide_cta_rows: bool, pdl: bool = False, r_cap: int = 0) -> tuple:
+def _remap_bs_shift(block_size: int) -> int:
+    bs = int(block_size)
+    if bs <= 0:
+        raise RuntimeError(f"remap block_size must be positive, got {bs}")
+    return bs.bit_length() - 1 if (bs & (bs - 1)) == 0 else 0
+
+
+def _check_remap_width(k: int, deterministic: bool) -> None:
+    # The deterministic main kernel can use a bitonic network to order local indices.
+    if deterministic and (k < 1 or k & (k - 1)):
+        raise RuntimeError("deterministic remap requires a power-of-two top_k")
+
+
+class _Remap(NamedTuple):
+    req_id: torch.Tensor
+    block_table: torch.Tensor
+    table_stride: int
+    max_blocks: int
+    block_size: int
+    stride_factor: int
+    layer_offset: int
+    bs_shift: int
+
+
+def _parse_remap(remap: dict, num_rows: int, device: torch.device) -> _Remap:
+    req_id = remap["req_id"]
+    block_table = remap["block_table"]
+    block_size = _index(remap["block_size"])
+    stride_factor = _index(remap["stride_factor"])
+    layer_id = _index(remap["layer_id"])
+    bs_shift = _remap_bs_shift(block_size)
+    if not (isinstance(req_id, _TENSOR) and req_id.is_cuda and req_id.dtype is _I32):
+        raise RuntimeError("remap['req_id'] must be a CUDA int32 tensor")
+    if req_id.dim() != 1 or req_id.shape[0] < num_rows or req_id.stride(0) != 1:
+        raise RuntimeError(
+            f"remap['req_id'] must be contiguous 1-D with length >= {num_rows}, "
+            f"got shape={tuple(req_id.shape)} stride={tuple(req_id.stride())}"
+        )
+    if req_id.device != device:
+        raise RuntimeError("remap['req_id'] must be on the same device as logits")
+    if not (isinstance(block_table, _TENSOR) and block_table.is_cuda and block_table.dtype is _I32):
+        raise RuntimeError("remap['block_table'] must be a CUDA int32 tensor")
+    if block_table.dim() != 2 or block_table.stride(1) != 1:
+        raise RuntimeError(
+            f"remap['block_table'] must be 2-D with unit inner stride, "
+            f"got shape={tuple(block_table.shape)} stride={tuple(block_table.stride())}"
+        )
+    if block_table.device != device:
+        raise RuntimeError("remap['block_table'] must be on the same device as logits")
+    bt_stride0 = (
+        int(block_table.stride(0)) if block_table.shape[0] > 1 else int(block_table.shape[1])
+    )
+    max_blocks = int(block_table.shape[1])
+    return _Remap(
+        req_id,
+        block_table,
+        bt_stride0,
+        max_blocks,
+        block_size,
+        stride_factor,
+        layer_id * block_size,
+        bs_shift,
+    )
+
+
+def _apply_remap_fallback(idx: torch.Tensor, remap: _Remap) -> None:
+    req = remap.req_id[: idx.shape[0]]
+    block_table = remap.block_table
+    block_size = remap.block_size
+    if block_table.shape[0] == 0 or block_table.shape[1] == 0:
+        idx.fill_(-1)
+        return
+    block_id = torch.div(idx, block_size, rounding_mode="floor")
+    inblock = idx - block_id * block_size
+    valid_req = (req >= 0) & (req < block_table.shape[0])
+    valid_tok = (idx >= 0) & valid_req.unsqueeze(1) & (block_id < block_table.shape[1])
+    safe_req = req.clamp(0, block_table.shape[0] - 1).to(torch.int64)
+    safe_blk = block_id.clamp(0, block_table.shape[1] - 1).to(torch.int64)
+    base = block_table[safe_req.unsqueeze(1), safe_blk]
+    out = base * remap.stride_factor + inblock + remap.layer_offset
+    idx.copy_(torch.where(valid_tok & (base >= 0), out.to(_I32), -1))
+
+
+def _adaptive_split_enabled(
+    num_rows: int,
+    n_kernel: int,
+    k: int,
+    r_const: int,
+    r_cap: int,
+    wide_cta_rows: bool,
+    num_sms: int,
+    plan_free: dict[str, object],
+    adaptive_split: bool = False,
+) -> bool:
+    return (
+        bool(adaptive_split)
+        and r_const == 1
+        and r_cap == 0
+        and not wide_cta_rows
+        and 32 < num_rows <= min(_ADAPTIVE_SPLIT_MAX_ROWS, num_sms)
+        and n_kernel > _ADAPTIVE_SPLIT_MIN_N
+        and k <= 2048
+        and not plan_free.get("_rubin_options")
+        and not plan_free.get("_rubin_runtime")
+    )
+
+
+def _adaptive_split_r(num_rows: int, n_kernel: int, num_sms: int) -> int:
+    r_wave = max(2, min(8, (num_sms * 4) // num_rows))
+    return min(r_wave, max(2, (n_kernel + 65535) // 65536))
+
+
+def _varlen_key_flags(
+    det: bool,
+    wide_cta_rows: bool,
+    pdl: bool = False,
+    r_cap: int = 0,
+    fuse_remap: bool = False,
+    remap_bs_shift: int = 0,
+    remap_sort: bool = False,
+    adaptive_split: bool = False,
+) -> tuple:
     """``_VARLEN_CACHE`` key suffix of the opt-in launch flags (empty for the default launch)."""
     return (
         ((True,) if det else ())
         + (("wide_cta_rows",) if wide_cta_rows else ())
         + (("pdl",) if pdl else ())
         + ((("r_cap", r_cap),) if r_cap else ())
+        + ((("remap", int(remap_bs_shift), bool(remap_sort)),) if fuse_remap else ())
+        + (("adaptive_split",) if adaptive_split else ())
     )
 
 
@@ -2552,6 +2678,31 @@ def _tallws_launcher(
     return ("tallws", launch, pre, ())
 
 
+# Minimum FP32 row length for SM103 clustered-streaming DSMEM histogram push + fused merge.
+# Clusters of >= 4 CTAs on SM103 only enter the streaming clus family above 65,536 elements
+# (shorter rows stay in reg / reg_clus), while 2-CTA clusters keep the default merge.
+_SM103_FP32_CLUS_PUSH_FUSED_MIN_N = 65536
+
+
+def _sm103_fp32_clus_push_fused(
+    n_kernel: int,
+    k: int,
+    cluster_size: int,
+    sm_version: int,
+    dtype: torch.dtype,
+    det: bool,
+) -> bool:
+    """Whether an SM103 FP32 clustered-streaming launch enables DSMEM push + fused merge."""
+    return (
+        sm_version == 103
+        and dtype is torch.float32
+        and not det
+        and k <= 1024
+        and cluster_size >= 4
+        and n_kernel > _SM103_FP32_CLUS_PUSH_FUSED_MIN_N
+    )
+
+
 def _route_fp32_varlen(
     num_rows: int,
     n: int,
@@ -2606,6 +2757,10 @@ def _varlen_launcher(
     pdl: bool = False,
     r_cap: int = 0,
     use_rubin_tuning: bool = True,
+    fuse_remap: bool = False,
+    remap_bs_shift: int = 0,
+    remap_sort: bool = False,
+    adaptive_split: bool = False,
 ) -> tuple:
     """Capture-time varlen plan + compiled launcher for one logits dtype.
 
@@ -2628,7 +2783,14 @@ def _varlen_launcher(
         key = (num_rows, npad, k, n_env, next_n, cr, device_index, profile)
     else:
         key = (num_rows, npad, k, n_env, next_n, cr, profile) + _varlen_key_flags(
-            det, wide_cta_rows, pdl, r_cap
+            det,
+            wide_cta_rows,
+            pdl,
+            r_cap,
+            fuse_remap,
+            remap_bs_shift,
+            remap_sort,
+            adaptive_split,
         )
     if not use_rubin_tuning:
         key += ("original_route",)
@@ -3444,6 +3606,19 @@ def _varlen_launcher(
     elif plan_free["kernel"] == "clus":
         rt_f = plan_free["rt"]
         clus_options = dict(dtype_options)
+        # On a two-CTA cluster the rolling prefetch pays off after two tiles per rank.
+        # The route already carries the row-length bound and the tile geometry.
+        blk, unroll, _, _, cluster_ctas = plan_free["tpl"]
+        if (
+            sm_version == 100
+            and dtype is torch.float32
+            and not det
+            and cluster_ctas == 2
+            and n_kernel // 4 > 2 * cluster_ctas * blk * unroll
+        ):
+            clus_options["long_stream"] = True
+        elif sm_version == 100 and dtype is torch.float32 and not det and cluster_ctas in (2, 4):
+            clus_options["envf"] = True
         if (
             dtype is torch.bfloat16
             and int(plan_free["tpl"][4]) == 4
@@ -3474,9 +3649,14 @@ def _varlen_launcher(
         if dtype is torch.bfloat16:
             clus_options["async_refine_bf16"] = True
         if dtype is torch.bfloat16 and int(plan_free["tpl"][4]) >= 3:
-            clus_options["fused_merge_bf16"] = True
+            clus_options["fused_merge"] = True
         if dtype is torch.bfloat16 and k <= 1024:
-            clus_options["push_merge_bf16"] = True
+            clus_options["push_merge"] = True
+        if _sm103_fp32_clus_push_fused(
+            n_kernel, k, int(plan_free["tpl"][4]), sm_version, dtype, det
+        ):
+            clus_options["push_merge"] = True
+            clus_options["fused_merge"] = True
         compile_kwargs = dict(
             scap=rt_f["SCAP"],
             cmp_=rt_f["CMP"],
@@ -3523,6 +3703,7 @@ def _varlen_launcher(
         rt = plan["rt"]
         r_const = rt["R"]
         main_options = dict(dtype_options)
+        adaptive_split_n = 0
         if low:
             if plan.get("vec4"):
                 main_options["vector_elems"] = 4
@@ -3587,7 +3768,8 @@ def _varlen_launcher(
                             k == 2048 or main_options["v16"] or (k == 1024 and int(tpl[0]) == 512)
                         ):
                             main_options["staged_k"] = k
-        else:
+        can_fuse_remap = False
+        if not low:
             if k == 512 and num_rows > 2 * num_sms and sm_version in _TUNED_SM_VERSIONS:
                 n4 = n_route >> 2
                 if 2048 < n4 <= 3072 or (num_rows <= 6 * num_sms and 1536 < n4 <= 2048):
@@ -3604,16 +3786,52 @@ def _varlen_launcher(
             ):
                 kpt = 1 if k <= 1024 else (2 if k <= 2048 else (4 if k <= 4096 else 8))
                 tpl = (1024, tpl[1], 1, tpl[3], kpt, tpl[5], tpl[6])
+            # Just beyond eight float4s per lane, four-vector tiles keep the last
+            # partial tile from extending the live register batch on the SM100 slab.
+            if (
+                sm_version == 100
+                and not det
+                and k == 2048
+                and tpl[0] == 1024
+                and not tpl[5]
+                and 32 * tpl[0] < n_kernel <= 36 * tpl[0]
+            ):
+                tpl = (tpl[0], min(tpl[1], 4), *tpl[2:])
+            if _adaptive_split_enabled(
+                num_rows,
+                n_kernel,
+                k,
+                r_const,
+                r_cap,
+                wide_cta_rows,
+                num_sms,
+                plan_free,
+                adaptive_split=adaptive_split,
+            ):
+                adaptive_split_n = _ADAPTIVE_SPLIT_MIN_N
+                r_const = _adaptive_split_r(num_rows, n_kernel, num_sms)
+                kpt = 1 if k <= 1024 else 2
+                tpl = (1024, 8, 1, tpl[3], kpt, True, False)
+            can_fuse_remap = bool(fuse_remap) and (det or (k % 4 == 0 and k <= 2048))
             main_options.update(
                 det=det,
                 fused_k=k,
                 warp_rank=k == 2048 and sm_version in _TUNED_SM_VERSIONS,
                 staged_k=k
-                if k == 2048 and r_const == 1 and sm_version in _TUNED_SM_VERSIONS
+                if (can_fuse_remap and not det)
+                or (k == 2048 and r_const == 1 and sm_version in _TUNED_SM_VERSIONS)
                 else 0,
                 pdl=pdl and not det,
             )
-        big = num_rows * r_const <= wave
+            if adaptive_split_n > 0:
+                main_options["adaptive_split"] = adaptive_split_n
+                main_options["adaptive_sms"] = int(num_sms)
+            if can_fuse_remap:
+                main_options["fuse_remap"] = True
+                main_options["remap_bs_shift"] = int(remap_bs_shift)
+                if det and remap_sort:
+                    main_options["remap_sort"] = True
+        big = True if adaptive_split_n > 0 else (num_rows * r_const <= wave)
         if (
             sm_version not in _BLACKWELL_SM_VERSIONS
             and num_sms not in _HOPPER_BLACKWELL_BANDWIDTH_SMS
@@ -3657,9 +3875,9 @@ def _varlen_launcher(
             # num_rows > 15 would strand small batches in SPLIT-main without the
             # staged floor (a distribution-dependent tail regression); the kernel
             # gates TSH per row at runtime anyway.
-            tsh_en = 1 if tpl[5] and k <= 1024 else 0
+            tsh_en = 0 if adaptive_split_n > 0 else (1 if tpl[5] and k <= 1024 else 0)
         aim_base = (
-            (unsplit_aim if r_const == 1 else split_aim)
+            (unsplit_aim if (r_const == 1 or adaptive_split_n > 0) else split_aim)
             if big
             else 11 * k // 8
             if k >= 1024
@@ -3696,7 +3914,7 @@ def _varlen_launcher(
             aim_base = 7 * k // 4 if (n_env <= 16400 or 65536 < n_env <= 131100) else 2 * k
         if lowp_tuning is not None and r_const == 1 and lowp_tuning.unsplit_aim is not None:
             aim_base = lowp_tuning.unsplit_aim
-        sfac = split_sfac if r_const > 1 else 64 if k >= 1024 else 32
+        sfac = split_sfac if (r_const > 1 and adaptive_split_n == 0) else 64 if k >= 1024 else 32
         sd_en = 1 if k > 1024 and not big else 0
         if dtype is torch.float16:
             main_options["samp_rounds"] = _main_samp_rounds_fp16(
@@ -3784,7 +4002,7 @@ def _varlen_launcher(
                 e_tgt2,
             )
         tail = (aim_base, sfac, amin, sd_en, tsh_en)
-        lc = ("main", fn, pre, tail)
+        lc = ("main_remap" if can_fuse_remap else "main", fn, pre, tail)
     if low:
         lc = _LowpLauncher(lc, cluster_size)
     cache[key] = lc
@@ -4319,6 +4537,8 @@ def run_varlen(
     pdl: bool = False,
     r_cap: int = 0,
     finalize: dict | None = None,
+    remap: dict | None = None,
+    adaptive_split: bool = False,
 ) -> None:
     """Run hint-free self-sampling Top-K with per-request device KV lengths.
 
@@ -4327,8 +4547,15 @@ def run_varlen(
     every row (requires deterministic). The default path is the original kernel, unchanged.
     ``wide_cta_rows=True`` opts non-split gvr_main plans of ``_WIDE_CTA_ROWS``-row batches into
     1,024-thread CTAs; Rubin retains the sampling slab for envelopes <= 16K at K <= 1,024.
-    FP32 only: ``pdl`` (see ``_varlen_launcher``), ``r_cap`` (see ``route``) and ``finalize``
-    (CSA2's paged finalize, run by a clus launch that then sets ``finalize["done"]``).
+    FP32 supports ``pdl``, ``r_cap`` and the CSA2 paged ``finalize`` descriptor.
+    The cluster kernel sets ``finalize["done"]`` when it runs this operation.
+
+    ``remap`` uses ``req_id``, ``block_table``, ``block_size``, ``stride_factor`` and ``layer_id``
+    to convert local token indices to global KV-pool indices. It excludes ``values`` and
+    ``finalize``. Deterministic remap requires a power-of-two K. Ascending order applies
+    to the local indices before conversion. ``remap["done"]`` records completion, including
+    separate FP16 and BF16 conversion. With ``fused_only=True``, a non-fused launch returns
+    local indices and leaves ``done=False``.
 
     Row semantics (mirror of ``heuristicTopKDecode.cu`` and the in-tree
     ``cute_dsl_gvr_topk_decode`` runner):
@@ -4367,11 +4594,24 @@ def run_varlen(
     selection (streaming main / clustered register-resident) is a pure
     function of the capture-stable launcher key.
     """
+    if remap is not None:
+        remap["done"] = False
+        if values is not None:
+            raise RuntimeError("values cannot be combined with remap")
+        if finalize is not None:
+            raise RuntimeError("finalize cannot be combined with remap")
+    if adaptive_split and workspace is None:
+        raise RuntimeError("adaptive_split requires a caller-provided private workspace")
     if logits.dtype is not torch.float32:
         if logits.dtype in _DTYPES_16BIT:
             if deterministic or sorting is not None:
                 raise RuntimeError("deterministic mode requires float32 logits")
-            return _run_varlen_16bit(
+            remap_parsed = (
+                _parse_remap(remap, logits.shape[0], logits.device)
+                if remap is not None and logits.shape[0] > 0
+                else None
+            )
+            _run_varlen_16bit(
                 logits,
                 kv_lens,
                 indices,
@@ -4381,6 +4621,12 @@ def run_varlen(
                 max_seq_len=max_seq_len,
                 workspace=workspace,
             )
+            if remap is not None and logits.shape[0] == 0:
+                remap["done"] = True
+            elif remap_parsed is not None and not remap.get("fused_only", False):
+                _apply_remap_fallback(indices, remap_parsed)
+                remap["done"] = True
+            return
         raise RuntimeError(f"logits must be float32, bfloat16 or float16 (got {logits.dtype})")
     if not (isinstance(kv_lens, _TENSOR) and kv_lens.is_cuda):
         raise RuntimeError("kv_lens must be a CUDA tensor")
@@ -4398,6 +4644,8 @@ def run_varlen(
         raise RuntimeError("logits must be 2-D")
     num_rows = logits.shape[0]
     if num_rows == 0:
+        if remap is not None:
+            remap["done"] = True
         return
     if num_rows % nn:
         raise RuntimeError(f"num_rows {num_rows} not divisible by next_n {nn}")
@@ -4483,11 +4731,25 @@ def run_varlen(
         n_env = 1 << max(n_env - 1, 1).bit_length()
     n_env = min(max(n_env, 1), npad)
     det = _check_det_args(deterministic, sorting)
+    if remap is not None:
+        _check_remap_width(k, det)
+    remap_parsed = _parse_remap(remap, num_rows, logits.device) if remap is not None else None
+    fuse_remap = remap_parsed is not None
+    remap_bs_shift = remap_parsed.bs_shift if remap_parsed is not None else 0
+    remap_sort = bool(det and sorting == "ascending") if fuse_remap else False
     pdl = bool(pdl) and not det
     r_cap = max(0, int(r_cap))
+    adaptive_split_flag = bool(adaptive_split)
     profile = _device_profile_key(d)
     key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
-        det, wide_cta_rows, pdl, r_cap
+        det,
+        wide_cta_rows,
+        pdl,
+        r_cap,
+        fuse_remap,
+        remap_bs_shift,
+        remap_sort,
+        adaptive_split_flag,
     )
     lc = _VARLEN_CACHE.get(key)
     if lc is None:
@@ -4509,6 +4771,10 @@ def run_varlen(
             wide_cta_rows=wide_cta_rows,
             pdl=pdl,
             r_cap=r_cap,
+            fuse_remap=fuse_remap,
+            remap_bs_shift=remap_bs_shift,
+            remap_sort=remap_sort,
+            adaptive_split=adaptive_split_flag,
         )
     idx = indices
     if idx.shape[1] != k:
@@ -4518,6 +4784,7 @@ def run_varlen(
         vals = vals.reshape(-1)[: num_rows * k].view(num_rows, k)
     # Hint-free engines do not read the compiled kernel's pre_idx ABI slot.
     pre_arg = idx
+    did_fused_remap = False
     if lc[0] == "reg_clus":
         # compiled ABI: (logits, pre_idx, kv_lens, out, n_envelope)
         lc[1](lg, pre_arg, kv_lens, idx, lc[2])
@@ -4554,11 +4821,35 @@ def run_varlen(
             finalize["done"] = True
         else:
             lc[1](lg, pre_arg, kv_lens, idx, *lc[2])
+    elif lc[0] == "main_remap":
+        _, fn, pre, tail = lc
+        assert remap_parsed is not None
+        fn(
+            lg,
+            pre_arg,
+            idx,
+            ws,
+            *pre,
+            kv_lens,
+            *tail,
+            remap_parsed.req_id,
+            remap_parsed.block_table,
+            remap_parsed.table_stride,
+            remap_parsed.max_blocks,
+            remap_parsed.block_size,
+            remap_parsed.stride_factor,
+            remap_parsed.layer_offset,
+        )
+        did_fused_remap = True
+        remap["done"] = True
     else:
         _, fn, pre, tail = lc
         fn(lg, pre_arg, idx, ws, *pre, kv_lens, *tail)
-    if sorting == "ascending":
+    if sorting == "ascending" and not (did_fused_remap and remap_sort):
         _sort_rows(idx)
+    if remap_parsed is not None and not did_fused_remap and not remap.get("fused_only", False):
+        _apply_remap_fallback(idx, remap_parsed)
+        remap["done"] = True
     if vals is not None:
         idx64 = idx.to(torch.int64)
         vals.copy_(lg.gather(1, idx64.clamp_min(0)))
@@ -4877,16 +5168,25 @@ def varlen_ready(
     wide_cta_rows: bool = False,
     pdl: bool = False,
     r_cap: int = 0,
+    remap_block_size: int = 0,
+    remap_sort: bool = False,
+    adaptive_split: bool = False,
 ) -> bool:
     """True iff ``run_varlen(logits, kv_lens, indices, next_n, compress_ratio,
     max_seq_len=max_seq_len, deterministic=deterministic, wide_cta_rows=wide_cta_rows, pdl=pdl,
-    r_cap=r_cap)`` without a workspace would launch without compiling: the launcher key it looks
-    up (rows, row stride, k, envelope, next_n, compression, device profile, dtype, det,
-    wide_cta_rows, pdl, r_cap) is cached and the device's default workspace exists, so a caller
-    can route around the engine under CUDA graph capture. Host-only. Without ``max_seq_len``
-    run_varlen reads ``kv_lens.max()`` on the host, so the answer is False."""
+    r_cap=r_cap, adaptive_split=adaptive_split)`` would launch without compiling: the launcher key
+    it looks up (rows, row stride, k, envelope, next_n, compression, device profile, dtype, det,
+    wide_cta_rows, pdl, r_cap, remap, adaptive_split) is cached and, when ``adaptive_split`` is
+    False, the device's default workspace exists, so a caller can route around the engine under
+    CUDA graph capture. Host-only. Without ``max_seq_len`` run_varlen reads ``kv_lens.max()`` on
+    the host, so the answer is False."""
+    remap_block_size = operator.index(remap_block_size)
+    fuse_remap = remap_block_size != 0
+    bs_shift = _remap_bs_shift(remap_block_size) if fuse_remap else 0
     if logits.dim() != 2 or indices.dim() != 2:
         return False
+    if fuse_remap:
+        _check_remap_width(indices.shape[1], deterministic)
     num_rows = logits.shape[0]
     if num_rows == 0:
         return True
@@ -4905,10 +5205,19 @@ def varlen_ready(
     if low:
         key = (num_rows, npad, k, n_env, nn, cr, d, profile)
     else:
+        rm_sort = bool(deterministic and remap_sort) if fuse_remap else False
         key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
-            deterministic, wide_cta_rows, bool(pdl) and not deterministic, max(0, int(r_cap))
+            deterministic,
+            wide_cta_rows,
+            bool(pdl) and not deterministic,
+            max(0, int(r_cap)),
+            fuse_remap,
+            bs_shift,
+            rm_sort,
+            bool(adaptive_split),
         )
-    return key in _varlen_cache_for(logits.dtype) and d in _ws_hot
+    key_ready = key in _varlen_cache_for(logits.dtype)
+    return key_ready if adaptive_split else (key_ready and d in _ws_hot)
 
 
 __all__ = [
@@ -4961,6 +5270,9 @@ def warmup_varlen(
     *,
     dtype: torch.dtype = torch.float32,
     wide_cta_rows: bool = False,
+    remap_block_size: int = 0,
+    remap_sort: bool = False,
+    adaptive_split: bool = False,
 ) -> None:
     """TESTING/INIT ONLY — compile the varlen engine's envelope tuples.
 
@@ -4982,6 +5294,11 @@ def warmup_varlen(
     dtypes launch every requested row count (no band enumeration), need a row stride that is
     a multiple of 8 and reject ``deterministic``.
     """
+    remap_block_size = operator.index(remap_block_size)
+    fuse_remap = remap_block_size != 0
+    bs_shift = _remap_bs_shift(remap_block_size) if fuse_remap else 0
+    if fuse_remap:
+        _check_remap_width(operator.index(top_k), deterministic)
     if dtype not in _DTYPE_TAG:
         raise RuntimeError(f"decode warmup requires float32, bfloat16 or float16, got {dtype}")
     low = dtype in _DTYPES_16BIT
@@ -5073,7 +5390,20 @@ def warmup_varlen(
                     num_sms,
                     sm_version,
                 )
-                ekey = ("main", tuple(p["tpl"][:6]), p["rt"]["R"])
+                n_c = min(n_env_c, npad_c)
+                as_on = _adaptive_split_enabled(
+                    r,
+                    n_c,
+                    int(top_k),
+                    p["rt"]["R"],
+                    0,
+                    wide_cta_rows,
+                    num_sms,
+                    plan_free,
+                    adaptive_split=adaptive_split,
+                )
+                r_key = _adaptive_split_r(r, n_c, num_sms) if as_on else p["rt"]["R"]
+                ekey = ("main", tuple(p["tpl"][:6]), r_key, as_on)
             if ekey not in seen_keys:
                 seen_keys.add(ekey)
                 rows_list.append(r)
@@ -5089,6 +5419,7 @@ def warmup_varlen(
                 raise RuntimeError(
                     f"row_stride must be a float4-multiple >= n_env={n_env}, got {row_stride}"
                 )
+        rm_sort = bool(deterministic and remap_sort) if fuse_remap else False
         key = (
             dev,
             int(top_k),
@@ -5100,6 +5431,8 @@ def warmup_varlen(
             profile,
             bool(deterministic),
             bool(wide_cta_rows),
+            *(("remap", bs_shift, rm_sort) if fuse_remap else ()),
+            *(("adaptive_split",) if adaptive_split else ()),
         )
         # The done key covers the GPU band launches only (one per engine compile
         # key). The exact-row launcher population below is keyed by the requested
@@ -5115,6 +5448,20 @@ def warmup_varlen(
         logits = torch.zeros((rows_max, npad), dtype=dtype, device=dev)
         kv_lens = torch.full((rows_max // nn,), int(max_seq_len), dtype=torch.int32, device=dev)
         out = torch.empty((rows_max, int(top_k)), dtype=torch.int32, device=dev)
+        warmup_ws = (
+            torch.zeros(WS_BYTES, dtype=torch.uint8, device=dev)
+            if not low and adaptive_split
+            else None
+        )
+        warmup_remap = None
+        if not low and fuse_remap:
+            warmup_remap = {
+                "req_id": torch.zeros((rows_max,), dtype=torch.int32, device=dev),
+                "block_table": torch.zeros((1, 1), dtype=torch.int32, device=dev),
+                "block_size": int(remap_block_size),
+                "stride_factor": int(remap_block_size),
+                "layer_id": 0,
+            }
         for rows in rows_list:
             batch = rows // nn
             run_varlen(
@@ -5124,10 +5471,22 @@ def warmup_varlen(
                 next_n=nn,
                 compress_ratio=int(compress_ratio),
                 max_seq_len=int(max_seq_len),
+                workspace=warmup_ws,
                 deterministic=deterministic,
+                sorting="ascending" if (not low and rm_sort) else None,
                 wide_cta_rows=wide_cta_rows,
+                remap=(
+                    {**warmup_remap, "req_id": warmup_remap["req_id"][:rows]}
+                    if warmup_remap is not None
+                    else None
+                ),
+                adaptive_split=bool(adaptive_split) and not low,
             )
         del logits, kv_lens, out
+        if warmup_ws is not None:
+            del warmup_ws
+        if warmup_remap is not None:
+            del warmup_remap
         torch.cuda.synchronize()
     if low:
         with _VARLEN_WARMUP_LOCK:
@@ -5136,10 +5495,15 @@ def warmup_varlen(
     # Band launches compile every FP32 engine. Populate exact requested rows
     # without additional launches so subsequent capture finds each cache key.
     n_env_l = min(max(int(max_seq_len) >> (0 if int(compress_ratio) == 1 else 2), 1), npad)
-    for r in req_rows:
+    # A single cropped row is contiguous. Its launcher uses the logical width
+    # even when the producer reserves a padded row stride.
+    launch_shapes = [(r, npad) for r in req_rows]
+    if 1 in req_rows and n_env_l != npad and n_env_l % 4 == 0:
+        launch_shapes.append((1, n_env_l))
+    for r, stride in launch_shapes:
         _varlen_launcher(
             r,
-            npad,
+            stride,
             int(top_k),
             n_env_l,
             nn,
@@ -5148,6 +5512,10 @@ def warmup_varlen(
             sm_version,
             det=deterministic,
             wide_cta_rows=wide_cta_rows,
+            fuse_remap=fuse_remap,
+            remap_bs_shift=bs_shift,
+            remap_sort=rm_sort,
+            adaptive_split=bool(adaptive_split),
         )
     if not bands_done:
         with _VARLEN_WARMUP_LOCK:

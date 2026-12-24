@@ -39,6 +39,7 @@ def _manager(
     manager._has_cp_helix = False
     manager.kv_compression_manages_history = kv_compression_manages_history
     manager._kv_reserve_draft_tokens = kv_reserve_draft_tokens
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
     manager.kv_cache_map = {}
@@ -96,7 +97,7 @@ def test_manager_initializes_capacity_only_policy_to_false() -> None:
             raise StopInitialization
 
     manager = KVCacheManagerV2.__new__(KVCacheManagerV2)
-    mapping = SimpleNamespace(cp_config={})
+    mapping = SimpleNamespace(cp_config={}, pp_size=1)
 
     with (
         patch.object(kv_cache_v2_module, "get_pp_layers", return_value=([0], 1)),

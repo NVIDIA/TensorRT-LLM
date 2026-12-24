@@ -15,6 +15,7 @@
 
 import inspect
 from dataclasses import replace
+from weakref import WeakValueDictionary
 
 import torch
 from packaging.version import Version
@@ -95,7 +96,12 @@ def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
 # scheduler runs the chunks of a multi-chunk forward on one stream and copies
 # every chunk but the last out of it -- the trailing ``torch.cat`` copies that
 # one -- because the leaves declare ``run_moe_reuses_buffers``.
-_SHARED_MOE_OUTPUT_BUF: dict = {}
+# Weak values let live wrappers and any retained output views keep each shared
+# tensor alive, so the pool drops an entry automatically once all strong
+# references are gone.
+_SHARED_MOE_OUTPUT_BUF: WeakValueDictionary[tuple[int, int, torch.dtype, str], torch.Tensor] = (
+    WeakValueDictionary()
+)
 
 # ActivationType -> b12x activation string. b12x currently exposes "relu2"
 # (Nemotron-style x * relu(x)) and "silu" (SwiGLU-style x * silu(gate)).
@@ -222,6 +228,8 @@ class CuteDslB12xFusedMoEBase:
     ``CuteDslB12xFusedMoE`` names this class, so ``isinstance`` /
     ``issubclass`` against it matches both leaves.
     """
+
+    layer_idx: int | None
 
     #: ``None`` on this family class, which no layer runs on. Each leaf
     #: declares its own; one that did not would get this ``None`` rather than
@@ -544,18 +552,15 @@ class FlashinferCutedslNvfp4Impl(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl
             # rejected at the kernel epilogue with "Invalid output type Byte").
             # ``ConfigurableMoE.forward`` always fills ``output_dtype``, so this
             # only narrows the type for anything driving ``run_moe`` without it.
-            _HIGH_PRECISION = {torch.float16, torch.bfloat16, torch.float32}
-            cutlass_output_dtype = ctx.output_dtype
-            if cutlass_output_dtype is None:
+            if ctx.output_dtype is None:
                 cutlass_output_dtype = (
                     ctx.x.dtype
-                    if isinstance(ctx.x, torch.Tensor) and ctx.x.dtype in _HIGH_PRECISION
+                    if isinstance(ctx.x, torch.Tensor)
+                    and ctx.x.dtype in (torch.float16, torch.bfloat16, torch.float32)
                     else torch.bfloat16
                 )
-            return super().run_moe(
-                replace(ctx, output_dtype=cutlass_output_dtype),
-                workspace=workspace,
-            )
+                ctx = replace(ctx, output_dtype=cutlass_output_dtype)
+            return super().run_moe(ctx, workspace=workspace)
         del workspace  # The b12x wrapper allocates its own intermediates.
         return self._run_b12x_decode(ctx)
 

@@ -74,6 +74,133 @@ def _prefill_key(*parts, **kwargs) -> tuple:
     return ss_host._prefill_cache_key(*parts, wave=_device_wave(), **kwargs)
 
 
+# ---------------------------------------------------------------------------
+# Pre-merge selection
+#
+# Pre-merge CI runs the cases these cells select; tests/unittest/conftest.py
+# marks every other case post_merge, and Post-Merge stages run those.
+# Production passes fp32 scores with K in {512, 1024, 2048}: the fp32 grids
+# keep each K, the gate and routing edges, the MTP and deterministic variants
+# and every data pattern, rotated over the shapes instead of crossed with
+# them. The 16-bit score paths have no production caller and keep a smoke
+# cell per family.
+# ---------------------------------------------------------------------------
+_F32, _BF16, _F16 = torch.float32, torch.bfloat16, torch.float16
+
+
+def _fp32_and(*cells):
+    """Select every fp32 case of a test, plus the cases matching one of ``cells``."""
+    return [dict(dtype=_F32), *cells]
+
+
+PRE_MERGE_CELLS = {
+    "test_selfsampling_topk_exactness": [
+        dict(top_k=512, n_valid=4099, batch_size=1),
+        dict(top_k=512, n_valid=65536, batch_size=4),
+        dict(top_k=512, n_valid=262143, batch_size=1),
+        dict(top_k=1024, n_valid=16387, batch_size=4),
+        dict(top_k=1024, n_valid=131072, batch_size=1),
+        dict(top_k=2048, n_valid=4111, batch_size=4),
+        dict(top_k=2048, n_valid=131075, batch_size=1),
+        dict(top_k=2048, n_valid=131076, batch_size=4),
+        dict(top_k=2048, n_valid=262144, batch_size=1),
+    ],
+    "test_selfsampling_regclus_sampling_rescue": [
+        dict(k=512, b=1, n=16399, pattern="hidden_peak", deterministic=False),
+        dict(k=512, b=8, n=131071, pattern="ties", deterministic=True),
+        dict(k=1024, b=4, n=65551, pattern="outlier", deterministic=False),
+        dict(k=1024, b=16, n=32771, pattern="infinities", deterministic=True),
+        dict(k=2048, b=8, n=131071, pattern="equal", deterministic=True),
+        dict(k=2048, b=1, n=16399, pattern="infinities", deterministic=False),
+    ],
+    "test_selfsampling_regclus_rescue_candidate_limit": [
+        dict(k=512, candidates=16384, tied=False, deterministic=False),
+        dict(k=512, candidates=16385, tied=True, deterministic=True),
+        dict(k=1024, candidates=16384, tied=True, deterministic=False),
+        dict(k=1024, candidates=16385, tied=False, deterministic=True),
+        dict(k=2048, candidates=16384, tied=False, deterministic=True),
+        dict(k=2048, candidates=16385, tied=True, deterministic=False),
+    ],
+    "test_selfsampling_regclus_rescue_mtp_short_rows": [
+        dict(k=512, compress_ratio=1, deterministic=False),
+        dict(k=512, compress_ratio=4, deterministic=True),
+        dict(k=1024, compress_ratio=4, deterministic=False),
+        dict(k=1024, compress_ratio=1, deterministic=True),
+        dict(k=2048, compress_ratio=1, deterministic=True),
+        dict(k=2048, compress_ratio=4, deterministic=False),
+    ],
+    # Prefill: every fp32 case of the smaller grids, data patterns rotated over the larger ones
+    "test_prefill_causal_ramp": _fp32_and(dict(dtype=_BF16, top_k=2048)),
+    "test_prefill_packed_misaligned_ks": _fp32_and(
+        dict(dtype=_BF16, lead=7, top_k=2048), dict(dtype=_F16, lead=1, top_k=512)
+    ),
+    "test_prefill_short_rows": _fp32_and(dict(dtype=_BF16, rows=300, top_k=1024)),
+    "test_prefill_ties_degenerate": [
+        dict(dtype=_F32, dist="equal", rows=16, top_k=512),
+        dict(dtype=_F32, dist="equal", rows=300, top_k=1024),
+        dict(dtype=_F32, dist="twoval", rows=16, top_k=1024),
+        dict(dtype=_F32, dist="twoval", rows=300, top_k=512),
+        dict(dtype=_F32, dist="subnormal", rows=16, top_k=512),
+        dict(dtype=_F32, dist="subnormal", rows=300, top_k=1024),
+        dict(dtype=_F32, dist="zero_band", rows=16, top_k=1024),
+        dict(dtype=_F32, dist="zero_band", rows=300, top_k=512),
+        dict(dtype=_F16, dist="subnormal", rows=300, top_k=1024),
+        dict(dtype=_BF16, dist="zero_band", rows=16, top_k=512),
+    ],
+    "test_prefill_neginf_tie_class": [
+        dict(dtype=_F32, lead=1, rows=5, top_k=512),
+        dict(dtype=_F32, lead=1, rows=300, top_k=1024),
+        dict(dtype=_F32, lead=2, rows=5, top_k=1024),
+        dict(dtype=_F32, lead=2, rows=300, top_k=512),
+        dict(dtype=_F32, lead=3, rows=5, top_k=512),
+        dict(dtype=_F32, lead=3, rows=300, top_k=1024),
+        dict(dtype=_BF16, lead=7, rows=300, top_k=1024),
+        dict(dtype=_F16, lead=5, rows=5, top_k=512),
+    ],
+    "test_prefill_tie_heavy_chunk": _fp32_and(dict(dtype=_BF16, rows=300, top_k=2048)),
+    "test_prefill_deepgemm_single_row_odd_width": _fp32_and(dict(dtype=_BF16, top_k=2048)),
+    "test_prefill_16bit_slab_tail_on_another_tier": [dict(dtype=_BF16)],
+    "test_prefill_warmup_idempotent_and_no_rejit": _fp32_and(dict(dtype=_BF16)),
+    "test_prefill_16bit_tier2_staging_follows_row_stride": [dict(dtype=_BF16)],
+    "test_prefill_capture_no_host_sync": _fp32_and(dict(dtype=_BF16, rows=None)),
+    "test_prefill_small_envelope_tier0_uses_sampled_plan": _fp32_and(dict(dtype=_BF16)),
+    "test_selfsampling_topk_varlen_ready_matches_launcher_cache": _fp32_and(dict(dtype=_BF16)),
+    # 16-bit decode families: one smoke cell per family and dtype path
+    "test_selfsampling_topk_varlen_16bit_exactness": [
+        dict(dtype=_BF16, rows=1, ncols=65536, top_k=2048),
+        dict(dtype=_F16, rows=4, ncols=32768, top_k=512),
+    ],
+    "test_selfsampling_topk_varlen_16bit_edge_patterns": [
+        dict(dtype=_F16, pattern="fp16max", rows=128, ncols=65536),
+        dict(dtype=_BF16, pattern="subnormal", family="clus"),
+    ],
+    "test_selfsampling_topk_varlen_fp16_main_clus_smoke": [dict(family="clus")],
+    "test_selfsampling_topk_varlen_fp16_reg_exactness": [dict(pattern="max65504", ncols=4099)],
+    "test_selfsampling_topk_varlen_fp16_dense_window_exactness": [dict(rows=128, ncols=65536)],
+    "test_selfsampling_topk_varlen_16bit_near_k_rows": [dict(dtype=_BF16, rows=64, ncols=32783)],
+    "test_selfsampling_topk_varlen_fp16_regclus_exactness": [
+        dict(pattern="subnormal", rows=1, ncols=65536)
+    ],
+    "test_selfsampling_topk_varlen_16bit_complement": [dict(extra=1, top_k=2048, dtype=_F16)],
+    "test_selfsampling_topk_varlen_16bit_complement_patterns": [
+        dict(dtype=_F16, pattern="infinities", rows=64),
+        dict(dtype=_BF16, pattern="zero_kth_neg", rows=8, top_k=2048),
+    ],
+    "test_selfsampling_topk_varlen_16bit_reg_code_radix": [
+        dict(dtype=_F16, code_radix=True, pattern="fp16max", ncols=2048),
+        dict(dtype=_BF16, code_radix=False, pattern="ties", ncols=8192),
+    ],
+    "test_selfsampling_topk_varlen_16bit_row_window_edges": [
+        dict(dtype=_BF16, rows=148, ncols=9216),
+        dict(dtype=_F16, rows=148, ncols=5120),
+    ],
+    "test_selfsampling_topk_varlen_16bit_cuda_graph": [dict(dtype=_BF16, rows=8, ncols=8195)],
+    "test_selfsampling_topk_varlen_bf16_unpadded_single_row": [dict(pattern="ties")],
+    "test_selfsampling_topk_varlen_mixed_dtype_warmup_capture": [dict(rows=256)],
+    "test_selfsampling_topk_regclus_mixed_dtype": [dict(with_fp16=False)],
+}
+
+
 def _make_case(batch_size, n_valid, top_k, seed, hit_ratio=0.6):
     """Decode-like fp32 logits + prev-step hint. The padded tail is poisoned
     with +3e38 so any read past n_valid corrupts the top-K values."""
@@ -95,13 +222,19 @@ def _make_case(batch_size, n_valid, top_k, seed, hit_ratio=0.6):
     return logits, pre_idx, indices, ref_vals
 
 
+def _first_row(bad: torch.Tensor):
+    """Index of the first row with a True in ``bad`` ([rows] or [rows, cols]), or None."""
+    rows = (bad.any(dim=1) if bad.dim() > 1 else bad).nonzero().flatten()
+    return int(rows[0]) if rows.numel() else None
+
+
 def _check_exact(logits, indices, n_valid, ref_vals):
-    top_k = indices.shape[1]
     idx64 = indices.to(torch.int64)
     assert int(idx64.min()) >= 0, "negative output index"
     assert int(idx64.max()) < n_valid, "output index past n_valid"
-    for row in range(indices.shape[0]):
-        assert int(torch.unique(idx64[row]).numel()) == top_k, f"row {row}: duplicate indices"
+    ordered = torch.sort(idx64, dim=1).values
+    row = _first_row(ordered[:, 1:] == ordered[:, :-1])
+    assert row is None, f"row {row}: duplicate indices"
     got = torch.gather(logits, 1, idx64)
     # +0.0 maps -0.0 to +0.0 so signed zeros compare equal bitwise
     got_sorted = torch.sort(got + 0.0, dim=1, descending=True).values
@@ -386,8 +519,8 @@ def _run_varlen_case(kv, next_n, cr, top_k, seed, with_values=False):
     npad = (max(n_r) + 63) // 64 * 64
     gen = torch.Generator(device=_DEV).manual_seed(seed)
     logits = torch.randn((rows, npad), generator=gen, dtype=torch.float32, device=_DEV) - 2.0
-    for r in range(rows):
-        logits[r, n_r[r] :] = 3e38  # poison beyond each row's OWN n_r
+    n = torch.tensor(n_r, dtype=torch.int64, device=_DEV)
+    logits[torch.arange(npad, device=_DEV) >= n.unsqueeze(1)] = 3e38  # past each row's OWN n_r
     indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
     values = (
         torch.full((rows, top_k), 7.0, dtype=torch.float32, device=_DEV) if with_values else None
@@ -402,49 +535,66 @@ def _run_varlen_case(kv, next_n, cr, top_k, seed, with_values=False):
         values=values,
     )
     torch.cuda.synchronize()
-    fmin = torch.finfo(torch.float32).min
-    for r in range(rows):
-        n = n_r[r]
-        if n <= top_k:
-            head = indices[r, :n].to(torch.int64)
-            assert torch.equal(torch.sort(head).values, torch.arange(n, device=_DEV))
-            assert bool((indices[r, n:] == -1).all())
-            if values is not None:
-                assert torch.equal(values[r, :n], logits[r, :n])
-                assert bool((values[r, n:] == fmin).all())
-        else:
-            idx = indices[r].to(torch.int64)
-            assert int(idx.min()) >= 0 and int(idx.max()) < n
-            assert int(torch.unique(idx).numel()) == top_k
-            ref = torch.topk(logits[r, :n], top_k).values
-            got = torch.sort(torch.gather(logits[r], 0, idx) + 0.0, descending=True).values
-            assert torch.equal(got, torch.sort(ref + 0.0, descending=True).values), (
-                f"row {r} inexact"
-            )
-            if values is not None:
-                assert torch.equal(values[r], torch.gather(logits[r], 0, idx))
+    _check_varlen_rows(logits, indices, n, values)
+
+
+def _check_varlen_rows(logits, indices, n, values=None):
+    """Check every row against its own length ``n[r]``. A row with ``n[r] <= K``
+    holds the identity 0..n-1 and then -1 (values: its scores, then the fp32
+    minimum); a longer row holds K unique indices below ``n[r]`` whose scores
+    are its exact Top-K (values: the gathered scores)."""
+    rows, top_k = indices.shape
+    idx = indices.to(torch.int64)
+    slot = torch.arange(top_k, device=idx.device)
+    short = (n <= top_k).unsqueeze(1)
+    head = slot < n.unsqueeze(1)
+    sentinel = torch.iinfo(torch.int64).max
+    ordered = torch.sort(torch.where(head, idx, sentinel), dim=1).values
+    row = _first_row(short & head & (ordered != slot))
+    assert row is None, f"row {row}: short row must be the identity"
+    row = _first_row(short & ~head & (idx != -1))
+    assert row is None, f"row {row}: short row must pad with -1"
+    long_rows = ~short
+    row = _first_row(long_rows & ((idx < 0) | (idx >= n.unsqueeze(1))))
+    assert row is None, f"row {row}: index outside [0, n)"
+    ordered = torch.sort(idx, dim=1).values
+    row = _first_row(long_rows & (ordered[:, 1:] == ordered[:, :-1]))
+    assert row is None, f"row {row}: duplicate indices"
+    gathered = torch.gather(logits, 1, idx.clamp(min=0))
+    if bool(long_rows.any()):
+        past = torch.arange(logits.shape[1], device=logits.device) >= n.unsqueeze(1)
+        ref = torch.topk(logits.masked_fill(past, float("-inf")), top_k, dim=1).values
+        got = torch.sort(gathered + 0.0, dim=1, descending=True).values
+        row = _first_row(long_rows & (got != torch.sort(ref + 0.0, dim=1, descending=True).values))
+        assert row is None, f"row {row} inexact"
+    if values is not None:
+        fmin = torch.finfo(torch.float32).min
+        width = min(top_k, logits.shape[1])
+        prefix = torch.full_like(values, fmin)
+        prefix[:, :width] = logits[:, :width]
+        expected = torch.where(short, torch.where(head, prefix, fmin), gathered)
+        row = _first_row(values != expected)
+        assert row is None, f"row {row}: values mismatch"
 
 
 def _reference_varlen_indices(logits, kv_lens, next_n, compress_ratio, top_k):
     """Build a simple torch reference for the hint-free varlen contract."""
-    reference = torch.full((logits.shape[0], top_k), -1, dtype=torch.int32, device=logits.device)
-    lengths = kv_lens.tolist()
-    for row in range(logits.shape[0]):
-        valid = (
-            max(
-                lengths[row // next_n] - next_n + row % next_n + 1,
-                0,
-            )
-            // compress_ratio
-        )
-        valid = min(valid, logits.shape[1])
-        if valid <= 0:
-            continue
-        if valid <= top_k:
-            reference[row, :valid] = torch.arange(valid, dtype=torch.int32, device=logits.device)
-        else:
-            reference[row] = torch.topk(logits[row, :valid], top_k).indices.to(torch.int32)
-    return reference
+    rows, width = logits.shape
+    dev = logits.device
+    row = torch.arange(rows, device=dev)
+    lengths = kv_lens.to(device=dev, dtype=torch.int64)
+    valid = (lengths[row // next_n] - next_n + row % next_n + 1).clamp(min=0) // compress_ratio
+    valid = valid.clamp(max=width)
+    # A stable sort ranks the columns past a row's window below its own -inf scores.
+    past = torch.arange(width, device=dev) >= valid.unsqueeze(1)
+    order = torch.sort(
+        logits.masked_fill(past, float("-inf")), dim=1, descending=True, stable=True
+    ).indices
+    reference = torch.full((rows, top_k), -1, dtype=torch.int32, device=dev)
+    reference[:, : min(top_k, width)] = order[:, :top_k].to(torch.int32)
+    slot = torch.arange(top_k, device=dev)
+    identity = torch.where(slot < valid.unsqueeze(1), slot, -1).to(torch.int32)
+    return torch.where((valid <= top_k).unsqueeze(1), identity, reference)
 
 
 @pytest.mark.parametrize(
@@ -466,6 +616,231 @@ def test_selfsampling_topk_varlen(kv, next_n, cr, top_k):
 
 def test_selfsampling_topk_varlen_values():
     _run_varlen_case([40000, 1900], 2, 4, 512, seed=5, with_values=True)
+
+
+def _order_keys(values):
+    """The kernels' total order on fp32 (sign-aware bit key, +0.0 above -0.0), held in int64."""
+    bits = values.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    return torch.where(bits >= 0x80000000, 0xFFFFFFFF - bits, bits | 0x80000000)
+
+
+def _fill_tie_row(row, n, pattern, gen, top_k):
+    """Rows whose K-th score sits in a tie class of most of the row (unwritten KV pages score 0)."""
+    row[:n] = 0.0
+    if pattern == "zero_prefix":  # generated tokens only at the end of the row
+        tail = min(1500, n // 8)
+        row[n - tail : n] = torch.randn(tail, generator=gen, device=_DEV)
+    elif pattern == "few_above":  # a third of the top-K above the tie class, anywhere
+        pos = torch.randperm(n, generator=gen, device=_DEV)[: top_k // 3]
+        row[pos] = 1.0
+
+
+@pytest.mark.parametrize("deterministic", [False, True], ids=["default", "det"])
+@pytest.mark.parametrize("pattern", ["equal", "zero_prefix", "few_above"])
+@pytest.mark.parametrize(
+    "kv,next_n,cr,top_k",
+    [
+        ([180000] * 8, 5, 1, 2048),  # one CTA per row
+        ([180000], 5, 1, 2048),  # SPLIT: the last CTA runs the whole-row path
+        ([180000] * 30, 5, 1, 2048),  # 150 rows: 512-thread CTAs
+        # n = 150000 rows: the first index level's top bin (the smallest indices) is partial
+        ([600001, 1048512], 2, 4, 512),
+        ([1048512] * 16, 2, 4, 512),  # 4-CTA clusters: rank 0 runs the whole-row path
+        ([1048512] * 32, 2, 4, 1024),  # 2-CTA clusters
+    ],
+    ids=[
+        "k2048_rows40",
+        "k2048_split",
+        "k2048_rows150",
+        "k512_cr4_split",
+        "k512_clus4",
+        "k1024_clus2",
+    ],
+)
+def test_selfsampling_topk_varlen_tie_heavy_rows(kv, next_n, cr, top_k, pattern, deterministic):
+    """A K-th score inside a tie class of most of the row (whole-row degenerate path): the
+    default build returns the top-K values; the deterministic build returns the smallest
+    tied indices, identically on every launch."""
+    rows = len(kv) * next_n
+    n_r = [(kv[r // next_n] - next_n + (r % next_n) + 1) // cr for r in range(rows)]
+    npad = (max(n_r) + 63) // 64 * 64
+    gen = torch.Generator(device=_DEV).manual_seed(rows + top_k)
+    logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
+    for r in range(rows):
+        _fill_tie_row(logits[r], n_r[r], pattern, gen, top_k)
+    kv_lens = torch.tensor(kv, dtype=torch.int32, device=_DEV)
+    launches = []
+    for _ in range(2 if deterministic else 1):
+        indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(
+            logits, kv_lens, indices, next_n=next_n, compress_ratio=cr, deterministic=deterministic
+        )
+        launches.append(indices)
+    torch.cuda.synchronize()
+    if deterministic:
+        assert torch.equal(launches[0], launches[1]), "deterministic launches differ"
+    indices = launches[0]
+    for r in range(rows):
+        n = n_r[r]
+        idx = indices[r].to(torch.int64)
+        assert int(idx.min()) >= 0 and int(idx.max()) < n, f"row {r}: index out of range"
+        assert int(torch.unique(idx).numel()) == top_k, f"row {r}: duplicate indices"
+        ref = torch.sort(-_order_keys(logits[r, :n]), stable=True).indices[:top_k]
+        if deterministic:
+            assert torch.equal(torch.sort(idx).values, torch.sort(ref).values), (
+                f"row {r}: not the smallest tied indices"
+            )
+        else:
+            got = torch.sort(logits[r, idx] + 0.0, descending=True).values
+            want = torch.sort(logits[r, ref] + 0.0, descending=True).values
+            assert torch.equal(got, want), f"row {r} inexact"
+
+
+def test_selfsampling_topk_varlen_det_tie_probe_ranges():
+    """Keep deterministic ties when narrowing on either side of the probed key."""
+    rows, k, envelope = 40, 2048, 180000
+    short, long = 32768, 131072
+    width = (envelope + 63) // 64 * 64
+    logits = torch.full((rows, width), 3e38, dtype=torch.float32, device=_DEV)
+    logits[::2, :short] = 0
+    logits[::2, :short:32] = 1  # All 1024 probe lanes see a winner, fewer than K in total.
+    logits[1::2, :long] = 0
+    logits[1::2, 1:long:2] = 1  # The zero probes miss 65536 winners that exceed staging.
+    limits = torch.tensor([short, long] * (rows // 2), dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=envelope, deterministic=True)
+    for offset, n in enumerate((short, long)):
+        ref = logits[offset, :n].argsort(descending=True, stable=True)[:k].sort().values
+        got = out[offset::2].sort(dim=1).values
+        assert torch.equal(got, ref.expand_as(got))
+
+
+def test_selfsampling_topk_varlen_det_cluster_partial_score_bin():
+    """The last occupied score bin in P6 can be partial even when its index is below 255."""
+    rows, n, k = 64, 131072, 512
+    logits = torch.full((rows, n), -2.0, dtype=torch.float32, device=_DEV)
+    logits[:, 16] = -1.125
+    logits[:, 32 : 32 + k + 1] = torch.finfo(logits.dtype).max
+    # Ninety sampled groups and one unsampled winner still fit the crossing buffer.
+    groups, _, stride, _ = ss_host._clus_env_samples(n, k, 2, rows, 8192, 256)
+    starts = torch.arange(groups - 90, groups, device=_DEV) * (16 * stride)
+    logits[1::2] = 0
+    logits[1::2, (starts[:, None] + torch.arange(16, device=_DEV)).flatten()] = 1
+    logits[1::2, 64] = 1
+    limits = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=n, deterministic=True)
+    for offset in (0, 1):
+        expected = logits[offset].argsort(descending=True, stable=True)[:k].sort().values
+        actual = out[offset::2].sort(dim=1).values
+        assert torch.equal(actual, expected.expand_as(actual))
+
+
+@pytest.mark.skipif(getSMVersion() != 100, reason="four-vector FP32 main tuning runs on SM100")
+def test_selfsampling_topk_varlen_fp32_four_vector_tail(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    rows, n, k = 64, 32783, 2048
+    width = (n + 63) // 64 * 64
+    logits = torch.full((rows, width), float("inf"), dtype=torch.float32, device=_DEV)
+    logits[:, :n] = torch.arange(n, device=_DEV) * 257 % 65521
+    logits[:, n // 4 * 4 - 1] = 1e6  # Last full float4.
+    logits[:, n - 1] = 2e6  # Scalar tail.
+    lens = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    device = ss_host._device()
+    compile_main = Mock(wraps=device.get_compiled)
+    monkeypatch.setattr(device, "get_compiled", compile_main)
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+    ss_host.run_varlen(logits, lens, out, max_seq_len=n)
+    compile_main.assert_called_once()
+    tpl = compile_main.call_args.args[0]
+    assert (tpl[0], tpl[1], tpl[5], tpl[-1]) == (1024, 4, False, 1)
+    _check_exact(logits, out, n, logits[:, :n].topk(k).values)
+
+
+def test_selfsampling_topk_varlen_fp16_cluster_prefix_probe():
+    """A matching capacity probe must still verify the prefix before discarding any scores."""
+    rows, n, k = 64, 131072, 512
+    logits = torch.zeros((rows, n), dtype=torch.float16, device=_DEV)
+    logits[:, -1500:] = 1.0
+    # All rows match at the probe. Odd rows also have K higher scores inside the proposed prefix.
+    logits[1::2, n // 2 : n // 2 + k] = 2.0
+    # At this shape the sampler reads 16 scores every 768 columns. Only groups 32..63 differ.
+    groups = torch.arange(32, 64, device=_DEV)[:, None] * 768 + torch.arange(16, device=_DEV)
+    logits[2::4] = 0
+    logits[2::4, groups.flatten()] = 1
+    limits = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, limits, out, max_seq_len=n)
+    _check_exact(logits, out, n, logits.topk(k, dim=1).values)
+
+
+def test_selfsampling_topk_varlen_fp16_cluster_prefix_tail() -> None:
+    """Keep the winner in the last full FP16 vector for every possible scalar-tail length."""
+    rows, width, k = 64, 131072, 4
+    tail_start = width - 8
+    lengths = torch.arange(tail_start, width, device=_DEV, dtype=torch.int32).repeat_interleave(
+        rows // 8
+    )
+    logits = torch.zeros((rows, width), dtype=torch.float16, device=_DEV)
+    logits[:, tail_start - 4] = 2
+    # For each tail length, half the rows also have a winner at the last valid position.
+    logits[torch.arange(1, rows, 2, device=_DEV), lengths[1::2] - 1] = 3
+    logits.masked_fill_(torch.arange(width, device=_DEV) >= lengths[:, None], float("inf"))
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, lengths, out, max_seq_len=width)
+    props = torch.cuda.get_device_properties(logits.device)
+    if (props.major, props.minor, props.multi_processor_count) == (10, 0, 148):
+        key = _varlen_cache_key(rows, width, k, width, 1, 1, logits.get_device())
+        launcher = ss_host._VARLEN_CACHE_FP16[key]
+        assert isinstance(launcher, ss_host._LowpLauncher)
+        assert launcher[0] == "clus" and launcher.cluster_size == 2
+    _check_low_varlen_exact(logits, out, lengths.tolist())
+
+
+@pytest.mark.parametrize("rest", ["distinct", "ties"])
+@pytest.mark.parametrize(
+    "rows,top_k",
+    [(32, 2048), (2, 512)],
+    ids=["k2048_rows32", "k512_split"],
+)
+def test_selfsampling_topk_varlen_det_ties_at_row_start(rows, top_k, rest):
+    """Deterministic tie break inside the first index level's top bin.
+
+    The K-th score is a tie class at the smallest indices [0, 400) of rows of n = 2^17 + 400
+    (the rest below it, or tied with it too), and half of those 400 ties are wanted. The index
+    range [2^32 - n, 2^32 - 1] is n wide, so its top bin of 1024 indices is partial: an index
+    narrowing that wrapped its upper bound past 2^32 kept more ties than wanted and returned a
+    launch-dependent set.
+    """
+    ties, need = 400, 200
+    n = (1 << 17) + ties
+    npad = (n + 63) // 64 * 64
+    gen = torch.Generator(device=_DEV).manual_seed(n + top_k)
+    logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
+    for r in range(rows):
+        if rest == "ties":
+            logits[r, :n] = 0.0
+        else:
+            logits[r, :n] = -1.0 - torch.rand(n, generator=gen, device=_DEV)
+        logits[r, :ties] = 0.0
+        pos = ties + torch.randperm(n - ties, generator=gen, device=_DEV)[: top_k - need]
+        logits[r, pos] = 1.0 + torch.rand(top_k - need, generator=gen, device=_DEV)
+    kv_lens = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    launches = []
+    for _ in range(2):
+        indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(logits, kv_lens, indices, deterministic=True)
+        launches.append(indices)
+    torch.cuda.synchronize()
+    assert torch.equal(launches[0], launches[1]), "deterministic launches differ"
+    for r in range(rows):
+        ref = torch.sort(-_order_keys(logits[r, :n]), stable=True).indices[:top_k]
+        got = launches[0][r].to(torch.int64)
+        assert torch.equal(torch.sort(got).values, torch.sort(ref).values), (
+            f"row {r}: not the smallest tied indices"
+        )
 
 
 @pytest.mark.parametrize(
@@ -509,13 +884,24 @@ def _wide_batch(rows, kind, seed):
 
 
 def _check_wide(logits, lengths, out):
-    for r in range(logits.shape[0]):
-        n = int(lengths[r])
-        got = out[r][out[r] >= 0]
-        assert got.numel() == min(_WIDE_K, n), r
-        assert int(got.min()) >= 0 and int(got.max()) < n and got.unique().numel() == got.numel(), r
-        want = torch.topk(logits[r, :n], min(_WIDE_K, n)).values.sort().values
-        assert torch.equal(logits[r, got.long()].sort().values, want), r
+    """Each row holds min(K, n) unique indices below its length n (the other
+    slots negative) whose scores are the exact Top-K of its first n scores."""
+    n = lengths.to(torch.int64).unsqueeze(1)
+    idx = out.to(torch.int64)
+    picked = idx >= 0
+    row = _first_row(picked.sum(dim=1, keepdim=True) != n.clamp(max=_WIDE_K))
+    assert row is None, f"row {row}: wrong number of indices"
+    row = _first_row(picked & (idx >= n))
+    assert row is None, f"row {row}: index past the row length"
+    slot = torch.arange(idx.shape[1], device=idx.device)
+    ordered = torch.sort(torch.where(picked, idx, -1 - slot), dim=1).values
+    row = _first_row(ordered[:, 1:] == ordered[:, :-1])
+    assert row is None, f"row {row}: duplicate indices"
+    past = torch.arange(logits.shape[1], device=logits.device) >= n
+    want = torch.topk(logits.masked_fill(past, float("-inf")), _WIDE_K, dim=1).values
+    got = torch.gather(logits, 1, idx.clamp(min=0)).masked_fill(~picked, float("-inf"))
+    row = _first_row(torch.sort(got, dim=1, descending=True).values != want)
+    assert row is None, f"row {row}: inexact Top-K"
 
 
 @pytest.mark.parametrize("rows", [296])
@@ -2321,6 +2707,23 @@ def test_selfsampling_varlen_clus_parity_and_oracle():
                 assert torch.equal(out[r], ref[r]), f"cs={want_cs} row {r} expected all -1"
 
 
+@pytest.mark.skipif(getSMVersion() != 100, reason="FP32 rolling cluster prefetch runs on SM100")
+def test_selfsampling_varlen_clus_long_stream_tail() -> None:
+    """A strict winner in the last full vector survives the partial rolling-prefetch tile."""
+    rows, envelope, n, k = 64, 131080, 131077, 512
+    row = ((torch.arange(envelope, device=_DEV) * 131) % 262144).float()
+    row[n - n % 4 - 1] = 1e8
+    row[n:] = float("inf")
+    logits = row.repeat(rows, 1)
+    lengths = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, lengths, out, max_seq_len=envelope)
+    launcher = ss_host._VARLEN_CACHE[_varlen_cache_key(rows, envelope, k, envelope, 1, 1)]
+    assert launcher[3][1]["long_stream"]
+    expected = row[:n].topk(k).indices.sort().values
+    assert torch.equal(out.sort(dim=1).values, expected.expand_as(out))
+
+
 def test_selfsampling_varlen_clus_cuda_graph():
     """Cluster-split-family varlen engine must be CUDA-graph capturable:
     warmed engine, capture one launch, replay twice, tie-aware exact each
@@ -2668,45 +3071,64 @@ def _check_prefill_exact(logits, got, row_starts, row_ends, top_k):
     identity for nv <= k; exact set when the k-th value is unique, else the
     strictly-above set plus a tie-class count. NaN-in-window rows: structure only."""
     assert got.shape == (logits.shape[0], top_k) and got.dtype == torch.int32
-    ks, ke = row_starts.tolist(), row_ends.tolist()
-    got64 = got.to(torch.int64)
+    rows, ncols = logits.shape
+    if rows == 0:
+        return
     dev = logits.device
-    for r in range(logits.shape[0]):
-        nv = max(min(ke[r], logits.shape[1]) - ks[r], 0)
-        m = min(nv, top_k)
-        row = got64[r]
-        assert bool((row[m:] == -1).all()), f"row {r}: pad must be trailing -1 x{top_k - m}"
-        head = row[:m]
-        if m == 0:
-            continue
-        assert bool((head != -1).all()), f"row {r}: -1 inside the valid head"
-        assert int(head.min()) >= 0 and int(head.max()) < nv, f"row {r}: index outside [0,{nv})"
-        assert int(torch.unique(head).numel()) == m, f"row {r}: duplicate indices"
-        win = logits[r, ks[r] : ks[r] + nv]
-        if bool(torch.isnan(win).any()):
-            continue  # NaN out of contract for both kernels; structure only
-        if nv <= top_k:
-            assert torch.equal(torch.sort(head).values, torch.arange(nv, device=dev)), (
-                f"row {r}: short row must be identity"
-            )
-            continue
-        vals = torch.sort(win, descending=True).values
-        v_k, v_next = vals[top_k - 1], vals[top_k]
-        got_vals = win[head]
-        if bool(v_k != v_next):
-            ref = (win >= v_k).nonzero(as_tuple=True)[0]
-            assert ref.numel() == top_k
-            assert torch.equal(torch.sort(head).values, ref), f"row {r}: index set mismatch"
-        else:
-            above = (win > v_k).nonzero(as_tuple=True)[0]
-            got_above = head[got_vals > v_k]
-            assert torch.equal(torch.sort(got_above).values, above), (
-                f"row {r}: strictly-above set mismatch"
-            )
-            assert int((got_vals == v_k).sum()) == top_k - above.numel(), (
-                f"row {r}: wrong number of boundary-tied picks"
-            )
-            assert bool((got_vals >= v_k).all()), f"row {r}: value below k-th selected"
+    ks = row_starts.to(device=dev, dtype=torch.int64)
+    nv = (row_ends.to(device=dev, dtype=torch.int64).clamp(max=ncols) - ks).clamp(min=0)
+    idx = got.to(torch.int64)
+    slot = torch.arange(top_k, device=dev)
+    head = slot < nv.clamp(max=top_k).unsqueeze(1)
+    row = _first_row(~head & (idx != -1))
+    assert row is None, f"row {row}: pad must be trailing -1"
+    row = _first_row(head & (idx == -1))
+    assert row is None, f"row {row}: -1 inside the valid head"
+    row = _first_row(head & ((idx < 0) | (idx >= nv.unsqueeze(1))))
+    assert row is None, f"row {row}: index outside [0, nv)"
+    ordered = torch.sort(torch.where(head, idx, ncols + slot), dim=1).values
+    row = _first_row(ordered[:, 1:] == ordered[:, :-1])
+    assert row is None, f"row {row}: duplicate indices"
+
+    # Window-relative scores; columns past a row's window read as -inf.
+    width = int(nv.max())
+    if width == 0:
+        return
+    col = torch.arange(width, device=dev)
+    in_win = col < nv.unsqueeze(1)
+    win = logits.gather(1, (ks.unsqueeze(1) + col).clamp(max=ncols - 1))
+    win = win.masked_fill(~in_win, float("-inf"))
+    # NaN in the window is out of contract for both kernels; those rows check structure only.
+    checked = ~(torch.isnan(win) & in_win).any(dim=1)
+    short = checked & (nv <= top_k)
+    row = _first_row(short.unsqueeze(1) & head & (ordered != slot))
+    assert row is None, f"row {row}: short row must be identity"
+
+    long_rows = (checked & (nv > top_k)).nonzero().flatten()
+    if long_rows.numel() == 0:
+        return
+    win, in_win = win[long_rows], in_win[long_rows]
+    picked = torch.zeros_like(in_win).scatter_(1, idx[long_rows], True)
+    kth = torch.topk(win, top_k + 1, dim=1).values
+    v_k, v_next = kth[:, top_k - 1 : top_k], kth[:, top_k:]
+    unique_kth = (v_k != v_next).squeeze(1)
+    # A unique k-th value: the picks are exactly the scores at or above it.
+    at_or_above = in_win & (win >= v_k)
+    bad = unique_kth & (picked != at_or_above).any(dim=1)
+    row = _first_row(bad)
+    assert row is None, f"row {int(long_rows[row])}: index set mismatch"
+    # A tied k-th value: every score above it, then the rest of the K picks from its tie class.
+    above = in_win & (win > v_k)
+    tied = ~unique_kth
+    bad = tied & ((picked & (win > v_k)) != above).any(dim=1)
+    row = _first_row(bad)
+    assert row is None, f"row {int(long_rows[row])}: strictly-above set mismatch"
+    bad = tied & ((picked & (win == v_k)).sum(dim=1) != top_k - above.sum(dim=1))
+    row = _first_row(bad)
+    assert row is None, f"row {int(long_rows[row])}: wrong number of boundary-tied picks"
+    bad = tied & (picked & (win < v_k)).any(dim=1)
+    row = _first_row(bad)
+    assert row is None, f"row {int(long_rows[row])}: value below k-th selected"
 
 
 _DTYPE_IDS = {torch.float32: "f32", torch.bfloat16: "bf16", torch.float16: "f16"}
@@ -2752,8 +3174,8 @@ def _make_prefill_case(
         cols % 4
     ].expand(rows, -1)
     full.masked_scatter_(outside, pat[outside])
-    for r, ks in enumerate(ks_list):
-        full[r, max(ks - 7, 0) : ks] = float("inf")
+    starts = row_starts.unsqueeze(1)
+    full.masked_fill_((cols >= (starts - 7).clamp(min=0)) & (cols < starts), float("inf"))
     if dtype is not torch.float32:
         full = full.to(dtype)
         logits = full[:, :ncols]
@@ -3297,7 +3719,7 @@ def _make_low_varlen_case(
     elif pattern == "fp16max":
         # fp16 rounds the finite construction to the 65k binade; 70000 casts to +inf (finite in bf16)
         arena.copy_(torch.randn((rows, stride), generator=generator, device=_DEV) * 8.0 + 65400.0)
-        arena[:, :5] = 70000.0
+        arena[:, :5] = torch.tensor(70000.0, dtype=torch.float32, device=_DEV).to(dtype)
         arena[:, 5 : 5 + top_k + top_k // 4] = 65504.0
     else:
         raise ValueError(f"unknown test pattern: {pattern}")
@@ -3340,6 +3762,117 @@ def _check_low_varlen_exact(
         if output_values is not None:
             assert torch.equal(output_values[row, :count], gathered.float())
             assert bool((output_values[row, count:] == torch.finfo(torch.float32).min).all())
+
+
+@_LOW_DTYPE_PARAMS
+def test_selfsampling_topk_low_precision_tie_rows(dtype: torch.dtype) -> None:
+    """A packed vector can cross the valid boundary on any of the five decode steps."""
+    batch, next_n, k, width = 32, 5, 2048, 180032
+    kv = [180003, 65539, k + 3, 4] * (batch // 4)
+    lengths = [max(0, n - next_n + j + 1) for n in kv for j in range(next_n)]
+    logits = torch.full((batch * next_n, width), float("inf"), dtype=dtype, device=_DEV)
+    for r, n in enumerate(lengths):
+        row = logits[r, :n]
+        row.zero_()
+        if r % next_n == 1 and n:
+            row[-15:] = 2
+        elif r % next_n == 2 and n:
+            row[::17] = -0.0
+            row[-1] = float("inf")
+        elif r % next_n == 3 and n:
+            row[0] = -1
+            row[7::37] = 1
+        elif r % next_n == 4 and n:
+            row[1::2] = -float("inf")
+            row[3::71] = 1
+    lens = torch.tensor(kv, device=_DEV, dtype=torch.int32)
+    indices = torch.full((batch * next_n, k), -7, dtype=torch.int32, device=_DEV)
+    values = torch.full((batch * next_n, k + 13), 7.0, device=_DEV)
+
+    def run():
+        ss_host.run_varlen(
+            logits, lens, indices, max_seq_len=width, next_n=next_n, compress_ratio=1, values=values
+        )
+
+    run()
+    _check_low_varlen_exact(logits, indices, lengths, values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    shorter = [min(n, k + 11) for n in kv]
+    lens.copy_(torch.tensor(shorter, dtype=torch.int32, device=_DEV))
+    graph.replay()
+    lengths = [max(0, n - next_n + j + 1) for n in shorter for j in range(next_n)]
+    _check_low_varlen_exact(logits, indices, lengths, values)
+
+
+def test_selfsampling_bf16_cluster_long_zero_prefix_replay() -> None:
+    """A zero sample can hide winners in either CTA, a partial vector, or the padded tail."""
+    batch, next_n, cr, k, width = 32, 2, 4, 512, 262144
+    kv = [width * cr - 64, width * cr - 17, (k + 1) * cr, 0] * (batch // 4)
+    lens = torch.tensor(kv, device=_DEV, dtype=torch.int32)
+    logits = torch.empty((batch * next_n, width), dtype=torch.bfloat16, device=_DEV)
+    indices = torch.full((batch * next_n, k), -7, dtype=torch.int32, device=_DEV)
+    values = torch.full((batch * next_n, k + 1), 7.0, device=_DEV)
+
+    def fill(lengths: list[int], step: int) -> None:
+        logits.fill_(float("inf"))
+        for r, n in enumerate(lengths):
+            row = logits[r, :n]
+            row.zero_()
+            if not n:
+                continue
+            pattern = (r // 2 + r % 2 + step) % 10
+            if pattern == 1:
+                row[-1] = float("inf")
+            elif pattern == 2:
+                row[n // 2] = 2.0
+                row[min(n - 1, 8199)] = 3.0
+            elif pattern == 3:
+                row[-min(n, 1500) :: 3] = 1.0
+            elif pattern == 4:
+                row[::3] = -0.0
+                row[19::397] = 1.0
+            elif pattern == 5:
+                row[0] = -float("inf")
+                row[1::467] = 1.0
+            elif pattern == 6:
+                row.fill_(-0.0)
+                row[n // 4] = float("inf")
+            elif pattern in (7, 8):
+                # Aligned 7680- and 7688-score windows straddle the 8196-record staging limit.
+                row[0] = 1.0
+                row[min(n - 1, 7679 + (pattern - 7) * 8)] = 2.0
+            elif pattern == 9:
+                row[n // 8 : n // 8 + 600] = 1.0
+                row[3 * n // 4 : 3 * n // 4 + 600] = 2.0
+
+    def run() -> None:
+        ss_host.run_varlen(
+            logits,
+            lens,
+            indices,
+            max_seq_len=width * cr,
+            next_n=next_n,
+            compress_ratio=cr,
+            values=values,
+        )
+
+    lengths = _bf16_varlen_lengths(kv, next_n, cr, width)
+    fill(lengths, 0)
+    run()
+    _check_low_varlen_exact(logits, indices, lengths, values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    kv = kv[1:] + kv[:1]
+    lens.copy_(torch.tensor(kv, dtype=torch.int32, device=_DEV))
+    lengths = _bf16_varlen_lengths(kv, next_n, cr, width)
+    fill(lengths, 1)
+    indices.fill_(-7)
+    values.fill_(7.0)
+    graph.replay()
+    _check_low_varlen_exact(logits, indices, lengths, values)
 
 
 def _routes_as_picked() -> bool:
@@ -4727,3 +5260,1430 @@ def test_selfsampling_topk_main_sampling_exactness():
     ss_host.run(logits, pre_idx, n_valid, indices)
     torch.cuda.synchronize()
     _check_exact(logits, indices, n_valid, ref_vals)
+
+
+def test_selfsampling_sm103_clus_push_fused_dispatch_policy(monkeypatch) -> None:
+    """SM103 FP32 non-deterministic clus (CS >= 4, n > 65536) enables DSMEM push + fused
+    merge automatically with zero env knobs, while keeping CS == 2, deterministic mode,
+    and non-SM103 targets (Hopper, SM100, Rubin) isolated."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    compile_spy = Mock(return_value=object())
+    fake_device = SimpleNamespace(
+        STATIC_BYTES=0,
+        get_compiled=compile_spy,
+        get_compiled__reg=compile_spy,
+        get_compiled__regclus=compile_spy,
+        get_compiled__clus=compile_spy,
+        get_compiled_complement=compile_spy,
+    )
+    monkeypatch.setattr(ss_host, "_dev_mod", fake_device)
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+
+    def _launch(rows, n, k, sms, sm, *, det=False, r_cap=0):
+        compile_spy.reset_mock()
+        npad = (n + 63) // 64 * 64
+        lc = ss_host._varlen_launcher(rows, npad, k, n, 1, 1, sms, sm, det=det, r_cap=r_cap)
+        assert compile_spy.call_count == 1
+        return lc, compile_spy.call_args.kwargs
+
+    # SM103 FP32 CS=4 and CS=8 long-ISL enable both push_merge and fused_merge.
+    for rows, n, k, r_cap in (
+        (24, 65540, 512, 0),
+        (6, 167000, 512, 4),
+        (6, 668000, 512, 8),
+        (6, 668000, 1024, 8),
+    ):
+        lc, kw = _launch(rows, n, k, 152, 103, r_cap=r_cap)
+        assert lc[0] == "clus"
+        assert kw.get("push_merge") is True
+        assert kw.get("fused_merge") is True
+
+    # CS=2 on SM103, deterministic mode, and non-SM103 targets (Hopper/SM100/Rubin) stay off.
+    for rows, n, k, sms, sm, det, r_cap in (
+        (48, 167000, 512, 152, 103, False, 0),  # CS=2
+        (6, 668000, 512, 152, 103, True, 8),  # deterministic
+        (6, 668000, 512, 148, 100, False, 8),  # SM100
+        (6, 668000, 512, 132, 90, False, 4),  # Hopper
+        (6, 668000, 512, 208, 107, False, 8),  # Rubin
+    ):
+        lc, kw = _launch(rows, n, k, sms, sm, det=det, r_cap=r_cap)
+        assert lc[0] == "clus"
+        assert not kw.get("push_merge", False)
+        assert not kw.get("fused_merge", False)
+
+
+@pytest.mark.parametrize(
+    "r_cap,use_finalize",
+    [(4, False), (8, False), (8, True)],
+    ids=["cs4_plain", "cs8_plain", "cs8_finalize_pdl"],
+)
+def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
+    r_cap: int, use_finalize: bool
+) -> None:
+    """Long-ISL FP32 clustered streaming (covering SM103 DSMEM push+fused) stays exact
+    across mixed varlen lengths (short row, uniform, multi-attempt retry, heavy-tail
+    with -inf holes, boundary ties, whole-row exit-barrier skip), PDL, paged finalize
+    fold, and CUDA graph replay."""
+    rows, top_k, n_long = 7, 512, 668000
+    npad = (n_long + 63) // 64 * 64
+    page_size = 64
+    gen = torch.Generator(device=_DEV).manual_seed(20260598 + r_cap)
+
+    row_lens = [256, n_long, n_long, n_long, n_long - 3, n_long, n_long]
+    logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
+    # Row 0: short row (nv <= k) verifies cluster-uniform short bypass without deadlock.
+    logits[0, : row_lens[0]] = torch.randn((row_lens[0],), generator=gen, device=_DEV)
+    # Row 1: uniform long-ISL.
+    logits[1, : row_lens[1]] = torch.rand((row_lens[1],), generator=gen, device=_DEV)
+    # Row 2: two-tier sampled spikes (24 >= TGT=16 at 10.0, 24 at 5.0 so 2*TGT=32 sets
+    # s_tsh ~= 5.0) plus 800 unsampled hot entries spread across all 8 chunk ranks.
+    # Attempt 0 (TF ~= 9.96) sees only 24 < k=512 and forces a retry; attempt 1
+    # (TF ~= 4.96) reuses s_hmbar phase 1 across all ranks and accepts non-degenerately.
+    r2 = torch.rand((row_lens[2],), generator=gen, device=_DEV)
+    r2[0:16] = 10.0
+    r2[2000:2008] = 10.0
+    r2[4000:4016] = 5.0
+    r2[6000:6008] = 5.0
+    for chunk in range(8):
+        start = chunk * 32768 + 500
+        r2[start : start + 100] = torch.rand((100,), generator=gen, device=_DEV) * 2.95 + 5.05
+    logits[2, : row_lens[2]] = r2
+    # Row 3: heavy-tail + spikes + -inf masked page holes (degen fallback + hole filtering).
+    r3 = torch.clamp(torch.randn((row_lens[3],), generator=gen, device=_DEV), min=0.0).pow(2.0)
+    r3[:64] += 14.0
+    r3[640:1280] = float("-inf")
+    logits[3, : row_lens[3]] = r3
+    # Row 4: Gaussian with non-multiple-of-4 tail length.
+    logits[4, : row_lens[4]] = torch.randn((row_lens[4],), generator=gen, device=_DEV) - 2.0
+    # Row 5: crossing-bin boundary ties.
+    r5 = torch.zeros((row_lens[5],), dtype=torch.float32, device=_DEV)
+    r5[1000 : 1000 + top_k - 32] = 2.0
+    r5[200000 : 200000 + 256] = 1.0
+    logits[5, : row_lens[5]] = r5
+    # Row 6: exactly top_k tied highs spread across all 8 chunk ranks above a [0, 1)
+    # background, landing alone in the top bin (above=0, m=top_k -> whole == 1) to
+    # exercise the non-fin FP32 exit-barrier skip across every rank.
+    r6 = torch.rand((row_lens[6],), generator=gen, device=_DEV)
+    per_chunk = top_k // 8
+    for chunk in range(8):
+        start = chunk * 32768 + 1000
+        r6[start : start + per_chunk] = 2.0
+    logits[6, : row_lens[6]] = r6
+
+    kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+    indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    n_pages = (npad + page_size - 1) // page_size
+    valid_pages = torch.ones((rows, n_pages), dtype=torch.uint8, device=_DEV)
+    valid_pages[0, 1] = 0  # page [64..127] invalid on short row
+    valid_pages[3, 10:20] = 0  # pages [640..1279] invalid on row 3
+
+    def _make_finalize():
+        if not use_finalize:
+            return None
+        return {
+            "valid": valid_pages,
+            "visible": kv_lens,
+            "width": npad,
+            "page": page_size,
+            "done": False,
+        }
+
+    def _verify(out: torch.Tensor, fin_state: dict | None) -> None:
+        if fin_state is not None:
+            assert fin_state["done"] is True
+        # Row 0 (short row)
+        if use_finalize:
+            expected_r0 = torch.cat(
+                [
+                    torch.arange(0, 64, dtype=torch.int32, device=_DEV),
+                    torch.arange(128, 256, dtype=torch.int32, device=_DEV),
+                    torch.full((top_k - 192,), -1, dtype=torch.int32, device=_DEV),
+                ]
+            )
+            assert torch.equal(out[0], expected_r0)
+        else:
+            head0 = out[0, : row_lens[0]].to(torch.int64).sort().values
+            assert torch.equal(head0, torch.arange(row_lens[0], device=_DEV))
+            assert bool((out[0, row_lens[0] :] == -1).all())
+        # Rows 1..6 (long rows)
+        for r in range(1, rows):
+            n_r = row_lens[r]
+            ref_vals = torch.topk(logits[r : r + 1, :n_r], top_k, dim=1, largest=True).values
+            _check_exact(logits[r : r + 1], out[r : r + 1], n_r, ref_vals)
+            if use_finalize:
+                assert bool((out[r, 1:] > out[r, :-1]).all()), f"row {r} finalize not ascending"
+
+    # Eager run (also warms up the compiled cache before CUDA graph capture).
+    fin_eager = _make_finalize()
+    ss_host.run_varlen(
+        logits,
+        kv_lens,
+        indices,
+        max_seq_len=n_long,
+        pdl=use_finalize,
+        r_cap=r_cap,
+        finalize=fin_eager,
+    )
+    torch.cuda.synchronize()
+    _verify(indices, fin_eager)
+
+    if getSMVersion() == 103:
+        key = _varlen_cache_key(rows, npad, top_k, n_long, 1, 1) + ss_host._varlen_key_flags(
+            False, False, use_finalize, r_cap
+        )
+        lc = ss_host._VARLEN_CACHE[key]
+        assert lc[0] == "clus"
+        opts = lc[3][1]
+        assert opts["push_merge"] and opts["fused_merge"]
+
+    # CUDA graph capture and replay on mutated input scores.
+    fin_graph = _make_finalize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            indices,
+            max_seq_len=n_long,
+            pdl=use_finalize,
+            r_cap=r_cap,
+            finalize=fin_graph,
+        )
+    # A long all-zero row bypasses the first merge and must still wait for the prologue arrival.
+    logits[1, : row_lens[1]].zero_()
+    indices.fill_(-9)
+    graph.replay()
+    torch.cuda.synchronize()
+    _verify(indices, fin_graph)
+
+
+_ADVERSARIAL_PATTERNS = [
+    "attention_sink",
+    "prefix_sink_512",
+    "neg_outlier",
+    "dual_extreme",
+    "span_overflow",
+    "relu_sparse_995",
+    "tie_30pct",
+    "odd_period_127",
+    "gvr_guard_plateau",
+    "heavy_tail_pareto",
+    "local_burst_25k",
+]
+
+
+def _fill_adversarial_logits(
+    rows: int,
+    n_valid: int,
+    npad: int,
+    dtype: torch.dtype,
+    pattern: str,
+    seed: int,
+    row_lens: list[int] | None = None,
+) -> torch.Tensor:
+    gen = torch.Generator(device=_DEV).manual_seed(seed)
+    big = 1e4 if dtype is torch.float16 else 1e6
+    poison = 6.5e4 if dtype is torch.float16 else 3.3e38
+    x = torch.rand((rows, n_valid), generator=gen, dtype=torch.float32, device=_DEV) * 0.5
+    if pattern == "attention_sink":
+        x[:, :32] = 500.0 + torch.rand((rows, 32), generator=gen, device=_DEV) * 10.0
+    elif pattern == "prefix_sink_512":
+        x[:, :512] = 500.0 + torch.rand((rows, 512), generator=gen, device=_DEV) * 10.0
+    elif pattern == "neg_outlier":
+        x[:, ::16] = -big
+    elif pattern == "dual_extreme":
+        x[:, :32] = big
+        x[:, 32::16] = -big
+    elif pattern == "span_overflow":
+        hi = 4e4 if dtype is torch.float16 else 3e38
+        x[:, ::8] = -hi
+        x[:, 1::8] = hi
+    elif pattern == "relu_sparse_995":
+        x.zero_()
+        pos_cnt = max(1, n_valid // 200)
+        idx = torch.randperm(n_valid, generator=gen, device=_DEV)[:pos_cnt]
+        x[:, idx] = 0.5 + torch.rand((rows, pos_cnt), generator=gen, device=_DEV) * 2.0
+    elif pattern == "tie_30pct":
+        tie_cnt = (n_valid * 3) // 10
+        x = -1.0 - torch.rand((rows, n_valid), generator=gen, device=_DEV)
+        x[:, :tie_cnt] = 0.0
+        above = min(512, max(1, n_valid // 256))
+        x[:, tie_cnt : tie_cnt + above] = 1.0 + torch.rand(
+            (rows, above), generator=gen, device=_DEV
+        )
+    elif pattern == "odd_period_127":
+        x.zero_()
+        x[:, ::8] = 1.0
+        x[:, ::127] = 3.0
+    elif pattern == "gvr_guard_plateau":
+        x.zero_()
+        x[:, ::8] = 1.0
+        x[:, ::128] = 3.0
+    elif pattern == "heavy_tail_pareto":
+        u = torch.rand((rows, n_valid), generator=gen, device=_DEV).clamp(min=1e-4)
+        x = u.pow(-0.6).clamp(max=big)
+    elif pattern == "local_burst_25k":
+        burst = min(25000, n_valid // 3)
+        start = n_valid // 2
+        x[:, start : start + burst] = 20.0 + torch.rand((rows, burst), generator=gen, device=_DEV)
+    elif pattern == "all_equal":
+        x.fill_(1.25)
+    else:
+        raise ValueError(f"unknown adversarial pattern: {pattern}")
+
+    out = torch.full((rows, npad), poison, dtype=dtype, device=_DEV)
+    out[:, :n_valid] = x.to(dtype)
+    if row_lens is not None:
+        for r, nr in enumerate(row_lens):
+            if nr < npad:
+                out[r, nr:] = poison
+    return out
+
+
+def _check_adversarial_exact(
+    logits: torch.Tensor,
+    indices: torch.Tensor,
+    row_lens: list[int],
+    deterministic: bool,
+) -> None:
+    rows, top_k = indices.shape
+    for r in range(rows):
+        n = row_lens[r]
+        idx = indices[r].to(torch.int64)
+        assert int(idx.min()) >= 0 and int(idx.max()) < n, f"row {r}: index outside [0, {n})"
+        assert int(torch.unique(idx).numel()) == top_k, f"row {r}: duplicate indices"
+        row_f32 = logits[r, :n].float()
+        if deterministic:
+            ref = torch.sort(-_order_keys(row_f32), stable=True).indices[:top_k]
+            assert torch.equal(torch.sort(idx).values, torch.sort(ref).values), (
+                f"row {r}: deterministic tie-break mismatch"
+            )
+        else:
+            ref_vals = torch.topk(row_f32, top_k, largest=True).values
+            got_vals = torch.sort(row_f32[idx] + 0.0, descending=True).values
+            want_vals = torch.sort(ref_vals + 0.0, descending=True).values
+            assert torch.equal(got_vals, want_vals), f"row {r}: value multiset mismatch"
+
+
+@pytest.mark.parametrize("pattern", _ADVERSARIAL_PATTERNS)
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k,dtype,deterministic",
+    [
+        pytest.param(8, 180231, 2048, torch.float32, True, id="main_split_f32_det"),
+        pytest.param(8, 180231, 2048, torch.bfloat16, False, id="main_split_bf16"),
+        pytest.param(8, 180231, 2048, torch.float16, False, id="main_split_fp16"),
+        pytest.param(64, 180231, 2048, torch.float32, True, id="main_unsplit_f32_det"),
+        pytest.param(16, 131079, 1024, torch.float32, True, id="clus_f32_det"),
+        pytest.param(16, 131079, 1024, torch.bfloat16, False, id="clus_bf16"),
+        pytest.param(20, 81927, 1024, torch.float16, False, id="clus_fp16"),
+        pytest.param(400, 40003, 2048, torch.float32, False, id="tall_ws_f32"),
+        pytest.param(512, 65543, 2048, torch.bfloat16, False, id="tall_ws_bf16"),
+    ],
+)
+def test_selfsampling_topk_varlen_adversarial_distributions(
+    rows: int,
+    n_valid: int,
+    top_k: int,
+    dtype: torch.dtype,
+    deterministic: bool,
+    pattern: str,
+) -> None:
+    """Check exact selection across the streaming, clustered and tall-WS kernels.
+    Exercise extreme outliers, periodic inputs, tie plateaus and local score bursts."""
+    npad = (n_valid + 63) // 64 * 64
+    row_lens = [n_valid - (r % 8) for r in range(rows)]
+    logits = _fill_adversarial_logits(
+        rows,
+        n_valid,
+        npad,
+        dtype,
+        pattern,
+        seed=rows * 17 + top_k + len(pattern),
+        row_lens=row_lens,
+    )
+    kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+    launches = []
+    for _ in range(2 if deterministic else 1):
+        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
+        launches.append(out)
+    torch.cuda.synchronize()
+    if not deterministic and _routes_as_picked():
+        props = torch.cuda.get_device_properties(logits.device)
+        if ss_host._tallws_gate(
+            rows,
+            n_valid,
+            top_k,
+            props.multi_processor_count,
+            props.major * 10 + props.minor,
+            dtype,
+            False,
+        ):
+            if dtype is torch.float32:
+                key = _varlen_cache_key(rows, npad, top_k, n_valid, 1, 1)
+                family = str(ss_host._varlen_cache_for(dtype)[key][0])
+            else:
+                family = _launcher_family(dtype, logits, top_k, n_valid, 1, 1)
+            assert family == "tallws", f"expected tallws routing, got {family}"
+        elif dtype is torch.float16 and top_k == 1024 and rows == 20 and n_valid == 81927:
+            family = _launcher_family(dtype, logits, top_k, n_valid, 1, 1)
+            assert family == "clus", f"expected clus routing for clus_fp16, got {family}"
+    if deterministic:
+        assert torch.equal(launches[0], launches[1]), "deterministic replay mismatch"
+    check_rows = (
+        list(range(rows)) if rows <= 32 else list(range(8)) + [rows // 2, rows - 2, rows - 1]
+    )
+    _check_adversarial_exact(
+        logits[check_rows],
+        launches[0][check_rows],
+        [row_lens[r] for r in check_rows],
+        deterministic,
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "attention_sink",
+        "prefix_sink_512",
+        "dual_extreme",
+        "tie_30pct",
+        "odd_period_127",
+        "gvr_guard_plateau",
+        "local_burst_25k",
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype,deterministic",
+    [
+        pytest.param(torch.float32, True, id="f32_det"),
+        pytest.param(torch.bfloat16, False, id="bf16"),
+        pytest.param(torch.float16, False, id="fp16"),
+    ],
+)
+def test_selfsampling_topk_prefill_adversarial_distributions(
+    dtype: torch.dtype, deterministic: bool, pattern: str
+) -> None:
+    """Prefill streaming windows remain exact under adversarial outliers, ties, and periodic patterns."""
+    rows, n_cols, top_k = 16, 65536, 1024
+    logits = _fill_adversarial_logits(
+        rows, n_cols, n_cols, dtype, pattern, seed=4099 + len(pattern)
+    )
+    ks = torch.tensor([(r * 137) % 4096 for r in range(rows)], dtype=torch.int32, device=_DEV)
+    ke = torch.tensor(
+        [n_cols - ((r * 73) % 1024) for r in range(rows)], dtype=torch.int32, device=_DEV
+    )
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_prefill(logits, ks, ke, out, deterministic=deterministic)
+    torch.cuda.synchronize()
+    if deterministic:
+        out2 = torch.full((rows, top_k), -9, dtype=torch.int32, device=_DEV)
+        ss_host.run_prefill(logits, ks, ke, out2, deterministic=True)
+        torch.cuda.synchronize()
+        assert torch.equal(out, out2), "prefill deterministic replay mismatch"
+    for r in (0, 3, rows - 1):
+        s, e = int(ks[r]), int(ke[r])
+        win = logits[r, s:e].float()
+        idx = out[r].to(torch.int64)
+        assert int(idx.min()) >= 0 and int(idx.max()) < (e - s)
+        assert int(torch.unique(idx).numel()) == top_k
+        if deterministic:
+            ref = torch.sort(-_order_keys(win), stable=True).indices[:top_k]
+            assert torch.equal(torch.sort(idx).values, torch.sort(ref).values)
+        else:
+            ref_vals = torch.topk(win, top_k, largest=True).values
+            got_vals = torch.sort(win[idx] + 0.0, descending=True).values
+            assert torch.equal(got_vals, torch.sort(ref_vals + 0.0, descending=True).values)
+
+
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k,dtype,deterministic",
+    [
+        pytest.param(8, 180224, 2048, torch.float32, True, id="main_split_f32_det"),
+        pytest.param(8, 180224, 2048, torch.bfloat16, False, id="main_split_bf16"),
+        pytest.param(16, 131072, 1024, torch.float32, True, id="clus_f32_det"),
+    ],
+)
+def test_selfsampling_topk_adversarial_cuda_graph_replay(
+    rows: int, n_valid: int, top_k: int, dtype: torch.dtype, deterministic: bool
+) -> None:
+    """A single captured CUDA graph must remain exact and deadlock-free across in-place input
+    mutations spanning fast-path, refined-outlier, parallel-tie, and full-fallback regimes."""
+    npad = (n_valid + 63) // 64 * 64
+    row_lens = [n_valid - (r % 4) for r in range(rows)]
+    kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+    logits = _fill_adversarial_logits(
+        rows, n_valid, npad, dtype, "attention_sink", seed=77, row_lens=row_lens
+    )
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    # Warmup before capture
+    ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
+
+    for step, pat in enumerate(
+        [
+            "attention_sink",
+            "prefix_sink_512",
+            "tie_30pct",
+            "relu_sparse_995",
+            "local_burst_25k",
+            "all_equal",
+        ]
+    ):
+        fresh = _fill_adversarial_logits(
+            rows, n_valid, npad, dtype, pat, seed=900 + step, row_lens=row_lens
+        )
+        logits.copy_(fresh)
+        out.fill_(-9)
+        graph.replay()
+        torch.cuda.synchronize()
+        _check_adversarial_exact(logits, out, row_lens, deterministic)
+        if deterministic:
+            first = out.clone()
+            out.fill_(-11)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, first), f"CUDA graph deterministic replay mismatch on {pat}"
+
+
+def test_selfsampling_topk_deterministic_signed_zero_par_tie() -> None:
+    """Deterministic parallel tie scans rank +0.0 strictly above -0.0 in prefill and varlen."""
+    # Exact 65,537-element window in a padded row: +0.0 sits at scalar tail index 65536.
+    top_k = 1024
+    pad_cols = 65600
+    tail_logits = torch.full((4, pad_cols), -0.0, dtype=torch.float32, device=_DEV)
+    tail_logits[:, 65536] = 0.0
+    tail_logits[:, 65537:] = 3.3e38
+    tail_ks = torch.zeros(4, dtype=torch.int32, device=_DEV)
+    tail_ke = torch.full((4,), 65537, dtype=torch.int32, device=_DEV)
+    tail_out = torch.full((4, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_prefill(tail_logits, tail_ks, tail_ke, tail_out, deterministic=True)
+    torch.cuda.synchronize()
+    want_tail = torch.cat(
+        [
+            torch.arange(top_k - 1, dtype=torch.int64, device=_DEV),
+            torch.tensor([65536], dtype=torch.int64, device=_DEV),
+        ]
+    )
+    for r in range(4):
+        assert torch.equal(torch.sort(tail_out[r].to(torch.int64)).values, want_tail), (
+            f"prefill scalar-tail signed-zero row {r}: expected 0..1022 and 65536"
+        )
+
+    rows, n_cols = 8, 65536
+    logits = torch.full((rows, n_cols), -0.0, dtype=torch.float32, device=_DEV)
+    ks = torch.tensor([(r * 137) % 1024 for r in range(rows)], dtype=torch.int32, device=_DEV)
+    ke = torch.tensor([n_cols - (r % 8) for r in range(rows)], dtype=torch.int32, device=_DEV)
+    for r in range(rows):
+        e = int(ke[r])
+        pos_cnt = 1 if r == 0 else (5 if r == 1 else (top_k // 2 if r < 5 else top_k - 3))
+        logits[r, e - pos_cnt : e] = 0.0
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_prefill(logits, ks, ke, out, deterministic=True)
+    torch.cuda.synchronize()
+    for r in range(rows):
+        s, e = int(ks[r]), int(ke[r])
+        win = logits[r, s:e]
+        ref = torch.sort(-_order_keys(win), stable=True).indices[:top_k]
+        assert torch.equal(torch.sort(out[r].to(torch.int64)).values, torch.sort(ref).values), (
+            f"prefill row {r}: signed-zero deterministic mismatch"
+        )
+
+    for v_rows in (8, 64):
+        n_valid, v_k = 180231, 2048
+        npad = (n_valid + 63) // 64 * 64
+        row_lens = [n_valid - (r % 8) for r in range(v_rows)]
+        v_logits = torch.full((v_rows, npad), -0.0, dtype=torch.float32, device=_DEV)
+        for r, nr in enumerate(row_lens):
+            pos_cnt = 1 if r % 3 == 0 else (7 if r % 3 == 1 else v_k // 2)
+            v_logits[r, nr - pos_cnt : nr] = 0.0
+            v_logits[r, nr:] = 3.3e38
+        kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+        v_out = torch.full((v_rows, v_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(v_logits, kv_lens, v_out, max_seq_len=n_valid, deterministic=True)
+        torch.cuda.synchronize()
+        check_rows = list(range(min(v_rows, 8))) + [v_rows - 1]
+        _check_adversarial_exact(
+            v_logits[check_rows],
+            v_out[check_rows],
+            [row_lens[r] for r in check_rows],
+            deterministic=True,
+        )
+
+
+def test_selfsampling_topk_tie_barrier_stress() -> None:
+    """Exercise split T == SENT_LO tie-hint graph replay and tall-WS tie-fill barriers."""
+    assert ss_host._tallws_gate(512, 65543, 2048, 132, 90, torch.float32, False)
+    assert ss_host._tallws_gate(512, 65543, 2048, 132, 90, torch.bfloat16, False)
+
+    # Mixed-length split batch with length-9216 flat rows (SCPB=8192 < n <= 3*16384/4) under
+    # repeated CUDA graph replay exercises the late T == SENT_LO tie-hint promotion barrier.
+    for dtype, det in ((torch.float32, True), (torch.bfloat16, False)):
+        rows, n_env, top_k = 8, 180224, 2048
+        npad = (n_env + 63) // 64 * 64
+        row_lens = [9216 + r if r < 5 else n_env - (r % 4) for r in range(rows)]
+        logits = _fill_adversarial_logits(
+            rows, n_env, npad, dtype, "all_equal", seed=313, row_lens=row_lens
+        )
+        kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_env, deterministic=det)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_env, deterministic=det)
+
+        first_flat = None
+        for step in range(16):
+            pat = "all_equal" if step % 2 == 0 else "attention_sink"
+            fresh = _fill_adversarial_logits(
+                rows, n_env, npad, dtype, pat, seed=500 + step, row_lens=row_lens
+            )
+            logits.copy_(fresh)
+            out.fill_(-9)
+            graph.replay()
+            torch.cuda.synchronize()
+            _check_adversarial_exact(logits, out, row_lens, det)
+            if det and pat == "all_equal":
+                if first_flat is None:
+                    first_flat = out.clone()
+                else:
+                    assert torch.equal(out, first_flat), "split flat CUDA graph replay mismatch"
+
+    # Tall-WS FP32 and BF16 with 512 rows, K=2048, n=65543 (all 8 tail residues): plateau plus
+    # K-1 greater values near the end sets need_eq=1 and stresses consumer warp sync in fe_go.
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    rows, n_valid, top_k = 512, 65543, 2048
+    npad = (n_valid + 63) // 64 * 64
+    row_lens = [n_valid - (r % 8) for r in range(rows)]
+    kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+    check_rows = list(range(8)) + [rows // 2, rows - 2, rows - 1]
+    for dtype in (torch.float32, torch.bfloat16):
+        logits = torch.full((rows, npad), 0.0, dtype=dtype, device=_DEV)
+        hi_vals = torch.linspace(1.0, 2.0, top_k - 1, dtype=torch.float32, device=_DEV).to(dtype)
+        for r, nr in enumerate(row_lens):
+            logits[r, nr - (top_k - 1) : nr] = hi_vals
+            if nr < npad:
+                logits[r, nr:] = 3.3e38
+        outs = [torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV) for _ in range(4)]
+        for out in outs:
+            ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=False)
+        torch.cuda.synchronize()
+        if _routes_as_picked() and ss_host._tallws_gate(
+            rows,
+            n_valid,
+            top_k,
+            props.multi_processor_count,
+            props.major * 10 + props.minor,
+            dtype,
+            False,
+        ):
+            if dtype is torch.float32:
+                key = _varlen_cache_key(rows, npad, top_k, n_valid, 1, 1)
+                family = str(ss_host._varlen_cache_for(dtype)[key][0])
+            else:
+                family = _launcher_family(dtype, logits, top_k, n_valid, 1, 1)
+            assert family == "tallws", f"expected tallws routing, got {family}"
+        for out in outs:
+            _check_adversarial_exact(
+                logits[check_rows],
+                out[check_rows],
+                [row_lens[r] for r in check_rows],
+                deterministic=False,
+            )
+
+    # Hint-enabled run() with mixed finite and -inf values refining to T == -inf (needg == 1)
+    # exercises the s_wmn/s_wmx barrier before gather_hint in both main and cluster kernels.
+    for rows_h, n_h, top_k_h, want_fam in (
+        (8, 163840, 2048, "main"),
+        (24, 163840, 512, "clus"),
+    ):
+        if _routes_as_picked():
+            assert (
+                ss_host.route(
+                    rows_h,
+                    n_h,
+                    n_h,
+                    top_k_h,
+                    props.multi_processor_count,
+                    props.major * 10 + props.minor,
+                    False,
+                )["kernel"]
+                == want_fam
+            )
+        logits_h = torch.full((rows_h, n_h), float("-inf"), dtype=torch.float32, device=_DEV)
+        fin_pos = torch.linspace(0, n_h - 1, top_k_h // 2, device=_DEV).long()
+        fin_vals = torch.linspace(1.0, 2.0, top_k_h // 2, dtype=torch.float32, device=_DEV)
+        logits_h[:, fin_pos] = fin_vals
+        pre_idx = (
+            torch.arange(top_k_h, dtype=torch.int32, device=_DEV)
+            .unsqueeze(0)
+            .expand(rows_h, -1)
+            .contiguous()
+        )
+        outs_h = [
+            torch.full((rows_h, top_k_h), -7, dtype=torch.int32, device=_DEV) for _ in range(4)
+        ]
+        for out_h in outs_h:
+            ss_host.run(logits_h, pre_idx, n_h, out_h)
+        torch.cuda.synchronize()
+        for out_h in outs_h:
+            _check_adversarial_exact(logits_h, out_h, [n_h] * rows_h, deterministic=False)
+
+
+def _reference_page_table_remap(
+    local_idx: torch.Tensor,
+    req_id: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    stride_factor: int,
+    layer_id: int,
+) -> torch.Tensor:
+    num_rows = local_idx.shape[0]
+    req = req_id[:num_rows]
+    if block_table.shape[0] == 0 or block_table.shape[1] == 0:
+        return torch.full_like(local_idx, -1)
+    block_id = torch.div(local_idx, block_size, rounding_mode="floor")
+    inblock = local_idx - block_id * block_size
+    valid_req = (req >= 0) & (req < block_table.shape[0])
+    valid_tok = (local_idx >= 0) & valid_req.unsqueeze(1) & (block_id < block_table.shape[1])
+    safe_req = req.clamp(0, block_table.shape[0] - 1).to(torch.int64)
+    safe_blk = block_id.clamp(0, block_table.shape[1] - 1).to(torch.int64)
+    base = block_table[safe_req.unsqueeze(1), safe_blk]
+    out = base * stride_factor + inblock + layer_id * block_size
+    return torch.where(valid_tok & (base >= 0), out.to(torch.int32), -1)
+
+
+def _populate_adaptive_split_mixed_logits(
+    logits: torch.Tensor,
+    row_lens: list[int],
+    top_k: int,
+    seed: int = 123,
+) -> None:
+    """Populate mixed Gaussian, crossing-bin tie plateau, and sparse +/-0.0 rows."""
+    rows, npad = logits.shape
+    gen = torch.Generator(device=_DEV)
+    gen.manual_seed(seed)
+    logits.normal_(generator=gen)
+    pos_nz = torch.arange(0, 8192, device=_DEV)
+    for r, nr in enumerate(row_lens):
+        if nr <= top_k:
+            pass
+        elif r % 16 in (2, 10):
+            # ~7,000 exact ties at 3.2 crossing top_k -> parallel degen A on R_eff=1 and R_eff>1.
+            logits[r, :nr].clamp_min_(0.0)
+            tail_s = max(0, nr - 8192)
+            logits[r, tail_s:nr].add_(3.2)
+            logits[r, tail_s : tail_s + 1400] = 3.2
+            logits[r, tail_s + 1400 : min(nr, tail_s + 2600)] = 4.5
+            logits[r, min(nr, tail_s + 2600) : nr] = 3.2
+        elif r % 16 in (4, 12):
+            # Sparse positive ties (> K) over +/-0.0 -> fast staged par_tie (total_gt >= K).
+            logits[r, :nr] = -0.0
+            logits[r, 1:nr:3] = 0.0
+            stride = max(1, nr // (top_k + 600))
+            hi = torch.arange(0, nr, stride, device=_DEV)[: top_k + 600]
+            logits[r, hi] = (hi % 7 + 1).to(torch.float32)
+        elif r % 16 in (5, 13):
+            # SignedZeros_Ties (~99.2% +/-0.0, ~0.8% {1,2,3,4}) -> exercises need_ref SMEM cache,
+            # par_tie U=4 unrolled scan, and gbuf->SMEM copy before degen A.
+            logits[r, :nr] = -0.0
+            logits[r, 0:nr:2] = 0.0
+            n_hi = max(top_k + 128, int(nr * 0.008))
+            n_hi = min(n_hi, nr)
+            stride = max(1, nr // n_hi)
+            hi = torch.arange(0, nr, stride, device=_DEV)[:n_hi]
+            logits[r, hi] = (hi % 4 + 1).to(torch.float32)
+        elif r % 16 in (6, 14):
+            # Sparse positives (< K) over +/-0.0 -> par_tie with +0.0 > -0.0 ordering.
+            logits[r, :nr] = -0.0
+            logits[r, 3:nr:5] = 0.0
+            logits[r, pos_nz[: top_k // 2] % nr] = 5.0
+        if nr < npad:
+            logits[r, nr:] = 3.3e38
+
+
+def _check_varlen_rows_exact(
+    logits: torch.Tensor,
+    indices: torch.Tensor,
+    row_lens: list[int],
+    check_rows: list[int],
+    deterministic: bool,
+) -> None:
+    top_k = indices.shape[1]
+    long_rows = []
+    for r in check_rows:
+        nr = row_lens[r]
+        if nr <= top_k:
+            if nr > 0:
+                exp = torch.arange(nr, dtype=torch.int32, device=indices.device)
+                assert torch.equal(indices[r, :nr], exp), f"short row {r} (n={nr}) prefix mismatch"
+            if nr < top_k:
+                assert bool((indices[r, nr:] == -1).all()), (
+                    f"short row {r} (n={nr}) -1 pad mismatch"
+                )
+        else:
+            long_rows.append(r)
+    if long_rows:
+        _check_adversarial_exact(
+            logits[long_rows],
+            indices[long_rows],
+            [row_lens[r] for r in long_rows],
+            deterministic=deterministic,
+        )
+
+
+def test_selfsampling_adaptive_split_routing_gate(monkeypatch) -> None:
+    """Verify explicit adaptive_split opt-in and exact 262144 envelope cutoff with fixed stride."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    compile_spy = Mock(return_value=Mock())
+    fake_device = SimpleNamespace(
+        get_compiled=compile_spy,
+        get_compiled__reg=compile_spy,
+        get_compiled__regclus=compile_spy,
+        get_compiled__clus=compile_spy,
+        get_compiled_complement=compile_spy,
+    )
+    monkeypatch.setattr(ss_host, "_dev_mod", fake_device)
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+
+    def _plan(rows, n_env, npad, k, sms, sm, *, adaptive_split=False, det=True):
+        compile_spy.reset_mock()
+        lc = ss_host._varlen_launcher(
+            rows,
+            npad,
+            k,
+            n_env,
+            1,
+            1,
+            sms,
+            sm,
+            det=det,
+            adaptive_split=adaptive_split,
+        )
+        assert compile_spy.call_count == 1
+        return lc, compile_spy.call_args.args[0], compile_spy.call_args.kwargs
+
+    # Fixed stride npad=262152 isolates envelope vs stride at the 262144 gate on 212 SMs.
+    lc_base, key_base, kw_base = _plan(64, 262145, 262152, 2048, 212, 107, adaptive_split=False)
+    assert lc_base[0] == "main" and key_base[-1] == 1
+    assert "adaptive_split" not in kw_base
+
+    lc_at, key_at, kw_at = _plan(64, 262144, 262152, 2048, 212, 107, adaptive_split=True)
+    assert lc_at[0] == "main" and key_at[-1] == 1
+    assert "adaptive_split" not in kw_at
+
+    lc_over, key_over, kw_over = _plan(64, 262145, 262152, 2048, 212, 107, adaptive_split=True)
+    assert lc_over[0] == "main" and key_over[-1] == 5
+    assert kw_over["adaptive_split"] == 262144
+    assert kw_over["adaptive_sms"] == 212
+
+    # Base schedule keeps 96 rows unsplit on 148 SMs unless caller explicitly opts in.
+    _, key_b200_base, kw_b200_base = _plan(96, 524288, 524288, 2048, 148, 100, adaptive_split=False)
+    assert key_b200_base[-1] == 1 and "adaptive_split" not in kw_b200_base
+    _, key_b200_as, kw_b200_as = _plan(96, 524288, 524288, 2048, 148, 100, adaptive_split=True)
+    assert key_b200_as[-1] == 6
+    assert kw_b200_as["adaptive_split"] == 262144
+    assert kw_b200_as["adaptive_sms"] == 148
+
+
+def test_selfsampling_topk_adaptive_split_and_ties() -> None:
+    """Verify per-row adaptive split (R_eff(n)), parallel degen A, fast par_tie, and dynamic CUDA
+    Graph replay across short, non-split, and multi-CTA long rows."""
+    batch, next_n, top_k = 12, 8, 2048
+    rows = batch * next_n
+    max_seq_len = 524288
+    npad = max_seq_len
+    # Mix short (<= K), non-split (<= 262144), boundary, and multi-CTA long rows (> 262144).
+    req_lens_a = [
+        0,
+        1024,
+        2048,
+        2049,
+        65537,
+        180224,
+        262144,
+        262145,
+        262147,
+        393219,
+        524285,
+        524288,
+    ]
+    row_lens_a = [
+        max(0, min(req_lens_a[r // next_n] - next_n + (r % next_n) + 1, npad)) for r in range(rows)
+    ]
+    logits = torch.empty((rows, npad), dtype=torch.float32, device=_DEV)
+    _populate_adaptive_split_mixed_logits(logits, row_lens_a, top_k, seed=401)
+    kv_lens = torch.tensor(req_lens_a, dtype=torch.int32, device=_DEV)
+    private_ws = torch.zeros(ss_host.WS_BYTES, dtype=torch.uint8, device=_DEV)
+    check_rows = sorted(
+        {
+            r
+            for req in range(batch)
+            for r in (
+                req * next_n,
+                req * next_n + 2,
+                req * next_n + 4,
+                req * next_n + 5,
+                req * next_n + 6,
+                req * next_n + next_n - 1,
+            )
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="private workspace"):
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            torch.empty((rows, top_k), dtype=torch.int32, device=_DEV),
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            deterministic=True,
+            adaptive_split=True,
+        )
+
+    for det, sorting in ((True, None), (True, "ascending"), (False, None)):
+        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            out,
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            workspace=private_ws,
+            deterministic=det,
+            sorting=sorting,
+            adaptive_split=True,
+        )
+        torch.cuda.synchronize()
+        _check_varlen_rows_exact(logits, out, row_lens_a, check_rows, deterministic=det)
+        if sorting == "ascending":
+            for r in check_rows:
+                valid_n = min(row_lens_a[r], top_k)
+                row_vals = out[r, :valid_n]
+                if valid_n > 1:
+                    assert bool((row_vals[:-1] < row_vals[1:]).all())
+                if valid_n < top_k:
+                    assert bool((out[r, valid_n:] == -1).all())
+
+    # Poisoned CUDA Graph replay: capture with R_eff=1 lengths, then replay with long-tail R_eff>1
+    # and reversed short/long assignments using a retained private workspace.
+    kv_graph = torch.tensor([163840] * batch, dtype=torch.int32, device=_DEV)
+    out_graph = torch.full((rows, top_k), -9, dtype=torch.int32, device=_DEV)
+    ss_host.warmup_varlen(
+        top_k=top_k,
+        max_seq_len=max_seq_len,
+        next_n=next_n,
+        num_rows_list=[rows],
+        row_stride=npad,
+        deterministic=True,
+        adaptive_split=True,
+    )
+    assert ss_host.varlen_ready(
+        logits,
+        out_graph,
+        next_n=next_n,
+        max_seq_len=max_seq_len,
+        deterministic=True,
+        adaptive_split=True,
+    )
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        ss_host.run_varlen(
+            logits,
+            kv_graph,
+            out_graph,
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            workspace=private_ws,
+            deterministic=True,
+            adaptive_split=True,
+        )
+    req_lens_b = [
+        524288,
+        524285,
+        393219,
+        262145,
+        262144,
+        180224,
+        2049,
+        2048,
+        512,
+        0,
+        458755,
+        262147,
+    ]
+    for seq_lens in (req_lens_a, req_lens_b, [524288] * batch, [131072] * batch):
+        row_lens = [
+            max(0, min(seq_lens[r // next_n] - next_n + (r % next_n) + 1, npad))
+            for r in range(rows)
+        ]
+        _populate_adaptive_split_mixed_logits(logits, row_lens, top_k, seed=sum(seq_lens) % 997)
+        kv_graph.copy_(torch.tensor(seq_lens, dtype=torch.int32, device=_DEV))
+        out_graph.fill_(-9)
+        g.replay()
+        torch.cuda.synchronize()
+        _check_varlen_rows_exact(logits, out_graph, row_lens, check_rows, deterministic=True)
+
+
+@pytest.mark.parametrize(
+    "rows,dtype,deterministic",
+    [
+        # FP32 uses unsplit, split and index-only staging, respectively.
+        (40, torch.float32, False),
+        (40, torch.float32, True),
+        (2, torch.float32, False),
+        (2, torch.float32, True),
+        (300, torch.float32, False),
+        (300, torch.float32, True),
+        (24, torch.bfloat16, False),
+        (24, torch.float16, False),
+    ],
+)
+def test_selfsampling_topk_par_tie_large_k_bypass(
+    rows: int, dtype: torch.dtype, deterministic: bool
+) -> None:
+    """Check whole-row selection when the tie flag is set and K exceeds staging capacity."""
+    n_valid, top_k = 65536, 18432
+    # Distribute 17000 strict winners so at most 68 of the 256 samples beat zero.
+    # The target rank is 72, so refinement hits the zero plateau for every jitter.
+    row = torch.zeros(n_valid, dtype=dtype, device=_DEV)
+    row[1::4] = torch.linspace(1.0, 2.0, 16384, dtype=torch.float32, device=_DEV)
+    row[63075::4] = torch.linspace(2.0, 2.5, 616, dtype=torch.float32, device=_DEV)
+    if dtype != torch.float32:
+        # Make the 16-bit candidate probe miss the plateau. Multiple writers in
+        # the split fallback can then produce duplicate or missing indices.
+        row[0] = -1.0
+        row[n_valid // 4] = -2.0
+
+    logits = row.expand(rows, -1).contiguous()
+    kv_lens = torch.full((rows,), n_valid, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
+    _check_varlen_rows_exact(logits, out, [n_valid] * rows, [0, rows - 1], deterministic)
+
+
+def test_selfsampling_topk_fused_page_table_remap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compile-time fused global page-table remap epilogue, host fallback, CUDA Graph
+    replay, warmup/ready queries, and edge-case bounds clamping."""
+    batch, next_n, top_k = 12, 8, 2048
+    rows = batch * next_n
+    max_seq_len = 524288
+    npad = max_seq_len
+    req_lens = [0, 1024, 2048, 2049, 65537, 180224, 196608, 196609, 262147, 393219, 524285, 524288]
+    row_lens = [
+        max(0, min(req_lens[r // next_n] - next_n + (r % next_n) + 1, npad)) for r in range(rows)
+    ]
+    logits = torch.empty((rows, npad), dtype=torch.float32, device=_DEV)
+    _populate_adaptive_split_mixed_logits(logits, row_lens, top_k, seed=709)
+    kv_lens = torch.tensor(req_lens, dtype=torch.int32, device=_DEV)
+
+    num_reqs = batch
+    # Test both power-of-2 (bit-shift specialization) and non-power-of-2 block sizes,
+    # non-contiguous strided block_table, stride_factor != block_size, layer_id > 0, and OOB guards.
+    for block_size, stride_factor, layer_id, det, sorting in (
+        (64, 128, 3, True, "ascending"),
+        (64, 64, 0, True, None),
+        (48, 96, 2, True, "ascending"),
+        (64, 128, 1, False, None),
+    ):
+        max_blocks = (max_seq_len // block_size) - 2  # intentionally clamp highest blocks to -1
+        bt_storage = torch.randint(
+            0, 4096, (num_reqs, max_blocks + 7), dtype=torch.int32, device=_DEV
+        )
+        block_table = bt_storage[:, :max_blocks]  # non-contiguous outer stride
+        block_table[:, 1::17] = -1  # negative padding entries
+        req_id = torch.tensor([r // next_n for r in range(rows)], dtype=torch.int32, device=_DEV)
+        req_id[3] = -1  # negative req_id -> all -1
+        req_id[rows - 2] = num_reqs + 5  # OOB req_id -> all -1
+
+        loc = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        glob = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            loc,
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            deterministic=det,
+            sorting=sorting,
+        )
+        props = torch.cuda.get_device_properties(logits.device)
+        is_sm90_132 = props.major * 10 + props.minor == 90 and props.multi_processor_count == 132
+        expect_fused = bool(det or not is_sm90_132)
+        remap_cfg = {
+            "req_id": req_id,
+            "block_table": block_table,
+            "block_size": block_size,
+            "stride_factor": stride_factor,
+            "layer_id": layer_id,
+            "fused_only": expect_fused,
+            "done": False,
+        }
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            glob,
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            deterministic=det,
+            sorting=sorting,
+            remap=remap_cfg,
+        )
+        torch.cuda.synchronize()
+        assert remap_cfg["done"] is True
+        ref = _reference_page_table_remap(
+            loc, req_id, block_table, block_size, stride_factor, layer_id
+        )
+        if det:
+            assert torch.equal(glob, ref), (
+                f"fused remap mismatch (bs={block_size}, det={det}, sorting={sorting})"
+            )
+        else:
+            # Non-det tie-breaking is unconstrained: check OOB req_id and short rows here;
+            # all 96 rows (including tie rows) are verified by inverse page-table mapping below.
+            assert bool((glob[3] == -1).all()) and bool((glob[rows - 2] == -1).all())
+            short_rows = [r for r in range(rows) if r not in (3, rows - 2) and row_lens[r] <= top_k]
+            assert torch.equal(glob[short_rows], ref[short_rows])
+        assert ss_host.varlen_ready(
+            logits,
+            glob,
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            deterministic=det,
+            remap_block_size=block_size,
+            remap_sort=(sorting == "ascending"),
+        )
+
+    # Non-deterministic fused remap with an injective valid page table: invert global indices back
+    # to local indices and verify bounds, uniqueness, and score multiset on EVERY row (including
+    # Gaussian rows without assuming unique cutoff membership and all long tie rows).
+    inv_bs, inv_sf, inv_lid = 64, 128, 1
+    inv_max_blocks = max_seq_len // inv_bs + 1
+    inv_bt = (
+        torch.arange(num_reqs * inv_max_blocks, dtype=torch.int32, device=_DEV)
+        .view(num_reqs, inv_max_blocks)
+        .contiguous()
+    )
+    inv_req = torch.tensor([r // next_n for r in range(rows)], dtype=torch.int32, device=_DEV)
+    inv_glob = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    props_inv = torch.cuda.get_device_properties(logits.device)
+    inv_is_sm90_132 = (
+        props_inv.major * 10 + props_inv.minor == 90 and props_inv.multi_processor_count == 132
+    )
+    inv_remap = {
+        "req_id": inv_req,
+        "block_table": inv_bt,
+        "block_size": inv_bs,
+        "stride_factor": inv_sf,
+        "layer_id": inv_lid,
+        "fused_only": not inv_is_sm90_132,
+        "done": False,
+    }
+    ss_host.run_varlen(
+        logits,
+        kv_lens,
+        inv_glob,
+        next_n=next_n,
+        max_seq_len=max_seq_len,
+        deterministic=False,
+        remap=inv_remap,
+    )
+    torch.cuda.synchronize()
+    assert inv_remap["done"] is True
+    inv_layer_off = inv_lid * inv_bs
+    for r in range(rows):
+        nr = row_lens[r]
+        valid_n = min(nr, top_k)
+        g_row = inv_glob[r]
+        valid_mask = g_row >= 0
+        assert int(valid_mask.sum().item()) == valid_n, f"non-det row {r} valid count mismatch"
+        if valid_n == 0:
+            assert bool((g_row == -1).all())
+            continue
+        if valid_n < top_k:
+            assert bool((g_row[~valid_mask] == -1).all())
+        g_val = g_row[valid_mask] - inv_layer_off
+        page_id = torch.div(g_val, inv_sf, rounding_mode="floor")
+        inblock = g_val - page_id * inv_sf
+        assert bool(((inblock >= 0) & (inblock < inv_bs)).all()), f"non-det row {r} bad inblock"
+        req_base = (r // next_n) * inv_max_blocks
+        blk_id = page_id - req_base
+        assert bool(((blk_id >= 0) & (blk_id < inv_max_blocks)).all()), f"non-det row {r} bad page"
+        loc_inv = blk_id * inv_bs + inblock
+        assert bool(((loc_inv >= 0) & (loc_inv < nr)).all()), f"non-det row {r} local OOB"
+        assert torch.unique(loc_inv).numel() == valid_n, f"non-det row {r} duplicate indices"
+        if nr <= top_k:
+            assert torch.equal(
+                torch.sort(loc_inv).values, torch.arange(nr, dtype=torch.int32, device=_DEV)
+            )
+        else:
+            got_scores = torch.sort(logits[r, loc_inv.to(torch.int64)]).values
+            exp_scores = torch.sort(torch.topk(logits[r, :nr], top_k).values).values
+            assert torch.equal(got_scores, exp_scores), f"non-det row {r} score multiset mismatch"
+
+    # CUDA Graph capture + replay mutating kv_lens, req_id, and block_table in-place.
+    block_size = 64
+    max_blocks = max_seq_len // block_size + 1
+    bt_g = torch.randint(0, 4096, (num_reqs, max_blocks), dtype=torch.int32, device=_DEV)
+    req_g = torch.tensor([r // next_n for r in range(rows)], dtype=torch.int32, device=_DEV)
+    kv_g = kv_lens.clone()
+    out_g = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    remap_g = {
+        "req_id": req_g,
+        "block_table": bt_g,
+        "block_size": block_size,
+        "stride_factor": 128,
+        "layer_id": 2,
+    }
+    ss_host.run_varlen(
+        logits,
+        kv_g,
+        out_g,
+        next_n=next_n,
+        max_seq_len=max_seq_len,
+        deterministic=True,
+        sorting="ascending",
+        remap=remap_g,
+    )
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        ss_host.run_varlen(
+            logits,
+            kv_g,
+            out_g,
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            deterministic=True,
+            sorting="ascending",
+            remap=remap_g,
+        )
+    bt_g.random_(0, 2048)
+    bt_g[:, 0] = -1
+    req_g.copy_(
+        torch.tensor(
+            [(rows - 1 - r) // next_n for r in range(rows)], dtype=torch.int32, device=_DEV
+        )
+    )
+    req_g[5] = -1
+    kv_g.copy_(torch.tensor(list(reversed(req_lens)), dtype=torch.int32, device=_DEV))
+    out_g.fill_(-7)
+    g.replay()
+    torch.cuda.synchronize()
+    loc_ref = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(
+        logits,
+        kv_g,
+        loc_ref,
+        next_n=next_n,
+        max_seq_len=max_seq_len,
+        deterministic=True,
+        sorting="ascending",
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_g, _reference_page_table_remap(loc_ref, req_g, bt_g, block_size, 128, 2))
+
+    # Host fallback path (small reg-family FP32 + 16-bit BF16) with OOB req_id and strided table.
+    for dtype, det in ((torch.float32, True), (torch.bfloat16, False)):
+        s_rows, s_n, s_k = 8, 4096, 128
+        s_kv_list = [64, 128, 256, 512, 1024, 2048, 3072, 4096]
+        s_kv = torch.tensor(s_kv_list, dtype=torch.int32, device=_DEV)
+        # Place exactly s_k scores >= 2.0 inside each row's valid [0, kv_len) prefix so the
+        # top-K set is unique across two non-deterministic BF16 launches.
+        s_lg = torch.full((s_rows, s_n), -1.0, dtype=dtype, device=_DEV)
+        for r, n_r in enumerate(s_kv_list):
+            if n_r > s_k:
+                perm = torch.randperm(n_r, device=_DEV)
+                s_lg[r, perm[:s_k]] = torch.linspace(
+                    2.0, 10.0, s_k, dtype=torch.float32, device=_DEV
+                ).to(dtype)
+        s_bt = torch.randint(0, 512, (s_rows, 70), dtype=torch.int32, device=_DEV)[:, :64]
+        s_bt[:, 3] = -1
+        s_req = torch.arange(s_rows, dtype=torch.int32, device=_DEV)
+        s_req[1] = -1
+        s_req[6] = s_rows + 2
+        s_loc = torch.empty((s_rows, s_k), dtype=torch.int32, device=_DEV)
+        s_glob = torch.empty((s_rows, s_k), dtype=torch.int32, device=_DEV)
+        s_remap = {
+            "req_id": s_req,
+            "block_table": s_bt,
+            "block_size": 64,
+            "stride_factor": 128,
+            "layer_id": 1,
+        }
+        ss_host.run_varlen(
+            s_lg,
+            s_kv,
+            s_loc,
+            max_seq_len=s_n,
+            deterministic=det,
+            sorting="ascending" if det else None,
+        )
+        ss_host.run_varlen(
+            s_lg,
+            s_kv,
+            s_glob,
+            max_seq_len=s_n,
+            deterministic=det,
+            sorting="ascending" if det else None,
+            remap=s_remap,
+        )
+        torch.cuda.synchronize()
+        assert s_remap["done"] is True
+        s_ref = _reference_page_table_remap(s_loc, s_req, s_bt, 64, 128, 1)
+        if det:
+            assert torch.equal(s_glob, s_ref)
+        else:
+            assert torch.equal(torch.sort(s_glob, dim=1).values, torch.sort(s_ref, dim=1).values)
+        # fused_only=True must reset a stale done=True flag and leave fallback outputs local.
+        s_fo_remap = {**s_remap, "fused_only": True, "done": True}
+        s_fo_out = torch.empty((s_rows, s_k), dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(
+            s_lg,
+            s_kv,
+            s_fo_out,
+            max_seq_len=s_n,
+            deterministic=det,
+            sorting="ascending" if det else None,
+            remap=s_fo_remap,
+        )
+        torch.cuda.synchronize()
+        assert s_fo_remap["done"] is False
+        if det:
+            assert torch.equal(s_fo_out, s_loc)
+        else:
+            assert torch.equal(torch.sort(s_fo_out, dim=1).values, torch.sort(s_loc, dim=1).values)
+
+    # Isolate both caches so another test cannot prime the launcher.
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+    monkeypatch.setattr(ss_host, "_VARLEN_WARMUP_DONE", set())
+    w_lg = torch.empty((12, 4096), dtype=torch.float32, device=_DEV)
+    w_out = torch.empty((12, 128), dtype=torch.int32, device=_DEV)
+    assert not ss_host.varlen_ready(
+        w_lg,
+        w_out,
+        next_n=1,
+        max_seq_len=4096,
+        deterministic=True,
+        remap_block_size=32,
+        remap_sort=True,
+    )
+    ss_host.warmup_varlen(
+        top_k=128,
+        max_seq_len=4096,
+        num_rows_list=[12],
+        next_n=1,
+        row_stride=4096,
+        deterministic=True,
+        remap_block_size=32,
+        remap_sort=True,
+    )
+    assert ss_host.varlen_ready(
+        w_lg,
+        w_out,
+        next_n=1,
+        max_seq_len=4096,
+        deterministic=True,
+        remap_block_size=32,
+        remap_sort=True,
+    )
+
+    # The bitonic store cannot handle a non-power-of-two width.
+    with pytest.raises(RuntimeError, match="power-of-two"):
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            torch.empty((rows, 768), dtype=torch.int32, device=_DEV),
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            deterministic=True,
+            sorting="ascending",
+            remap=remap_cfg,
+        )
+    assert remap_cfg["done"] is False
+    with pytest.raises(RuntimeError, match="finalize cannot be combined with remap"):
+        ss_host.run_varlen(logits, kv_lens, glob, next_n=next_n, finalize={}, remap=remap_cfg)
+    for invalid, error in ((-1, RuntimeError), (1.5, TypeError)):
+        with pytest.raises(error):
+            ss_host.varlen_ready(w_lg, w_out, max_seq_len=4096, remap_block_size=invalid)
+        with pytest.raises(error):
+            ss_host.warmup_varlen(128, 4096, remap_block_size=invalid)
+
+    # Validation errors: bad block_size and values+remap conflict.
+    with pytest.raises(RuntimeError, match="block_size must be positive"):
+        ss_host.run_varlen(
+            logits[:8, :4096],
+            kv_lens[:1],
+            torch.empty((8, 128), dtype=torch.int32, device=_DEV),
+            next_n=8,
+            max_seq_len=4096,
+            remap={
+                "req_id": torch.zeros((8,), dtype=torch.int32, device=_DEV),
+                "block_table": torch.zeros((1, 1), dtype=torch.int32, device=_DEV),
+                "block_size": 0,
+                "stride_factor": 64,
+                "layer_id": 0,
+            },
+        )
+    with pytest.raises(RuntimeError, match="values cannot be combined with remap"):
+        ss_host.run_varlen(
+            logits[:8, :4096],
+            kv_lens[:1],
+            torch.empty((8, 128), dtype=torch.int32, device=_DEV),
+            next_n=8,
+            values=torch.empty((8, 128), dtype=torch.float32, device=_DEV),
+            max_seq_len=4096,
+            remap={
+                "req_id": torch.zeros((8,), dtype=torch.int32, device=_DEV),
+                "block_table": torch.zeros((1, 1), dtype=torch.int32, device=_DEV),
+                "block_size": 64,
+                "stride_factor": 64,
+                "layer_id": 0,
+            },
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_selfsampling_topk_empty_remap(dtype: torch.dtype) -> None:
+    """Reject conflicting outputs before the empty-batch return and reset a reused descriptor."""
+    logits = torch.empty((0, 64), dtype=dtype, device=_DEV)
+    kv_lens = torch.empty(0, dtype=torch.int32, device=_DEV)
+    indices = torch.empty((0, 16), dtype=torch.int32, device=_DEV)
+    values = torch.empty_like(indices, dtype=torch.float32)
+    remap = {
+        "req_id": kv_lens,
+        "block_table": torch.empty((0, 1), dtype=torch.int32, device=_DEV),
+        "block_size": 64,
+        "stride_factor": 64,
+        "layer_id": 0,
+    }
+    ss_host.run_varlen(logits, kv_lens, indices, max_seq_len=64, remap=remap)
+    assert remap["done"] is True
+    with pytest.raises(RuntimeError, match="values cannot be combined with remap"):
+        ss_host.run_varlen(logits, kv_lens, indices, values=values, max_seq_len=64, remap=remap)
+    assert remap["done"] is False
+
+
+def test_selfsampling_topk_remap_warmup_cropped_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Warm both singleton keys before capture with a padded paged-MQA arena."""
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+    monkeypatch.setattr(ss_host, "_VARLEN_WARMUP_DONE", set())
+    width, stride, top_k = 180228, 180480, 2048
+    arena = torch.empty((1, stride), dtype=torch.float32, device=_DEV)
+    out = torch.empty((1, top_k), dtype=torch.int32, device=_DEV)
+    options = dict(max_seq_len=width, remap_block_size=64, deterministic=True, remap_sort=True)
+    assert not ss_host.varlen_ready(arena[:, :width], out, **options)
+    ss_host.warmup_varlen(top_k, row_stride=stride, num_rows_list=[1], **options)
+    assert ss_host.varlen_ready(arena[:, :width], out, **options)
+    assert ss_host.varlen_ready(arena, out, **options)
+    assert {launcher[0] for launcher in ss_host._VARLEN_CACHE.values()} == {"main_remap"}

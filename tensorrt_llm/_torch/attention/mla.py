@@ -29,6 +29,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_SF_VEC_SIZE
 
+from ..custom_ops.fast_custom_op import fast_custom_op
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from ..distributed import AllReduceParams
 from ..locality_domain.policy import LocalityDomainExecutionPlanner, LocalityDomainPolicy
@@ -60,10 +61,12 @@ from .backends import (
     TrtllmAttention,
     TrtllmAttentionMetadata,
 )
+from .backends.fmha.registry import FmhaCls
 from .backends.interface import AttentionBackend, PositionalEmbeddingParams, PredefinedAttentionMask
 from .backends.sparse.hooks import get_sparse_mla_hooks
 from .backends.sparse.mixed_precision_high_rows import store_mixed_precision_high_rows
 from .backends.utils import create_attention
+from .mla_rope_hadamard import mla_rope_hadamard_enabled, reject_mla_rope_hadamard
 from .rotary_embedding import RotaryEmbedding
 
 _MIN_STRIDED_KV_EXPAND_TOKENS = 4096
@@ -131,7 +134,7 @@ def create_mla_outputs_impl(hidden_states: torch.Tensor, layer_idx: str) -> torc
     return outputs[0]
 
 
-@torch.library.custom_op("trtllm::create_mla_outputs", mutates_args=())
+@fast_custom_op("trtllm::create_mla_outputs", mutates_args=(), device_types=None)
 def create_mla_outputs(hidden_states: torch.Tensor, layer_idx: str) -> torch.Tensor:
     return create_mla_outputs_impl(hidden_states, layer_idx)
 
@@ -141,9 +144,11 @@ def _create_mla_outputs_fake(hidden_states: torch.Tensor, layer_idx: str) -> tor
     return create_mla_outputs_impl(hidden_states, layer_idx)
 
 
-@torch.library.custom_op(
+@fast_custom_op(
     "trtllm::mla_custom_op_inplace",
     mutates_args=("output",),
+    device_types=None,
+    disable_grad=True,
 )
 def mla_custom_op_inplace(
     hidden_states: torch.Tensor,
@@ -171,6 +176,19 @@ def mla_custom_op_inplace(
         attn_output=[output],
         latent_cache_gen=latent_cache_gen,
     )
+
+
+@mla_custom_op_inplace.register_fake
+def _mla_custom_op_inplace_fake(
+    hidden_states: torch.Tensor,
+    position_ids: Optional[torch.Tensor],
+    layer_idx: str,
+    output: torch.Tensor,
+    latent_cache_gen: Optional[torch.Tensor],
+    hidden_states_fp4: Optional[torch.Tensor] = None,
+    hidden_states_sf: Optional[torch.Tensor] = None,
+) -> None:
+    return None
 
 
 maybe_bcg_mla_custom_op_inplace = eager_on_graph(mla_custom_op_inplace)
@@ -252,36 +270,6 @@ def _uses_dense_fp4_mla(mla: "MLA") -> bool:
     )
 
 
-def _expand_mla_context_kv(
-    mla: "MLA",
-    compressed_kv: torch.Tensor,
-    k_pe: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Up-project compressed KV to per-head K and V with one wide GEMM.
-
-    Returns K as [tokens, heads * qk_head_dim], the projected K without RoPE
-    followed by ``k_pe`` repeated for every head, and V as
-    [tokens, heads * v_head_dim], a view of the projection's output. The FP4
-    chunked prefill expands its partitions this way; ``MLA._expand_context_kv``
-    is the expansion of the FP8/BF16 paths.
-    """
-    kv = mla._project_context_kv(compressed_kv)
-    k_nope, v = kv.split(
-        [
-            mla.num_context_heads * mla.qk_nope_head_dim,
-            mla.num_context_heads * mla.v_head_dim,
-        ],
-        -1,
-    )
-    k_nope = k_nope.view(-1, mla.num_context_heads, mla.qk_nope_head_dim)
-    k_pe = k_pe.view(-1, 1, mla.qk_rope_head_dim)
-    k = maybe_compiled_cat(
-        (k_nope, k_pe.expand(-1, mla.num_context_heads, -1)),
-        dim=-1,
-    )
-    return k.view(-1, mla.num_context_heads * mla.qk_head_dim), v
-
-
 def _run_mla_chunked_prefill_partitions(
     mla: "MLA",
     trtllm_attention: "TrtllmAttention",
@@ -295,15 +283,14 @@ def _run_mla_chunked_prefill_partitions(
         [torch.Tensor, torch.Tensor, AttentionForwardArgs, Optional[int], Optional[int]],
         torch.Tensor,
     ],
-    expand_kv: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
     include_helix_plan: bool = False,
 ) -> torch.Tensor:
     """Attend the current chunk to its cached prefix, one KV partition at a time.
 
     The cached prefix is read back in ``chunked_loop_num`` partitions, each
     attended without a mask, and the current chunk's own KV comes last under
-    the causal mask. ``expand_kv(compressed_kv, k_pe)`` up-projects a
-    partition's latent KV to per-head K and V, and ``run_partition(k, v,
+    the causal mask. ``mla._expand_context_kv(compressed_kv, k_pe)`` up-projects
+    a partition's latent KV to per-head K and V, and ``run_partition(k, v,
     forward_args, loop_idx, cached_kv_tokens)`` attends it and returns its
     output. ``loop_idx`` and ``cached_kv_tokens``, the tokens the partition
     read back, are None for the current chunk. Every partition's output and
@@ -363,7 +350,7 @@ def _run_mla_chunked_prefill_partitions(
         chunked_compressed_kv, chunked_k_pe = trtllm_attention.load_chunked_kv_cache_for_mla(
             **load_kwargs
         )
-        chunked_k, chunked_v = expand_kv(chunked_compressed_kv, chunked_k_pe)
+        chunked_k, chunked_v = mla._expand_context_kv(chunked_compressed_kv, chunked_k_pe)
         # Release the activation memory before the attention call.
         chunked_compressed_kv = None
         chunked_k_pe = None
@@ -390,7 +377,7 @@ def _run_mla_chunked_prefill_partitions(
         )
 
     # Last, the KV of the current chunk itself.
-    current_k, current_v = expand_kv(compressed_kv, current_k_pe)
+    current_k, current_v = mla._expand_context_kv(compressed_kv, current_k_pe)
     forward_args = make_partition_forward_args(PredefinedAttentionMask.CAUSAL)
     temp_attn_output = run_partition(current_k, current_v, forward_args, None, None)
     current_k = None
@@ -436,6 +423,7 @@ class MLA(nn.Module):
         fuse_qkv_a_proj: bool = True,
         rms_norm_eps: Optional[float] = None,
         enable_locality_domain_bf16_linear: bool = False,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ) -> None:
         """
         Initialize the MLA module.
@@ -467,6 +455,8 @@ class MLA(nn.Module):
             rms_norm_eps (Optional[float]): Override the RMSNorm epsilon from
                 the pretrained config. If neither source provides a value
                 (e.g. config.pretrained_config is None), falls back to 1e-6.
+            fmha_libs: Ordered FMHA candidates for both TRTLLM backends.
+                None uses the default candidates.
         """
         super().__init__()
         self.layer_idx = layer_idx
@@ -820,6 +810,7 @@ class MLA(nn.Module):
             rope_append=(self.sparse_attn_hooks is None or self.sparse_attn_hooks.mqa_rope_append),
             kv_cache_dtype=self.kv_cache_dtype,
             skip_correction_threshold=config.skip_correction_threshold,
+            fmha_libs=fmha_libs,
         )
         if self.mqa is None:
             raise RuntimeError("MLA requires a non-null MQA attention backend")
@@ -853,6 +844,7 @@ class MLA(nn.Module):
                 skip_create_weights_in_init=config.skip_create_weights_in_init,
                 sparse_params=mha_sparse_params,
                 skip_correction_threshold=config.skip_correction_threshold,
+                fmha_libs=fmha_libs,
             )
         else:
             self.mha = None
@@ -885,6 +877,18 @@ class MLA(nn.Module):
         self.rope_fusion = self.mqa.support_fused_rope()
         self.rotary_emb = None
         self.apply_rotary_emb = not self.rope_fusion
+        # TRTLLM_MLA_ROPE_HADAMARD=1 takes effect in the MLA RoPE kernels of the TRTLLM backend; a
+        # latent without a RoPE part has nothing to mix.
+        if mla_rope_hadamard_enabled() and self.qk_rope_head_dim > 0:
+            if self.kv_cache_dtype == "fp8_ds_mla":
+                reject_mla_rope_hadamard("MLA with the fp8_ds_mla KV cache")
+            for backend in (self.mha, self.mqa):
+                if backend is not None and not backend.supports_mla_rope_mixing():
+                    reject_mla_rope_hadamard(
+                        f"MLA on the {type(backend).__name__} attention backend"
+                    )
+            if self.apply_rotary_emb:
+                reject_mla_rope_hadamard("MLA with the RoPE applied by the module")
         if self.apply_rotary_emb:
             self.rotary_emb = RotaryEmbedding(
                 pos_embd_params.rope,
@@ -929,6 +933,8 @@ class MLA(nn.Module):
         )
         mla_weight_dtype = torch.float8_e4m3fn if has_fp8_block_scales else self.dtype
         if _uses_dense_fp4_mla(self):
+            # Its cache updates apply the RoPE in kernels of their own.
+            reject_mla_rope_hadamard("dense FP4 MLA (an NVFP4 KV cache without sparse attention)")
             # The absorption weights follow kv_b_proj: BF16, or FP8 with
             # 128x128 block scales. Generation has a BMM for each that writes
             # into the same fused Q slice, and the context path expands KV
@@ -939,7 +945,8 @@ class MLA(nn.Module):
                     "FP4 MLA requires fused RoPE on the TRTLLM backend without "
                     "fp8_ds_mla cache packing."
                 )
-            if not self.mqa.rope_params.duplicate_data:
+            mqa: TrtllmAttention = self.mqa
+            if not mqa.rope_params.duplicate_data:
                 raise ValueError("FP4 MLA requires RopeParams.duplicate_data=True.")
         self.k_b_proj_trans = nn.Parameter(
             torch.empty(
@@ -1132,7 +1139,6 @@ class MLA(nn.Module):
         """Resolve whether q_a_layernorm can fuse q_b_proj NVFP4 input quantization."""
         if self._qa_fused_scale is not None:
             return self._qa_fused_scale if self._qa_fused_scale is not False else None
-        eligible = False
         if (
             not self.is_lite
             and getattr(self, "q_a_layernorm", None) is not None
@@ -1141,12 +1147,12 @@ class MLA(nn.Module):
             qb = self.q_b_proj
             qa = self.q_a_layernorm
             if is_static_nvfp4_input_eligible(qb) and not qa.use_gemma and not qa.is_nvfp4:
-                eligible = True
-        if eligible:
-            self.q_a_layernorm.is_nvfp4 = True
-            self.q_a_layernorm.nvfp4_scale = qb.input_scale
-        self._qa_fused_scale = qb.input_scale if eligible else False
-        return self._qa_fused_scale if eligible else None
+                qa.is_nvfp4 = True
+                qa.nvfp4_scale = qb.input_scale
+                self._qa_fused_scale = qb.input_scale
+                return self._qa_fused_scale
+        self._qa_fused_scale = False
+        return None
 
     def _q_a_layernorm_maybe_fused(self, q: torch.Tensor, return_norm_out: bool = False):
         """Apply q_a_layernorm and fuse static NVFP4 input quantization when eligible."""
@@ -1609,7 +1615,6 @@ class MLA(nn.Module):
             attn_metadata,
             output,
             run_partition=run_fp4_partition,
-            expand_kv=functools.partial(_expand_mla_context_kv, self),
         )
 
     def forward_context_with_chunked_prefill(
@@ -1672,7 +1677,6 @@ class MLA(nn.Module):
                 attn_metadata,
                 output,
                 run_partition=run_default_partition,
-                expand_kv=self._expand_context_kv,
                 include_helix_plan=True,
             )
         finally:
@@ -2020,7 +2024,8 @@ class MLA(nn.Module):
                     if self.kv_cache_dtype == "fp8_ds_mla":
                         fused_q[..., self.kv_lora_rank :] = q_pe
                     else:
-                        self.mqa.mla_rope_generation(
+                        mqa: TrtllmAttention = self.mqa
+                        mqa.mla_rope_generation(
                             fused_q,
                             q_pe,
                             latent_cache,
@@ -2118,8 +2123,8 @@ class MLA(nn.Module):
             cu_q_seqlens=cu_q_seqlens,  # used by `mlaGeneration`
             cu_kv_seqlens=cu_kv_seqlens,  # used by `mlaGeneration`
             fmha_scheduler_counter=fmha_scheduler_counter,  # used by `mlaGeneration`
-            mla_bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
-            mla_bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
+            bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
+            bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
             quant_q_buffer=quant_q_buffer,  # used by `mlaGeneration`
             helix_v_up=helix_v_up,
             **kwargs,
@@ -2248,7 +2253,10 @@ class MLA(nn.Module):
         )
 
         fused_q_fp8 = None
+        quant_scale_qkv = None
         if self._use_fused_q_fp8_context(attn_metadata, rope_applied_in_python):
+            mqa: TrtllmAttention = self.mqa
+            quant_scale_qkv = mqa.kv_scale_orig_quant
             # FP8 Q written once: nope columns by the bmm epilogue, rope columns
             # by the RoPE kernel (kOutputFp8Q). The attention op still takes a
             # bf16 Q for num_tokens / dtype; nothing reads it, so pass a view.
@@ -2333,7 +2341,7 @@ class MLA(nn.Module):
             # fused FP8-Q path only (both None otherwise): the C++ op skips
             # invokeMLAContextFp8Quantize when both are set.
             quant_q_buffer=fused_q_fp8,
-            quant_scale_qkv=self.mqa.kv_scale_orig_quant if fused_q_fp8 is not None else None,
+            quant_scale_qkv=quant_scale_qkv,
             **kwargs,
         )
         fused_q = None

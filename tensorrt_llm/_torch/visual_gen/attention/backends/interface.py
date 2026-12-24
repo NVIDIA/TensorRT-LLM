@@ -20,9 +20,12 @@ Defines shared types, enums, and the abstract base class for attention backends.
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
+
+if TYPE_CHECKING:
+    from ...cache import PagedKVTables
 
 
 @torch.compiler.disable
@@ -84,6 +87,9 @@ class AttentionBackend(ABC):
     via ``**kwargs``.
     """
 
+    num_heads: int
+    head_dim: int
+
     def __call__(self, *args, **kwargs) -> torch.Tensor:
         return self.forward(*args, **kwargs)
 
@@ -106,16 +112,22 @@ class AttentionBackend(ABC):
         * ``key_padding_mask``: a bool tensor ``[B, S_kv]``, True where a key row holds a
           token; the other keys get no attention weight. Honoured by backends whose
           ``support_key_padding_mask()`` is true; one whose ``requires_trailing_padding()``
-          is true reads it as one valid prefix per sample.
+          is true reads it as one valid prefix per sample. Explicit DeCo cross-attention
+          layers preserve arbitrary key masks on VANILLA. They keep all queries valid.
         * ``valid_seq_len``: a host integer, the number of leading rows that hold tokens.
           Backends whose ``support_valid_seq_len()`` is true attend the keys of that prefix
           only and return zeros in the rows after it; TRTLLM does so on calls that also
           pass ``discard_padded_queries=True``.
-        * ``token_tags``: an integer tensor ``[S]``, one layout for the batch, with the
-          modality of every row of a packed multimodal sequence: 0 video or image,
-          positive text or audio, negative a row that holds a token in no sample. A row
-          that ``key_padding_mask`` or ``valid_seq_len`` excludes is padding whatever its
-          tag. Advisory: a backend that samples tokens by modality reads it.
+        * ``token_tags``: a ``Modality`` for a single-modality sequence (sampled uniformly,
+          whatever its value) or a 1-D integer tensor ``[S]`` (for example from
+          ``modality_tags``; 0 visual, positive non-visual rows pooled together, negative
+          padding). It tags the Q rows, and the K/V rows in self-attention. Under Ulysses,
+          the tags describe the rows after the all-to-all. Under Ring and Attention2D, 1-D
+          tensor tags describe the local shard or the full CP sequence. DeCo-Attention
+          requires it.
+        * ``kv_token_tags``: a ``Modality`` or 1-D integer tensor ``[S_kv]`` tagging the K/V
+          rows in cross-attention. With it, ``key_padding_mask`` marks only keys, even at
+          equal Q and K lengths. DeCo-Attention cross-attention requires it.
         * ``kv``: a ``ForwardPlan`` from a ``RolloutKVCacheInterface``; only backends
           whose ``support_kv_cache()`` is true accept it. ``k``/``v`` are then this
           call's new tokens, staged into the cache and attended together with what the
@@ -134,6 +146,12 @@ class AttentionBackend(ABC):
     @property
     @abstractmethod
     def preferred_layout(self) -> AttentionTensorLayout: ...
+
+    def forward_head_group(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        """Run dense attention on a subset of local heads in this backend's preferred layout."""
+        return self.forward(q=q, k=k, v=v, **kwargs)
 
     def forward_with_lse(
         self,
@@ -223,8 +241,26 @@ class AttentionBackend(ABC):
     def support_kv_cache_page_size(
         self, tokens_per_page: int, dtype: Optional[torch.dtype] = None
     ) -> bool:
-        """Whether ``forward`` can attend over a ``BlockCausalKVCacheManager`` with
+        """Whether ``forward`` can attend over a ``PagedRolloutKVCache`` with
         ``tokens_per_page``-token pages holding ``dtype`` K/V (default: the backend's
         dtype) on the current GPU. A caller sizing a cache asks this before building it;
         ``forward`` refuses an unsupported cache either way."""
         return self.support_kv_cache()
+
+    def forward_paged_kv(
+        self, q: torch.Tensor, kv_pool: torch.Tensor, tables: "PagedKVTables"
+    ) -> torch.Tensor:
+        """Full attention of fixed-length query sequences over paged K/V, for backends whose
+        ``support_kv_cache()`` is true.
+
+        Args:
+            q: ``[B, S, H, D]``, sequence ``b`` of ``S`` queries.
+            kv_pool: one layer's pool ``[num_pages, 2, H_kv, page_size, D]``; plane 0 is K,
+                plane 1 is V.
+            tables: sequence ``b`` attends to the first ``tables.seq_lens_kv[b]`` tokens of
+                the pages ``tables.page_table[b]`` lists, in order.
+
+        Returns:
+            ``[B, S, H, D]``.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not attend to paged K/V.")

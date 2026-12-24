@@ -37,13 +37,18 @@ import of any module.
 
 import contextlib
 import functools
+import logging
 import os
 import platform
+import re
+import shlex
+import shutil
+import subprocess  # nosec B404
 import sys
 import threading
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from pathlib import Path
 
 # Disable UCC to WAR allgather issue before NGC PyTorch 25.12 upgrade.
@@ -59,6 +64,7 @@ _PR_GET_THP_DISABLE = 42
 # asks for it. PR_GET_THP_DISABLE then reads 1 | this.
 _PR_THP_DISABLE_EXCEPT_ADVISED = 1 << 1
 _UNIFIED_CACHE_ROOT_ENV = "TRTLLM_CACHE_DIR"
+_LOCAL_CACHE_ROOT_ENV = "TRTLLM_LOCAL_CACHE_DIR"
 _TRTLLM_DG_CACHE_ENV = "TRTLLM_DG_CACHE_DIR"
 _TRTLLM_DG_DUMP_CUBIN_ENV = "TRTLLM_DG_JIT_DUMP_CUBIN"
 _UNIFIED_CACHE_ENV_VARS = (
@@ -70,6 +76,7 @@ _UNIFIED_CACHE_ENV_VARS = (
     "CUTE_DSL_CACHE_DIR",
     "DG_JIT_CACHE_DIR",
     _TRTLLM_DG_CACHE_ENV,
+    "TRTLLM_GEN_JIT_CACHE_DIR",
     "CUDA_CACHE_PATH",
 )
 
@@ -86,12 +93,18 @@ def _unified_cache_defaults(cache_root: str) -> dict[str, str]:
         "CUTE_DSL_CACHE_DIR": os.path.join(cache_root, "cute_dsl"),
         "DG_JIT_CACHE_DIR": os.path.join(cache_root, "deep_gemm"),
         _TRTLLM_DG_CACHE_ENV: os.path.join(cache_root, "trtllm_deep_gemm"),
+        "TRTLLM_GEN_JIT_CACHE_DIR": os.path.join(cache_root, "trtllm_gen"),
         "CUDA_CACHE_PATH": os.path.join(cache_root, "cuda"),
     }
 
 
 def _setup_unified_cache() -> None:
     """Configure compiled-artifact cache defaults before framework imports."""
+    if os.environ.get(_LOCAL_CACHE_ROOT_ENV):
+        from ._local_cache import setup as setup_local_cache
+
+        setup_local_cache()
+
     cache_root = os.environ.get(_UNIFIED_CACHE_ROOT_ENV)
     if cache_root:
         for name, path in _unified_cache_defaults(cache_root).items():
@@ -99,6 +112,81 @@ def _setup_unified_cache() -> None:
 
     if os.environ.get(_TRTLLM_DG_CACHE_ENV):
         os.environ.setdefault(_TRTLLM_DG_DUMP_CUBIN_ENV, "1")
+
+
+def _clear_inherited_flashinfer_ccache(env: MutableMapping[str, str]) -> None:
+    """Let child processes reapply the opt-in without discarding user overrides."""
+    launcher = env.pop("TRTLLM_FLASHINFER_CCACHE_MANAGED_LAUNCHER", None)
+    if launcher and env.get("FLASHINFER_NVCC_LAUNCHER") == launcher:
+        del env["FLASHINFER_NVCC_LAUNCHER"]
+
+    env.pop("TRTLLM_FLASHINFER_CCACHE_COMMAND", None)
+
+
+def _supports_ccache_options(executable: str) -> bool:
+    """Check for ccache 4.8 command-line options with a fixed argument and no shell."""
+    try:
+        version = subprocess.check_output(
+            [executable, "--version"], stderr=subprocess.STDOUT, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.search(rb"^ccache version (\d+)\.(\d+)\b", version, re.MULTILINE)
+    return match is not None and (int(match[1]), int(match[2])) >= (4, 8)
+
+
+def _setup_flashinfer_ccache() -> None:
+    """Let FlashInfer reuse NVCC objects across private workspace slots."""
+    _clear_inherited_flashinfer_ccache(os.environ)
+    if (
+        os.environ.get("TRTLLM_FLASHINFER_CCACHE") != "1"
+        or "FLASHINFER_NVCC_LAUNCHER" in os.environ
+        or "CCACHE_DISABLE" in os.environ
+    ):
+        return
+
+    log = logging.getLogger(__name__)
+    executable = shutil.which("ccache")
+    if not executable or not os.path.isabs(executable) or not _supports_ccache_options(executable):
+        log.warning("FlashInfer ccache requires ccache 4.8 or later on an absolute PATH entry.")
+        return
+
+    root = os.path.expanduser(os.environ.get(_UNIFIED_CACHE_ROOT_ENV) or "~/.cache/tensorrt_llm")
+    workspace = os.environ.get("FLASHINFER_WORKSPACE_BASE") or os.path.expanduser("~")
+    if root.startswith("~") or workspace.startswith("~"):
+        log.warning("Cannot resolve the home directory for FlashInfer ccache.")
+        return
+    try:
+        cache_dir = Path(os.path.realpath(root)) / "flashinfer_ccache"
+        base_dir = os.path.realpath(os.path.join(workspace, ".cache", "flashinfer"))
+    except OSError:
+        # A removed working directory can also break application log handlers.
+        return
+
+    # Ninja runs the launcher from the module's build directory.
+    if not sys.executable or not os.path.isabs(sys.executable) or not os.path.isabs(__file__):
+        log.warning("FlashInfer ccache requires absolute Python and launcher paths.")
+        return
+    script = Path(__file__).with_name("_flashinfer_ccache.py")
+    launcher = shlex.join([sys.executable, "-I", "-S", str(script)])
+    if any(c in launcher or c in str(cache_dir) or c in base_dir for c in "$\r\n"):
+        log.warning("Unsupported path for FlashInfer ccache.")
+        return
+    try:
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as error:
+        log.warning("Cannot create FlashInfer ccache directory %s: %s", cache_dir, error)
+        return
+    if not os.access(cache_dir, os.W_OK | os.X_OK):
+        log.warning("Cannot write to FlashInfer ccache directory %s", cache_dir)
+        return
+
+    # A shared Ninja file must not contain another worker's ccache path or directories.
+    os.environ["TRTLLM_FLASHINFER_CCACHE_COMMAND"] = shlex.join(
+        [executable, f"base_dir={base_dir}", f"cache_dir={cache_dir}"]
+    )
+    os.environ["FLASHINFER_NVCC_LAUNCHER"] = launcher
+    os.environ["TRTLLM_FLASHINFER_CCACHE_MANAGED_LAUNCHER"] = launcher
 
 
 def _setup_jit_share() -> None:
@@ -230,8 +318,7 @@ def _keep_inductor_compile_pool_alive() -> None:
 
 
 def _add_trt_llm_dll_directory():
-    on_windows = platform.system() == "Windows"
-    if on_windows:
+    if sys.platform == "win32":
         import sysconfig
 
         os.add_dll_directory(Path(sysconfig.get_paths()["purelib"]) / "tensorrt_llm" / "libs")
@@ -296,10 +383,13 @@ def _setup_vendored_triton_kernels():
 
 def _prepare_environment() -> None:
     """Phase 1: environment and library preparation, before the Torch import."""
+    # The legacy NCCL process group honors the CUDA device selected by each worker.
+    os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
     _set_numexpr_thread_default()
     _keep_inductor_compile_pool_alive()
     _setup_jit_share()
     _setup_unified_cache()
+    _setup_flashinfer_ccache()
     _add_trt_llm_dll_directory()
     _preload_python_lib()
     _setup_vendored_triton_kernels()

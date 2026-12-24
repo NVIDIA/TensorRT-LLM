@@ -10,6 +10,7 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor._util import compute_max_num_sequences
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
@@ -105,8 +106,8 @@ def test_pool_headroom(settings, extra):
     other = object.__new__(MambaHybridCacheManagerV2)
     other.max_batch_size, other.mapping = 128, mapping
     other.gen_preemption_headroom = 0
-    assert other._max_resident_sequences() == 128
-    assert mamba._max_resident_sequences() == 128 + extra
+    assert other.recurrent_sequence_capacity == 128
+    assert mamba.recurrent_sequence_capacity == 128 + extra
 
 
 @pytest.mark.parametrize("sleep", [False, True], ids=["awake", "sleep-enabled"])
@@ -343,17 +344,19 @@ def test_decisions_are_rank_identical(settings):
 
 
 @pytest.mark.parametrize(
-    "failure", [None, "off", "scheduler", "admission", "slots", "draft", "recurrent"]
+    "failure", [None, "off", "scheduler", "admission", "slots", "draft", "recurrent", "draft_state"]
 )
 def test_startup(failure):
     slots = Mock()
     slots.get_max_resource_count.return_value = 176
+    target = object.__new__(KVCacheManagerV2)
+    target.max_admissible_sequences = 352
     ex = SimpleNamespace(
         scheduler=Mock(spec=["set_gen_paused_ids"]),
         _gen_admission=AUTO,
         enable_attention_dp=False,
         dist=SimpleNamespace(has_pp=False, rank=0),
-        kv_cache_manager=Mock(spec=[], max_admissible_sequences=352),
+        kv_cache_manager=target,
         draft_kv_cache_manager=None,
         max_num_active_requests=128,
         resource_manager=SimpleNamespace(
@@ -367,13 +370,26 @@ def test_startup(failure):
     elif failure == "slots":
         slots.get_max_resource_count.return_value = 175
     elif failure == "draft":
-        ex.draft_kv_cache_manager = Mock(spec=[], max_admissible_sequences=175)
-    elif failure == "recurrent":
-        ex.kv_cache_manager._max_resident_sequences = lambda: 175
+        ex.draft_kv_cache_manager = object.__new__(KVCacheManagerV2)
+        ex.draft_kv_cache_manager.max_admissible_sequences = 175
+    elif failure in ("recurrent", "draft_state"):
+        hybrid = object.__new__(MambaHybridCacheManagerV2)
+        hybrid.max_admissible_sequences = 352
+        hybrid.mapping = Mock(pp_size=2)
+        hybrid.max_batch_size = 64
+        hybrid.gen_preemption_headroom = 47 if failure == "recurrent" else 48
+        ex.kv_cache_manager = hybrid
+        if failure == "draft_state":
+            ex.draft_kv_cache_manager = SimpleNamespace(
+                max_admissible_sequences=176, recurrent_sequence_capacity=0
+            )
     with patch.object(gen_preemption, "logger") as log:
         result = create_gen_preemption(ex, GenPreemptionConfig() if failure == "off" else ON)
     assert (result is not None) == (failure is None)
     assert log.warning.called == (failure not in (None, "off"))
+    if failure in ("recurrent", "draft_state"):
+        capacity = 175 if failure == "recurrent" else 0
+        assert f"recurrent state pool holds {capacity} requests" in log.warning.call_args.args[0]
 
 
 def drafter(kind, num_slots=4):
@@ -403,7 +419,7 @@ def drafter(kind, num_slots=4):
         meta = object.__new__(dflash.DFlashSpecMetadata)
         meta._batch_indices_buffer = DeviceCopyBuffer(torch.zeros(num_slots, dtype=torch.int))
         meta.batch_indices_cuda = meta._batch_indices_buffer.tensor
-        meta._dflash_worker = worker
+        setattr(meta, "_dflash_worker", worker)
         meta.host_position_ids = torch.zeros(num_slots, dtype=torch.long)
         meta.seq_lens = [1] * num_slots
     else:
@@ -423,7 +439,7 @@ def drafter(kind, num_slots=4):
 
     def prepare(ids, paused=()):
         meta.request_ids, meta.num_generations = list(ids), len(ids)
-        meta.paused_in_place_ids = frozenset(paused)
+        setattr(meta, "paused_in_place_ids", frozenset(paused))
         with patch(f"tensorrt_llm._torch.speculative.{kind}.prefer_pinned", return_value=False):
             meta.prepare()
 
@@ -446,6 +462,7 @@ def executor_for_preemption(p, reqs, scheduler):
         kv_cache_transceiver=None,
         _cancelled_disagg_model_request_ids=lambda: set(),
         ctx_decoder_batcher=None,
+        adp_prefill_sync=None,
         is_encoder_decoder=False,
         enable_attention_dp=False,
         enable_batch_waiting=False,

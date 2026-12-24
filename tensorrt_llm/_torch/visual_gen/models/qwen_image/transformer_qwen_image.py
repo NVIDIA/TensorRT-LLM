@@ -39,7 +39,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.parallel import (
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from .request_batch import QwenImageBatchLayout
@@ -233,13 +233,33 @@ class AdaLayerNormContinuous(nn.Module):
             self.norm = RMSNorm(hidden_size=embedding_dim, eps=eps, has_weights=elementwise_affine)
         else:
             raise ValueError(f"unknown norm_type {norm_type}")
+        self._batch_invariant_compile = False
 
-    @maybe_compile()
-    def forward(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
+    def set_batch_invariant_compile(self, enabled: bool) -> None:
+        self._batch_invariant_compile = enabled
+
+    def _forward_impl(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
         emb = self.linear(self.silu(conditioning_embedding).to(x.dtype))
         scale, shift = torch.chunk(emb, 2, dim=1)
         x = self.norm(x) * (1 + scale)[:, None, :] + shift[:, None, :]
         return x
+
+    @maybe_compile()
+    def _forward_default(
+        self, x: torch.Tensor, conditioning_embedding: torch.Tensor
+    ) -> torch.Tensor:
+        return self._forward_impl(x, conditioning_embedding)
+
+    @maybe_compile(options={"batch_invariant": True})
+    def _forward_batch_invariant(
+        self, x: torch.Tensor, conditioning_embedding: torch.Tensor
+    ) -> torch.Tensor:
+        return self._forward_impl(x, conditioning_embedding)
+
+    def forward(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
+        if self._batch_invariant_compile:
+            return self._forward_batch_invariant(x, conditioning_embedding)
+        return self._forward_default(x, conditioning_embedding)
 
 
 # ===========================================================================
@@ -714,7 +734,14 @@ class QwenJointAttention(Attention):
             attn_kwargs = {}
             if attention_mask is not None:
                 attn_kwargs["key_padding_mask"] = attention_mask
-            out = self._attn_impl(joint_q, joint_k, joint_v, timestep=timestep, **attn_kwargs)
+            token_tags = modality_tags(
+                (Modality.TEXT, seq_txt),
+                (Modality.VISUAL, joint_q.shape[1] - seq_txt),
+                device=joint_q.device,
+            )
+            out = self._attn_impl(
+                joint_q, joint_k, joint_v, timestep=timestep, token_tags=token_tags, **attn_kwargs
+            )
         elif self._uses_sequence_parallel_attention:
             raise NotImplementedError(
                 "Padded Qwen-Image prompts require a key-padding-mask-capable "
@@ -1291,6 +1318,9 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
         # Bound their retained graphs without evicting live CFG output tensors.
         runner.register_extra_key_fn("request_batch", request_batch_key, max_graphs=16)
 
+    def set_batch_invariant_compile(self, enabled: bool) -> None:
+        self.norm_out.set_batch_invariant_compile(enabled)
+
     def post_load_weights(self) -> None:
         for name, module in self.named_modules():
             if isinstance(module, Linear):
@@ -1345,7 +1375,11 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
 
         # Project text tokens.
         encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+        encoder_hidden_states = (
+            self.txt_in(encoder_hidden_states)
+            if request_batch is None
+            else request_batch.apply_to_text(self.txt_in, encoder_hidden_states)
+        )
 
         text_seq_len = encoder_hidden_states.shape[1]
 

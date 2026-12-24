@@ -3,7 +3,8 @@
 
 import copy
 import dataclasses
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence,
+                    Tuple)
 
 import numpy as np
 import torch
@@ -59,6 +60,15 @@ from tensorrt_llm.inputs.multimodal import (
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from mistral_common.tokens.tokenizers.instruct import InstructTokenizerBase
+    from transformers.models.pixtral.image_processing_pixtral import \
+        PixtralImageProcessor
+    from transformers.models.pixtral.processing_pixtral import PixtralProcessor
+
+    class _PixtralProcessor(PixtralProcessor):
+        image_processor: PixtralImageProcessor
 
 
 class MistralAttention(Attention):
@@ -252,6 +262,8 @@ class MistralModel(DecoderModel):
 @register_auto_model("MistralForCausalLM")
 class MistralForCausalLM(DecoderModelForCausalLM[MistralModel, MistralConfig]):
 
+    supports_prompt_embeds = True
+
     def __init__(
         self,
         model_config: ModelConfig[MistralConfig],
@@ -285,7 +297,8 @@ class MistralCommonImageProcessor:
 
     @property
     def image_processor(self) -> ImageEncoder:
-        image_encoder = self.tokenizer.instruct.mm_encoder
+        instruct: InstructTokenizerBase = self.tokenizer.instruct
+        image_encoder = instruct.mm_encoder
         assert isinstance(image_encoder, ImageEncoder)
         return image_encoder
 
@@ -449,6 +462,11 @@ class MistralPixtralEncoderContract:
     no vision encoder at all, so each entry point reports no encoder workload
     when the config carries no `vision_config`.
     """
+
+    if TYPE_CHECKING:
+        config: PretrainedConfig
+        processor: _PixtralProcessor | MistralCommonImageProcessor
+        dtype: torch.dtype
 
     def _has_vision_encoder(self) -> bool:
         """Whether this checkpoint carries a Pixtral vision encoder.
@@ -710,7 +728,7 @@ class MistralHFInputProcessor(MistralPixtralEncoderContract,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_PixtralProcessor":
         return self._processor
 
     @property
@@ -829,7 +847,7 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> MistralTokenizer:
         return self._tokenizer
 
     @property
@@ -837,7 +855,7 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> MistralCommonImageProcessor:
         return self._processor
 
     @property
@@ -894,7 +912,8 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         """No caller-side check: this processor checks the images against the prompt.
 
         Text places the images at its ``[IMG]`` markers, or after itself without
-        markers; token ids carry a whole image grid per image.
+        markers; token ids carry a whole image grid per image, or one ``[IMG]``
+        per image that expands to its grid.
         """
         return False
 
@@ -916,6 +935,23 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         if len(expected) != len(images):
             raise ValueError(
                 "Native tokenizer image grid count does not match images")
+        delimiters = (self.processor.image_break_id,
+                      self.processor.image_end_id)
+        if not any(token in delimiters for token in token_ids):
+            # Every grid ends with [IMG_END], so ids without delimiters hold one
+            # [IMG] per image, as a renderer that leaves the grids to the server
+            # writes them: each expands to its image's grid.
+            if token_ids.count(self.processor.image_token_id) != len(images):
+                raise ValueError(
+                    "Image placeholder count does not match images")
+            grids = iter(expected)
+            expanded = []
+            for token in token_ids:
+                if token == self.processor.image_token_id:
+                    expanded.extend(next(grids))
+                else:
+                    expanded.append(token)
+            return expanded, self._image_payload(processed)
         actual = [token_ids[a:b] for a, b in self._image_blocks(token_ids)]
         if actual != expected:
             raise ValueError(
@@ -948,6 +984,14 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
 # place (OPENAI content), not from text with placeholders.
 MULTIMODAL_PLACEHOLDER_REGISTRY.set_placeholder_metadata(
     "mistral_common",
+    MultimodalPlaceholderMetadata(
+        placeholder_map={"image": "[IMG]"},
+        placeholder_placement=MultimodalPlaceholderPlacement.BEFORE_TEXT,
+        content_format=ContentFormat.OPENAI,
+    ),
+    registrant_module=__name__)
+MULTIMODAL_PLACEHOLDER_REGISTRY.set_placeholder_metadata(
+    "mistral_large_4",
     MultimodalPlaceholderMetadata(
         placeholder_map={"image": "[IMG]"},
         placeholder_placement=MultimodalPlaceholderPlacement.BEFORE_TEXT,

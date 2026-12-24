@@ -54,6 +54,26 @@ cost.
   - Multi-GPU tests → a matching multi-GPU list (e.g., `l0_dgx_b200.yml`,
     `l0_gb300_multi_gpus.yml`).
 
+## Minimize runtime and hardware use
+
+Every CI run pays a test's runtime and GPUs again. Keep new tests as cheap as
+the regression allows:
+
+- **Workload**: the smallest model, layer count, inputs, and parameter matrix
+  that reach the code path; dummy weights (`load_format="dummy"`) when real
+  weights are not under test.
+- **Devices**: use `cpu_only` when no GPU is required. Request multi-GPU or
+  multi-node hardware only when the test exercises distributed behavior. For
+  hardware-agnostic single-GPU tests, prefer `l0_a100.yml` > `l0_h100.yml` >
+  `l0_b200.yml` / `l0_b300.yml` (see [GPU selection guidance](README.md#how-to-choose-whether-a-gpu-is-needed-and-which-gpu-type)).
+  Do not place hardware-agnostic tests on limited Blossom pools (`L40S`,
+  `GH200`, `RTX Pro 6000D`, `RTX 5080`, `RTX 5090`, `DGX H200`). Run on one
+  GPU type unless the code path differs by hardware.
+- **Memory and setup**: cap the KV cache (90% of free GPU memory by default) so
+  tests can share a GPU; share model loads and servers across cases.
+- **Report**: measured runtime, GPU type, and GPU count in the PR description.
+  Put expensive tests in post-merge CI unless they must block merges.
+
 ## Build test helpers before the test stage
 
 Build new CI test helpers and native executables in the build stage and consume

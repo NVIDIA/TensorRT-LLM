@@ -14,13 +14,15 @@
 
 import copy
 import os
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple,
+                    Union)
 
 import torch
 from PIL.Image import Image
 from torch import nn
 from transformers import (AutoProcessor, AutoTokenizer, Llama4Config,
-                          Llama4VisionModel, LlamaConfig, PretrainedConfig)
+                          Llama4VisionModel, LlamaConfig, PretrainedConfig,
+                          PreTrainedTokenizerBase)
 from transformers.models.llama4.modeling_llama4 import Llama4MultiModalProjector
 from transformers.utils import (SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME,
                                 WEIGHTS_INDEX_NAME, WEIGHTS_NAME)
@@ -66,10 +68,12 @@ from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              EagerFusionConfig, moe_experts_quant_config,
                              register_auto_model)
 
-DISAGG = os.getenv('TLLM_MULTIMODAL_DISAGGREGATED', '0') == '1'
+if TYPE_CHECKING:
+    from transformers.models.llama4.processing_llama4 import Llama4Processor
 
 try:
     # Available in transformers<5
+    # pyrefly: ignore [missing-module-attribute]
     from transformers.modeling_utils import load_sharded_checkpoint
 except ImportError:
     # Removed in transformers>=5; provide a minimal shim
@@ -1058,6 +1062,7 @@ class LlamaModel(DecoderModel):
 
         vocab_size = config.vocab_size
         # TODO smor- we load manually only if there is a single lora dir, need to come up with a better solution
+        weight = None
         self.has_custom_embed_tokens = False
         if hasattr(
                 model_config,
@@ -1089,7 +1094,7 @@ class LlamaModel(DecoderModel):
                 use_custom_cublas_mm=self.use_custom_cublas_mm,
             )
 
-        if self.has_custom_embed_tokens:
+        if weight is not None:
             with torch.no_grad():
                 if model_config.mapping.has_tp():
                     weight = split_matrix_tp(
@@ -1153,6 +1158,7 @@ class LlamaModel(DecoderModel):
 
 @register_auto_model("LlamaForCausalLM")
 class LlamaForCausalLM(SpecDecOneEngineForCausalLM[LlamaModel, LlamaConfig]):
+    supports_prompt_embeds = True
 
     @classmethod
     def get_preferred_kv_cache_manager_version(
@@ -1295,7 +1301,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: PretrainedConfig,
-                 tokenizer: AutoTokenizer,
+                 tokenizer: PreTrainedTokenizerBase | None,
                  trust_remote_code: bool = True,
                  **kwargs):
         super().__init__(model_path=model_path,
@@ -1325,7 +1331,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     def get_mm_token_ids(self) -> Optional[torch.Tensor]:
@@ -1342,7 +1348,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "Llama4Processor":
         return self._processor
 
     @property
@@ -1540,6 +1546,9 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
     ))
 class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
                                                                  Llama4Config]):
+    supports_prompt_embeds = True
+    # Fuses attached embeddings when it skips its vision encoder.
+    support_mm_disagg = True
 
     # The vision encoder uses the Hugging Face implementation.
     supported_encoder_attention_backends = {"vision": frozenset()}
@@ -1575,7 +1584,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         super().__init__(Llama4Model(model_config), model_config)
         self.preload_weight_modules = self.model.preload_weight_modules
 
-        if not DISAGG:
+        if not model_config.disable_mm_encoder:
             self.mm_encoder = Llama4VisionEncoder(full_model_config)
 
         # Surface the in-vocab image placeholder to the model engine's
@@ -1606,7 +1615,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         multimodal_params = kwargs.get("multimodal_params", [])
         mm_embeds = []
         if len(multimodal_params) > 0:
-            if not DISAGG:
+            if not self.model_config.disable_mm_encoder:
                 mm_embeds = self.mm_encoder.forward(multimodal_params)
             else:
                 mm_embeds = [
@@ -1614,14 +1623,29 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
                     for multimodal_param in multimodal_params
                 ]
 
-        input_ids, inputs_embeds = fuse_input_embeds(
-            self.model.embed_tokens,
-            input_ids,
-            mm_embeds,
-            mm_token_ids=self.mm_token_ids,
-            mm_token_indices=kwargs.get("mm_token_indices"),
-            text_token_indices=kwargs.get("text_token_indices"),
-        )
+        if inputs_embeds is None:
+            input_ids, inputs_embeds = fuse_input_embeds(
+                self.model.embed_tokens,
+                input_ids,
+                mm_embeds,
+                mm_token_ids=self.mm_token_ids,
+                mm_token_indices=kwargs.get("mm_token_indices"),
+                text_token_indices=kwargs.get("text_token_indices"),
+            )
+        elif mm_embeds:
+            # Supplied embeddings (prompt_embeds) already cover text rows.
+            mm_token_indices = kwargs.get("mm_token_indices")
+            if mm_token_indices is None:
+                raise ValueError(
+                    "Image features with inputs_embeds need mm_token_indices.")
+            mm_embed = torch.cat(mm_embeds)
+            if mm_token_indices.shape[0] != mm_embed.shape[0]:
+                raise ValueError(
+                    f"Multimodal token count mismatch: found {len(mm_token_indices)} image "
+                    f"tokens in input_ids but received {mm_embed.shape[0]} image embeddings."
+                )
+            inputs_embeds = inputs_embeds.index_copy(
+                0, mm_token_indices, mm_embed.to(inputs_embeds.dtype))
         return super().forward(attn_metadata,
                                input_ids,
                                position_ids,
@@ -1641,7 +1665,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         return super().infer_max_seq_len()
 
     def load_weights(self, weights: Dict, weight_mapper: BaseWeightMapper):
-        if not DISAGG:
+        if not self.model_config.disable_mm_encoder:
             self.mm_encoder.load_weights(weights)
 
         # Temporarily detach mm_encoder so the TRT-LLM loader doesn't try to load it

@@ -42,7 +42,9 @@ class ThrowawayTopK:
         if self.qkv_dtype=='mxfp4' and k.dtype not in (torch.int8,torch.uint8):raise ValueError('MXFP4 K must contain packed bytes')
         width=64 if self.qkv_dtype=='mxfp4' else 128
         if q.ndim!=3 or q.shape[1] not in (4,32,64) or q.shape[2]!=width or k.ndim!=2 or k.shape[1]!=width:raise ValueError('requires H4/H32/H64 prefill, D128 inputs')
-        if q.shape[0]==0 or not 0<k.shape[0]<=1048576:raise ValueError('requires 1..1M K entries and nonempty Q')
+        from .prefill.api import MAX_KEYS
+
+        if q.shape[0]==0 or not 0<k.shape[0]<=MAX_KEYS:raise ValueError(f'requires 1..{MAX_KEYS} K entries and nonempty Q')
         if weights.shape!=q.shape[:2] or weights.dtype not in (torch.float32,torch.bfloat16):raise ValueError('FP32 or BF16 weights [M,H] required')
         for bounds in (starts,ends):
             if bounds.shape!=(q.shape[0],) or bounds.dtype!=torch.int32:raise ValueError('INT32 [M] bounds required')
@@ -56,7 +58,7 @@ class ThrowawayTopK:
             model_config = resolve_model_config(q.shape[1], 128, top_k, compression_ratio, model_config)
         # Preparation and replay validate model-specific numerical contracts.
         if model_config is not None:
-            if model_config not in ('DS-V3.2', 'Qwen3.8-Flash-Next', 'GLM-5.3-Flash', 'DS-V4-Flash', 'DS-V4-Pro', 'GLM-5.3'):
+            if model_config not in ('DS-V3.2', 'Qwen3.8-Flash-Next', 'GLM-5.3-Flash', 'DS-V4-Flash', 'DS-V4-Pro', 'GLM-5.3', 'CSA2'):
                 raise ValueError('unknown indexer model_config')
             if model_config == 'DS-V3.2' and q.shape[1] != 64:
                 raise ValueError('DS-V3.2 requires H64')
@@ -74,6 +76,8 @@ class ThrowawayTopK:
                 _filter_config = policy
             if model_config == 'GLM-5.3-Flash' and (phase!='prefill' or q.shape[1]!=32 or top_k!=512):
                 raise ValueError('GLM-5.3-Flash requires prefill H32/K512')
+            if model_config == 'CSA2':
+                _filter_config = dict(_filter_config or {}, csa2_reduction=True)
             if model_config == 'Qwen3.8-Flash-Next':
                 if phase != 'prefill' or q.shape[1] != 4 or top_k != 512:
                     raise ValueError('Qwen3.8-Flash-Next requires prefill H4/K512')
@@ -90,8 +94,15 @@ class ThrowawayTopK:
         backend=PrefillTopK(q,k,weights,starts,ends,k_scale=k_scale,q_scale=q_scale,
             top_k=top_k,logits_dtype=logits_dtype,phase=phase,capacity=capacity,_filter_config=_filter_config, pdl=self.pdl, math_mode=math_mode, out=out,_score_ends=_score_ends,_validate_numerics=_validate_numerics,compression_ratio=compression_ratio)
         self.__dict__.update(backend.__dict__)
+        self.output: torch.Tensor = backend.output
         self._backend=backend
 
     def run(self):
         for _,launch in self.stages:launch.run()
         return self.output
+
+    def run_dynamic(self, m_act: int, n_act: int, *, out: torch.Tensor | None = None):
+        """Execute prepared prefill stages with active (m_act, n_act) grid extents."""
+        from .prefill.api import _run_dynamic_stages
+
+        return _run_dynamic_stages(self, m_act, n_act, out=out)

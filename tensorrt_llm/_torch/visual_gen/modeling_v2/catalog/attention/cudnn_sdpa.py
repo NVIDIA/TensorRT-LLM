@@ -3,14 +3,15 @@
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 
 from ._cudnn_sdpa import CudnnSdpaRunner
+from ._key_padding import AttentionOpWrapper
 
 __all__ = ["CudnnSdpaRunner", "cudnn_sdpa"]
 
 
-class CudnnSdpa(OpWrapper):
+class CudnnSdpa(AttentionOpWrapper):
     """Noncausal self-attention with optional per-tensor FP8 or block-scaled MXFP8 operands."""
 
     ARCHS = frozenset({Arch.SM_100})

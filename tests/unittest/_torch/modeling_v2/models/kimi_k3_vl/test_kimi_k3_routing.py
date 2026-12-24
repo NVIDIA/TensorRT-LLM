@@ -320,11 +320,11 @@ def _k3_with(mapping_kwargs=_TP16_MOETP4EP4, quant_algo=QuantAlgo.W4A16_MXFP4, *
         (_k3_with(allreduce_strategy=AllReduceStrategy.NCCL), {}, "allreduce_strategy NCCL"),
         # an attention backend other than TRTLLM
         (_k3_with(attn_backend="FLASHINFER"), {}, "attn_backend FLASHINFER"),
-        # the KV cache block size and reuse the deployment did not set
+        # the KV cache block size the deployment did not set
         (_k3_with(), dict(tokens_per_block=32), "tokens_per_block 32"),
-        (_k3_with(), dict(enable_block_reuse=True), "enable_block_reuse true"),
         (_k3_with(), dict(use_kv_cache_manager_v2=False), "use_kv_cache_manager_v2 False"),
         (_k3_with(), dict(mamba_ssm_cache_dtype="bfloat16"), "mamba_ssm_cache_dtype bfloat16"),
+        (_k3_with(), dict(mamba_state_config={"kda_2fp4_replay": True}), "kda_2fp4_replay true"),
         # a routed-expert backend the targets' MoE runtime does not run
         (_k3_with(moe_backend="DEEPGEMM"), {}, "moe_config.backend DEEPGEMM"),
         (_k3_with(moe_backend="CUTLASS"), {}, "moe_config.backend CUTLASS"),
@@ -342,9 +342,9 @@ def _k3_with(mapping_kwargs=_TP16_MOETP4EP4, quant_algo=QuantAlgo.W4A16_MXFP4, *
         "nccl-allreduce",
         "flashinfer-attention",
         "tokens-per-block-32",
-        "block-reuse",
         "kv-manager-v1",
         "bf16-state",
+        "kda-2fp4",
         "deepgemm-moe",
         "cutlass-moe",
         "eplb",
@@ -767,37 +767,27 @@ def test_kimi_k3_dspark_mla_drafters_the_target_does_not_build_do_not_match(
 
 
 @pytest.mark.parametrize(
-    "drafter, probe, backend, missed",
+    "backend, missed",
     [
         (
-            _K3_GQA_DRAFTER,
-            None,
             "CUTEDSL",
             r"K3DSparkDrafter attention backend must be one of \['AUTO', 'TRTLLM', 'VANILLA'\], got 'CUTEDSL'",
         ),
         (
-            _K3_GQA_DRAFTER,
-            "trtllm_gen_unavailability_reason",
             "TRTLLM",
             "attention_backend='TRTLLM' was requested but it is unavailable for K3DSparkDrafter: no probe",
         ),
-        (
-            _K3_MLA_DRAFTER,
-            "mla_paged_decode_unavailability_reason",
-            "TRTLLM",
-            "attention_backend='TRTLLM' was requested but it is unavailable for K3MLADSparkDrafter: no probe",
-        ),
     ],
-    ids=["gqa cutedsl", "gqa trtllm unavailable", "mla trtllm unavailable"],
+    ids=["gqa cutedsl", "gqa trtllm unavailable"],
 )
 def test_kimi_k3_dspark_attention_backends_the_drafters_refuse_do_not_match(
-    tmp_path, monkeypatch, drafter, probe, backend, missed
+    tmp_path, monkeypatch, backend, missed
 ):
-    """An attention backend the drafter refuses at construction (an unknown name, or an explicit backend this build
-    cannot run) is declined in ``route``."""
-    if probe is not None:
-        monkeypatch.setattr(drafter_config, probe, lambda *args: "no probe")
-    path = _k3_drafter_checkpoint(tmp_path, drafter)
+    """Routing declines an unknown or unavailable GQA backend before loading the drafter."""
+    monkeypatch.setattr(
+        drafter_config, "trtllm_gen_unavailability_reason", lambda *args: "no probe"
+    )
+    path = _k3_drafter_checkpoint(tmp_path, _K3_GQA_DRAFTER)
     _k3_declines(_k3_dspark(path, attention_backend=backend), missed)
 
 
@@ -808,20 +798,20 @@ def test_kimi_k3_dspark_attention_backends_the_drafters_refuse_do_not_match(
         (_K3_GQA_DRAFTER, "VANILLA"),
         (_K3_MLA_DRAFTER, "AUTO"),
         (_K3_MLA_DRAFTER, "CUTEDSL"),
+        (_K3_MLA_DRAFTER, "TRTLLM"),
         (_K3_MLA_DRAFTER, "VANILLA"),
     ],
-    ids=["gqa auto", "gqa vanilla", "mla auto", "mla cutedsl", "mla vanilla"],
+    ids=["gqa auto", "gqa vanilla", "mla auto", "mla cutedsl", "mla trtllm", "mla vanilla"],
 )
 def test_kimi_k3_dspark_backends_route_does_not_probe_match(
     tmp_path, monkeypatch, drafter, backend
 ):
-    """Where TRTLLM is not asked for explicitly, ``route`` does not decline on the TRTLLM probes (AUTO falls back to
-    VANILLA in the GQA drafter); the CuTe DSL decode and flash-attn are probed only by the constructors."""
+    """Only an explicit GQA TRTLLM request requires the GQA backend probe to pass.
+
+    The MLA drafter uses native TRTLLM-Gen and can route independently of the GQA probe.
+    """
     monkeypatch.setattr(
         drafter_config, "trtllm_gen_unavailability_reason", lambda *args: "no probe"
-    )
-    monkeypatch.setattr(
-        drafter_config, "mla_paged_decode_unavailability_reason", lambda: "no probe"
     )
     path = _k3_drafter_checkpoint(tmp_path, drafter)
     config = _k3_dspark(path, attention_backend=backend)
@@ -927,11 +917,23 @@ def test_kimi_k3_sparse_attention_does_not_match():
 
 
 def test_kimi_k3_default_kv_cache_settings_do_not_match():
-    """Without the K3 settings the KV cache config defaults to 32-token blocks with reuse on: no target."""
+    """Without the K3 settings the KV cache config defaults to 32-token blocks: no target."""
     config = _k3_model_config(_k3_config(), **_TP16_MOETP4EP4)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match="tokens_per_block 32.*enable_block_reuse true"):
+    with pytest.raises(ValueError, match="tokens_per_block 32"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs", [_TP16_MOETP4EP4, _TP16_MOETP16EP1], ids=["moetp4ep4", "moetp16ep1"]
+)
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_kimi_k3_block_reuse_is_an_error(mapping_kwargs, mode):
+    """The SM100 targets declare KV cache block reuse unsupported, a basic feature: a deployment that turns it
+    on is an error in every mode."""
+    config = _k3_with(mapping_kwargs)
+    with pytest.raises(ValueError, match="does not support kv_cache_config.enable_block_reuse"):
+        modeling_v2_resolve(config, _k3_llm_args(mode, enable_block_reuse=True))
 
 
 @pytest.mark.parametrize(

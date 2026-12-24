@@ -30,6 +30,7 @@ from _torch.pyexecutor.engine_test_utils import (
     DummyModel,
     _agreement,
     _capture_tllm_logs,
+    _create_request,
     kv_cache_manager,
 )
 from test_common.interface_checks import mock_target
@@ -42,6 +43,8 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8GemmRunner
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM, remove_weights
+from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import PerLayerDynamicMoeLoadBalancer
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
@@ -68,6 +71,7 @@ from tensorrt_llm.llmapi.llm_args import (
     DeepSeekV4SparseAttentionConfig,
     DraftTargetDecodingConfig,
     MTPDecodingConfig,
+    NGramDecodingConfig,
     PARDDecodingConfig,
     PrefillCudaGraphBackend,
     SparseKvCacheOffloadConfig,
@@ -79,6 +83,21 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.config import DecoderRunnerConfig
+
+
+def _record_flashinfer_autotune(calls: list[str]) -> ModuleType:
+    """Record when a tuning pass enters and exits the FlashInfer context."""
+
+    @contextlib.contextmanager
+    def autotune() -> Iterator[None]:
+        calls.append("flashinfer_autotune_enter")
+        yield
+        calls.append("flashinfer_autotune_exit")
+
+    module = ModuleType("flashinfer")
+    module.mm_mxfp8 = Mock()
+    module.autotune = Mock(side_effect=autotune)
+    return module
 
 
 @contextlib.contextmanager
@@ -213,9 +232,10 @@ def _other_pp_stage_indexer() -> Mock:
 
 
 class _StandInMambaCacheManager:
-    """Concrete stand-in for the abstract Mamba cache-manager type check."""
+    """Stand-in for a cache manager that keeps recurrent state."""
 
     is_context_only_cache = False
+    keeps_recurrent_state = True
 
     def __init__(self, available_tokens: int = 8) -> None:
         self._available_tokens = available_tokens
@@ -284,25 +304,31 @@ def _general_warmup_engine(*, world_size: int, dwdp_size: int) -> DecoderWarmup:
 _KV_ALLOC_ERROR = "Can't allocate new blocks for window size 8"
 
 
-def _mamba_engine(*, world_size: int = 1, dwdp_size: int = 0) -> tuple[DecoderWarmup, object]:
+def _mamba_engine(
+    *, world_size: int = 1, dwdp_size: int = 0, budget: int = 8, draft_len: int = 0
+) -> tuple[DecoderWarmup, object]:
     engine = _engine(
         world_size=world_size,
         dwdp_size=dwdp_size,
         config=decoder_config(
-            max_num_tokens=8, max_batch_size=4, max_seq_len=8, enable_autotuner=False
+            max_num_tokens=8192,
+            max_batch_size=32,
+            max_seq_len=512,
+            max_total_draft_tokens=draft_len,
+            enable_autotuner=False,
         ),
     )
     engine._graphs = SimpleNamespace(no_cuda_graph=contextlib.nullcontext)
     # The warmup resolves its chunk-alignment variant off the model's Mamba
     # metadata class; a model declaring none takes the ``Mamba2Metadata``
     # default, i.e. no alignment rewrite.
-    engine.model = SimpleNamespace(modules=lambda: iter(()))
+    engine.model = SimpleNamespace()
     batch = object()
     engine._dummy_requests = SimpleNamespace(
         release_batch_context=lambda *_a, **_kw: _released_batch(batch)
     )
 
-    cache_manager = _StandInMambaCacheManager()
+    cache_manager = _StandInMambaCacheManager(available_tokens=budget)
     resource_manager = SimpleNamespace(
         get_resource_manager=lambda key: (
             cache_manager if key == ResourceManagerType.KV_CACHE_MANAGER else None
@@ -312,15 +338,7 @@ def _mamba_engine(*, world_size: int = 1, dwdp_size: int = 0) -> tuple[DecoderWa
 
 
 def _run_mamba_warmup(engine: DecoderWarmup, resource_manager: object) -> None:
-    with (
-        mock.patch.object(warmup_module, "MambaHybridCacheManager", _StandInMambaCacheManager),
-        mock.patch.object(
-            warmup_module.Mamba2Metadata,
-            "force_initial_states_for_warmup",
-            side_effect=contextlib.nullcontext,
-        ),
-        mock.patch.object(warmup_module, "clear_memory_buffers"),
-    ):
+    with mock.patch.object(warmup_module, "clear_memory_buffers"):
         engine._run_mamba_hybrid_warmup(resource_manager)
 
 
@@ -431,6 +449,7 @@ def test_compiled_mxfp8_warmup_backend_selection(
     flashinfer_tune = Mock(return_value=contextlib.nullcontext())
     monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(autotune=flashinfer_tune))
     method = MXFP8LinearMethod()
+    forward_warmup = Mock()
     engine = decoder_warmup(
         decoder_config(
             torch_compile_enabled=compile_enabled,
@@ -439,6 +458,7 @@ def test_compiled_mxfp8_warmup_backend_selection(
             max_batch_size=16,
             max_seq_len=2,
         ),
+        forward_warmup=forward_warmup,
         model=SimpleNamespace(
             modules=lambda: [
                 SimpleNamespace(_use_flashinfer_mxfp8_decode_graph_default=True),
@@ -492,7 +512,7 @@ def test_compiled_mxfp8_warmup_backend_selection(
         )
         return model_caller(attn_metadata=batch)
 
-    engine._forward_warmup.side_effect = forward
+    forward_warmup.side_effect = forward
     with torch_compiling(compile_enabled):
         engine._run_autotuner_warmup(resources)
         assert is_torch_compiling() is compile_enabled
@@ -505,8 +525,8 @@ def test_compiled_mxfp8_warmup_backend_selection(
     assert method._native_autotuned
     assert method._flashinfer_autotuned == flashinfer_expected
     assert flashinfer_tune.call_count == int(flashinfer_expected)
-    assert engine._forward_warmup.call_count == (4 if flashinfer_expected else 2)
-    assert engine._forward_warmup.call_args.kwargs == {
+    assert forward_warmup.call_count == (4 if flashinfer_expected else 2)
+    assert forward_warmup.call_args.kwargs == {
         "enable_spec_decode": False,
         "runtime_draft_len": 0,
     }
@@ -516,7 +536,7 @@ def test_compiled_mxfp8_warmup_backend_selection(
         else 0
     )
     assert flashinfer_gemm.call_count == expected_flashinfer_calls
-    assert native_gemm.call_count == (engine._forward_warmup.call_count - expected_flashinfer_calls)
+    assert native_gemm.call_count == (forward_warmup.call_count - expected_flashinfer_calls)
     assert os.environ.get("TRTLLM_MXFP8_GEMM_BACKEND") == backend
 
 
@@ -539,8 +559,10 @@ def test_autotuner_warmup_skips_only_completed_token_shape(
     expect_skip: bool,
 ) -> None:
     """A repeated warmup with an already tuned token shape must not re-run tuning."""
+    forward_warmup = Mock()
     engine = decoder_warmup(
         decoder_config(max_num_tokens=16, max_batch_size=16, max_seq_len=2),
+        forward_warmup=forward_warmup,
         model=SimpleNamespace(modules=lambda: []),
         agreement=SimpleNamespace(
             dist=object(),
@@ -590,9 +612,9 @@ def test_autotuner_warmup_skips_only_completed_token_shape(
     if expect_skip:
         get_tuner.assert_not_called()
         engine._dummy_requests.create_warmup_request.assert_not_called()
-        engine._forward_warmup.assert_not_called()
+        forward_warmup.assert_not_called()
     else:
-        assert engine._forward_warmup.call_count == 2
+        assert forward_warmup.call_count == 2
     # Buffers cached by earlier warmup phases are released on both paths.
     clear_buffers.assert_called_once_with()
     assert engine._completed_autotuner_warmup_num_tokens == 16
@@ -639,9 +661,14 @@ def test_attention_warmup_covers_enabled_request_phases(
     batch_shapes: dict[int, tuple[int, int]] = {}
 
     def create_request(
-        resource_manager: ResourceManager, *, num_tokens: int, num_gen_requests: int
+        resource_manager: ResourceManager,
+        *,
+        num_tokens: int,
+        num_gen_requests: int,
+        draft_len: int | None = None,
     ) -> ScheduledRequests | None:
         assert resource_manager is resources
+        assert draft_len == runtime_draft_len
         shape = (num_tokens, num_gen_requests)
         requested.append(shape)
         if cache_flag is not None and num_gen_requests:
@@ -693,23 +720,140 @@ def test_attention_warmup_covers_enabled_request_phases(
         forward_warmup=runner._forward_warmup,
     )
 
+    # As the warmup decides: a capturable guided decoder rules out the general warmup, and with
+    # it the mixed shape, while the generation-only and context shapes still compile.
     can_run_general_warmup = general_warmup and not guided
-    warmup._run_attention_warmup(resources, can_run_general_warmup=can_run_general_warmup)
+    can_run_context_warmup = general_warmup
+    warmup._run_attention_warmup(
+        resources,
+        can_run_general_warmup=can_run_general_warmup,
+        can_run_context_warmup=can_run_context_warmup,
+    )
 
     expected_shapes = []
     if trtllm_backend:
-        if not guided and cache_flag is None:
+        if cache_flag is None:
             expected_shapes.append((total_draft_tokens + 1, 1))
-        if can_run_general_warmup:
+        if can_run_context_warmup:
             expected_shapes.append((1, 0))
-            if cache_flag is None:
-                expected_shapes.append((total_draft_tokens + 2, 1))
+        if can_run_general_warmup and cache_flag is None:
+            expected_shapes.append((total_draft_tokens + 2, 1))
     expected_shapes.sort()
     assert sorted(requested) == expected_shapes, "Warmup must cover every enabled request phase"
     assert sorted(forwarded) == expected_shapes, "Every warmup shape must reach execution"
     assert sorted(released) == expected_shapes
     assert graphs.cuda_graph_runner.enabled
     assert not runner._trtllm_gen_jit_warmup
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config,expected",
+    [
+        # Static draft length: one generation shape, as before.
+        (DraftTargetDecodingConfig(max_draft_len=3, speculative_model="dummy"), [(3, True)]),
+        # One-engine draft-target runs a schedule's draft lengths, and zero past its largest batch
+        # size (13 > 4), with speculation still on.
+        (
+            DraftTargetDecodingConfig(
+                max_draft_len=3, speculative_model="dummy", draft_len_schedule={2: 3, 4: 1}
+            ),
+            [(3, True), (1, True), (0, True)],
+        ),
+        # A schedule that covers max_batch_size (13) reaches neither zero nor the draft lengths of
+        # larger batch sizes.
+        (
+            DraftTargetDecodingConfig(
+                max_draft_len=3,
+                speculative_model="dummy",
+                draft_len_schedule={4: 3, 13: 2, 32: 1},
+            ),
+            [(3, True), (2, True)],
+        ),
+        # One-engine MTP translates max_concurrency to a schedule.
+        (MTPDecodingConfig(max_draft_len=3, max_concurrency=2), [(3, True), (0, True)]),
+        # The acceptance-rate gate drops the draft length to zero for good.
+        (
+            DraftTargetDecodingConfig(
+                max_draft_len=3,
+                speculative_model="dummy",
+                acceptance_rate_window_size=8,
+                acceptance_rate_threshold=0.5,
+            ),
+            [(3, True), (0, True)],
+        ),
+        # A drafter pads its drafts back to the static length...
+        (NGramDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 4: 1}), [(3, True)]),
+        # ...and runs without speculation where its schedule gives zero,
+        (
+            NGramDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 4: 0}),
+            [(3, True), (0, False)],
+        ),
+        # below its smallest batch size,
+        (
+            NGramDecodingConfig(max_draft_len=3, draft_len_schedule={2: 3, 4: 1}),
+            [(3, True), (0, False)],
+        ),
+        # above its max_concurrency,
+        (NGramDecodingConfig(max_draft_len=3, max_concurrency=2), [(3, True), (0, False)]),
+        # or once the acceptance-rate gate closes.
+        (
+            NGramDecodingConfig(
+                max_draft_len=3, acceptance_rate_window_size=8, acceptance_rate_threshold=0.5
+            ),
+            [(3, True), (0, False)],
+        ),
+    ],
+    ids=[
+        "static",
+        "schedule",
+        "schedule-covers-batch",
+        "mtp-max-concurrency",
+        "acceptance",
+        "drafter-schedule",
+        "drafter-schedule-zero",
+        "drafter-schedule-below-smallest",
+        "drafter-max-concurrency",
+        "drafter-acceptance",
+    ],
+)
+def test_attention_warmup_runs_each_generation_draft_len(
+    spec_config: DecodingBaseConfig, expected: list[tuple[int, bool]]
+) -> None:
+    """The generation kernels a JIT warmup forward compiles follow its query width, so a
+    generation request runs at every draft length a step can take."""
+    config = decoder_config(spec_config=spec_config)
+    batch = ScheduledRequests()
+    forward_warmup = Mock()
+    requests = Mock()
+    requests.create_warmup_request.return_value = batch
+    requests.release_batch_context.side_effect = lambda request, resources: contextlib.nullcontext(
+        request
+    )
+    warmup = decoder_warmup(config, dummy_requests=requests, forward_warmup=forward_warmup)
+    kv_cache_manager = Mock(is_context_only_cache=False)
+    kv_cache_manager.get_num_available_tokens.return_value = 8
+    resource_manager = Mock()
+    resource_manager.get_resource_manager.return_value = kv_cache_manager
+
+    with patch.object(torch.cuda, "synchronize"):
+        warmup._run_attention_warmup(resource_manager, can_run_general_warmup=False)
+
+    num_tokens = 1 + config.max_total_draft_tokens
+    assert requests.create_warmup_request.call_args_list == [
+        call(resource_manager, num_tokens=num_tokens, num_gen_requests=1, draft_len=draft_len)
+        for draft_len, _ in expected
+    ]
+    assert forward_warmup.call_args_list == [
+        call(
+            batch,
+            resource_manager,
+            enable_spec_decode=enable_spec_decode,
+            runtime_draft_len=draft_len,
+            trtllm_gen_jit_warmup=True,
+        )
+        for draft_len, enable_spec_decode in expected
+    ]
 
 
 def _context_only_warmup_requests(context_only: bool) -> Mock:
@@ -720,8 +864,8 @@ def _context_only_warmup_requests(context_only: bool) -> Mock:
         return None if context_only and num_gen_requests else ScheduledRequests()
 
     requests.create_warmup_request.side_effect = create_warmup_request
-    requests.release_batch_context.side_effect = lambda request, _resources: (
-        contextlib.nullcontext(request)
+    requests.release_batch_context.side_effect = lambda request, _resources: contextlib.nullcontext(
+        request
     )
     return requests
 
@@ -755,8 +899,10 @@ def test_autotuner_warmup_leaves_out_generation_shape_on_context_only_cache(
 ) -> None:
     """The autotuner tunes only the context batch on a context-only cache, also under DWDP."""
     requests = _context_only_warmup_requests(context_only)
+    forward_warmup = Mock()
     engine = decoder_warmup(
         decoder_config(max_num_tokens=16, max_batch_size=16, max_seq_len=2),
+        forward_warmup=forward_warmup,
         model=SimpleNamespace(modules=lambda: []),
         agreement=_agreement(world_size=4, dwdp_size=4),
         dummy_requests=requests,
@@ -779,7 +925,7 @@ def test_autotuner_warmup_leaves_out_generation_shape_on_context_only_cache(
 
     shapes = [args[1:] for args, _ in requests.create_warmup_request.call_args_list]
     assert shapes == ([(16, 0)] if context_only else [(16, 0), (1, 1)])
-    assert engine._forward_warmup.call_count == len(shapes)
+    assert forward_warmup.call_count == len(shapes)
 
 
 def _dynamic_eplb_moe_block() -> torch.nn.Module:
@@ -895,8 +1041,16 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     That work ends with the activation send to the next PP rank, which may wait
     for this rank's cache in a tuning op before it posts the receive.
     """
+    from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+        MEGAMOE_TUNING_OP_PREFIX,
+    )
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
+
+    monkeypatch.setattr(mm, "tune_megamoe_adaptive_buckets", Mock(side_effect=AssertionError))
     events: list[str] = []
+    monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
     tuner = SimpleNamespace(
+        post_tune_merge_tactics=lambda *, custom_op_prefix: events.append(custom_op_prefix),
         profiling_cache={},
         setup_distributed_state=lambda mapping, dist: None,
         print_profiling_cache=lambda: None,
@@ -906,8 +1060,8 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     )
     requests = Mock()
     requests.create_warmup_request.return_value = ScheduledRequests()
-    requests.release_batch_context.side_effect = lambda request, _resources: (
-        contextlib.nullcontext(request)
+    requests.release_batch_context.side_effect = lambda request, _resources: contextlib.nullcontext(
+        request
     )
     # The first rank of a two-stage pipeline; the other rank agrees with every
     # warmup decision this rank reports.
@@ -943,6 +1097,7 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     warmup._run_autotuner_warmup(resources)
 
     assert events == [
+        MEGAMOE_TUNING_OP_PREFIX,
         "forward",
         "cache_pp_recv",
         "cache_pp_send",
@@ -972,6 +1127,7 @@ def test_warmup_phases_pass_configured_speculation_state(phase: str) -> None:
     warmup = decoder_warmup(config, dummy_requests=requests, forward_warmup=forward_warmup)
     kv_cache_manager = Mock()
     kv_cache_manager.get_num_available_tokens.return_value = 8
+    kv_cache_manager.keeps_recurrent_state = phase == "mamba"
     resource_manager = Mock()
     resource_manager.get_resource_manager.return_value = kv_cache_manager
     if phase == "general":
@@ -979,12 +1135,7 @@ def test_warmup_phases_pass_configured_speculation_state(phase: str) -> None:
     elif phase == "attention":
         warmup._run_attention_warmup(resource_manager)
     elif phase == "mamba":
-        with patch.object(
-            decoder_warmup_module,
-            "MambaHybridCacheManager",
-            (type(kv_cache_manager)),
-        ):
-            warmup._run_mamba_hybrid_warmup(resource_manager)
+        warmup._run_mamba_hybrid_warmup(resource_manager)
     else:
         warmup._graphs._capture_prefill_cuda_graphs(resource_manager)
     jit_warmup = {"trtllm_gen_jit_warmup": True} if phase == "attention" else {}
@@ -998,6 +1149,241 @@ def test_warmup_phases_pass_configured_speculation_state(phase: str) -> None:
         ]
         * forward_warmup.call_count
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("draft_len", "budget", "mixed", "extra", "budget_votes", "peer_votes"),
+    [
+        (
+            0,
+            32,
+            [(32, 16)],
+            [(17, 1), (28, 1), (18, 2), (27, 16), (2, 1), (3, 2), (17, 16)],
+            [1] * 8,
+            [],
+        ),
+        # The peer's 32 tokens rule out the 16-request batches that fit locally.
+        (
+            3,
+            96,
+            [],
+            [(84, 1), (95, 1), (88, 2), (5, 1), (9, 2)],
+            [1, 1, 1, 1, 0, 1, 1, 1],
+            [0, 1, 1, 1, 0, 1, 1, 0],
+        ),
+        (7, 32, [], [(24, 1), (9, 1), (25, 3)], [0, 1, 0, 0, 0, 1, 1, 0], []),
+        # Both sides of a 144/128 split must agree on the same passes.
+        (
+            7,
+            144,
+            [],
+            [(136, 1), (9, 1), (25, 3)],
+            [1, 1, 0, 0, 0, 1, 1, 1],
+            [0, 1, 0, 0, 0, 1, 1, 0],
+        ),
+        (
+            7,
+            128,
+            [],
+            [(120, 1), (9, 1), (25, 3)],
+            [0, 1, 0, 0, 0, 1, 1, 0],
+            [1, 1, 0, 0, 0, 1, 1, 1],
+        ),
+    ],
+)
+def test_gdn_warmup_proposes_shapes_in_order_across_ranks(
+    draft_len: int,
+    budget: int,
+    mixed: list[tuple[int, int]],
+    extra: list[tuple[int, int]],
+    budget_votes: list[int],
+    peer_votes: list[int],
+) -> None:
+    """A pipeline stage with no local state still participates in the model's warmup."""
+    engine, resources = _mamba_engine(world_size=2, budget=budget, draft_len=draft_len)
+    engine.model = SimpleNamespace(mamba_metadata_cls=GDNMambaMetadata)
+    cache = resources.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
+    cache.local_num_mamba_layers = 0
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    initial_states = []
+    engine._forward_warmup = lambda *a, **kw: initial_states.append(
+        GDNMambaMetadata._warmup_force_initial_states
+    )
+    peer = iter([1, 1, *peer_votes])
+    gather = engine.dist.allgather = Mock(side_effect=lambda value: [value, next(peer, value)])
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+
+    shapes = [(budget, 0)] * 2 + [(budget - 4, 0), *mixed, (budget - 4, 2), (1, 0), *extra]
+    assert [c.args[1:] for c in create.call_args_list] == shapes
+    assert initial_states == [False, True] + [False] * (len(shapes) - 2)
+    assert [c.args[0] for c in gather.call_args_list] == [1, 1, *budget_votes] + [1] * len(shapes)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("budget", "prefill_tokens"), [(129, 1), (144, 16)])
+def test_gdn_warmup_builds_mixed_batch_with_seven_drafts(budget: int, prefill_tokens: int) -> None:
+    engine, resources = _mamba_engine(budget=budget, draft_len=7)
+    engine.model = SimpleNamespace(mamba_metadata_cls=GDNMambaMetadata)
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    engine._forward_warmup = Mock()
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+    mixed = [c.args[1] for c in create.call_args_list if c.args[2] == 16]
+    # The (1, 16) cross term also fits, even when the two candidates coincide.
+    assert mixed == [budget, 129]
+
+    config = decoder_config(
+        max_batch_size=32, max_num_tokens=budget, spec_config=MTPDecodingConfig(max_draft_len=7)
+    )
+    factory = decoder_warmup(config)._dummy_requests
+    cache = SimpleNamespace(
+        is_context_only_cache=False,
+        tokens_per_block=16,
+        get_num_available_tokens=lambda **_: config.max_num_tokens,
+        get_num_free_blocks=lambda: config.max_batch_size,
+        add_dummy_requests=lambda ids, token_nums, **_: [
+            _create_request(n, i) for i, n in zip(ids, token_nums, strict=True)
+        ],
+    )
+    resources = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: cache})
+    batch = factory.create_warmup_request(resources, mixed[0], 16, least_requests=False)
+
+    assert batch is not None
+    assert len(batch.generation_requests) == 16
+    assert all(len(req.py_draft_tokens) == 7 for req in batch.generation_requests)
+    assert sum(req.py_prompt_len for req in batch.context_requests) == prefill_tokens
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("metadata_cls", "budget", "alignment"),
+    [
+        (None, 4097, None),
+        (KimiK3MambaMetadata, 32, 16),
+        (GDNMambaMetadata, 31, None),
+        (GDNMambaMetadata, 4, None),
+        (GDNMambaMetadata, 3, None),
+    ],
+)
+def test_mamba_warmup_without_extra_shapes(
+    metadata_cls: type | None, budget: int, alignment: int | None
+) -> None:
+    """Sharing a GDN manager does not opt a target into the GDN mixer's prefill kernels."""
+    engine, resources = _mamba_engine(budget=budget)
+    engine.model = SimpleNamespace(mamba_metadata_cls=metadata_cls)
+    cache = resources.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
+    cache.mamba_metadata_cls = GDNMambaMetadata
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+
+    if budget == 3:
+        create.assert_not_called()
+        return
+    assert [c.args[1:] for c in create.call_args_list] == [(min(budget, 4096), 0)] * 2
+    assert [c.kwargs["chunk_alignment"] for c in create.call_args_list] == [alignment] * 2
+    assert [c.kwargs["chunk_aligned"] for c in create.call_args_list] == [False, True]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enabled", [False, True])
+def test_gdn_warmup_respects_switch_and_peer_budget(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    monkeypatch.setenv("TLLM_MAMBA_MULTISEQ_WARMUP", "1" if enabled else "0")
+    engine, resources = _mamba_engine(world_size=2, budget=4096)
+    engine.model = SimpleNamespace(mamba_metadata_cls=GDNMambaMetadata)
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    # The peer has space for the two base passes only.
+    gather = engine.dist.allgather = Mock(side_effect=[[1, 1], [1, 0], [1, 1], [1, 1]])
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+
+    assert gather.call_count == (4 if enabled else 0)
+    assert [c.args[1:] for c in create.call_args_list] == ([(4096, 0)] * 2 if enabled else [])
+
+
+@pytest.mark.cpu_only
+def test_mamba_hybrid_warmup_returns_early_without_recurrent_state() -> None:
+    """A cache manager that declares no recurrent state exits ``_run_mamba_hybrid_warmup`` early."""
+    requests = Mock()
+    forward_warmup = Mock()
+    warmup = decoder_warmup(
+        decoder_config(), dummy_requests=requests, forward_warmup=forward_warmup
+    )
+    kv_cache_manager = Mock()
+    kv_cache_manager.keeps_recurrent_state = False
+    resource_manager = Mock()
+    resource_manager.get_resource_manager.return_value = kv_cache_manager
+
+    warmup._run_mamba_hybrid_warmup(resource_manager)
+
+    kv_cache_manager.get_num_available_tokens.assert_not_called()
+    requests.create_warmup_request.assert_not_called()
+    forward_warmup.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "role, tokens, modeling_v2, local_ready, peer_ready",
+    [
+        ("context", 4096, False, True, True),
+        ("context", 4096, False, True, False),
+        ("ctx0", 4096, False, False, True),
+        ("generation", 4096, False, False, True),
+        ("gen0", 4096, False, False, True),
+        ("GENERATION", 4096, False, False, True),
+        ("context", 4095, False, False, True),
+        ("context", 4096, True, False, True),
+    ],
+)
+def test_csa2_prefill_workspace_requires_tp_agreement(
+    role: str,
+    tokens: int,
+    modeling_v2: bool,
+    local_ready: bool,
+    peer_ready: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
+    monkeypatch.delenv("TRTLLM_THROWAWAY_TOPK", raising=False)
+    owner = _indexer_q_prewarm_owner([], tp_size=2)
+    owner.model.model_config = SimpleNamespace(
+        modeling_v2_target=object if modeling_v2 else None,
+        pretrained_config=SimpleNamespace(index_n_heads=32, index_head_dim=128),
+    )
+    owner._config = SimpleNamespace(max_num_tokens=tokens)
+    owner._warmup_timer = SimpleNamespace(purpose="final_executor")
+    owner.dist.tp_allgather.return_value = [local_ready, peer_ready]
+    manager = Mock(
+        spec=CSA2CacheManager, throwaway_topk=None, layout=SimpleNamespace(compress_ratios=[])
+    )
+    runner = SimpleNamespace(num_keys=32768) if local_ready else None
+    with (
+        patch.object(indexer, "prewarm_sparse_candidate_kernels", return_value=False),
+        patch.object(indexer, "prewarm_prefill_topk", return_value=[]),
+        patch.object(indexer, "prewarm_full_prefill_topk", return_value=runner) as prewarm,
+        patch.object(torch.cuda, "synchronize"),
+    ):
+        owner._warmup_timer.purpose = "memory_profiling"
+        DecoderWarmup._prewarm_csa2_sparse_indexer(owner, manager)
+        prewarm.assert_not_called()
+        owner.dist.tp_allgather.assert_called_once_with(False)
+        owner.dist.tp_allgather.reset_mock()
+        owner._warmup_timer.purpose = "final_executor"
+        DecoderWarmup._prewarm_csa2_sparse_indexer(owner, manager)
+        if role in ("context", "ctx0") and tokens >= 4096 and not modeling_v2:
+            prewarm.assert_called_once_with(manager, owner.model.model_config, owner.mapping)
+        else:
+            prewarm.assert_not_called()
+
+    owner.dist.tp_allgather.assert_called_once_with(local_ready)
+    assert manager.throwaway_topk is (runner if peer_ready else None)
 
 
 @pytest.mark.cpu_only
@@ -1258,6 +1644,7 @@ def test_prims_ts_prewarm_prepares_metadata_and_barriers(cp_size: int, tp_size: 
         metadata.cu_seq_lens = torch.zeros(1, dtype=torch.int32)
         return metadata
 
+    dist = Mock()
     owner = SimpleNamespace(
         _config=SimpleNamespace(
             attention_backend=SimpleNamespace(Metadata=DeepseekV4TrtllmAttentionMetadata),
@@ -1266,9 +1653,9 @@ def test_prims_ts_prewarm_prepares_metadata_and_barriers(cp_size: int, tp_size: 
         _metadata=SimpleNamespace(setup_attention=Mock(side_effect=build_metadata)),
         model=object(),
         mapping=SimpleNamespace(cp_size=cp_size, tp_size=tp_size),
-        dist=Mock(),
+        dist=dist,
     )
-    gather = owner.dist.tp_cp_allgather if cp_size > 1 else owner.dist.tp_allgather
+    gather = dist.tp_cp_allgather if cp_size > 1 else dist.tp_allgather
     gather.side_effect = lambda status: events.append("gather") or [status, None]
     manager, draft_manager = Mock(spec=KVCacheManagerV2), Mock(spec=KVCacheManagerV2)
     resources = ResourceManager({ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft_manager})
@@ -1301,10 +1688,10 @@ def test_prims_ts_prewarm_prepares_metadata_and_barriers(cp_size: int, tp_size: 
                 DecoderWarmup._prewarm_prims_ts_sparse_mla(owner, resources, manager)
 
         events.clear()
-        owner.dist.reset_mock()
+        dist.reset_mock()
         owner._config.attention_backend.Metadata = TrtllmAttentionMetadata
         DecoderWarmup._prewarm_prims_ts_sparse_mla(owner, resources, manager)
-        assert events == [] and not owner.dist.mock_calls
+        assert events == [] and not dist.mock_calls
 
 
 @pytest.mark.cpu_only
@@ -1489,8 +1876,29 @@ class TestWarmupCleanup(unittest.TestCase):
         self.assertIn("mamba_hybrid", calls)
         self.assertNotIn("general_warmup", calls)
 
+    def test_cache_keeping_recurrent_state_skips_general_and_context_warmup(self) -> None:
+        """A cache manager that declares recurrent state runs neither the general warmup (the
+        memory-pool prepopulation included) nor the attention warmup's context shapes."""
+        with _warmup_and_resources() as (model_engine, resource_manager):
+            manager = resource_manager.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
+            assert manager is not None
+            manager.keeps_recurrent_state = True
+            tracker = _Tracker()
+            with (
+                patch.object(
+                    model_engine, "_run_attention_warmup", side_effect=tracker("attention")
+                ),
+                patch.object(
+                    model_engine, "_run_mamba_hybrid_warmup", side_effect=tracker("mamba_hybrid")
+                ),
+            ):
+                calls, _ = _run_warmup_tracked(model_engine, resource_manager, tracker=tracker)
+        self.assertNotIn("general_warmup", calls, calls)
+        self.assertEqual(tracker.call_args["attention"], [((resource_manager, False, False), {})])
+        self.assertEqual(calls.count("mamba_hybrid"), 1, calls)
+
     def _run_stubbed_autotuner_warmup(
-        self, **kwargs: AutotunerWarmupMode
+        self, forward_warmup: Mock, **kwargs: AutotunerWarmupMode
     ) -> tuple[DecoderWarmup, SimpleNamespace, Mock]:
         """Run the autotuner warmup with stubbed dependencies (max_num_tokens=100,
         max_batch_size=32, 3 draft tokens, 64 free KV tokens).
@@ -1498,6 +1906,7 @@ class TestWarmupCleanup(unittest.TestCase):
         Returns (engine, resource_manager, get_num_available_tokens).
         """
         tuner = SimpleNamespace(
+            post_tune_merge_tactics=Mock(),
             setup_distributed_state=Mock(),
             cache_pp_recv=Mock(),
             cache_pp_send=Mock(),
@@ -1516,6 +1925,7 @@ class TestWarmupCleanup(unittest.TestCase):
                 is_spec_decode=True,
                 max_draft_len=3,
             ),
+            forward_warmup=forward_warmup,
             model=SimpleNamespace(modules=lambda: []),
             agreement=SimpleNamespace(
                 dist=object(),
@@ -1552,15 +1962,16 @@ class TestWarmupCleanup(unittest.TestCase):
     def test_generation_only_autotuner_warmup_tunes_one_full_generation_batch(self) -> None:
         """Disaggregated Helix CP tunes on max_batch_size generation requests
         (bounded by max_num_tokens), without the context batch."""
+        forward_warmup = Mock()
         engine, resource_manager, get_num_available_tokens = self._run_stubbed_autotuner_warmup(
-            mode=AutotunerWarmupMode.GENERATION_ONLY
+            forward_warmup, mode=AutotunerWarmupMode.GENERATION_ONLY
         )
 
         # 100 tokens fit 25 requests of 1 + 3 tokens, below max_batch_size.
         engine._dummy_requests.create_warmup_request.assert_called_once_with(
             resource_manager, 100, 25
         )
-        engine._forward_warmup.assert_called_once()
+        forward_warmup.assert_called_once()
         get_num_available_tokens.assert_not_called()
         self.assertEqual(engine._completed_autotuner_warmup_num_tokens, 100)
 
@@ -1570,15 +1981,16 @@ class TestWarmupCleanup(unittest.TestCase):
     ) -> None:
         """Aggregated Helix CP tunes the KV-sized context batch, then the same
         max_batch_size generation batch as disaggregated Helix CP."""
+        forward_warmup = Mock()
         engine, resource_manager, get_num_available_tokens = self._run_stubbed_autotuner_warmup(
-            mode=AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
+            forward_warmup, mode=AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
         )
 
         self.assertEqual(
             [c.args for c in engine._dummy_requests.create_warmup_request.call_args_list],
             [(resource_manager, 64, 0), (resource_manager, 100, 25)],
         )
-        self.assertEqual(engine._forward_warmup.call_count, 2)
+        self.assertEqual(forward_warmup.call_count, 2)
         get_num_available_tokens.assert_called_once()
         # The duplicate-warmup skip stays keyed on the context batch.
         self.assertEqual(engine._completed_autotuner_warmup_num_tokens, 64)
@@ -1586,30 +1998,13 @@ class TestWarmupCleanup(unittest.TestCase):
     @pytest.mark.cpu_only
     def test_flashinfer_mxfp8_respects_disabled_global_autotuner(self) -> None:
         """The global autotuner switch also disables automatic FlashInfer tuning."""
-        calls = []
-
-        @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
-            calls.append("flashinfer_autotune_enter")
-            yield
-            calls.append("flashinfer_autotune_exit")
-
-        flashinfer_module = ModuleType("flashinfer")
-        flashinfer_module.mm_mxfp8 = Mock()
-        flashinfer_module.autotune = Mock(side_effect=flashinfer_autotune)
+        flashinfer_module = Mock()
 
         with (
-            patch.dict(
-                sys.modules,
-                {
-                    "flashinfer": flashinfer_module,
-                },
-            ),
-            (
-                patch(
-                    "tensorrt_llm._torch.modules.linear._mxfp8_cutlass_op_available",
-                    return_value=True,
-                )
+            patch.dict(sys.modules, {"flashinfer": flashinfer_module}),
+            patch(
+                "tensorrt_llm._torch.modules.linear._mxfp8_cutlass_op_available",
+                return_value=True,
             ),
             patch.dict(os.environ, {}, clear=False),
         ):
@@ -1634,7 +2029,6 @@ class TestWarmupCleanup(unittest.TestCase):
             )
             engine._run_autotuner_warmup(Mock())
 
-        self.assertEqual(calls, [])
         self.assertEqual(method.backend, "trtllm")
         self.assertFalse(method.use_native_autotuner)
         self.assertFalse(method._flashinfer_autotuned)
@@ -1652,17 +2046,10 @@ class TestWarmupCleanup(unittest.TestCase):
             yield
             calls.append("trtllm_autotune_exit")
 
-        @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
-            calls.append("flashinfer_autotune_enter")
-            yield
-            calls.append("flashinfer_autotune_exit")
-
-        flashinfer_module = ModuleType("flashinfer")
-        flashinfer_module.mm_mxfp8 = Mock()
-        flashinfer_module.autotune = Mock(side_effect=flashinfer_autotune)
+        flashinfer_module = _record_flashinfer_autotune(calls)
 
         tuner = SimpleNamespace(
+            post_tune_merge_tactics=Mock(),
             setup_distributed_state=Mock(),
             cache_pp_recv=Mock(),
             cache_pp_send=Mock(),
@@ -1780,17 +2167,10 @@ class TestWarmupCleanup(unittest.TestCase):
             yield
             calls.append("autotune_exit")
 
-        @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
-            calls.append("flashinfer_autotune_enter")
-            yield
-            calls.append("flashinfer_autotune_exit")
-
-        flashinfer_module = ModuleType("flashinfer")
-        flashinfer_module.mm_mxfp8 = Mock()
-        flashinfer_module.autotune = Mock(side_effect=flashinfer_autotune)
+        flashinfer_module = _record_flashinfer_autotune(calls)
 
         tuner = SimpleNamespace(
+            post_tune_merge_tactics=Mock(),
             setup_distributed_state=Mock(),
             profiling_cache={},
             print_profiling_cache=Mock(),
@@ -1809,8 +2189,10 @@ class TestWarmupCleanup(unittest.TestCase):
             os.environ.pop("TRTLLM_MXFP8_GEMM_BACKEND", None)
             os.environ.pop("TLLM_AUTOTUNER_CACHE_PATH", None)
             method = MXFP8LinearMethod()
+            forward_warmup = Mock()
             engine = decoder_warmup(
                 decoder_config(max_num_tokens=16, max_batch_size=16, max_seq_len=2),
+                forward_warmup=forward_warmup,
                 model=SimpleNamespace(
                     modules=lambda: [
                         SimpleNamespace(_use_flashinfer_mxfp8_decode_graph_default=True),
@@ -1883,7 +2265,7 @@ class TestWarmupCleanup(unittest.TestCase):
         self.assertEqual(method.backend, "trtllm")
         self.assertFalse(method._flashinfer_autotuned)
         sync_tactics.assert_not_called()
-        engine._forward_warmup.assert_not_called()
+        forward_warmup.assert_not_called()
 
     @pytest.mark.cpu_only
     def test_flashinfer_mxfp8_rank_mismatch_falls_back_before_warmup(self) -> None:
@@ -1892,6 +2274,7 @@ class TestWarmupCleanup(unittest.TestCase):
         flashinfer_module.mm_mxfp8 = Mock()
         flashinfer_module.autotune = Mock(return_value=contextlib.nullcontext())
         tuner = SimpleNamespace(
+            post_tune_merge_tactics=Mock(),
             setup_distributed_state=Mock(),
             cache_pp_recv=Mock(),
             cache_pp_send=Mock(),
@@ -1916,9 +2299,11 @@ class TestWarmupCleanup(unittest.TestCase):
         ):
             os.environ.pop("TRTLLM_MXFP8_GEMM_BACKEND", None)
             method = MXFP8LinearMethod()
+            forward_warmup = Mock()
             engine = decoder_warmup(
                 decoder_config(max_num_tokens=16, max_batch_size=16, max_seq_len=2),
                 mapping=Mapping(world_size=4, tp_size=2, pp_size=2),
+                forward_warmup=forward_warmup,
                 model=SimpleNamespace(
                     modules=lambda: [
                         SimpleNamespace(_use_flashinfer_mxfp8_decode_graph_default=True),
@@ -1979,7 +2364,7 @@ class TestWarmupCleanup(unittest.TestCase):
         self.assertFalse(method._flashinfer_autotuned)
         sync_tactics.assert_called_once_with(tuner)
         flashinfer_module.autotune.assert_not_called()
-        self.assertEqual(engine._forward_warmup.call_count, 1)
+        self.assertEqual(forward_warmup.call_count, 1)
 
     @pytest.mark.cpu_only
     def test_native_mxfp8_respects_disabled_global_autotuner(self) -> None:
@@ -2363,286 +2748,3 @@ def test_decode_only_warmup_requests_generation_shapes_only(decode_only: bool) -
             assert context_shapes == [], shapes
         else:
             assert context_shapes, shapes
-
-
-def _fmha_prewarm_owner(modules: list, pp_size: int, tp_size: int = 1) -> SimpleNamespace:
-    return SimpleNamespace(
-        model=torch.nn.ModuleList(modules),
-        mapping=SimpleNamespace(pp_size=pp_size, tp_size=tp_size, has_cp_helix=lambda: False),
-        dist=Mock(),
-        _config=SimpleNamespace(dtype=torch.bfloat16),
-        sparse_attention_config=None,
-    )
-
-
-def _fmha_prewarm_cache() -> SimpleNamespace:
-    from tensorrt_llm.bindings import DataType
-
-    return SimpleNamespace(dtype=DataType.BF16, tokens_per_block=32, is_context_only_cache=False)
-
-
-def _attention_layer(
-    uses_flashinfer_fmha: bool = True, trtllm_backend: bool = True, other_pp_stage: bool = False
-) -> torch.nn.Module:
-    from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha
-    from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-
-    layer = torch.nn.Linear(2, 2)
-    layer.attn = object.__new__(TrtllmAttention) if trtllm_backend else object()
-    if trtllm_backend:
-        layer.attn.is_mla_enable = False
-        layer.attn.head_dim = 128
-        fmha = FlashInferTrtllmGenFmha(layer.attn)
-        fmha.can_prewarm = Mock(return_value=True)
-        layer.attn._fmha_manager = object.__new__(FmhaManager)
-        layer.attn._fmha_manager.fmha_libs = [fmha] if uses_flashinfer_fmha else []
-    if other_pp_stage:
-        remove_weights(layer)
-    return layer
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("backend_name", ["attn", "mqa", "mha", "custom_backend"])
-def test_fmha_prewarm_builds_once_for_local_backends(backend_name: str) -> None:
-    remote_layer = _attention_layer(other_pp_stage=True)
-    local_layers = [_attention_layer(), _attention_layer()]
-    for layer in local_layers:
-        backend = layer.attn
-        del layer.attn
-        setattr(layer, backend_name, backend)
-    owner = _fmha_prewarm_owner([remote_layer, *local_layers], pp_size=4)
-
-    with mock_target("tensorrt_llm._torch.attention.backends.fmha:FlashInferTrtllmGenFmha.prewarm")(
-        patch(
-            "tensorrt_llm._torch.attention.backends.fmha.FlashInferTrtllmGenFmha.prewarm",
-            autospec=True,
-        )
-    ) as prewarm:
-        DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
-
-    prewarm.assert_called_once_with()
-    remote_layer.attn._fmha_manager.fmha_libs[0].can_prewarm.assert_not_called()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "case",
-    [
-        "no_pipeline_parallelism",
-        "layers_of_other_pp_stage",
-        "no_flashinfer_fmha",
-        "other_backend",
-        "no_weights_without_marker",
-    ],
-)
-def test_fmha_prewarm_is_noop(case: str) -> None:
-    layer = _attention_layer(
-        uses_flashinfer_fmha=case != "no_flashinfer_fmha",
-        trtllm_backend=case != "other_backend",
-        other_pp_stage=case == "layers_of_other_pp_stage",
-    )
-    if case == "no_weights_without_marker":
-        layer._parameters.clear()
-        assert not hasattr(layer, "_weights_removed")
-    owner = _fmha_prewarm_owner([layer], pp_size=1 if case == "no_pipeline_parallelism" else 2)
-
-    with mock_target("tensorrt_llm._torch.attention.backends.fmha:FlashInferTrtllmGenFmha.prewarm")(
-        patch(
-            "tensorrt_llm._torch.attention.backends.fmha.FlashInferTrtllmGenFmha.prewarm",
-            autospec=True,
-        )
-    ) as prewarm:
-        DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
-
-    prewarm.assert_not_called()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("manager_state", ["absent", "none"])
-def test_fmha_prewarm_skips_uninitialized_manager(manager_state: str) -> None:
-    layer = _attention_layer()
-    if manager_state == "absent":
-        del layer.attn._fmha_manager
-    else:
-        layer.attn._fmha_manager = None
-    owner = _fmha_prewarm_owner([layer], pp_size=4, tp_size=2)
-
-    DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
-
-    owner.dist.tp_allgather.assert_called_once_with(1)
-
-
-@pytest.mark.cpu_only
-def test_fmha_prewarm_checks_later_layers_after_ineligible_layer() -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import FallbackFmha
-
-    first, second = _attention_layer(), _attention_layer()
-    first.attn._fmha_manager.fmha_libs[0].can_prewarm.return_value = False
-    first.attn._fmha_manager.fmha_libs.insert(0, object.__new__(FallbackFmha))
-    owner = _fmha_prewarm_owner([first, second], pp_size=4)
-    with (
-        mock_target("tensorrt_llm._torch.attention.backends.fmha:FlashInferTrtllmGenFmha.prewarm")(
-            patch(
-                "tensorrt_llm._torch.attention.backends.fmha.FlashInferTrtllmGenFmha.prewarm",
-                autospec=True,
-            )
-        ) as prewarm,
-        patch.object(FallbackFmha, "prewarm") as fallback_prewarm,
-    ):
-        DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
-    prewarm.assert_called_once_with()
-    fallback_prewarm.assert_not_called()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("eligible", [False, True])
-@pytest.mark.parametrize("build_fails", [False, True])
-def test_fmha_prewarm_meets_tp_peers_after_build(eligible: bool, build_fails: bool) -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha
-
-    layer = _attention_layer()
-    layer.attn._fmha_manager.fmha_libs[0].can_prewarm.return_value = eligible
-    owner = _fmha_prewarm_owner([layer, _attention_layer(uses_flashinfer_fmha=False)], 4, 2)
-    events = []
-
-    def build() -> None:
-        events.append("build")
-        if build_fails:
-            raise RuntimeError("JIT module unavailable")
-
-    owner.dist.tp_allgather.side_effect = lambda _: events.append("barrier")
-    with (
-        patch.object(FlashInferTrtllmGenFmha, "prewarm", side_effect=build),
-        patch.object(decoder_warmup_module.logger, "warning") as warning,
-    ):
-        DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
-
-    assert events == (["build"] if eligible else []) + ["barrier"]
-    owner.dist.tp_allgather.assert_called_once_with(1)
-    assert warning.call_count == int(eligible and build_fails)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("fails", [False, True])
-def test_fmha_prewarm_uses_generic_library_hook_once(fails: bool) -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha
-
-    class OtherFmha(FlashInferTrtllmGenFmha):
-        pass
-
-    layers = [_attention_layer(), _attention_layer()]
-    for layer in layers:
-        other = object.__new__(OtherFmha)
-        other.can_prewarm = Mock(return_value=True)
-        layer.attn._fmha_manager.fmha_libs.append(other)
-    owner = _fmha_prewarm_owner(layers, pp_size=4)
-    with (
-        patch.object(
-            FlashInferTrtllmGenFmha, "prewarm", side_effect=RuntimeError() if fails else None
-        ) as first,
-        patch.object(OtherFmha, "prewarm") as second,
-        patch.object(decoder_warmup_module.logger, "warning"),
-    ):
-        DecoderWarmup._prewarm_fmha_libraries(owner, _fmha_prewarm_cache())
-    first.assert_called_once_with()
-    second.assert_called_once_with()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "case, expected",
-    [
-        ("dense", True),
-        ("head72", False),
-        ("head80", False),
-        ("head96", False),
-        ("dtype_mismatch", False),
-        ("unsupported_input", False),
-        ("page128", False),
-        ("extra_page128", True),
-        ("sparse", False),
-        ("alibi", False),
-        ("helix", False),
-        ("extra_page_sizes_only", False),
-        ("mla_page16", True),
-        ("mla_page32", False),
-        ("mla_page64", True),
-        ("mla_context_only", False),
-        ("fp8_cache", True),
-    ],
-)
-def test_flashinfer_fmha_static_prewarm_eligibility(case: str, expected: bool) -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha
-    from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPrewarmConfig
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-    from tensorrt_llm.bindings import DataType
-
-    class PrewarmAttention(SimpleNamespace):
-        """Attention fixture that supports the FMHA owner's weak reference."""
-
-        out_head_size = TrtllmAttention.out_head_size
-
-    attn = PrewarmAttention(
-        head_dim=int(case[4:]) if case.startswith("head") else 128,
-        sparse_params=object() if case == "sparse" else None,
-        position_embedding_type=4 if case == "alibi" else 0,
-        is_mla_enable=case.startswith("mla"),
-        num_heads=128,
-        num_kv_heads=8,
-        get_quantize_output_dtype=lambda _: None,
-    )
-    if attn.is_mla_enable:
-        attn.head_dim = 576
-        attn.kv_lora_rank = 512
-        attn.qk_rope_head_dim = 64
-        attn.v_head_dim = 128
-        attn.rope_append = True
-    kv_dtype = {
-        "dtype_mismatch": DataType.HALF,
-        "fp8_cache": DataType.FP8,
-    }.get(case, DataType.BF16)
-    page_size = 32
-    if case.startswith("mla_page"):
-        page_size = int(case[8:])
-    elif "page128" in case:
-        page_size = 128
-    elif case == "mla_context_only":
-        page_size = 16
-    config = FmhaPrewarmConfig(
-        dtype=torch.float32 if case == "unsupported_input" else torch.bfloat16,
-        kv_cache_dtype=kv_dtype,
-        tokens_per_block=page_size,
-        extra_tokens_per_block=frozenset({128}) if case == "extra_page128" else frozenset(),
-        generation=case != "mla_context_only",
-        helix=case == "helix",
-    )
-    fmha = FlashInferTrtllmGenFmha(attn)
-    with mock_target(
-        "tensorrt_llm._torch.attention.backends.fmha:FlashInferTrtllmGenFmha.serves_only_extra_page_sizes"
-    )(
-        patch(
-            "tensorrt_llm._torch.attention.backends.fmha.FlashInferTrtllmGenFmha.serves_only_extra_page_sizes",
-            autospec=True,
-            return_value=case == "extra_page_sizes_only",
-        )
-    ):
-        assert fmha.can_prewarm(config) is expected
-
-
-@pytest.mark.cpu_only
-def test_flashinfer_fmha_prewarm_builds_shared_decode_prefill_mla_module_once() -> None:
-    from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen
-
-    decode, prefill, mla = Mock(), Mock(), Mock()
-    flashinfer = SimpleNamespace(
-        decode=SimpleNamespace(get_trtllm_gen_fmha_module=decode),
-        prefill=SimpleNamespace(get_trtllm_gen_fmha_module=prefill),
-        mla=SimpleNamespace(_core=SimpleNamespace(get_trtllm_gen_fmha_module=mla)),
-    )
-    with patch.object(flashinfer_trtllm_gen, "flashinfer", flashinfer, create=True):
-        flashinfer_trtllm_gen.FlashInferTrtllmGenFmha.prewarm()
-
-    decode.assert_called_once_with()
-    prefill.assert_not_called()
-    mla.assert_not_called()

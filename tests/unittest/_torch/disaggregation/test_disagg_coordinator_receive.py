@@ -40,6 +40,10 @@ from tensorrt_llm._torch.pyexecutor.request_utils import partition_context_for_h
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import (
+    FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+    SpeculativeDecodingMode,
+)
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.executor import (
@@ -305,6 +309,24 @@ def test_sync_receive_counts_cp_timeout_on_both_ranks(sync_mode, local_timeout) 
 
     assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert h.coordinator.transfer_outcomes == (0, 0, 1)
+
+
+def test_sync_receive_timeout_spans_tp_and_cp(sync_mode) -> None:
+    """A timeout in one CP group must stop the same request in every TP shard."""
+    group = FakeDistGroup(world_size=4, tp_size=2, cp_size=2)
+    ranks = [CoordinatorHarness(dist=group.rank(rank)) for rank in range(group.world_size)]
+    admitted = [[_gen_init(h, 1), _gen_init(h, 2)] for h in ranks]
+    ranks[0].transceiver.script_sync_recv(admitted[0][0], "error")
+    admitted[0][0].py_kv_transfer_timed_out = True
+
+    group.run(lambda rank: ranks[rank].coordinator.receive_gen_init(admitted[rank]))
+
+    for h, (failed, received) in zip(ranks, admitted, strict=True):
+        assert h.effects.failed == [(_GEN_ERROR_MSG, [failed], False)]
+        assert failed.state == LlmRequestState.DISAGG_TRANS_ERROR
+        assert failed.py_kv_transfer_timed_out
+        assert received.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+        assert h.coordinator.transfer_outcomes == (1, 0, 1)
 
 
 def test_sync_receive_failed_on_a_cp_peer_under_adp_reaches_the_synced_vote(sync_mode) -> None:
@@ -588,6 +610,7 @@ class _GenRequest(TransferRequest):
             decoding_iter=0,
             py_decoding_iter=0,
             py_draft_tokens=None,
+            py_spec_sampling_params=None,
             py_beam_width=1,
             py_seq_slot=None,
             context_phase_params=SimpleNamespace(first_gen_tokens=[40 + rid], draft_tokens=None),
@@ -777,6 +800,55 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
     assert receiving.new_tokens == []
     assert h.transceiver.call_log == ["commit_blocks_for_reuse:1", "commit_blocks_for_reuse:2"]
     executor._handle_errors.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode, rejection, ctx_drafts, expected, temperature",
+    [
+        (SpeculativeDecodingMode.MTP, False, [5], [5, 0, 0], 1.0),
+        (SpeculativeDecodingMode.MTP, True, [5, 6, 7], [5, 6, 7], 1.0),
+        (SpeculativeDecodingMode.MTP, True, [5], [5, 0, 0], 0.0),
+        (SpeculativeDecodingMode.MTP, True, None, [0, 0, 0], 1.0),
+        (SpeculativeDecodingMode.DFLASH, False, [5, 6, 7], [5, 6, 7], 1.0),
+        (SpeculativeDecodingMode.SA, False, [0, 0, 0], [0, 0, 0], 1.0),
+    ],
+)
+def test_receive_tail_sets_the_first_draft_tokens(
+    mode: SpeculativeDecodingMode,
+    rejection: bool,
+    ctx_drafts: list[int] | None,
+    expected: list[int],
+    temperature: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep received IDs and use natural acceptance even for a full handoff."""
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2")
+    h = CoordinatorHarness()
+    events = []
+    executor = _executor_over(h.coordinator, events)
+    executor.enable_spec_decode = True
+    executor.model_engine = SimpleNamespace(
+        spec_config=SimpleNamespace(use_rejection_sampling=rejection, spec_dec_mode=mode),
+        max_total_draft_tokens=3,
+    )
+    request = _GenRequest(
+        1,
+        events=events,
+        context_phase_params=SimpleNamespace(first_gen_tokens=[41], draft_tokens=ctx_drafts),
+        # Read under rejection sampling to tell a greedy request from a sampled one.
+        sampling_config=SimpleNamespace(
+            temperature=temperature, top_k=None, top_p=None, min_p=None, seed=None
+        ),
+    )
+    _received(h, request)
+
+    executor._prepare_disagg_gen_transmission_complete(_batch(request))
+
+    assert request.py_draft_tokens == expected
+    assert request.py_real_draft_len == 0
+    assert request.py_received_draft_len == len(ctx_drafts or [])
+    assert getattr(request, "py_needs_onehot_draft_probs", False) is rejection
+    assert request.new_tokens == [(41, 0)]
 
 
 @pytest.mark.parametrize("coordinator_kind", ["real", "noop"])
@@ -1567,7 +1639,7 @@ def test_adp_close_out_stats_are_published_before_the_idle_wait(
 
     assert _published_adp_rows(executors[0]) == published
     executors[1]._append_stats_rows.assert_not_called()
-    assert [len(executor.dist.calls) for executor in executors] == [exchanges] * 2
+    assert [len(group.rank(rank).calls) for rank in range(len(executors))] == [exchanges] * 2
     pending = [executor._adp_iter_stats.next_payload() is not None for executor in executors]
     assert pending == [not idle_wait_follows] * 2
 
@@ -1588,8 +1660,8 @@ def test_adp_idle_stats_exchanges_do_not_wait_for_helix_cp_peers() -> None:
 
     assert _published_adp_rows(executors[0]) == [(7, 0), (7, 1)]
     tp_exchanges = [
-        sum(collective == "tp_allgather" for collective, _ in executor.dist.calls)
-        for executor in executors
+        sum(collective == "tp_allgather" for collective, _ in group.rank(rank).calls)
+        for rank in range(len(executors))
     ]
     # Rank 0's group: one exchange to reach its peer, one to fan out, one that
     # shows rank 0 has nothing left.

@@ -23,7 +23,6 @@ Tests cover:
 
 import os
 import re
-import sys
 import tempfile
 
 import pytest
@@ -64,19 +63,6 @@ class _SampleClassToProfile:
         for i in range(n):
             result += i * 2
         return result
-
-
-def _patch_mpi_pool_session_for_env(mocker, env_vars: dict):
-    """Patch MpiPoolSession to propagate env vars to MPI workers."""
-    from mpi4py.futures import MPIPoolExecutor
-
-    from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
-
-    def patched_start_mpi_pool(self):
-        assert not self.mpi_pool, "MPI session already started"
-        self.mpi_pool = MPIPoolExecutor(max_workers=self.n_workers, path=sys.path, env=env_vars)
-
-    mocker.patch.object(MpiPoolSession, "_start_mpi_pool", patched_start_mpi_pool)
 
 
 @pytest.mark.cpu_only
@@ -359,7 +345,7 @@ def qwen3_model_path():
     return str(model_path)
 
 
-def test_e2e_profiler_with_model(qwen3_model_path, mocker):
+def test_e2e_profiler_with_model(qwen3_model_path, mocker, monkeypatch):
     """E2E test: verify profiler works with actual model inference.
 
     Clears default profile targets and adds only specific targets,
@@ -375,14 +361,8 @@ def test_e2e_profiler_with_model(qwen3_model_path, mocker):
         # Clear default targets and use only our specific targets
         mocker.patch.object(host_profiler, "DEFAULT_PROFILE_TARGETS", [])
 
-        # Patch MPI to propagate env vars to workers
-        _patch_mpi_pool_session_for_env(
-            mocker,
-            {
-                "TLLM_LINE_PROFILER_PATH": output_path,
-                "TLLM_LINE_PROFILER_FUNCTIONS": ", ".join(E2E_PROFILE_TARGETS),
-            },
-        )
+        monkeypatch.setenv("TLLM_LINE_PROFILER_PATH", output_path)
+        monkeypatch.setenv("TLLM_LINE_PROFILER_FUNCTIONS", ", ".join(E2E_PROFILE_TARGETS))
 
         with LLM(
             model=qwen3_model_path,

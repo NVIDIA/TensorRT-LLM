@@ -14,6 +14,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     Union,
@@ -68,7 +69,6 @@ from .modeling_multimodal_mixin import (
     encode_multimodal_by_groups,
 )
 from .modeling_multimodal_utils import (
-    _is_mm_disagg,
     filter_mm_token_from_input_ids,
     find_input_mm_embeds,
     fuse_input_embeds,
@@ -79,9 +79,15 @@ from .modeling_multimodal_utils import (
 from .modeling_nemotron_h import NemotronHForCausalLM
 from .modeling_parakeet import ParakeetExtractor, ProjectedParakeet
 from .modeling_radio import RADIOVisionModel, calc_seq_len, calc_seq_lens, radio_prefix_token_counts
-from .modeling_utils import register_auto_model, register_vision_encoder
+from .modeling_utils import (
+    register_auto_model,
+    register_vision_encoder,
+    resolve_text_recurrent_state_dtype,
+)
 
 if TYPE_CHECKING:
+    from transformers.image_processing_utils import BatchFeature
+
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import (
         MultimodalConfig,
@@ -89,6 +95,15 @@ if TYPE_CHECKING:
         TorchLlmArgs,
     )
     from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    class _NemotronImageProcessor(Protocol):
+        max_num_tiles: int
+        use_thumbnail: bool
+
+        def __call__(
+            self, *, images: list[Image.Image | torch.Tensor], return_tensors: str
+        ) -> BatchFeature: ...
+
 
 # Set max_num_tiles to 1 for video modality, to match the training behavior.
 VIDEO_MAX_NUM_TILES = 1
@@ -813,7 +828,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def apply_evs_per_video(
         self, mm_embed: torch.Tensor, video_sizes: List[Tuple]
-    ) -> Tuple[torch.Tensor, List[int]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Apply EVS to the multimodal embedding for a single video.
 
         mm_embed may be 2D [total_tokens, hidden] (mixed aspect ratios) or
@@ -867,7 +882,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def apply_evs(
         self, mm_embedding: List[torch.Tensor], multimodal_data_lst: List[Dict[str, Any]]
-    ) -> Tuple[List[torch.Tensor], Optional[List[List[int] | None]]]:
+    ) -> Tuple[List[torch.Tensor], Optional[List[torch.Tensor | None]]]:
         """Apply EVS to the multimodal embedding."""
         # Skip EVS if pruning ratio is 0.
         if self.video_pruning_rate <= 0:
@@ -893,7 +908,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def forward(
         self, multimodal_params: List[MultimodalParams]
-    ) -> Tuple[List[torch.Tensor], List[List[int] | None]]:
+    ) -> Tuple[List[torch.Tensor], Optional[List[torch.Tensor | None]]]:
         # Group each param into one of three encoder sub-paths and call
         # each encoder once over its bucket. RADIO's temporal path packs
         # each tubelet as its own attention sequence, so cross-request
@@ -1098,19 +1113,24 @@ class NemotronHMultimodalEncoder(NemotronHVisionEncoder):
     def __init__(self, model_config: ModelConfig[transformers.PretrainedConfig], *args, **kwargs):
         super().__init__(model_config)
 
+    @staticmethod
+    def validate_multimodal_request_data(mm_data: Dict[str, Any]) -> None:
+        """Reject audio payloads before the executor schedules the request."""
+        if mm_data.get("audio") is not None:
+            # EPD encoder-only handoff does not own the audio encoder.
+            raise ValueError(
+                "NemotronHMultimodalEncoder currently supports image/video inputs, not audio."
+            )
+        video = mm_data.get("video")
+        if isinstance(video, dict) and video.get("audio") is not None:
+            # TODO(TRTLLM-13129): Add audio support for encoder handoff.
+            raise ValueError(
+                "NemotronHMultimodalEncoder does not yet encode audio extracted from video."
+            )
+
     def forward(self, multimodal_params: List[MultimodalParams]) -> List[torch.Tensor]:
         for param in multimodal_params:
-            if param.multimodal_data.get("audio") is not None:
-                # EPD encoder-only handoff does not own the audio encoder.
-                raise NotImplementedError(
-                    "NemotronHMultimodalEncoder currently supports image/video inputs, not audio."
-                )
-            video = param.multimodal_data.get("video")
-            if video is not None and video.get("audio") is not None:
-                # TODO(TRTLLM-13129): Add audio support for encoder handoff.
-                raise NotImplementedError(
-                    "NemotronHMultimodalEncoder does not yet encode audio extracted from video."
-                )
+            self.validate_multimodal_request_data(param.multimodal_data)
 
         # One `EncoderGroup` per modality — matches how the parent's
         # forward emits one row block per param and lets the framework
@@ -1162,7 +1182,9 @@ class NemotronHMultimodalInputProcessor(
     @property
     def supported_modalities(self) -> frozenset[str]:
         modalities = super().supported_modalities
-        if getattr(self, "_audio_extractor", None) is None:
+        if getattr(self, "_audio_extractor", None) is None or getattr(
+            self, "_mm_encoder_only", False
+        ):
             return modalities - {"audio"}
         return modalities
 
@@ -1231,7 +1253,7 @@ class NemotronHMultimodalInputProcessor(
         self,
         model_path: str,
         config: transformers.PretrainedConfig,
-        tokenizer: transformers.AutoTokenizer,
+        tokenizer: transformers.PreTrainedTokenizerBase | None,
         trust_remote_code: bool = True,
         **kwargs,
     ):
@@ -1406,7 +1428,7 @@ class NemotronHMultimodalInputProcessor(
         return self._config
 
     @property
-    def tokenizer(self) -> transformers.AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -1414,7 +1436,7 @@ class NemotronHMultimodalInputProcessor(
         return self._model_path
 
     @property
-    def processor(self) -> transformers.AutoProcessor:
+    def processor(self) -> "_NemotronImageProcessor":
         return self._processor
 
     @property
@@ -2139,7 +2161,7 @@ class NemotronHMultimodalInputProcessor(
         both streams; at each placeholder boundary, `video_expansions[i]` is
         appended to `expanded` and `video_evs_expansions[i]` to `evs`.
         """
-        text = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+        text: str = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
         placeholder = self.video_context_token  # "<video>"
         segments = text.split(placeholder)
         num_placeholders = len(segments) - 1
@@ -2483,6 +2505,20 @@ class NemotronHMultimodalInputProcessor(
         images = mm_data.get("image", None)
         videos = mm_data.get("video", None)
         audios = mm_data.get("audio", None)
+
+        if getattr(self, "_mm_encoder_only", False):
+            if audios is not None:
+                raise ValueError(
+                    "NemotronHMultimodalEncoder currently supports image/video inputs, not audio."
+                )
+            if (
+                videos is not None
+                and self._audio_extractor is not None
+                and any(getattr(v, "audio", None) is not None for v in videos)
+            ):
+                raise ValueError(
+                    "NemotronHMultimodalEncoder does not yet encode audio extracted from video."
+                )
 
         multimodal_data: Dict[str, Any] = {}
         prompt = text_prompt
@@ -3019,8 +3055,8 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         # to be the LLM-only config and no longer has vision_config /
         # sound_config / force_image_size / etc.
         mm_pretrained = self._mm_model_config.pretrained_config
-        # Normal workers own encoders. MM E/P handoff uses attached embeddings.
-        is_multimodal_encoder_worker = not _is_mm_disagg()
+        # A worker without encoders uses attached embeddings.
+        is_multimodal_encoder_worker = not self._mm_model_config.disable_mm_encoder
         if self.vision_encoder is None and is_multimodal_encoder_worker:
             self.vision_encoder = NemotronHVisionEncoder(self._mm_model_config).eval().to("cuda")
         sound_config = getattr(mm_pretrained, "sound_config", None)
@@ -3109,6 +3145,15 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         """Match the NemotronH backbone's Python disaggregated route."""
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
+    get_recurrent_state_dtype = staticmethod(
+        partial(resolve_text_recurrent_state_dtype, text_field="llm_config")
+    )
+
+    @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the NemotronH language-model config nested under ``llm_config``."""
+        return getattr(pretrained_config, "llm_config", None) or pretrained_config
+
     @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
@@ -3116,14 +3161,22 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         quant_config: Optional["QuantConfig"] = None,
     ) -> "RecurrentStateSpec":
         """Return the NemotronH backbone's declaration, read from ``llm_config``."""
-        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
         return NemotronHForCausalLM.get_recurrent_state_spec(llm_config, quant_config=quant_config)
 
     @staticmethod
     def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the NemotronH backbone's cache manager class."""
-        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
         return NemotronHForCausalLM.get_recurrent_kv_cache_manager_cls(llm_config)
+
+    @staticmethod
+    def get_mamba_lora_projection_dims(
+        pretrained_config: Any,
+    ) -> Optional[tuple[int, int]]:
+        """Return the NemotronH backbone's global Mamba2 LoRA projection dims."""
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
+        return NemotronHForCausalLM.get_mamba_lora_projection_dims(llm_config)
 
     def post_config(self):
         # use llm.config as config for pytorch model engine
@@ -3256,6 +3309,12 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         )
         if needs_sound_encoder and self.sound_encoder is None:
             raise ValueError("Raw audio inputs require a local Nemotron sound encoder.")
+
+    @property
+    def slices_attached_embeddings(self) -> bool:
+        """EVS refreshes raw videos' row counts only in the forward, so with a
+        vision encoder a batch must not mix chunk-local attachments with them."""
+        return self.video_pruning_rate <= 0 or self.vision_encoder is None
 
     def merge_evs_mm_embeds(
         self,

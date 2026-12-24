@@ -39,7 +39,7 @@ from tensorrt_llm._torch.visual_gen.models.flux.joint_proj import FluxJointAttnM
 from tensorrt_llm._torch.visual_gen.models.flux.pos_embed_flux import FluxPosEmbed
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -64,6 +64,21 @@ def _remap_checkpoint_keys(weights: dict) -> dict:
             new_key = new_key.replace(old, new)
         remapped[new_key] = value
     return remapped
+
+
+class _FluxLayerNorm(LayerNorm):
+    """LayerNorm with a FLUX-local deterministic compilation policy.
+
+    When inlined, the enclosing compiled caller supplies the compiler options.
+    """
+
+    @maybe_compile(dynamic=True, options={"deterministic": True})
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor] = ...,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        return super().forward(hidden_states, residual)
 
 
 class _AdaLayerNormBase(nn.Module):
@@ -102,7 +117,7 @@ class _AdaLayerNormBase(nn.Module):
             force_dynamic_quantization=force_dynamic_quant,
             reduce_output=False,
         )
-        self.norm = LayerNorm(
+        self.norm = _FluxLayerNorm(
             hidden_size=embedding_dim,
             eps=eps,
             has_weights=elementwise_affine,
@@ -120,7 +135,7 @@ class AdaLayerNormZero(_AdaLayerNormBase):
     def __init__(self, embedding_dim: int, num_embeddings: Optional[int] = None, **kwargs):
         super().__init__(embedding_dim, num_chunks=6, **kwargs)
 
-    @maybe_compile()
+    @maybe_compile(dynamic=True, options={"deterministic": True})
     def forward(
         self, x: torch.Tensor, emb: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -139,7 +154,7 @@ class AdaLayerNormZeroSingle(_AdaLayerNormBase):
     def __init__(self, embedding_dim: int, **kwargs):
         super().__init__(embedding_dim, num_chunks=3, **kwargs)
 
-    @maybe_compile()
+    @maybe_compile(dynamic=True, options={"deterministic": True})
     def forward(self, x: torch.Tensor, emb: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         emb = self.linear(self.silu(emb))
         shift, scale, gate = emb.chunk(3, dim=1)
@@ -161,7 +176,7 @@ class AdaLayerNormContinuous(_AdaLayerNormBase):
             **kwargs,
         )
 
-    @maybe_compile()
+    @maybe_compile(dynamic=True, options={"deterministic": True})
     def forward(self, x: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
         emb = self.linear(self.silu(emb))
         scale, shift = emb.unsqueeze(1).chunk(2, dim=-1)
@@ -328,10 +343,10 @@ class FluxTransformerBlock(nn.Module):
         )
 
         # FFN normalization (TRT-LLM LayerNorm)
-        self.norm2 = LayerNorm(
+        self.norm2 = _FluxLayerNorm(
             hidden_size=dim, eps=1e-6, has_weights=False, has_bias=False, dtype=dtype
         )
-        self.norm2_context = LayerNorm(
+        self.norm2_context = _FluxLayerNorm(
             hidden_size=dim, eps=1e-6, has_weights=False, has_bias=False, dtype=dtype
         )
 
@@ -659,6 +674,7 @@ class FluxTransformer2DModel(BaseDiffusionModel):
         vgm = model_config.visual_gen_mapping
         num_heads = getattr(model_config.pretrained_config, "num_attention_heads", 24)
         self.sharder = SequenceSharder.from_vgm(vgm, num_attention_heads=num_heads)
+        self._ulysses_size = vgm.ulysses_size if vgm is not None else 1
 
         # Extract pretrained config from model_config
         pretrained_config = model_config.pretrained_config
@@ -899,6 +915,18 @@ class FluxTransformer2DModel(BaseDiffusionModel):
 
         # Shard image tokens (no-op when sharder is inactive).
         hidden_states = self.sharder.shard(hidden_states, dim=1)
+        # Ulysses gathers the [text | image] shards of all ranks in rank order.
+        joint_attention_kwargs = {
+            **(joint_attention_kwargs or {}),
+            "token_tags": modality_tags(
+                *[
+                    (Modality.TEXT, encoder_hidden_states.shape[1]),
+                    (Modality.VISUAL, hidden_states.shape[1]),
+                ]
+                * self._ulysses_size,
+                device=hidden_states.device,
+            ),
+        }
 
         # Dual-stream blocks
         for block in self.transformer_blocks:
@@ -953,10 +981,12 @@ class FluxTransformer2DModel(BaseDiffusionModel):
         if not capturing and cache is not None and all(a is b for a, b in zip(cache[0], inputs)):
             return cache[1]
 
-        if guidance is not None:
-            guidance = guidance.to(dtype) * 1000
-        if self.config.guidance_embeds and guidance is not None:
-            conditions = self.time_text_embed.embed_conditions(pooled_projections, guidance)
+        if isinstance(self.time_text_embed, CombinedTimestepGuidanceTextProjEmbeddings):
+            if guidance is None:
+                raise ValueError("guidance is required for a FLUX model with guidance embeddings")
+            conditions = self.time_text_embed.embed_conditions(
+                pooled_projections, guidance.to(dtype) * 1000
+            )
         else:
             conditions = self.time_text_embed.embed_conditions(pooled_projections)
 

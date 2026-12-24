@@ -17,14 +17,19 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttenti
 from tensorrt_llm._torch.visual_gen.cache.cache_dit_enablers import enable_cache_dit_for_flux3
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import sol_attn_backend
+from tensorrt_llm._torch.visual_gen.kernels.blackwell import pertoken_adaln
 from tensorrt_llm._torch.visual_gen.models.flux3 import Flux3Transformer2DModel
 from tensorrt_llm._torch.visual_gen.models.flux3.packed import bounds, pack
-from tensorrt_llm._torch.visual_gen.models.flux3.transformer_flux3 import Flux3Attention
+from tensorrt_llm._torch.visual_gen.models.flux3.transformer_flux3 import (
+    Flux3Attention,
+    _Flux3Block,
+)
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     CacheDiTConfig,
     QuantAttentionConfig,
     SolAttentionConfig,
+    VCQuantAttentionConfig,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="FLUX 3 forward needs CUDA")
@@ -272,9 +277,7 @@ def sol_attention(backend: str, tau: float = 1.0) -> AttentionConfig:
 
 
 def vc_attention(qk_dtype: str, repair_budget: float) -> AttentionConfig:
-    quant = QuantAttentionConfig(
-        qk_dtype=qk_dtype, v_dtype="fp8", vc_attention=True, vc_repair_budget=repair_budget
-    )
+    quant = VCQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8", repair_budget=repair_budget)
     return AttentionConfig(backend="TRTLLM", quant_attention_config=quant)
 
 
@@ -412,7 +415,7 @@ class VCPreparations:
     the grouped token ranges the attention calls carry."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch):
-        self.prepared, self.attention_calls, self.grouped = 0, 0, set()
+        self.prepared, self.attention_calls, self.grouped, self.tag_layouts = 0, 0, set(), set()
         prepare, attn_impl = visual_trtllm.prepare_vc_operands, Flux3Attention._attn_impl
 
         def counted_prepare(*args, **kwargs):
@@ -422,6 +425,10 @@ class VCPreparations:
         def counted_attn_impl(*args, **kwargs):
             self.attention_calls += 1
             self.grouped.add(kwargs.get("grouped_tokens"))
+            token_tags = kwargs.get("token_tags")
+            self.tag_layouts.add(
+                tuple(token_tags.tolist()) if isinstance(token_tags, torch.Tensor) else token_tags
+            )
             return attn_impl(*args, **kwargs)
 
         monkeypatch.setattr(visual_trtllm, "prepare_vc_operands", counted_prepare)
@@ -448,6 +455,13 @@ def test_vc_attention_matches_diffusers_reference(monkeypatch, flow_map, qk_dtyp
     actual = model(**kwargs, **targets)["x_image"]
     assert calls.prepared == calls.attention_calls > 0
     assert calls.grouped == {None, (0, 28), (0, 32)}
+    from tensorrt_llm._torch.visual_gen.utils import Modality
+
+    assert calls.tag_layouts == {
+        Modality.VISUAL,
+        (0,) * 28 + (1,) * 7,
+        (0,) * 32 + (1,) * 12,
+    }
     expected = reference_outputs(reference, samples, TIMESTEPS, TARGETS if flow_map else None)
     for (start, end), sample_expected in zip(bounds(SHAPES["i2i"][0]), expected):
         assert_parity(actual[start:end], sample_expected, relative_l2=2e-2, cosine=0.9999)
@@ -537,3 +551,31 @@ def test_cache_dit_reuses_each_packed_sample_s_own_joint_residual(flow_map: bool
     for output in outputs:
         for start, end in bounds(SHAPES["i2i"][0]):
             assert_parity(output[start:end], expected[start:end], relative_l2=1e-2, cosine=0.9999)
+
+
+@requires_sm100
+@torch.inference_mode()
+def test_fused_adaln_matches_eager(monkeypatch):
+    """The CuTe DSL LayerNorm + per-token modulate kernel matches the eager expression."""
+    model, _, config = build(True, head_dim=128)  # hidden 256: kernel-eligible
+    blocks = [module for module in model.modules() if isinstance(module, _Flux3Block)]
+    assert blocks and all(block.fused_adaln for block in blocks)
+    samples = make_samples(config, *SHAPES["i2i"])
+    kwargs = packed_inputs(model, samples, TIMESTEPS)
+    targets = target_kwargs(True, TARGETS)
+    calls = []
+    kernel = pertoken_adaln.fused_pertoken_adaln
+
+    def counted(*args, **kwargs):
+        calls.append(args[0].shape)
+        return kernel(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pertoken_adaln, "fused_pertoken_adaln", counted)
+        fused = model(**kwargs, **targets)["x_image"]
+    # Every block normalized through the kernel, not a silent eager fallback.
+    assert len(calls) >= len(blocks)
+    for block in blocks:
+        block.fused_adaln = False
+    eager = model(**kwargs, **targets)["x_image"]
+    assert_parity(fused, eager, relative_l2=1e-2, cosine=0.9999)

@@ -31,9 +31,12 @@
 import copy
 import math
 import os
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 import triton
 import triton.language as tl
 from torch import nn
@@ -55,6 +58,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo, QuantMode
 from ..attention.attention import (maybe_allgather_for_helix_cp,
                                    maybe_slice_for_helix_cp)
 from ..attention.backends import AttentionMetadata
+from ..attention.backends.fmha.registry import FmhaCls
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.mla import MLA
 from ..distributed import (AllReduce, AllReduceFusionOp, AllReduceParams,
@@ -545,6 +549,7 @@ class DeepseekV3WeightLoader:
                     if not is_lite and nvfp4_fused_a:
                         nvfp4_fused_a = weights[
                             f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype == fp4_utils.float4_e2m1x2
+                    q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[
@@ -915,6 +920,7 @@ class DeepseekV32Attention(MLA):
                                        torch.cuda.Stream]] = None,
         mapping_with_cp: Optional[Mapping] = None,
         reduce_output: bool = True,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         config = model_config.pretrained_config
         predicted_tokens_per_seq = model_config.spec_config.tokens_per_gen_step if model_config.spec_config is not None else 1
@@ -941,7 +947,8 @@ class DeepseekV32Attention(MLA):
                          aux_stream_dict=aux_stream_dict,
                          mapping_with_cp=mapping_with_cp,
                          reduce_output=reduce_output,
-                         enable_locality_domain_bf16_linear=True)
+                         enable_locality_domain_bf16_linear=True,
+                         fmha_libs=fmha_libs)
 
         self.kv_a_proj_with_mqa = DeepseekV3Linear(
             config.hidden_size,
@@ -2074,6 +2081,8 @@ class DeepseekV3Model(DecoderModel):
 class DeepseekV3ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV3Model,
                                                         PretrainedConfig]):
 
+    supports_prompt_embeds = True
+
     @classmethod
     def get_preferred_kv_cache_manager_version(cls,
                                                pretrained_config: Any = None
@@ -2139,6 +2148,7 @@ class DeepseekV3ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV3Model,
         self.model_nextn = 0
         if model_config.spec_config is not None and model_config.spec_config.spec_dec_mode.is_mtp_one_model(
         ):
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
             model_nextn = self.config.num_nextn_predict_layers
             # When MTP layers share checkpoint weights (vanilla MTP with
             # max_draft_len > ckpt MTP count), the original checkpoint count is
@@ -2147,7 +2157,7 @@ class DeepseekV3ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV3Model,
                                   None) or self.config.num_nextn_predict_layers)
             self.num_hidden_layers = self.config.num_hidden_layers
             assert ckpt_nextn > 0, "There is not MTP modules in the checkpoint."
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers

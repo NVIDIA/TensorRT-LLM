@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import asyncio
 import collections
 import ctypes
@@ -53,8 +55,11 @@ def print_traceback_on_error(func):
         try:
             return func(*args, **kwargs)
         except Exception as e:
+            # Imported here: executor.utils imports this module.
+            from ..executor.utils import is_request_rejection
             logger_debug(f"Exception in {func.__name__}: {e}\n", "red")
-            traceback.print_exc()
+            if not is_request_rejection(e):  # a client error
+                traceback.print_exc()
             raise e
 
     return wrapper
@@ -274,24 +279,33 @@ def download_hf_model(model: str, revision: Optional[str] = None) -> Path:
 def download_hf_partial(model: str,
                         allow_patterns: List[str],
                         revision: Optional[str] = None) -> Path:
-    """Download a partial model from HuggingFace.
+    """Download a partial model from HuggingFace, preserving ``owner/repo/<subfolder>`` support.
 
     Args:
-        model: The model name or path.
-        revision: The revision to use for the model.
+        model: The model name or path (optionally ``owner/repo/<subfolder>``).
         allow_patterns: The patterns to allow for the model.
+        revision: The revision to use for the model.
 
     Returns:
-        The path to the downloaded model.
+        The path to the downloaded model (or subfolder when specified).
     """
-    with get_file_lock(model):
+    repo_id, subfolder = split_hf_repo_subfolder(model)
+    effective_patterns = ([f"{subfolder}/{p}" for p in allow_patterns]
+                          if subfolder is not None else allow_patterns)
+    with get_file_lock(repo_id):
         hf_folder = snapshot_download(
-            model,
+            repo_id,
             local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             revision=revision,
-            allow_patterns=allow_patterns,
+            allow_patterns=effective_patterns,
             tqdm_class=DisabledTqdm)
-    return Path(hf_folder)
+    model_dir = Path(hf_folder)
+    if subfolder is not None:
+        model_dir = model_dir / subfolder
+        if not model_dir.is_dir():
+            raise FileNotFoundError(
+                f"HuggingFace repo {repo_id} has no subfolder {subfolder!r}.")
+    return model_dir
 
 
 def download_hf_pretrained_config(model: str,
@@ -442,6 +456,10 @@ class AsyncQueue:
     def empty(self) -> bool:
         return not self._q
 
+    def qsize(self) -> int:
+        """Return the number of items available at this instant."""
+        return len(self._q)
+
     def put(self, item) -> None:
         self._q.append(item)
         self._event.set()
@@ -454,6 +472,9 @@ class AsyncQueue:
     # Avoid firing the event in this case.
     def put_nowait(self, item) -> None:
         self._q.append(item)
+
+    def put_front_nowait(self, item: object) -> None:
+        self._q.appendleft(item)
 
     def notify(self) -> None:
         if self._q:
@@ -512,9 +533,7 @@ class _SyncQueue:
         self._aq = queue
         self._loop = loop or asyncio.get_event_loop()
 
-    def put(self, item) -> None:
-        self._aq.put_nowait(item)
-
+    def _notify(self) -> None:
         if not self._loop.is_running():
             raise AsyncQueue.EventLoopShutdownError()
         try:
@@ -524,9 +543,22 @@ class _SyncQueue:
                 raise AsyncQueue.EventLoopShutdownError() from error
             raise
 
+    def put(self, item) -> None:
+        self._aq.put_nowait(item)
+        self._notify()
+
     def put_nowait(self, item) -> None:
         """ Put item without notify the event. """
         self._aq.put_nowait(item)
+
+    def put_front(self, item: object) -> None:
+        """Enqueue ``item`` at the head of the queue and notify the loop."""
+        self._aq.put_front_nowait(item)
+        self._notify()
+
+    def put_front_nowait(self, item: object) -> None:
+        """Enqueue ``item`` at the head of the queue without notifying the loop."""
+        self._aq.put_front_nowait(item)
 
     # Notify many queues in one callback, to cut down context switch overhead.
     @staticmethod
@@ -582,6 +614,34 @@ class _SyncQueue:
                     time.sleep(min(0.01, remaining))
                 else:
                     time.sleep(0.01)
+
+
+def put_queue_front(queue: object,
+                    item: object,
+                    *,
+                    notify: bool = True) -> None:
+    """Enqueue ``item`` ahead of unread entries in a ``_SyncQueue`` or ``queue.Queue``.
+
+    The consumer pops from the left without a lock, so the backlog is never cleared:
+    ``appendleft`` keeps the deque non-empty for a consumer that already saw it non-empty.
+    When ``notify`` is False on a ``_SyncQueue``, the caller is responsible for batch-notifying
+    its event loop via :meth:`_SyncQueue.notify_many`.
+    """
+    if isinstance(queue, _SyncQueue):
+        if notify:
+            queue.put_front(item)
+        else:
+            queue.put_front_nowait(item)
+        return
+    if isinstance(queue, Queue):
+        with queue.not_empty:
+            queue.queue.appendleft(item)
+            queue.unfinished_tasks += 1
+            queue.not_empty.notify()
+        return
+    put = getattr(queue, "put", None)
+    if callable(put):
+        put(item)
 
 
 def get_numa_aware_cpu_affinity(device_id):
@@ -789,6 +849,17 @@ def _reapply_current_thread_affinity_to_all_threads() -> tuple[int, int]:
             f"starting executor threads: {e}.")
         return 0, 0
     return _set_affinity_all_threads(cpus)
+
+
+def worker_affinity_managed() -> bool:
+    """Whether TensorRT-LLM manages its worker threads' CPU affinity.
+
+    False when ``TLLM_NUMA_AWARE_WORKER_AFFINITY`` is set to anything but 1 (the
+    user configures affinity, e.g. with numactl or a container cpuset). Every
+    affinity change of a worker -- ``configure_cpu_affinity`` and the executor
+    thread pinning a model opts into -- follows this one decision.
+    """
+    return os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY") in (None, "1")
 
 
 def configure_cpu_affinity(device_id: int) -> None:

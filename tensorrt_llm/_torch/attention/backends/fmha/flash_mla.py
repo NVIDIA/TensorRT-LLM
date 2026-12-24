@@ -23,11 +23,13 @@ from tensorrt_llm.bindings.internal import thop
 
 from .native import NativeFmha
 from .phased import FmhaParams
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 
+@fmha_lib("flash_mla")
 class FlashMlaFmha(NativeFmha):
     """FlashMLA generation kernels (SM90, 64-token pages, 576-wide latent heads)."""
 

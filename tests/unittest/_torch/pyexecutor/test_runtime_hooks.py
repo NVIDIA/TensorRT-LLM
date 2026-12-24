@@ -27,6 +27,7 @@ from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
     DEFAULT_RUNTIME_HOOKS,
     ExecutorEvents,
     MsaRuntimePolicy,
+    QsaRuntimePolicy,
     RuntimeHooks,
     runtime_hooks_of,
 )
@@ -73,8 +74,22 @@ def test_every_field_defaults_to_off():
             assert all(
                 getattr(value, item.name) in (False, None) for item in dataclasses.fields(value)
             )
+        elif field.name == "prefill_capture_extra_num_tokens":
+            assert value == ()
         else:
             assert value in (False, None), field.name
+
+
+@pytest.mark.parametrize(
+    "hooks, skips",
+    [
+        (RuntimeHooks(), False),
+        (RuntimeHooks(skip_unchanged_draft_block_offsets=True), True),
+    ],
+    ids=["default", "draft_block_offset_skip"],
+)
+def test_the_draft_block_offset_skip_asks_for_private_metadata_buffers(hooks, skips):
+    assert hooks.skips_unchanged_metadata_uploads is skips
 
 
 def test_pack_factory_preserves_the_positional_decode_prologue():
@@ -309,7 +324,9 @@ def test_overlap_loop_scope_stays_off_with_side_streams(monkeypatch, name, value
 # ---------------------------------------------------------------------------------------------
 
 _SEAM_CONSUMERS = (
+    "pyexecutor/engine/runners/decoder/graphs.py",
     "pyexecutor/engine/runners/decoder/inputs.py",
+    "pyexecutor/engine/runners/decoder/warmup.py",
     "pyexecutor/py_executor.py",
 )
 
@@ -343,7 +360,7 @@ class _AllOffWalk:
         self.problems = []
         self.decided = 0
 
-    def report(self, node: ast.AST, what: str) -> None:
+    def report(self, node: ast.stmt, what: str) -> None:
         self.problems.append(f"{self.rel}:{node.lineno}: {what}")
 
     # -- reads of a hook ------------------------------------------------------------------
@@ -771,25 +788,17 @@ def test_executor_loop_cleanup_calls_at_shutdown_after_a_completed_loop(complete
     assert events.calls == (["at_shutdown"] if completed else [])
 
 
-@pytest.mark.parametrize("events", ["none", "without", "with"])
-def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
-    monkeypatch: pytest.MonkeyPatch, events: str
-) -> None:
+def _overlap_executor(monkeypatch, log, declared, policy):
     from tensorrt_llm._torch.pyexecutor import py_executor
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
-    log = []
-    callbacks = types.SimpleNamespace(
-        before_overlap_loop=lambda: log.append("before_overlap_loop"),
-        on_iteration=lambda iteration: log.append(f"on_iteration {iteration}"),
-    )
-    declared = {"none": None, "without": _Events(), "with": callbacks}[events]
 
     monkeypatch.setattr(torch.cuda, "set_device", Mock())
     monkeypatch.setattr(py_executor, "CUASSERT", Mock())
     monkeypatch.setattr(py_executor.cudart, "cudaSetDevice", Mock())
     executor = Mock(
         spec=PyExecutor,
+        _multistep=policy,
+        dist=Mock(),
         device_id=0,
         iter_counter=7,
         is_benchmark_disagg=False,
@@ -808,19 +817,95 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
         enable_attention_dp=False,
     )
     executor._overlap_loop_stream_scope.return_value = contextlib.nullcontext()
+    executor._postlaunch_admission_scope.return_value = contextlib.nullcontext()
     executor._profiler.return_value = contextlib.nullcontext(lambda: log.append("profile step"))
     executor.hang_detector = MagicMock()
     executor.hang_detector.checkpoint.side_effect = [None, None, StopIteration]
     executor.disagg.handle_errors_synced.return_value = False
     executor._check_benchmark_disagg_gate.return_value = (True, False)
     executor._can_queue.return_value = (False, False)
-    batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[])
+    batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[], context_requests=[])
+    if policy is not None:
+        executor.dist.tp_allgather_int64.side_effect = lambda row, **_: torch.tensor([row])
 
     def schedule(**_: object) -> tuple[types.SimpleNamespace, None]:
         log.append(f"schedule {executor.iter_counter}")
         return batch, None
 
     executor._prepare_and_schedule_batch.side_effect = schedule
+    return executor
+
+
+def test_overlap_commits_each_group_sample_and_forwards_the_last_device_state(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.multistep_decode import MultistepDecode
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    request = Mock(py_batch_idx=0)
+    samples = [
+        Mock(
+            requests=[request],
+            runtime_draft_len=5,
+            nonfinite_requests=[],
+            host=Mock(new_tokens_lens=[1]),
+            device=object(),
+        )
+        for _ in range(8)
+    ]
+    policy = Mock(spec=MultistepDecode)
+    policy.admit.side_effect = [(True, 42), (True, 0)]
+    launch = Mock(return_value=samples[1:])
+    monkeypatch.setattr(MultistepDecode, "launch", launch)
+    executor = _overlap_executor(monkeypatch, [], None, policy)
+    batch = Mock(
+        paused_requests=[], encoder_requests=[], context_requests=[], generation_requests=[request]
+    )
+    executor._prepare_and_schedule_batch.side_effect = None
+    executor._prepare_and_schedule_batch.return_value = (batch, None)
+    executor._can_queue.return_value = (True, True)
+    executor._kv_connector_start_batch.return_value = (True, True)
+    executor._step_scope.return_value = contextlib.nullcontext()
+    executor._sample_async.side_effect = [samples[0], Mock()]
+    executor._commit_overlap_samples = types.MethodType(
+        PyExecutor._commit_overlap_samples, executor
+    )
+    executor.perf_manager = Mock(enabled=False)
+    executor.perf_manager.create_timing_events.return_value = (None, None, None)
+    executor.perf_manager.record_perf_events.side_effect = lambda *_: contextlib.nullcontext()
+    executor._intake_window = Mock()
+    executor.kv_cache_transceiver = executor.guided_decoder = executor.speculation_gate = None
+    executor.sampler = Mock()
+    executor.kv_cache_manager = Mock()
+    executor.resource_manager = Mock()
+    executor.is_shutdown = False
+
+    with pytest.raises(StopIteration):
+        PyExecutor._executor_loop_overlap(executor)
+
+    launch.assert_called_once()
+    assert executor._forward_step.call_args.args[1] is samples[-1].device
+    assert [call.args[0] for call in executor._update_requests.call_args_list] == samples
+
+
+@pytest.mark.parametrize("events", ["none", "without", "with", "multistep"])
+def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
+    monkeypatch: pytest.MonkeyPatch, events: str
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    log = []
+    callbacks = types.SimpleNamespace(
+        before_overlap_loop=lambda: log.append("before_overlap_loop"),
+        on_iteration=lambda iteration: log.append(f"on_iteration {iteration}"),
+    )
+    declared = {"none": None, "without": _Events(), "with": callbacks, "multistep": None}[events]
+    policy = None
+    if events == "multistep":
+        from tensorrt_llm._torch.pyexecutor.multistep_decode import MultistepDecode
+
+        policy = MultistepDecode()
+        policy.retry_pending = True
+
+    executor = _overlap_executor(monkeypatch, log, declared, policy)
     with pytest.raises(StopIteration):
         PyExecutor._executor_loop_overlap(executor)
 
@@ -832,6 +917,9 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
         expected.append(f"schedule {iteration}")
     assert log == expected
     assert executor.iter_counter == 9
+    if policy is not None:
+        assert executor.dist.tp_allgather_int64.call_count == 2
+        assert policy.retry_pending
 
 
 # -- a model's own step-input pack --------------------------------------------------------------
@@ -840,9 +928,8 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
 class _RecordingPack:
     """An open step-input pack without device buffers that records what it is asked to stage."""
 
-    def __init__(self, issue_after_prepare: bool) -> None:
+    def __init__(self) -> None:
         self.open = True
-        self.issue_after_prepare = issue_after_prepare
         self.staged_copies = []
 
     def stage(self, dst: torch.Tensor, src: torch.Tensor) -> bool:
@@ -856,25 +943,22 @@ def not_capturing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("issue_after_prepare", "allow_pack"),
-    [(None, True), (False, True), (True, True), (True, False)],
-    ids=["no_pack", "replay_pack", "early_pack", "packing_disabled_for_copy"],
+    ("has_pack", "allow_pack"),
+    [(False, True), (True, True), (True, False)],
+    ids=["no_pack", "replay_pack", "packing_disabled_for_copy"],
 )
 def test_pool_shared_copy_without_skip_cache(
-    issue_after_prepare: bool | None, allow_pack: bool, not_capturing: None
+    has_pack: bool, allow_pack: bool, not_capturing: None
 ) -> None:
     from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 
     dst, src = torch.zeros(3, dtype=torch.int32), torch.arange(1, 4, dtype=torch.int32)
-    pack = None if issue_after_prepare is None else _RecordingPack(issue_after_prepare)
+    pack = _RecordingPack() if has_pack else None
     with h2d_cache.active(None), step_inputs.active(pack):
         assert h2d_cache.copy_h2d_pool_shared(dst, src, pack=allow_pack)
-    should_stage = bool(issue_after_prepare and allow_pack)
     if pack is not None:
-        assert len(pack.staged_copies) == int(should_stage)
-        if should_stage:
-            assert pack.staged_copies[0][0] is dst
-    assert torch.equal(dst, torch.zeros_like(src) if should_stage else src)
+        assert pack.staged_copies == []
+    assert torch.equal(dst, src)
 
 
 class _M3PlainModel(torch.nn.Module):
@@ -964,11 +1048,64 @@ def test_m3_hooks_are_immutable_once_declared():
         (RuntimeHooks(pack_step_inputs=True, skip_greedy_rng_upload=True), False),
         (RuntimeHooks(skip_unchanged_h2d=True), True),
         (RuntimeHooks(msa=MsaRuntimePolicy(skip_unchanged_block_offsets=True)), True),
+        (RuntimeHooks(qsa=QsaRuntimePolicy(steady_decode=True)), True),
     ],
-    ids=["default", "no_skip_of_metadata", "h2d_skip", "msa_block_offset_skip"],
+    ids=[
+        "default",
+        "no_skip_of_metadata",
+        "h2d_skip",
+        "msa_block_offset_skip",
+        "qsa_steady_decode_skip",
+    ],
 )
 def test_m3_every_metadata_upload_skip_asks_for_private_metadata_buffers(hooks, skips):
     assert hooks.skips_unchanged_metadata_uploads is skips
+
+
+def test_cold_page_codec_reused_and_respects_config_precedence(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    codec_calls = []
+    sentinel_model_codec = object()
+    sentinel_cfg_codec = object()
+
+    def make_model_codec(kv_cfg):
+        codec_calls.append(kv_cfg)
+        return sentinel_model_codec
+
+    model = types.SimpleNamespace(runtime_hooks=RuntimeHooks(cold_page_codec=make_model_codec))
+    creator = object.__new__(_util.KvCacheCreator)
+    creator._model_engine = types.SimpleNamespace(model=model)
+    creator._llm_args = types.SimpleNamespace(kv_cache_compression_config=None)
+    creator._cold_page_codec_provider = None
+    creator._cold_page_codec_provider_built = False
+
+    est_cfg, real_cfg = object(), object()
+    first = creator._create_kv_cache_compression_manager(est_cfg)
+    second = creator._create_kv_cache_compression_manager(real_cfg)
+    assert first is sentinel_model_codec
+    assert second is sentinel_model_codec
+    assert codec_calls == [est_cfg]
+
+    model.runtime_hooks = object()
+    with pytest.raises(TypeError, match="runtime_hooks must be a RuntimeHooks"):
+        creator._create_kv_cache_compression_manager(real_cfg)
+
+    # Explicit configuration bypasses even an invalid model declaration.
+    cfg_calls = []
+    monkeypatch.setattr(
+        _util,
+        "create_kv_cache_compression_manager",
+        lambda cfg, **kw: cfg_calls.append((cfg, kw)) or sentinel_cfg_codec,
+    )
+    explicit_cfg = types.SimpleNamespace(algorithm="quantization_for_cold_page")
+    creator._llm_args = types.SimpleNamespace(kv_cache_compression_config=explicit_cfg)
+    creator._cold_page_codec_provider = None
+    creator._cold_page_codec_provider_built = False
+    got = creator._create_kv_cache_compression_manager(real_cfg)
+    assert got is sentinel_cfg_codec
+    assert len(cfg_calls) == 1 and cfg_calls[0][0] is explicit_cfg
+    assert codec_calls == [est_cfg]
 
 
 @pytest.mark.parametrize(
@@ -984,3 +1121,119 @@ def test_m3_every_metadata_upload_skip_asks_for_private_metadata_buffers(hooks, 
 def test_integer_hook_policy_is_decided_only_from_known_values(expression, expected):
     walk = _AllOffWalk("sample.py")
     assert walk.value(ast.parse(expression, mode="eval").body, {}) is expected
+
+
+@pytest.mark.cpu_only
+def test_cold_page_codec_receives_unstripped_kv_cache_config(monkeypatch):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    seen_cfgs = []
+    sentinel_provider = object()
+
+    def _codec(cfg):
+        seen_cfgs.append(cfg)
+        return sentinel_provider
+
+    creator = object.__new__(KvCacheCreator)
+    unstripped = SimpleNamespace(host_cache_size=1 << 20)
+    stripped = SimpleNamespace(host_cache_size=None)
+    creator._kv_cache_config = unstripped
+    creator._llm_args = SimpleNamespace(kv_cache_compression_config=None)
+    creator._cold_page_codec_provider = None
+    creator._cold_page_codec_provider_built = False
+    creator._model_engine = SimpleNamespace(
+        model=SimpleNamespace(runtime_hooks=RuntimeHooks(cold_page_codec=_codec))
+    )
+    p1 = creator._create_kv_cache_compression_manager(stripped)
+    p2 = creator._create_kv_cache_compression_manager(unstripped)
+    assert p1 is sentinel_provider and p2 is sentinel_provider
+    assert seen_cfgs == [unstripped]
+
+
+# ---------------------------------------------------------------------------------------------
+# Opt-ins the engine reads from RuntimeHooks
+# ---------------------------------------------------------------------------------------------
+
+
+def test_extra_prefill_capture_buckets_extend_a_breakable_list():
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import apply_prefill_capture_hooks
+
+    today = list(range(256, 4097, 256))
+    grid = (5120, 6144, 8192, 12287, 12288, 16384)
+    hooks = RuntimeHooks(prefill_capture_extra_num_tokens=grid)
+    final, added, dropped = apply_prefill_capture_hooks(
+        today, hooks, max_num_tokens=16384, breakable=True
+    )
+    assert final == today + list(grid) and added == list(grid) and dropped == []
+    # Above the capturable ceiling they are left out; a configured bucket is not re-added.
+    final, added, _ = apply_prefill_capture_hooks(
+        today + [8192], hooks, max_num_tokens=12288, breakable=True
+    )
+    assert final == sorted(set(today) | {b for b in grid if b <= 12288})
+    assert 8192 not in added and max(added) == 12288
+
+
+def test_extra_prefill_capture_buckets_need_the_min_top_and_obey_the_cap():
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import apply_prefill_capture_hooks
+
+    short = [256, 512, 1024]
+    hooks = RuntimeHooks(
+        prefill_capture_extra_num_tokens=(4096, 8192), prefill_capture_extra_min_top=2048
+    )
+    # A list that tops out below the minimum top gets no extra bucket.
+    final, added, dropped = apply_prefill_capture_hooks(
+        short, hooks, max_num_tokens=16384, breakable=True
+    )
+    assert (final, added, dropped) == (short, [], [])
+    # The cap removes configured and added buckets alike.
+    capped = RuntimeHooks(
+        prefill_capture_extra_num_tokens=(4096, 8192), prefill_capture_max_num_tokens=4096
+    )
+    final, added, dropped = apply_prefill_capture_hooks(
+        [1024, 2048, 6144], capped, max_num_tokens=16384, breakable=True
+    )
+    assert final == [1024, 2048, 4096]
+    assert added == [4096]
+    assert dropped == [6144, 8192]
+
+
+def test_releasing_the_graphs_calls_the_release_hook_after_clearing_them():
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
+
+    events = []
+    model = types.SimpleNamespace(
+        runtime_hooks=RuntimeHooks(prefill_graphs_released=lambda m: events.append(("hook", m)))
+    )
+    graphs = types.SimpleNamespace(
+        model=model,
+        cuda_graph_runner=types.SimpleNamespace(clear=lambda **kwargs: events.append("decode")),
+        breakable_cuda_graph_runner=types.SimpleNamespace(
+            clear=lambda **kwargs: events.append("prefill")
+        ),
+        _release_metadata_graph_arenas=lambda: events.append("arenas"),
+    )
+    DecoderCudaGraphs.release(graphs)
+    assert events == ["decode", "prefill", ("hook", model), "arenas"]
+
+
+@pytest.mark.parametrize(
+    "waiting, states, held",
+    [(["gen", "gen"], [False], False), (["gen", "ctx"], [], True), (["gen"], [True], True)],
+)
+def test_ctx_batch_wait_skip_holds_waiting_or_active_context_work(
+    monkeypatch, waiting, states, held
+):
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(
+        py_executor, "RequestType", types.SimpleNamespace(REQUEST_TYPE_GENERATION_ONLY="gen")
+    )
+    executor = object.__new__(py_executor.PyExecutor)
+    executor.waiting_queue = [
+        types.SimpleNamespace(request=types.SimpleNamespace(request_type=t)) for t in waiting
+    ]
+    executor.active_requests = [types.SimpleNamespace(is_context_init_state=s) for s in states]
+    assert executor._holds_context_work() is held

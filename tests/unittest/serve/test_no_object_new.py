@@ -39,7 +39,7 @@ pytestmark = pytest.mark.cpu_only
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TESTS_ROOT = REPO_ROOT / "tests"
 
-SERVER_CLASSES = ("OpenAIServer", "OpenAIDisaggServer", "CoordinatorServer")
+SERVER_CLASSES = ("OpenAIServer", "OpenAIDisaggServer", "CoordinatorServer", "VisualGenServer")
 
 # Per-file sites that existed when this ratchet landed, as
 # "<enclosing function or class> <server class>" (see find_new_sites), repeated
@@ -64,7 +64,6 @@ BASELINE = {
     ],
     "tests/unittest/disaggregated/test_openai_disagg_server.py": [
         "test_create_client_does_not_register_with_server_metrics_collector OpenAIDisaggServer",
-        "test_http_cluster_storage_request_is_proxied_to_coordinator OpenAIDisaggServer",
         "test_server_keep_alive_timeout_is_passed_to_uvicorn OpenAIDisaggServer",
     ],
     "tests/unittest/disaggregated/test_openai_disagg_service.py": [
@@ -88,25 +87,9 @@ BASELINE = {
     "tests/unittest/executor/test_spec_decode_stats_payload.py": [
         "TestServerOptIn._server OpenAIServer",
     ],
-    "tests/unittest/llmapi/apps/_test_trtllm_serve_profile.py": [
-        "server_with_mock_generator OpenAIServer",
-    ],
     "tests/unittest/llmapi/apps/test_anthropic_routes.py": [
-        "_batch_client OpenAIServer",
-        "_count_tokens_client OpenAIServer",
-        "_disagg_route_client OpenAIDisaggServer",
         "_handle OpenAIDisaggServer",
-        "_make_route_client OpenAIDisaggServer",
-        "_make_route_client OpenAIServer",
         "_streaming_chat_server OpenAIServer",
-        "test_await_disconnected_returns_immediately_for_a_synthetic_request OpenAIServer",
-        "test_batch_routes_are_registered_on_the_standard_server OpenAIServer",
-        "test_batched_message_is_named_after_the_executor_client_id OpenAIServer",
-        "test_count_tokens_honours_the_server_chat_template OpenAIServer",
-        "test_create_batch_at_capacity_is_429_not_400 OpenAIServer",
-        "test_results_of_an_unfinished_batch_are_400_not_404.scenario OpenAIServer",
-        "test_standard_and_disagg_register_messages_route OpenAIDisaggServer",
-        "test_standard_and_disagg_register_messages_route OpenAIServer",
     ],
     "tests/unittest/llmapi/apps/test_context_length_error.py": [
         "_disagg_server OpenAIDisaggServer",
@@ -119,7 +102,6 @@ BASELINE = {
         "_make_server OpenAIServer",
     ],
     "tests/unittest/llmapi/apps/test_render_callers.py": [
-        "TestCountTokens._client OpenAIServer",
         "TestServerInfoFingerprint.test_the_first_call_hashes_off_the_event_loop OpenAIServer",
     ],
     "tests/unittest/llmapi/apps/test_responses_store_replay.py": [

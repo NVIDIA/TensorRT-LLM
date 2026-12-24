@@ -25,12 +25,12 @@ The same settings can be supplied to `LLM()`; advanced callers may pass an expli
 file. The baseline supports native KV-cache estimation; it does not require
 `TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`.
 
-See the [deployment guide](../../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md)
+See the [deployment guide](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md)
 for input staging and the named `TestModelingV2BeamFullModelNvfp4Sm103Tp4` accuracy
 gate. That gate uses the public evaluator's pinned first 100 GSM8K questions with
 a 45-minute test cap and is listed in QA's scheduled functional suite, not automatic
 L0. Defining or scheduling a gate is not evidence that it passed. The
-[public evaluator](../../../../../../examples/llm-api/gsm8k_eval/README.md) also
+[public evaluator](../../../../../examples/llm-api/gsm8k_eval/README.md) also
 supports manual endpoint evaluation and resuming incomplete runs.
 
 ## Configuration and limits

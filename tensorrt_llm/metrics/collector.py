@@ -62,6 +62,30 @@ _PROCESSING_TIME_BUCKETS = (
 )
 
 
+def speculative_config_info(args: "BaseLlmArgs") -> Optional[Dict[str, str]]:
+    """Summarize the speculative-decoding config of ``args`` as string labels.
+
+    Returns None when speculative decoding is not configured. The summary is
+    shared by the Prometheus config-info gauge and the ``/v1/models`` metadata
+    that benchmark clients read to choose their EOS handling.
+    """
+    spec_config_obj = getattr(args, "speculative_config", None) or getattr(
+        args, "decoding_config", None)
+    if spec_config_obj is None:
+        return None
+    speculative_config = {"spec_enabled": "true"}
+    decoding_type = getattr(spec_config_obj, "decoding_type", None)
+    if decoding_type is not None:
+        speculative_config["spec_method"] = str(decoding_type)
+    max_draft_len = getattr(spec_config_obj, "max_draft_len", None)
+    if max_draft_len is not None:
+        speculative_config["spec_num_tokens"] = str(max_draft_len)
+    draft_model = getattr(spec_config_obj, "speculative_model", None)
+    if draft_model is not None:
+        speculative_config["spec_draft_model"] = str(draft_model)
+    return speculative_config
+
+
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.10.0rc1/vllm/engine/metrics.py#L30
 class PrometheusExposure:
     """Collects and logs metrics from TensorRT-LLM engine stats to Prometheus.
@@ -384,6 +408,26 @@ class PrometheusExposure:
                 "Process-lifetime total V2 KV-cache blocks migrated from disk "
                 "to host by the prefetch mechanism. "
                 "Resets only when the serving process restarts."),
+            labelnames=iteration_labelnames)
+        self.kv_cache_alignment_forfeited_connector_tokens_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_alignment_forfeited_connector_tokens_total",
+            documentation=(
+                "Process-lifetime total locally reusable prompt tokens that a "
+                "whole-block KV connector's alignment gave up, and that the "
+                "connector then served. Reported only when a connector requires "
+                "block-aligned reuse. Resets only when the serving process "
+                "restarts."),
+            labelnames=iteration_labelnames)
+        self.kv_cache_alignment_forfeited_recomputed_tokens_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_alignment_forfeited_recomputed_tokens_total",
+            documentation=
+            ("Process-lifetime total locally reusable prompt tokens that a "
+             "whole-block KV connector's alignment gave up, and that were "
+             "recomputed because the connector did not serve them. Reported "
+             "only when a connector requires block-aligned reuse. Resets only "
+             "when the serving process restarts."),
             labelnames=iteration_labelnames)
         self.kv_cache_intra_device_copy_bytes_total = Counter(
             name=self.metric_prefix + "kv_cache_intra_device_copy_bytes_total",
@@ -892,21 +936,7 @@ class PrometheusExposure:
         if ep_size is not None and ep_size > 0:
             parallel_config["expert_parallel_size"] = str(ep_size)
 
-        # Speculative decoding config
-        spec_config_obj = getattr(args, "speculative_config", None) or getattr(
-            args, "decoding_config", None)
-        speculative_config = None
-        if spec_config_obj is not None:
-            speculative_config = {"spec_enabled": "true"}
-            decoding_type = getattr(spec_config_obj, "decoding_type", None)
-            if decoding_type is not None:
-                speculative_config["spec_method"] = str(decoding_type)
-            max_draft_len = getattr(spec_config_obj, "max_draft_len", None)
-            if max_draft_len is not None:
-                speculative_config["spec_num_tokens"] = str(max_draft_len)
-            draft_model = getattr(spec_config_obj, "speculative_model", None)
-            if draft_model is not None:
-                speculative_config["spec_draft_model"] = str(draft_model)
+        speculative_config = speculative_config_info(args)
 
         # KV cache config
         kv_cache_config_obj = getattr(args, "kv_cache_config", None)
@@ -1789,6 +1819,15 @@ class PrometheusExposure:
             iteration_stats.get("kvCacheLevelTiers"), rank)
         self._log_connector_cached_tokens(
             iteration_stats.get("iterConnectorCachedTokens"), rank)
+        for key, counter in (
+            ("iterAlignmentForfeitedConnectorTokens",
+             self.kv_cache_alignment_forfeited_connector_tokens_total),
+            ("iterAlignmentForfeitedRecomputedTokens",
+             self.kv_cache_alignment_forfeited_recomputed_tokens_total),
+        ):
+            count = iteration_stats.get(key)
+            if count:
+                self._log_counter(counter, rank_labels, count)
 
         kv_iter = iteration_stats.get("kvCacheIterationStats")
         kv_iter_by_lifecycle = iteration_stats.get(

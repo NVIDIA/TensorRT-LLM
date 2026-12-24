@@ -31,6 +31,7 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
+from openai.types.responses import ResponseReasoningItem
 from openai.types.responses.tool import FunctionTool
 from starlette.requests import ClientDisconnect
 
@@ -284,7 +285,10 @@ def test_snapshot_lists_reasoning_then_message_then_calls(text, kinds):
     )
     assert [item.type for item in items] == kinds
     if "reasoning" in kinds:
-        assert items[0].content[0].text == _THINK
+        reasoning = items[0]
+        assert isinstance(reasoning, ResponseReasoningItem)
+        assert reasoning.content is not None
+        assert reasoning.content[0].text == _THINK
 
 
 # ---------------------------------------------------------------------------
@@ -524,7 +528,7 @@ def test_streamed_responses_use_wire_field_names():
         token_ids=[1],
         disaggregated_params=None,
     )
-    result = SimpleNamespace(outputs=[output], _done=True, prompt_token_ids=[1], cached_tokens=0)
+    result = SimpleNamespace(outputs=[output], finished=True, prompt_token_ids=[1], cached_tokens=0)
     frames = processor.get_initial_responses() + processor.process_single_output(result)
     frames.append(processor.get_final_response_non_store(result))
 
@@ -549,9 +553,7 @@ def _step(text, diff, done):
         token_ids=[1] * len(text),
         disaggregated_params=None,
     )
-    return SimpleNamespace(
-        outputs=[output], _done=done, prompt_token_ids=[1], cached_tokens=0, finished=done
-    )
+    return SimpleNamespace(outputs=[output], finished=done, prompt_token_ids=[1], cached_tokens=0)
 
 
 def _server_frames(steps, processor=None, fail=None, produced=None):
@@ -574,7 +576,7 @@ def _server_frames(steps, processor=None, fail=None, produced=None):
             text += diff
             result = _step(text, diff, done=fail is None and i == len(steps) - 1)
             step_frames = processor.process_single_output(result)
-            if result._done:
+            if result.finished:
                 step_frames.append(processor.get_final_response_non_store(result))
             for frame in step_frames:
                 produced.append(frame)
@@ -954,13 +956,13 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
     server = object.__new__(OpenAIServer)
     server.model = "test-model"
     server.enable_store = False
-    server._is_visual_gen = False
     server.use_harmony = False
     server.tokenizer = None
     server.model_config = None
     server.processor = None
     server.multimodal_server_config = None
     server.chat_template = None
+    server.allow_request_chat_template = False
     server.tool_parser = None
     server.metrics_collector = None
     server.conversation_store = None
@@ -984,13 +986,13 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
             self._take(_step("", "", done=not steps))
 
         def _take(self, step):
-            self.outputs, self._done, self.finished = step.outputs, step._done, step.finished
+            self.outputs, self.finished = step.outputs, step.finished
 
         def __aiter__(self):
             return self
 
         async def __anext__(self):
-            if self._done:
+            if self.finished:
                 raise StopAsyncIteration
             i, (pause, diff) = self._pending.pop(0)
             await asyncio.sleep(pause)
@@ -1105,7 +1107,7 @@ async def test_a_single_result_from_a_postprocessing_worker_is_streamed(monkeypa
     worker = _processor(request)
     result = _step("Hello", "Hello", done=True)
     frames = worker.process_single_output(result) + [worker.get_final_response_non_store(result)]
-    first = SimpleNamespace(outputs=[SimpleNamespace(_postprocess_result=frames)])
+    first = SimpleNamespace(outputs=[SimpleNamespace(postprocess_result=frames)])
 
     async def generation():
         # Only the frames the worker made: the server must not post-process the result itself.

@@ -1479,8 +1479,9 @@ private:
             // Check TWOSHOT constraint: seq_len >= tp_size
             if (mStrategy == AllReduceStrategyType::TWOSHOT && seq_len < mGroup.size())
             {
-                TLLM_LOG_WARNING("TWOSHOT strategy requires seq_len >= tp_size (%zu < %zu), falling back to ONESHOT",
-                    seq_len, mGroup.size());
+                TLLM_LOG_WARNING_ONCE("allreduce/twoshot_seq_len_fallback",
+                    "TWOSHOT strategy requires seq_len >= tp_size (%zu < %zu), falling back to ONESHOT", seq_len,
+                    mGroup.size());
                 return AllReduceStrategyType::ONESHOT;
             }
             return mStrategy;
@@ -1648,6 +1649,18 @@ namespace
 {
 using TensorScopeInputs = std::pair<std::vector<c10::StorageImpl const*>, int>;
 
+int getTensorScopeDevice(torch::List<torch::Tensor> const& tensors)
+{
+    for (torch::Tensor const& tensor : tensors)
+    {
+        if (tensor.is_cuda())
+        {
+            return tensor.get_device();
+        }
+    }
+    TLLM_THROW("NCCL window tensor scope requires at least one CUDA tensor");
+}
+
 TensorScopeInputs getTensorScopeInputs(torch::List<torch::Tensor> const& tensors)
 {
     std::vector<c10::StorageImpl const*> storages;
@@ -1705,7 +1718,7 @@ void endTrackedNCCLWindowTensorScope(torch::List<torch::Tensor> const& inputs,
     torch::List<torch::Tensor> const& outputs, bool failed, int64_t entryDepth)
 {
 #if ENABLE_MULTI_DEVICE
-    auto const device = getTensorScopeInputs(inputs).second;
+    auto const device = getTensorScopeDevice(inputs);
     auto outputStorages = getTensorStorages(outputs);
     tensorrt_llm::common::nccl_util::NCCLWindowAllocator::getInstance().endTensorLeaseScope(outputStorages, device,
         at::cuda::getCurrentCUDAStream(device), failed,
@@ -1722,6 +1735,19 @@ void endNCCLWindowTensorScope(
     torch::List<torch::Tensor> const& inputs, torch::List<torch::Tensor> const& outputs, bool failed)
 {
     endTrackedNCCLWindowTensorScope(inputs, outputs, failed, -1);
+}
+
+void releaseNCCLWindowTensorScopeLeases(
+    torch::List<torch::Tensor> const& inputs, torch::List<torch::Tensor> const& outputs)
+{
+#if ENABLE_MULTI_DEVICE
+    auto const device = getTensorScopeDevice(inputs);
+    tensorrt_llm::common::nccl_util::NCCLWindowAllocator::getInstance().releaseTensorLeaseScopeLeases(
+        getTensorStorages(outputs), device, at::cuda::getCurrentCUDAStream(device));
+#else
+    (void) inputs;
+    (void) outputs;
+#endif
 }
 
 namespace
@@ -2250,6 +2276,7 @@ std::vector<torch::Tensor> mnnvlFusionAllReduce(torch::Tensor& input, torch::opt
                 "[mnnvlFusionAllReduce] hidden dimension must be divisible by 16 for NVFP4 quantization");
 
             std::vector<int64_t> quantShape(input.sizes().begin(), input.sizes().end());
+            TORCH_CHECK(!quantShape.empty(), "[mnnvlFusionAllReduce] quantized output shape must not be empty");
             quantShape.back() /= 2;
             quantOut = at::detail::empty_cuda(quantShape, FLOAT4_E2M1X2, input.device(), std::nullopt);
             scaleOut
@@ -2560,11 +2587,14 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def("begin_nccl_window_tensor_scope.tracked(Tensor[] inputs) -> int");
     m.def(
         "end_nccl_window_tensor_scope.tracked(Tensor[] inputs, Tensor[] outputs, bool failed, int entry_depth) -> ()");
+    // Releases the innermost scope's leases, except the outputs', as its exit would; the scope stays open.
+    m.def("release_nccl_window_tensor_scope_leases(Tensor[] inputs, Tensor[] outputs) -> ()");
     m.def("set_nccl_window_graph_owner(int owner) -> ()");
     m.def("release_nccl_window_graph_owner(int owner) -> ()");
     m.def("set_nccl_window_allocation_suppressed(bool suppressed) -> bool");
     m.def("get_nccl_window_buffer_release_epoch() -> int");
     m.def("get_nccl_window_usage(int device) -> int[]");
+    m.def("has_requested_nccl_window_buffers() -> bool");
     m.def("promote_nccl_window_buffer_releases(int device, int release_epoch) -> ()");
     m.def(
         "minimax_allreduce_rms("
@@ -2605,6 +2635,7 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
     m.impl("end_nccl_window_tensor_scope", &tensorrt_llm::torch_ext::endNCCLWindowTensorScope);
     m.impl("begin_nccl_window_tensor_scope.tracked", &tensorrt_llm::torch_ext::beginTrackedNCCLWindowTensorScope);
     m.impl("end_nccl_window_tensor_scope.tracked", &tensorrt_llm::torch_ext::endTrackedNCCLWindowTensorScope);
+    m.impl("release_nccl_window_tensor_scope_leases", &tensorrt_llm::torch_ext::releaseNCCLWindowTensorScopeLeases);
     m.impl("is_nccl_window_buffer", &tensorrt_llm::torch_ext::isNCCLWindowBuffer);
     m.impl("minimax_allreduce_rms", &tensorrt_llm::torch_ext::minimax_allreduce_rms);
     m.impl("minimax_allreduce_rms_qk", &tensorrt_llm::torch_ext::minimax_allreduce_rms_qk);
@@ -2649,6 +2680,8 @@ TORCH_LIBRARY_IMPL(trtllm, CatchAll, m)
             return std::vector<int64_t>{static_cast<int64_t>(usage.bufferCount), static_cast<int64_t>(usage.totalBytes),
                 static_cast<int64_t>(usage.inUseBytes)};
         });
+    m.impl("has_requested_nccl_window_buffers",
+        []() { return tensorrt_llm::common::nccl_util::NCCLWindowAllocator::getInstance().hasRequestedBuffers(); });
     m.impl("promote_nccl_window_buffer_releases",
         [](int64_t device, int64_t releaseEpoch)
         {
@@ -2662,6 +2695,7 @@ TORCH_LIBRARY_IMPL(trtllm, CatchAll, m)
     m.impl("set_nccl_window_allocation_suppressed", [](bool) { return false; });
     m.impl("get_nccl_window_buffer_release_epoch", []() { return int64_t{0}; });
     m.impl("get_nccl_window_usage", [](int64_t) { return std::vector<int64_t>{0, 0, 0}; });
+    m.impl("has_requested_nccl_window_buffers", []() { return false; });
     m.impl("promote_nccl_window_buffer_releases", [](int64_t, int64_t) {});
 #endif
 }
@@ -2685,4 +2719,6 @@ TORCH_LIBRARY_IMPL(trtllm, CPU, m)
         [](torch::List<torch::Tensor> const&, torch::List<torch::Tensor> const&, bool, int64_t) { return; });
     m.impl("end_nccl_window_tensor_scope",
         [](torch::List<torch::Tensor> const&, torch::List<torch::Tensor> const&, bool) { return; });
+    m.impl("release_nccl_window_tensor_scope_leases",
+        [](torch::List<torch::Tensor> const&, torch::List<torch::Tensor> const&) { return; });
 }

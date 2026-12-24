@@ -15,7 +15,7 @@
 
 import math
 import os
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from transformers import PretrainedConfig
@@ -27,6 +27,7 @@ from ..model_config import ModelConfig
 from ..modules.multi_stream_utils import maybe_execute_in_parallel
 from ..modules.rms_norm import RMSNorm
 from .attention import Attention
+from .backends.fmha.registry import FmhaCls
 from .backends.interface import PositionalEmbeddingParams
 from .kernels.fused_qk_norm_rope_gate import (fused_qkv_gemma_rmsnorm_rope_gate,
                                               fused_sigmoid_mul_fp8,
@@ -34,6 +35,9 @@ from .kernels.fused_qk_norm_rope_gate import (fused_qkv_gemma_rmsnorm_rope_gate,
 
 _QKV_ROPE_TILING_ENABLED = os.environ.get("TRTLLM_ENABLE_QKV_ROPE_TILING",
                                           "0") == "1"
+
+if TYPE_CHECKING:
+    from .backends.trtllm import TrtllmAttention
 
 
 # Move out from this class
@@ -176,10 +180,10 @@ class QKNormRoPEAttention(Attention):
         mapping_with_cp: Optional[Mapping] = None,
         head_dim: Optional[int] = None,
         use_gqa_decode_fmha: bool = False,
-        cache_context_plan: bool = False,
         fp8_output_gate: bool = False,
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         self.pretrained_config = config.pretrained_config
 
@@ -220,10 +224,10 @@ class QKNormRoPEAttention(Attention):
             mapping_with_cp=mapping_with_cp,
             head_dim=head_dim,
             use_gqa_decode_fmha=use_gqa_decode_fmha,
-            cache_context_plan=cache_context_plan,
             context_fmha_head_dim_per_stage_kv=
             context_fmha_head_dim_per_stage_kv,
             context_last_rows_only=context_last_rows_only,
+            fmha_libs=fmha_libs,
         )
 
         self.q_norm = RMSNorm(hidden_size=self.head_dim,
@@ -301,8 +305,10 @@ class QKNormRoPEAttention(Attention):
                      if use_mrope else position_ids.reshape(-1)).contiguous()
         mrope_section = (tuple(self.pos_embd_params.mrope_section)
                          if use_mrope else None)
-        gqa_decode = (self.attn.gqa_decode_fmha
-                      if attn_metadata is not None else None)
+        gqa_decode = None
+        if attn_metadata is not None:
+            attn: "TrtllmAttention" = self.attn
+            gqa_decode = attn.gqa_decode_fmha
         if gqa_decode is not None and qkv.dtype == torch.bfloat16:
             plan = gqa_decode.kv_append_plan(attn_metadata, qkv.shape[0])
             # The split-KV decode kernel runs the prologue itself when it takes

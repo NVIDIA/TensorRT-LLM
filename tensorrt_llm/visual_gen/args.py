@@ -20,6 +20,7 @@ cross-cutting sub-configs it composes. All fields carry
 subject to breaking changes.
 """
 
+import re
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -261,33 +262,144 @@ class VCQuantAttentionConfig(BaseQuantAttentionConfig):
     )
 
 
+_DECO_MAX_COMPENSATION_CHANNELS = {"nvfp4": 128, "mxfp8": 64}
+DeCoChannels = Annotated[int, Field(ge=0, multiple_of=16, strict=True)]
+DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)]
+
+
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
-    nvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order
-    quantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,
-    or to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config
-    names only the element formats.
+    nvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order
+    quantization error of the scores. The two compensation terms use one shared basis or two
+    separate bases estimated from sampled Q/K rows. qk_smoothing safely centers K and equalizes
+    the per-channel token-normalized peaks of Q and K before the rotation. V is smoothed over
+    blocks of keys and quantized to fp8, or to nvfp4 on SM120.
     """
+
+    class Config(BaseQuantAttentionConfig.Config):
+        json_schema_extra = {
+            "not": {
+                "properties": {
+                    "qk_dtype": {"const": "mxfp8"},
+                    "v_dtype": {"const": "nvfp4"},
+                },
+                "required": ["qk_dtype", "v_dtype"],
+            }
+        }
 
     algorithm: Literal["deco_attention"] = Field(
         "deco_attention",
         status="prototype",
         description="Quantized attention algorithm discriminator.",
     )
-    qk_dtype: Literal["nvfp4"] = Field(
+    qk_dtype: Literal["nvfp4", "mxfp8"] = Field(
         "nvfp4",
         status="prototype",
-        description="Q/K quantization format. nvfp4 is a block-scaled format.",
+        description=(
+            "Q/K quantization format. nvfp4 is the default block-scaled 4-bit format; mxfp8 "
+            "uses block-scaled E4M3 with per-32 UE8M0 scales on B200/GB300/Rubin (SM100, SM103, "
+            "SM107)."
+        ),
     )
     v_dtype: Literal["fp8", "nvfp4"] = Field(
         "fp8",
         status="prototype",
         description=(
-            "V quantization format. fp8 is the 8-bit floating-point element format; nvfp4 is a "
-            "block-scaled format, on SM120."
+            "V quantization format. fp8 is the 8-bit floating-point element format, the default "
+            "on every supported GPU; nvfp4 is a block-scaled format, on SM120."
         ),
     )
+    q_channels: Optional[DeCoChannels] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Compensation channels of the Q-residual term, in multiples of 16. Use 0 to drop "
+            "the term. Defaults to null, which selects the default channel count of the GPU and "
+            "qk_dtype."
+        ),
+    )
+    k_channels: Optional[DeCoChannels] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop "
+            "the term. Defaults to null, which selects the default channel count of the GPU and "
+            "qk_dtype."
+        ),
+    )
+    basis: Literal["shared", "separate"] = Field(
+        "shared",
+        status="prototype",
+        description=(
+            "Bases of the two compensation terms. shared: one basis for both terms, from one "
+            "eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: "
+            "the Q-residual basis from the K Gram matrix and the K-residual basis from the Q "
+            "Gram matrix. Two active terms take a second eigensolve."
+        ),
+    )
+    qk_smoothing: bool = Field(
+        True,
+        strict=True,
+        status="prototype",
+        description=(
+            "Enable fused safe K-centering (midrange-guarded mean) followed by per-channel "
+            "token-normalized peak Q/K equalization (clamped to [1/32, 32]) over a "
+            "deterministic stratified 512-row draw before Hadamard rotation and quantization."
+        ),
+    )
+    q_sample_rate: DeCoSampleRate = Field(
+        1 / 64,
+        status="prototype",
+        description=(
+            "Fraction of the full sequence length, including padding, used to set the Q Gram "
+            "sample budget. In tagged sequences the budget applies to visual rows."
+        ),
+    )
+    k_sample_rate: DeCoSampleRate = Field(
+        1 / 64,
+        status="prototype",
+        description=(
+            "Fraction of the full sequence length, including padding, used to set the K Gram "
+            "sample budget. In tagged sequences the budget applies to visual rows."
+        ),
+    )
+    min_sample_rows: int = Field(
+        1024,
+        ge=1,
+        strict=True,
+        status="prototype",
+        description=(
+            "Minimum sample budget per Gram matrix. Tagged sequences use at most the available "
+            "valid visual rows. Untagged draws may repeat rows from a short valid prefix."
+        ),
+    )
+
+    @field_validator("q_sample_rate", "k_sample_rate", mode="before")
+    @classmethod
+    def _reject_boolean_fraction(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("must be a number, not a boolean")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_deco_attention(self) -> "DeCoQuantAttentionConfig":
+        if self.qk_dtype == "mxfp8" and self.v_dtype == "nvfp4":
+            raise ValueError(
+                "DeCo-Attention does not support qk_dtype='mxfp8' with v_dtype='nvfp4': "
+                "mxfp8 Q/K requires v_dtype='fp8', and v_dtype='nvfp4' requires qk_dtype='nvfp4'."
+            )
+        max_channels = _DECO_MAX_COMPENSATION_CHANNELS[self.qk_dtype]
+        half = max_channels // 2
+        q_channels = half if self.q_channels is None else self.q_channels
+        k_channels = half if self.k_channels is None else self.k_channels
+        if q_channels + k_channels > max_channels:
+            raise ValueError(
+                f"DeCo-Attention with qk_dtype={self.qk_dtype!r} takes at most {max_channels} "
+                f"compensation channels; an unset term takes {half} on the widest supported GPU. "
+                f"Got q_channels={self.q_channels} and k_channels={self.k_channels}."
+            )
+        return self
 
 
 def _quant_attention_tag(value: Any) -> Optional[str]:
@@ -616,6 +728,15 @@ class VAEConfig(StrictBaseModel):
     )
 
 
+_HEAD_WIDTH = r"0*[1-9][0-9]*"
+_HEAD_WIDTH_LIST = rf"{_HEAD_WIDTH}(?:\s*,\s*{_HEAD_WIDTH})*"
+# An explicit plan needs at least one positive width and may include "rest" once.
+_HEAD_PLAN = re.compile(
+    rf"^\s*(?:auto|whole|per_head|rest\s*,\s*{_HEAD_WIDTH_LIST}|"
+    rf"{_HEAD_WIDTH_LIST}(?:\s*,\s*rest(?:\s*,\s*{_HEAD_WIDTH_LIST})?)?)\s*$"
+)
+
+
 class ParallelConfig(StrictBaseModel):
     """Configuration for distributed parallelism across DiT-shaped models.
 
@@ -651,13 +772,27 @@ class ParallelConfig(StrictBaseModel):
         status="prototype",
         description=("Ulysses head-sharding degree. Heads are sharded across ulysses_size GPUs."),
     )
+    ulysses_head_plan: str | None = Field(
+        None,
+        status="prototype",
+        json_schema_extra={"pattern": _HEAD_PLAN.pattern},
+        description=(
+            "Head plan for copy-engine Ulysses on supported attention paths. None (default) uses "
+            "the existing NCCL all-to-all; 'auto' chooses groups from the shape and GPU, "
+            "falling back to NCCL all-to-all when copy engines are "
+            "ineligible. 'whole', 'per_head', or ordered widths such as "
+            "'2,3,2' request copy engines and fail if an eligible call cannot run. Widths must "
+            "cover the local heads and may include one 'rest', as in '1,rest'. Requires "
+            "ulysses_size > 1 and async_ulysses=False."
+        ),
+    )
     async_ulysses: bool = Field(
         False,
         status="prototype",
         description=(
             "Enable the async Ulysses A2A pipeline: overlap per-rank V/Q/K projection compute "
             "with cross-rank symm-mem all-to-all on a dedicated side stream. "
-            "Requires ulysses_size > 1. Defaults to False."
+            "Requires ulysses_size > 1 and ulysses_head_plan=None. Defaults to False."
         ),
     )
     ring_size: int = Field(
@@ -742,9 +877,29 @@ class ParallelConfig(StrictBaseModel):
     def total_parallel_size(self) -> int:
         return self.cfg_size * self.seq_parallel_size
 
+    @staticmethod
+    def _normalize_ulysses_head_plan(value: str) -> str:
+        """Normalize widths before the model's local head count is known."""
+        if not _HEAD_PLAN.fullmatch(value):
+            raise ValueError(
+                "Use 'auto', 'whole', 'per_head', or a split with at least one positive width "
+                "and at most one 'rest'."
+            )
+        return ",".join(part.strip().lstrip("0") for part in value.split(","))
+
+    @field_validator("ulysses_head_plan")
+    @classmethod
+    def _validate_ulysses_head_plan(cls, value: str | None) -> str | None:
+        return None if value is None else cls._normalize_ulysses_head_plan(value)
+
     @model_validator(mode="after")
-    def _validate_async_ulysses(self) -> "ParallelConfig":
+    def _validate_ulysses(self) -> "ParallelConfig":
         if self.async_ulysses:
+            if self.ulysses_head_plan is not None:
+                raise ValueError(
+                    "async_ulysses=True requires ulysses_head_plan=None; got "
+                    f"ulysses_head_plan={self.ulysses_head_plan!r}."
+                )
             if self.ulysses_size == 1:
                 raise ValueError(
                     "async_ulysses=True requires ulysses_size > 1; got "
@@ -757,6 +912,8 @@ class ParallelConfig(StrictBaseModel):
                     "RingAttention wrapper. Set ring_size=1 or async_ulysses=False "
                     f"(got ring_size={self.ring_size})."
                 )
+        if self.ulysses_head_plan is not None and self.ulysses_size == 1:
+            raise ValueError("ulysses_head_plan requires ulysses_size > 1; got ulysses_size=1.")
         return self
 
     @model_validator(mode="after")

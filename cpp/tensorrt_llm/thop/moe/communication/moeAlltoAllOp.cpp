@@ -75,7 +75,7 @@ static constexpr size_t CACHELINE_ALIGNMENT = 128;
 //
 // The MoE all-to-all workspace setup used tensorrt_llm::mpi::MpiComm directly.
 // mpiUtils.h throws "MPI is disabled, DON'T USE MPI" whenever TLLM_DISABLE_MPI=1,
-// which the Ray executor sets for every worker (tensorrt_llm/executor/ray/executor.py), so the
+// which the Ray executor sets for every worker (tensorrt_llm/llmapi/engine_client/ray_executor.py), so the
 // NVLinkOneSided strategy always failed there and silently degraded to
 // NVLinkTwoSided. Route through the Torch process group in that case; the same
 // pattern is already used by cacheTransceiver / allreduceOp via pg_utils.
@@ -305,25 +305,30 @@ SentinelBytesPerRow sentinelBytesPerRow(int64_t topK, SentinelRowBytes const& ro
 struct SentinelRegionBytes
 {
     int64_t state;
-    int64_t payload, scale, weights, idsSet; // landing row groups
-    int64_t landing;                         // all of them
+    int64_t eplbGatheredStats;
+    int64_t payload, scale, weights, eplbStatsSet, idsSet; // landing row groups
+    int64_t landing;                                       // all of them
     int64_t combine;
     int64_t recv;
 };
 
-SentinelRegionBytes sentinelRegionBytes(
-    int64_t epSize, int64_t maxNumTokens, int64_t topK, SentinelRowBytes const& row, int64_t hiddenSize)
+SentinelRegionBytes sentinelRegionBytes(int64_t epSize, int64_t maxNumTokens, int64_t topK, SentinelRowBytes const& row,
+    int64_t hiddenSize, int64_t eplbStatsNumExperts)
 {
     auto aligned = [](int64_t bytes) { return static_cast<int64_t>(alignOffset(bytes, kWorkspaceAlignment)); };
     int64_t const rows = epSize * maxNumTokens; // (source rank, token)
     auto const perRow = sentinelBytesPerRow(topK, row, hiddenSize);
     SentinelRegionBytes bytes{};
     bytes.state = kSentinelSourceMaskOffset + maxNumTokens * static_cast<int64_t>(sizeof(uint64_t));
+    bytes.eplbGatheredStats = epSize * eplbStatsNumExperts * static_cast<int64_t>(sizeof(int32_t));
     bytes.payload = aligned(rows * perRow.payload);
     bytes.scale = aligned(rows * perRow.scale);
     bytes.weights = aligned(rows * perRow.weights);
+    bytes.eplbStatsSet = eplbStatsNumExperts > 0
+        ? aligned(epSize * static_cast<int64_t>(sentinel::topkRowVectors(static_cast<int>(eplbStatsNumExperts))) * 16)
+        : 0;
     bytes.idsSet = aligned(rows * perRow.idsSet);
-    bytes.landing = bytes.payload + bytes.scale + bytes.weights + 2 * bytes.idsSet;
+    bytes.landing = bytes.payload + bytes.scale + bytes.weights + 2 * bytes.eplbStatsSet + 2 * bytes.idsSet;
     bytes.combine = aligned(rows * perRow.combine);
     bytes.recv = rows * perRow.recv
         + tensorrt_llm::kernels::moe_comm::kMaxPayloads * static_cast<int64_t>(CACHELINE_ALIGNMENT);
@@ -344,8 +349,8 @@ void appendSentinelRegions(
         maxNumTokens > 0 && maxNumTokens <= sentinel::kMaxTokensPerRank && maxNumTokens <= layout[MAX_NUM_TOKENS_INDEX],
         "Sentinel token capacity must be in [1, min(", sentinel::kMaxTokensPerRank, ", max_num_tokens)], got ",
         maxNumTokens);
-    auto const bytes
-        = sentinelRegionBytes(epSize, maxNumTokens, topK, sentinelRowBytes(payloadFormat, hiddenSize), hiddenSize);
+    auto const bytes = sentinelRegionBytes(epSize, maxNumTokens, topK, sentinelRowBytes(payloadFormat, hiddenSize),
+        hiddenSize, layout[EPLB_STATS_NUM_EXPERTS_INDEX]);
 
     int64_t offset = layout[WORKSPACE_SIZE_INDEX];
     auto reserve = [&](MoeA2AMetaInfoIndex index, int64_t size)
@@ -359,6 +364,7 @@ void appendSentinelRegions(
         offset += size;
     };
     reserve(SENTINEL_STATE_OFFSET_INDEX, bytes.state);
+    reserve(SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX, bytes.eplbGatheredStats);
     reserve(SENTINEL_LANDING_OFFSET_INDEX, bytes.landing);
     reserve(SENTINEL_COMBINE_LANDING_OFFSET_INDEX, bytes.combine);
     reserve(SENTINEL_RECV_OFFSET_INDEX, bytes.recv);
@@ -375,12 +381,15 @@ sentinel::LandingLayout sentinelLandingLayout(MoeA2AWorkspaceLayout const& layou
 {
     int64_t const hiddenSize = layout[SENTINEL_HIDDEN_SIZE_INDEX];
     auto const bytes = sentinelRegionBytes(layout[EP_SIZE_INDEX], layout[SENTINEL_MAX_NUM_TOKENS_INDEX],
-        layout[TOP_K_INDEX], sentinelRowBytes(layout[SENTINEL_PAYLOAD_FORMAT_INDEX], hiddenSize), hiddenSize);
+        layout[TOP_K_INDEX], sentinelRowBytes(layout[SENTINEL_PAYLOAD_FORMAT_INDEX], hiddenSize), hiddenSize,
+        layout[EPLB_STATS_NUM_EXPERTS_INDEX]);
     sentinel::LandingLayout landing{};
     landing.payloadOffset = layout[SENTINEL_LANDING_OFFSET_INDEX];
     landing.scaleOffset = landing.payloadOffset + bytes.payload;
     landing.weightsOffset = landing.scaleOffset + bytes.scale;
-    landing.idsOffset = landing.weightsOffset + bytes.weights;
+    landing.eplbStatsOffset = landing.weightsOffset + bytes.weights;
+    landing.eplbStatsSetBytes = bytes.eplbStatsSet;
+    landing.idsOffset = landing.eplbStatsOffset + 2 * bytes.eplbStatsSet;
     landing.idsSetBytes = bytes.idsSet;
     landing.combineOffset = layout[SENTINEL_COMBINE_LANDING_OFFSET_INDEX];
     return landing;
@@ -402,7 +411,7 @@ void armSentinelRegions(uint8_t* rankWorkspace, MoeA2AWorkspaceLayout const& lay
         TORCH_CHECK(cudaMemsetAsync(rankWorkspace + begin, value, end - begin, stream) == cudaSuccess,
             "cudaMemsetAsync failed");
     };
-    fillRange(landing.payloadOffset, kDataByte, landing.idsOffset); // payload, scale and weight rows
+    fillRange(landing.payloadOffset, kDataByte, landing.idsOffset); // payload, scale, weight and eplb stats rows
     fillRange(landing.idsOffset, kIdsByte, landing.idsOffset + 2 * landing.idsSetBytes);
     fillRange(landing.combineOffset, kDataByte, layout[SENTINEL_RECV_OFFSET_INDEX]);
 }
@@ -552,7 +561,8 @@ uint8_t* setSentinelWorkspace(
 void sentinelDispatch(torch::Tensor const& tokenSelectedExperts, std::vector<torch::Tensor> const& inputPayloads,
     int64_t expertIdPayloadIndex, torch::Tensor const& workspace, MoeA2AWorkspaceLayout const& layout,
     std::vector<size_t> const& recvOffsets, int64_t runtimeMaxTokensPerRank, int64_t epRank, int64_t epSize,
-    int64_t topK, int64_t numExperts, int64_t invalidExpertId)
+    int64_t topK, int64_t numExperts, int64_t invalidExpertId, std::optional<torch::Tensor> const& eplbLocalStats,
+    int64_t eplbStatsNumExperts)
 {
     sentinel::DispatchParams params{};
     uint8_t* rankWorkspace = setSentinelWorkspace(params, workspace, layout, epRank, epSize);
@@ -611,6 +621,14 @@ void sentinelDispatch(torch::Tensor const& tokenSelectedExperts, std::vector<tor
     params.hasTopkWeights = hasWeights;
     params.weightsBf16 = weightsBf16;
     params.mxScales = payloadFormat == sentinel::PayloadFormat::kMxfp8;
+    if (eplbStatsNumExperts > 0)
+    {
+        params.eplbLocalStats = eplbLocalStats.value().data_ptr<int32_t>();
+        params.eplbGatheredStats
+            = reinterpret_cast<int32_t*>(rankWorkspace + layout[SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX]);
+        params.eplbStatsNumExperts = static_cast<int>(eplbStatsNumExperts);
+        params.eplbLandingRowVectors = sentinel::topkRowVectors(static_cast<int>(layout[EPLB_STATS_NUM_EXPERTS_INDEX]));
+    }
     params.payloadRowBytes = static_cast<int>(row.payload);
     params.scaleRowBytes = static_cast<int>(row.scale);
     params.wireScaleRowBytes = static_cast<int>(row.wireScale);
@@ -844,9 +862,22 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
         return recvTensors;
     };
 
+    auto makeEplbGatheredStats = [&]()
+    {
+        if (enableEplb)
+        {
+            int64_t const statsOffset
+                = offsets[useSentinel ? SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX : EPLB_GATHERED_STATS_OFFSET_INDEX];
+            int* gatheredStatsPtr = reinterpret_cast<int*>(rankWorkSpacePtr + statsOffset);
+            auto statsOptions = workspace.options().dtype(torch::kInt32);
+            return torch::from_blob(gatheredStatsPtr,
+                {static_cast<int64_t>(epSize), static_cast<int64_t>(eplbStatsNumExperts)}, statsOptions);
+        }
+        return torch::empty({0}, workspace.options().dtype(torch::kInt32));
+    };
+
     if (useSentinel)
     {
-        TORCH_CHECK(!enableEplb, "A sentinel dispatch does not gather EPLB statistics");
         // The sentinel kernels never drain or re-arm a masked peer's rows; fault tolerance uses fence.
         TORCH_CHECK(
             !enableRankMask && !hasActiveRankMask(activeRankMask), "A sentinel dispatch does not take a rank mask");
@@ -854,13 +885,13 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
             "A sentinel dispatch needs expert_id_payload_index and invalid_token_expert_id: it fills the expert ids of "
             "rows without a token");
         sentinelDispatch(tokenSelectedExperts, inputPayloads, expertIdPayloadIdx, workspace, offsets,
-            payloadRecvBufferOffsets, runtimeMaxTokensPerRank, epRank, epSize, topK, numExperts, invalidExpertId);
+            payloadRecvBufferOffsets, runtimeMaxTokensPerRank, epRank, epSize, topK, numExperts, invalidExpertId,
+            eplbLocalStats, eplbStatsNumExperts);
         cudaError_t result = cudaGetLastError();
         TORCH_CHECK(
             result == cudaSuccess, "moe_a2a_dispatch sentinel kernel launch failed: ", cudaGetErrorString(result));
         openSentinelRound(rankWorkSpacePtr, SentinelRound{runtimeMaxTokensPerRank, localNumTokens, enableRankMask});
-        return std::make_tuple(
-            makeRecvTensors(), combinePayloadOffset, torch::empty({0}, workspace.options().dtype(torch::kInt32)));
+        return std::make_tuple(makeRecvTensors(), combinePayloadOffset, makeEplbGatheredStats());
     }
 
     // Setup payload descriptors for source data
@@ -954,19 +985,7 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     TORCH_CHECK(result == cudaSuccess, "moe_a2a_dispatch kernel launch failed: ", cudaGetErrorString(result));
 
     std::vector<torch::Tensor> recvTensors = makeRecvTensors();
-
-    torch::Tensor eplbGatheredStats;
-    if (enableEplb)
-    {
-        int* gatheredStatsPtr = reinterpret_cast<int*>(rankWorkSpacePtr + offsets[EPLB_GATHERED_STATS_OFFSET_INDEX]);
-        auto statsOptions = workspace.options().dtype(torch::kInt32);
-        eplbGatheredStats = torch::from_blob(
-            gatheredStatsPtr, {static_cast<int64_t>(epSize), static_cast<int64_t>(eplbStatsNumExperts)}, statsOptions);
-    }
-    else
-    {
-        eplbGatheredStats = torch::empty({0}, workspace.options().dtype(torch::kInt32));
-    }
+    torch::Tensor eplbGatheredStats = makeEplbGatheredStats();
 
     return std::make_tuple(std::move(recvTensors), combinePayloadOffset, std::move(eplbGatheredStats));
 }

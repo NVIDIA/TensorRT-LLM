@@ -2399,6 +2399,13 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         return True
 
 
+Sm107BlockScaledPersistentDenseGemmKernel.kernel.set_name_prefix(
+    Sm107BlockScaledPersistentDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # Mixed-cluster variant kept in this file with the base Rubin NVFP4 kernel.
 class Sm107BlockScaledPersistentDenseGemmMixedClustersKernel(
     Sm107BlockScaledPersistentDenseGemmKernel

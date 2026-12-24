@@ -69,13 +69,15 @@ def _routing_model(expand_timesteps: bool, token_sharded_tp: bool = False):
     return model
 
 
-def _run(model) -> torch.Tensor:
-    timestep = torch.tensor([0.25, 0.75])
-    model(
+def _run(model, timestep: torch.Tensor | None = None) -> torch.Tensor:
+    if timestep is None:
+        timestep = torch.tensor([0.25, 0.75])
+    output = model(
         hidden_states=torch.zeros(2, 8, 1, 1, 3),
         timestep=timestep,
         encoder_hidden_states=torch.zeros(2, 1, 8),
     )
+    assert output.shape == (2, 3, 8)
     return timestep
 
 
@@ -83,12 +85,13 @@ def _run(model) -> torch.Tensor:
     ("expand_timesteps", "expected_temb_shape"),
     [(False, (2, 6, 8)), (True, (2, 3, 6, 8))],
 )
+@pytest.mark.parametrize("shared_timestep", [False, True], ids=["per_sample", "shared"])
 def test_uniform_timestep_modulation_routing(
-    expand_timesteps: bool, expected_temb_shape: tuple[int, ...]
+    expand_timesteps: bool, expected_temb_shape: tuple[int, ...], shared_timestep: bool
 ) -> None:
     """Wan 5B expands T2V modulation only after the condition embedder."""
     model = _routing_model(expand_timesteps)
-    timestep = _run(model)
+    timestep = _run(model, torch.tensor([0.25] if shared_timestep else [0.25, 0.75]))
 
     timestep_call = model.condition_embedder.call_args
     assert timestep_call.kwargs["timestep_seq_len"] is None

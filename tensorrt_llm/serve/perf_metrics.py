@@ -47,24 +47,19 @@ Streaming responses carry the same fields in a named SSE event after ``[DONE]``:
     }
 """
 
-import asyncio
 import json
 import math
-import os
-import socket
 import threading
-import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import _input_processing_observer
+from tensorrt_llm.serve._base.jsonl_writer import JsonlRecordWriter
 from tensorrt_llm.serve._perf_metrics_schema import (
     SERVER_TIMING_HEADER,
     DisaggPerfMetricsRecord,
@@ -203,9 +198,11 @@ class DisaggPerfMetricsCollector:
 START_END_TIME_HEADER = "X-TRTLLM-Start-End-Time"
 STEP_METRICS_HEADER = "X-TRTLLM-Step-Metrics"
 CTX_CHUNK_METRICS_HEADER = "X-TRTLLM-Ctx-Chunk-Metrics"
+ENGINE_CLOCK_SYNC_HEADER = "X-TRTLLM-Engine-Clock-Sync"
 SSE_METRICS_EVENT = "trtllm.perf_metrics"
 RETURN_METRICS_HEADER = "X-TRTLLM-return-metrics"
 CLOCK_SYNC_HEADER = "X-TRTLLM-Clock-Sync"
+CROSS_HOST_ORDERING_INDETERMINABLE = "indeterminable"
 _RETURN_METRICS_HEADER_BYTES = RETURN_METRICS_HEADER.lower().encode()
 _CLOCK_SYNC_HEADER_BYTES = CLOCK_SYNC_HEADER.encode()
 
@@ -250,11 +247,159 @@ def _to_reference_time(
     return adjusted_clock.to_reference_time(value)
 
 
+_CROSS_HOST_EVENT_PAIRS = (
+    ("server_arrival_to_engine_arrival", "server_arrival_time", "arrival_time"),
+    ("engine_first_token_to_server_first_token", "first_token_time", "server_first_token_time"),
+)
+
+
+def assess_cross_host_ordering(
+    ts_a: Optional[float],
+    ts_b: Optional[float],
+    error_bound_s: Optional[float],
+    *,
+    calibrated: bool = True,
+) -> str:
+    """Classify the ordering between two cross-host timestamps under an error bound.
+
+    Returns ``"before"`` when ``ts_a + error_bound_s < ts_b``, ``"after"`` when
+    ``ts_b + error_bound_s < ts_a``, and ``"indeterminable"`` when the clock is
+    uncalibrated, either timestamp/bound is missing or non-finite, or the error
+    bound spans the gap ``|ts_b - ts_a|``.
+    """
+    if (
+        not calibrated
+        or ts_a is None
+        or ts_b is None
+        or error_bound_s is None
+        or not (math.isfinite(ts_a) and math.isfinite(ts_b) and math.isfinite(error_bound_s))
+        or error_bound_s < 0.0
+    ):
+        return CROSS_HOST_ORDERING_INDETERMINABLE
+    delta = ts_b - ts_a
+    if abs(delta) <= error_bound_s:
+        return CROSS_HOST_ORDERING_INDETERMINABLE
+    return "before" if delta > 0.0 else "after"
+
+
+_MAX_CLOCK_SYNC_ERROR_BOUND_MS = 1e12
+_MAX_CLOCK_SYNC_ERROR_BOUND_S = _MAX_CLOCK_SYNC_ERROR_BOUND_MS / 1000.0
+
+
+def _finite_float(
+    value: object, *, min_value: Optional[float] = None, max_value: Optional[float] = None
+) -> Optional[float]:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    out = float(value)
+    if not math.isfinite(out):
+        return None
+    if (min_value is not None and out < min_value) or (max_value is not None and out > max_value):
+        return None
+    return out
+
+
+def _evaluate_cross_host_clock_sync(
+    timing_metrics: Mapping[str, object],
+    *,
+    calibrated: bool,
+    error_bound_s: Optional[float],
+) -> dict[str, object]:
+    valid_bound = (
+        _finite_float(error_bound_s, min_value=0.0, max_value=_MAX_CLOCK_SYNC_ERROR_BOUND_S)
+        if calibrated
+        else None
+    )
+    indeterminable_pairs: List[str] = []
+    for pair_name, field_a, field_b in _CROSS_HOST_EVENT_PAIRS:
+        val_a = timing_metrics.get(field_a)
+        val_b = timing_metrics.get(field_b)
+        if val_a is None and val_b is None:
+            continue
+        verdict = assess_cross_host_ordering(
+            _finite_float(val_a),
+            _finite_float(val_b),
+            valid_bound,
+            calibrated=calibrated,
+        )
+        if verdict == CROSS_HOST_ORDERING_INDETERMINABLE:
+            indeterminable_pairs.append(pair_name)
+    return {
+        "calibrated": bool(calibrated and valid_bound is not None),
+        "error_bound_ms": None if valid_bound is None else valid_bound * 1000.0,
+        "ordering_indeterminable": (not calibrated)
+        or valid_bound is None
+        or bool(indeterminable_pairs),
+        "indeterminable_pairs": indeterminable_pairs,
+    }
+
+
+def build_engine_clock_sync_header(clock_sync: Mapping[str, object]) -> str:
+    """Serialize remote engine clock calibration state for cross-hop propagation."""
+    calibrated = bool(clock_sync.get("calibrated"))
+    err_ms = _finite_float(
+        clock_sync.get("error_bound_ms"), min_value=0.0, max_value=_MAX_CLOCK_SYNC_ERROR_BOUND_MS
+    )
+    if calibrated and err_ms is not None:
+        return f"calibrated=1;err_ms={err_ms:.6f}"
+    return "calibrated=0"
+
+
+def parse_engine_clock_sync_header(value: Optional[str]) -> Optional[tuple[bool, Optional[float]]]:
+    """Parse ``X-TRTLLM-Engine-Clock-Sync`` into ``(calibrated, error_bound_s)``.
+
+    Supports comma-joined multi-record headers by taking the conservative
+    aggregate (uncalibrated if any segment is uncalibrated, otherwise the
+    maximum error bound across segments).
+    """
+    if not value:
+        return None
+    seen = False
+    all_calibrated = True
+    max_err_s: Optional[float] = None
+    for segment in value.split(","):
+        segment = segment.strip()
+        if not segment:
+            continue
+        parts: Dict[str, str] = {}
+        for token in segment.split(";"):
+            key, sep, raw = token.strip().partition("=")
+            if sep and key:
+                parts[key.strip()] = raw.strip()
+        if "calibrated" not in parts:
+            continue
+        seen = True
+        if parts["calibrated"] != "1":
+            all_calibrated = False
+            continue
+        raw_err = parts.get("err_ms")
+        if raw_err is None:
+            all_calibrated = False
+            continue
+        try:
+            err_ms = _finite_float(
+                float(raw_err), min_value=0.0, max_value=_MAX_CLOCK_SYNC_ERROR_BOUND_MS
+            )
+        except ValueError:
+            err_ms = None
+        if err_ms is None:
+            all_calibrated = False
+            continue
+        err_s = err_ms / 1000.0
+        max_err_s = err_s if max_err_s is None else max(max_err_s, err_s)
+    if not seen:
+        return None
+    if not all_calibrated or max_err_s is None:
+        return (False, None)
+    return (True, max_err_s)
+
+
 def build_request_metrics_record(
     result: Any,
     raw_request: Any = None,
     phase: str = "server",
     adjusted_clock: Optional[AdjustedSteadyClock] = None,
+    engine_clock_calibration: Optional[Mapping[str, object]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Convert a completed RequestOutput metrics snapshot to JSON-safe data."""
     if not result or not getattr(result, "outputs", None):
@@ -293,6 +438,17 @@ def build_request_metrics_record(
         }
     if getattr(result, "time_breakdown_metrics", None) is not None:
         phase_record["time_breakdown_metrics"] = result.time_breakdown_metrics
+    if engine_clock_calibration is not None and not engine_clock_calibration.get("is_local", False):
+        err_ms = _finite_float(
+            engine_clock_calibration.get("error_bound_ms"),
+            min_value=0.0,
+            max_value=_MAX_CLOCK_SYNC_ERROR_BOUND_MS,
+        )
+        phase_record["clock_sync"] = _evaluate_cross_host_clock_sync(
+            timing_metrics,
+            calibrated=bool(engine_clock_calibration.get("calibrated", False)),
+            error_bound_s=None if err_ms is None else err_ms / 1000.0,
+        )
 
     record: Dict[str, Any] = {
         "schema_version": _SCHEMA_VERSION,
@@ -326,6 +482,7 @@ def build_metrics_headers(records: List[Dict[str, Any]]) -> Dict[str, str]:
         START_END_TIME_HEADER: [],
         STEP_METRICS_HEADER: [],
         CTX_CHUNK_METRICS_HEADER: [],
+        ENGINE_CLOCK_SYNC_HEADER: [],
     }
     for record in records:
         for phase, phase_record in record.get("phases", {}).items():
@@ -396,6 +553,10 @@ def build_metrics_headers(records: List[Dict[str, Any]]) -> Dict[str, str]:
                 if inherited.get(header):
                     values[header].append(inherited[header])
 
+            clock_sync = phase_record.get("clock_sync")
+            if isinstance(clock_sync, dict):
+                values[ENGINE_CLOCK_SYNC_HEADER].append(build_engine_clock_sync_header(clock_sync))
+
     return {header: ", ".join(items) for header, items in values.items() if items}
 
 
@@ -404,6 +565,7 @@ def build_metrics_record_from_headers(
     phase: str,
     request_id: str = "",
     adjusted_clock: Optional[AdjustedSteadyClock] = None,
+    http_error_bound_s: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build a request-local phase from standard metrics fields."""
     metrics_headers = {}
@@ -418,6 +580,15 @@ def build_metrics_record_from_headers(
             metrics_headers[header_name] = value.replace("server_", f"{phase}_").replace(
                 "server-", f"{phase}-"
             )
+    parsed_engine_clock = parse_engine_clock_sync_header(headers.get(ENGINE_CLOCK_SYNC_HEADER))
+    if parsed_engine_clock is not None:
+        eng_calibrated, eng_err_s = parsed_engine_clock
+        metrics_headers[ENGINE_CLOCK_SYNC_HEADER] = build_engine_clock_sync_header(
+            {
+                "calibrated": eng_calibrated,
+                "error_bound_ms": None if eng_err_s is None else eng_err_s * 1000.0,
+            }
+        )
     if not metrics_headers:
         return None
     timing_metrics = {}
@@ -467,6 +638,23 @@ def build_metrics_record_from_headers(
         phase_record["input_processing_metrics"] = input_metrics
     if timing_metrics:
         phase_record["timing_metrics"] = timing_metrics
+    if parsed_engine_clock is not None:
+        eng_calibrated, eng_err_s = parsed_engine_clock
+        http_bound = _finite_float(
+            http_error_bound_s, min_value=0.0, max_value=_MAX_CLOCK_SYNC_ERROR_BOUND_S
+        )
+        # Both timestamps of each intra-worker pair come from the same worker
+        # response and receive the same HTTP clock offset correction, so the
+        # HTTP hop cancels out in their difference. Evaluate ordering from the
+        # engine-to-frontend bound alone and report the HTTP hop separately.
+        clock_sync = _evaluate_cross_host_clock_sync(
+            timing_metrics,
+            calibrated=eng_calibrated,
+            error_bound_s=eng_err_s,
+        )
+        clock_sync["http_calibrated"] = http_bound is not None
+        clock_sync["http_error_bound_ms"] = None if http_bound is None else http_bound * 1000.0
+        phase_record["clock_sync"] = clock_sync
     return {
         "schema_version": _SCHEMA_VERSION,
         "request_id": request_id,
@@ -476,20 +664,14 @@ def build_metrics_record_from_headers(
     }
 
 
-def build_clock_sync_header(receive_time: float, transmit_time: float) -> str:
-    """Serialize worker receive/transmit timestamps for clock normalization."""
-    return f"receive;ts={receive_time:.9f}, transmit;ts={transmit_time:.9f}"
-
-
-def adjusted_clock_from_headers(
-    headers: Any,
+def _parse_clock_sync_timestamps(
+    headers: Mapping[str, str],
     originate_time: float,
     destination_time: float,
-) -> AdjustedSteadyClock:
-    """Build a clock that maps response timestamps to the client clock."""
+) -> Optional[tuple[float, float]]:
     value = headers.get(CLOCK_SYNC_HEADER)
     if not value:
-        return AdjustedSteadyClock()
+        return None
 
     timestamps = {}
     for item in value.split(","):
@@ -499,24 +681,76 @@ def adjusted_clock_from_headers(
                 timestamps[name] = float(timestamp)
             except ValueError:
                 logger.warning("Ignoring invalid clock sync timestamp: %s", timestamp)
-                return AdjustedSteadyClock()
+                return None
 
     try:
         receive_time = timestamps["receive"]
         transmit_time = timestamps["transmit"]
     except KeyError:
         logger.warning("Ignoring incomplete clock sync header: %s", value)
-        return AdjustedSteadyClock()
+        return None
 
     values = (originate_time, receive_time, transmit_time, destination_time)
     if not all(math.isfinite(timestamp) for timestamp in values):
         logger.warning("Ignoring non-finite clock sync header: %s", value)
-        return AdjustedSteadyClock()
+        return None
+    if destination_time < originate_time or transmit_time < receive_time:
+        logger.warning("Ignoring inconsistent clock sync header: %s", value)
+        return None
+    return (receive_time, transmit_time)
 
+
+def clock_sync_from_headers(
+    headers: Mapping[str, str],
+    originate_time: float,
+    destination_time: float,
+) -> tuple[AdjustedSteadyClock, Optional[float]]:
+    """Parse ``X-TRTLLM-Clock-Sync`` once into ``(adjusted_clock, error_bound_s)``.
+
+    Assumes equal steady-clock rates across the orchestrator and worker. If worker
+    dwell exceeds client elapsed time, returns the midpoint offset clock and sets
+    ``error_bound_s`` to ``None``.
+    """
+    parsed = _parse_clock_sync_timestamps(headers, originate_time, destination_time)
+    if parsed is None:
+        return AdjustedSteadyClock(), None
+    receive_time, transmit_time = parsed
     # NTP offset is worker clock minus client clock. Metrics need the inverse
     # correction because combined disaggregated records use the client clock.
     offset = ((receive_time - originate_time) + (transmit_time - destination_time)) / 2
-    return AdjustedSteadyClock(-offset)
+    excess = (destination_time - originate_time) - (transmit_time - receive_time)
+    error_bound_s = None if excess < 0.0 else excess / 2.0
+    return AdjustedSteadyClock(-offset), error_bound_s
+
+
+def clock_sync_error_bound_from_headers(
+    headers: Mapping[str, str],
+    originate_time: float,
+    destination_time: float,
+) -> Optional[float]:
+    """Compute the worst-case asymmetric-delay bound (seconds) from ``X-TRTLLM-Clock-Sync``.
+
+    Assumes equal steady-clock rates across the orchestrator and worker. Returns
+    ``None`` when the worker dwell exceeds the client elapsed time (indicating
+    differing clock rates or a worker clock-offset step during the request).
+    """
+    _, error_bound_s = clock_sync_from_headers(headers, originate_time, destination_time)
+    return error_bound_s
+
+
+def build_clock_sync_header(receive_time: float, transmit_time: float) -> str:
+    """Serialize worker receive/transmit timestamps for clock normalization."""
+    return f"receive;ts={receive_time:.9f}, transmit;ts={transmit_time:.9f}"
+
+
+def adjusted_clock_from_headers(
+    headers: Mapping[str, str],
+    originate_time: float,
+    destination_time: float,
+) -> AdjustedSteadyClock:
+    """Build a clock that maps response timestamps to the client clock."""
+    adjusted_clock, _ = clock_sync_from_headers(headers, originate_time, destination_time)
+    return adjusted_clock
 
 
 def _limit_metrics_headers(headers: Dict[str, str]) -> Dict[str, str]:
@@ -532,7 +766,7 @@ def _limit_metrics_headers(headers: Dict[str, str]) -> Dict[str, str]:
     return {
         name: value
         for name, value in headers.items()
-        if name in (SERVER_TIMING_HEADER, START_END_TIME_HEADER)
+        if name in (SERVER_TIMING_HEADER, START_END_TIME_HEADER, ENGINE_CLOCK_SYNC_HEADER)
     }
 
 
@@ -583,6 +817,8 @@ def _jsonl_perf_metrics(phase_record: Dict[str, Any]) -> PerfMetrics:
         perf_metrics["speculative_decoding"] = phase_record["speculative_decoding"]
     if "input_processing_metrics" in phase_record:
         perf_metrics["input_processing_metrics"] = phase_record["input_processing_metrics"]
+    if "clock_sync" in phase_record:
+        perf_metrics["clock_sync"] = phase_record["clock_sync"]
 
     timing_metrics = dict(perf_metrics.get("timing_metrics", {}))
     if not timing_metrics.get("kv_cache_size"):
@@ -670,136 +906,28 @@ def _jsonl_record(record: Dict[str, Any]) -> PerfMetricsRecord:
     return disagg_record
 
 
-class PerfMetricsJsonlWriter:
-    """Best-effort bounded JSONL writer shared by both serving apps."""
+class PerfMetricsJsonlWriter(JsonlRecordWriter):
+    """Best-effort bounded JSONL writer shared by both serving apps.
+
+    One ``perf_metrics-<server_kind>-<hostname>-<pid>-<timestamp>.jsonl`` file per server
+    process, each completed request record written in the :mod:`_perf_metrics_schema` shape.
+    """
+
+    # ``_jsonl_record`` raises KeyError for a record without the phases the schema needs.
+    malformed_record_errors = (KeyError, *JsonlRecordWriter.malformed_record_errors)
 
     def __init__(self, output_dir: Optional[str], server_kind: str):
-        self._output_dir = Path(output_dir) if output_dir else None
-        self._server_kind = server_kind
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=_WRITER_QUEUE_SIZE)
-        self._task: Optional[asyncio.Task] = None
-        self._path: Optional[Path] = None
-        self.dropped_records = 0
-        self._write_error_count = 0
-        self._unexpected_error_counts: dict[str, int] = {}
+        super().__init__(
+            output_dir,
+            file_prefix=f"perf_metrics-{server_kind}",
+            subject="performance metrics",
+            queue_size=_WRITER_QUEUE_SIZE,
+            batch_size=_WRITER_BATCH_SIZE,
+            shutdown_timeout=_WRITER_SHUTDOWN_TIMEOUT_SECONDS,
+        )
 
-    async def start(self) -> None:
-        if self._output_dir is None or self._task is not None:
-            return
-        try:
-            self._output_dir.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            filename = (
-                f"perf_metrics-{self._server_kind}-{socket.gethostname()}-"
-                f"{os.getpid()}-{timestamp}.jsonl"
-            )
-            self._path = self._output_dir / filename
-            self._task = asyncio.create_task(self._run())
-        except OSError as error:
-            logger.error("Disabling performance metrics JSONL output: %s", error)
-            self._output_dir = None
-
-    def submit(self, record: Dict[str, Any]) -> None:
-        if self._task is None:
-            return
-        try:
-            self._queue.put_nowait(record)
-        except asyncio.QueueFull:
-            self.dropped_records += 1
-            if self.dropped_records == 1 or self.dropped_records % 1000 == 0:
-                logger.warning("Dropped %d performance metrics records", self.dropped_records)
-
-    async def close(self) -> None:
-        if self._task is None:
-            return
-        task = self._task
-        try:
-            await asyncio.wait_for(
-                self._queue.put(None),
-                timeout=_WRITER_SHUTDOWN_TIMEOUT_SECONDS,
-            )
-            await asyncio.wait_for(task, timeout=_WRITER_SHUTDOWN_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Timed out flushing performance metrics JSONL; dropping remaining records"
-            )
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        finally:
-            self._task = None
-
-    async def _run(self) -> None:
-        """Drain queued records into the JSONL file until ``close()`` stops the writer.
-
-        This task is the queue's only consumer: if an exception ended it, ``submit()`` would
-        keep accepting records that are never written. A record or batch that fails for an
-        unexpected reason is therefore dropped and logged, and the loop goes on.
-        ``asyncio.CancelledError`` is not an ``Exception``, so ``close()`` can still cancel it.
-        """
-        stop = False
-        while not stop:
-            item = await self._queue.get()
-            if item is None:
-                return
-            records = [item]
-            while len(records) < _WRITER_BATCH_SIZE:
-                try:
-                    item = self._queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if item is None:
-                    stop = True
-                    break
-                records.append(item)
-            serialized = []
-            for record in records:
-                try:
-                    item = _jsonl_record(record)
-                    serialized.append(
-                        json.dumps(item, separators=(",", ":"), allow_nan=False) + "\n"
-                    )
-                except (KeyError, TypeError, ValueError) as error:
-                    self.dropped_records += 1
-                    if self.dropped_records == 1 or self.dropped_records % 1000 == 0:
-                        logger.warning("Dropped malformed performance metrics record: %s", error)
-                except Exception as error:
-                    self._drop_after_unexpected_error(1, "serialize", error)
-            if not serialized:
-                continue
-            try:
-                data = "".join(serialized)
-                await asyncio.to_thread(self._write, data)
-            except OSError as error:
-                self.dropped_records += len(serialized)
-                self._write_error_count += 1
-                if self._write_error_count == 1:
-                    logger.warning("Failed to write performance metrics JSONL: %s", error)
-            except Exception as error:
-                self._drop_after_unexpected_error(len(serialized), "write", error)
-
-    def _drop_after_unexpected_error(self, num_records: int, stage: str, error: Exception) -> None:
-        """Count records lost to an unexpected exception and log it, rate-limited.
-
-        Each stage has its own rate limit so its first failure is always logged.
-        The message carries the traceback, which shows where serializing or writing failed.
-        """
-        self.dropped_records += num_records
-        count = self._unexpected_error_counts.get(stage, 0) + 1
-        self._unexpected_error_counts[stage] = count
-        if count == 1 or count % 1000 == 0:
-            logger.error(
-                "Dropped %d performance metrics record(s) that failed to %s (%s: %s)\n%s",
-                num_records,
-                stage,
-                type(error).__name__,
-                error,
-                "".join(traceback.format_exception(error)).rstrip(),
-            )
-
-    def _write(self, data: str) -> None:
-        if self._path is not None:
-            with self._path.open("a", encoding="utf-8") as output:
-                output.write(data)
+    def _serialize(self, record: Dict[str, Any]) -> str:
+        return super()._serialize(_jsonl_record(record))
 
 
 def build_metrics_sse_event(headers: Dict[str, str]) -> bytes:

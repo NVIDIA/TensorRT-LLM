@@ -1,97 +1,184 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+import contextlib
 
 import pytest
 import torch
-from transformers import Phi3Config
-from transformers import Phi3ForCausalLM as HFPhi3ForCausalLM
+import transformers
 
-from tensorrt_llm._torch.attention.backends.trtllm import \
-    TrtllmAttentionMetadata
-from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.models.modeling_phi3 import (Phi3DecoderLayer,
-                                                      Phi3ForCausalLM)
-from tensorrt_llm._torch.models.modeling_utils import MODEL_CLASS_MAPPING
+import tensorrt_llm
+from tensorrt_llm import mapping as mapping_lib
+from tensorrt_llm._torch import metadata as metadata_lib
+from tensorrt_llm._torch import model_config as model_config_lib
+from tensorrt_llm._torch.attention.backends import utils as attention_utils
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.models import modeling_phi3
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+# 96 values per attention head, as in Phi-3-mini (3072 hidden / 32 heads).
+PHI3_TINY_CONFIG = {
+    "architectures": ["Phi3ForCausalLM"],
+    "hidden_size": 384,
+    "intermediate_size": 768,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 4,
+    "vocab_size": 1024,
+    "max_position_embeddings": 4096,
+    "original_max_position_embeddings": 4096,
+    "rope_theta": 10000.0,
+    "rms_norm_eps": 1e-5,
+    "attention_bias": False,
+    "hidden_act": "silu",
+    "pad_token_id": 0,
+    "sliding_window": None,
+    "torch_dtype": "bfloat16",
+    # Wider than the 0.02 default so positional effects show up in the logits.
+    "initializer_range": 0.1,
+}
+PROMPT = [100, 200, 300, 100, 200, 100, 400, 500]
+DECODE_TOKEN = 600
+TOKENS_PER_BLOCK = 32
+REQUEST_ID = 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@torch.inference_mode()
-def test_phi3_for_causal_lm_forward():
-    config = Phi3Config(
-        architectures=["Phi3ForCausalLM"],
-        vocab_size=64,
-        hidden_size=128,
-        intermediate_size=256,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        max_position_embeddings=32,
-        original_max_position_embeddings=32,
-        rope_scaling=None,
-        attention_bias=False,
-        pad_token_id=0,
-        bos_token_id=1,
-        eos_token_id=2,
-        tie_word_embeddings=False,
-        torch_dtype=torch.float16,
+@pytest.fixture(scope="module")
+def hf_phi3() -> transformers.Phi3ForCausalLM:
+    """Seeded Transformers reference shared by both backend cases."""
+    torch.random.manual_seed(0)
+    config = transformers.Phi3Config.from_dict(PHI3_TINY_CONFIG)
+    # Create the parameters in BF16 rather than casting the model afterwards,
+    # which would also round the reference's FP32 rotary inverse frequencies.
+    default_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        model = transformers.Phi3ForCausalLM(config).eval()
+    finally:
+        torch.set_default_dtype(default_dtype)
+    model.to(device="cuda")
+    model.init_weights()
+    assert model.model.rotary_emb.inv_freq.dtype == torch.float32
+    return model
+
+
+def _build_phi3(
+    hf_phi3: transformers.Phi3ForCausalLM, backend: str
+) -> modeling_phi3.Phi3ForCausalLM:
+    model_config = model_config_lib.ModelConfig(
+        pretrained_config=hf_phi3.config, attn_backend=backend
     )
-    model_class = MODEL_CLASS_MAPPING["Phi3ForCausalLM"]
-    assert model_class is Phi3ForCausalLM
+    phi3 = modeling_phi3.Phi3ForCausalLM(model_config).to("cuda")
+    phi3.load_weights(hf_phi3.state_dict())
+    return phi3
 
-    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
-        torch.manual_seed(42)
-        reference = HFPhi3ForCausalLM(config)
-        # pyrefly: ignore [missing-argument]
-        reference = reference.to(device="cuda", dtype=torch.float16).eval()
-        model = model_class(
-            ModelConfig(pretrained_config=config,
-                        attn_backend="TRTLLM",
-                        max_seq_len=32,
-                        max_num_tokens=8)).cuda().eval()
-        model.load_weights(reference.state_dict())
 
-    assert isinstance(model, Phi3ForCausalLM)
-    assert len(model.model.layers) == 2
-    assert all(
-        isinstance(layer, Phi3DecoderLayer) for layer in model.model.layers)
+def _create_kv_cache_manager(
+    exit_stack: contextlib.ExitStack, config: transformers.Phi3Config
+) -> KVCacheManagerV2:
+    kv_cache_manager = KVCacheManagerV2(
+        KvCacheConfig(enable_block_reuse=False, max_tokens=TOKENS_PER_BLOCK),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+        num_layers=config.num_hidden_layers,
+        num_kv_heads=config.num_key_value_heads,
+        head_dim=config.hidden_size // config.num_attention_heads,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=TOKENS_PER_BLOCK,
+        max_batch_size=1,
+        mapping=mapping_lib.Mapping(world_size=1, tp_size=1, rank=0),
+        dtype=tensorrt_llm.bindings.DataType.BF16,
+    )
+    exit_stack.callback(kv_cache_manager.shutdown)
+    # Room for the prompt and one decoded token. Callbacks run in reverse, so
+    # the dummy request is released before the pool shuts down.
+    for request in kv_cache_manager.add_dummy_requests([REQUEST_ID], [len(PROMPT) + 1]):
+        exit_stack.callback(kv_cache_manager.free_resources, request)
+    return kv_cache_manager
 
-    input_ids = torch.tensor([[1, 7, 11, 13], [1, 17, 19, 23]],
-                             device="cuda",
-                             dtype=torch.long)
-    position_ids = torch.arange(4, device="cuda").repeat(2)
-    metadata = TrtllmAttentionMetadata(
-        max_num_requests=2,
-        max_num_tokens=8,
-        num_contexts=2,
-        seq_lens=torch.tensor([4, 4], dtype=torch.int32),
-        request_ids=[0, 1],
+
+def _attn_metadata(
+    backend: str,
+    kv_cache_manager: KVCacheManagerV2,
+    num_new_tokens: int,
+    num_cached_tokens: int,
+) -> AttentionMetadata:
+    attn_metadata = attention_utils.get_attention_backend(backend).Metadata(
+        seq_lens=torch.tensor([num_new_tokens], dtype=torch.int),
+        num_contexts=int(num_cached_tokens == 0),
+        kv_cache_params=metadata_lib.KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[num_cached_tokens]
+        ),
+        max_num_requests=1,
+        # The prompt is the largest batch either step runs.
+        max_num_tokens=len(PROMPT),
+        kv_cache_manager=kv_cache_manager,
+        request_ids=[REQUEST_ID],
+        prompt_lens=[len(PROMPT)],
+    )
+    attn_metadata.prepare()
+    return attn_metadata
+
+
+def _forward(
+    phi3: modeling_phi3.Phi3ForCausalLM,
+    attn_metadata: AttentionMetadata,
+    input_ids: list[int],
+    first_position: int,
+) -> torch.Tensor:
+    # Serving passes int32 positions.
+    position_ids = torch.arange(
+        first_position, first_position + len(input_ids), dtype=torch.int32, device="cuda"
+    ).unsqueeze(0)
+    return phi3.forward(
+        input_ids=torch.tensor(input_ids, dtype=torch.int, device="cuda"),
         position_ids=position_ids,
+        attn_metadata=attn_metadata,
     )
-    metadata.max_seq_len = 32
-    metadata.prepare()
 
-    actual_logits = model(attn_metadata=metadata,
-                          input_ids=input_ids.flatten(),
-                          position_ids=position_ids,
-                          return_context_logits=True)
-    reference_logits = reference(input_ids=input_ids,
-                                 use_cache=False).logits.reshape(8, 64)
 
-    assert actual_logits.shape == (8, 64)
-    assert torch.isfinite(actual_logits).all()
-    torch.testing.assert_close(actual_logits.float(),
-                               reference_logits.float(),
-                               atol=2e-3,
-                               rtol=2e-3)
+@torch.no_grad()
+def test_phi3_vanilla_allclose_to_hf(hf_phi3: transformers.Phi3ForCausalLM) -> None:
+    """Unfused RoPE (VANILLA) needs the decoder to forward position_ids to attention."""
+    backend = "VANILLA"
+    phi3 = _build_phi3(hf_phi3, backend)
+    prompt_ids = torch.tensor([PROMPT], device="cuda")
+
+    with contextlib.ExitStack() as exit_stack:
+        kv_cache_manager = _create_kv_cache_manager(exit_stack, hf_phi3.config)
+
+        logits = _forward(
+            phi3, _attn_metadata(backend, kv_cache_manager, len(PROMPT), 0), PROMPT, 0
+        )
+        ref = hf_phi3.forward(input_ids=prompt_ids, use_cache=True)
+        torch.testing.assert_close(logits, ref.logits[:, -1].float(), atol=0.1, rtol=0.1)
+
+        logits = _forward(
+            phi3,
+            _attn_metadata(backend, kv_cache_manager, 1, len(PROMPT)),
+            [DECODE_TOKEN],
+            len(PROMPT),
+        )
+        ref = hf_phi3.forward(
+            input_ids=torch.tensor([[DECODE_TOKEN]], device="cuda"),
+            past_key_values=ref.past_key_values,
+            use_cache=True,
+        )
+        torch.testing.assert_close(logits, ref.logits[:, -1].float(), atol=0.1, rtol=0.1)
+
+
+@torch.no_grad()
+def test_phi3_trtllm_fused_rope_unaffected(hf_phi3: transformers.Phi3ForCausalLM) -> None:
+    """The fused backend takes positions from metadata and must not also rotate in Python."""
+    backend = "TRTLLM"
+    phi3 = _build_phi3(hf_phi3, backend)
+    for layer in phi3.model.layers:
+        assert layer.self_attn.rope_fusion
+        assert layer.self_attn.rotary_emb is None
+
+    with contextlib.ExitStack() as exit_stack:
+        kv_cache_manager = _create_kv_cache_manager(exit_stack, hf_phi3.config)
+        logits = _forward(
+            phi3, _attn_metadata(backend, kv_cache_manager, len(PROMPT), 0), PROMPT, 0
+        )
+    ref = hf_phi3.forward(input_ids=torch.tensor([PROMPT], device="cuda"))
+    torch.testing.assert_close(logits, ref.logits[:, -1].float(), atol=0.1, rtol=0.1)

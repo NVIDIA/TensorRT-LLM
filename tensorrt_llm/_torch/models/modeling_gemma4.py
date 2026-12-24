@@ -414,6 +414,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # Build RoPE params per layer type
         rope_params = RopeParams()
         rope_params.max_positions = _gemma4_rope_max_positions(model_config)
+        partial_rotary_factor = 1.0
         if is_sliding:
             # Sliding: default RoPE, theta=10K, full rotation
             rope_config = (
@@ -521,7 +522,7 @@ class Gemma4Attention(QKNormRoPEAttention):
         # elsewhere. The TRTLLM backend selects phased FMHA directly and does
         # not expose this FlashInfer option.
         if hasattr(self.attn, "flashinfer_backend"):
-            self.attn.flashinfer_backend = "trtllm-gen" if is_sm_100f() else "fa2"
+            setattr(self.attn, "flashinfer_backend", "trtllm-gen" if is_sm_100f() else "fa2")
 
         # KV shared layers: use target layer's index for KV cache access
         # so the attention backend reads from the target layer's cache slot.
@@ -1611,7 +1612,27 @@ class Gemma4TextModel(DecoderModel):
 
 @register_auto_model("Gemma4ForCausalLM")
 class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextConfig]):
+    supports_prompt_embeds = True
+
     build_mtp_draft_model_from_config = True
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Per-layer embeddings read ids; embedding rows use ``pad_token_id`` like image rows."""
+        if not self.model.hidden_size_per_layer_input:
+            return {}
+        ple_input_ids = input_ids.clone()
+        ple_input_ids.index_fill_(0, embed_rows, self.config.pad_token_id)
+        return {"ple_input_ids": ple_input_ids}
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        if (
+            self.model.hidden_size_per_layer_input
+            and getattr(self.config, "pad_token_id", None) is None
+        ):
+            return "per-layer embeddings need pad_token_id for embedding rows"
+        return None
 
     def __init__(
         self,

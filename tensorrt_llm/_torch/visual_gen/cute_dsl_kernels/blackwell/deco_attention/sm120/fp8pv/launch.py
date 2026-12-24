@@ -14,9 +14,11 @@
 # limitations under the License.
 """Host entry of the sm_120 FP8-PV attention: the launch plan of a call, its scratch and the compile cache.
 
-Launches of a call, on the current stream; each compiles once per process, device and presence of valid lengths:
+Launches of a call, on the current stream; each compiles once per process, device, presence of valid lengths, and
+presence of an LSE output:
     * The attention kernel (kernel.py) over the whole units (query tile, head, batch), then the key-range pieces of
-      the split tail; its host function builds the TMA atoms of K', V, the K' scales and v_mean.
+      the split tail; its host function builds the TMA atoms of K', V, the K' scales and v_mean. It also compiles
+      once per rescale threshold.
     * The merge of the pieces (epilogue.py).
 A call holds at least one key tile: deco_attention.api rejects a shorter sequence.
 """
@@ -30,7 +32,8 @@ import torch
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.typing import Int32, Int64
 
-from ...runtime import compiled, current_stream, gmem_ptr, num_sms
+from ...constants import Lens, p_prescale_log2
+from ...runtime import Layout, compiled, current_stream, gmem_ptr, num_sms
 from .epilogue import PART_N, merge_partial_kernel
 from .kernel import attn_kernel
 from .layout import EP, K_STEPS, KA_BYTES, KT, LEN_BYTES, NTHR, QT, SF_BYTES, SMEM_BYTES
@@ -38,9 +41,11 @@ from .layout import EP, K_STEPS, KA_BYTES, KT, LEN_BYTES, NTHR, QT, SF_BYTES, SM
 MAX_SPLIT = 6  # key-range pieces per unit of the split tail, at most
 
 
-def split_plan(units: int, nT: int, nsm: int) -> tuple[int, int, int]:
-    """Return (whole units, split units, pieces per unit); the last units % nsm + nsm // 2 units run as pieces."""
-    parts = min(MAX_SPLIT, nT // 2)
+def split_plan(B: int, SQ: int, SK: int, H: int, nsm: int) -> tuple[int, int, int]:
+    """Return (whole units, split units, pieces per unit). The units (query tile, head, batch) are equal; the last
+    units % nsm + nsm // 2 of them (nsm: the SM count of the device) run as pieces of the key tiles."""
+    units = (SQ + QT - 1) // QT * H * B
+    parts = min(MAX_SPLIT, (SK + KT - 1) // KT // 2)
     tail = min(units, units % nsm + nsm // 2)
     if parts < 2:
         return units, 0, 1
@@ -61,19 +66,22 @@ def attn_launch(
     part_ptr: cute.Pointer,
     flags_ptr: cute.Pointer,
     lens_ptr,
-    S: Int32,
+    lse_ptr,
+    SQ: Int32,
+    SK: Int32,
     H: Int32,
     B: Int32,
     n_full: Int32,
     n_tail: Int32,
     parts: Int32,
     stream: cuda.CUstream,
+    rescale_threshold: cutlass.Constexpr,
 ):
-    nT = (S + KT - 1) // KT
-    batch = Int64(S) * H * 128
-    # K' as (32 bytes, keys, K_STEPS atom columns) of [S, 128 bytes, H, B]: one box per tile of K_STEPS x 128 keys x
+    nT = (SK + KT - 1) // KT
+    batch = Int64(SK) * H * 128
+    # K' as (32 bytes, keys, K_STEPS atom columns) of [SK, 128 bytes, H, B]: one box per tile of K_STEPS x 128 keys x
     # 32 bytes, atom-major in shared memory (32-byte swizzle)
-    lay_k = cute.make_layout((32, S, K_STEPS, H, B), stride=(1, H * 128, 32, 128, batch))
+    lay_k = cute.make_layout((32, SK, K_STEPS, H, B), stride=(1, H * 128, 32, 128, batch))
     tma_atom_k, tma_k = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(),
         cute.make_tensor(k_ptr, lay_k),
@@ -84,8 +92,8 @@ def attn_launch(
         ),
         (32, KT, K_STEPS),
     )
-    # V as [S, 128 bytes, H, B] in boxes of 128 keys x 128 bytes (128-byte swizzle)
-    lay = cute.make_layout((S, 128, H, B), stride=(H * 128, 1, 128, batch))
+    # V as [SK, 128 bytes, H, B] in boxes of 128 keys x 128 bytes (128-byte swizzle)
+    lay = cute.make_layout((SK, 128, H, B), stride=(H * 128, 1, 128, batch))
     tma_atom_v, tma_v = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(),
         cute.make_tensor(v_ptr, lay),
@@ -117,7 +125,8 @@ def attn_launch(
         ),
         (128, 8, 2),
     )
-    # lens_ptr: None, or the valid prefix lengths, which the kernels read in place
+    # lens_ptr: None, or the valid lengths (constants.Lens), which the kernels read in place; lse_ptr: None, or the
+    # log2 LSE output; rescale_threshold: that of the softmax
     attn_kernel(
         q_ptr,
         qsf_ptr,
@@ -134,15 +143,19 @@ def attn_launch(
         tma_s,
         tma_atom_m,
         tma_m,
-        S,
+        SQ,
+        SK,
         H,
         n_full,
         parts,
         lens_ptr,
+        lse_ptr,
+        rescale_threshold=rescale_threshold,
     ).launch(
         grid=[n_full + n_tail * parts, 1, 1],
         block=[NTHR, 1, 1],
-        smem=SMEM_BYTES + (LEN_BYTES if lens_ptr is not None else 0),
+        smem=SMEM_BYTES
+        + (LEN_BYTES if lens_ptr is not None and lens_ptr.queries is not None else 0),
         stream=stream,
     )
 
@@ -153,22 +166,23 @@ def merge_launch(
     o_ptr: cute.Pointer,
     vs_ptr: cute.Pointer,
     lens_ptr,
-    S: Int32,
+    lse_ptr,
+    SQ: Int32,
     H: Int32,
     n_full: Int32,
     n_tail: Int32,
     parts: Int32,
     stream: cuda.CUstream,
+    pre: cutlass.Constexpr,
 ):
-    merge_partial_kernel(part_ptr, o_ptr, vs_ptr, S, H, parts, n_full, lens_ptr).launch(
-        grid=[n_tail, 1, 1], block=[NTHR, 1, 1], smem=QT * EP, stream=stream
-    )
+    merge_partial_kernel(
+        part_ptr, o_ptr, vs_ptr, SQ, H, parts, n_full, lens_ptr, lse_ptr, pre
+    ).launch(grid=[n_tail, 1, 1], block=[NTHR, 1, 1], smem=QT * EP, stream=stream)
 
 
-def scratch(B: int, S: int, H: int, nsm: int) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
+def scratch(B: int, SQ: int, SK: int, H: int, nsm: int) -> Layout:
     """Return the scratch of the attention, name -> (dtype, shape), which every call writes before it reads it."""
-    nT = (S + KT - 1) // KT
-    _, n_tail, parts = split_plan(nT * H * B, nT, nsm)
+    _, n_tail, parts = split_plan(B, SQ, SK, H, nsm)
     return {"partial": (torch.float32, (max(1, n_tail * parts * PART_N * NTHR),))}
 
 
@@ -176,13 +190,20 @@ _compiled = {}
 
 
 def run(
-    buffers: dict[str, torch.Tensor], o: torch.Tensor, lens: torch.Tensor | None = None
+    buffers: dict[str, torch.Tensor],
+    o: torch.Tensor,
+    SK: int,
+    lens: Lens | None,
+    rescale_threshold: float,
+    lse: torch.Tensor | None = None,
 ) -> None:
-    """Write BF16 o [B, S, H, 128] = (P V' + S M) * v8_scale / l from the buffers of the call, on the current stream.
-    Nothing here reads a device value or allocates. lens: None, or the int32 valid prefix lengths [B] of the
-    preparation, read in place by the kernel variants with lengths; the launch plan follows the padded sequence."""
+    """Write BF16 o [B, SQ, H, 128] = (P V' + S M) * v8_scale / l from the buffers of the call, on the current stream.
+    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the valid
+    lengths of the preparation, read in place by the kernel variants with lengths; the launch plan
+    follows the padded sequence. rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]. lse: None, or FP32
+    [B, SQ, H] for the log2 LSE of every query row."""
     q4 = buffers["q4"]
-    B, S, H, _ = q4.shape
+    B, SQ, H, _ = q4.shape
     dev = q4.device
     stream = current_stream(dev)
     ops = (
@@ -196,18 +217,27 @@ def run(
         (cutlass.Uint8, buffers["v_mean"]),
         (cutlass.BFloat16, o),
     )
-    lens_ptr = gmem_ptr(cutlass.Int32, lens, 4) if lens is not None else None
+    lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(cutlass.Int32, t, 4))
+    lse_ptr = None if lse is None else gmem_ptr(cutlass.Float32, lse, 4)
     ptrs = [gmem_ptr(dt, x, 16) for dt, x in ops]
 
-    def launch(fn: Callable, ptrs: list, sizes: tuple[int, ...]) -> None:
-        key = (dev.index, fn, lens is not None)
-        args = (*ptrs, lens_ptr, *(Int32(n) for n in sizes), stream)
-        compiled(_compiled, key, lambda: fn, *args)(*ptrs, lens_ptr, *sizes, stream)
+    def launch(fn: Callable, ptrs: list, sizes: tuple[int, ...], *consts: float) -> None:
+        key = (dev.index, fn, lens and lens.map(lambda t: True), lse is not None, *consts)
 
-    nT = (S + KT - 1) // KT
-    plan = split_plan(nT * H * B, nT, num_sms(dev))
+        def make() -> tuple:
+            return fn, *ptrs, lens_ptr, lse_ptr, *(Int32(n) for n in sizes), stream, *consts
+
+        compiled(_compiled, key, make)(*ptrs, lens_ptr, lse_ptr, *sizes, stream)
+
+    plan = split_plan(B, SQ, SK, H, num_sms(dev))
     partial = gmem_ptr(cutlass.Float32, buffers["partial"], 16)
     flags = gmem_ptr(cutlass.Int32, buffers["v_flags"], 16)
-    launch(attn_launch, [*ptrs, partial, flags], (S, H, B, *plan))
+    launch(attn_launch, [*ptrs, partial, flags], (SQ, SK, H, B, *plan), rescale_threshold)
     if plan[1]:
-        launch(merge_launch, [partial, ptrs[8], ptrs[6]], (S, H, *plan))
+        launch(
+            merge_launch,
+            [partial, ptrs[8], ptrs[6]],
+            (SQ, H, *plan),
+            # the log2 P of a score at its anchor, which only the LSE reads
+            p_prescale_log2(rescale_threshold) if lse is not None else 0,
+        )

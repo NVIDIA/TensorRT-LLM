@@ -3,8 +3,6 @@
 
 import logging
 import os
-import threading
-import time
 import uuid
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -16,8 +14,18 @@ from mpi4py.util import pkl5
 from pydantic import (ConfigDict, Field, TypeAdapter, ValidationError,
                       model_validator)
 
+from .. import disaggregated_params as _disaggregated_params
 from .._utils import global_mpi_rank, global_mpi_size
 from .utils import StrictBaseModel
+
+# Legacy imports of the request ID helpers share the same generator state.
+DISAGG_COUNTER_BITS = _disaggregated_params.DISAGG_COUNTER_BITS
+DISAGG_NODE_ID_BITS = _disaggregated_params.DISAGG_NODE_ID_BITS
+DISAGG_PROCESS_ID_BITS = _disaggregated_params.DISAGG_PROCESS_ID_BITS
+DISAGG_TIMESTAMP_BITS = _disaggregated_params.DISAGG_TIMESTAMP_BITS
+MIN_GLOBAL_ID = _disaggregated_params.MIN_GLOBAL_ID
+get_global_disagg_request_id = _disaggregated_params.get_global_disagg_request_id
+get_local_request_id = _disaggregated_params.get_local_request_id
 
 __all__ = [
     'InternalRequestAuthKey',
@@ -413,6 +421,40 @@ def parse_disagg_config_file(yaml_config_file: str):
         return disagg_server_config
 
 
+def _resolve_engram_sharing(context: dict, generation: dict) -> None:
+    """Resolve the two workers independently after top-level argument inheritance."""
+    from .llm_args import EngramRuntimeConfig
+
+    shards = None
+    for role, worker in (("context", context), ("generation", generation)):
+        if worker.get("num_instances", 1) == 0:
+            continue
+        runtime = EngramRuntimeConfig.model_validate(
+            worker.get("engram_config") or {})
+        if runtime.fabric_sharing is None:
+            continue
+        fabric = runtime.fabric_sharing.for_server(role)
+        tp = worker.get("tensor_parallel_size", 1)
+        if role == "generation" and shards is not None:
+            if fabric.num_export_shards not in (None, shards):
+                raise ValueError(
+                    "num_export_shards must match the context Engram exchange size"
+                )
+            fabric = fabric.model_copy(update={"num_export_shards": shards})
+        # Attention DP can select a smaller group based on the checkpoint head count.
+        if not worker.get("enable_attention_dp"):
+            shards = fabric.shard_count(tp)
+        elif role == "generation" and (not fabric.num_export_shards
+                                       or tp % fabric.num_export_shards):
+            raise ValueError(
+                "num_export_shards must divide generation tensor_parallel_size")
+        else:
+            shards = fabric.num_export_shards
+        worker["engram_config"] = runtime.model_copy(update={
+            "fabric_sharing": fabric
+        }).model_dump(exclude_none=True)
+
+
 def extract_disagg_cfg(
         hostname: str = 'localhost',
         port: int = 8000,
@@ -466,6 +508,10 @@ def extract_disagg_cfg(
             else:
                 # Inherit the value from the top-level
                 servers[key] = value
+
+    if context_servers.get("engram_config") or generation_servers.get(
+            "engram_config"):
+        _resolve_engram_sharing(context_servers, generation_servers)
 
     ctx_frontend_affinity = None
     ctx_num_frontends = context_servers.get("num_serve_frontends", 1)
@@ -664,13 +710,23 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
     return cfgs
 
 
+BUILTIN_ROUTER_TYPES: frozenset[str] = frozenset(
+    {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
+
+
 def extract_router_config(server_cfg: dict) -> RouterConfig:
 
     args = server_cfg.pop("router", {})
-    # create_router matches the type case-insensitively.
-    router_type = args.pop("type", RouterConfig.type).lower()
+    raw_router_type = args.pop("type", RouterConfig.type)
+    # Match built-in router names case-insensitively (ignoring surrounding whitespace,
+    # matching ``create_router``) while preserving spelling for custom plugin paths
+    # (e.g. ``pkg.mod:MyRouter``).
+    router_type_lower = raw_router_type.strip().lower() if isinstance(
+        raw_router_type, str) else raw_router_type
+    router_type = (router_type_lower if router_type_lower
+                   in BUILTIN_ROUTER_TYPES else raw_router_type)
 
-    if router_type == "kv_cache_aware":
+    if router_type_lower == "kv_cache_aware":
         # The cache-aware router loads the servers' tokenizer and prompt renderer
         # the way they do: from their model, at its revision, in their checkpoint
         # format.
@@ -684,20 +740,25 @@ def extract_router_config(server_cfg: dict) -> RouterConfig:
             if value is not None:
                 args.setdefault(key, value)
 
-    # add fields that are not specific to router
-    extract_keys = [
-        "max_batch_size", "max_num_tokens", "enable_tokenization_cache"
-    ]
-    for key in extract_keys:
-        if key in server_cfg:
-            args[key] = server_cfg[key]
+    if router_type_lower in BUILTIN_ROUTER_TYPES:
+        # Built-in routers consume server-level batching / tokenization defaults.
+        # ConversationRouter only uses enable_tokenization_cache (batching knobs
+        # are no-ops there). Custom routers receive only explicit router args.
+        extract_keys = (
+            ["enable_tokenization_cache"]
+            if router_type_lower == "conversation" else
+            ["max_batch_size", "max_num_tokens", "enable_tokenization_cache"])
+        for key in extract_keys:
+            if key in server_cfg:
+                args[key] = server_cfg[key]
 
-    # tokens_per_block lives under kv_cache_config; the cache-aware router must
-    # use the same block size as the worker or block hashes never match. Carry
-    # the explicit server value over unless the router block already set it.
-    kv_cache_config = server_cfg.get("kv_cache_config") or {}
-    if "tokens_per_block" not in args and "tokens_per_block" in kv_cache_config:
-        args["tokens_per_block"] = kv_cache_config["tokens_per_block"]
+        # tokens_per_block lives under kv_cache_config; built-in cache-aware /
+        # conversation routers must use the same block size as the worker or
+        # block hashes never match. Carry the explicit server value over unless
+        # the router block already set it.
+        kv_cache_config = server_cfg.get("kv_cache_config") or {}
+        if "tokens_per_block" not in args and "tokens_per_block" in kv_cache_config:
+            args["tokens_per_block"] = kv_cache_config["tokens_per_block"]
 
     return RouterConfig(type=router_type, args=args)
 
@@ -812,68 +873,6 @@ def parse_metadata_server_config_file(
     with open(metadata_server_config_file, 'r') as file:
         config = yaml.safe_load(file)
         return MetadataServerConfig(**config)
-
-
-# Snowflake global disagg request id, 64-bit / positive int64 (MSB reserved 0):
-#   [ 0 (1) | timestamp_ms (39) | node_id (8) | process_id (6) | counter (10) ]
-# The (node_id, process_id) pair identifies a fleet worker process, so co-located
-# workers never emit the same id in the same millisecond. See docs/source/
-# advanced/disaggregated-service.md for the full disagg-request-id design.
-DISAGG_TIMESTAMP_BITS = 39
-DISAGG_NODE_ID_BITS = 8
-DISAGG_PROCESS_ID_BITS = 6
-DISAGG_COUNTER_BITS = 10
-
-# Local ids [0, MIN_GLOBAL_ID) and global disagg ids [MIN_GLOBAL_ID, 2^63) are
-# disjoint by construction so they never collide. Power of two (masked in
-# get_local_request_id).
-MIN_GLOBAL_ID = 1 << 40
-
-# Consider GIL being removed in the future, use a lock to protect the counter
-_global_disagg_request_id_lock = threading.Lock()
-_global_disagg_request_id_counter = 0
-
-
-def get_global_disagg_request_id(node_id: int, process_id: int = 0) -> int:
-    """A snowflake global disagg request id (does not guarantee monotonicity).
-
-    Layout: 0(1) | timestamp_ms(39) | node_id(8) | process_id(6) | counter(10).
-    node_id identifies the node, process_id the fleet worker process on it -- the
-    pair makes the id unique across co-located workers without any coordination.
-    """
-    global _global_disagg_request_id_lock
-    global _global_disagg_request_id_counter
-
-    NODE_ID_SPACE = 1 << DISAGG_NODE_ID_BITS
-    PROCESS_ID_SPACE = 1 << DISAGG_PROCESS_ID_BITS
-    COUNTER_MASK = (1 << DISAGG_COUNTER_BITS) - 1
-    TIMESTAMP_MASK = (1 << DISAGG_TIMESTAMP_BITS) - 1
-    MAX_INT64 = (1 << 63) - 1
-
-    if node_id not in range(0, NODE_ID_SPACE):
-        raise ValueError(f"node_id must be in range [0, {NODE_ID_SPACE})")
-    if process_id not in range(0, PROCESS_ID_SPACE):
-        raise ValueError(f"process_id must be in range [0, {PROCESS_ID_SPACE})")
-
-    timestamp_ms = int(time.monotonic() * 1000) & TIMESTAMP_MASK
-    with _global_disagg_request_id_lock:
-        counter = _global_disagg_request_id_counter & COUNTER_MASK
-        _global_disagg_request_id_counter += 1
-
-    global_id = (
-        (timestamp_ms <<
-         (DISAGG_NODE_ID_BITS + DISAGG_PROCESS_ID_BITS + DISAGG_COUNTER_BITS))
-        | (node_id << (DISAGG_PROCESS_ID_BITS + DISAGG_COUNTER_BITS))
-        | (process_id << DISAGG_COUNTER_BITS)
-        | counter)
-    # Rotate into [MIN_GLOBAL_ID, MAX_INT64); [0, MIN_GLOBAL_ID) is local-id space.
-    global_id_int64 = global_id % (MAX_INT64 - MIN_GLOBAL_ID) + MIN_GLOBAL_ID
-    return global_id_int64
-
-
-def get_local_request_id(last_id: int) -> int:
-    """ increment the last_id by 1 and mod by MIN_GLOBAL_ID """
-    return (last_id + 1) & (MIN_GLOBAL_ID - 1)
 
 
 def disagg_process_id_space() -> int:

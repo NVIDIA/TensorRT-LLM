@@ -65,7 +65,12 @@ from tensorrt_llm.serve.perf_metrics import (
     adjusted_clock_from_headers,
 )
 from tensorrt_llm.serve.responses_utils import ResponseHooks
-from tensorrt_llm.serve.router import Router
+from tensorrt_llm.serve.router import (
+    CoordinatorDelegatingRouter,
+    KvCacheAwareRouter,
+    LoadBalancingRouter,
+    Router,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -290,6 +295,46 @@ class TestOpenAIHttpClient:
         assert timing["first_scheduled_time"] == pytest.approx(100.11)
         assert timing["first_token_time"] == pytest.approx(100.15)
         assert timing["last_token_time"] == pytest.approx(100.3)
+
+    @pytest.mark.asyncio
+    async def test_request_metrics_malformed_clock_sync_warns_once(
+        self,
+        openai_client,
+        completion_request,
+        mock_session,
+    ):
+        """OpenAIHttpClient parses X-TRTLLM-Clock-Sync once per response."""
+        from tensorrt_llm.serve.perf_metrics import logger as pm_logger
+
+        openai_client._request_perf_metrics = True
+        response = self.dummy_response()
+        http_response = AsyncMock()
+        http_response.status = 200
+        http_response.headers = {
+            "Content-Type": "application/json",
+            CLOCK_SYNC_HEADER: "malformed",
+            START_END_TIME_HEADER: "server-start;ts=100.1, server-end;ts=100.3",
+            SERVER_TIMING_HEADER: (
+                "server_queue;dur=10.0, server_ttft;dur=50.0, server_e2e;dur=200.0"
+            ),
+        }
+        http_response.json = AsyncMock(return_value=response.model_dump())
+        http_response.__aenter__ = AsyncMock(return_value=http_response)
+        http_response.__aexit__ = AsyncMock()
+        mock_session.post.return_value = http_response
+        hooks = MagicMock(spec=ResponseHooks)
+
+        with (
+            patch(
+                "tensorrt_llm.serve.openai_client.get_steady_clock_now_in_seconds",
+                side_effect=[100.0, 100.4, 100.5],
+            ),
+            patch.object(pm_logger, "warning") as mock_warn,
+        ):
+            await openai_client.send_request(completion_request, hooks=hooks)
+
+        assert mock_warn.call_count == 1
+        hooks.on_perf_metrics.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_streaming_metrics_normalize_frontend_clock_domain(
@@ -2285,13 +2330,15 @@ class TestRequestTimeout:
             coordinator.start = AsyncMock()
 
             finish_calls = []
-            orig_finish_by_id = coordinator.gen_router.finish_request_by_id
+            router = coordinator.gen_router
+            assert isinstance(router, LoadBalancingRouter)
+            orig_finish_by_id = router.finish_request_by_id
 
             async def spy_finish_by_id(req_id, success=True):
                 finish_calls.append((req_id, success))
                 return await orig_finish_by_id(req_id, success)
 
-            coordinator.gen_router.finish_request_by_id = spy_finish_by_id
+            router.finish_request_by_id = spy_finish_by_id
 
             renew_calls = []
             orig_select = coordinator.select
@@ -2348,12 +2395,11 @@ class TestRequestTimeout:
             )
 
             def _active_gen_load() -> int:
-                return sum(
-                    state._num_active_requests
-                    for state in coordinator.gen_router._server_state.values()
-                )
+                assert isinstance(router, LoadBalancingRouter)
+                return sum(state._num_active_requests for state in router._server_state.values())
 
             worker = CoordinatorClient(coord_url, config, request_timeout_s=5.0)
+            assert isinstance(worker.gen_router, CoordinatorDelegatingRouter)
             client = None
             task1 = None
             task2 = None
@@ -2602,6 +2648,7 @@ class TestRequestTimeout:
                 active_gen.pop(req_id, None)
                 finish_calls.append((req_id, success))
 
+            assert isinstance(coordinator.gen_router, KvCacheAwareRouter)
             coordinator.gen_router.get_next_server_by_key = fake_select_by_key
             coordinator.gen_router.finish_request_by_id = fake_finish_by_id
 
@@ -2625,6 +2672,8 @@ class TestRequestTimeout:
             )
 
             worker = CoordinatorClient(coord_url, config, request_timeout_s=5.0)
+            assert isinstance(worker.gen_router, CoordinatorDelegatingRouter)
+            assert isinstance(worker.gen_router._local, KvCacheAwareRouter)
             worker.gen_router._local.routing_key = lambda req: {"tokens": [1, 2, 3, 4]}
             worker.start = AsyncMock()
             service = OpenAIDisaggregatedService(config, worker, _make_client, req_timeout_secs=5)

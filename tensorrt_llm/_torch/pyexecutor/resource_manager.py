@@ -14,14 +14,16 @@
 # limitations under the License.
 import copy
 import enum
+import hashlib
+import json
 import math
 import os
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Literal,
-                    NamedTuple, Optional, Sequence, Set, Tuple, Union, overload)
+from typing import (TYPE_CHECKING, Callable, Dict, List, Literal, NamedTuple,
+                    Optional, Sequence, Set, Tuple, Union, overload)
 
 import torch
 
@@ -49,7 +51,8 @@ from tensorrt_llm.sampling_params import SamplingParams
 from ..._utils import binding_to_torch_dtype, mpi_rank, nvtx_range
 from ...logger import logger
 from ...mapping import Mapping
-from .config_utils import uses_vswa_kv_cache_layout
+from .config_utils import (kv_cache_head_widths, kv_cache_tp_size,
+                           uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .llm_request import LlmRequest, LlmRequestState, get_draft_token_length
 from .scheduler import ScheduledRequests
@@ -70,6 +73,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.interface import \
         AttentionMetadata
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
 
@@ -177,6 +181,15 @@ def is_context_only_kv_cache(
     return kv_cache_manager is not None and kv_cache_manager.is_context_only_cache is True
 
 
+def cache_keeps_recurrent_state(kv_cache_manager: object) -> bool:
+    """Whether a cache manager, or a cache manager class, keeps recurrent (conv/SSM) state.
+
+    The manager answers for the model and not for its rank: a hybrid manager
+    whose rank holds no recurrent layer still answers ``True``.
+    """
+    return getattr(kv_cache_manager, "keeps_recurrent_state", False) is True
+
+
 def compute_page_count(token_count: int, tokens_per_page: int) -> int:
     return (token_count + tokens_per_page) // tokens_per_page
 
@@ -249,6 +262,15 @@ class BaseResourceManager(ABC):
     # A cache that omits generation-only state overrides this; see
     # is_context_only_kv_cache.
     is_context_only_cache: bool = False
+    # True on the cache manager of a model with recurrent (conv/SSM) layers, on
+    # every rank, including a pipeline rank that holds none of them; ask
+    # ``has_state_layers()`` for this rank's layout (see
+    # ``cache_keeps_recurrent_state``).
+    keeps_recurrent_state: bool = False
+    # A cache whose decode path needs state that a request's prefill sets up
+    # first overrides this, so the decoder runner never runs a final-context
+    # row as a decode row of a CUDA graph.
+    promotes_final_contexts: bool = True
 
     @abstractmethod
     def get_max_resource_count(self) -> int:
@@ -282,6 +304,11 @@ class BaseResourceManager(ABC):
         """
         return False
 
+    @property
+    def recurrent_sequence_capacity(self) -> int | None:
+        """Resident request limit of the recurrent pool, if any."""
+        return None
+
     def add_dummy_requests(self, request_ids: List[int]):
         pass
 
@@ -297,6 +324,11 @@ class BaseResourceManager(ABC):
 
     def update_resources(self, scheduled_batch: ScheduledRequests):
         pass
+
+    @property
+    def commits_every_generation_step(self) -> bool:
+        """Whether to commit base state after sampling even on steps without drafts."""
+        return False
 
     def on_speculative_acceptance(self, acceptance: SpeculativeAcceptance,
                                   phase: SpeculativeAcceptancePhase) -> None:
@@ -317,7 +349,12 @@ class BaseResourceManager(ABC):
         pass
 
     def shutdown(self):
-        pass
+        """Release per-phase state while keeping cross-phase managers reusable.
+
+        Called both after KV-cache estimation (``release_resources()``) and on
+        terminal executor close; cross-phase managers such as speculative
+        resource managers are reused across phases and must stay usable.
+        """
 
 
 def get_pp_layers(
@@ -360,6 +397,16 @@ def get_pp_layers(
         # Don't support empty KV cache for now, provide at least 1 layer
         pp_layers.append(0)
     return pp_layers, total_num_layers
+
+
+def get_cache_layer_ids(model_config: "ModelConfig", mapping: Mapping,
+                        num_layers: Optional[int]) -> list[int]:
+    """Return the layer IDs for this stage. An explicit count describes a local pool."""
+    if num_layers is not None:
+        return list(range(max(num_layers, 1)))
+    local_layer_ids, _ = get_pp_layers(model_config.get_num_attention_layers(),
+                                       mapping)
+    return local_layer_ids
 
 
 def request_context(is_draft: bool, scheduled_requests: ScheduledRequests):
@@ -460,17 +507,14 @@ def scan_kv_buffer_for_invalid_values(buffer: torch.Tensor,
 
 
 class KVCacheManager(BaseResourceManager):
+    # The creator sets this limit after it estimates the cache capacity.
+    fp8_ctx_mla_kv_len_cap: Optional[int]
+
     # Declared on the class so it is present even when an instance is built
     # without running __init__ (which overwrites it from the spec config);
     # prepare_resources reads it on such test-built instances. Zero disables
     # the spec recompute tail.
     _spec_recompute_tail: int = 0
-    # Whether this manager also holds recurrent (conv/SSM) state. Hybrid
-    # Mamba/GDN managers override this: a reused request's recurrent slot
-    # already summarizes the matched prefix, so a partial rewind would apply
-    # the tokens between the rewind target and the matched length to that
-    # state a second time. Only a full re-prefill (rewind target 0) is safe.
-    _has_recurrent_state: bool = False
 
     @property
     def spec_recompute_tail(self) -> int:
@@ -571,9 +615,7 @@ class KVCacheManager(BaseResourceManager):
         # cross-cache manager can still prepare its own copy.
         self._preprepared_dummy_request_ids: set[int] = set()
 
-        tp_size = mapping.tp_size
-        if mapping.enable_attention_dp:
-            tp_size = 1
+        tp_size = kv_cache_tp_size(mapping)
 
         if isinstance(num_kv_heads, int):
             self.num_kv_heads_per_layer = [
@@ -643,10 +685,10 @@ class KVCacheManager(BaseResourceManager):
         # silently serving a degraded drafter.
         tail = getattr(spec_config, "context_recompute_tail", 0)
         tail = -1 if tail is None else int(tail)
-        if tail > 0 and self._has_recurrent_state:
+        if tail > 0 and self.keeps_recurrent_state:
             # A partial rewind double-applies the rewound span to the
-            # recurrent state (see _has_recurrent_state); only a full
-            # re-prefill rebuilds that state from scratch.
+            # recurrent state, which already summarizes the matched prefix;
+            # only a full re-prefill rebuilds that state from scratch.
             logger.warning(
                 "context_recompute_tail > 0 is unsupported on recurrent-state "
                 "cache managers: a partial rewind would apply reused tokens "
@@ -676,8 +718,9 @@ class KVCacheManager(BaseResourceManager):
         self._kv_reserve_draft_tokens = self.max_total_draft_tokens
         if (self.is_draft and spec_config is not None
                 and getattr(spec_config, 'use_dynamic_tree', False)
-                and getattr(spec_config, 'dynamic_tree_max_topK', 0) > 0):
-            draft_loop_tokens = spec_config.dynamic_tree_max_topK * spec_config.max_draft_len
+                and (draft_top_k := getattr(spec_config,
+                                            'dynamic_tree_max_topK', 0)) > 0):
+            draft_loop_tokens = draft_top_k * spec_config.max_draft_len
             self._kv_reserve_draft_tokens = max(self.max_total_draft_tokens,
                                                 draft_loop_tokens)
 
@@ -1822,7 +1865,7 @@ class KVCacheManager(BaseResourceManager):
 
     @staticmethod
     def _resolve_num_attention_layers(
-        model_config: ModelConfigPython,
+        model_config: "ModelConfig",
         mapping: Mapping,
         num_layers: Optional[int] = None,
     ) -> int:
@@ -1834,45 +1877,31 @@ class KVCacheManager(BaseResourceManager):
         the model config and distributed evenly across PP ranks via
         `mapping.pp_layers`.
         """
-        if num_layers is not None:
-            return max(num_layers, 1)
-        return max(
-            len(mapping.pp_layers(model_config.get_num_attention_layers())), 1)
+        return len(get_cache_layer_ids(model_config, mapping, num_layers))
 
     # TODO: refactor get_cache_size_per_token and get_cache_bytes_per_token to use the same logic
     @staticmethod
-    def get_cache_size_per_token(model_config: ModelConfigPython,
+    def get_cache_size_per_token(model_config: "ModelConfig",
                                  mapping: Mapping,
                                  num_layers: Optional[int] = None,
                                  **kwargs):
 
-        # get num key value heads
+        local_layer_ids = get_cache_layer_ids(model_config, mapping, num_layers)
         config = model_config.pretrained_config
-        # assert not is_hybrid_linear(config)
-        num_key_value_heads = getattr(config, 'num_key_value_heads',
-                                      config.num_attention_heads)
-        if isinstance(num_key_value_heads, Iterable):
-            num_key_value_heads = sum(num_key_value_heads) / len(
-                num_key_value_heads)
-
-        # get head dim
         mla = hasattr(config,
                       "kv_lora_rank") and config.kv_lora_rank is not None
         if mla:
             head_dim = config.kv_lora_rank + config.qk_rope_head_dim
-            kv_factor = 1
+            mem_per_token = len(local_layer_ids) * head_dim
         else:
-            tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+            num_key_value_heads = getattr(config, 'num_key_value_heads',
+                                          config.num_attention_heads)
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads
-            head_dim = head_dim * num_key_value_heads // tp_size
-            kv_factor = 2
-
-        num_attention_layers = KVCacheManager._resolve_num_attention_layers(
-            model_config, mapping, num_layers)
-        # K and V
-        mem_per_token = kv_factor * num_attention_layers * head_dim
+            widths = kv_cache_head_widths(mapping, head_dim,
+                                          num_key_value_heads, local_layer_ids)
+            mem_per_token = 2 * sum(widths)  # K and V
         # The data type bytes.
         quant_config = model_config.quant_config
         if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache(
@@ -3065,8 +3094,17 @@ class KVCacheCompressionManager(BaseResourceManager):
     mappings, or migration lifecycle.
     """
 
+    on_context_chunk_end: Optional[Callable[[List["LlmRequest"]], None]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
+    #: Model codecs that need metadata from local writes can opt out of pages
+    #: received by a disaggregated generation worker.
+    cold_page_codec_supports_disagg_generation = True
+    #: Version of the page format this method's cold-page codec writes. A
+    #: method that provides a codec sets it, and raises it whenever the same
+    #: settings start producing different bytes, so a store shared across
+    #: releases never decodes one format as another.
+    cold_page_format_version: Optional[int] = None
 
     def __init__(
         self,
@@ -3095,11 +3133,29 @@ class KVCacheCompressionManager(BaseResourceManager):
                 "draft KV-cache compression requires KVCacheManagerV2")
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
-        kv_cache_manager.kv_compression_manages_history = (
-            self.config.changes_physical_kv_length)
-        if draft_kv_cache_manager is not None:
-            draft_kv_cache_manager.kv_compression_manages_history = (
-                self.config.changes_physical_kv_length)
+        if self._binding_state != "binding":
+            self._set_history_ownership(self.config.changes_physical_kv_length)
+
+    # A plugin can bind private buffers without retaining a KVCM reference.
+    _binding_state: Optional[Literal["binding", "bound", "detached",
+                                     "failed"]] = None
+    _pending_prefills: Optional[Dict[int, int]] = None
+
+    def _set_history_ownership(self, enabled: bool) -> None:
+        for cache in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if cache is not None:
+                cache.kv_compression_manages_history = enabled
+
+    def unbind_kv_cache_managers(self) -> None:
+        """Release this phase's pools without closing a caller-owned observer."""
+        self._pending_prefills = None
+        if self._binding_state != "binding":
+            self._set_history_ownership(False)
+        self.kv_cache_manager = self.draft_kv_cache_manager = None
+
+    def shutdown(self) -> None:
+        if self._binding_state != "detached":
+            self.unbind_kv_cache_managers()
 
     @property
     def has_independent_draft_kv_cache(self) -> bool:
@@ -3147,8 +3203,45 @@ class KVCacheCompressionManager(BaseResourceManager):
         """Decode one complete KVCM migration batch from cold storage."""
         raise NotImplementedError
 
+    def cold_page_fingerprint_settings(self) -> dict:
+        """Settings that decide the bytes this method's cold-page codec writes, for fingerprinting.
+
+        The default is every field of the method's config. A method whose
+        encoding also depends on what it derives at runtime (calibration
+        loaded from a file, flags adjusted for the model, an encoded layout
+        fixed in code) extends it, keeping the result the same on every rank.
+        """
+        return self.config.model_dump(mode="json")
+
+    def cold_page_encoding_fingerprint(self) -> str:
+        """Fingerprint of the encoded representation this method's cold-page codec writes.
+
+        A store that outlives one server, or is shared by several (the
+        `mooncake-store` connector's pool), includes this fingerprint in its
+        lookup key so servers whose codecs would decode a page differently never
+        read each other's pages. It is the algorithm plus a digest of
+        :attr:`cold_page_format_version` and
+        :meth:`cold_page_fingerprint_settings`.
+        """
+        version = self.cold_page_format_version
+        if version is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} sets no cold_page_format_version, so the "
+                "pages its codec writes cannot be named for a store outside the "
+                "cache: a later release changing the format would reuse the name."
+            )
+        payload = json.dumps(
+            {
+                "format_version": version,
+                "settings": self.cold_page_fingerprint_settings()
+            },
+            sort_keys=True)
+        digest = hashlib.blake2b(payload.encode("utf-8"),
+                                 digest_size=8).hexdigest()
+        return f"{self.config.algorithm}-{digest}"
+
     # ================================================================== #
-    # KV-cache lifecycle hooks (5, in temporal order).                   #
+    # KV-cache lifecycle hooks.                                          #
     # Subclasses override what they need; all default to no-op.          #
     # ================================================================== #
 
@@ -3215,6 +3308,17 @@ class KVCacheCompressionManager(BaseResourceManager):
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
                 self.on_request_init(req)
+        # A replay reuses the request and resets its release flag. Track only
+        # batches with a final hook, without retaining their tensors.
+        final = scheduled_batch.context_requests_last_chunk
+        if final:
+            hook = getattr(self.on_context_step_end, "__func__", None)
+            if hook is not KVCacheCompressionManager.on_context_step_end:
+                if self._pending_prefills is None:
+                    self._pending_prefills = {}
+                batch_id = id(scheduled_batch)
+                for req in final:
+                    self._pending_prefills[req.py_request_id] = batch_id
         self.on_generation_step_begin(scheduled_batch)
 
     def update_resources(
@@ -3223,25 +3327,23 @@ class KVCacheCompressionManager(BaseResourceManager):
         attn_metadata: Optional["AttentionMetadata"] = None,
         kv_cache_dtype_byte_size: Optional[float] = None,
     ) -> None:
-        """Fire :meth:`on_context_step_end` with the requests whose final
-        prefill chunk ran this iteration, then :meth:`on_generation_step_end`.
-
-        Uses the scheduler's ``context_requests_last_chunk`` split (computed at
-        schedule time from ``is_last_context_chunk``) rather than tracking
-        request-state transitions: it is iteration-exact and immune to a
-        short-output request going straight to ``GENERATION_TO_COMPLETE``
-        (which, under the overlap scheduler, never passes through
-        ``GENERATION_IN_PROGRESS``). Signature matches the other resource
-        managers so PyExecutor passes ``attn_metadata`` /
-        ``kv_cache_dtype_byte_size`` through transparently.
-        """
-        if scheduled_batch.context_requests_last_chunk:
-            self.on_context_step_end(
-                scheduled_batch.context_requests_last_chunk)
+        """Deliver live final chunks, then run the generation hook once per step."""
+        pending = self._pending_prefills
+        if pending and scheduled_batch.context_requests_last_chunk:
+            batch_id = id(scheduled_batch)
+            live = []
+            for req in scheduled_batch.context_requests_last_chunk:
+                if pending.get(req.py_request_id) == batch_id:
+                    del pending[req.py_request_id]
+                    live.append(req)
+            if live:
+                self.on_context_step_end(live)
         self.on_generation_step_end(scheduled_batch)
 
     def free_resources(self, request: "LlmRequest") -> None:
         """Fire :meth:`on_request_finish`."""
+        if self._pending_prefills:
+            self._pending_prefills.pop(request.py_request_id, None)
         self.on_request_finish(request)
 
 
@@ -3527,7 +3629,11 @@ class PeftCacheManager(BaseResourceManager):
         self.impl.mark_request_done(request)
 
     def shutdown(self):
-        pass
+        self._batch_peft_table = None
+        if self._lora_manager is not None:
+            self._lora_manager._cpp_peft_cache_manager = None
+            self._lora_manager = None
+        self.impl = None
 
     def get_and_reset_batch_peft_table(
             self) -> Dict[int, list[TaskLayerModuleConfig]]:
