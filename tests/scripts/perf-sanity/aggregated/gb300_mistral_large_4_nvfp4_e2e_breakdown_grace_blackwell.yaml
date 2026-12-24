@@ -1,0 +1,209 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# E2E breakdown of Mistral Large 4 NVFP4 modeling_v2 on GB300 (4 GPUs per node). Each server config is
+# the engine of one serving role of the Mistral Large 4 8k1k perf-sanity cases: the TP4 aggregated
+# server (gb300_mistral_large_4_nvfp4_grace_blackwell), and the DEP4 context and generation servers
+# of the disaggregated con64 and con1024 cases. The tool builds that engine with dummy weights. The
+# engine keeps the parallel layout, the batch and token limits, the sparse attention, the DSpark
+# speculative decoding and the kernel environment of the role. The cases of a config are the batches
+# that the role usually runs. The tool times one forward of each case. At the calls that the
+# breakdown module of the target names
+# (tests/integration/defs/perf/e2e_breakdown/mistral_large4/<target>.py), it splits the forward into
+# the modules of each layer: attn, moe or mlp, and, in the TP target, comm. No server or client
+# runs. Each config pins the DSpark acceptance at the value of its perf-sanity case
+# (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS). The tool requires this for decode cases, because it
+# rejects their random draft tokens otherwise.
+#
+# Decode cases (input_len 1) replay their CUDA graph on kv_len cached tokens of seeded random KV
+# cache. Each decode case runs 4 input sets (samples: 4), each with its own seeds. Its time is their
+# mean. Prefill cases run eagerly after kv_len cached tokens, as the servers run their prefill.
+# Under attention DP, each rank runs the batch of the case. KV block reuse stays off. No engine has a
+# cache transceiver. Thus a prefill case of the context server also drafts.
+#
+# CI runs the con64 and con1024 cases as gen_only_no_context. Their generation server receives no KV
+# cache from a context server. Thus no forward writes the KV cache of the prompt tokens that its
+# decode steps read. The decode cases of the generation servers run on zero caches (cache_fill:
+# zeros).
+#
+# The tool sets the size of the KV cache pool from its memory fraction, without an estimate. Without
+# the estimate, the fraction also applies to the memory that a serving engine keeps for its
+# activations. Thus each fraction is lower than in the serving config. The timed forwards must fit
+# beside the pool, and the tool checks this.
+#
+# The decode cases run at kv_len 8704 (8192 + 1024 / 2). The aggregated server decodes 16 requests
+# (con16) or 1 (con1). It prefills two 8k prompts per 16k-token step (con16) or one (con1). Each
+# DEP4 rank of the con64 generation server decodes 64 / 4 requests. Each rank of the con1024
+# generation server first decodes about 205 requests, which fill its KV cache, in its CUDA graph of
+# 256. Then it decodes the other 48 requests in its graph of 48. The context server prefills one or
+# two 8k prompts per rank and step.
+metadata:
+  model_name: mistral_large_4_nvfp4
+  supported_gpus:
+  - GB300
+hardware:
+  gpus_per_node: 4
+server_configs:
+# TP4 aggregated (mistral_large_4_nvfp4__sm_103__tp): the 8k1k con16/con1 server.
+- name: mistral_large_4_nvfp4_tp4_dspark3_breakdown
+  model_name: mistral_large_4_nvfp4
+  gpus: 4
+  server_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
+  checkpoint_format: mistral
+  modeling_v2: require
+  tensor_parallel_size: 4
+  moe_tensor_parallel_size: 4
+  moe_expert_parallel_size: 1
+  pipeline_parallel_size: 1
+  enable_attention_dp: false
+  max_batch_size: 16
+  max_num_tokens: 16384
+  max_seq_len: 32768
+  enable_chunked_prefill: true
+  cuda_graph_config:
+    enable_padding: true
+    max_batch_size: 16
+  kv_cache_config:
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.3
+    dtype: fp8_ds_mla
+  speculative_config:
+    decoding_type: DSpark
+    max_draft_len: 3
+    speculative_model: Mistral-Large-4-1T-A52B-NVFP4
+  breakdown_configs:
+  - name: decode_b16_kv8704
+    batch_size: 16
+    input_len: 1
+    kv_len: 8704
+    samples: 4
+  - name: decode_b1_kv8704
+    batch_size: 1
+    input_len: 1
+    kv_len: 8704
+    samples: 4
+  - name: prefill_b2_8k
+    batch_size: 2
+    input_len: 8192
+  - name: prefill_b1_8k
+    batch_size: 1
+    input_len: 8192
+
+# DEP4 disaggregated context server (mistral_large_4_nvfp4__sm_103__dep): of the 8k1k con64 and
+# con1024 cases.
+- name: mistral_large_4_nvfp4_dep4_ctx_dspark3_breakdown
+  model_name: mistral_large_4_nvfp4
+  gpus: 4
+  server_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
+  checkpoint_format: mistral
+  modeling_v2: require
+  tensor_parallel_size: 4
+  moe_tensor_parallel_size: 1
+  moe_expert_parallel_size: 4
+  pipeline_parallel_size: 1
+  enable_attention_dp: true
+  enable_lm_head_tp_in_adp: false
+  attention_dp_config:
+    enable_balance: true
+    batching_wait_iters: 0
+    timeout_iters: 60
+  max_batch_size: 16
+  max_num_tokens: 16384
+  max_seq_len: 32768
+  enable_chunked_prefill: true
+  cuda_graph_config: null
+  kv_cache_config:
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.3
+    dtype: fp8_ds_mla
+  speculative_config:
+    decoding_type: DSpark
+    max_draft_len: 3
+    speculative_model: Mistral-Large-4-1T-A52B-NVFP4
+  breakdown_configs:
+  - name: prefill_b2_8k
+    batch_size: 2
+    input_len: 8192
+  - name: prefill_b1_8k
+    batch_size: 1
+    input_len: 8192
+
+# DEP4 disaggregated generation server (mistral_large_4_nvfp4__sm_103__dep): of the 8k1k con64 case.
+- name: mistral_large_4_nvfp4_dep4_gen_dspark3_breakdown
+  model_name: mistral_large_4_nvfp4
+  gpus: 4
+  server_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
+  checkpoint_format: mistral
+  modeling_v2: require
+  tensor_parallel_size: 4
+  moe_tensor_parallel_size: 1
+  moe_expert_parallel_size: 4
+  pipeline_parallel_size: 1
+  enable_attention_dp: true
+  enable_lm_head_tp_in_adp: false
+  attention_dp_config:
+    enable_balance: true
+    batching_wait_iters: 0
+    timeout_iters: 60
+  max_batch_size: 16
+  max_num_tokens: 64
+  max_seq_len: 32768
+  cuda_graph_config:
+    enable_padding: true
+    max_batch_size: 16
+  kv_cache_config:
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.3
+    dtype: fp8_ds_mla
+  speculative_config:
+    decoding_type: DSpark
+    max_draft_len: 3
+    speculative_model: Mistral-Large-4-1T-A52B-NVFP4
+  breakdown_configs:
+  - name: decode_b16_kv8704
+    batch_size: 16
+    input_len: 1
+    kv_len: 8704
+    cache_fill: zeros
+    samples: 4
+
+# DEP4 disaggregated generation server (mistral_large_4_nvfp4__sm_103__dep): of the 8k1k con1024
+# case. A decode case replays the CUDA graph of its own batch size, so the case is the batch of 48,
+# which the server runs without padding requests.
+- name: mistral_large_4_nvfp4_dep4_gen1024_dspark3_breakdown
+  model_name: mistral_large_4_nvfp4
+  gpus: 4
+  server_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
+  checkpoint_format: mistral
+  modeling_v2: require
+  tensor_parallel_size: 4
+  moe_tensor_parallel_size: 1
+  moe_expert_parallel_size: 4
+  pipeline_parallel_size: 1
+  enable_attention_dp: true
+  enable_lm_head_tp_in_adp: false
+  attention_dp_config:
+    enable_balance: true
+    batching_wait_iters: 0
+    timeout_iters: 60
+  max_batch_size: 256
+  max_num_tokens: 1024
+  max_seq_len: 32768
+  cuda_graph_config:
+    enable_padding: true
+    max_batch_size: 256
+  kv_cache_config:
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.3
+    dtype: fp8_ds_mla
+  speculative_config:
+    decoding_type: DSpark
+    max_draft_len: 3
+    speculative_model: Mistral-Large-4-1T-A52B-NVFP4
+  breakdown_configs:
+  - name: decode_b48_kv8704
+    batch_size: 48
+    input_len: 1
+    kv_len: 8704
+    cache_fill: zeros
+    samples: 4

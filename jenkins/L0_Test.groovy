@@ -7717,6 +7717,28 @@ def buildMultiNodeSBSAConfigs() {
         16,
         4
     )
+    // Kimi K3.1 Pro MXFP4 E2E breakdowns (dummy weights, no server or clients), one engine per
+    // split. The TEP8 engines run on 2 nodes in slots 1 to 3. The DEP16 engines run on 4 nodes in
+    // slots 1 to 4. The TEP32 engine runs on 8 nodes in slot 4.
+    multiNodesSBSAConfigs += buildStageConfigs(
+        "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-E2EBreakdown-Post-Merge-{split}_of_4",
+        "auto:gb300-flex",
+        "l0_gb300_multi_nodes_perf_sanity_node2_gpu8_e2e_breakdown",
+        3,
+        8,
+        2
+    )
+    multiNodesSBSAConfigs += buildStageConfigs(
+        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-E2EBreakdown-Post-Merge-{split}_of_4",
+        "auto:gb300-flex",
+        "l0_gb300_multi_nodes_perf_sanity_node4_gpu16_e2e_breakdown",
+        4,
+        16,
+        4
+    )
+    multiNodesSBSAConfigs += [
+        "GB300-32_GPUs-8_Nodes-PyTorch-PerfSanity-Node8-GPU32-E2EBreakdown-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_node8_gpu32_e2e_breakdown", 1, 1, 32, 8],
+    ]
     // GB300 PerfSanity post-merge disaggregated
     multiNodesSBSAConfigs += [
         // MiniMax-M3 150k1k con1 (gen modeling_v2 tp4): ctx1 (1 node, 2 GPUs) + gen1 tp4 (1 node, 4 GPUs) = 8 GPUs
@@ -8123,6 +8145,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "auto:gb300-x4",
         "l0_gb300_multi_gpus_perf_sanity_glm53_agentx",
         3,
+        4,
+        1, true
+    )
+    // E2E breakdowns of Mistral Large 4, DeepSeek-V4.1-Flash, and GLM-5.3-Flash NVFP4 (no server or clients):
+    // two cases per split, each case every 4 post-merge builds.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-E2EBreakdown-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_e2e_breakdown",
+        4,
         4,
         1, true
     )
