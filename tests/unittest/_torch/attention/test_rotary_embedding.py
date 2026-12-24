@@ -21,7 +21,8 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.interface import (RopeParams,
                                                               RotaryScalingType)
-from tensorrt_llm._torch.attention.qk_norm_attention import compute_yarn_parameters
+from tensorrt_llm._torch.attention.qk_norm_attention import \
+    compute_yarn_parameters
 from tensorrt_llm._torch.attention.rotary_embedding import (MRotaryEmbedding,
                                                             RotaryEmbedding)
 from tensorrt_llm.functional import RopeEmbeddingUtils
