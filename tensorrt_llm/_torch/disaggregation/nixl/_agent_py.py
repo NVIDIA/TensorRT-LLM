@@ -51,10 +51,12 @@ nixl_xfer_handle = _nixl_mod.nixl_xfer_handle
 
 
 class TransferState(Enum):
+    """The transfer states that the NIXL Python API reports."""
+
     PENDING = "PENDING"
     PROCESSING = "PROC"
     DONE = "DONE"
-    ERROR = "ERROR"
+    ERROR = "ERR"
 
 
 class NixlTransferStatus(TransferStatus):
@@ -224,7 +226,7 @@ class NixlTransferAgent(BaseTransferAgent):
             sync_message,
         )
         status = self.agent.transfer(handle)
-        if status == "ERROR":
+        if status == TransferState.ERROR.value:
             raise RuntimeError(
                 f"NIXL transfer failed: op={request.op}, remote={request.remote_name}"
             )

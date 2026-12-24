@@ -109,6 +109,27 @@ def test_python_check_remote_descs_rejects_failed_conversion() -> None:
     agent.agent.check_remote_metadata.assert_not_called()
 
 
+@pytest.mark.cpu_only
+def test_python_submit_rejects_nixl_error_status() -> None:
+    agent_py = pytest.importorskip(_AGENT_PY_MODULE, exc_type=ImportError)
+    with patch.object(agent_py, "nixl_agent_config"), patch.object(agent_py, "nixl_agent"):
+        agent = agent_py.NixlTransferAgent("testAgent")
+    agent.agent.transfer.return_value = "ERR"
+    request = Mock(src_descs=Mock(descs=[], type="VRAM"), dst_descs=Mock(descs=[], type="VRAM"))
+    with pytest.raises(RuntimeError, match="NIXL transfer failed"):
+        agent.submit_transfer_requests(request)
+
+
+@pytest.mark.cpu_only
+def test_python_transfer_status_reports_nixl_error_status() -> None:
+    agent_py = pytest.importorskip(_AGENT_PY_MODULE, exc_type=ImportError)
+    backend = Mock()
+    backend.check_xfer_state.side_effect = ["PROC", "ERR", "ERR"]
+    status = agent_py.NixlTransferStatus(backend, Mock())
+    assert status.wait() is False
+    assert status.is_completed() is False
+
+
 def _convert_to_memory_descs(reg_descs: RegMemoryDescs) -> MemoryDescs:
     tuples = [(ptr, size, device_id) for (ptr, size, device_id, _) in reg_descs.descs]
 
