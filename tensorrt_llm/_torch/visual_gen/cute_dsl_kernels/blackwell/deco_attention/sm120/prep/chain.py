@@ -27,13 +27,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
-from ...constants import (
-    HEAD_DIM,
-    QK_CHANNELS,
-    TRANSFORM_BYTES,
-    Lens,
-    key_tiles,
-)
+from ...constants import HEAD_DIM, QK_CHANNELS, TRANSFORM_BYTES, Lens, key_tiles
 from ...inputs import Compensation, hadamard
 from ...runtime import Basis, Layout, compiled, current_stream, gmem_ptr, num_sms, token_pitches
 from .basis import EIG_THREADS, basis_plan
@@ -101,7 +95,9 @@ def _compile(
     return compiled(cache, key, make)
 
 
-def make_host(basis_kernel, v_kernel, v_threads: int, n_vout: int, k_image=(0, 0, None)) -> Callable:
+def make_host(
+    basis_kernel, v_kernel, v_threads: int, n_vout: int, k_image=(0, 0, None)
+) -> Callable:
     """Return the host function of the chain of a kernel package.
 
     * Every launch takes the shape at run time: SQ tokens and T 128-token tiles of q, SK and TK of k and v.

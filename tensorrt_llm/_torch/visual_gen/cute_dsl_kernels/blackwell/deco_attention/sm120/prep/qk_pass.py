@@ -283,7 +283,8 @@ def _item_len(item, T, TK, BH, H, B, lens, seqs):
 
 
 def _load_rows(afn, base_a, base_b, rg, nv, live=None):
-    """A fragments of rows at base_a, base_b into afn[4a + 0/1], afn[4a + 2/3] (channels 16a + 4t + 0..3); zero from row nv."""
+    """A fragments of rows at base_a, base_b into afn[4a + 0/1], afn[4a + 2/3]
+    (channels 16a + 4t + 0..3); zero from row nv."""
 
     def ok(row):
         return Int32(row < nv) if live is None else live & Int32(row < nv)
