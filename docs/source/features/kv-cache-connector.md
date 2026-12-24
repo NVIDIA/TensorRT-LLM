@@ -950,7 +950,7 @@ naming each, rather than rejected:
 
 | Setting | Effective value | Why |
 |---|---|---|
-| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. A role that saves with `host_tier_chain: true` keeps its host tier, which then writes to the pool only what it drops; the disk tier is still `0`. |
+| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. A role that saves with `host_tier_chain: true` keeps both as configured: its host tier then writes to the pool only what it drops, and the server refuses a nonzero `disk_cache_size`. |
 | `kv_cache_config.enable_partial_reuse` | `False` | The connector addresses whole blocks, so a partial match leaves the matched length off a block boundary and the lookup is declined — trading part of one block for every stored block of the remaining prefix. |
 
 Both are settled in the `LLM` constructor, before the ranks are spawned and before the usage report
@@ -1269,8 +1269,9 @@ At shutdown the bridge retires the lent segment with a 10 s grace period. The ma
 segment readable for that time and then removes it. The client deregisters the memory once it sees
 the segment removed, at least 20 s after the retirement. The server waits for that release and
 then keeps the buffer, unused, until it exits. A peer read that started before the removal and
-ends before the deregistration finishes first; a later read finds nothing and recomputes. A read
-still running at the deregistration can fail. If the release does not come within a minute, the
+ends before the deregistration finishes first, and a lookup after the removal finds nothing and
+recomputes. A read still running at the deregistration can fail, and so can a load whose lookup
+found the page before the removal. If the release does not come within a minute, the
 server keeps the client too. Without the bridge, the
 binding refuses a grace period for caller memory, so the segment goes at once. A peer read in
 flight at that moment then fails, and the KV connector treats the failure as fatal. Use the

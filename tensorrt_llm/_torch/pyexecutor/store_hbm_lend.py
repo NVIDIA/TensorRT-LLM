@@ -217,6 +217,9 @@ def load_bridge(path: str, store: Any) -> Any:
     The bridge calls into the store client of the library it links, so it is
     only safe in a process that loaded exactly that library.
     """
+    # One file for the record and for dlopen, which would search its library
+    # path for a bare name.
+    path = os.path.abspath(path)
     loaded = _store_library(store)
     with open(loaded, "rb") as handle:
         digest = hashlib.sha256(handle.read()).hexdigest()

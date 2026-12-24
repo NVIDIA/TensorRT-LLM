@@ -2086,6 +2086,9 @@ def test_cross_field_rules_match_runtime(
         ({"exclusive_pool": False}, True),
         ({"exclusive_pool": True}, False),
         ({"host_tier_chain": False, "exclusive_pool": True}, False),
+        ({"host_tier_chain": True, "exclusive_pool": True, "exclusive_delete_delay_s": 20}, True),
+        ({"host_tier_chain": True, "exclusive_pool": True, "exclusive_delete_delay_s": 0}, False),
+        ({"host_tier_chain": True, "exclusive_pool": True, "exclusive_delete_delay_s": -1}, False),
     ],
 )
 def test_mooncake_chain_options_need_the_chain(
@@ -2137,6 +2140,8 @@ _DONOR_LATE_AUTO = {
         ({"hbm_lend_size_per_gpu": "16GiB"}, True),
         ({"startup_size_per_node": "64GiB", "hbm_lend_size_per_gpu": 0}, True),
         ({"hbm_lend_size_per_gpu": -1}, False),
+        ({"hbm_lend_size_per_gpu": "16GiB", "hbm_lend_bridge_path": "/opt/bridge.so"}, True),
+        ({"hbm_lend_size_per_gpu": "16GiB", "hbm_lend_bridge_path": 5}, False),
         (
             {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "granularity": 0}},
             False,

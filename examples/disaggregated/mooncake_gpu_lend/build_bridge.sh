@@ -62,10 +62,11 @@ keep_sources() {
     # THIRD_PARTY_SOURCE_DIR keeps an archive of every downloaded source, as image builds must.
     if [ -n "${THIRD_PARTY_SOURCE_DIR:-}" ]; then
         mkdir -p "${THIRD_PARTY_SOURCE_DIR}"
-        for d in mooncake yalantinglibs jsoncpp; do
-            if [ -d "${WORK}/${d}" ]; then
-                tar -czf "${THIRD_PARTY_SOURCE_DIR}/gpu-lend-bridge-${d}.tar.gz" -C "${WORK}" "${d}"
-            fi
+        if [ -d "${WORK}/mooncake" ]; then
+            tar -czf "${THIRD_PARTY_SOURCE_DIR}/gpu-lend-bridge-mooncake.tar.gz" -C "${WORK}" mooncake
+        fi
+        for archive in "${WORK}"/archives/*.tar.gz; do
+            [ -e "${archive}" ] && cp "${archive}" "${THIRD_PARTY_SOURCE_DIR}/gpu-lend-bridge-$(basename "${archive}")"
         done
     fi
     rm -rf "${WORK}"
@@ -92,8 +93,10 @@ done
 fetch_headers() {
     curl -sSfL -o "${WORK}/headers.tar.gz" "$1" || fail "cannot fetch $1"
     [ "$(sha256sum "${WORK}/headers.tar.gz" | cut -c1-64)" = "$2" ] || fail "$1 is not sha256 $2"
-    mkdir -p "$3"
+    mkdir -p "$3" "${WORK}/archives"
     tar -xzf "${WORK}/headers.tar.gz" -C "$3" --strip-components=1 --wildcards '*/include/*'
+    # The verified source package, kept whole for THIRD_PARTY_SOURCE_DIR.
+    mv "${WORK}/headers.tar.gz" "${WORK}/archives/$(basename "$3").tar.gz"
 }
 
 # yalantinglibs, header only, at the commit the store library was built with.

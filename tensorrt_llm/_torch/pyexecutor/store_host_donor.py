@@ -715,7 +715,7 @@ def resolve_pool_settings(
     )
 
 
-def _pool_declarations(
+def pool_declarations(
     configured: Optional[str], environ: Mapping[str, str], master: str, timeout: float
 ) -> List[Tuple[str, str]]:
     """Every protocol declared for the pool at ``master``, with where it is declared.
@@ -759,7 +759,7 @@ def _same_master(a: str, b: str) -> bool:
         return True
     host_a, _, port_a = a.rpartition(":")
     host_b, _, port_b = b.rpartition(":")
-    if port_a != port_b:
+    if not (port_a.isdigit() and port_b.isdigit()) or int(port_a) != int(port_b):
         return False
 
     def addresses(host: str) -> Set[str]:
@@ -2856,7 +2856,7 @@ def _build_donor(
     declared = list(pool.declared_protocols)
     declared += [
         d
-        for d in _pool_declarations(config.master, environ, master, config.master_timeout)
+        for d in pool_declarations(config.master, environ, master, config.master_timeout)
         if d not in declared
     ]
     conflicting = [(p, where) for p, where in declared if p != config.protocol]
