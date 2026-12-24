@@ -14,6 +14,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     Union,
@@ -85,6 +86,8 @@ from .modeling_utils import (
 )
 
 if TYPE_CHECKING:
+    from transformers.image_processing_utils import BatchFeature
+
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import (
         MultimodalConfig,
@@ -92,6 +95,15 @@ if TYPE_CHECKING:
         TorchLlmArgs,
     )
     from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    class _NemotronImageProcessor(Protocol):
+        max_num_tiles: int
+        use_thumbnail: bool
+
+        def __call__(
+            self, *, images: list[Image.Image | torch.Tensor], return_tensors: str
+        ) -> BatchFeature: ...
+
 
 # Set max_num_tiles to 1 for video modality, to match the training behavior.
 VIDEO_MAX_NUM_TILES = 1
@@ -816,7 +828,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def apply_evs_per_video(
         self, mm_embed: torch.Tensor, video_sizes: List[Tuple]
-    ) -> Tuple[torch.Tensor, List[int]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Apply EVS to the multimodal embedding for a single video.
 
         mm_embed may be 2D [total_tokens, hidden] (mixed aspect ratios) or
@@ -870,7 +882,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def apply_evs(
         self, mm_embedding: List[torch.Tensor], multimodal_data_lst: List[Dict[str, Any]]
-    ) -> Tuple[List[torch.Tensor], Optional[List[List[int] | None]]]:
+    ) -> Tuple[List[torch.Tensor], Optional[List[torch.Tensor | None]]]:
         """Apply EVS to the multimodal embedding."""
         # Skip EVS if pruning ratio is 0.
         if self.video_pruning_rate <= 0:
@@ -896,7 +908,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
 
     def forward(
         self, multimodal_params: List[MultimodalParams]
-    ) -> Tuple[List[torch.Tensor], List[List[int] | None]]:
+    ) -> Tuple[List[torch.Tensor], Optional[List[torch.Tensor | None]]]:
         # Group each param into one of three encoder sub-paths and call
         # each encoder once over its bucket. RADIO's temporal path packs
         # each tubelet as its own attention sequence, so cross-request
@@ -1241,7 +1253,7 @@ class NemotronHMultimodalInputProcessor(
         self,
         model_path: str,
         config: transformers.PretrainedConfig,
-        tokenizer: transformers.AutoTokenizer,
+        tokenizer: transformers.PreTrainedTokenizerBase | None,
         trust_remote_code: bool = True,
         **kwargs,
     ):
@@ -1416,7 +1428,7 @@ class NemotronHMultimodalInputProcessor(
         return self._config
 
     @property
-    def tokenizer(self) -> transformers.AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -1424,7 +1436,7 @@ class NemotronHMultimodalInputProcessor(
         return self._model_path
 
     @property
-    def processor(self) -> transformers.AutoProcessor:
+    def processor(self) -> "_NemotronImageProcessor":
         return self._processor
 
     @property
@@ -2149,7 +2161,7 @@ class NemotronHMultimodalInputProcessor(
         both streams; at each placeholder boundary, `video_expansions[i]` is
         appended to `expanded` and `video_evs_expansions[i]` to `evs`.
         """
-        text = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+        text: str = self.tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
         placeholder = self.video_context_token  # "<video>"
         segments = text.split(placeholder)
         num_placeholders = len(segments) - 1

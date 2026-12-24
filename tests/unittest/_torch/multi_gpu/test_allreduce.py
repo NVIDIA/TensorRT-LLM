@@ -15,10 +15,12 @@
 import os
 import pickle
 import sys
+import tempfile
 import traceback
 from unittest.mock import patch
 
 import cloudpickle
+import pynvml
 import pytest
 import torch
 from mpi4py import MPI
@@ -42,6 +44,8 @@ from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.nccl_window_tensor_scope import \
     discard_nccl_window_tensor_outputs
+from tensorrt_llm._torch.utils import get_device_uuid
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -53,6 +57,76 @@ MPI.pickle.__init__(
 
 # needed since we reuse the mpi executor pool, first test running will leak a thread
 pytestmark = pytest.mark.threadleak(enabled=False)
+
+
+def _run_twoshot_fallback_warning(_):
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(world_size=2, tp_size=2, rank=rank)
+    x = torch.full((1, 128), rank + 1, device="cuda", dtype=torch.bfloat16)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with tempfile.TemporaryFile() as log_file:
+        stdout_fd, stderr_fd = os.dup(1), os.dup(2)
+        try:
+            os.dup2(log_file.fileno(), 1)
+            os.dup2(log_file.fileno(), 2)
+            for _ in range(2):
+                allreduce = AllReduce(mapping,
+                                      strategy=AllReduceStrategy.TWOSHOT,
+                                      dtype=x.dtype)
+                outputs = [allreduce(x) for _ in range(4)]
+                torch.cuda.synchronize()
+                for output in outputs:
+                    torch.testing.assert_close(output,
+                                               torch.full_like(x, 3),
+                                               rtol=0,
+                                               atol=0)
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(stdout_fd, 1)
+            os.dup2(stderr_fd, 2)
+            os.close(stdout_fd)
+            os.close(stderr_fd)
+        log_file.seek(0)
+        return log_file.read().decode()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2,
+                    reason="Requires at least 2 GPUs for this test")
+@pytest.mark.timeout(180, method="thread")
+def test_twoshot_fallback_warning_once():
+    if not (torch.cuda.can_device_access_peer(0, 1)
+            and torch.cuda.can_device_access_peer(1, 0)):
+        pytest.skip("Requires peer access between CUDA devices 0 and 1")
+    pynvml.nvmlInit()
+    try:
+        handles = [
+            pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(device))
+            for device in (0, 1)
+        ]
+        for source, destination in ((0, 1), (1, 0)):
+            status = pynvml.nvmlDeviceGetP2PStatus(
+                handles[source], handles[destination],
+                pynvml.NVML_P2P_CAPS_INDEX_NVLINK)
+            if status != pynvml.NVML_P2P_STATUS_OK:
+                pytest.skip("Requires NVLink between CUDA devices 0 and 1")
+    except pynvml.nvmlExceptionClass(pynvml.NVML_ERROR_NOT_SUPPORTED):
+        pytest.skip("Requires NVLink topology query support")
+    finally:
+        pynvml.nvmlShutdown()
+
+    worker_env = {
+        "TLLM_LOG_LEVEL": "WARNING",
+        "TLLM_LOG_LEVEL_BY_MODULE": "warning:thop",
+    }
+    # Fresh workers give this test its own process-wide warning state.
+    with create_mpi_pool_executor(max_workers=2, env=worker_env) as executor:
+        logs = list(executor.map(_run_twoshot_fallback_warning, range(2)))
+    assert len(logs) == 2
+    for log in logs:
+        assert log.count("TWOSHOT strategy requires seq_len") == 1, log
 
 
 def fp8_quant(input, scale):
@@ -1232,10 +1306,17 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             return mhc_post_collapse_norm(allreduce(x), res, post, comb, pre,
                                           weight, MHC_NORM_EPS)
 
-        def fused(x, res, post, comb, pre, weight):
-            return mhc_allreduce_post_collapse_norm(x, res, post, comb, pre,
-                                                    weight, MHC_NORM_EPS,
-                                                    lamport)
+        def fused(x, res, post, comb, pre, weight, *, store_residual=True):
+            return mhc_allreduce_post_collapse_norm(
+                x,
+                res,
+                post,
+                comb,
+                pre,
+                weight,
+                MHC_NORM_EPS,
+                lamport,
+                store_residual=store_residual)
 
         # Interleaved with library all-reduces of other sizes: both advance the same triple buffer.
         for m in (1, 24):
@@ -1243,6 +1324,10 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             want = reference(*args)
             for g, w in zip(fused(*args), want):
                 torch.testing.assert_close(g, w, rtol=0, atol=0)
+            empty, norm_only = fused(*args, store_residual=False)
+            assert empty.shape == (0, *want[0].shape[1:])
+            assert torch.equal(norm_only.view(torch.int16),
+                               want[1].view(torch.int16))
 
         # CUDA graph replay, fused launches around a library all-reduce.
         args1, args2 = _mhc_inputs(6, 7, rank), _mhc_inputs(6, 8, rank)
@@ -1268,10 +1353,25 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
 
         # The MoE-finalize input, with a cluster of CTAs per token (6 rows) and one CTA per token.
         for m in (6, 24):
-            parts, *args = _mhc_moe_inputs(m, 300 + m, rank)
-            want = reference(parts.finalize(), *args)
-            for g, w in zip(fused(parts, *args), want):
+            parts, res, post, comb, pre, weight = _mhc_moe_inputs(
+                m, 300 + m, rank)
+            want = reference(parts.finalize(), res, post, comb, pre, weight)
+            for g, w in zip(fused(parts, res, post, comb, pre, weight), want):
                 torch.testing.assert_close(g, w, rtol=0, atol=0)
+            empty, norm_only = mhc_allreduce_post_collapse_norm(
+                parts,
+                res,
+                post,
+                comb,
+                pre,
+                weight,
+                MHC_NORM_EPS,
+                lamport,
+                store_residual=False,
+            )
+            assert empty.shape == (0, *want[0].shape[1:])
+            assert torch.equal(norm_only.view(torch.int16),
+                               want[1].view(torch.int16))
 
         # Contiguous MoE views can have storage offsets that violate CuTe's alignment.
         def offset_copy(value):
@@ -1288,12 +1388,14 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
                 name: offset_copy(getattr(parts, name))
                 for name in ('shared', 'fc2', 'scales', 'perm')
             })
+        args = (res, post, comb, pre, weight)
         want = reference(parts.finalize(), *args)
         for g, w in zip(fused(parts, *args), want):
             torch.testing.assert_close(g, w, rtol=0, atol=0)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = fused(parts, *args)
+            _, captured_norm = fused(parts, *args, store_residual=False)
         parts.shared.mul_(.875)
         want = reference(parts.finalize(), *args)
         for _ in range(32):
@@ -1301,6 +1403,8 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
         torch.cuda.synchronize()
         for g, w in zip(captured, want):
             torch.testing.assert_close(g, w, rtol=0, atol=0)
+        assert torch.equal(captured_norm.view(torch.int16),
+                           want[1].view(torch.int16))
     except Exception:
         traceback.print_exc()
         raise

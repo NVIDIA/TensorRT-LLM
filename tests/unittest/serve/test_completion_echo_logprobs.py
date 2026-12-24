@@ -116,6 +116,9 @@ def test_echo_with_logprobs_requests_prompt_logprobs(echo, logprobs, prompt_logp
         ("context_only", None),
         ("generation_only", None),
         ("context_and_generation", 1),
+        # Any letter case, as the engine reads it.
+        ("CONTEXT_ONLY", None),
+        ("Generation_Only", None),
     ],
 )
 def test_echo_with_logprobs_skips_prompt_logprobs_on_disaggregated_workers(

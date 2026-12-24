@@ -1973,6 +1973,62 @@ class TestConversationAwareADPRouter:
     def test_interface_compliance(self):
         assert isinstance(self._router(), ADPRouter)
 
+    def test_model_router_keeps_unweighted_active_load(self) -> None:
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+            K31ConversationPrefixADPRouter,
+        )
+
+        cfg = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_new_conv_placement="least_prefill",
+            kv_cache_routing_cached_token_weight=0.5,
+        )
+        router = K31ConversationPrefixADPRouter.from_config(
+            dist=_mock_dist(tp_size=2),
+            has_seq_slot_headroom=False,
+            kv_cache_manager=None,
+            attention_dp_config=cfg,
+        )
+        active = [Mock(is_context_init_state=False, prompt_len=32_768)]
+        assert router.create_rank_state(active, []).num_active_tokens == 0
+        opener = _make_conv_request_item(0, "A", target_dp_rank=0, num_tokens=32_768)
+        self._route(router, self._states(2), [opener])
+        returning = _make_conv_request_item(1, "A", num_tokens=32_776)
+        states = [RankState(rank=0), RankState(rank=1, num_active_tokens=100)]
+        assert self._route(router, states, [returning, _make_conv_request_item(2, "B")]) == {
+            1: 0,
+            2: 0,
+        }
+
+    def test_partial_prefill_weights_only_processed_tokens(self) -> None:
+        router = ConversationAwareADPRouter(
+            dist=_mock_dist(), new_conv_placement="least_prefill", cached_token_weight=0.5
+        )
+        active = Mock(
+            is_context_init_state=True,
+            prompt_len=8192,
+            context_current_position=4096,
+            context_remaining_length=4096,
+        )
+        assert router.create_rank_state([active], []).num_active_tokens == 6144
+
+    @pytest.mark.parametrize("placement", _CONV_PLACEMENTS)
+    def test_cached_weight_only_affects_opted_in_least_prefill(self, placement: str) -> None:
+        cfg = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_new_conv_placement=placement,
+        )
+        assert cfg.kv_cache_routing_cached_token_weight == 0
+        assert cfg.kv_cache_routing_cached_token_threshold == 0
+        active = [Mock(is_context_init_state=False, prompt_len=32_768, py_orig_prompt_len=32_768)]
+        for weight in (0.0, 0.01):
+            cfg.kv_cache_routing_cached_token_weight = weight
+            router = ADPRouter.create(
+                dist=_mock_dist(), has_seq_slot_headroom=True, attention_dp_config=cfg
+            )
+            expected = int(32_768 * weight) if placement == "least_prefill" else 32_768
+            assert router.create_rank_state(active, []).num_active_tokens == expected
+
     def test_first_turn_round_robin(self):
         """First request of each conversation spreads one-per-rank (RR)."""
         router = self._router(tp_size=4)
@@ -2007,6 +2063,62 @@ class TestConversationAwareADPRouter:
         ]
         for turn in turns:
             assert self._route(router, states, [turn])[turn.id] == 2
+
+    @pytest.mark.parametrize("stripped", [False, True])
+    @pytest.mark.parametrize(
+        "weight, threshold, length, cached_load",
+        [
+            (0.0, 0, 32_768, 0),
+            (0.01, 24_576, 32_768, 327),
+            (0.01, 24_576, 24_576, 0),
+            (0.01, 24_576, 24_577, 245),
+            (0.02, 4096, 8192, 163),
+            (0.02, 0, 8192, 163),
+        ],
+    )
+    def test_least_prefill_counts_long_cached_prompts(
+        self, weight: float, threshold: int, length: int, cached_load: int, stripped: bool
+    ) -> None:
+        dist = _mock_dist(tp_size=2)
+        cfg = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_new_conv_placement="least_prefill",
+            kv_cache_routing_cached_token_weight=weight,
+            kv_cache_routing_cached_token_threshold=threshold,
+        )
+        router = ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=True,
+            attention_dp_config=AttentionDpConfig.model_validate(cfg.model_dump()),
+        )
+        dist.tp_allgather.assert_not_called()
+        active = [
+            Mock(is_context_init_state=False, prompt_len=length),
+            Mock(
+                is_context_init_state=True,
+                prompt_len=length,
+                context_current_position=length - 8,
+                context_remaining_length=8,
+            ),
+        ]
+        assert router.create_rank_state(active, []).num_active_tokens == 8 + 2 * cached_load
+
+        # Both the root and the peer account for the prefix omitted by prompt-tail transport.
+        def turn(req_id: int, size: int, rank: int | None = None) -> MagicMock:
+            item = _make_conv_request_item(
+                req_id, "A", target_dp_rank=rank, num_tokens=1 if stripped else size - 16
+            )
+            item.request.py_prompt_trimmed_prefix = 16
+            if stripped:
+                item.num_input_tokens = size - 16
+            return item
+
+        self._route(router, self._states(2), [turn(0, length - 8, 0)])
+        returning = turn(1, length)
+        states = [RankState(rank=0), RankState(rank=1, num_active_tokens=100)]
+        placed = self._route(router, states, [returning, _make_conv_request_item(2, "B")])
+        assert placed == {1: 0, 2: int(cached_load > 0)}
+        assert returning.request.py_uncached_prefill_tokens == 8
 
     def test_uncached_prefill_estimate_published_while_demotion_is_on(self):
         """Opener: the whole prompt; a later turn on its rank: its growth since the previous turn

@@ -76,7 +76,7 @@ def get_device_memory():
         handle = pynvml.nvmlDeviceGetHandleByIndex(0)
         try:
             total_memory = pynvml.nvmlDeviceGetMemoryInfo(handle).total
-        except pynvml.NVMLError_NotSupported:
+        except pynvml.nvmlExceptionClass(pynvml.NVML_ERROR_NOT_SUPPORTED):
             total_memory = psutil.virtual_memory().total
             cgroup_limit = _cgroup_memory_limit()
             if cgroup_limit is not None:

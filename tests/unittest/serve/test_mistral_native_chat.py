@@ -436,8 +436,8 @@ def _responses_route(tokenizer, effort):
 
 
 def _anthropic_route(tokenizer, effort):
-    from tensorrt_llm.serve.anthropic_adapter import convert_anthropic_request
-    from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+    from tensorrt_llm.serve.api.anthropic.adapter import convert_anthropic_request
+    from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 
     anthropic = AnthropicMessagesRequest(
         model="m", messages=_HI, max_tokens=16, output_config={"effort": effort}

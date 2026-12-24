@@ -13,7 +13,6 @@ import pytest
 import torch
 import torch.nn as nn
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from utils.util import getSMVersion, skip_pre_blackwell_unittest
 
 import tensorrt_llm
@@ -27,6 +26,7 @@ from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.nccl_window_tensor_scope import \
     nccl_window_tensor_scope
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
@@ -328,7 +328,7 @@ def run_single_rank_ledger(tensor_parallel_size, ub_size):
 def test_user_buffers_are_in_the_native_memory_ledger(
         tensor_parallel_size: int) -> None:
     # The registration deltas require a fresh allocator on every rank.
-    with MPIPoolExecutor(tensor_parallel_size) as executor:
+    with create_mpi_pool_executor(tensor_parallel_size) as executor:
         results = executor.map(run_single_rank_ledger,
                                [tensor_parallel_size] * tensor_parallel_size,
                                [8 << 20] * tensor_parallel_size)

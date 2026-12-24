@@ -27,9 +27,44 @@ CPU-only host must never load the driver-linked extension.
 
 import functools
 import math
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+    from typing import Protocol
+
+    class _Demuxer(Protocol):
+        def Width(self) -> int: ...
+        def Height(self) -> int: ...
+        def FrameRate(self) -> float: ...
+        def GetNvCodecId(self) -> object: ...
+        def __iter__(self) -> Iterator[object]: ...
+
+    class _Decoder(Protocol):
+        def Decode(self, packet: object) -> Iterable[object]: ...
+
+    class _ColorTypes(Protocol):
+        RGB: object
+
+    class _VideoCodec(Protocol):
+        """PyNvVideoCodec exports these members from the driver-specific extension."""
+
+        PyNvVCException: type[Exception]
+        OutputColorType: _ColorTypes
+
+        def CreateDemuxer(self, read: Callable[[bytearray], int]) -> _Demuxer: ...
+
+        def CreateDecoder(
+            self, *, gpuid: int, codec: object, usedevicememory: bool, outputColorType: object
+        ) -> _Decoder: ...
+
+
+def _video_codec() -> "_VideoCodec":
+    import PyNvVideoCodec
+
+    return PyNvVideoCodec
 
 
 @functools.lru_cache(maxsize=32)
@@ -182,7 +217,7 @@ def video_stream_info(data: bytes) -> VideoStreamInfo | None:
     decode.
     """
     try:
-        import PyNvVideoCodec as nvc
+        nvc = _video_codec()
     except ImportError:
         return None
 
@@ -273,7 +308,7 @@ def decode_video_reference_window(
     window = last_frame - first_frame + 1
     from_end = first_frame < 0
     try:
-        import PyNvVideoCodec as nvc
+        nvc = _video_codec()
     except ImportError as exc:
         raise ImportError(
             "PyNvVideoCodec is required for video-reference decoding; "
