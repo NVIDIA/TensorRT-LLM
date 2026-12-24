@@ -30,23 +30,19 @@ convolution).  The recipe builds the smallest production holder of it:
   short-convolution window state, the one ``AttentionMetadata`` attribute
   ``_moe`` reads; the step is the production ``_Step`` of one fresh prefill.
 
-``chain()`` is ``core._moe(layer, x, step, md)``.  ``stages()`` calls the
-production ops ``_moe`` composes (as named in the modeling module) and the
-core's own ``_all_reduce`` and ``_conv`` methods on prestaged intermediates.
-``build`` checks with an AST guard that ``_moe`` still makes, in order, the calls
-the stages re-compose (``check_composition``), so a production change fails the
-build instead of drifting the stages.
+``chain()`` is ``core._moe(layer, x, step, md)``.  ``STAGE_PROBES`` instruments
+the production calls inside ``_moe``: ``inkling2_router``, ``inkling2_nvfp4_experts``,
+``core._all_reduce``, and ``core._conv``.
 """
 
 from __future__ import annotations
 
 import importlib
-import inspect
 import json
 import os
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import (
@@ -57,8 +53,7 @@ from moduleperf.adapters.moe_module import (
     _tokens_for_rank,
     _validate_parallel_geometry,
 )
-from moduleperf.recipes import production as _composition
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import StageProbe, SubgraphRecipe, register
 
 RECIPE_NAME = "inkling2_moe_module"
 QUANT = "NVFP4"
@@ -74,14 +69,11 @@ _CORE_CLASS = "Inkling2SmallCore"
 #: The decoder layer the truncated core keeps; it must be an NVFP4 expert layer.
 MOE_LAYER = 0
 STAGES = ("router", "experts", "allreduce", "mlp_conv")
-#: ``Inkling2SmallCore._moe``'s production calls in source order; ``stages()`` re-composes them
-#: on the NVFP4 branch (``build`` requires an NVFP4 layer, so the MXFP8 branch is not staged).
-COMPOSITION = (
-    "inkling2_router",
-    "inkling2_nvfp4_experts",
-    "inkling2_mxfp8_experts",
-    "_all_reduce",
-    "_conv",
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("router", f"{_MODELING}:inkling2_router"),
+    StageProbe("experts", f"{_MODELING}:inkling2_nvfp4_experts"),
+    StageProbe("allreduce", "handle.state.core:_all_reduce"),
+    StageProbe("mlp_conv", "handle.state.core:_conv"),
 )
 MODEL_KEYS = frozenset({"inkling2_small_nvfp4", "inkling_2_small_nvfp4__sm_103__tep4"})
 
@@ -366,11 +358,6 @@ class _ConvStateHolder:
         return self._states[layer]
 
 
-def check_composition(source: str) -> None:
-    """Raise when production ``Inkling2SmallCore._moe`` no longer runs what ``stages()`` re-compose."""
-    _composition.check_composition(RECIPE_NAME, f"{_CORE_CLASS}._moe", source, COMPOSITION)
-
-
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     import torch
     from transformers import PretrainedConfig
@@ -382,7 +369,6 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     modeling = importlib.import_module(_MODELING)
     weights = importlib.import_module(_WEIGHTS)
     cache = importlib.import_module(_CACHE)
-    check_composition(inspect.getsource(getattr(modeling, _CORE_CLASS)._moe))
     ep_rank, tp_rank = _rank_parallel(case.config, ctx.rank, ctx.world_size)
     world_size = ctx.world_size
     device = torch.device(ctx.device)
@@ -516,45 +502,6 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: core._moe(MOE_LAYER, x, step, md)
 
 
-def stages(
-    handle: ModuleHandle, inputs: InputPack, *, router_output: tuple[Any, Any] | None = None
-) -> Sequence[ChainStage]:
-    """``_moe``'s production steps, optionally staging fixed router results for the experts."""
-    modeling = importlib.import_module(_MODELING)
-    core, md, step = handle.module, handle.state["md"], handle.state["step"]
-    d, s, w = core.dims, core.shares, core._layers[MOE_LAYER]
-    x = inputs.tensors["x"]
-    mlp_state = md.kv_cache_manager.conv_state(MOE_LAYER)["mlp"]
-
-    def router():
-        return modeling.inkling2_router(x, w.router, w.router_bias, d.top_k, d.route_scale)
-
-    ids, topk_weights = router() if router_output is None else router_output
-
-    def experts():
-        return modeling.inkling2_nvfp4_experts(
-            x, ids, topk_weights, w.w13, w.w13_sf, w.w13_alpha, w.w2, w.w2_sf, w.w2_alpha,
-            core._fc2_scale, d.num_experts, s.expert_offset, d.gate_softcap, d.up_softcap,
-        )  # fmt: skip
-
-    partial = experts()
-
-    def allreduce():
-        return core._all_reduce(partial)
-
-    reduced = allreduce()
-
-    def mlp_conv():
-        return core._conv(reduced, w.mlp_conv, mlp_state, step)
-
-    return (
-        ChainStage("router", router),
-        ChainStage("experts", experts),
-        ChainStage("allreduce", allreduce),
-        ChainStage("mlp_conv", mlp_conv),
-    )
-
-
 __all__ = [
     "MOE_ENTRIES",
     "MOE_LAYER",
@@ -562,13 +509,13 @@ __all__ = [
     "RECIPE",
     "RECIPE_NAME",
     "STAGES",
+    "STAGE_PROBES",
     "TEXT_CONFIG",
     "build",
     "chain",
     "chain_provenance",
     "make_inputs",
     "specialize",
-    "stages",
     "validate",
     "weight_provenance",
 ]

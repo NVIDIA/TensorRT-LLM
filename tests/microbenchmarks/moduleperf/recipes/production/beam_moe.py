@@ -31,12 +31,9 @@ rounded to BF16). The recipe builds the smallest production holder of it:
   production ``_load_expert`` / ``_load_scalars`` produce them. Gate and up share one input
   scale per expert (``_shared_fc1``), as the released checkpoint does.
 
-``chain()`` is ``component.moe(MOE_LAYER, x)``. ``stages()`` calls the production steps
-``moe`` composes — ``component.route``, ``dispatch_combine.dispatch_and_combine`` with the
-production ``nvfp4_swiglu_expert`` provider, and ``component.all_reduce`` — each on
-prestaged intermediates. ``build`` checks with an AST guard that ``moe`` still makes, in
-order, the calls the stages re-compose (``check_composition``), so a production change
-fails the build instead of drifting the stages.
+``chain()`` is ``component.moe(MOE_LAYER, x)``. ``STAGE_PROBES`` instruments the production
+calls inside ``moe``: ``component.route``, ``dispatch_combine.dispatch_and_combine``, and
+``component.all_reduce``.
 
 Scope: the measured boundary is the whole MoE block — router, routed NVFP4 experts,
 dispatch/combine and the one TP all-reduce — because ``moe`` performs all of them and there
@@ -47,10 +44,9 @@ embedding, head) is measured.
 from __future__ import annotations
 
 import importlib
-import inspect
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import (
@@ -61,8 +57,7 @@ from moduleperf.adapters.moe_module import (
     _tokens_for_rank,
     _validate_parallel_geometry,
 )
-from moduleperf.recipes import production as _composition
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import StageProbe, SubgraphRecipe, register
 
 RECIPE_NAME = "beam_moe_module"
 QUANT = "NVFP4"
@@ -79,9 +74,11 @@ MOE_LAYER = 3
 #: The one bank field set the production loader derives per expert projection.
 BANK_FIELDS = ("weight", "weight_scale", "input_scale", "weight_scale_2", "g", "alpha")
 STAGES = ("router", "experts", "allreduce")
-#: ``BeamCheckpointLayoutNvfp4Sm103Tp4.moe``'s production calls in source order;
-#: ``stages()`` re-composes them.
-COMPOSITION = ("route", "dispatch_and_combine", "all_reduce")
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("router", "handle.state.core:route"),
+    StageProbe("experts", f"{_DISPATCH_MODULE}:dispatch_and_combine"),
+    StageProbe("allreduce", "handle.state.core:all_reduce"),
+)
 MODEL_KEYS = frozenset({"reflection_beam"})
 #: Full-attention decoder layers; every other layer is sliding (the released config.json).
 FULL_ATTENTION_LAYERS = frozenset({5, 11, 17, 23, 29, 35, 41, 47, 51})
@@ -331,11 +328,6 @@ def _load_moe_weights(component: Any, seeds: tuple[int, int], device: Any) -> di
     return seen
 
 
-def check_composition(source: str) -> None:
-    """Raise when production ``BeamCheckpointLayoutNvfp4Sm103Tp4.moe`` no longer runs what ``stages()`` re-compose."""
-    _composition.check_composition(RECIPE_NAME, f"{_CORE_CLASS}.moe", source, COMPOSITION)
-
-
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     import torch
 
@@ -344,7 +336,6 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     case = run.case
     config = case.config
     component = importlib.import_module(_COMPONENT_MODULE)
-    check_composition(inspect.getsource(getattr(component, _CORE_CLASS).moe))
     ep_rank, tp_rank = _rank_parallel(config, ctx.rank, ctx.world_size)
     world_size = ctx.world_size
     device = torch.device(ctx.device)
@@ -438,57 +429,20 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: core.moe(MOE_LAYER, x)
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    """``moe``'s production steps, each on the previous step's prestaged output."""
-    import torch
-
-    expert = importlib.import_module(_EXPERT_MODULE)
-    dispatch = importlib.import_module(_DISPATCH_MODULE)
-    core = handle.module
-    x = inputs.tensors["x"]
-
-    def router():
-        return core.route(MOE_LAYER, x)
-
-    routing = router()
-    ids, weights = routing["ids"], routing["weights"]
-    bank = core.expert_bank(MOE_LAYER)
-    shared = core._shared_fc1[MOE_LAYER]
-
-    def provider(expert_id: int, rows: torch.Tensor) -> torch.Tensor:
-        return expert.nvfp4_swiglu_expert(rows, bank, expert_id, shared[expert_id])
-
-    def experts():
-        return dispatch.dispatch_and_combine(x, ids, weights, provider)
-
-    local = experts()
-
-    def allreduce():
-        return core.all_reduce(local.float()).to(torch.bfloat16)
-
-    return (
-        ChainStage("router", router),
-        ChainStage("experts", experts),
-        ChainStage("allreduce", allreduce),
-    )
-
-
 __all__ = [
     "BANK_FIELDS",
-    "COMPOSITION",
     "MOE_LAYER",
     "QUANT",
     "RECIPE",
     "RECIPE_NAME",
     "STAGES",
+    "STAGE_PROBES",
     "TEXT_CONFIG",
     "build",
     "chain",
     "chain_provenance",
-    "check_composition",
     "make_inputs",
     "specialize",
-    "stages",
     "validate",
     "weight_provenance",
 ]

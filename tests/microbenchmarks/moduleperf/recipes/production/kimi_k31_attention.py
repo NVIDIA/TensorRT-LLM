@@ -36,23 +36,22 @@ after ``prepare()``, as ``tests/unittest/_torch/modeling_v2/models/kimi_k3_vl/_k
 and ``.../kimi_k31/ops/attention/test_modeling_v2_dsa_indexer.py`` build them.  The cached history
 is synthetic (random FP8 latent rows and index keys).
 
-Stages split the production forward at its registered custom ops
-(``dsa_graph_ops.forward_sparse_attn_custom_op`` and ``K31MLA.forward``): ``projection`` is
-``trtllm::k31_mla_dsa_proj``, ``attention`` is ``trtllm::k31_mla_dsa_attn_inplace`` (indexer
-K-cache update, Top-K and sparse attention) and ``output`` is the output gate plus ``o_proj``.
+Stage timing instruments the production forward via ``STAGE_PROBES``: ``projection``
+(``dsa_graph_ops.forward_dsa_proj``), ``attention`` (``dsa_graph_ops._forward_dsa_attn``)
+and ``output`` (the output gate plus ``o_proj``).
 """
 
 from __future__ import annotations
 
 import importlib
-import inspect
 from typing import Any, Mapping
 
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "kimi_k31_pro_mxfp4__sm_10x__default"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
 _TARGET = f"{_PACKAGE}.{MODEL}"
+_DSA_GRAPH_OPS = f"{_PACKAGE}.ops.attention.dsa_graph_ops"
 LAYER_IDX = 0
 #: Attention heads of the checkpoint; the absorbed MQA backend pads them to ``GEOMETRY["num_heads"]``.
 MODEL_HEADS = 96
@@ -147,15 +146,12 @@ TEXT_CONFIG: Mapping[str, Any] = {
     },
 }
 
-#: Production calls the stages decompose; build() fails loudly when one is renamed or dropped.
-_COMPOSITION = (
-    ("K31MLARuntime.forward", "self.mixer("),
-    ("K31MLA.forward", "create_mla_outputs("),
-    ("K31MLA.forward", "self._forward_custom_op("),
-    ("K31MLA.forward", "self._apply_output_gate("),
-    ("K31MLA.forward", "self._project_output("),
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("projection", f"{_DSA_GRAPH_OPS}:forward_dsa_proj"),
+    StageProbe("attention", f"{_DSA_GRAPH_OPS}:_forward_dsa_attn"),
+    StageProbe("output", "handle.state.mixer:_apply_output_gate"),
+    StageProbe("output", "handle.state.mixer:_project_output"),
 )
-_CUSTOM_OP_CALLS = ("k31_mla_dsa_proj(", "mla_dsa_attn_inplace(")
 
 
 def validate(case: Any) -> None:
@@ -211,38 +207,6 @@ def step_plan(case: Any) -> dict[str, Any]:
     plan["max_tokens"] = plan["batch"] * plan["pages_per_request"] * tpb * 4
     plan["max_position_embeddings"] = plan["pages_per_request"] * tpb
     return plan
-
-
-class CompositionMismatch(RuntimeError):
-    """The measured wheel no longer has the recipe's expected production call chain."""
-
-
-def composition_source(fn: Any, name: str) -> str:
-    """Read the actual wheel source for an untimed recipe compatibility check."""
-    try:
-        return inspect.getsource(fn)
-    except (OSError, TypeError) as exc:
-        raise CompositionMismatch(f"{RECIPE.name}: cannot inspect production {name}") from exc
-
-
-def check_calls(fn: Any, name: str, calls: tuple[str, ...]) -> None:
-    """Check the actual wheel source before timing a caller that depends on this boundary."""
-    source = composition_source(fn, name)
-    for call in calls:
-        if call not in source:
-            raise CompositionMismatch(f"{RECIPE.name}: production {name} no longer calls {call}")
-
-
-def check_composition(target: Any, graph_ops: Any) -> None:
-    """Raise when the production forward no longer runs the calls ``stages()`` decomposes it into."""
-    for qualname, call in _COMPOSITION:
-        cls_name, method = qualname.split(".")
-        check_calls(getattr(getattr(target, cls_name), method), qualname, (call,))
-    check_calls(
-        graph_ops.forward_sparse_attn_custom_op,
-        "forward_sparse_attn_custom_op",
-        _CUSTOM_OP_CALLS,
-    )
 
 
 def synthetic_checkpoint(
@@ -308,8 +272,7 @@ def build(run: Any, ctx: Any) -> Any:
     target = importlib.import_module(f"{_TARGET}.modeling")
     loader = importlib.import_module(f"{_TARGET}.weights")
     config_module = importlib.import_module(f"{_PACKAGE}.config")
-    graph_ops = importlib.import_module(f"{_PACKAGE}.ops.attention.dsa_graph_ops")
-    check_composition(target, graph_ops)
+    graph_ops = importlib.import_module(_DSA_GRAPH_OPS)
     hooks = target.KimiK31ForConditionalGeneration.runtime_hooks
 
     device = torch_device(torch, ctx.device)
@@ -488,40 +451,3 @@ def chain(handle: Any, inputs: Any) -> Any:
     s, hidden = handle.state, inputs.tensors["hidden_states"]
     runtime, metadata = s["runtime"], s["metadata"]
     return _with_attrs(s, lambda: runtime(hidden, metadata))
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """The production forward's custom ops on intermediates staged once here."""
-    import torch
-
-    s, hidden = handle.state, inputs.tensors["hidden_states"]
-    mixer, metadata = s["mixer"], s["metadata"]
-    layer = mixer.layer_idx_str
-    ops = torch.ops.trtllm
-
-    def projection() -> Any:
-        return ops.k31_mla_dsa_proj(hidden, None, layer)
-
-    with torch.inference_mode():
-        proj = _with_attrs(s, projection)()
-        core = _with_attrs(s, lambda: ops.k31_create_mla_outputs(hidden, layer))()
-
-    def attention() -> Any:
-        ops.k31_mla_dsa_attn_inplace(
-            proj[0], proj[1], proj[2], proj[3], list(proj[4:]), None, layer, core
-        )
-        return core
-
-    with torch.inference_mode():
-        _with_attrs(s, attention)()
-    torch.cuda.synchronize(s["device"])
-
-    def output() -> Any:
-        gated = mixer._apply_output_gate(hidden, core)
-        return mixer._project_output([gated], None, metadata)
-
-    return (
-        ChainStage("projection", _with_attrs(s, projection)),
-        ChainStage("attention", _with_attrs(s, attention)),
-        ChainStage("output", _with_attrs(s, output)),
-    )

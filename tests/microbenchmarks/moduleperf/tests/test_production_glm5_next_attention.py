@@ -72,8 +72,9 @@ def test_recipe_is_registered_for_v2_module():
     assert recipe.weight_semantics == "production_loader_synthetic"
     assert recipe.stages == ("prologue", "indexer", "attention")
     assert subgraph.load_impl("attention", recipe.name) is prod
-    for fn in ("validate", "build", "make_inputs", "chain", "stages"):
+    for fn in ("validate", "build", "make_inputs", "chain"):
         assert callable(getattr(prod, fn))
+    assert not hasattr(prod, "stages")
 
 
 def test_import_is_cpu_only():
@@ -236,8 +237,6 @@ def test_build_constructs_the_production_layer(monkeypatch):
         SparseAttentionScratch=lambda d: calls.append(("scratch", d)) or "scratch",
         MlaLayer=MlaLayer,
     )
-    checked = []
-    monkeypatch.setattr(prod, "check_composition", checked.append)
 
     class Checkpoint:
         def __init__(self, weights, device):
@@ -274,7 +273,6 @@ def test_build_constructs_the_production_layer(monkeypatch):
     assert calls[3] == ("scratch", dims)
     assert calls[4] == ("layer", "weights", dims, prod.LAYER, "aux", "scratch")
     assert handle.introspection["production"].endswith("layers.mla.MlaLayer.generation_partial")
-    assert len(checked) == 1 and "def generation_partial" in checked[0]
 
 
 def test_chain_is_the_production_method():
@@ -382,42 +380,6 @@ def _fake_stage_setup(torch, rows: int = 2):
     return handle, inputs, calls
 
 
-def test_stages_call_the_production_layer_ops_in_method_order():
-    torch = pytest.importorskip("torch")
-    handle, inputs, calls = _fake_stage_setup(torch)
-    stages = prod.stages(handle, inputs)
-    assert tuple(s.name for s in stages) == prod.RECIPE.stages
-    assert calls == [
-        "_cache_pools",
-        "_linear_fp8",
-        "low_m_bf16_gemm",
-        "mla_prologue",
-        "_cache_pools",
-        "kpool_update",
-        "low_m_bf16_gemm",
-        "kpool_score",
-        "kpool_select",
-    ]
-    for stage, expected in zip(
-        stages,
-        (
-            ["_cache_pools", "_linear_fp8", "low_m_bf16_gemm", "mla_prologue"],
-            ["_cache_pools", "kpool_update", "low_m_bf16_gemm", "kpool_score", "kpool_select"],
-            [
-                "_cache_pools",
-                "_linear_fp8",
-                "saturate_fp8",
-                "sparse_mla_decode",
-                "latent_values",
-                "_linear_fp8",
-            ],
-        ),
-    ):
-        calls.clear()
-        stage.call()
-        assert calls == expected, stage.name
-
-
 def _generation_partial_source() -> str:
     if not MLA_SOURCE.is_file():
         pytest.skip("modeling_v2 sources are not present")
@@ -429,36 +391,36 @@ def _generation_partial_source() -> str:
     return ast.get_source_segment(MLA_SOURCE.read_text(encoding="utf-8"), method)
 
 
-def test_production_method_runs_the_calls_stages_recompose():
-    source = _generation_partial_source()
-    assert prod.production_calls(source) == prod.PRODUCTION_CALLS
-    prod.check_composition(source)
+def _mla_module_symbols() -> set[str]:
+    if not MLA_SOURCE.is_file():
+        pytest.skip("modeling_v2 sources are not present")
+    tree = ast.parse(MLA_SOURCE.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
-def test_stage_calls_concatenate_to_the_production_sequence():
-    torch = pytest.importorskip("torch")
-    handle, inputs, calls = _fake_stage_setup(torch)
-    seen = []
-    for stage in prod.stages(handle, inputs):
-        calls.clear()
-        stage.call()
-        seen.extend(c for c in calls if c != "_cache_pools" or not seen)
-    assert tuple(seen) == prod.PRODUCTION_CALLS
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(prod, "stages")
+    probes = prod.STAGE_PROBES
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == prod.RECIPE.stages
+    assert "other" not in prod.RECIPE.stages
 
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        ("kpool_select(", "kpool_select_v2("),
-        ("latent_values(latent", "_apply_values(latent"),
-        ("q_resid = mla_prologue(", "q_resid = mla_prologue_v2("),
-    ],
-)
-def test_check_composition_fails_when_the_production_method_changes(old, new):
-    source = _generation_partial_source()
-    assert old in source
-    with pytest.raises(RuntimeError, match="generation_partial calls"):
-        prod.check_composition(source.replace(old, new, 1))
+    symbols = _mla_module_symbols()
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root == prod._MLA and attr in symbols
 
 
 def _faked_attention_row(pattern: str) -> dict[str, str]:
@@ -599,7 +561,22 @@ def test_faked_attention_uses_native_cache_writes_and_physical_remap(
 
     calls.clear()
     output = adapter.run(handle, inputs)()
-    assert tuple(calls) == prod.PRODUCTION_CALLS
+    assert tuple(calls) == (
+        "_cache_pools",
+        "_linear_fp8",
+        "low_m_bf16_gemm",
+        "mla_prologue",
+        "kpool_update",
+        "low_m_bf16_gemm",
+        "kpool_score",
+        "kpool_select",
+        "_linear_fp8",
+        "saturate_fp8",
+        "sparse_mla_decode",
+        "latent_values",
+        "_linear_fp8",
+    )
+    assert output is not None
     write = prologue_calls[-1]
     assert write[8] is rows.positions and write[10] is pools.latent and write[11] is pools.index
     assert torch.equal(write[9], slots)
@@ -618,10 +595,8 @@ def test_faked_attention_uses_native_cache_writes_and_physical_remap(
         assert packed[r, length:].eq(-1).all()
         assert len({(row - 32) // 96 for row in expected}) == page_counts[r]
 
-    stages = adapter.stage_callables(handle, inputs)
-    assert tuple(stage.name for stage in stages) == prod.RECIPE.stages
-    torch.testing.assert_close(stages[-1].call(), output)
-    torch.testing.assert_close(attention_calls[-1][2], packed)
+    assert faked.STAGE_PROBES is prod.STAGE_PROBES
+    assert not hasattr(faked, "stages")
     assert handle.module is layer and mla.kpool_select is selection
 
 

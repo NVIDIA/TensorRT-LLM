@@ -2,12 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dispatch synthetic index plans through the V2 production attention machinery."""
 
-from dataclasses import replace
 from functools import partial
 from typing import Any, Callable, ParamSpec, Sequence, TypeVar
 
-from ..recipes.production.kimi_k31_attention import CompositionMismatch
-from ..recipes.subgraph import ChainStage
+from ..recipes.subgraph import CompositionMismatch, StageProbe
 from ..specs import RunContext, RunSpec
 from .attention_module import AttentionModuleAdapter
 from .base import InputPack, ModuleAdapterSkip, ModuleHandle
@@ -38,8 +36,5 @@ class AttentionFakedAdapter(AttentionModuleAdapter):
     def run(self, handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
         return partial(_compatibility_call, _compatibility_call(super().run, handle, inputs))
 
-    def stage_callables(self, handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-        return tuple(
-            replace(stage, call=partial(_compatibility_call, stage.call))
-            for stage in _compatibility_call(super().stage_callables, handle, inputs)
-        )
+    def stage_probes(self, handle: ModuleHandle, inputs: InputPack) -> Sequence[StageProbe]:
+        return _compatibility_call(super().stage_probes, handle, inputs)

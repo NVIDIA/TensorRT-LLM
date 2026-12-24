@@ -97,7 +97,7 @@ def test_rows_the_production_core_cannot_run_are_rejected(overrides, match):
         _case(**overrides)
 
 
-# --------------------------------------------------------------------------- composition guard
+# --------------------------------------------------------------------------- stage probes
 
 _ML4_MODELING = (
     "tensorrt_llm/_torch/modeling_v2/models/mistral_large4/"
@@ -105,28 +105,19 @@ _ML4_MODELING = (
 )
 
 
-def test_production_moe_runs_the_calls_stages_recompose(production_source):
+def test_stage_probes_match_recipe_stages_and_production_symbols(production_source):
     assert recipe._MODELING.replace(".", "/") + ".py" == _ML4_MODELING
     assert recipe._WEIGHTS.replace(".", "/") + ".py" == _ML4_MODELING.replace(
         "/modeling.py", "/weights.py"
     )
-    recipe.check_composition(production_source(_ML4_MODELING, "PrefillTarget._mlp"))
-
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        ("renorm_moe_routing_op(", "renorm_moe_routing_op_v2("),
-        ("fp4_quantize(", "fp4_quantize_v2("),
-        ("fp4_block_scale_moe_runner(", "fp4_block_scale_moe_runner_v2("),
-        ("cublas_mm(", "cublas_mm_v2("),
-    ],
-)
-def test_check_composition_fails_when_production_changes(production_source, old, new):
+    assert not hasattr(recipe, "stages")
+    assert tuple(dict.fromkeys(p.stage for p in recipe.STAGE_PROBES)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
     source = production_source(_ML4_MODELING, "PrefillTarget._mlp")
-    assert old in source
-    with pytest.raises(RuntimeError, match="production PrefillTarget._mlp calls"):
-        recipe.check_composition(source.replace(old, new, 1))
+    for probe in recipe.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in source
 
 
 # --------------------------------------------------------------------------- call wiring
@@ -224,33 +215,6 @@ def test_chain_is_the_production_mlp(monkeypatch):
     out = call()
     assert tuple(out.shape) == (4, 16)
     assert events == [("_mlp", (4, 16))]
-
-
-def test_stages_call_the_production_steps_on_prestaged_router(monkeypatch):
-    events: list = []
-    modeling = _fake_modeling(events)
-    monkeypatch.setitem(sys.modules, recipe._MODELING, modeling)
-    handle, inputs = _fake_handle(events, modeling)
-    staged = recipe.stages(handle, inputs)
-    assert tuple(s.name for s in staged) == ("router", "experts")
-    # Prestaged: the router GEMM and routing.
-    assert events == [("cublas_mm", torch.float32), ("renorm", "logits", 4, torch.bfloat16)]
-    events.clear()
-    staged[0].call()
-    assert events == [("cublas_mm", torch.float32), ("renorm", "logits", 4, torch.bfloat16)]
-    events.clear()
-    out = staged[1].call()
-    assert tuple(out.shape) == (4, 16)
-    assert [e[0] for e in events] == [
-        "_linear_fp8",
-        "silu",
-        "_linear_fp8",
-        "quantize",
-        "runner",
-    ]
-    # The runner gets the prestaged routing and the production constants.
-    assert events[3] == ("quantize", 16, False, False)
-    assert events[4][1:] == ("weights", "ids", 32768)
 
 
 # --------------------------------------------------------------------------- synthetic weights

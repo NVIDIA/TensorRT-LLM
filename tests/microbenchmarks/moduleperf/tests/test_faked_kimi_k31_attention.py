@@ -19,7 +19,7 @@ from moduleperf.inputs.dsa_index import index_rows
 from moduleperf.recipes.faked import _paired_attention
 from moduleperf.recipes.faked import kimi_k31_attention as faked
 from moduleperf.recipes.production import kimi_k31_attention as production
-from moduleperf.recipes.subgraph import ChainStage, get_recipe
+from moduleperf.recipes.subgraph import CompositionMismatch, get_recipe
 from moduleperf.runner import worker
 from moduleperf.specs import RunContext, TimingConfig, load_case_rows, make_run_spec
 
@@ -192,17 +192,7 @@ def dsa_fixture(monkeypatch):
         events.append("stage logical topk")
         return rows
 
-    def stage_calls(handle, inputs):
-        attention = production.chain(handle, inputs)
-        attention()  # production stages prime the core output during setup
-        return (
-            ChainStage("projection", lambda: None),
-            ChainStage("attention", attention),
-            ChainStage("output", lambda: None),
-        )
-
     monkeypatch.setattr(production, "build", build)
-    monkeypatch.setattr(production, "stages", stage_calls)
     monkeypatch.setattr(
         production, "make_inputs", lambda *_: InputPack({"hidden_states": "x"}, {}, seed=0)
     )
@@ -235,20 +225,17 @@ def test_chain_reuses_one_prestaged_buffer_at_the_logical_topk_boundary(monkeypa
         assert len(output) == 2048
         assert output[0] == page_table[0] * 64 and output[64] == page_table[1] * 64
     assert events[2:] == ["index append", "latent append + sparse MLA"] * 2
-    staged = adapter.stage_callables(handle, inputs)
-    assert [stage.name for stage in staged] == list(production.RECIPE.stages)
-    assert staged[1].call() == output
-    assert events[2:] == ["index append", "latent append + sparse MLA"] * 4
+    assert faked.STAGE_PROBES is production.STAGE_PROBES
+    assert not hasattr(faked, "stages")
     assert _Indexer().forward_from_projected(None, None, None) == "native topk"
 
     # A measured wheel bypassing the prediction after graph dispatch cannot report success.
     monkeypatch.setattr(backend, "forward", lambda *_: None)
-    for measured in (call, staged[1].call):
-        with pytest.raises(
-            ModuleAdapterSkip,
-            match="version_incompatible:CompositionMismatch: .*consume the fixed Top-K",
-        ):
-            measured()
+    with pytest.raises(
+        ModuleAdapterSkip,
+        match="version_incompatible:CompositionMismatch: .*consume the fixed Top-K",
+    ):
+        call()
 
 
 @pytest.mark.parametrize(
@@ -348,9 +335,9 @@ def test_wheel_guard_checks_predictor_result_flows_to_sparse_mla(
     if old:
         assert old in predict or old in forward
         predict, forward = predict.replace(old, new), forward.replace(old, new)
-    monkeypatch.setattr(production, "composition_source", lambda fn, _: fn)
+    monkeypatch.setattr(faked, "_source", lambda fn, _: fn)
     if error:
-        with pytest.raises(production.CompositionMismatch, match=error):
+        with pytest.raises(CompositionMismatch, match=error):
             faked._check_topk_flow(predict, forward)
     else:
         faked._check_topk_flow(predict, forward)
@@ -404,9 +391,9 @@ def test_wheel_guard_accepts_conditional_generation_prediction(monkeypatch, old,
     if old:
         assert old in forward
         forward = forward.replace(old, new)
-    monkeypatch.setattr(production, "composition_source", lambda fn, _: fn)
+    monkeypatch.setattr(faked, "_source", lambda fn, _: fn)
     if error:
-        with pytest.raises(production.CompositionMismatch, match=error):
+        with pytest.raises(CompositionMismatch, match=error):
             faked._check_topk_flow(predict, forward)
     else:
         faked._check_topk_flow(predict, forward)

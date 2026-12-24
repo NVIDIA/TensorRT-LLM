@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import csv
 import dataclasses
@@ -35,6 +36,7 @@ from moduleperf.runner.report import registered_stages
 pytestmark = pytest.mark.cpu_only
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 CSV_PATH = ROOT / "cases" / "smoke_attention_module.csv"
 
 
@@ -63,8 +65,9 @@ def test_recipe_is_registered_and_discovered():
     assert recipe.stages == ("qkv", "producer", "attention", "o_proj")
     assert recipe.name in subgraph.recipes("attention")
     assert dispatch._impl_for(recipe.name) is m3
-    for fn in ("validate", "build", "make_inputs", "chain", "stages"):
+    for fn in ("validate", "build", "make_inputs", "chain"):
         assert callable(getattr(m3, fn))
+    assert not hasattr(m3, "stages")
 
 
 def test_lookup_is_cpu_only():
@@ -276,29 +279,48 @@ def test_chain_is_the_production_attention_under_the_decode_graph_dispatch():
     assert prod.calls == [("_attention", m3.LAYER, "pos", "hidden", "step", None, True)]
 
 
-def test_stages_call_the_production_substeps_on_prestaged_intermediates():
-    prod = _Production()
-    stages = m3.stages(prod.handle(), _INPUTS)
-    assert tuple(s.name for s in stages) == m3.RECIPE.stages
-    staged = list(prod.calls)
-    assert [c[0] for c in staged] == ["_linear", "_sparse_qkv_producer", "_attention_core"]
-    prod.calls.clear()
-    results = [stage.call() for stage in stages]
-    assert results == ["l1_qkv_w:out", ("q", "idx_q"), "o", "l1_o_w:out"]
-    assert prod.calls == [
-        ("_linear", "l1_qkv_w", "l1_qkv_s", "hidden", True, True),
-        ("_sparse_qkv_producer", 1, "l1_qkv_w:out", "manager", "out_loc"),
-        ("_attention_core", 1, "q", None, None, "idx_q"),
-        ("_linear", "l1_o_w", "l1_o_s", "o", True, True),
-    ]
+def _source_symbols(module_path: str, class_name: str | None = None) -> set[str]:
+    source_path = REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    if class_name is not None:
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+        return {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
-def test_stages_refuse_a_step_production_sends_to_the_fused_attention():
-    with pytest.raises(RuntimeError, match="fused attention"):
-        m3.stages(_Production(fused={"num_tokens": 8}).handle(), _INPUTS)
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(m3, "stages")
+    probes = m3.STAGE_PROBES
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == m3.RECIPE.stages
+    assert "other" not in m3.RECIPE.stages
+
+    target_methods = _source_symbols(m3._MODELING, "DecodeTarget")
+    mod_symbols = _source_symbols(m3._MODELING)
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        if root == "handle.state.target":
+            assert attr in target_methods, f"{probe.target} missing from DecodeTarget"
+        else:
+            assert root == m3._MODELING and attr in mod_symbols
 
 
-def test_adapter_dispatches_build_inputs_chain_and_stages(monkeypatch):
+def test_adapter_dispatches_build_inputs_and_chain(monkeypatch):
     prod = _Production()
     seen = []
 
@@ -319,5 +341,4 @@ def test_adapter_dispatches_build_inputs_chain_and_stages(monkeypatch):
     inputs = adapter.make_inputs(run, handle, _ctx())
     assert seen == ["build", "make_inputs"]
     assert adapter.run(handle, inputs)() == "out"
-    assert [s.name for s in adapter.stage_callables(handle, inputs)] == list(m3.RECIPE.stages)
     assert prod.calls[0][0] == "_attention"

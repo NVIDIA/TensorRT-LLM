@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-import contextlib
+import ast
 import csv
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +31,7 @@ from moduleperf.runner.report import registered_stages
 pytestmark = pytest.mark.cpu_only
 
 CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _rows() -> list[dict[str, str]]:
@@ -136,157 +137,88 @@ def test_missing_attention_entry_fails_loudly():
         recipe.load_attention_weights(core, weights_mod, 0, 0, "cpu")
 
 
-class _Core:
-    """Records the production calls the recipe makes; ``_attention`` is the production method."""
-
-    def __init__(self, torch, is_global, calls):
-        self.calls = calls
-        self.dims = SimpleNamespace(
-            is_global=lambda layer: is_global,
-            head_dim=4,
-            d_rel=2,
-            sliding_window=1024,
-            qk_clip_threshold=1.0,
-            rel_clip_threshold=1.0,
-            rms_norm_eps=1e-6,
-        )
-        heads, kv_heads, d, d_rel, h = 2, 1, 4, 2, 8
-        self.shares = SimpleNamespace(
-            heads=heads,
-            kv_heads=kv_heads,
-            q_width=heads * d,
-            kv_width=kv_heads * d,
-            r_width=heads * d_rel,
-        )
-        q_out = 2 * heads * d + heads * d_rel + heads
-        kv_out = kv_heads * d + kv_heads * 4
-        w = SimpleNamespace(
-            wo=torch.ones(h, heads * d),
-            q_scale=None,
-            r_scale=None,
-            rel_proj=torch.ones(d_rel, 3),
-            attn_conv="attn_conv",
-            k_conv="k_conv",
-            v_conv="v_conv",
-        )
-        if is_global:
-            w.w_q, w.w_k, w.w_v = torch.ones(q_out, h), torch.ones(kv_out, h), torch.ones(kv_out, h)
-        else:
-            w.w_in = torch.ones(q_out + 2 * kv_heads * d, h)
-        self._layers = {0: w, 1: w}
-
-    def _conv(self, x, taps, state, step):
-        self.calls.append(f"_conv:{taps}")
-        return x
-
-    def _all_reduce(self, x):
-        self.calls.append("_all_reduce")
-        return x
-
-    def _attention(self, layer, inputs, step, md):
-        self.calls.append(("_attention", layer, len(inputs), step, md))
-        return "production-output"
-
-
-def _fake_modeling(torch, calls):
-    def cublas_mm(a, b):
-        calls.append("cublas_mm")
-        return torch.mm(a, b)
-
-    def dynamic_conv(x, conv, taps, state, *args):
-        calls.append(f"dynamic_short_conv:{conv}")
-        return x
-
-    def prologue(q, k, v, r, *args):
-        calls.append("prologue")
-        return q, k, v, r
-
-    def paged(q, *args):
-        calls.append(f"paged_attention:window={args[-2]}")
-        return q
-
-    return SimpleNamespace(
-        cublas_mm=cublas_mm,
-        inkling2_dynamic_short_conv=dynamic_conv,
-        inkling2_attention_prologue=prologue,
-        inkling2_paged_attention=paged,
-        true_fp32_matmul=contextlib.nullcontext,
-        SM_SCALE=1.0,
-    )
-
-
-def _state(torch, is_global, calls):
-    core = _Core(torch, is_global, calls)
-    manager = SimpleNamespace(
-        conv_state=lambda layer: {"k": "k", "v": "v", "attn": "attn"},
-        get_buffers=lambda layer, kv_layout: f"pool:{kv_layout}",
-    )
-    step = SimpleNamespace(
-        num_tokens=3,
-        conv_slots=None,
-        query_start=None,
-        has_state=None,
-        token_request=None,
-        tau="tau",
-        page_tables={0: "pt0", 1: "pt1"},
-        kv_len=None,
-        tile_request=None,
-        tile_start=None,
-        block_t=1,
-    )
-    layer = recipe.GLOBAL_LAYER if is_global else recipe.SLIDING_LAYER
-    inputs = [torch.ones(3, 8) for _ in range(3 if is_global else 1)]
-    state = {
-        "core": core,
-        "layer": layer,
-        "step": step,
-        "metadata": SimpleNamespace(kv_cache_manager=manager),
-        "modeling": _fake_modeling(torch, calls),
-        "attention_inputs": inputs,
-    }
-    return state, InputPack(
-        tensors={f"input{i}": x for i, x in enumerate(inputs)}, metadata={}, seed=0
-    )
+def _source_symbols(module_path: str, class_name: str | None = None) -> set[str]:
+    source_path = REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    if class_name is not None:
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+        return {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
 @pytest.mark.parametrize("is_global", [True, False], ids=["global", "sliding"])
 def test_chain_calls_the_production_attention_method(is_global):
-    torch = pytest.importorskip("torch")
     calls: list = []
-    state, inputs = _state(torch, is_global, calls)
-    handle = ModuleHandle(module=state["core"], state=state, introspection={})
+    core = SimpleNamespace(
+        _attention=lambda layer, inputs, step, md: (
+            calls.append((layer, len(inputs), step, md)) or "production-output"
+        )
+    )
+    layer = recipe.GLOBAL_LAYER if is_global else recipe.SLIDING_LAYER
+    attn_inputs = [f"x{i}" for i in range(3 if is_global else 1)]
+    state = {
+        "core": core,
+        "layer": layer,
+        "step": "step",
+        "metadata": "metadata",
+        "plan": {"global_layer": is_global},
+    }
+    inputs = InputPack(
+        tensors={f"input{i}": x for i, x in enumerate(attn_inputs)}, metadata={}, seed=0
+    )
+    handle = ModuleHandle(module=core, state=state, introspection={})
     assert recipe.chain(handle, inputs)() == "production-output"
-    assert calls == [
-        ("_attention", state["layer"], 3 if is_global else 1, state["step"], state["metadata"])
-    ]
+    assert calls == [(layer, len(attn_inputs), "step", "metadata")]
 
 
-@pytest.mark.parametrize(
-    "is_global, expected",
-    [
-        (
-            True,
-            ["cublas_mm"] * 3
-            + ["dynamic_short_conv:k_conv", "dynamic_short_conv:v_conv", "prologue"]
-            + ["paged_attention:window=0", "cublas_mm", "_all_reduce", "_conv:attn_conv"],
-        ),
-        (
-            False,
-            ["cublas_mm", "_conv:k_conv", "_conv:v_conv", "prologue"]
-            + ["paged_attention:window=1024", "cublas_mm", "_all_reduce", "_conv:attn_conv"],
-        ),
-    ],
-    ids=["global", "sliding"],
-)
-def test_stages_cut_the_production_calls_in_order(is_global, expected):
-    torch = pytest.importorskip("torch")
-    calls: list = []
-    state, inputs = _state(torch, is_global, calls)
-    handle = ModuleHandle(module=state["core"], state=state, introspection={})
-    staged = recipe.stages(handle, inputs)
-    assert tuple(s.name for s in staged) == recipe.RECIPE.stages
-    assert calls == expected
-    calls.clear()
-    for stage in staged:
-        stage.call()
-    assert calls == expected
+@pytest.mark.parametrize("is_global", [True, False], ids=["global", "sliding"])
+def test_stage_probes_match_recipe_stages_and_production_symbols(is_global):
+    assert not hasattr(recipe, "stages")
+    handle = ModuleHandle(
+        module=None,
+        state={"plan": {"global_layer": is_global}},
+        introspection={},
+    )
+    probes = recipe.stage_probes(handle, InputPack(tensors={}, metadata={}, seed=0))
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
+
+    core_methods = _source_symbols(recipe._MODELING, "Inkling2SmallCore")
+    mod_symbols = _source_symbols(recipe._MODELING)
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        if root == "handle.state.core":
+            assert attr in core_methods, f"{probe.target} missing from Inkling2SmallCore"
+        else:
+            assert root == recipe._MODELING and attr in mod_symbols
+
+    proj = next(p for p in probes if p.stage == "projection")
+    kv_conv = next(p for p in probes if p.stage == "kv_conv")
+    o_proj = next(p for p in probes if p.stage == "o_proj")
+    attn_conv = next(p for p in probes if p.stage == "attn_conv")
+    if is_global:
+        assert proj.call_indices == (0, 1, 2)
+        assert kv_conv.target.endswith(":inkling2_dynamic_short_conv")
+        assert o_proj.call_indices == (3,)
+        assert attn_conv.call_indices == (0,)
+    else:
+        assert proj.call_indices == (0,)
+        assert kv_conv.target == "handle.state.core:_conv" and kv_conv.call_indices == (0, 1)
+        assert o_proj.call_indices == (1,)
+        assert attn_conv.call_indices == (2,)

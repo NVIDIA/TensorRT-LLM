@@ -13,8 +13,7 @@ from typing import Any
 from ...adapters.base import InputPack, ModuleHandle
 from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import inkling2_attention as production
-from ..production.kimi_k31_attention import CompositionMismatch
-from ..subgraph import SubgraphRecipe, register
+from ..subgraph import CompositionMismatch, SubgraphRecipe, register
 from . import _paired_moe
 from ._paired_attention import production_run
 from ._sparse_flow import references_only, statement
@@ -208,4 +207,4 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPac
 
 
 chain = production.chain
-stages = production.stages
+stage_probes = production.stage_probes

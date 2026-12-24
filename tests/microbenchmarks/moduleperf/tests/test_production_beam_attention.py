@@ -17,9 +17,9 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from moduleperf.adapters.attention_module import AttentionModuleAdapter
@@ -31,6 +31,7 @@ from moduleperf.runner.report import registered_stages
 pytestmark = pytest.mark.cpu_only
 
 CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _rows() -> list[dict[str, str]]:
@@ -121,48 +122,40 @@ def test_config_fields_state_production_schedule():
     assert cfg["rope_parameters"]["sliding_attention"]["rope_theta"] == 10000.0
 
 
-_ATTENTION_SOURCE = """
-def attention(h, positions, step, **kwargs):
-    q = cublas_mm(h, q_proj.t())
-    k = cublas_mm(h, k_proj.t())
-    v = cublas_mm(h, v_proj.t())
-    g = cublas_mm(h, gate_proj.t())
-    qn = flashinfer_rmsnorm(q.view(T * heads, d), q_norm, eps)
-    kn = flashinfer_rmsnorm(k.view(T * kv_heads, d), k_norm, eps)
-    if sliding:
-        qa, ka = beam_neox_rope(qn, kn, positions, rope_theta, 1.0)
-    else:
-        qa, ka = beam_nope_query_scale(qn, positions), kn
-    qkv = torch.cat((qa.reshape(T, heads * d), ka.reshape(T, kv_heads * d), v), dim=-1)
-    core = thop_attention(q=qkv, output=core, num_heads=heads, num_kv_heads=kv_heads)
-    gated = beam_output_gate(core.view(T, heads, d), g.view(T, heads, d), gate_bias)
-    return cublas_mm(gated.reshape(T, heads * d), o_proj.t())
-"""
+def _module_symbols(module_path: str) -> set[str]:
+    source_path = REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
-def test_check_composition_accepts_production_shape():
-    recipe.check_composition(_ATTENTION_SOURCE)
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(recipe, "stages")
+    probes = recipe.STAGE_PROBES
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
 
-
-@pytest.mark.parametrize(
-    "old, new, match",
-    [
-        ("beam_output_gate(", "beam_gate(", "beam_output_gate"),
-        ("thop_attention(", "paged_attention(", "thop_attention"),
-        ("flashinfer_rmsnorm(", "rmsnorm(", "flashinfer_rmsnorm"),
-    ],
-)
-def test_check_composition_fails_on_renamed_production_call(old, new, match):
-    with pytest.raises(RuntimeError, match=match):
-        recipe.check_composition(_ATTENTION_SOURCE.replace(old, new))
-
-
-def test_check_composition_fails_without_position_transform():
-    source = _ATTENTION_SOURCE.replace("beam_neox_rope(", "beam_rope(").replace(
-        "beam_nope_query_scale(", "beam_scale("
-    )
-    with pytest.raises(RuntimeError, match="position transform"):
-        recipe.check_composition(source)
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        if root.startswith("handle."):
+            assert root == "handle.state.component" and attr == "all_reduce"
+        else:
+            assert attr in _module_symbols(root), f"{probe.target} missing from production source"
 
 
 def test_chain_calls_the_production_attention_method():
@@ -186,116 +179,3 @@ def test_chain_calls_the_production_attention_method():
     assert calls == []
     assert call() == "production-output"
     assert calls == [(recipe.SLIDING_LAYER, "hidden", "pos", "metadata")]
-
-
-def _fake_attention(torch, calls):
-    def cublas_mm(a, b):
-        calls.append("cublas_mm")
-        return torch.mm(a, b)
-
-    def flashinfer_rmsnorm(x, w, eps):
-        calls.append("flashinfer_rmsnorm")
-        return x
-
-    def beam_neox_rope(q, k, positions, theta, scale):
-        calls.append("beam_neox_rope")
-        return q, k
-
-    def beam_nope_query_scale(q, positions):
-        calls.append("beam_nope_query_scale")
-        return q
-
-    def thop_attention(**kwargs):
-        calls.append("thop_attention")
-        return kwargs["output"]
-
-    def beam_output_gate(core, g, bias):
-        calls.append("beam_output_gate")
-        return core
-
-    return SimpleNamespace(
-        cublas_mm=cublas_mm,
-        flashinfer_rmsnorm=flashinfer_rmsnorm,
-        beam_neox_rope=beam_neox_rope,
-        beam_nope_query_scale=beam_nope_query_scale,
-        thop_attention=thop_attention,
-        beam_output_gate=beam_output_gate,
-        CALL_CONSTANTS={},
-    )
-
-
-def _fake_component(torch, is_sliding, calls):
-    heads, kv_heads, d, hidden = 2, 1, 4, 8
-    weights = {
-        "self_attn.q_proj.weight": torch.ones(heads * d, hidden),
-        "self_attn.k_proj.weight": torch.ones(kv_heads * d, hidden),
-        "self_attn.v_proj.weight": torch.ones(kv_heads * d, hidden),
-        "self_attn.gate_proj.weight": torch.ones(heads * d, hidden),
-        "self_attn.o_proj.weight": torch.ones(hidden, heads * d),
-        "self_attn.q_norm.weight": torch.ones(d),
-        "self_attn.k_norm.weight": torch.ones(d),
-        "self_attn.gate_bias": torch.ones(heads),
-    }
-    return SimpleNamespace(
-        local_heads=heads,
-        local_kv_heads=kv_heads,
-        head_dim=d,
-        eps=1e-6,
-        rope_theta=10000.0 if is_sliding else None,
-        window=512 if is_sliding else None,
-        schedule=SimpleNamespace(is_sliding=lambda layer: is_sliding),
-        _layer=lambda layer, name: weights[name],
-        all_reduce=lambda x: calls.append("all_reduce") or x,
-    )
-
-
-def _state(torch, is_sliding, calls):
-    component = _fake_component(torch, is_sliding, calls)
-    state = {
-        "component": component,
-        "layer": recipe.SLIDING_LAYER if is_sliding else recipe.FULL_LAYER,
-        "attention": _fake_attention(torch, calls),
-        "_step": {"max_seq_len": 8192},
-    }
-    h = torch.ones(3, 8)
-    positions = torch.full((3,), 8191, dtype=torch.int32)
-    inputs = InputPack(tensors={"hidden_states": h}, metadata={"positions": positions}, seed=0)
-    return state, inputs
-
-
-@pytest.mark.parametrize(
-    "is_sliding, expected",
-    [
-        (
-            True,
-            ["cublas_mm"] * 4
-            + ["flashinfer_rmsnorm"] * 2
-            + ["beam_neox_rope", "thop_attention", "beam_output_gate", "cublas_mm", "all_reduce"],
-        ),
-        (
-            False,
-            ["cublas_mm"] * 4
-            + ["flashinfer_rmsnorm"] * 2
-            + [
-                "beam_nope_query_scale",
-                "thop_attention",
-                "beam_output_gate",
-                "cublas_mm",
-                "all_reduce",
-            ],
-        ),
-    ],
-    ids=["sliding", "full"],
-)
-def test_stages_cut_the_production_calls_in_order(is_sliding, expected):
-    torch = pytest.importorskip("torch")
-    calls: list = []
-    state, inputs = _state(torch, is_sliding, calls)
-    handle = ModuleHandle(module=state["component"], state=state, introspection={})
-    staged = recipe.stages(handle, inputs)
-    assert tuple(s.name for s in staged) == recipe.RECIPE.stages
-    assert calls == expected
-    calls.clear()
-    for stage in staged:
-        stage.call()
-    assert calls == expected

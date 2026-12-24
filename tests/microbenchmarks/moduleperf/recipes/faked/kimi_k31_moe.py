@@ -14,7 +14,7 @@ import inspect
 import textwrap
 from dataclasses import replace
 from types import FunctionType, ModuleType, SimpleNamespace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.inputs.moe_routing import (
@@ -27,11 +27,12 @@ from moduleperf.inputs.moe_routing import (
 from moduleperf.inputs.synthetic import stable_seed
 from moduleperf.recipes.faked import _paired_moe
 from moduleperf.recipes.production import kimi_k31_moe as production
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import SubgraphRecipe, register
 from moduleperf.specs import RunContext
 
 RECIPE_NAME = "kimi_k31_moe_faked"
 QUANT = production.QUANT
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name=RECIPE_NAME,
@@ -299,7 +300,3 @@ def _forced_handle(handle: ModuleHandle, inputs: InputPack) -> ModuleHandle:
 
 def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return production.chain(_forced_handle(handle, inputs), inputs)
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    return production.stages(_forced_handle(handle, inputs), inputs)

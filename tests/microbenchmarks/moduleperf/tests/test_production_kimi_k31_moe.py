@@ -291,35 +291,6 @@ def test_chain_is_the_production_latent_moe_on_a_context_step():
     assert events == [("latent_moe", 1, 1, 4, False)]
 
 
-def test_stages_call_the_production_sub_steps_in_order():
-    events: list = []
-    handle, inputs = _fake_handle(events)
-    stages = MoeV2ModuleAdapter().stage_callables(handle, inputs)
-    assert tuple(s.name for s in stages) == _STAGES
-    # Prestaged: the router logits, then the routed partial the latent stage reduces.
-    assert events == [
-        "router",
-        ("gemm", "latent_down"),
-        "noaux",
-        "quantize",
-        "cutedsl",
-    ]
-    events.clear()
-    for stage in stages:
-        stage.call()
-    assert events == [
-        "router",
-        ("gemm", "latent_down"),
-        "noaux",
-        "quantize",
-        "cutedsl",
-        "shared",
-        ("allreduce", 0),
-        ("allreduce", 9),
-        ("gemm", "latent_up"),
-    ]
-
-
 def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
     """``build`` wires the production weights table, ``_MoeW`` and ``_build_runtime``."""
     calls: dict = {}
@@ -374,9 +345,6 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
 
     modeling = types.ModuleType("fake_k31_modeling_build")
     modeling.latent_moe = modeling._moe_tep_ctx = lambda *a: None
-    monkeypatch.setattr(
-        kimi_k31_moe, "check_composition", lambda *sources: calls.setdefault("composition", sources)
-    )
     modeling._K31 = {
         "hidden_size": 7168,
         "routed_expert_hidden_size": 3584,
@@ -436,7 +404,6 @@ def test_build_fills_production_rows_and_builds_the_runtime(monkeypatch):
         "gpus_per_node": 4,
     }
     assert calls["mesh"] is True
-    assert len(calls["composition"]) == 2  # build guards the production composition
     assert calls["rows"] == ["moe_router", "moe_fc1_w"]  # only the MoE rows of the table
     assert calls["params"] == ["w.l1_moe_fc1_w", "w.l1_moe_router"]
     assert calls["keys"] == sorted(
@@ -459,25 +426,23 @@ _K31_MODELING = (
 )
 
 
-def test_production_moe_runs_the_calls_stages_recompose(production_source):
-    kimi_k31_moe.check_composition(
-        production_source(_K31_MODELING, "latent_moe"),
-        production_source(_K31_MODELING, "_moe_tep_ctx"),
+def test_stage_probes_match_recipe_stages_and_production_symbols(production_source):
+    assert not hasattr(kimi_k31_moe, "stages")
+    assert (
+        tuple(dict.fromkeys(p.stage for p in kimi_k31_moe.STAGE_PROBES))
+        == kimi_k31_moe.RECIPE.stages
     )
-
-
-@pytest.mark.parametrize(
-    ("function", "old", "new"),
-    [
-        ("_moe_tep_ctx", "_moe_quantize(", "_moe_quantize_v2("),
-        ("_moe_tep_ctx", "_moe_shared(", "_moe_shared_fused("),
-        ("_moe_tep_ctx", "routed = _moe_cutedsl(", "routed = _moe_trtllm("),
-        ("latent_moe", "return _moe_tep_ctx(", "return _moe_tep_ctx_v2("),
-    ],
-)
-def test_check_composition_fails_when_production_changes(production_source, function, old, new):
-    sources = {f: production_source(_K31_MODELING, f) for f in ("latent_moe", "_moe_tep_ctx")}
-    assert old in sources[function]
-    sources[function] = sources[function].replace(old, new, 1)
-    with pytest.raises(RuntimeError, match=f"production {function} calls"):
-        kimi_k31_moe.check_composition(sources["latent_moe"], sources["_moe_tep_ctx"])
+    assert "other" not in kimi_k31_moe.RECIPE.stages
+    source = production_source(_K31_MODELING, "_moe_tep_ctx")
+    for probe in kimi_k31_moe.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in source
+    latent_calls = [
+        p.call_indices for p in kimi_k31_moe.STAGE_PROBES if p.target.endswith(":_moe_latent_gemm")
+    ]
+    ar_calls = [
+        p.call_indices for p in kimi_k31_moe.STAGE_PROBES if p.target.endswith(":allreduce_module")
+    ]
+    assert latent_calls == [(0,), (1,)]
+    assert ar_calls == [(0,), (1,)]

@@ -36,21 +36,16 @@ its own shard and the engine build is agreed across the TP group (``tp_agree_bui
 collective).  The boundary's TP all-reduce is excluded (``push=None``): ``_moe`` returns the rank's
 partial, as production does before the decode layer's boundary reduction.
 
-One stage, ``engine``: the production ``m3_moe_engine`` launch on the layer's prebuilt engine
-(``core.engine(i, rows, shared=True)``), the one call ``_moe`` makes for 1..8 rows.  The engine
-fuses router, routed experts and shared expert, so their split is not observable in this path;
-``stage.other`` (chain minus the engine) is ``_moe``'s own dispatch.  ``build`` checks with an AST
-guard that ``DecodeTarget._moe`` still resolves the engine and launches ``m3_moe_engine``
-(``check_composition``), and ``stages()`` fails loudly when no engine is built for the rows.
+The ``m3_moe_engine`` kernel fuses router, routed experts, and shared expert into one launch, so
+there are no separate Python sub-stage boundaries (``STAGE_PROBES = ()`` and ``RECIPE.stages = ()``).
 """
 
 from __future__ import annotations
 
 import importlib
-import inspect
 import types
 from dataclasses import replace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import (
@@ -61,8 +56,7 @@ from moduleperf.adapters.moe_module import (
     _tokens_for_rank,
     _validate_parallel_geometry,
 )
-from moduleperf.recipes import production as _composition
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import StageProbe, SubgraphRecipe, register
 
 RECIPE_NAME = "minimax_m3_1_flash_moe_module"
 QUANT = "NVFP4"
@@ -120,13 +114,15 @@ _WEIGHT_GLOBAL_SCALE = 448.0
 # UE8M0 exponent of the shared expert's MXFP8 block scales (2 ** -7).
 _MX_SCALE_EXPONENT = 127 - 7
 
+STAGE_PROBES: tuple[StageProbe, ...] = ()
+
 RECIPE = register(
     SubgraphRecipe(
         name=RECIPE_NAME,
         module="moe",
         model_core="minimax_m3",
         import_path=__name__,
-        stages=("engine",),
+        stages=(),
         weight_layout_source=(
             f"{_FAMILY}/m31_weights.py (MiniMaxM31Weights.WEIGHTS MoE entries, manifest, _fill); "
             f"{_TARGET}/modeling.py (MiniMaxM3Tp4ModelingV2._derive_moe, _build_engine_agreed, "
@@ -383,15 +379,6 @@ def build_holder(*, mapping: Any, device: Any, seed: int) -> Any:
     return core
 
 
-#: ``DecodeTarget._moe``'s fused path in source order: the engine lookup, then its launch.
-COMPOSITION = ("engine", "m3_moe_engine")
-
-
-def check_composition(source: str) -> None:
-    """Raise when production ``DecodeTarget._moe`` no longer launches the engine ``stages()`` times."""
-    _composition.check_composition(RECIPE_NAME, "DecodeTarget._moe", source, COMPOSITION)
-
-
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     import torch
 
@@ -420,7 +407,6 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
         )
     engines[(num_tokens, True, True)] = engine
     modeling = _import(_MODELING)
-    check_composition(inspect.getsource(modeling.DecodeTarget._moe))
     module = types.SimpleNamespace(
         core=core,
         target=modeling.DecodeTarget(core),
@@ -487,19 +473,6 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: m.target._moe(m.layer, x, return_parts=False, push=None)[0]
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    """The production fused MoE engine launch ``_moe`` makes for the decode rows (see the module doc)."""
-    m = handle.module
-    x = inputs.tensors["x"].contiguous()
-    engine = m.core.engine(m.layer, x.shape[0], shared=True)
-    if engine is None:
-        raise RuntimeError(
-            f"{RECIPE_NAME}: no {x.shape[0]}-row MoE engine for layer {m.layer}; "
-            "_moe would take the unfused path the engine stage does not time"
-        )
-    return (ChainStage("engine", lambda: m.m3_moe_engine(x, engine, None, None)),)
-
-
 __all__ = [
     "MAX_TOKENS",
     "MIN_TOKENS",
@@ -507,13 +480,13 @@ __all__ = [
     "QUANT",
     "RECIPE",
     "RECIPE_NAME",
+    "STAGE_PROBES",
     "build",
     "build_holder",
     "chain",
     "chain_provenance",
     "make_inputs",
     "specialize",
-    "stages",
     "validate",
     "weight_provenance",
 ]

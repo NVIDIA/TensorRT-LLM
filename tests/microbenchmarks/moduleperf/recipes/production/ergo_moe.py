@@ -40,29 +40,27 @@ norms, the router and the MXFP4 expert bytes), then ``post_load_weights`` builds
 The vocabulary is truncated (the embedding and LM head are never read by the forward).  The run
 is real TP4: four ranks, one ``Mapping`` each, the production all-reduce over the TP group.
 
-``stages()`` splits the same forward on prestaged intermediates, calling the production
-``modeling`` module's own op bindings with the layer's constants: ``shared`` (the shared
-expert), ``router_logits`` (``ergo_router_logits``), ``router`` (``ergo_router``), ``experts``
-(``ergo_mxfp4_experts`` with the shared output appended), ``allreduce`` (``_tp_sum``) and
-``join`` (``ergo_feed_forward_join``).
+``STAGE_PROBES`` instruments the production calls inside ``_moe_feed_forward``: ``shared``
+(``ergo_mm`` calls 0 and 1, ``ergo_relu2``), ``router_logits`` (``ergo_router_logits``),
+``router`` (``ergo_router``), ``experts`` (``ergo_mxfp4_experts``), ``allreduce``
+(``_tp_sum``), and ``join`` (``ergo_feed_forward_join``).
 """
 
 from __future__ import annotations
 
 import importlib
-import inspect
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import _input_seed, _validate_parallel_geometry
-from moduleperf.recipes import production as _composition
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, case_value, register
+from moduleperf.recipes.subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "ergo_mxfp4__sm_103__default"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.ergo"
 _TARGET = f"{_PACKAGE}.{MODEL}"
+_MODELING = f"{_TARGET}.modeling"
 
 #: Attention TP4 of the target (the "one tray" layout the route admits).
 TP_SIZE = 4
@@ -78,6 +76,15 @@ SHARED_INTERMEDIATE = 8192
 HIDDEN = 8192
 
 STAGES = ("shared", "router_logits", "router", "experts", "allreduce", "join")
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("shared", f"{_MODELING}:ergo_mm", call_indices=(0, 1)),
+    StageProbe("shared", f"{_MODELING}:ergo_relu2"),
+    StageProbe("router_logits", f"{_MODELING}:ergo_router_logits"),
+    StageProbe("router", f"{_MODELING}:ergo_router"),
+    StageProbe("experts", f"{_MODELING}:ergo_mxfp4_experts"),
+    StageProbe("allreduce", "handle.state.target:_tp_sum"),
+    StageProbe("join", f"{_MODELING}:ergo_feed_forward_join"),
+)
 
 RECIPE = register(
     SubgraphRecipe(
@@ -239,27 +246,6 @@ def config_fields() -> dict[str, Any]:
     }
 
 
-#: The calls of ``_Target._moe_feed_forward`` in source order that ``stages()`` re-composes.
-#: ``ergo_mm`` runs twice (the shared expert's up and down projections); the rest once each.
-FORWARD_CALLS = (
-    "ergo_relu2",
-    "ergo_mm",
-    "ergo_mm",
-    "ergo_router_logits",
-    "ergo_router",
-    "ergo_mxfp4_experts",
-    "_tp_sum",
-    "ergo_feed_forward_join",
-)
-
-
-def check_composition(source: str) -> None:
-    """Raise when ``_Target._moe_feed_forward`` no longer runs the calls ``stages()`` re-composes."""
-    _composition.check_composition(
-        RECIPE.name, "ErgoMxfp4DefaultModelingV2._Target._moe_feed_forward", source, FORWARD_CALLS
-    )
-
-
 def _mapping(ctx: Any) -> Any:
     from tensorrt_llm.mapping import Mapping as TrtllmMapping
 
@@ -382,8 +368,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
 
     from ...adapters.attention_module import torch_device, weight_seed
 
-    modeling = importlib.import_module(f"{_TARGET}.modeling")
-    check_composition(inspect.getsource(modeling._Target._moe_feed_forward))
+    modeling = importlib.import_module(_MODELING)
     device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     cfg = ErgoConfig(**config_fields(), torch_dtype=torch.bfloat16)
@@ -479,113 +464,21 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Any:
     return call
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> tuple[ChainStage, ...]:
-    """``_moe_feed_forward``'s production steps on prestaged intermediates, computed once here."""
-    s = handle.state
-    modeling = s["modeling"]
-    target = s["target"]
-    core = s["core"]
-    layer = s["layer_weights"]
-    next_norm = s["next_norm"]
-    x = inputs.tensors["x"]
-    h = inputs.tensors["h"]
-    cfg = core.model_config.pretrained_config
-    d = core.dims
-    eps = cfg.rms_norm_eps
-    dtype = d.dtype
-    pdl = target._enable_pdl
-    small_rows = modeling._SMALL_GEMM_ROWS
-    router_dot_rows = modeling._ROUTER_DOT_ROWS
-    num_tokens = x.shape[0]
-
-    def shared() -> Any:
-        up = modeling.ergo_relu2(modeling.ergo_mm(x, layer.shared_up, small_rows, False, pdl))
-        return modeling.ergo_mm(up, layer.shared_down, small_rows, False, pdl)
-
-    shared_out = shared()
-
-    def router_logits() -> Any:
-        return modeling.ergo_router_logits(x, layer.router, router_dot_rows)
-
-    logits = router_logits()
-
-    def router() -> Any:
-        return modeling.ergo_router(
-            logits, layer.router_bias, d.top_k, cfg.moe_routed_scaling_factor
-        )
-
-    ids, weights = router()
-
-    def experts() -> Any:
-        return modeling.ergo_mxfp4_experts(
-            x,
-            ids,
-            weights,
-            layer.fc1_w,
-            layer.fc1_s,
-            layer.fc2_w,
-            layer.fc2_s,
-            target._scale_ones,
-            layer.expert_norm,
-            d.num_experts,
-            d.top_k,
-            d.inter,
-            d.expert_offset,
-            d.local_experts,
-            eps,
-            dtype,
-            shared_out,
-            pdl,
-        )
-
-    routed_shared = experts()
-
-    def allreduce() -> Any:
-        return target._tp_sum(routed_shared)
-
-    total = allreduce()
-
-    def join() -> Any:
-        routed, shared_total = total[:num_tokens], total[num_tokens:]
-        return modeling.ergo_feed_forward_join(
-            routed,
-            shared_total,
-            layer.shared_norm,
-            h,
-            layer.post_ffn_norm,
-            layer.ffn_branch,
-            layer.ffn_residual,
-            next_norm,
-            eps,
-        )
-
-    return (
-        ChainStage("shared", shared),
-        ChainStage("router_logits", router_logits),
-        ChainStage("router", router),
-        ChainStage("experts", experts),
-        ChainStage("allreduce", allreduce),
-        ChainStage("join", join),
-    )
-
-
 __all__ = [
-    "FORWARD_CALLS",
     "MODEL",
     "MOE_LAYER",
     "NUM_EXPERTS",
     "QUANT",
     "RECIPE",
     "STAGES",
+    "STAGE_PROBES",
     "TOP_K",
     "build",
     "chain",
     "chain_provenance",
-    "check_composition",
     "config_fields",
     "make_inputs",
     "specialize",
-    "stages",
     "validate",
     "weight_provenance",
 ]

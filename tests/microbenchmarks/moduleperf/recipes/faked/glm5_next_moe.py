@@ -16,16 +16,17 @@ from collections import Counter
 from copy import copy
 from dataclasses import replace
 from types import ModuleType
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.inputs.moe_routing import RoutingPattern, materialize_topk_ids_list
 from moduleperf.inputs.synthetic import stable_seed
 from moduleperf.recipes.faked import _paired_moe
 from moduleperf.recipes.production import glm5_next_moe as production
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import SubgraphRecipe, register
 from moduleperf.specs import RunContext
 
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name="glm5_next_moe_faked",
@@ -228,7 +229,3 @@ def _forced_handle(handle: ModuleHandle, inputs: InputPack) -> ModuleHandle:
 
 def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return production.chain(_forced_handle(handle, inputs), inputs)
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    return production.stages(_forced_handle(handle, inputs), inputs)

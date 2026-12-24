@@ -157,22 +157,6 @@ def test_chain_is_the_production_moe_method(production):
     assert production.calls == [("_moe", recipe.MOE_LAYER, "x", "step", production.md)]
 
 
-def test_stages_run_production_steps_on_prestaged_intermediates(production):
-    inputs = InputPack(tensors={"x": "x"}, metadata={}, seed=0)
-    staged = recipe.stages(production.handle, inputs)
-    assert tuple(stage.name for stage in staged) == recipe.RECIPE.stages
-    prestaged = list(production.calls)
-    assert [c[0] for c in prestaged] == ["router", "experts", "_all_reduce"]
-    assert prestaged[0] == ("router", "x", "router", "router_bias", 8, 8.0)
-    assert prestaged[1][1:4] == ("x", "ids", "weights")
-    assert prestaged[1][10:] == ("fc2_scale", 384, 96, 4.0, 25.0)
-    production.calls.clear()
-    for stage in staged:
-        stage.call()
-    assert production.calls[2] == ("_all_reduce", "partial")
-    assert production.calls[3] == ("_conv", "reduced", "taps", "mlp_state", "step")
-
-
 def test_make_inputs_builds_one_fresh_prefill_step(production):
     case = MoeV2ModuleAdapter().validate_row(_row())
     run = RunSpec(case=case, candidate_id="cid", requested_config={})
@@ -288,20 +272,12 @@ def test_row_validates_through_the_module_adapter():
 _INKLING2_MODELING = "tensorrt_llm/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/modeling.py"
 
 
-def test_production_moe_runs_the_calls_stages_recompose(production_source):
-    recipe.check_composition(production_source(_INKLING2_MODELING, "Inkling2SmallCore._moe"))
-
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        ("inkling2_router(", "inkling2_router_v2("),
-        ("m = self._all_reduce(m)", "m = self._fused_all_reduce(m)"),
-        ("return self._conv(", "return self._mlp_conv("),
-    ],
-)
-def test_check_composition_fails_when_production_changes(production_source, old, new):
+def test_stage_probes_match_recipe_stages_and_production_symbols(production_source):
+    assert not hasattr(recipe, "stages")
+    assert tuple(dict.fromkeys(p.stage for p in recipe.STAGE_PROBES)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
     source = production_source(_INKLING2_MODELING, "Inkling2SmallCore._moe")
-    assert old in source
-    with pytest.raises(RuntimeError, match="production Inkling2SmallCore._moe calls"):
-        recipe.check_composition(source.replace(old, new, 1))
+    for probe in recipe.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in source

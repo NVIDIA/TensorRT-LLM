@@ -339,7 +339,7 @@ def test_build_rejects_config_that_differs_from_the_geometry(production):
         _build(production.geometry)
 
 
-def test_chain_and_stages_call_production_partial_on_decode_path(production):
+def test_chain_calls_production_partial_on_decode_path(production):
     _, run, ctx, handle = _build(production.geometry)
     inputs = recipe.make_inputs(run, handle, ctx)
     assert inputs.tensors["x"].shape == (4, production.geometry.hidden_size)
@@ -348,28 +348,12 @@ def test_chain_and_stages_call_production_partial_on_decode_path(production):
 
     out = recipe.chain(handle, inputs)()
     assert [c[0] for c in calls] == ["router", "decode"]
-    chain_decode = calls[-1]
-    calls.clear()
-
-    router, experts = recipe.stages(handle, inputs)
-    assert (router.name, experts.name) == ("router", "experts")
-    assert [c[0] for c in calls] == ["router", "decode"]
-    staged_logits = calls[0]
-    calls.clear()
-
-    router.call()
-    assert [c[0] for c in calls] == ["router"]
-    calls.clear()
-    torch.testing.assert_close(experts.call(), out)
-    assert [c[0] for c in calls] == ["decode"]
-    stage_decode = calls[0]
-    torch.testing.assert_close(stage_decode[2], chain_decode[2])
-    assert staged_logits[1] is not None
+    assert out.shape == inputs.tensors["x"].shape
     w = handle.module["layer"].w
-    assert stage_decode[6] is w.w31 and stage_decode[-4] is w.shared_decode[0]
+    assert calls[-1][6] is w.w31 and calls[-1][-4] is w.shared_decode[0]
 
 
-def test_stages_use_production_runner_path_above_decode_rows(production):
+def test_chain_uses_production_runner_path_above_decode_rows(production):
     _, run, ctx, handle = _build(
         production.geometry, num_tokens="8", moe_tp_size="2", world_size="2"
     )
@@ -377,25 +361,21 @@ def test_stages_use_production_runner_path_above_decode_rows(production):
     calls = production.calls
     recipe.chain(handle, inputs)()
     assert [c[0] for c in calls] == ["router", "quantize", "runner", "shared"]
-    calls.clear()
-    _, experts = recipe.stages(handle, inputs)
-    calls.clear()
-    experts.call()
-    assert [c[0] for c in calls] == ["quantize", "runner", "shared"]
-    runner_args = calls[1][1]
+    runner_args = calls[2][1]
     assert runner_args[13] == 1024 and runner_args[14] == 0
 
 
-def test_stages_fail_loudly_when_partial_stops_using_router_logits(production, monkeypatch):
-    _, run, ctx, handle = _build(production.geometry)
-    inputs = recipe.make_inputs(run, handle, ctx)
-
-    def partial(self, x):
-        return x
-
-    monkeypatch.setattr(production.ffn.MoeLayer, "partial", partial)
-    with pytest.raises(RuntimeError, match="router_logits once"):
-        recipe.stages(handle, inputs)
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(recipe, "stages")
+    assert not hasattr(faked, "stages")
+    assert faked.STAGE_PROBES == recipe.STAGE_PROBES
+    assert tuple(dict.fromkeys(p.stage for p in recipe.STAGE_PROBES)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
+    ffn_source = (_TARGET / "layers/ffn.py").read_text()
+    for probe in recipe.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in ffn_source
 
 
 def test_adapter_builds_and_chains_the_production_module(production):
@@ -503,15 +483,8 @@ def test_forced_logits_reach_production_fused_partial_and_expert_stage(
         scale * selected / selected.sum(-1, keepdim=True),
         torch.full_like(selected, 2.5 / geometry.top_k),
     )
+    assert actual_output.shape == inputs.tensors["x"].shape
 
-    router, experts = adapter.stage_callables(handle, inputs)
-    production.calls.clear()
-    router.call()
-    assert [call[0] for call in production.calls] == ["router"]
-    production.calls.clear()
-    torch.testing.assert_close(experts.call(), actual_output)
-    assert [call[0] for call in production.calls] == ["decode"]
-    assert production.calls[0][2] is logits
     production.calls.clear()
     recipe.chain(handle, native_inputs)()
     assert production.calls[-1][2] is not logits

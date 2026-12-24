@@ -27,18 +27,15 @@ synthetic checkpoint keyed like the ModelOpt NVFP4 export, so every cut, interle
 scale fold is the production loader's. ``_build_runtime`` builds the real TP all-reduce, so the
 case runs on 8 ranks (2 HECATE nodes).
 
-Stages call the production sub-steps on prestaged intermediates: ``router`` (``_moe_router``),
-``experts`` (latent-down, routing, quantization, ``_moe_cutedsl``), ``shared`` (``_moe_shared`` and
-its all-reduce) and ``latent`` (latent all-reduce + norm, latent-up).  ``build`` checks with an
-AST guard that ``latent_moe`` still dispatches context steps to ``_moe_tep_ctx`` and that
-``_moe_tep_ctx`` still makes, in order, the calls the stages re-compose
-(``check_composition``), so a production change fails the build instead of drifting the stages.
+``STAGE_PROBES`` instruments the production calls inside ``_moe_tep_ctx``: ``router``
+(``_moe_router``), ``experts`` (latent-down, ``noaux_tc_op``, ``_moe_quantize``,
+``_moe_cutedsl``), ``shared`` (``_moe_shared`` and its all-reduce), and ``latent`` (latent
+all-reduce + norm, latent-up).
 """
 
 from __future__ import annotations
 
 import importlib
-import inspect
 import os
 from dataclasses import replace
 from typing import Any, Callable, Mapping, Sequence
@@ -52,8 +49,8 @@ from moduleperf.adapters.moe_module import (
     _tokens_for_rank,
 )
 from moduleperf.inputs.synthetic import input_seed
-from moduleperf.recipes import production as _composition
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.production import ProductionGeometryMismatch
+from moduleperf.recipes.subgraph import CompositionMismatch, StageProbe, SubgraphRecipe, register
 
 RECIPE_NAME = "kimi_k31_moe_module"
 QUANT = "NVFP4"
@@ -79,17 +76,16 @@ LAYOUT_VERSION = f"{_TARGET_NAME}/weights.py"
 #: K3.1's MLA (DSA) layers, numbered from 1 as linear_attn_config lists them; KDA on the rest.
 _MLA_LAYERS = (*range(4, 93, 4), 93)
 
-#: ``_moe_tep_ctx``'s production calls in source order; ``stages()`` re-composes exactly these.
-COMPOSITION = (
-    "_moe_router",
-    "_moe_latent_gemm",
-    "noaux_tc_op",
-    "_moe_quantize",
-    "_moe_cutedsl",
-    "allreduce_module",
-    "_moe_shared",
-    "allreduce_module",
-    "_moe_latent_gemm",
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("router", f"{_MODELING}:_moe_router"),
+    StageProbe("experts", f"{_MODELING}:_moe_latent_gemm", call_indices=(0,)),
+    StageProbe("experts", f"{_MODELING}:noaux_tc_op"),
+    StageProbe("experts", f"{_MODELING}:_moe_quantize"),
+    StageProbe("experts", f"{_MODELING}:_moe_cutedsl"),
+    StageProbe("shared", f"{_MODELING}:_moe_shared"),
+    StageProbe("shared", f"{_MODELING}:allreduce_module", call_indices=(0,)),
+    StageProbe("latent", f"{_MODELING}:allreduce_module", call_indices=(1,)),
+    StageProbe("latent", f"{_MODELING}:_moe_latent_gemm", call_indices=(1,)),
 )
 
 #: The case geometry the CPU lookup reports; ``build`` checks it against modeling.py ``_K31``.
@@ -361,7 +357,7 @@ def _check_geometry(
     }
     got = {k: k31[k] for k in want}
     if got != want:
-        raise _composition.ProductionGeometryMismatch(
+        raise ProductionGeometryMismatch(
             f"{modeling.__name__} _K31 {got} no longer matches the case geometry {want}"
         )
     if (modeling._WORLD_SIZE, modeling._MOE_TP, modeling._MOE_EP) != (
@@ -369,16 +365,10 @@ def _check_geometry(
         MOE_TP_SIZE,
         ep_size,
     ):
-        raise _composition.ProductionGeometryMismatch(
+        raise ProductionGeometryMismatch(
             f"{modeling.__name__} layout changed from world size {world_size} / EP{ep_size}"
         )
     return {**k31, "kda": dict(modeling._K31_KDA), "dsa": dict(modeling._K31_DSA)}
-
-
-def check_composition(latent_moe_source: str, tep_ctx_source: str) -> None:
-    """Raise when production ``latent_moe``/``_moe_tep_ctx`` no longer run what ``stages()`` re-compose."""
-    _composition.check_composition(RECIPE_NAME, "latent_moe", latent_moe_source, ("_moe_tep_ctx",))
-    _composition.check_composition(RECIPE_NAME, "_moe_tep_ctx", tep_ctx_source, COMPOSITION)
 
 
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:
@@ -386,9 +376,6 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     modeling = importlib.import_module(_MODELING)
     weights = importlib.import_module(_WEIGHTS)
     geometry = _check_geometry(modeling)
-    check_composition(
-        inspect.getsource(modeling.latent_moe), inspect.getsource(modeling._moe_tep_ctx)
-    )
     ep_rank, tp_rank = _rank_parallel(config, ctx.rank, ctx.world_size)
     mapping = _mapping(ctx)
     core, layer, seed = load_context_layer(
@@ -469,7 +456,7 @@ def load_context_layer(
     )
     core.dims = d = weights.dims(core)
     if MOE_LAYER not in d.moe_layers:
-        raise _composition.ProductionGeometryMismatch(
+        raise ProductionGeometryMismatch(
             f"layer {MOE_LAYER} is not a MoE layer of the truncated config"
         )
     local = run.case.config["local_num_experts"]
@@ -478,7 +465,7 @@ def load_context_layer(
         mapping.moe_ep_rank * local,
         run.case.config["local_intermediate_size"],
     ):
-        raise _composition.ProductionGeometryMismatch(
+        raise ProductionGeometryMismatch(
             f"unexpected production expert window or width: {d.local_experts}, "
             f"{d.expert_offset}, {d.moe_inter}"
         )
@@ -500,9 +487,7 @@ def load_context_layer(
     torch.cuda.synchronize()
     unread = set(keys) - consumed
     if unread:
-        raise _composition.ProductionCompositionMismatch(
-            f"the MoE rows left synthetic keys unread: {sorted(unread)[:4]}"
-        )
+        raise CompositionMismatch(f"the MoE rows left synthetic keys unread: {sorted(unread)[:4]}")
     del checkpoint
     # _build_runtime reads only the device of the embedding (the identity RoPE table's).
     w["embed"] = nn.Parameter(
@@ -605,69 +590,17 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: latent_moe(layer, MOE_LAYER, x, st, rt)
 
 
-def _experts_call(modeling: Any, layer: Any, x: Any, logits: Any, st: Any, rt: Any) -> Callable:
-    """``_moe_tep_ctx`` from the router logits to the routed experts' partial."""
-    import torch
-
-    def call() -> Any:
-        latent_in = modeling._moe_latent_gemm(x, layer.latent_down)
-        weights, ids = modeling.noaux_tc_op(
-            logits,
-            layer.router_bias,
-            modeling._MOE_GROUPS,
-            modeling._MOE_GROUPS,
-            modeling._MOE_TOP_K,
-            modeling._MOE_SCALE,
-        )
-        x4, sf = modeling._moe_quantize(layer, latent_in)
-        out = torch.empty(x.shape[0], layer.fc2_w.shape[1], dtype=torch.bfloat16, device=x.device)
-        return modeling._moe_cutedsl(layer, x4, sf, ids, weights, out, st, rt)
-
-    return call
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    modeling, state = handle.module, handle.state
-    x = inputs.tensors["hidden_states"]
-    layer, rt, st = state["layer"], state["rt"], _step(modeling, x.shape[0])
-    comm = rt.moe_comm
-
-    def router() -> Any:
-        return modeling._moe_router(layer, x)
-
-    experts = _experts_call(modeling, layer, x, router(), st, rt)
-    routed = experts()
-
-    def shared() -> Any:
-        return modeling.allreduce_module(
-            modeling._moe_shared(layer, x), comm.all_reduce, modeling._MOE_AR_NONE, None, None
-        )
-
-    def latent() -> Any:
-        normed = modeling.allreduce_module(
-            routed, comm.all_reduce, modeling._MOE_AR_RMS_NORM, layer.latent_norm, modeling._MOE_EPS
-        )
-        return modeling._moe_latent_gemm(normed, layer.latent_up)
-
-    return (
-        ChainStage("router", router),
-        ChainStage("experts", experts),
-        ChainStage("shared", shared),
-        ChainStage("latent", latent),
-    )
-
-
 __all__ = [
     "GEOMETRY",
     "QUANT",
     "RECIPE",
+    "STAGE_PROBES",
     "SyntheticCheckpoint",
     "build",
     "chain",
     "checkpoint_spec",
     "make_inputs",
     "specialize",
-    "stages",
     "text_config_kwargs",
     "validate",
 ]

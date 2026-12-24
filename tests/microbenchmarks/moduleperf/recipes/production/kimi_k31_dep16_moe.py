@@ -5,18 +5,13 @@
 from __future__ import annotations
 
 import importlib
-import inspect
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import _parallel_mapping, _tokens_for_rank
-from moduleperf.recipes.production import (
-    ProductionCompositionMismatch,
-    ProductionGeometryMismatch,
-    check_composition,
-)
+from moduleperf.recipes.production import ProductionGeometryMismatch
 from moduleperf.recipes.production import kimi_k31_moe as kimi
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import CompositionMismatch, StageProbe, SubgraphRecipe, register
 from moduleperf.specs import RunContext
 
 RECIPE_NAME = "kimi_k31_dep16_moe_module"
@@ -28,17 +23,16 @@ _TARGET = f"{kimi._PKG}.{_TARGET_NAME}"
 _MODELING = f"{_TARGET}.modeling"
 _WEIGHTS = f"{_TARGET}.weights"
 _TARGET_PATH = _TARGET.replace(".", "/")
-_CONTEXT_CALLS = (
-    "_moe_router",
-    "_moe_latent_gemm",
-    "_moe_route",
-    "_moe_quantize",
-    "rubin_moe_a2a_dispatch",
-    "_moe_cutedsl",
-    "rubin_moe_a2a_combine",
-    "flashinfer_rmsnorm",
-    "_moe_latent_gemm",
-    "_moe_shared_ctx",
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("router", f"{_MODELING}:_moe_router"),
+    StageProbe("route", f"{_MODELING}:_moe_route"),
+    StageProbe("route", f"{_MODELING}:_moe_quantize"),
+    StageProbe("dispatch", f"{_MODELING}:rubin_moe_a2a_dispatch"),
+    StageProbe("experts", f"{_MODELING}:_moe_cutedsl"),
+    StageProbe("combine", f"{_MODELING}:rubin_moe_a2a_combine"),
+    StageProbe("shared", f"{_MODELING}:_moe_shared_ctx"),
+    StageProbe("latent", f"{_MODELING}:_moe_latent_gemm"),
+    StageProbe("latent", f"{_MODELING}:flashinfer_rmsnorm"),
 )
 
 RECIPE = register(
@@ -47,7 +41,7 @@ RECIPE = register(
         module="moe",
         model_core="kimi_k31",
         import_path=__name__,
-        stages=("context",),  # Keep dispatch and combine in the same timed slice.
+        stages=("router", "route", "dispatch", "experts", "combine", "shared", "latent"),
         weight_layout_source=f"{_TARGET_PATH}/weights.py (moe_* rows and fill_table)",
         weight_semantics="production_loader_synthetic",
         impl="v2_module",
@@ -61,7 +55,6 @@ def chain_provenance() -> dict[str, Any]:
         "stages": list(RECIPE.stages),
         "chain": f"{_MODELING}.latent_moe (context -> _moe_dep_ctx)",
         "runtime": f"{_MODELING}._build_runtime (rubin_moe_a2a_workspace)",
-        "calls": list(_CONTEXT_CALLS),
         "excluded": [],
     }
 
@@ -87,18 +80,7 @@ def _check_target(modeling: Any) -> dict[str, Any]:
     if not modeling._ATTENTION_DP or modeling._HELIX_CP != 1:
         raise ProductionGeometryMismatch("the DEP16 production target no longer uses attention DP")
     if modeling._CONSTANTS[kimi.ROLE]["moe_backend"] != "cutedsl":
-        raise ProductionCompositionMismatch("the DEP16 context backend is not CutEDSL")
-    try:
-        for fn, calls in (
-            (modeling.latent_moe, ("_moe_dep_ctx",)),
-            (modeling._moe_dep_ctx, _CONTEXT_CALLS),
-            (modeling._build_runtime, ("rubin_moe_a2a_workspace",)),
-        ):
-            check_composition(RECIPE_NAME, fn.__name__, inspect.getsource(fn), calls)
-    except (OSError, SyntaxError) as exc:
-        raise ProductionCompositionMismatch(
-            f"cannot inspect the DEP16 context path: {exc}"
-        ) from exc
+        raise CompositionMismatch("the DEP16 context backend is not CutEDSL")
     return geometry
 
 
@@ -191,7 +173,7 @@ def _context_workspace(
 ) -> dict[str, Any]:
     ws = rt.a2a
     if rt.megamoe is not None or ws is None:
-        raise ProductionCompositionMismatch("DEP16 runtime did not create a context all-to-all")
+        raise CompositionMismatch("DEP16 runtime did not create a context all-to-all")
     a2a = {
         field: getattr(ws, field)
         for field in (
@@ -230,7 +212,3 @@ def chain(
     latent_moe = modeling.latent_moe if forward is None else forward
     layer, step, rt = state["layer"], state["step"], state["rt"]
     return lambda: latent_moe(layer, kimi.MOE_LAYER, x, step, rt)
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    return (ChainStage("context", chain(handle, inputs)),)

@@ -35,10 +35,10 @@ TP all-reduce, the Lamport push workspace and the latent all-reduce's own worksp
 (``rubin_latent_ar_workspace``) hands C++ the MPI communicator (``comm.py2f()``), which a
 torchrun ``ProcessGroup`` does not have.
 
-Stages call the production sub-steps of ``_moe_tp_gen`` on prestaged intermediates: ``router``
+``STAGE_PROBES`` instruments the production calls inside ``latent_moe``: ``router``
 (``_moe_router_gen``), ``route`` (latent-down, ``_moe_route``, ``_moe_quantize``), ``fc12``
-(``_moe_fc12``), ``shared`` (``_moe_shared`` and its all-reduce) and ``latent`` (latent
-all-reduce + norm, latent-up).
+(``_moe_fc12``), ``shared`` (``_moe_shared`` and its all-reduce), and ``latent`` (latent
+all-reduce or ``rubin_latent_ar_norm_row``, and latent-up).
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ from moduleperf.adapters.moe_module import (
     _stable_seed,
     _tokens_for_rank,
 )
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import StageProbe, SubgraphRecipe, register
 
 RECIPE_NAME = "kimi_k31_helix8_moe_module"
 QUANT = "NVFP4"
@@ -95,6 +95,19 @@ GEOMETRY = {
     "num_expert_group": 1,
     "routed_scaling_factor": 1.0,
 }
+
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("router", f"{_MODELING}:_moe_router_gen"),
+    StageProbe("route", f"{_MODELING}:_moe_latent_gemm", call_indices=(0,)),
+    StageProbe("route", f"{_MODELING}:_moe_route"),
+    StageProbe("route", f"{_MODELING}:_moe_quantize"),
+    StageProbe("fc12", f"{_MODELING}:_moe_fc12"),
+    StageProbe("shared", f"{_MODELING}:_moe_shared"),
+    StageProbe("shared", f"{_MODELING}:allreduce_module", call_indices=(0,)),
+    StageProbe("latent", f"{_MODELING}:allreduce_module", call_indices=(1,)),
+    StageProbe("latent", f"{_MODELING}:rubin_latent_ar_norm_row"),
+    StageProbe("latent", f"{_MODELING}:_moe_latent_gemm", call_indices=(1,)),
+)
 
 RECIPE = register(
     SubgraphRecipe(
@@ -540,60 +553,17 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: latent_moe(layer, MOE_LAYER, x, st, rt)
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    modeling, state = handle.module, handle.state
-    x = inputs.tensors["hidden_states"]
-    layer, comm = state["layer"], state["rt"].moe_comm
-
-    def router() -> Any:
-        return modeling._moe_router_gen(layer, x)
-
-    logits = router()
-
-    def route() -> Any:
-        latent_in = modeling._moe_latent_gemm(x, layer.latent_down)
-        ids, weights, tables = modeling._moe_route(layer, logits)
-        x4, sf = modeling._moe_quantize(layer, latent_in)
-        return ids, weights, tables, x4, sf
-
-    ids, weights, tables, x4, sf = route()
-
-    def fc12() -> Any:
-        return modeling._moe_fc12(layer, x4, sf, ids, weights, tables, None)
-
-    routed = fc12()
-
-    def shared() -> Any:
-        return modeling.allreduce_module(
-            modeling._moe_shared(layer, x), comm.all_reduce, modeling._MOE_AR_NONE, None, None
-        )
-
-    def latent() -> Any:
-        normed = modeling.allreduce_module(
-            routed, comm.all_reduce, modeling._MOE_AR_RMS_NORM, layer.latent_norm, modeling._MOE_EPS
-        )
-        return modeling._moe_latent_gemm(normed, layer.latent_up)
-
-    return (
-        ChainStage("router", router),
-        ChainStage("route", route),
-        ChainStage("fc12", fc12),
-        ChainStage("shared", shared),
-        ChainStage("latent", latent),
-    )
-
-
 __all__ = [
     "GEOMETRY",
     "QUANT",
     "RECIPE",
+    "STAGE_PROBES",
     "SyntheticCheckpoint",
     "build",
     "chain",
     "checkpoint_spec",
     "make_inputs",
     "specialize",
-    "stages",
     "text_config_kwargs",
     "validate",
 ]

@@ -39,21 +39,17 @@ partials outside the module (fused with the residual add and the next RMSNorm), 
 all-reduce is not part of this module.  The shared expert is measured: it is part of the
 layer's ``_mlp``, as the GLM5-Next recipe measures its shared expert.
 
-``router`` is ``cublas_mm(o, m.router, ...)`` + ``renorm_moe_routing_op``; ``experts`` is the
-shared expert + NVFP4 quantization + ``fp4_block_scale_moe_runner`` + the final add, on the
-router's prestaged ``ids``/``weights``.  ``stages()`` re-composes exactly the production calls
-``_mlp`` makes, and ``build`` checks with an AST guard (``check_composition``) that ``_mlp``
-still makes them in order, so a production change fails the build instead of drifting the
-stages.
+``STAGE_PROBES`` instruments the production calls inside ``_mlp``: ``router`` (``cublas_mm`` and
+``renorm_moe_routing_op``) and ``experts`` (``target._linear_fp8``, ``flashinfer_silu_and_mul``,
+``fp4_quantize``, and ``fp4_block_scale_moe_runner``).
 """
 
 from __future__ import annotations
 
 import importlib
-import inspect
 import types
 from dataclasses import replace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import (
@@ -64,8 +60,7 @@ from moduleperf.adapters.moe_module import (
     _tokens_for_rank,
     _validate_parallel_geometry,
 )
-from moduleperf.recipes import production as _composition
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import StageProbe, SubgraphRecipe, register
 
 RECIPE_NAME = "mistral_large4_moe_module"
 QUANT = "NVFP4"
@@ -128,6 +123,15 @@ TEXT_CONFIG = {
     "kv_source_layers": _KV_SOURCE,
     "index_sharing": _INDEX_SHARING,
 }
+
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("router", f"{_MODELING}:cublas_mm"),
+    StageProbe("router", f"{_MODELING}:renorm_moe_routing_op"),
+    StageProbe("experts", "handle.state.target:_linear_fp8"),
+    StageProbe("experts", f"{_MODELING}:flashinfer_silu_and_mul"),
+    StageProbe("experts", f"{_MODELING}:fp4_quantize"),
+    StageProbe("experts", f"{_MODELING}:fp4_block_scale_moe_runner"),
+)
 
 RECIPE = register(
     SubgraphRecipe(
@@ -341,24 +345,6 @@ def _fill_moe_weights(core: Any, layer: int, seed: int, device: Any) -> dict[str
     }
 
 
-#: ``PrefillTarget._mlp``'s production calls in source order; ``stages()`` re-composes exactly
-#: these on the prestaged router output.
-COMPOSITION = (
-    "flashinfer_silu_and_mul",
-    "_linear_fp8",
-    "_linear_fp8",
-    "cublas_mm",
-    "renorm_moe_routing_op",
-    "fp4_quantize",
-    "fp4_block_scale_moe_runner",
-)
-
-
-def check_composition(source: str) -> None:
-    """Raise when production ``PrefillTarget._mlp`` no longer runs what ``stages()`` re-composes."""
-    _composition.check_composition(RECIPE_NAME, "PrefillTarget._mlp", source, COMPOSITION)
-
-
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     import torch
 
@@ -367,7 +353,6 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     case = run.case
     config = case.config
     modeling = importlib.import_module(_MODELING)
-    check_composition(inspect.getsource(modeling.PrefillTarget._mlp))
     ep_rank, tp_rank = _rank_parallel(config, ctx.rank, ctx.world_size)
     torch.cuda.set_device(ctx.device)
     device = torch.device(ctx.device)
@@ -462,53 +447,18 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: target._mlp(x, layer)
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    """``_mlp``'s production steps: the router, then the experts on the prestaged ``ids``/``weights``."""
-    import torch
-
-    modeling = importlib.import_module(_MODELING)
-    target, layer, core = handle.state["target"], handle.state["layer"], handle.state["core"]
-    x = inputs.tensors["x"]
-    m = layer.moe
-
-    def router() -> Any:
-        logits = modeling.cublas_mm(x, m.router, None, torch.float32)
-        return modeling.renorm_moe_routing_op(logits, core.topk, torch.bfloat16)
-
-    ids, weights = router()
-
-    def experts() -> Any:
-        act = modeling.flashinfer_silu_and_mul(target._linear_fp8(x, layer.mlp_gu, layer.mlp_gu_s))
-        shared = target._linear_fp8(act, layer.mlp_dn, layer.mlp_dn_s)
-        xq, xs = modeling.fp4_quantize(
-            x, m.gscale, modeling._NVFP4_SF_VEC, False, modeling._NVFP4_SF_LINEAR
-        )
-        routed = modeling.fp4_block_scale_moe_runner(
-            None, None, xq, xs.view(torch.float8_e4m3fn), m.fc1_w, m.fc1_s, None, None, None,
-            None, m.fc2_w, m.fc2_s, None, m.out1, m.out1_gate, m.out2, core.num_experts,
-            core.topk, None, None, core.moe_inter, core.expert_offset, core.local_experts, None,
-            modeling._MOE_ROUTING_METHOD, True, modeling._MOE_ACT_SWIGLU, topk_weights=weights,
-            topk_ids=ids, tune_max_num_tokens=core.max_num_tokens,
-        )[0]  # fmt: skip
-        return torch.add(routed, shared)
-
-    return (ChainStage("router", router), ChainStage("experts", experts))
-
-
 __all__ = [
-    "COMPOSITION",
     "MODEL",
     "QUANT",
     "RECIPE",
     "RECIPE_NAME",
+    "STAGE_PROBES",
     "TEXT_CONFIG",
     "build",
     "chain",
     "chain_provenance",
-    "check_composition",
     "make_inputs",
     "specialize",
-    "stages",
     "validate",
     "weight_provenance",
 ]

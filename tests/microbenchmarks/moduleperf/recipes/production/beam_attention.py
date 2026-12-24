@@ -37,9 +37,8 @@ filled with ``add_dummy_requests`` decode requests; the metadata is
 ``TrtllmAttentionMetadata`` after its own ``prepare()``.  The run is real TP4: four ranks,
 one ``Mapping`` each, the production all-reduce over the TP group.
 
-``stages()`` splits the same production method on prestaged intermediates, calling the
-production ``_attention`` module's own op bindings with the layer's constants: ``projection``
-(the four input GEMMs), ``norm`` (the q/k RMSNorms), ``rope`` (``beam_neox_rope`` or
+Stage timing instruments the production call via ``STAGE_PROBES``: ``projection`` (the four
+input GEMMs), ``norm`` (the q/k RMSNorms), ``rope`` (``beam_neox_rope`` or
 ``beam_nope_query_scale``), ``attention`` (``thop_attention``), ``output`` (the output gate
 and ``o_proj``) and ``all_reduce`` (the component's TP all-reduce).
 """
@@ -47,14 +46,13 @@ and ``o_proj``) and ``all_reduce`` (the component's TP all-reduce).
 from __future__ import annotations
 
 import importlib
-import inspect
 from typing import Any, Mapping
 
-from .. import production as _composition
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "full_model_nvfp4__sm_103__tp4"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.beam"
+_ATTENTION = f"{_PACKAGE}._attention"
 _COMPONENT = f"{_PACKAGE}._tp4.component_bf16"
 
 #: Attention TP4 of the target (the only layout the Beam target supports).
@@ -103,22 +101,16 @@ _EXACT = {
     "tokens_per_block": GEOMETRY["tokens_per_block"],
 }
 
-#: The calls of ``_attention.attention`` in source order that ``stages()`` re-composes.
-#: ``cublas_mm`` runs the four input projections and ``o_proj``; the position transform
-#: (``beam_neox_rope`` / ``beam_nope_query_scale``) is checked separately below because the
-#: layer kind selects one of the two branches.
-PRODUCTION_CALLS = (
-    "cublas_mm",  # q_proj
-    "cublas_mm",  # k_proj
-    "cublas_mm",  # v_proj
-    "cublas_mm",  # gate_proj
-    "flashinfer_rmsnorm",  # q_norm
-    "flashinfer_rmsnorm",  # k_norm
-    "thop_attention",
-    "beam_output_gate",
-    "cublas_mm",  # o_proj
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("projection", f"{_ATTENTION}:cublas_mm", (0, 1, 2, 3)),
+    StageProbe("norm", f"{_ATTENTION}:flashinfer_rmsnorm"),
+    StageProbe("rope", f"{_ATTENTION}:beam_neox_rope"),
+    StageProbe("rope", f"{_ATTENTION}:beam_nope_query_scale"),
+    StageProbe("attention", f"{_ATTENTION}:thop_attention"),
+    StageProbe("output", f"{_ATTENTION}:beam_output_gate"),
+    StageProbe("output", f"{_ATTENTION}:cublas_mm", (4,)),
+    StageProbe("all_reduce", "handle.state.component:all_reduce"),
 )
-POSITION_CALLS = ("beam_neox_rope", "beam_nope_query_scale")
 
 
 def validate(case: Any) -> None:
@@ -219,17 +211,6 @@ def config_fields() -> dict[str, Any]:
     return cfg
 
 
-def check_composition(source: str) -> None:
-    """Raise when ``_attention.attention`` no longer runs the calls ``stages()`` re-composes."""
-    _composition.check_composition(RECIPE.name, "_attention.attention", source, PRODUCTION_CALLS)
-    position = _composition.production_calls(source, POSITION_CALLS)
-    if not position:
-        raise RuntimeError(
-            f"{RECIPE.name}: production _attention.attention no longer calls a position "
-            f"transform ({', '.join(POSITION_CALLS)})"
-        )
-
-
 def _mapping(ctx: Any) -> Any:
     from tensorrt_llm.mapping import Mapping as TrtllmMapping
 
@@ -280,11 +261,9 @@ def build(run: Any, ctx: Any) -> Any:
     from ...adapters.base import ModuleHandle
 
     component_mod = importlib.import_module(_COMPONENT)
-    attn = importlib.import_module(f"{_PACKAGE}._attention")
     plan = step_plan(run.case)
     device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
-    check_composition(inspect.getsource(attn.attention))
     mapping = _mapping(ctx)
     component = component_mod.BeamCheckpointLayoutBf16Sm103Tp4(
         config_fields(), mapping, layers=(plan["layer"],), device=device, max_tokens=plan["batch"]
@@ -302,7 +281,6 @@ def build(run: Any, ctx: Any) -> Any:
             "plan": plan,
             "component": component,
             "layer": plan["layer"],
-            "attention": attn,
         },
         introspection={
             "model_core": RECIPE.model_core,
@@ -354,7 +332,6 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     from ...adapters.attention_module import inputs_seed, torch_device
     from ...adapters.base import InputPack
 
-    attn = importlib.import_module(f"{_PACKAGE}._attention")
     s = handle.state
     plan = s["plan"]
     device = torch_device(torch, ctx.device)
@@ -384,7 +361,6 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     )
     metadata.prepare()
     s["metadata"] = metadata
-    s["_step"] = attn.step_args(metadata, plan["layer"])
     positions = torch.full((plan["batch"],), plan["cached"], dtype=torch.int32, device=device)
     hidden = torch.randn(plan["batch"], GEOMETRY["hidden_size"], generator=g, device=device).to(
         torch.bfloat16
@@ -409,91 +385,3 @@ def chain(handle: Any, inputs: Any) -> Any:
         return component.attention(layer, h, positions, md)
 
     return call
-
-
-def _stage_fns(state: Mapping[str, Any], h: Any, positions: Any) -> tuple:
-    """``_attention.attention`` cut at its production sub-steps; each takes the previous output.
-
-    The calls, their arguments and order are those of ``_attention.attention``, the ops read
-    from the production ``_attention`` module and the layer's constants from the component.
-    """
-    import torch
-
-    attn = state["attention"]
-    component, layer = state["component"], state["layer"]
-    step = state["_step"]
-    heads, kv_heads, d = component.local_heads, component.local_kv_heads, component.head_dim
-    eps = component.eps
-    sliding = component.schedule.is_sliding(layer)
-    rope_theta = component.rope_theta if sliding else None
-    window = component.window if sliding else step["max_seq_len"]
-    T = h.shape[0]
-    q_proj = component._layer(layer, "self_attn.q_proj.weight")
-    k_proj = component._layer(layer, "self_attn.k_proj.weight")
-    v_proj = component._layer(layer, "self_attn.v_proj.weight")
-    gate_proj = component._layer(layer, "self_attn.gate_proj.weight")
-    o_proj = component._layer(layer, "self_attn.o_proj.weight")
-    q_norm = component._layer(layer, "self_attn.q_norm.weight")
-    k_norm = component._layer(layer, "self_attn.k_norm.weight")
-    gate_bias = component._layer(layer, "self_attn.gate_bias")
-
-    def projection(_: Any = None) -> tuple:
-        q = attn.cublas_mm(h, q_proj.t())
-        k = attn.cublas_mm(h, k_proj.t())
-        v = attn.cublas_mm(h, v_proj.t())
-        g = attn.cublas_mm(h, gate_proj.t())
-        return q, k, v, g
-
-    def norm(p: tuple) -> tuple:
-        q, k, v, g = p
-        qn = attn.flashinfer_rmsnorm(q.view(T * heads, d), q_norm, eps)
-        kn = attn.flashinfer_rmsnorm(k.view(T * kv_heads, d), k_norm, eps)
-        return qn.view(T, heads, d), kn.view(T, kv_heads, d), v, g
-
-    def rope(n: tuple) -> tuple:
-        qn, kn, v, g = n
-        if sliding:
-            qa, ka = attn.beam_neox_rope(qn, kn, positions, rope_theta, 1.0)
-        else:
-            qa, ka = attn.beam_nope_query_scale(qn, positions), kn
-        return qa, ka, v, g
-
-    def attention(r: tuple) -> tuple:
-        qa, ka, v, g = r
-        qkv = torch.cat((qa.reshape(T, heads * d), ka.reshape(T, kv_heads * d), v), dim=-1)
-        core = torch.empty(T, heads * d, dtype=h.dtype, device=h.device)
-        core = attn.thop_attention(
-            q=qkv,
-            output=core,
-            num_heads=heads,
-            num_kv_heads=kv_heads,
-            head_size=d,
-            attention_window_size=window,
-            **step,
-            **attn.CALL_CONSTANTS,
-        )
-        return core, g
-
-    def output(a: tuple) -> Any:
-        core, g = a
-        gated = attn.beam_output_gate(core.view(T, heads, d), g.view(T, heads, d), gate_bias)
-        return attn.cublas_mm(gated.reshape(T, heads * d), o_proj.t())
-
-    def all_reduce(x: Any) -> Any:
-        return component.all_reduce(x)
-
-    return projection, norm, rope, attention, output, all_reduce
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """Each production sub-step on the previous one's output, computed once here."""
-    s = handle.state
-    h = inputs.tensors["hidden_states"]
-    positions = inputs.metadata["positions"]
-    fns = _stage_fns(s, h, positions)
-    staged: list = []
-    out = None
-    for name, fn in zip(RECIPE.stages, fns):
-        staged.append(ChainStage(name, (lambda f, x: lambda: f(x))(fn, out)))
-        out = fn(out)
-    return tuple(staged)

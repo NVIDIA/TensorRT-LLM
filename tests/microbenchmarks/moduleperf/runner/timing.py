@@ -271,6 +271,9 @@ def _time_eager(
     flush_l2: bool,
     collect_kernels: bool,
     nsys: bool,
+    on_warmup_start: Optional[Callable[[], None]] = None,
+    on_timed_start: Optional[Callable[[], None]] = None,
+    on_iteration_start: Optional[Callable[[int], None]] = None,
 ) -> Tuple[List[float], Dict[str, Any]]:
     l2_buffer = _l2_flush_buffer(torch, device) if flush_l2 else None
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
@@ -278,6 +281,8 @@ def _time_eager(
     profiler = _NsysProfiler(torch, nsys)
 
     _sync(torch)
+    if on_warmup_start is not None:
+        on_warmup_start()
     for _ in range(warmup):
         if l2_buffer is not None:
             l2_buffer.zero_()
@@ -285,10 +290,14 @@ def _time_eager(
             fn()
     _sync(torch)
 
+    if on_timed_start is not None:
+        on_timed_start()
     profiler.start()
     for iteration in range(iters):
         if l2_buffer is not None:
             l2_buffer.zero_()
+        if on_iteration_start is not None:
+            on_iteration_start(iteration)
         starts[iteration].record()
         with _measured_range(torch, nsys):
             with torch.inference_mode():
@@ -306,7 +315,7 @@ def _time_eager(
     return times, kernel_breakdown
 
 
-def _cuda_event_external_recorder(torch: Any) -> Callable[[Any], None]:
+def _cuda_event_external_recorder(torch: Any) -> Callable[..., None]:
     """Return a record function using cudaEventRecordWithFlags EXTERNAL."""
     try:
         cudart = ctypes.CDLL("libcudart.so")
@@ -322,10 +331,10 @@ def _cuda_event_external_recorder(torch: Any) -> Callable[[Any], None]:
     ]
     cuda_event_record_external = 0x1
 
-    def _record(event: Any) -> None:
-        stream = torch.cuda.current_stream()
+    def _record(event: Any, stream: Optional[Any] = None) -> None:
+        active_stream = torch.cuda.current_stream() if stream is None else stream
         result = cudart.cudaEventRecordWithFlags(
-            event.cuda_event, stream.cuda_stream, cuda_event_record_external
+            event.cuda_event, active_stream.cuda_stream, cuda_event_record_external
         )
         if result != 0:
             raise RuntimeError(f"cudaEventRecordWithFlags failed with code {result}")
@@ -350,9 +359,14 @@ def _time_cuda_graph(
     iters: int,
     flush_l2: bool,
     nsys: bool,
+    on_warmup_start: Optional[Callable[[], None]] = None,
+    on_timed_start: Optional[Callable[[], None]] = None,
+    on_iteration_start: Optional[Callable[[int], None]] = None,
 ) -> Tuple[List[float], Dict[str, Any]]:
     # One eager pass completes lazy initialization and shape discovery before
     # capture.  The callable may return any object; only the call itself is timed.
+    if on_warmup_start is not None:
+        on_warmup_start()
     with torch.inference_mode():
         fn()
     _sync(torch)
@@ -363,6 +377,8 @@ def _time_cuda_graph(
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
     for event in starts + ends:
         event.record()
+    if on_timed_start is not None:
+        on_timed_start()
     _sync(torch)
 
     graph = torch.cuda.CUDAGraph()
@@ -381,6 +397,8 @@ def _time_cuda_graph(
             for iteration in range(iters):
                 if l2_buffer is not None:
                     l2_buffer.zero_()
+                if on_iteration_start is not None:
+                    on_iteration_start(iteration)
                 record_external(starts[iteration])
                 with torch.inference_mode():
                     fn()
@@ -428,6 +446,9 @@ def time_callable(
     nsys: bool = False,
     lock_clock: bool = False,
     device: Optional[Any] = None,
+    on_warmup_start: Optional[Callable[[], None]] = None,
+    on_timed_start: Optional[Callable[[], None]] = None,
+    on_iteration_start: Optional[Callable[[int], None]] = None,
 ) -> dict[str, Any]:
     """Time a zero-argument callable and return per-iteration milliseconds.
 
@@ -443,6 +464,10 @@ def time_callable(
         lock_clock: Require GPU clock locking during the timed section.  If the
             lock cannot be acquired the candidate fails before measurement.
         device: Optional CUDA device override.
+        on_warmup_start: Optional hook called before warmup / pre-capture pass.
+        on_timed_start: Optional hook called before timed loop / graph capture.
+        on_iteration_start: Optional hook called with iteration index before
+            each timed iteration.
 
     Returns:
         A dict with ``forward_times_ms``, ``kernel_breakdown``, and
@@ -475,6 +500,9 @@ def time_callable(
                     flush_l2=flush_l2,
                     collect_kernels=collect_kernels,
                     nsys=nsys,
+                    on_warmup_start=on_warmup_start,
+                    on_timed_start=on_timed_start,
+                    on_iteration_start=on_iteration_start,
                 )
                 latency_source = "cuda_event_eager"
             else:
@@ -486,6 +514,9 @@ def time_callable(
                     iters=iters,
                     flush_l2=flush_l2,
                     nsys=nsys,
+                    on_warmup_start=on_warmup_start,
+                    on_timed_start=on_timed_start,
+                    on_iteration_start=on_iteration_start,
                 )
                 latency_source = "cuda_event_external"
 

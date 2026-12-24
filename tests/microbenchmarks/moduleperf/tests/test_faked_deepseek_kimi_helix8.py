@@ -181,7 +181,7 @@ def test_csa_rejects_topk_overwrite(
         csa.check_injection_boundary(csa_model)
 
 
-def test_csa_native_indexer_and_stage_restore() -> None:
+def test_csa_native_indexer_and_stage_probes() -> None:
     torch = pytest.importorskip("torch")
 
     calls = []
@@ -197,13 +197,10 @@ def test_csa_native_indexer_and_stage_restore() -> None:
         select(ctx, None, None, None)
         assert ctx.topk is fixed
     assert calls == [ctx, ctx]
-
-    # Production stage isolation must restore the faked per-instance override, even on failure.
-    attn = SimpleNamespace(_index_topk=select)
-    with pytest.raises(ValueError), csa.production._use_indexer(attn, native):
-        assert attn._index_topk is native
-        raise ValueError("stage failure")
-    assert attn._index_topk is select
+    assert csa.STAGE_PROBES is csa.production.STAGE_PROBES
+    assert not hasattr(csa, "stages")
+    assert dsa.STAGE_PROBES is dsa.production.STAGE_PROBES
+    assert not hasattr(dsa, "stages")
 
 
 def test_csa_b32_passes_fixed_rows_and_page_table_to_sparse_decode(
@@ -589,7 +586,6 @@ def test_helix_attention_adapter_reports_metadata_refresh_drift(
         raise AssertionError("metadata refresh drift was not detected")
 
     monkeypatch.setattr(dsa.importlib, "import_module", import_target)
-    monkeypatch.setattr(dsa.production, "check_composition", _noop)
     monkeypatch.setattr(dsa.production, "build", prepare_fixture)
 
     with pytest.raises(

@@ -10,7 +10,7 @@ from collections import Counter
 from dataclasses import replace
 from textwrap import dedent
 from types import MethodType, ModuleType
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.moe_routing import (
@@ -20,12 +20,12 @@ from ...inputs.moe_routing import (
 )
 from ...inputs.synthetic import stable_seed
 from ...specs import CaseSpec, RunContext, RunSpec
-from ..production import ProductionCompositionMismatch
 from ..production import inkling2_moe as production
-from ..subgraph import ChainStage, SubgraphRecipe, register
+from ..subgraph import SubgraphRecipe, register
 from . import _paired_moe
 
 QUANT = production.QUANT
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name="inkling2_moe_faked",
@@ -111,7 +111,6 @@ def materialize_routing(case: CaseSpec) -> tuple[list[list[int]], dict[str, Any]
 def _check_boundary(modeling: ModuleType) -> None:
     try:
         source = inspect.getsource(modeling.Inkling2SmallCore._moe)
-        production.check_composition(source)
         tree = ast.parse(dedent(source))
         nodes = list(ast.walk(tree))
         route = next(
@@ -142,7 +141,6 @@ def _check_boundary(modeling: ModuleType) -> None:
     except (
         AttributeError,
         OSError,
-        ProductionCompositionMismatch,
         SyntaxError,
         TypeError,
         ValueError,
@@ -210,7 +208,7 @@ def _install_router(core: Any, staged: tuple[Any, Any]) -> None:
             native_router(*args)
             return staged
 
-        # Only this benchmark holder gets the binding; stages still time the original router.
+        # Only this benchmark holder gets the binding.
         core._moe = MethodType(_paired_moe.rebind(moe, inkling2_router=forced_router), core)
     except (AttributeError, KeyError, TypeError) as exc:
         raise _paired_moe.composition_mismatch(
@@ -219,7 +217,3 @@ def _install_router(core: Any, staged: tuple[Any, Any]) -> None:
 
 
 chain = production.chain
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    return production.stages(handle, inputs, router_output=_router_output(inputs))

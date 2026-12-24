@@ -31,23 +31,21 @@ generation requests; ``TrtllmAttention.Metadata.prepare()`` runs the production
 ``Glm5NextMamba2Metadata`` (GLM slot tables) and ``StepSchedule.build`` reads it, as the engine
 does before a decode forward.  The cache payload is synthetic: the history rows are random.
 
-``stages()`` splits the same method body on prestaged intermediates, calling the production
-layer module's own op bindings with the layer's constants: ``prologue`` (input GEMMs and
-``mla_prologue``), ``indexer`` (``kpool_update`` through ``kpool_select``) and ``attention``
+Stage timing instruments the production method via ``STAGE_PROBES``: ``prologue`` (input GEMMs
+and ``mla_prologue``), ``indexer`` (``kpool_update`` through ``kpool_select``) and ``attention``
 (query projection through ``o_proj``).
 """
 
 from __future__ import annotations
 
 import importlib
-import inspect
 from typing import Any, Mapping
 
-from .. import production as _composition
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "glm_5_3_flash_fp8__sm_10x__tp4"
 _TARGET = f"tensorrt_llm._torch.modeling_v2.models.glm5_next.{MODEL}"
+_MLA = f"{_TARGET}.layers.mla"
 
 RECIPE = register(
     SubgraphRecipe(
@@ -84,22 +82,18 @@ LAYER = 1
 
 _EXACT = tuple(GEOMETRY)
 
-#: The layer-module calls of ``MlaLayer.generation_partial`` in source order, which ``stages()``
-#: re-composes as ``prologue`` (first four), ``indexer`` (next four) and ``attention`` (rest).
-PRODUCTION_CALLS = (
-    "_cache_pools",
-    "_linear_fp8",
-    "low_m_bf16_gemm",
-    "mla_prologue",
-    "kpool_update",
-    "low_m_bf16_gemm",
-    "kpool_score",
-    "kpool_select",
-    "_linear_fp8",
-    "saturate_fp8",
-    "sparse_mla_decode",
-    "latent_values",
-    "_linear_fp8",
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("prologue", f"{_MLA}:_linear_fp8", (0,)),
+    StageProbe("prologue", f"{_MLA}:low_m_bf16_gemm", (0,)),
+    StageProbe("prologue", f"{_MLA}:mla_prologue"),
+    StageProbe("indexer", f"{_MLA}:kpool_update"),
+    StageProbe("indexer", f"{_MLA}:low_m_bf16_gemm", (1,)),
+    StageProbe("indexer", f"{_MLA}:kpool_score"),
+    StageProbe("indexer", f"{_MLA}:kpool_select"),
+    StageProbe("attention", f"{_MLA}:_linear_fp8", (1, 2)),
+    StageProbe("attention", f"{_MLA}:saturate_fp8"),
+    StageProbe("attention", f"{_MLA}:sparse_mla_decode"),
+    StageProbe("attention", f"{_MLA}:latent_values"),
 )
 
 
@@ -196,18 +190,6 @@ def step_plan(case: Any) -> dict[str, Any]:
     }
 
 
-def production_calls(source: str) -> tuple[str, ...]:
-    """The calls of ``source`` named in ``PRODUCTION_CALLS``, in source order (CPU-only)."""
-    return _composition.production_calls(source, PRODUCTION_CALLS)
-
-
-def check_composition(source: str) -> None:
-    """Raise when ``generation_partial`` no longer runs the calls ``stages()`` re-composes."""
-    _composition.check_composition(
-        RECIPE.name, "MlaLayer.generation_partial", source, PRODUCTION_CALLS
-    )
-
-
 def _target(name: str) -> Any:
     return importlib.import_module(f"{_TARGET}.{name}")
 
@@ -271,7 +253,6 @@ def build(run: Any, ctx: Any) -> Any:
 
     dims_mod, mla, streams = _target("dims"), _target("layers.mla"), _target("layers.streams")
     checkpoint = _target("checkpoint")
-    check_composition(inspect.getsource(mla.MlaLayer.generation_partial))
     device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     plan = step_plan(run.case)
@@ -437,138 +418,3 @@ def chain(handle: Any, inputs: Any) -> Any:
         return layer.generation_partial(x, step)
 
     return call
-
-
-def _prologue(handle: Any, inputs: Any) -> Any:
-    """``generation_partial`` up to ``mla_prologue``: returns ``(idx, q_resid)``."""
-    layer, mla = handle.module, handle.state["mla"]
-    x, step = inputs.tensors["x"], inputs.metadata["step"]
-    w, scratch = layer.w, layer.scratch
-
-    def call() -> Any:
-        rows = step.generation_rows()
-        pools = mla._cache_pools(step.metadata.kv_cache_manager, layer.layer_idx)
-        first = step.num_contexts
-        tables = step.block_tables[first : first + step.num_generations]
-        qkv, idx = layer.aux.fork_join(
-            lambda: mla._linear_fp8(x, w.qkv_a, w.qkv_a_scale, w.qkv_a_bf16),
-            lambda: mla.low_m_bf16_gemm(x, w.index_kgw),
-        )
-        q_resid = mla.mla_prologue(
-            qkv,
-            idx,
-            w.q_norm,
-            w.kv_norm,
-            w.index_k_norm,
-            w.index_k_bias,
-            layer.rms_eps,
-            mla._INDEX_KEY_NORM_EPS,
-            rows.positions,
-            tables,
-            pools.latent,
-            pools.index,
-            pools.tokens_per_block,
-            scratch.kv_scale_inv,
-        )
-        return idx, q_resid
-
-    return call
-
-
-def _indexer(handle: Any, inputs: Any, staged: Any) -> Any:
-    """``kpool_update`` through ``kpool_select`` on the prologue's ``(idx, q_resid)``."""
-    layer, mla = handle.module, handle.state["mla"]
-    step = inputs.metadata["step"]
-    w = layer.w
-
-    def call() -> Any:
-        idx, q_resid = staged()
-        num_rows = q_resid.shape[0]
-        rows = step.generation_rows()
-        pools = mla._cache_pools(step.metadata.kv_cache_manager, layer.layer_idx)
-        tpb = pools.tokens_per_block
-        first = step.num_contexts
-        tables = step.block_tables[first : first + step.num_generations]
-        mla.kpool_update(
-            pools.index,
-            tables,
-            rows.positions,
-            w.index_ape,
-            tpb,
-            head_dim=layer.index_head_dim,
-            kpool=layer.kpool,
-        )
-        q_index = mla.low_m_bf16_gemm(q_resid, w.index_q).view(
-            num_rows, layer.index_heads, layer.index_head_dim
-        )
-        scores = mla.kpool_score(
-            q_index,
-            idx[:, 2 * layer.index_head_dim :],
-            pools.index,
-            rows.tables,
-            rows.visible,
-            tpb,
-            num_pools_max=-(-step.block_tables.shape[1] * tpb // layer.kpool),
-            head_dim=layer.index_head_dim,
-            kpool=layer.kpool,
-            q_scale=layer.q_scale,
-            w_scale=layer.w_scale,
-        )
-        return mla.kpool_select(
-            scores,
-            rows.visible,
-            rows.tables,
-            tpb,
-            select_k=layer.select_k,
-            kpool=layer.kpool,
-            base_row=pools.base_row,
-            rows_per_slot=pools.rows_per_slot,
-            out_width=layer.out_width,
-        )
-
-    return call
-
-
-def _attention(handle: Any, inputs: Any, prologue: Any, selection: Any) -> Any:
-    """Query projection through ``o_proj`` on the prologue's ``q_resid`` and the selection."""
-    layer, mla = handle.module, handle.state["mla"]
-    step = inputs.metadata["step"]
-    w, scratch = layer.w, layer.scratch
-
-    def call() -> Any:
-        import torch
-
-        _idx, q_resid = prologue()
-        packed, lengths, nonempty = selection()
-        num_rows = q_resid.shape[0]
-        pools = mla._cache_pools(step.metadata.kv_cache_manager, layer.layer_idx)
-        q = mla._linear_fp8(q_resid, w.local.q_b, w.local.q_b_scale, w.q_b_bf16)
-        q = q.view(num_rows, layer.heads_local, layer.qk_nope)
-        query_fp8 = mla.saturate_fp8(torch.bmm(q.transpose(0, 1), w.local.w_k))
-        latent = mla.sparse_mla_decode(
-            query_fp8,
-            pools.kv_rows,
-            packed,
-            lengths,
-            scratch.workspace,
-            scratch.counter(num_rows, layer.heads_local),
-            layer.bmm1_scale,
-            scratch.kv_scale,
-        )
-        values = mla.latent_values(latent, w.local.w_v_t, nonempty)
-        return mla._linear_fp8(values, w.local.o, w.local.o_scale, w.o_bf16)
-
-    return call
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """The production method's three phases, each on intermediates computed once here."""
-    prologue = _prologue(handle, inputs)
-    staged = prologue()
-    indexer = _indexer(handle, inputs, lambda: staged)
-    selected = indexer()
-    return (
-        ChainStage("prologue", prologue),
-        ChainStage("indexer", indexer),
-        ChainStage("attention", _attention(handle, inputs, lambda: staged, lambda: selected)),
-    )

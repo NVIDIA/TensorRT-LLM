@@ -39,25 +39,20 @@ do), so the CSA2 descriptors use their fixed-capacity graph buffers.  Past ``SMA
 layer's input comes with its MXFP8 copy (``mxfp8_quantize(x, True)``, what the mHC boundary
 writes for ``_Layer``), so the q_a | kv GEMM does not quantize ``x`` in the timed region.
 
-Stages call the production sub-methods on intermediates staged by one production forward:
-``indexer`` is ``_Attention._index_topk`` (step descriptors, decode top-k) on the staged index
-query and the staged index weights (which the forward computes on its weights stream);
-``attention`` is ``_Attention.forward`` with ``_index_topk`` returning the
-staged selection, i.e. the whole layer minus the indexer.  The per-step plans (owner plan, SWA
-slot plan) a 40-layer step shares are charged to this one layer, in ``chain`` and ``attention``.
+Stage timing instruments the production forward via ``STAGE_PROBES``: ``indexer`` probes
+``_Attention._index_topk`` and ``attention`` probes the non-indexer projection, cache, decode
+and output ops.
 """
 
 from __future__ import annotations
 
 import collections
-import contextlib
-import dataclasses
 import json
 import os
 import types
-from typing import Any, Iterator
+from typing import Any
 
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "flash_nvfp4__sm_103__dep"
 
@@ -101,6 +96,7 @@ _EXACT = (
 )
 
 PRODUCTION = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep"
+_ATTENTION = f"{PRODUCTION}.attention"
 CONFIG_JSON = (
     "/lustre/fsw/coreai_comparch_trtllm/common/llm-models/DeepSeek-V4.1-Flash-NVFP4/config.json"
 )
@@ -160,6 +156,21 @@ RECIPE = register(
         weight_semantics="production_loader_synthetic",
         impl="v2_module",
     )
+)
+
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("indexer", "handle.module:_index_topk"),
+    StageProbe("attention", f"{_ATTENTION}:csa2_mxfp8_linear"),
+    StageProbe("attention", f"{_ATTENTION}:csa2_rms_norm_mxfp8"),
+    StageProbe("attention", f"{_ATTENTION}:csa2_query_gemm_fp8"),
+    StageProbe("attention", f"{_ATTENTION}:csa2_store_rows"),
+    StageProbe("attention", "handle.module:_compress"),
+    StageProbe("attention", "handle.module:_index_desc"),
+    StageProbe("attention", "handle.module:_index_weights"),
+    StageProbe("attention", f"{_ATTENTION}:csa2_gen_fmha_decode"),
+    StageProbe("attention", f"{_ATTENTION}:csa2_sparse_decode"),
+    StageProbe("attention", f"{_ATTENTION}:csa2_direct_decode"),
+    StageProbe("attention", f"{_ATTENTION}:csa2_o_projection"),
 )
 
 
@@ -504,63 +515,3 @@ def _forward(handle: Any, inputs: Any) -> Any:
 
 def chain(handle: Any, inputs: Any) -> Any:
     return lambda: _forward(handle, inputs)
-
-
-@contextlib.contextmanager
-def _use_indexer(attn: Any, indexer: Any) -> Iterator[None]:
-    """Temporarily replace the indexer, retaining any recipe's instance-local override."""
-    previous = vars(attn).get("_index_topk")
-    attn._index_topk = indexer
-    try:
-        yield
-    finally:
-        if previous is None:
-            del attn._index_topk
-        else:
-            attn._index_topk = previous
-
-
-def stage_inputs(handle: Any, inputs: Any) -> dict[str, Any]:
-    """One production forward that keeps its step context, index query and weights, selection."""
-    import torch
-
-    attn, staged = handle.module, {}
-    method = attn._index_topk
-
-    def capture(ctx: Any, x: Any, qr: Any, pos: Any, w: Any = None) -> None:
-        staged["plans"] = {"owners": ctx.cache["owners"]}
-        staged["swa"] = ctx.swa
-        method(ctx, x, qr, pos, w)
-        staged.update(ctx=ctx, qr=qr, pos=pos, w=w, topk=ctx.topk)
-
-    with _use_indexer(attn, capture):
-        staged["out"] = _forward(handle, inputs)
-    if "topk" not in staged:
-        raise RuntimeError(f"{RECIPE.name}: the production forward did not run _index_topk")
-    if inputs.tensors["x"].is_cuda:
-        torch.cuda.synchronize(inputs.tensors["x"].device)
-    return staged
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """``_index_topk`` on the staged query; then ``forward`` reading the staged selection."""
-    s, attn, x = handle.state, handle.module, inputs.tensors["x"]
-    staged = stage_inputs(handle, inputs)
-    method = attn._index_topk
-
-    def indexer() -> Any:
-        ctx = dataclasses.replace(
-            staged["ctx"], cache=dict(staged["plans"]), swa=staged["swa"], topk=None
-        )
-        with s["prod"].streams.with_multi_stream(s["multi_stream"]):
-            method(ctx, x, staged["qr"], staged["pos"], staged["w"])
-        return ctx.topk
-
-    def staged_topk(ctx: Any, *_: Any) -> None:
-        ctx.topk = staged["topk"]
-
-    def attention() -> Any:
-        with _use_indexer(attn, staged_topk):
-            return _forward(handle, inputs)
-
-    return (ChainStage("indexer", indexer), ChainStage("attention", attention))

@@ -141,37 +141,17 @@ def test_checkpoint_shapes_cover_the_moe_layer():
     assert "layers.0.feed_forward.gate_kernel" not in shapes
 
 
-_MOE_SOURCE = """
-def _moe_feed_forward(self, L, x, h, next_norm, num_tokens, dp_sizes, captured):
-    up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS, captured, pdl))
-    shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS, captured, pdl)
-    logits = ergo_router_logits(x, L.router, _ROUTER_DOT_ROWS)
-    ids, weights = ergo_router(logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor)
-    parts = [ergo_mxfp4_experts(x, ids, weights, L.fc1_w, L.fc1_s, L.fc2_w, L.fc2_s, shared)]
-    total = self._tp_sum(parts[0])
-    routed, shared = total[:num_tokens], total[num_tokens:]
-    return ergo_feed_forward_join(routed, shared, L.shared_norm, h, L.post_ffn_norm, next_norm, eps)
-"""
-
-
-def test_check_composition_accepts_production_shape():
-    recipe.check_composition(_MOE_SOURCE)
-
-
-@pytest.mark.parametrize(
-    "old, new, match",
-    [
-        ("ergo_relu2(", "relu2(", "ergo_relu2"),
-        ("ergo_router_logits(", "router_logits(", "ergo_router_logits"),
-        ("ergo_router(", "router(", "ergo_router"),
-        ("ergo_mxfp4_experts(", "mxfp4_experts(", "ergo_mxfp4_experts"),
-        ("self._tp_sum(", "self._all_reduce(", "_tp_sum"),
-        ("ergo_feed_forward_join(", "ffn_join(", "ergo_feed_forward_join"),
-    ],
-)
-def test_check_composition_fails_on_renamed_production_call(old, new, match):
-    with pytest.raises(RuntimeError, match=match):
-        recipe.check_composition(_MOE_SOURCE.replace(old, new))
+def test_stage_probes_match_recipe_stages_and_production_symbols(production_source):
+    assert not hasattr(recipe, "stages")
+    assert tuple(dict.fromkeys(p.stage for p in recipe.STAGE_PROBES)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
+    modeling_path = recipe._MODELING.replace(".", "/") + ".py"
+    source = production_source(modeling_path, "_Target._moe_feed_forward")
+    for probe in recipe.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in source
+    assert recipe.STAGE_PROBES[0].call_indices == (0, 1)
 
 
 def _fake_modeling(torch, calls):
@@ -269,21 +249,6 @@ def _state(torch, calls):
     return state, inputs
 
 
-#: The production calls ``stages()`` re-composes, in runtime order (``chain()`` makes none of
-#: them: it calls ``_Target._moe_feed_forward``).  Python evaluates the inner ``ergo_mm`` of
-#: ``ergo_relu2(ergo_mm(...))`` before the outer ``ergo_relu2``.
-_EXPECTED_CALLS = [
-    "ergo_mm",
-    "ergo_relu2",
-    "ergo_mm",
-    "ergo_router_logits",
-    "ergo_router",
-    "ergo_mxfp4_experts",
-    "tp_sum",
-    "ergo_feed_forward_join",
-]
-
-
 def test_chain_calls_the_production_moe_forward():
     torch = pytest.importorskip("torch")
     calls: list = []
@@ -293,21 +258,6 @@ def test_chain_calls_the_production_moe_forward():
     assert calls == []
     assert call() is not None
     assert calls == ["target._moe_feed_forward"]
-
-
-def test_stages_cut_the_production_calls_in_order():
-    torch = pytest.importorskip("torch")
-    calls: list = []
-    state, inputs = _state(torch, calls)
-    handle = ModuleHandle(module=state["core"], state=state, introspection={})
-    staged = recipe.stages(handle, inputs)
-    assert tuple(s.name for s in staged) == recipe.RECIPE.stages
-    # Prestaging computes every intermediate except the final join.
-    assert calls == _EXPECTED_CALLS[:-1]
-    calls.clear()
-    for stage in staged:
-        stage.call()
-    assert calls == _EXPECTED_CALLS
 
 
 def test_make_inputs_builds_bf16_x_and_fp32_h():

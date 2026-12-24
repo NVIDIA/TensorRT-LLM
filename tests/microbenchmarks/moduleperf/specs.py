@@ -267,7 +267,7 @@ class TimingConfig:
     collect_kernels: bool = False
     nsys: bool = False
     lock_clock: bool = False
-    # Time each ChainStage of adapters exposing ``stage_callables``.
+    # Time declared in-chain probes of adapters exposing ``stage_probes`` / ``STAGE_PROBES``.
     stage_timing: bool = True
     # Seconds after candidate start past which untimed stages are skipped.
     stage_budget_s: Optional[float] = None

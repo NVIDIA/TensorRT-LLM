@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import inspect
 from dataclasses import replace
 from textwrap import dedent
 from types import FunctionType, SimpleNamespace
@@ -18,9 +19,7 @@ from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
 from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import kimi_k31_helix8_attention as production
-from ..production import production_calls
-from ..production.kimi_k31_attention import CompositionMismatch, composition_source
-from ..subgraph import SubgraphRecipe, register
+from ..subgraph import CompositionMismatch, SubgraphRecipe, register
 from ._paired_attention import production_run
 from ._paired_moe import rebind
 from ._sparse_flow import branch, references_only, statement
@@ -70,6 +69,18 @@ def local_index_rows(
     return [row + padding for row in index_rows(plan["batch"], history, kept, pattern)], kept
 
 
+def _ordered_calls(source: str, names: tuple[str, ...]) -> tuple[str, ...]:
+    wanted = set(names)
+    calls = []
+    for node in ast.walk(ast.parse(dedent(source))):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+            if name in wanted:
+                calls.append((node.lineno, node.col_offset, name))
+    return tuple(name for _line, _col, name in sorted(calls))
+
+
 def check_injection_boundary(modeling: Any) -> None:
     """Verify both generation branches remap local Top-K and consume it with the native combine."""
     expected = {
@@ -94,8 +105,8 @@ def check_injection_boundary(modeling: Any) -> None:
             fn = getattr(modeling, name)
             if not isinstance(fn, FunctionType):
                 raise TypeError(f"expected a Python function for {name}")
-            source = sources[name] = composition_source(fn, name)
-            if production_calls(source, calls) != calls:
+            source = sources[name] = inspect.getsource(fn)
+            if _ordered_calls(source, calls) != calls:
                 raise ValueError(f"production {name} no longer calls {calls} in order")
         _check_topk_flow(sources)
         if (
@@ -103,7 +114,7 @@ def check_injection_boundary(modeling: Any) -> None:
             or modeling._IDX_REMAP_TRITON_ROWS <= 8
         ):
             raise ValueError("changed sparse MLA Top-K width or B8 remapper")
-    except (AttributeError, SyntaxError, TypeError, ValueError) as exc:
+    except (AttributeError, OSError, SyntaxError, TypeError, ValueError) as exc:
         raise CompositionMismatch(f"{RECIPE.name}: {exc}") from exc
 
 
@@ -235,10 +246,6 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     anchor = production_run(run, production.RECIPE)
     modeling = importlib.import_module(f"{production._TARGET}.modeling")
     check_injection_boundary(modeling)
-    try:
-        production.check_composition(modeling)
-    except (AttributeError, OSError, RuntimeError, TypeError) as exc:
-        raise CompositionMismatch(f"{RECIPE.name}: production fixture boundary changed") from exc
     handle = production.build(anchor, ctx)
     pattern = run.case.workload["index_pattern"]
     rows, kept = local_index_rows(handle.state["plan"], pattern)
@@ -261,4 +268,4 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPac
 
 
 chain = production.chain
-stages = production.stages
+STAGE_PROBES = production.STAGE_PROBES

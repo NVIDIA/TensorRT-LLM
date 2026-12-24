@@ -25,7 +25,7 @@ from moduleperf.recipes.faked import (
     inkling2_moe,
     minimax_m3_attention,
 )
-from moduleperf.recipes.production.kimi_k31_attention import CompositionMismatch
+from moduleperf.recipes.subgraph import CompositionMismatch
 
 pytestmark = pytest.mark.cpu_only
 torch = pytest.importorskip("torch")
@@ -96,6 +96,11 @@ def test_catalog_controls_recover_the_native_candidate_identity(recipe):
     assert recipe.RECIPE.stages == prod.RECIPE.stages
     assert recipe.RECIPE.weight_layout_source == prod.RECIPE.weight_layout_source
     assert recipe.RECIPE.weight_semantics == prod.RECIPE.weight_semantics
+    assert not hasattr(recipe, "stages")
+    if hasattr(prod, "STAGE_PROBES"):
+        assert recipe.STAGE_PROBES is prod.STAGE_PROBES
+    else:
+        assert recipe.stage_probes is prod.stage_probes
 
 
 @pytest.mark.parametrize(
@@ -374,11 +379,8 @@ def test_inkling_forced_routes_preserve_per_rank_work_and_feed_native_experts(mo
         assert recipe.chain(handle, inputs)() == "reduced"
         assert calls == [("router",), ("experts", ids, weights), ("allreduce", "partial")]
         calls.clear()
-        stages = recipe.stages(handle, inputs)
-        assert calls == [("experts", ids, weights), ("allreduce", "partial")]
-        assert tuple(stage.name for stage in stages) == prod.RECIPE.stages
-        assert stages[0].call() == ("native ids", "native weights")
-        calls.clear()
+        assert not hasattr(recipe, "stages")
+        assert hasattr(recipe, "STAGE_PROBES") or hasattr(recipe, "stage_probes")
     assert modeling.Inkling2SmallCore._moe.__globals__["inkling2_router"] is router
 
 

@@ -146,20 +146,6 @@ def test_chain_is_the_production_moe_method(production):
     assert production.calls == [("moe", recipe.MOE_LAYER, "x")]
 
 
-def test_stages_run_production_steps_on_prestaged_intermediates(production):
-    inputs = InputPack(tensors={"x": torch.ones(2, 16)}, metadata={}, seed=0)
-    staged = recipe.stages(production.handle, inputs)
-    assert tuple(stage.name for stage in staged) == recipe.RECIPE.stages
-    prestaged = list(production.calls)
-    assert [c[0] for c in prestaged] == ["route", "expert_bank", "dispatch_and_combine"]
-    assert prestaged[0] == ("route", recipe.MOE_LAYER, inputs.tensors["x"])
-    production.calls.clear()
-    for stage in staged:
-        stage.call()
-    assert [c[0] for c in production.calls] == ["route", "dispatch_and_combine", "all_reduce"]
-    assert production.calls[-1][0] == "all_reduce"
-
-
 def test_make_inputs_builds_the_hidden_states(production):
     case = MoeV2ModuleAdapter().validate_row(_row())
     run = RunSpec(case=case, candidate_id="cid", requested_config={})
@@ -188,28 +174,19 @@ def test_unknown_model_key_fails_specialize():
         )
 
 
-def test_production_moe_runs_the_calls_stages_recompose(production_source):
-    recipe.check_composition(
-        production_source(_COMPONENT_PATH, "BeamCheckpointLayoutNvfp4Sm103Tp4.moe")
+def test_stage_probes_match_recipe_stages_and_production_symbols(production_source):
+    assert not hasattr(recipe, "stages")
+    assert tuple(dict.fromkeys(p.stage for p in recipe.STAGE_PROBES)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
+    moe_source = production_source(_COMPONENT_PATH, "BeamCheckpointLayoutNvfp4Sm103Tp4.moe")
+    for probe in recipe.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in moe_source
+    dispatch_path = Path(__file__).resolve().parents[4] / (
+        recipe._DISPATCH_MODULE.replace(".", "/") + ".py"
     )
-
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        ("self.route(layer, h)", "self.route_v2(layer, h)"),
-        (
-            "dispatch_and_combine(h, ids, weights, provider)",
-            "dispatch_and_combine_v2(h, ids, weights, provider)",
-        ),
-        ("self.all_reduce(local.float())", "self.all_reduce_v2(local.float())"),
-    ],
-)
-def test_check_composition_fails_when_production_changes(production_source, old, new):
-    source = production_source(_COMPONENT_PATH, "BeamCheckpointLayoutNvfp4Sm103Tp4.moe")
-    assert old in source
-    with pytest.raises(RuntimeError, match="production BeamCheckpointLayoutNvfp4Sm103Tp4.moe"):
-        recipe.check_composition(source.replace(old, new, 1))
+    assert "def dispatch_and_combine(" in dispatch_path.read_text()
 
 
 def test_row_validates_through_the_module_adapter():

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from moduleperf.runner.report import registered_stages
 pytestmark = pytest.mark.cpu_only
 
 CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _rows() -> list[dict[str, str]]:
@@ -115,178 +117,58 @@ def test_config_fields_state_production_schedule():
     assert cfg["first_dense_intermediate_size"] == 32768
 
 
-_ATTENTION_SOURCE = """
-def forward(self, attn_metadata, input_ids=None, position_ids=None, inputs_embeds=None):
-    x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype)
-    qkv = ergo_qk_norm(
-        ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
-        self._qk_weight[i], eps, d.heads_q, d.heads_kv, head_dim,
-    )
-    if L.is_local:
-        qkv = fused_qk_norm_rope(qkv, num_heads_q=d.heads_q, is_qk_norm=False)
-    attn_out = thop_attention(q=qkv, output=attn_out, local_layer_idx=i, num_heads=d.heads_q)
-    o = self._tp_sum(ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS, captured, pdl))
-    h, x = ergo_gated_residual(o, h, L.post_attn_norm, L.attn_branch, L.attn_residual, L.norm2)
-    up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured, pdl))
-    f = self._tp_sum(ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured, pdl))
-    h, x = ergo_gated_residual(f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm)
-"""
+def _module_symbols(module_path: str) -> set[str]:
+    source_path = REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
-def test_check_composition_accepts_production_shape():
-    recipe.check_composition(_ATTENTION_SOURCE)
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(recipe, "stages")
+    probes = recipe.STAGE_PROBES
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
 
-
-@pytest.mark.parametrize(
-    "old, new, match",
-    [
-        ("ergo_prenorm(", "prenorm(", "ergo_prenorm"),
-        ("ergo_qk_norm(", "ergo_norm(", "ergo_qk_norm"),
-        ("fused_qk_norm_rope(", "fused_rope(", "fused_qk_norm_rope"),
-        ("thop_attention(", "paged_attention(", "thop_attention"),
-        ("ergo_relu2(", "relu2(", "ergo_relu2"),
-    ],
-)
-def test_check_composition_fails_on_renamed_production_call(old, new, match):
-    with pytest.raises(RuntimeError, match=match):
-        recipe.check_composition(_ATTENTION_SOURCE.replace(old, new))
-
-
-def _fake_modeling(torch, calls):
-    def ergo_mm(x, w, small_rows, captured, pdl):
-        calls.append("ergo_mm")
-        return torch.mm(x, w)
-
-    def ergo_prenorm(h, norm1, eps, dtype):
-        calls.append("ergo_prenorm")
-        return h
-
-    def ergo_qk_norm(qkv, qk_weight, eps, heads_q, heads_kv, head_dim):
-        calls.append("ergo_qk_norm")
-        return qkv
-
-    def fused_qk_norm_rope(qkv, **kwargs):
-        calls.append("fused_qk_norm_rope")
-        return qkv
-
-    def thop_attention(**kwargs):
-        calls.append("thop_attention")
-        return kwargs["output"]
-
-    def ergo_relu2(x):
-        calls.append("ergo_relu2")
-        return x
-
-    def ergo_gated_residual(o, h, *args):
-        calls.append("ergo_gated_residual")
-        return o, h
-
-    return SimpleNamespace(
-        ergo_mm=ergo_mm,
-        ergo_prenorm=ergo_prenorm,
-        ergo_qk_norm=ergo_qk_norm,
-        fused_qk_norm_rope=fused_qk_norm_rope,
-        thop_attention=thop_attention,
-        ergo_relu2=ergo_relu2,
-        ergo_gated_residual=ergo_gated_residual,
-        _SMALL_GEMM_ROWS=16,
-        _CALL_CONSTANTS={},
-    )
-
-
-def _state(torch, calls):
-    modeling = _fake_modeling(torch, calls)
-    target = SimpleNamespace(
-        _qk_weight={recipe.LAYER: torch.ones(2, 4)},
-        _no_qk_norm=torch.zeros(4),
-        _tp_sum=lambda x: calls.append("tp_sum") or x,
-        _enable_pdl=False,
-        _kv_scale_orig_quant=None,
-        _kv_scale_quant_orig=None,
-        _next_norm={recipe.LAYER: torch.ones(8)},
-    )
-    target.forward = lambda md, inputs_embeds=None, position_ids=None, **kw: (
-        calls.append("target.forward") or inputs_embeds
-    )
-    core = SimpleNamespace(
-        model_config=SimpleNamespace(
-            pretrained_config=SimpleNamespace(head_dim=4, rms_norm_eps=1e-12)
-        ),
-        dims=SimpleNamespace(heads_q=2, heads_kv=1, q_width=8, dtype=torch.float32),
-        theta=1_000_000.0,
-        window=512,
-        quant_mode=0,
-    )
-    layer = SimpleNamespace(
-        is_local=True,
-        norm1=torch.ones(8),
-        qkv=torch.ones(8, 8),
-        o=torch.ones(8, 8),
-        post_attn_norm=torch.ones(8),
-        attn_branch=torch.ones(8),
-        attn_residual=torch.ones(8),
-        norm2=torch.ones(8),
-        post_ffn_norm=torch.ones(8),
-        ffn_branch=torch.ones(8),
-        ffn_residual=torch.ones(8),
-        dense_up=torch.ones(8, 8),
-        dense_down=torch.ones(8, 8),
-    )
-    state = {
-        "recipe": recipe.RECIPE.name,
-        "modeling": modeling,
-        "target": target,
-        "core": core,
-        "layer_weights": layer,
-        "step": {"max_seq_len": 8192},
-        "captured": False,
-        "pos": torch.full((3,), 8191, dtype=torch.int32),
-        "metadata": object(),
-    }
-    embeds = torch.ones(3, 8)
-    inputs = InputPack(tensors={"inputs_embeds": embeds}, metadata={}, seed=0)
-    return state, inputs
-
-
-#: The production calls ``stages()`` re-composes, in source order (``chain()`` makes none of
-#: them: it calls ``_Target.forward``).
-_EXPECTED_CALLS = [
-    "ergo_prenorm",
-    "ergo_mm",
-    "ergo_qk_norm",
-    "fused_qk_norm_rope",
-    "thop_attention",
-    "ergo_mm",
-    "tp_sum",
-    "ergo_gated_residual",
-    "ergo_mm",
-    "ergo_relu2",
-    "ergo_mm",
-    "tp_sum",
-    "ergo_gated_residual",
-]
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        if root.startswith("handle."):
+            assert root == "handle.state.target" and attr == "_tp_sum"
+        else:
+            assert attr in _module_symbols(root), f"{probe.target} missing from production source"
 
 
 def test_chain_calls_the_production_forward():
-    torch = pytest.importorskip("torch")
     calls: list = []
-    state, inputs = _state(torch, calls)
-    handle = ModuleHandle(module=state["core"], state=state, introspection={})
+    target = SimpleNamespace(
+        forward=lambda md, inputs_embeds=None, position_ids=None, **kw: (
+            calls.append((md, inputs_embeds, position_ids)) or "production-output"
+        )
+    )
+    state = {
+        "recipe": recipe.RECIPE.name,
+        "target": target,
+        "metadata": "metadata",
+        "pos": "pos",
+    }
+    inputs = InputPack(tensors={"inputs_embeds": "embeds"}, metadata={}, seed=0)
+    handle = ModuleHandle(module="core", state=state, introspection={})
     call = recipe.chain(handle, inputs)
     assert calls == []
-    assert call() is not None
-    assert calls == ["target.forward"]
-
-
-def test_stages_cut_the_production_calls_in_order():
-    torch = pytest.importorskip("torch")
-    calls: list = []
-    state, inputs = _state(torch, calls)
-    handle = ModuleHandle(module=state["core"], state=state, introspection={})
-    staged = recipe.stages(handle, inputs)
-    assert tuple(s.name for s in staged) == recipe.RECIPE.stages
-    assert calls == _EXPECTED_CALLS
-    calls.clear()
-    for stage in staged:
-        stage.call()
-    assert calls == _EXPECTED_CALLS
+    assert call() == "production-output"
+    assert calls == [("metadata", "embeds", "pos")]

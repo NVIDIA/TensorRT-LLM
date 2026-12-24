@@ -200,8 +200,7 @@ def test_forced_ids_reach_real_dispatch_and_combine_without_global_patch(modelin
     )
     adapter = MoeV2FakedAdapter()
     forced = adapter.run(handle, inputs)
-    stages = adapter.stage_callables(handle, inputs)
-    assert not events and [stage.name for stage in stages] == ["context"]
+    assert not events
     assert forced() == ("routed", "shared")
     assert [name for name, *_ in events] == [
         "router_gemm",
@@ -222,6 +221,24 @@ def test_forced_ids_reach_real_dispatch_and_combine_without_global_patch(modelin
     production.chain(handle, inputs)()
     assert events[2][0] == "native_topk"
     assert events[4][1][2:4] == ("native_ids", "native_weights")
+
+
+def test_dep16_context_stage_probes_match_recipe_stages(production_source):
+    for mod in (production, faked):
+        assert not hasattr(mod, "stages")
+    assert production.STAGE_PROBES == faked.STAGE_PROBES
+    assert (
+        tuple(dict.fromkeys(p.stage for p in production.STAGE_PROBES))
+        == production.RECIPE.stages
+        == faked.RECIPE.stages
+        == ("router", "route", "dispatch", "experts", "combine", "shared", "latent")
+    )
+    assert "other" not in production.RECIPE.stages
+    source = production_source(f"{production._TARGET_PATH}/modeling.py", "_moe_dep_ctx")
+    for probe in production.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in source
 
 
 def test_paired_build_uses_native_workspace_and_fixture_identity(runs, modeling, monkeypatch):

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import importlib
-import inspect
 import os
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,15 +14,13 @@ from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import _parallel_mapping
 from moduleperf.inputs.synthetic import input_seed, stable_seed
 from moduleperf.recipes.production import (
-    ProductionCompositionMismatch,
     ProductionGeometryMismatch,
-    check_composition,
     check_sm107,
     kimi_k31_moe,
     validate_dep16_generation,
 )
 from moduleperf.recipes.production import minimax_m3_1_flash_moe as m31
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import CompositionMismatch, StageProbe, SubgraphRecipe, register
 from moduleperf.specs import RunContext
 
 RECIPE_NAME = "minimax_m3_1_flash_dep16_gen_moe_module"
@@ -33,13 +30,14 @@ _TARGET_NAME = "minimax_m3_1_flash_nvfp4__sm_107__dep"
 _PKG = f"{m31._FAMILY_PKG}.{_TARGET_NAME}"
 _LAYER = 3
 _ROWS = 768
+STAGE_PROBES: tuple[StageProbe, ...] = ()
 RECIPE = register(
     SubgraphRecipe(
         name=RECIPE_NAME,
         module="moe",
         model_core="minimax_m3",
         import_path=__name__,
-        stages=("generation",),
+        stages=(),
         weight_layout_source=f"{_TARGET_NAME}/weights.py (ExpertWeights.load_weights)",
         weight_semantics="production_loader_synthetic",
         impl="v2_module",
@@ -89,22 +87,12 @@ def _checkpoint(rank: int, local: int, seed: int, device: Any) -> dict[str, Any]
     return result
 
 
-def _check_target(moe: Any) -> None:
-    for fn, calls in (
-        (moe.DepMoE._forward_experts, ("plan_fused_comm", "_launch", "_launch")),
-        (moe.DepMoE._launch, ("route_quant", "noaux_tc_op", "megamoe_cutedsl_nvfp4")),
-        (moe.DepMoE.bind, ("bind_layer", "SymmWorkspace")),
-    ):
-        check_composition(RECIPE_NAME, fn.__name__, inspect.getsource(fn), calls)
-
-
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     import torch
 
     moe = importlib.import_module(f"{_PKG}.moe")
     weights = importlib.import_module(f"{_PKG}.weights")
     routing = importlib.import_module(f"{m31._FAMILY_PKG}.routing")
-    _check_target(moe)
     check_sm107(ctx.device)
     mapping = kimi_k31_moe._mapping(ctx, 16, attention_dp=True)
     routing.check_m31_dep_deployment(mapping, "MEGAMOE_CUTEDSL")
@@ -133,7 +121,7 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
         table.load_weights([_checkpoint(ctx.rank, p.local_experts, seed, ctx.device)])
         layer.bind(table)
     if layer.workspace is None or layer._weights is None:
-        raise ProductionCompositionMismatch("missing MiniMax DEP MegaMoE weights or workspace")
+        raise CompositionMismatch("missing MiniMax DEP MegaMoE weights or workspace")
     bucket = layer.workspace.select_bucket(_ROWS)
     if bucket.kernel.capacity < _ROWS:
         raise ProductionGeometryMismatch("MiniMax DEP requires one generation bucket")
@@ -202,7 +190,3 @@ def chain(
     forward = layer._launch if launch is None else launch
     x, logits = inputs.tensors["hidden_states"], inputs.tensors["logits"]
     return lambda: forward(x, logits, bucket, None)
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> tuple[ChainStage, ...]:
-    return (ChainStage("generation", chain(handle, inputs)),)

@@ -18,7 +18,7 @@
 A CSV ``recipe`` value is resolved through :mod:`moduleperf.recipes.subgraph`,
 which imports the production recipe modules on first lookup; row validation and dry runs
 stay CPU-only.  ``run()`` returns the whole measured chain and
-``stage_callables()`` the per-stage slices in ``RECIPE.stages`` order.
+``stage_probes()`` returns the recipe's declarative in-chain probes.
 
 Synthetic seeds: weights use ``stable_seed("moduleperf-weight", candidate_id,
 random_seed, recipe)`` (see :func:`weight_seed`), inputs use
@@ -33,7 +33,7 @@ import dataclasses
 from typing import Any, Callable, Mapping, Sequence
 
 from ..inputs.synthetic import input_seed, stable_seed
-from ..recipes.subgraph import ChainStage, SubgraphRecipe, get_recipe, load_impl, recipes
+from ..recipes.subgraph import StageProbe, SubgraphRecipe, get_recipe, load_impl, recipes
 from ..specs import CaseSpec, RunContext, RunSpec
 from .base import InputPack, ModuleAdapterBase, ModuleHandle, version_incompatible_errors_as_skip
 
@@ -163,13 +163,12 @@ class AttentionModuleAdapter(ModuleAdapterBase):
     def run(self, handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
         return _impl_for(handle.state["recipe"]).chain(handle, inputs)
 
-    def stage_callables(self, handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
+    def stage_probes(self, handle: ModuleHandle, inputs: InputPack) -> Sequence[StageProbe]:
         impl = _impl_for(handle.state["recipe"])
-        stages = tuple(impl.stages(handle, inputs))
-        expected = impl.RECIPE.stages
-        if tuple(stage.name for stage in stages) != expected:
-            raise ValueError(f"{impl.RECIPE.name} stages must be {expected}")
-        return stages
+        probe_fn = getattr(impl, "stage_probes", None)
+        if callable(probe_fn):
+            return tuple(probe_fn(handle, inputs))
+        return tuple(getattr(impl, "STAGE_PROBES", ()))
 
     def reset(self, handle: ModuleHandle) -> None:
         state = handle.state

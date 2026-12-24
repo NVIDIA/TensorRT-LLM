@@ -46,8 +46,7 @@ the measured layer, filled with ``add_dummy_requests`` decode requests; the meta
 ``step_args``.  The run is real TP4: four ranks, one ``Mapping`` each, the production
 all-reduce over the TP group.
 
-``stages()`` splits the same forward on prestaged intermediates, calling the production
-``modeling`` module's own op bindings with the layer's constants: ``prenorm``
+Stage timing instruments the production forward via ``STAGE_PROBES``: ``prenorm``
 (``ergo_prenorm``), ``projection`` (the qkv GEMM), ``norm`` (``ergo_qk_norm``), ``rope``
 (``fused_qk_norm_rope``), ``attention`` (``thop_attention``), ``output`` (``o_proj`` and the TP
 all-reduce), ``residual`` (the attention gated residual) and ``ffn`` (the dense feed-forward).
@@ -56,15 +55,14 @@ all-reduce), ``residual`` (the attention gated residual) and ``ffn`` (the dense 
 from __future__ import annotations
 
 import importlib
-import inspect
 from typing import Any, Mapping
 
-from .. import production as _composition
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "ergo_mxfp4__sm_103__default"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.ergo"
 _TARGET = f"{_PACKAGE}.{MODEL}"
+_MODELING = f"{_TARGET}.modeling"
 
 #: Attention TP4 of the target (the "one tray" layout the route admits).
 TP_SIZE = 4
@@ -109,11 +107,20 @@ _EXACT = {
     "tokens_per_block": GEOMETRY["tokens_per_block"],
 }
 
-#: The calls of ``_Target.forward`` in source order that ``stages()`` re-composes.  ``ergo_mm``
-#: (the projections) and ``ergo_gated_residual`` (the residual joins) run more than once --
-#: in the attention and in the feed-forward -- so only the calls unique to one sublayer are
-#: checked here, in their source order.
-FORWARD_CALLS = ("ergo_prenorm", "ergo_qk_norm", "fused_qk_norm_rope", "thop_attention", "ergo_relu2")
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("prenorm", f"{_MODELING}:ergo_prenorm"),
+    StageProbe("projection", f"{_MODELING}:ergo_mm", (0,)),
+    StageProbe("norm", f"{_MODELING}:ergo_qk_norm"),
+    StageProbe("rope", f"{_MODELING}:fused_qk_norm_rope"),
+    StageProbe("attention", f"{_MODELING}:thop_attention"),
+    StageProbe("output", f"{_MODELING}:ergo_mm", (1,)),
+    StageProbe("output", "handle.state.target:_tp_sum", (0,)),
+    StageProbe("residual", f"{_MODELING}:ergo_gated_residual", (0,)),
+    StageProbe("ffn", f"{_MODELING}:ergo_mm", (2, 3)),
+    StageProbe("ffn", f"{_MODELING}:ergo_relu2"),
+    StageProbe("ffn", "handle.state.target:_tp_sum", (1,)),
+    StageProbe("ffn", f"{_MODELING}:ergo_gated_residual", (1,)),
+)
 
 
 def validate(case: Any) -> None:
@@ -198,13 +205,6 @@ def config_fields() -> dict[str, Any]:
         "vocab_size": 128,
         "quantization_config": {"quant_method": "mxfp4"},
     }
-
-
-def check_composition(source: str) -> None:
-    """Raise when ``_Target.forward`` no longer runs the calls ``stages()`` re-composes."""
-    _composition.check_composition(
-        RECIPE.name, "ErgoMxfp4DefaultModelingV2._Target.forward", source, FORWARD_CALLS
-    )
 
 
 def _mapping(ctx: Any) -> Any:
@@ -296,8 +296,7 @@ def build(run: Any, ctx: Any) -> Any:
     from ...adapters.attention_module import torch_device, weight_seed
     from ...adapters.base import ModuleHandle
 
-    modeling = importlib.import_module(f"{_TARGET}.modeling")
-    check_composition(inspect.getsource(modeling._Target.forward))
+    modeling = importlib.import_module(_MODELING)
     device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     plan = step_plan(run.case)
@@ -409,8 +408,6 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         runtime_features=AttentionRuntimeFeatures(),
     )
     metadata.prepare()
-    step = s["target"].step_args(metadata)
-    captured = bool(case_value(run.case, "cuda_graph"))
     pos = torch.full((plan["batch"],), plan["cached"], dtype=torch.int32, device=device)
     # The forward reads the residual stream as the embedding output (``inputs_embeds``).
     embeds = torch.randn(plan["batch"], GEOMETRY["hidden_size"], generator=g, device=device).to(
@@ -418,8 +415,6 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     )
     s.update(
         metadata=metadata,
-        step=step,
-        captured=captured,
         pos=pos,
     )
     torch.cuda.synchronize(device)
@@ -428,102 +423,6 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         metadata={"rows": plan["batch"], "input_seed": seed},
         seed=seed,
     )
-
-
-def _stage_fns(state: Mapping[str, Any], embeds: Any, pos: Any) -> tuple:
-    """``_Target.forward`` cut at its production sub-steps, each on the previous output.
-
-    The calls, their arguments and order are those of ``_Target.forward``, the ops read from the
-    production ``modeling`` module and the layer's constants from the target's ``_LayerWeights``.
-    ``chain()`` does not use these: it calls ``_Target.forward`` itself.  These re-compose the
-    same boundary for per-stage timing only.
-    """
-    import torch
-
-    modeling = state["modeling"]
-    target, core = state["target"], state["core"]
-    L = state["layer_weights"]
-    step, captured = state["step"], state["captured"]
-    cfg = core.model_config.pretrained_config
-    d = core.dims
-    eps = cfg.rms_norm_eps
-    dtype = d.dtype
-    head_dim = cfg.head_dim
-    heads_q, heads_kv = d.heads_q, d.heads_kv
-    qk_weight = target._qk_weight[LAYER]
-    no_qk_norm = target._no_qk_norm
-    tp_sum = target._tp_sum
-    pdl = target._enable_pdl
-    small_rows = modeling._SMALL_GEMM_ROWS
-    window = core.window if L.is_local else step["max_seq_len"]
-    next_norm = target._next_norm[LAYER]
-
-    h = embeds.float()
-
-    def prenorm(_: Any = None) -> Any:
-        return modeling.ergo_prenorm(h, L.norm1, eps, dtype)
-
-    def projection(x: Any) -> Any:
-        return modeling.ergo_mm(x, L.qkv, small_rows, captured, pdl)
-
-    def norm(qkv: Any) -> Any:
-        return modeling.ergo_qk_norm(qkv, qk_weight, eps, heads_q, heads_kv, head_dim)
-
-    def rope(qkv: Any) -> Any:
-        if L.is_local:
-            return modeling.fused_qk_norm_rope(
-                qkv,
-                num_heads_q=heads_q,
-                num_heads_k=heads_kv,
-                num_heads_v=heads_kv,
-                head_dim=head_dim,
-                rotary_dim=head_dim,
-                eps=eps,
-                q_weight=no_qk_norm,
-                k_weight=no_qk_norm,
-                base=core.theta,
-                is_neox=False,
-                position_ids=pos,
-                is_qk_norm=False,
-            )
-        return qkv
-
-    def attention(qkv: Any) -> Any:
-        attn_out = torch.empty([qkv.shape[0], d.q_width], dtype=dtype, device=qkv.device)
-        return modeling.thop_attention(
-            q=qkv,
-            output=attn_out,
-            local_layer_idx=LAYER,
-            num_heads=heads_q,
-            num_kv_heads=heads_kv,
-            head_size=head_dim,
-            attention_sinks=None,
-            attention_window_size=window,
-            predicted_tokens_per_seq=1,
-            quant_mode=core.quant_mode,
-            kv_scale_orig_quant=target._kv_scale_orig_quant,
-            kv_scale_quant_orig=target._kv_scale_quant_orig,
-            **step,
-            **modeling._CALL_CONSTANTS,
-        )
-
-    def output(attn_out: Any) -> Any:
-        return tp_sum(modeling.ergo_mm(attn_out, L.o, small_rows, captured, pdl))
-
-    def residual(o: Any) -> Any:
-        return modeling.ergo_gated_residual(
-            o, h, L.post_attn_norm, L.attn_branch, L.attn_residual, L.norm2, eps, dtype
-        )
-
-    def ffn(res: Any) -> Any:
-        h_out, x = res
-        up = modeling.ergo_relu2(modeling.ergo_mm(x, L.dense_up, small_rows, captured, pdl))
-        f = tp_sum(modeling.ergo_mm(up, L.dense_down, small_rows, captured, pdl))
-        return modeling.ergo_gated_residual(
-            f, h_out, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm, eps, dtype
-        )
-
-    return prenorm, projection, norm, rope, attention, output, residual, ffn
 
 
 def chain(handle: Any, inputs: Any) -> Any:
@@ -538,16 +437,3 @@ def chain(handle: Any, inputs: Any) -> Any:
         return target.forward(md, inputs_embeds=embeds, position_ids=pos)
 
     return call
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """Each production sub-step on the previous one's output, computed once here."""
-    s = handle.state
-    embeds = inputs.tensors["inputs_embeds"]
-    fns = _stage_fns(s, embeds, s["pos"])
-    staged: list[ChainStage] = []
-    out = None
-    for name, fn in zip(RECIPE.stages, fns):
-        staged.append(ChainStage(name, (lambda f, prev: lambda: f(prev))(fn, out)))
-        out = fn(out)
-    return tuple(staged)

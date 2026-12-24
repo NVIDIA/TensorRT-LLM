@@ -144,3 +144,81 @@ def test_capture_without_tensorrt_llm_uses_plain_torch_graph(monkeypatch, no_eve
     assert times == [1.5, 1.5]
     assert log[0] == "unowned_capture"
     assert log[-1] == "reset"
+
+
+def test_external_recorder_accepts_optional_stream(monkeypatch):
+    recorded = []
+
+    class FakeCudart:
+        class _Fn:
+            restype = None
+            argtypes = None
+
+            def __call__(self, ev, stream, flags):
+                recorded.append((ev, stream, flags))
+                return 0
+
+        cudaEventRecordWithFlags = _Fn()
+
+    monkeypatch.setattr(timing.ctypes, "CDLL", lambda *_args, **_kwargs: FakeCudart())
+    default_stream = SimpleNamespace(cuda_stream=111)
+    side_stream = SimpleNamespace(cuda_stream=222)
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(current_stream=lambda: default_stream))
+    recorder = timing._cuda_event_external_recorder(fake_torch)
+
+    recorder(SimpleNamespace(cuda_event=10))
+    recorder(SimpleNamespace(cuda_event=20), side_stream)
+    assert recorded == [(10, 111, 0x1), (20, 222, 0x1)]
+
+
+def test_timing_hooks_fire_in_order_for_eager_and_cuda_graph(monkeypatch, no_event_recorder):
+    log = []
+    monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.nccl_window_graph", None)
+    fake_torch = _fake_torch(log)
+
+    eager_events = []
+    timing._time_eager(
+        lambda: eager_events.append("fn"),
+        torch=fake_torch,
+        device=None,
+        warmup=1,
+        iters=2,
+        flush_l2=False,
+        collect_kernels=False,
+        nsys=False,
+        on_warmup_start=lambda: eager_events.append("warmup_start"),
+        on_timed_start=lambda: eager_events.append("timed_start"),
+        on_iteration_start=lambda i: eager_events.append(("iter", i)),
+    )
+    assert eager_events == [
+        "warmup_start",
+        "fn",
+        "timed_start",
+        ("iter", 0),
+        "fn",
+        ("iter", 1),
+        "fn",
+    ]
+
+    graph_events = []
+    timing._time_cuda_graph(
+        lambda: graph_events.append("fn"),
+        torch=fake_torch,
+        device=None,
+        warmup=1,
+        iters=2,
+        flush_l2=False,
+        nsys=False,
+        on_warmup_start=lambda: graph_events.append("warmup_start"),
+        on_timed_start=lambda: graph_events.append("timed_start"),
+        on_iteration_start=lambda i: graph_events.append(("iter", i)),
+    )
+    assert graph_events == [
+        "warmup_start",
+        "fn",
+        "timed_start",
+        ("iter", 0),
+        "fn",
+        ("iter", 1),
+        "fn",
+    ]

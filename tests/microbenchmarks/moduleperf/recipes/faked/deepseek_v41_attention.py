@@ -12,8 +12,7 @@ from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
 from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import deepseek_v41_attention as production
-from ..production.kimi_k31_attention import CompositionMismatch
-from ..subgraph import SubgraphRecipe, register
+from ..subgraph import CompositionMismatch, SubgraphRecipe, register
 from ._paired_attention import production_run
 from ._sparse_flow import branch, references_only, statement
 from .kimi_k31_attention import _method_ast
@@ -214,4 +213,4 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPac
 
 
 chain = production.chain
-stages = production.stages
+STAGE_PROBES = production.STAGE_PROBES

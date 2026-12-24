@@ -38,20 +38,11 @@ Construction is production code end to end:
   ``shared_expert.load_shared_expert_fp8`` (block-32 FP8 dequantize, 128x128 requantize);
   the router weight and bias are copied as ``weights.load`` copies them.
 
-Stages call production sub-methods over prestaged intermediates:
+``STAGE_PROBES`` instruments the production calls inside ``_Layer._ffn``:
 
-* ``router``: ``_Moe._route_quant(x, pre)`` (gate GEMM + routing, + NVFP4 quantization
-  below ``FFN_QUANT_MIN_ROWS``);
-* ``routed``: ``_Moe.forward(x, all_rank_num_tokens, pre=pre)`` without the shared expert,
-  with ``_route_quant`` returning ``router``'s prestaged ``(ids, weights, x_fp4, x_sf)``:
-  EP dispatch, experts and combine only, so the router is not counted twice;
-* ``shared``: ``SharedExpertFp8.forward(x)``, or ``forward_fp8(a, a_sf)`` on the prestaged
-  ``nvfp4_fp8_quantize`` output from ``FFN_QUANT_MIN_ROWS`` rows.
-
-From ``FFN_QUANT_MIN_ROWS`` rows the boundary's ``nvfp4_fp8_quantize`` is prestaged for the
-stages and timed only inside ``chain``.  The staged ``_route_quant`` accepts only the case's
-own rows: the all-gather fallback (more rows per rank than the workspace) pads them and fails
-loudly instead of reusing a mismatched routing.
+* ``router``: ``_Moe._route_quant``;
+* ``routed``: ``moe_a2a_dispatch``, ``_Moe._run_experts``, and ``moe_a2a_combine``;
+* ``shared``: ``SharedExpertFp8.forward`` or ``SharedExpertFp8.forward_fp8``.
 
 The module-perf P0 MoE row contract rejects ``enable_attention_dp=true``, so the row says
 ``false``; the production ``Mapping`` built here is the dep2 attention-DP layout, and every
@@ -74,8 +65,8 @@ from moduleperf.adapters.moe_module import (
     _tokens_for_rank,
     _validate_parallel_geometry,
 )
-from moduleperf.recipes.production import ProductionCompositionMismatch, ProductionGeometryMismatch
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.production import ProductionGeometryMismatch
+from moduleperf.recipes.subgraph import CompositionMismatch, StageProbe, SubgraphRecipe, register
 
 RECIPE_NAME = "deepseek_v41_moe_module"
 QUANT = "NVFP4"
@@ -111,6 +102,15 @@ _CONFIG_FIELDS = {
     "routed_scaling_factor": "routed_scaling_factor",
     "swiglu_limit": "swiglu_limit",
 }
+
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("router", "handle.state.moe:_route_quant"),
+    StageProbe("routed", f"{_MODELING_MODULE}:moe_a2a_dispatch"),
+    StageProbe("routed", "handle.state.moe:_run_experts"),
+    StageProbe("routed", f"{_MODELING_MODULE}:moe_a2a_combine"),
+    StageProbe("shared", "handle.state.shared:forward"),
+    StageProbe("shared", "handle.state.shared:forward_fp8"),
+)
 
 RECIPE = register(
     SubgraphRecipe(
@@ -299,8 +299,7 @@ def chain_provenance(path: str) -> dict[str, Any]:
         "stages": list(RECIPE.stages),
         "chain": f"{_MODELING_MODULE}._Layer._ffn",
         "router": f"{_MODELING_MODULE}._Moe._route_quant",
-        "routed": f"{_MODELING_MODULE}._Moe.forward (no shared; staged _route_quant: "
-        "a2a dispatch/experts/combine)",
+        "routed": f"{_MODELING_MODULE}:moe_a2a_dispatch + _Moe._run_experts + moe_a2a_combine",
         "shared": f"{_SHARED_MODULE}.SharedExpertFp8."
         + ("forward_fp8" if path == "fused" else "forward"),
         "experts_path": path,
@@ -456,7 +455,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
             cfg.hidden_size, cfg.moe_intermediate_size, cfg.swiglu_limit
         )
     if moe.local != config["local_num_experts"] or moe.offset != ep_rank * moe.local:
-        raise ProductionCompositionMismatch(
+        raise CompositionMismatch(
             f"production _Moe holds experts [{moe.offset}, {moe.offset + moe.local}); the case "
             f"expects {config['local_num_experts']} from {ep_rank * config['local_num_experts']}"
         )
@@ -477,7 +476,7 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     core = SimpleNamespace(mapping=mapping, cfg=cfg, _a2a_rows=max(counts), layers=[layer])
     a2a = modeling.ModelingV2Core._build_a2a(core)
     if moe.a2a is not a2a:
-        raise ProductionCompositionMismatch(
+        raise CompositionMismatch(
             "ModelingV2Core._build_a2a did not install the workspace on the layer"
         )
     if torch.cuda.is_available():
@@ -556,58 +555,12 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: ffn(x, counts)
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    """Production sub-methods over the boundary's prestaged quantization and routing (module doc)."""
-    state = handle.state
-    modeling, moe, shared = state["modeling"], state["moe"], state["shared"]
-    x = inputs.tensors["x"]
-    counts = state["all_rank_num_tokens"]
-    # ``_Layer._ffn``'s branch, read from the production module so its threshold is tracked.
-    if x.shape[0] >= modeling.FFN_QUANT_MIN_ROWS and modeling.nvfp4_fp8_quantize.ready(x.shape[1]):
-        fp4, sf, a, a_sf = modeling.nvfp4_fp8_quantize(x, moe.g1)
-        pre = (fp4, sf)
-
-        def shared_call() -> Any:
-            return shared.forward_fp8(a, a_sf)
-    else:
-        pre = None
-
-        def shared_call() -> Any:
-            return shared.forward(x)
-
-    routed_rows = moe._route_quant(x, pre)
-
-    def staged_route_quant(rows: Any, rows_pre: Any = None, image: Any = None) -> Any:
-        if rows is not x or rows_pre is not pre or image is not None:
-            raise RuntimeError(
-                f"{RECIPE_NAME}: _Moe.forward routed rows other than the staged ones (the "
-                "all-gather fallback); the routed stage cannot reuse the staged routing"
-            )
-        return routed_rows
-
-    def routed() -> Any:
-        previous = vars(moe).get("_route_quant")
-        moe._route_quant = staged_route_quant
-        try:
-            return moe(x, counts, pre=pre)
-        finally:
-            if previous is None:
-                del moe._route_quant
-            else:
-                moe._route_quant = previous
-
-    return (
-        ChainStage("router", lambda: moe._route_quant(x, pre)),
-        ChainStage("routed", routed),
-        ChainStage("shared", shared_call),
-    )
-
-
 __all__ = [
     "LAYOUT_VERSION",
     "QUANT",
     "RECIPE",
     "RECIPE_NAME",
+    "STAGE_PROBES",
     "build",
     "chain",
     "chain_provenance",
@@ -615,7 +568,6 @@ __all__ = [
     "production_config",
     "production_mapping",
     "specialize",
-    "stages",
     "synthetic_expert_checkpoint",
     "synthetic_shared_checkpoint",
     "validate",

@@ -27,7 +27,6 @@ from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
 
 from ..recipes import v1_attention
-from ..recipes.subgraph import RECIPE_IMPLS
 from ..specs import STATUSES, jsonable
 
 _VERSION_RE = re.compile(r"^\d{8}-[0-9a-f]{10}$")
@@ -146,11 +145,21 @@ def registered_stages(case: Any) -> Optional[list[str]]:
     """Stage names of the case's registered V2 recipe, else None."""
     recipe = getattr(case, "recipe", "") or ""
     impl = getattr(case, "impl", "")
-    if impl not in RECIPE_IMPLS or not recipe:
+    if not recipe:
         return None
+    from ..recipes.subgraph import RECIPE_IMPLS, get_recipe
     from ..recipes.subgraph import recipes as subgraph_recipes
 
-    registered = subgraph_recipes(getattr(case, "module", None)).get(recipe)
+    if impl not in RECIPE_IMPLS:
+        return None
+    module = getattr(case, "module", None)
+    if module:
+        try:
+            registered = get_recipe(module, recipe)
+        except ValueError:
+            return None
+    else:
+        registered = subgraph_recipes(None).get(recipe)
     return list(registered.stages) if registered is not None and registered.impl == impl else None
 
 
@@ -159,7 +168,14 @@ def default_measured_boundary(case: Any) -> list[str]:
     stages = registered_stages(case)
     if stages:
         return stages
-    return [getattr(case, "recipe", "") or getattr(case, "impl", "") or "callable"]
+    recipe = getattr(case, "recipe", "") or ""
+    if recipe:
+        return [f"{recipe}/chain"]
+    module = getattr(case, "module", "") or ""
+    impl = getattr(case, "impl", "") or ""
+    if module and impl:
+        return [f"{module}/{impl}/chain"]
+    return [impl or "callable"]
 
 
 def timing_block(timing: Any, case: Any) -> dict[str, Any]:
@@ -174,6 +190,7 @@ def timing_block(timing: Any, case: Any) -> dict[str, Any]:
         "nsys": timing.nsys,
         "lock_clock": timing.lock_clock,
         "stage_timing": timing.stage_timing,
+        "stage_timing_mode": None,
         "stage_timing_status": "not_run",
         "measured_boundary": default_measured_boundary(case),
     }

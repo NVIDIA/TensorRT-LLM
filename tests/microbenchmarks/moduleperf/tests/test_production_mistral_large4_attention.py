@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import types
 from pathlib import Path
@@ -31,6 +32,7 @@ from moduleperf.runner.report import registered_stages
 pytestmark = pytest.mark.cpu_only
 
 _ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 CSV_PATH = _ROOT / "cases" / "smoke_attention_module.csv"
 
 
@@ -63,8 +65,9 @@ def test_recipe_is_registered_and_discovered():
     assert recipe.stages == ("indexer", "attention")
     assert recipe.name in subgraph.recipes("attention")
     assert dispatch._impl_for(recipe.name) is ml4
-    for fn in ("validate", "build", "make_inputs", "chain", "stages"):
+    for fn in ("validate", "build", "make_inputs", "chain"):
         assert callable(getattr(ml4, fn))
+    assert not hasattr(ml4, "stages")
 
 
 def test_lookup_is_cpu_only():
@@ -289,21 +292,48 @@ def test_chain_is_the_production_attention():
     assert prod.calls == [("_attention", "step", "L0", "x", "pos", "req", "topk", False)]
 
 
-def test_stages_call_the_production_substeps_on_staged_inputs():
-    prod = _Production()
-    stages = ml4.stages(_handle(prod), _INPUTS)
-    assert tuple(s.name for s in stages) == ml4.RECIPE.stages
-    assert prod.calls == []
-    assert stages[0].call() == "topk"
-    assert prod.calls == [("_indexer", "step", "x", "pos", "L0", "topk", False)]
-    prod.calls.clear()
-    assert stages[1].call() == "out"
-    # The attention stage no-ops the indexer (top-k already staged).
-    assert prod.calls == [("_attention", "step", "L0", "x", "pos", "req", "topk", False)]
-    assert "_indexer" not in vars(prod)
+def _source_symbols(module_path: str, class_name: str | None = None) -> set[str]:
+    source_path = _REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    if class_name is not None:
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+        return {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
-def test_adapter_dispatches_build_inputs_chain_and_stages(monkeypatch):
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(ml4, "stages")
+    probes = ml4.STAGE_PROBES
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == ml4.RECIPE.stages
+    assert "other" not in ml4.RECIPE.stages
+
+    target_methods = _source_symbols(ml4._MODELING, "DecodeTarget")
+    mod_symbols = _source_symbols(ml4._MODELING)
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        if root == "handle.state.target":
+            assert attr in target_methods, f"{probe.target} missing from DecodeTarget"
+        else:
+            assert root == ml4._MODELING and attr in mod_symbols
+
+
+def test_adapter_dispatches_build_inputs_and_chain(monkeypatch):
     prod = _Production()
     seen = []
 
@@ -324,4 +354,3 @@ def test_adapter_dispatches_build_inputs_chain_and_stages(monkeypatch):
     inputs = adapter.make_inputs(run, handle, _ctx())
     assert seen == ["build", "make_inputs"]
     assert adapter.run(handle, inputs)() == "out"
-    assert [s.name for s in adapter.stage_callables(handle, inputs)] == list(ml4.RECIPE.stages)

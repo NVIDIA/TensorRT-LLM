@@ -19,7 +19,8 @@ from moduleperf.inputs.moe_routing import (
     parse_expert_pattern,
 )
 from moduleperf.inputs.synthetic import stable_seed
-from moduleperf.recipes.production import ProductionCompositionMismatch, ProductionGeometryMismatch
+from moduleperf.recipes.production import ProductionGeometryMismatch
+from moduleperf.recipes.subgraph import CompositionMismatch
 from moduleperf.specs import RunContext, requested_config_for_case
 
 ROUTING_FIELDS = ("routing_mode", "comm_pattern", "expert_pattern", "routing_seed")
@@ -223,7 +224,7 @@ def build_production(
     try:
         return recipe.build(run, ctx)
     except (
-        ProductionCompositionMismatch,
+        CompositionMismatch,
         ProductionGeometryMismatch,
         ImportError,
         AttributeError,

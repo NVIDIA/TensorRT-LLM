@@ -229,15 +229,11 @@ def test_adapter_exercises_production_ffn_and_dispatch_without_global_patch(mode
         assert events[5][1][0] is ids and events[5][1][1] is weights
         assert type(moe)._route_quant(moe, inputs.tensors["x"])[:2] == (native_ids, native_weights)
 
-        stages = adapter.stage_callables(handle, inputs)
-        assert [stage.name for stage in stages] == list(production.RECIPE.stages)
-        events.clear()
-        routed = stages[1].call
-        assert routed() == 2
-        assert [name for name, *_ in events] == ["dispatch", "region", "experts", "combine"]
-        assert (
-            moe._route_quant(inputs.tensors["x"])[0] is ids
-        )  # stage patch restored the forced seam
+
+def test_faked_stage_probes_match_production():
+    assert not hasattr(faked, "stages")
+    assert faked.STAGE_PROBES == production.STAGE_PROBES
+    assert faked.RECIPE.stages == production.RECIPE.stages
 
 
 def test_missing_version_skips_but_present_boundary_drift_fails(monkeypatch, modeling):

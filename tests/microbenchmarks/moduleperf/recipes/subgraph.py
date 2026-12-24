@@ -28,14 +28,19 @@ from __future__ import annotations
 import importlib
 import pkgutil
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol
 
 from ..adapters.base import InputPack, ModuleHandle
+from ..runner.probes import StageProbe
 from ..specs import CaseSpec, RunContext, RunSpec
 
 #: The default CSV ``impl`` for a registered recipe.
 RECIPE_IMPL = "v2_module"
 RECIPE_IMPLS = frozenset({RECIPE_IMPL, "v2_faked"})
+
+
+class CompositionMismatch(RuntimeError):
+    """Raised when a runtime seam required by a faked recipe no longer matches."""
 
 
 @dataclass(frozen=True)
@@ -46,8 +51,8 @@ class SubgraphRecipe:
     module: str  # "moe" | "attention"
     model_core: str  # modeling_v2/models/<model_core>
     import_path: str  # module implementing SubgraphRecipeImpl
-    stages: tuple[str, ...]  # ordered measured boundary, e.g. ("router", "experts")
     weight_layout_source: str  # production/test file the synthetic layout is derived from
+    stages: tuple[str, ...] = ()  # declared stage names; empty for fused single-kernel recipes
     weight_semantics: str = "synthetic_random"
     impl: str = RECIPE_IMPL  # CSV ``impl`` the recipe measures
 
@@ -59,16 +64,13 @@ class SubgraphRecipe:
             )
 
 
-@dataclass(frozen=True)
-class ChainStage:
-    """One timed slice of a chain; ``call`` reads only prestaged buffers."""
-
-    name: str
-    call: Callable[[], Any]
-
-
 class SubgraphRecipeImpl(Protocol):
-    """Contract each recipe module implements at module level."""
+    """Contract each recipe module implements at module level.
+
+    Recipes may optionally expose ``STAGE_PROBES: Sequence[StageProbe]`` or
+    ``stage_probes(handle, inputs) -> Sequence[StageProbe]`` for in-chain
+    stage breakdown timing.
+    """
 
     RECIPE: SubgraphRecipe
 
@@ -81,13 +83,6 @@ class SubgraphRecipeImpl(Protocol):
 
     def chain(self, handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
         """Whole measured boundary as one zero-argument callable."""
-
-    def stages(self, handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-        """Per-stage callables in ``RECIPE.stages`` order.
-
-        Intermediates are materialized once before return, so each stage can be
-        timed on its own without re-running its predecessors.
-        """
 
 
 _RECIPES: dict[str, SubgraphRecipe] = {}
@@ -150,7 +145,8 @@ def load_impl(module: str, name: str) -> Any:
 __all__ = [
     "RECIPE_IMPL",
     "RECIPE_IMPLS",
-    "ChainStage",
+    "CompositionMismatch",
+    "StageProbe",
     "SubgraphRecipe",
     "SubgraphRecipeImpl",
     "case_value",

@@ -35,12 +35,9 @@ for these rows (more than 16 KV blocks) the five-way QKV projection, ``m3_produc
 ``_decode_sparse_core`` (``m3_index_score`` -> ``long_select_blocks`` -> ``m3_sparse_decode``)
 and o_proj; a step within 16 blocks would take the short-identity selection instead.
 
-Stages are the production boundaries ``_attention`` composes on this path, each one the production
-function on intermediates prestaged by the previous one: ``qkv`` (``_linear`` on the packed weight),
-``producer`` (``_sparse_qkv_producer``), ``attention`` (``DecodeTarget._attention_core``, which owns
-the indexer and the sparse decode) and ``o_proj`` (``_linear``). The QKV_PRODFOLD epilogue (the
-decode-graph GEMV writing the producer's output) is production's own dispatch inside ``_attention``;
-``stages()`` re-composes the producer form on which both paths agree.
+Stage timing instruments ``_attention`` via ``STAGE_PROBES``: ``qkv`` (``_linear`` call 0),
+``producer`` (``_sparse_qkv_producer``, omitted when ``QKV_PRODFOLD`` folds it into the GEMV
+epilogue), ``attention`` (``DecodeTarget._attention_core``) and ``o_proj`` (``_linear`` call 1).
 
 Not built: the layer boundary before attention (all-reduce + residual + norm, and the MXFP8
 activation prequant it hands the QKV GEMV), so ``hidden`` reaches the QKV projection in BF16; the
@@ -53,12 +50,14 @@ from __future__ import annotations
 import importlib
 from typing import Any, Mapping
 
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "minimax_m3_1_flash"
 _TARGET = "tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4"
+_MODELING = f"{_TARGET}.modeling"
 _SHELL = "ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4"
-#: The checkpoint's language-model prefix (``m31_weights._LM``; the target's ``weights`` module re-exports only the tables).
+#: The checkpoint's language-model prefix (``m31_weights._LM``; the target's ``weights`` module
+#: re-exports only the tables).
 _LM = "language_model."
 
 RECIPE = register(
@@ -77,6 +76,13 @@ RECIPE = register(
         weight_semantics="production_loader_synthetic",
         impl="v2_module",
     )
+)
+
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("qkv", f"{_MODELING}:_linear", (0,)),
+    StageProbe("producer", f"{_MODELING}:_sparse_qkv_producer"),
+    StageProbe("attention", "handle.state.target:_attention_core"),
+    StageProbe("o_proj", f"{_MODELING}:_linear", (1,)),
 )
 
 #: One TP4 rank of the production model, the row geometry ``validate`` requires.
@@ -435,17 +441,16 @@ def build(run: Any, ctx: Any) -> Any:
 
 def _runtime(torch: Any, plan: Mapping[str, Any]) -> tuple[Any, Any]:
     """The cache manager and metadata of the family's MSA backend at this row's engine limits."""
-    from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
-    from tensorrt_llm.bindings import DataType
-    from tensorrt_llm.bindings.internal.batch_manager import CacheType
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.cache_manager import (
         MiniMaxM31KVCacheManagerV2,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.msa_backend import (
         MiniMaxM31MsaSparseAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
+    from tensorrt_llm.bindings import DataType
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
     sparse = sparse_attention_config()
     manager = MiniMaxM31KVCacheManagerV2(
@@ -571,47 +576,3 @@ def chain(handle: Any, inputs: Any) -> Any:
             return attention(LAYER, x["position_ids"], x["hidden"], step)[0]
 
     return call
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """The production sub-steps ``_attention`` composes on this step, each on prestaged inputs."""
-    s, x = handle.state, inputs.tensors
-    core, step, decode_graph = s["core"], s["step"], s["decode_graph"]
-    linear, producer, attention_core = s["linear"], s["producer"], s["attention_core"]
-    hidden, position_ids = x["hidden"], x["position_ids"]
-    i = LAYER
-
-    def qkv() -> Any:
-        with decode_graph():
-            return linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", True)[0]
-
-    def produce(packed: Any) -> Any:
-        out = producer(
-            core,
-            i,
-            packed,
-            position_ids,
-            step["kv_cache_manager"],
-            step["msa_idx_k_cache"],
-            step["msa_out_cache_loc"],
-        )
-        if out is None:
-            raise RuntimeError(f"{RECIPE.name}: no production producer takes this step's caches")
-        return out
-
-    def attend(q: Any, idx_q: Any) -> Any:
-        return attention_core(i, q, None, None, idx_q, step)
-
-    def o_proj(o: Any) -> Any:
-        with decode_graph():
-            return linear(core, o, f"l{i}_o_w", f"l{i}_o_s", True)[0]
-
-    packed = qkv()
-    q, idx_q = produce(packed)
-    o = attend(q, idx_q)
-    return (
-        ChainStage("qkv", qkv),
-        ChainStage("producer", lambda: produce(packed)),
-        ChainStage("attention", lambda: attend(q, idx_q)),
-        ChainStage("o_proj", lambda: o_proj(o)),
-    )

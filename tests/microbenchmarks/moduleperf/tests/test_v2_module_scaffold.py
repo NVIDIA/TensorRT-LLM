@@ -24,11 +24,14 @@ import types
 from pathlib import Path
 
 import pytest
+from moduleperf.adapters.attention_faked import AttentionFakedAdapter
 from moduleperf.adapters.attention_module import AttentionModuleAdapter
+from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
 from moduleperf.adapters.registry import adapter_name_for_impl
 from moduleperf.recipes import production, subgraph
-from moduleperf.runner.report import registered_stages
+from moduleperf.recipes.subgraph import CompositionMismatch, StageProbe
+from moduleperf.runner.report import default_measured_boundary, registered_stages
 
 pytestmark = pytest.mark.cpu_only
 
@@ -78,7 +81,7 @@ def test_v2_module_row_validates_and_reports_stages(fake_production_moe):
     assert registered_stages(case) == ["router", "experts"]
 
 
-def test_recipes_measure_only_supported_v2_impls():
+def test_subgraph_recipe_rejects_unsupported_impl():
     with pytest.raises(ValueError, match="expected one of"):
         subgraph.SubgraphRecipe(
             name="fake_v1_recipe",
@@ -89,6 +92,79 @@ def test_recipes_measure_only_supported_v2_impls():
             weight_layout_source="fake/weights.py",
             impl="v1_configurable",
         )
+
+
+def test_subgraph_recipe_stages_default_empty(monkeypatch):
+    recipe = subgraph.SubgraphRecipe(
+        name="fake_fused_moe_module",
+        module="moe",
+        model_core="fake",
+        import_path="moduleperf_test_fake_fused_moe_module",
+        weight_layout_source="fake/weights.py",
+    )
+    assert recipe.stages == ()
+    monkeypatch.setitem(subgraph._RECIPES, recipe.name, recipe)
+    case = types.SimpleNamespace(module="moe", impl="v2_module", recipe=recipe.name)
+    assert registered_stages(case) == []
+    assert default_measured_boundary(case) == ["fake_fused_moe_module/chain"]
+
+
+def test_adapters_stage_probes_dispatch_and_faked_compatibility(monkeypatch):
+    probes = (StageProbe("router", "mod:router"), StageProbe("experts", "mod:experts"))
+
+    moe_recipe = subgraph.SubgraphRecipe(
+        name="fake_probe_moe_module",
+        module="moe",
+        model_core="fake",
+        import_path="moduleperf_test_fake_probe_moe",
+        weight_layout_source="fake/weights.py",
+        impl="v2_module",
+    )
+    moe_mod = types.ModuleType(moe_recipe.import_path)
+    moe_mod.RECIPE = moe_recipe
+    moe_mod.STAGE_PROBES = probes
+    monkeypatch.setitem(sys.modules, moe_recipe.import_path, moe_mod)
+    monkeypatch.setitem(subgraph._RECIPES, moe_recipe.name, moe_recipe)
+
+    moe_handle = ModuleHandle(module=object(), state={}, introspection={"op_name": moe_recipe.name})
+    inputs = InputPack(tensors={}, metadata={}, seed=0)
+    assert tuple(MoeV2ModuleAdapter().stage_probes(moe_handle, inputs)) == probes
+
+    moe_mod.stage_probes = lambda h, inp: (StageProbe("dynamic", "handle.module:run"),)
+    assert tuple(MoeV2ModuleAdapter().stage_probes(moe_handle, inputs)) == (
+        StageProbe("dynamic", "handle.module:run"),
+    )
+
+    attn_recipe = subgraph.SubgraphRecipe(
+        name="fake_probe_attn_faked",
+        module="attention",
+        model_core="fake",
+        import_path="moduleperf_test_fake_probe_attn_faked",
+        weight_layout_source="fake/weights.py",
+        impl="v2_faked",
+    )
+    attn_mod = types.ModuleType(attn_recipe.import_path)
+    attn_mod.RECIPE = attn_recipe
+    monkeypatch.setitem(sys.modules, attn_recipe.import_path, attn_mod)
+    monkeypatch.setitem(subgraph._RECIPES, attn_recipe.name, attn_recipe)
+
+    attn_handle = ModuleHandle(
+        module=object(), state={"recipe": attn_recipe.name}, introspection={}
+    )
+    assert tuple(AttentionFakedAdapter().stage_probes(attn_handle, inputs)) == ()
+
+    attn_mod.STAGE_PROBES = probes
+    assert tuple(AttentionFakedAdapter().stage_probes(attn_handle, inputs)) == probes
+
+    def _boom(_h, _i):
+        raise CompositionMismatch("seam changed")
+
+    attn_mod.stage_probes = _boom
+    with pytest.raises(ModuleAdapterSkip, match="version_incompatible:CompositionMismatch: seam"):
+        AttentionFakedAdapter().stage_probes(attn_handle, inputs)
+
+
+def test_discovered_recipes_measure_only_supported_v2_impls():
     assert {recipe.impl for recipe in subgraph.recipes().values()} == {"v2_module", "v2_faked"}
 
 

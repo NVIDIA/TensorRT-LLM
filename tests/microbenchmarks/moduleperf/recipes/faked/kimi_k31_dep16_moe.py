@@ -8,18 +8,19 @@ import ast
 import inspect
 import textwrap
 from types import ModuleType
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.recipes.faked import _paired_moe
 from moduleperf.recipes.production import kimi_k31_dep16_moe as production
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import SubgraphRecipe, register
 from moduleperf.specs import RunContext
 
 RECIPE_NAME = "kimi_k31_dep16_moe_faked"
 QUANT = production.QUANT
 ALLOW_ATTENTION_DP = production.ALLOW_ATTENTION_DP
 _TARGET_NAME = "kimi_k31_pro_nvfp4__sm_107__dep16"
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name=RECIPE_NAME,
@@ -113,7 +114,3 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     context = _paired_moe.rebind(modeling._moe_dep_ctx, _moe_route=route)
     forward = _paired_moe.rebind(modeling.latent_moe, _moe_dep_ctx=context)
     return production.chain(handle, inputs, forward=forward)
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    return (ChainStage("context", chain(handle, inputs)),)

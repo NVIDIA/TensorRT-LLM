@@ -9,13 +9,14 @@ from typing import Any, Callable
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.recipes.faked import _paired_moe as paired
 from moduleperf.recipes.production import kimi_k31_dep16_gen_moe as production
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import SubgraphRecipe, register
 from moduleperf.specs import RunContext
 
 RECIPE_NAME = "kimi_k31_dep16_gen_moe_faked"
 QUANT = production.QUANT
 ALLOW_ATTENTION_DP = True
 _TARGET_NAME = "kimi_k31_pro_nvfp4__sm_107__dep16"
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name=RECIPE_NAME,
@@ -72,7 +73,3 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     streams = paired.rebind(m._moe_dep_gen_streams, _moe_bucket_route=route)
     forward = paired.rebind(m.latent_moe, _moe_dep_gen_streams=streams)
     return production.chain(handle, inputs, forward=forward)
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> tuple[ChainStage, ...]:
-    return (ChainStage("generation", chain(handle, inputs)),)

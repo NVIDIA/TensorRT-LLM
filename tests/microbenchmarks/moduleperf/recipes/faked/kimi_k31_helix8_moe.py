@@ -13,14 +13,13 @@ from collections import Counter
 from dataclasses import replace
 from textwrap import dedent
 from types import FunctionType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.synthetic import stable_seed
 from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import kimi_k31_helix8_moe as production
-from ..production import production_calls
-from ..subgraph import ChainStage, SubgraphRecipe, register
+from ..subgraph import SubgraphRecipe, register
 from . import _paired_moe
 
 if TYPE_CHECKING:
@@ -31,6 +30,7 @@ RECIPE_NAME = "kimi_k31_helix8_moe_faked"
 # and 128 rows per tile. FC12 infers its launch capacity from the full p2e length.
 _FC12_T64_SORT_CAPACITY = (230, 29_440)
 QUANT = production.QUANT
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name="kimi_k31_helix8_moe_faked",
@@ -102,6 +102,18 @@ def materialize_routing(case: CaseSpec) -> tuple[list[list[int]], dict[str, Any]
     }
 
 
+def _call_names(source: str, names: Iterable[str]) -> tuple[str, ...]:
+    wanted = set(names)
+    found = []
+    for node in ast.walk(ast.parse(dedent(source))):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+            if name in wanted:
+                found.append((node.lineno, node.col_offset, name))
+    return tuple(name for _line, _col, name in sorted(found))
+
+
 def check_injection_boundary(modeling: Any) -> None:
     """Check native graph/eager routing, fused-table output and the FC12 consumer."""
     calls = {
@@ -159,7 +171,7 @@ def check_injection_boundary(modeling: Any) -> None:
             if name == "_moe_route":
                 _check_t64_tail(tree)
             expected = {ast.dump(ast.parse(statement).body[0]) for statement in statements[name]}
-            if production_calls(source, expected_calls) != expected_calls or not expected <= actual:
+            if _call_names(source, expected_calls) != expected_calls or not expected <= actual:
                 raise ValueError(f"changed {name} routing or launch scope")
     except (AttributeError, OSError, SyntaxError, TypeError, ValueError) as exc:
         raise _paired_moe.composition_mismatch(RECIPE_NAME, str(exc)) from exc
@@ -342,7 +354,3 @@ def _forced_handle(handle: ModuleHandle, inputs: InputPack) -> ModuleHandle:
 
 def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return production.chain(_forced_handle(handle, inputs), inputs)
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    return production.stages(_forced_handle(handle, inputs), inputs)

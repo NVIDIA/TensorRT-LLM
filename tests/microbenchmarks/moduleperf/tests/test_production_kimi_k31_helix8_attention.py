@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import inspect
 import sys
@@ -33,6 +34,7 @@ from moduleperf.runner.report import registered_stages
 pytestmark = pytest.mark.cpu_only
 
 CASES = Path(__file__).resolve().parents[1] / "cases"
+REPO_ROOT = Path(__file__).resolve().parents[4]
 CSV_PATH = CASES / "production" / "kimi_k31_helix8_attention.csv"
 CASE_ID = "attention__v2_module__kimi_k31_helix8_sparse_decode_b8_kv8k__generation__time"
 SINGLE_GPU_ID = "attention__v2_module__kimi_k31_sparse_decode_b8_kv8k__generation__time"
@@ -55,8 +57,10 @@ def test_recipe_is_registered_as_production_module():
     assert recipe.weight_semantics == "production_loader_synthetic"
     assert recipe.stages == ("projection", "attention", "output")
     assert recipe.import_path == prod.__name__
-    for fn in ("validate", "build", "make_inputs", "chain", "stages"):
+    for fn in ("validate", "build", "make_inputs", "chain"):
         assert callable(getattr(prod, fn))
+    assert not hasattr(prod, "stages")
+    assert "STAGE_PROBES" in prod.__all__
 
 
 def test_case_row_matches_schema_and_existing_recipe_shapes():
@@ -216,102 +220,37 @@ def test_synthetic_checkpoint_is_bf16_in_checkpoint_shapes():
     assert abs(float(norm.mean()) - 1.0) < 0.2
 
 
-_PRODUCTION_SOURCE = """
-class DecodeTarget:
-    def forward(self, attn_metadata):
-        rt.dsa_pools.bind(attn_metadata.kv_cache_manager)
-        ks_ws=_key_shard_ws(self.core.tp_mapping, attn_metadata)
-        st = _build_step_args(attn_metadata, spec_metadata, rt.dsa_pools, decode=True)
-        o = mla_generate(L.mla, i, x, st, rt)
-
-def mla_generate(L, i, x, st, rt):
-    qr, latent = _mla_project(L, x, st, rt)
-    q = rubin_linear(qr, L.q_b, False)
-    k8, ks, w = _idx_keys(L, x)
-    q8, qs = _idx_queries(L, qr)
-    _idx_insert(i, k8[:n], ks[:n], n, st, rt)
-    w = rubin_idx_weights(w, qs, _IDX_WEIGHT_SCALE)
-    out, gate = _mla_generation(L, i, x, q[:n], latent[:n], q8, w, bufs, st, rt)
-    return _mla_output(L, x, out, n, gate)
-
-def _mla_generation(L, i, x, q, latent, q8, w, bufs, st, rt):
-    mask = _mla_helix_mask(rows, st)
-    out = rubin_dflash2_helix_combine(partial_v, stats, rt.cp_mapping, 96, 128, mask)
-
-class KimiK31ProNvfp4Sm107Helix8Core:
-    def __init__(self, model_config):
-        self.cp_mapping = model_config.mapping
-        self.tp_mapping = _helix_tp_mapping(self.cp_mapping)
-        self.dims = _weights.dims(self)
-        self.rope_positions = model_config.max_seq_len + _ROPE_HEADROOM
-
-    def post_load_weights(self):
-        self._layers = _layer_views(self)
-        self._rt = _build_runtime(self)
-
-def _build_runtime(core):
-    latent_ws = rubin_latent_ar_workspace(core.tp_mapping, 8, d.latent, 128, 6291456)
-"""
+def _module_symbols(module_path: str) -> set[str]:
+    source_path = REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
-def _fake_modeling(source: str):
-    namespace: dict = {}
-    exec(compile(source, "<fake_helix8>", "exec"), namespace)  # noqa: S102
-    return types.SimpleNamespace(**namespace)
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(prod, "stages")
+    probes = prod.STAGE_PROBES
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == prod.RECIPE.stages
+    assert "other" not in prod.RECIPE.stages
 
-
-def _patch_getsource(monkeypatch, modeling, source):
-    core, runtime = source.split("class KimiK31ProNvfp4Sm107Helix8Core")[1].split(
-        "def _build_runtime"
-    )
-    parts = {
-        modeling.DecodeTarget.forward: source.split("def mla_generate")[0],
-        modeling.mla_generate: "def mla_generate"
-        + source.split("def mla_generate")[1].split("def _mla_generation")[0],
-        modeling._mla_generation: "def _mla_generation"
-        + source.split("def _mla_generation")[1].split("class ")[0],
-        modeling.KimiK31ProNvfp4Sm107Helix8Core.__init__: core.split("def post_load_weights")[0],
-        modeling.KimiK31ProNvfp4Sm107Helix8Core.post_load_weights: core.split(
-            "def post_load_weights"
-        )[1],
-        modeling._build_runtime: "def _build_runtime" + runtime,
-    }
-    monkeypatch.setattr(inspect, "getsource", lambda fn: parts[fn])
-
-
-def test_check_composition_accepts_production_shape(monkeypatch):
-    modeling = _fake_modeling(_PRODUCTION_SOURCE)
-    _patch_getsource(monkeypatch, modeling, _PRODUCTION_SOURCE)
-    prod.check_composition(modeling)
-
-
-@pytest.mark.parametrize(
-    ("old", "new", "match"),
-    [
-        (
-            "o = mla_generate(L.mla, i, x, st, rt)",
-            "o = mla_decode(L.mla, i, x, st, rt)",
-            "mla_generate",
-        ),
-        ("_build_step_args(", "_step_args(", "_build_step_args"),
-        ("= _mla_generation(L, i, x,", "= _mla_sparse(L, i, x,", "_mla_generation"),
-        ("_idx_insert(i,", "_idx_write(i,", "_idx_insert"),
-        ("rubin_dflash2_helix_combine(", "helix_combine(", "rubin_dflash2_helix_combine"),
-        ("_mla_helix_mask(", "_mask(", "_mla_helix_mask"),
-        ("_helix_tp_mapping(self.cp_mapping)", "self.cp_mapping", "_helix_tp_mapping"),
-        ("_weights.dims(self)", "_weights.sizes(self)", "dims"),
-        ("+ _ROPE_HEADROOM", "+ 0", "_ROPE_HEADROOM"),
-        ("_layer_views(self)", "_views(self)", "_layer_views"),
-        ("_build_runtime(self)", "_runtime(self)", "_build_runtime"),
-        ("rubin_latent_ar_workspace(", "rubin_latent_ws(", "rubin_latent_ar_workspace"),
-    ],
-)
-def test_check_composition_fails_on_renamed_production_call(monkeypatch, old, new, match):
-    source = _PRODUCTION_SOURCE.replace(old, new)
-    modeling = _fake_modeling(source)
-    _patch_getsource(monkeypatch, modeling, source)
-    with pytest.raises(RuntimeError, match=match):
-        prod.check_composition(modeling)
+    symbols = _module_symbols(prod._MODELING)
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root == prod._MODELING and attr in symbols
 
 
 def _handle(modeling, st, layer="L"):
@@ -338,131 +277,6 @@ def test_chain_calls_production_mla_generate():
     assert calls == []
     assert call() == "y"
     assert calls == [("L", prod.LAYER_IDX, "x", "st", "rt")]
-
-
-class _Rows(list):
-    def __getitem__(self, item):
-        if isinstance(item, slice):
-            return f"{list.__getitem__(self, 0)}[:{item.stop}]"
-        return list.__getitem__(self, item)
-
-
-def _fake_stage_modeling(log):
-    def mla_project(L, x, st, rt):
-        log.append(("project", L, x))
-        return "qr", _Rows(["latent"])
-
-    def rubin_linear(a, w, bias):
-        log.append(("linear", a, w))
-        return _Rows(["q"])
-
-    def idx_keys(L, x):
-        log.append(("idx_keys", x))
-        return _Rows(["k8"]), _Rows(["ks"]), "w0"
-
-    def idx_queries(L, qr):
-        log.append(("idx_queries", qr))
-        return "q8", "qs"
-
-    def idx_insert(i, k8, ks, n, st, rt):
-        log.append(("idx_insert", i, k8, ks, n))
-
-    def idx_weights(w, qs, scale):
-        log.append(("idx_weights", w, qs, scale))
-        return "w"
-
-    def mla_generation(L, i, x, q, latent, q8, w, bufs, st, rt):
-        log.append(("generation", i, q, latent, q8, w, len(bufs)))
-        return "out", None
-
-    def mla_output(L, x, out, n, gate):
-        log.append(("output", out, n, gate))
-        return "y"
-
-    return types.SimpleNamespace(
-        _mla_project=mla_project,
-        rubin_linear=rubin_linear,
-        _idx_keys=idx_keys,
-        _idx_queries=idx_queries,
-        _idx_insert=idx_insert,
-        rubin_idx_weights=idx_weights,
-        _IDX_WEIGHT_SCALE=0.5,
-        _mla_generation=mla_generation,
-        _mla_output=mla_output,
-        _MLA_PAD_HEADS=4,
-        _MLA_LATENT=3,
-    )
-
-
-def test_stages_call_production_sub_functions_on_staged_intermediates(monkeypatch):
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
-    log = []
-    modeling = _fake_stage_modeling(log)
-    st = types.SimpleNamespace(num_tokens=8, num_contexts=0, num_generations=8, cuda_graph=False)
-    x = torch.zeros(8, 2)
-    inputs = InputPack(tensors={"hidden_states": x}, metadata={}, seed=0)
-    layer = types.SimpleNamespace(q_b="L.q_b")
-    staged = prod.stages(_handle(modeling, st, layer), inputs)
-    assert tuple(stage.name for stage in staged) == prod.RECIPE.stages
-    projection_calls = [
-        ("project", layer, x),
-        ("linear", "qr", "L.q_b"),
-        ("idx_keys", x),
-        ("idx_queries", "qr"),
-        ("idx_insert", prod.LAYER_IDX, "k8[:8]", "ks[:8]", 8),
-        ("idx_weights", "w0", "qs", 0.5),
-    ]
-    generation = ("generation", prod.LAYER_IDX, "q[:8]", "latent[:8]", "q8", "w", 6)
-    # Staging ran the projection and the attention once.
-    assert [entry[0] for entry in log] == [c[0] for c in projection_calls] + ["generation"]
-    log.clear()
-    projection, attention, output = (stage.call for stage in staged)
-    projection()
-    attention()
-    assert output() == "y"
-    assert log[: len(projection_calls)] == projection_calls
-    assert log[-2] == generation
-    assert log[-1] == ("output", "out", 8, None)
-
-
-def test_graph_step_stages_join_the_fork_stream_inside_each_stage(monkeypatch):
-    torch = pytest.importorskip("torch")
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
-    events = []
-
-    class _Event:
-        def __init__(self, name="stage"):
-            self.name = name
-
-        def record(self):
-            events.append(("record", self.name))
-
-        def wait(self):
-            events.append(("wait", self.name))
-
-    monkeypatch.setattr(torch.cuda, "Event", _Event)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: "main")
-    log = []
-    modeling = _fake_stage_modeling(log)
-    staged_gate = ("g", _Event("staging"))
-    modeling._mla_generation = lambda *a: (log.append("generation"), ("out", staged_gate))[1]
-    fork = types.SimpleNamespace(wait_stream=lambda s: events.append(("fork_waits", s)))
-    st = types.SimpleNamespace(num_tokens=8, num_contexts=0, num_generations=8, cuda_graph=True)
-    inputs = InputPack(tensors={"hidden_states": torch.zeros(8, 2)}, metadata={}, seed=0)
-    handle = _handle(modeling, st, types.SimpleNamespace(q_b="L.q_b"))
-    handle.state["rt"] = types.SimpleNamespace(fork_stream=fork)
-    _, attention, output = (stage.call for stage in prod.stages(handle, inputs))
-    events.clear()
-    attention()
-    # The fork stream joins the stage's stream before, and g's event joins it after.
-    assert events == [("fork_waits", "main"), ("wait", "staging")]
-    events.clear()
-    assert output() == "y"
-    # The output stage waits on an event recorded in its own launch, not the staging step's.
-    gate = log[-1][3]
-    assert events == [("record", "stage")]
-    assert gate[0] == "g" and gate[1].name == "stage"
 
 
 class _FakeMeshTopology:

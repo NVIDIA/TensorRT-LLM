@@ -15,10 +15,8 @@ from typing import Any, Literal
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
 from ...specs import CaseSpec, RunContext, RunSpec
-from ..production import ProductionCompositionMismatch, check_composition
 from ..production import minimax_m3_attention as production
-from ..production.kimi_k31_attention import CompositionMismatch
-from ..subgraph import SubgraphRecipe, register
+from ..subgraph import CompositionMismatch, SubgraphRecipe, register
 from . import _paired_moe
 from ._paired_attention import production_run
 
@@ -129,6 +127,18 @@ def _check_selection_flow(source: str) -> None:
             raise ValueError(f"unexpected use of {name} can bypass the controlled selection")
 
 
+def _ordered_calls(source: str, names: tuple[str, ...]) -> tuple[str, ...]:
+    wanted = set(names)
+    calls = []
+    for node in ast.walk(ast.parse(dedent(source))):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+            if name in wanted:
+                calls.append((node.lineno, node.col_offset, name))
+    return tuple(name for _line, _col, name in sorted(calls))
+
+
 def _check_boundary(target: Any) -> None:
     try:
         decode_core = target._decode_sparse_core
@@ -141,7 +151,9 @@ def _check_boundary(target: Any) -> None:
             ),
         ):
             source = inspect.getsource(method)
-            check_composition(RECIPE.name, method.__name__, source, names)
+            found = _ordered_calls(source, names)
+            if found != names:
+                raise ValueError(f"{method.__name__} calls {found}, expected {names}")
         _check_selection_flow(source)
         # The bare selector call must load our replacement global, not a local or closure.
         selector = "long_select_blocks"
@@ -159,7 +171,6 @@ def _check_boundary(target: Any) -> None:
         TypeError,
         ValueError,
         SyntaxError,
-        ProductionCompositionMismatch,
     ) as exc:
         raise CompositionMismatch(f"{RECIPE.name}: selected-path boundary changed: {exc}") from exc
 
@@ -250,4 +261,4 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPac
 
 
 chain = production.chain
-stages = production.stages
+STAGE_PROBES = production.STAGE_PROBES

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 QUANT = production.QUANT
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name="minimax_m3_1_flash_moe_faked",
@@ -168,4 +169,3 @@ def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPac
 
 
 chain = production.chain
-stages = production.stages

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import csv
 import dataclasses
@@ -34,6 +35,7 @@ from moduleperf.runner.report import registered_stages
 pytestmark = pytest.mark.cpu_only
 
 _CSV = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _row(**overrides: str) -> dict[str, str]:
@@ -200,25 +202,44 @@ def test_chain_passes_the_boundary_mxfp8_copy_to_forward():
     assert calls[-1] == ("forward", "picks4", "x-mx")
 
 
-def test_stages_call_the_production_submethods_on_staged_intermediates():
-    torch = pytest.importorskip("torch")
-    calls = []
-    handle, inputs = _fake_handle(torch, calls, multi_stream=False, x_mxfp8="x-mx")
-    stages = recipe.stages(handle, inputs)
-    assert tuple(s.name for s in stages) == recipe.RECIPE.stages
-    assert "_index_topk" not in vars(handle.module)
-    staged_topk = calls[-1][1]
+def _source_symbols(module_path: str, class_name: str | None = None) -> set[str]:
+    source_path = _REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    if class_name is not None:
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name)
+        return {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
-    calls.clear()
-    picks = stages[0].call()
-    assert calls[-1] == ("index_topk", "packed-q", {"owners": "owner-plan"}, "swa-plan", "side-w")
-    assert picks == "picks2"
 
-    calls.clear()
-    assert stages[1].call() == ("out", staged_topk)
-    assert [c[0] for c in calls] == ["multi_stream", "uniform_rows", "step_ctx", "forward"]
-    assert calls[-1][2] == "x-mx"
-    assert "_index_topk" not in vars(handle.module)
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(recipe, "stages")
+    probes = recipe.STAGE_PROBES
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
+
+    cls_methods = _source_symbols(f"{recipe.PRODUCTION}.attention", "_Attention")
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        if root == "handle.module":
+            assert attr in cls_methods, f"{probe.target} missing from _Attention"
+        else:
+            assert attr in _source_symbols(root), f"{probe.target} missing from production source"
 
 
 class _Metadata:

@@ -10,13 +10,14 @@ from typing import Any, Callable
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.recipes.faked import _paired_moe as paired
 from moduleperf.recipes.production import minimax_m3_1_flash_dep16_gen_moe as production
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import SubgraphRecipe, register
 from moduleperf.specs import RunContext
 
 RECIPE_NAME = "minimax_m3_1_flash_dep16_gen_moe_faked"
 QUANT = production.QUANT
 ALLOW_ATTENTION_DP = True
 _TARGET_NAME = "minimax_m3_1_flash_nvfp4__sm_107__dep"
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name=RECIPE_NAME,
@@ -78,7 +79,3 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return production.chain(
         handle, inputs, launch=partial(launch, layer, allow_fused=True, gate_ready=None)
     )
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> tuple[ChainStage, ...]:
-    return (ChainStage("generation", chain(handle, inputs)),)

@@ -42,7 +42,7 @@ import importlib
 import os
 from typing import Any, Mapping
 
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "inkling_2_small_nvfp4__sm_103__tep4"
 _TARGET = f"tensorrt_llm._torch.modeling_v2.models.inkling2.{MODEL}"
@@ -392,7 +392,6 @@ def build(run: Any, ctx: Any) -> Any:
         "modeling": modeling,
         "attention_inputs": attn_inputs,
     }
-    parity = stage_parity(state)
     torch.cuda.synchronize(device)
     return ModuleHandle(
         module=core,
@@ -410,7 +409,6 @@ def build(run: Any, ctx: Any) -> Any:
             "weight_semantics": RECIPE.weight_semantics,
             "weight_seed": seed,
             "weight_shapes": weight_shapes,
-            "stage_parity_max_abs_diff": parity,
         },
     )
 
@@ -445,153 +443,25 @@ def chain(handle: Any, inputs: Any) -> Any:
     return call
 
 
-def stage_fns(state: Mapping[str, Any], attn_inputs: list) -> tuple:
-    """``_attention`` cut at its production sub-steps; each takes the previous one's output.
-
-    The calls, their arguments and order are those of ``Inkling2SmallCore._attention``, the
-    ops read from the production modeling module and the core's own ``_conv`` / ``_all_reduce``.
-    ``stage_parity`` checks the composition against ``_attention`` at build time.
-    """
-    import torch
-
-    mod, core, layer = state["modeling"], state["core"], state["layer"]
-    step, md = state["step"], state["metadata"]
-    d, s, w = core.dims, core.shares, core._layers[layer]
-    manager = md.kv_cache_manager
-    conv_state = manager.conv_state(layer)
-    t = step.num_tokens
-    is_global = d.is_global(layer)
-
-    def projection(_: Any = None) -> tuple:
-        if is_global:
-            yq = mod.cublas_mm(attn_inputs[0], w.w_q.t())
-            q, r, gate, sink = yq.split([s.q_width, s.r_width, s.q_width, s.heads], dim=1)
-            yk = mod.cublas_mm(attn_inputs[1], w.w_k.t())
-            yv = mod.cublas_mm(attn_inputs[2], w.w_v.t())
-            k_lin, k_taps = yk.split([s.kv_width, s.kv_heads * 4], dim=1)
-            v_lin, v_taps = yv.split([s.kv_width, s.kv_heads * 4], dim=1)
-            return q, r, gate, sink, k_lin, k_taps, v_lin, v_taps
-        y = mod.cublas_mm(attn_inputs[0], w.w_in.t())
-        q, r, gate, sink, k_lin, v_lin = y.split(
-            [s.q_width, s.r_width, s.q_width, s.heads, s.kv_width, s.kv_width], dim=1
+def stage_probes(handle: Any, inputs: Any) -> tuple[StageProbe, ...]:
+    """Return the active layer kind's production stage probes."""
+    del inputs
+    if handle.state["plan"]["global_layer"]:
+        return (
+            StageProbe("projection", f"{_MODELING}:cublas_mm", (0, 1, 2)),
+            StageProbe("kv_conv", f"{_MODELING}:inkling2_dynamic_short_conv"),
+            StageProbe("prologue", f"{_MODELING}:inkling2_attention_prologue"),
+            StageProbe("attention", f"{_MODELING}:inkling2_paged_attention"),
+            StageProbe("o_proj", f"{_MODELING}:cublas_mm", (3,)),
+            StageProbe("all_reduce", "handle.state.core:_all_reduce"),
+            StageProbe("attn_conv", "handle.state.core:_conv", (0,)),
         )
-        return q, r, gate, sink, k_lin, None, v_lin, None
-
-    def kv_conv(p: tuple) -> tuple:
-        q, r, gate, sink, k_lin, k_taps, v_lin, v_taps = p
-        if is_global:
-            conv_args = (
-                step.conv_slots,
-                step.query_start,
-                step.has_state,
-                step.token_request,
-                d.head_dim,
-            )
-            k = mod.inkling2_dynamic_short_conv(
-                k_lin.contiguous(), w.k_conv, k_taps.contiguous(), conv_state["k"], *conv_args
-            )
-            v = mod.inkling2_dynamic_short_conv(
-                v_lin.contiguous(), w.v_conv, v_taps.contiguous(), conv_state["v"], *conv_args
-            )
-        else:
-            k = core._conv(k_lin.contiguous(), w.k_conv, conv_state["k"], step)
-            v = core._conv(v_lin.contiguous(), w.v_conv, conv_state["v"], step)
-        return q, r, gate, sink, k, v
-
-    def prologue(c: tuple) -> tuple:
-        q, r, gate, sink, k, v = c
-        q, k, v, r = mod.inkling2_attention_prologue(
-            q.reshape(t, s.heads, d.head_dim),
-            k.view(t, s.kv_heads, d.head_dim),
-            v.view(t, s.kv_heads, d.head_dim),
-            r.reshape(t, s.heads, d.d_rel),
-            w.q_scale,
-            w.r_scale,
-            step.tau if is_global else None,
-            d.qk_clip_threshold,
-            d.rel_clip_threshold,
-            d.rms_norm_eps,
-        )
-        with mod.true_fp32_matmul():
-            rel_logits = torch.matmul(r.float(), w.rel_proj.float())
-        return q, k, v, rel_logits, gate, sink
-
-    def attention(p: tuple) -> Any:
-        q, k, v, rel_logits, gate, sink = p
-        return mod.inkling2_paged_attention(
-            q,
-            k,
-            v,
-            manager.get_buffers(layer, kv_layout="HND"),
-            step.page_tables[layer],
-            step.query_start,
-            step.kv_len,
-            step.token_request,
-            step.tile_request,
-            step.tile_start,
-            step.block_t,
-            rel_logits,
-            sink.contiguous(),
-            gate.reshape(t, s.heads, d.head_dim),
-            0 if is_global else d.sliding_window,
-            mod.SM_SCALE,
-        )
-
-    def o_proj(o: Any) -> Any:
-        return mod.cublas_mm(o.view(t, s.q_width), w.wo.t())
-
-    def all_reduce(x: Any) -> Any:
-        return core._all_reduce(x)
-
-    def attn_conv(a: Any) -> Any:
-        return core._conv(a, w.attn_conv, conv_state["attn"], step)
-
-    return projection, kv_conv, prologue, attention, o_proj, all_reduce, attn_conv
-
-
-def _compose(fns: tuple) -> Any:
-    out = None
-    for fn in fns:
-        out = fn(out)
-    return out
-
-
-def stage_parity(state: Mapping[str, Any]) -> float:
-    """Max |_attention - composed stages| from one convolution history; fails on a mismatch.
-
-    A production change to ``_attention`` that the stage cut does not follow shows here.
-    """
-    import torch
-
-    core, layer, step, md = state["core"], state["layer"], state["step"], state["metadata"]
-    attn_inputs = state["attention_inputs"]
-    windows = md.kv_cache_manager.conv_state(layer)
-    saved = {name: t.clone() for name, t in windows.items()}
-
-    def restore() -> None:
-        for name, t in windows.items():
-            t.copy_(saved[name])
-
-    with torch.inference_mode():
-        whole = core._attention(layer, attn_inputs, step, md)
-        restore()
-        composed = _compose(stage_fns(state, attn_inputs))
-        restore()
-    diff = float((whole.float() - composed.float()).abs().max())
-    if not torch.allclose(whole.float(), composed.float(), rtol=1e-2, atol=1e-2):
-        raise RuntimeError(
-            f"{RECIPE.name}: stage composition differs from Inkling2SmallCore._attention "
-            f"(max abs diff {diff}); the stage cut no longer follows production"
-        )
-    return diff
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """Each production sub-step on the previous one's output, computed once here."""
-    fns = stage_fns(handle.state, _attention_inputs(inputs))
-    staged = []
-    out = None
-    for name, fn in zip(RECIPE.stages, fns):
-        staged.append(ChainStage(name, (lambda f, x: lambda: f(x))(fn, out)))
-        out = fn(out)
-    return tuple(staged)
+    return (
+        StageProbe("projection", f"{_MODELING}:cublas_mm", (0,)),
+        StageProbe("kv_conv", "handle.state.core:_conv", (0, 1)),
+        StageProbe("prologue", f"{_MODELING}:inkling2_attention_prologue"),
+        StageProbe("attention", f"{_MODELING}:inkling2_paged_attention"),
+        StageProbe("o_proj", f"{_MODELING}:cublas_mm", (1,)),
+        StageProbe("all_reduce", "handle.state.core:_all_reduce"),
+        StageProbe("attn_conv", "handle.state.core:_conv", (2,)),
+    )

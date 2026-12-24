@@ -37,6 +37,24 @@ from moduleperf.specs import CaseSpec, RunContext, RunSpec, TimingConfig, make_r
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.fixture(autouse=True)
+def _register_unit_recipe(monkeypatch):
+    """Register the synthetic ``unit_recipe`` used by FakeAdapter worker tests."""
+    from moduleperf.recipes import subgraph
+
+    monkeypatch.setitem(
+        subgraph._RECIPES,
+        "unit_recipe",
+        subgraph.SubgraphRecipe(
+            name="unit_recipe",
+            module="moe",
+            model_core="unit",
+            import_path="unit.recipe",
+            weight_layout_source="unit",
+        ),
+    )
+
+
 def _case(isolation="inproc"):
     return CaseSpec(
         case_id="moe__worker_unit__moe__time",
@@ -142,6 +160,8 @@ def test_successful_run_candidate_builds_complete_raw_row(monkeypatch, tmp_path)
     assert row["parallel_mapping"]["world_size"] == 1
     assert row["instrumentation"]["input_seed"] == 1234
     assert row["instrumentation"]["autotune_status"] == "success"
+    assert row["timing"]["stage_timing_mode"] is None
+    assert row["timing"]["stage_timing_status"] == "not_supported"
     # The untimed pre-pass runs once even though CUDA timing itself is mocked.
     assert adapter.call_count == 1
     assert adapter.reset_calls == 1

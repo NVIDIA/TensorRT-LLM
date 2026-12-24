@@ -54,8 +54,8 @@ engine's ``update_helix_param`` (global position, inactive-rank flag) and ``prep
 cached history is synthetic (random FP8 latent rows and index keys).  Each rank holds its
 round-robin share of the pages (page ``g`` on CP rank ``g % 8``).
 
-Stages split ``mla_generate`` at its production sub-functions on prestaged intermediates:
-``projection`` (``_mla_project``, q_b, ``_idx_keys``, ``_idx_queries``, ``_idx_insert``,
+Stage timing instruments ``mla_generate`` via ``STAGE_PROBES``: ``projection``
+(``_mla_project``, q_b, ``_idx_keys``, ``_idx_queries``, ``_idx_insert``,
 ``rubin_idx_weights``), ``attention`` (``_mla_generation``: query absorption + RoPE, Top-K,
 sparse MLA, W_UV, Helix combine) and ``output`` (``_mla_output``).
 
@@ -77,8 +77,7 @@ CUDA graphs: a ``cuda_graph=true`` row prepares the engine's CUDA-graph metadata
 (``create_cuda_graph_metadata`` on private ``Buffers``, as the graph runner's warm-up and capture
 do), so ``st.cuda_graph`` is set and ``chain()`` runs ``mla_generate``'s graph-step stream plan
 (the indexer on ``rt.idx_stream``, q_b on ``rt.fork_stream``) under the harness's graph capture.
-``stages()`` call the sub-functions in the eager order on the current stream, so the stage sum
-does not show the overlap.  A ``cuda_graph=false`` row measures the eager branch.
+A ``cuda_graph=false`` row measures the eager branch.
 """
 
 from __future__ import annotations
@@ -87,13 +86,13 @@ import importlib
 import inspect
 from typing import Any, Mapping
 
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import CompositionMismatch, StageProbe, SubgraphRecipe, case_value, register
 from . import kimi_k31_attention as tp1_recipe
-from .kimi_k31_attention import CompositionMismatch
 
 MODEL = "kimi_k31_pro_nvfp4__sm_107__helix8"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
 _TARGET = f"{_PACKAGE}.{MODEL}"
+_MODELING = f"{_TARGET}.modeling"
 _TARGET_PATH = f"{_PACKAGE.replace('.', '/')}/{MODEL}"
 
 #: The layout the target is written for (modeling.py ``_WORLD_SIZE`` / ``_HELIX_CP``).
@@ -144,30 +143,15 @@ _MIX_ROWS = (
     "mlp_res_norm",
 )
 
-#: Production calls ``chain`` / ``stages`` rely on; build() fails loudly when one is renamed or
-#: dropped.
-_COMPOSITION = (
-    ("DecodeTarget.forward", "rt.dsa_pools.bind("),
-    ("DecodeTarget.forward", "_key_shard_ws("),
-    ("DecodeTarget.forward", "_build_step_args("),
-    ("DecodeTarget.forward", "mla_generate(L.mla, i, x, st, rt)"),
-    ("mla_generate", "_mla_project(L, x, st, rt)"),
-    ("mla_generate", "rubin_linear(qr, L.q_b, False)"),
-    ("mla_generate", "_idx_keys(L, x)"),
-    ("mla_generate", "_idx_queries(L, qr)"),
-    ("mla_generate", "_idx_insert(i, k8[:n], ks[:n], n, st, rt)"),
-    ("mla_generate", "rubin_idx_weights(w, qs, _IDX_WEIGHT_SCALE)"),
-    ("mla_generate", "_mla_generation(L, i, x, q[:n], latent[:n], q8, w, bufs, st, rt)"),
-    ("mla_generate", "_mla_output(L, x, out, n, gate)"),
-    ("_mla_generation", "rubin_dflash2_helix_combine("),
-    ("_mla_generation", "_mla_helix_mask("),
-    # The holder build() replaces: the core's fields and its post-load runtime.
-    ("KimiK31ProNvfp4Sm107Helix8Core.__init__", "_helix_tp_mapping(self.cp_mapping)"),
-    ("KimiK31ProNvfp4Sm107Helix8Core.__init__", "_weights.dims(self)"),
-    ("KimiK31ProNvfp4Sm107Helix8Core.__init__", "_ROPE_HEADROOM"),
-    ("KimiK31ProNvfp4Sm107Helix8Core.post_load_weights", "_layer_views(self)"),
-    ("KimiK31ProNvfp4Sm107Helix8Core.post_load_weights", "_build_runtime(self)"),
-    ("_build_runtime", "rubin_latent_ar_workspace("),
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("projection", f"{_MODELING}:_mla_project"),
+    StageProbe("projection", f"{_MODELING}:rubin_linear", (0,)),
+    StageProbe("projection", f"{_MODELING}:_idx_keys"),
+    StageProbe("projection", f"{_MODELING}:_idx_queries"),
+    StageProbe("projection", f"{_MODELING}:_idx_insert"),
+    StageProbe("projection", f"{_MODELING}:rubin_idx_weights"),
+    StageProbe("attention", f"{_MODELING}:_mla_generation"),
+    StageProbe("output", f"{_MODELING}:_mla_output"),
 )
 
 
@@ -239,17 +223,6 @@ def step_plan(case: Any, rank: int = 0) -> dict[str, Any]:
         # The engine's past_seen on this rank: its local history before the new token.
         "local_cached_tokens": helix_local_len(cached, tpb, HELIX_CP, rank),
     }
-
-
-def check_composition(modeling: Any) -> None:
-    """Raise when the production decode no longer makes the calls ``chain`` / ``stages`` rely on."""
-    for qualname, call in _COMPOSITION:
-        obj = modeling
-        for part in qualname.split("."):
-            obj = getattr(obj, part)
-        source = inspect.getsource(obj)
-        if call not in source:
-            raise RuntimeError(f"{RECIPE.name}: production {qualname} no longer calls {call}")
 
 
 def text_config(modeling: Any, max_position_embeddings: int) -> dict[str, Any]:
@@ -568,10 +541,9 @@ def build(run: Any, ctx: Any) -> Any:
 
     if ctx.world_size != WORLD_SIZE:
         raise ValueError(f"{RECIPE.name} needs {WORLD_SIZE} real ranks, got {ctx.world_size}")
-    modeling = importlib.import_module(f"{_TARGET}.modeling")
+    modeling = importlib.import_module(_MODELING)
     weights = importlib.import_module(f"{_TARGET}.weights")
     config_module = importlib.import_module(f"{_PACKAGE}.config")
-    check_composition(modeling)
     layout = (modeling._WORLD_SIZE, modeling._HELIX_CP, modeling._MLA_QUERY_HEADS)
     if layout != (WORLD_SIZE, HELIX_CP, MODEL_HEADS) or ROLE not in modeling._ROLES:
         raise RuntimeError(f"{RECIPE.name}: the target's layout changed: {layout}")
@@ -809,15 +781,9 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         torch.bfloat16
     )
     torch.cuda.synchronize(device)
-    check = _self_check(handle, hidden)
-    if isinstance(handle.introspection, dict):
-        handle.introspection["self_check"] = check
-        actual = handle.introspection.get("actual_config")
-        if isinstance(actual, dict):
-            actual.update({f"self_check_{k}": v for k, v in check.items() if k != "shape"})
     return InputPack(
         tensors={"hidden_states": hidden},
-        metadata={"rows": plan["batch"], "input_seed": seed, "self_check": check},
+        metadata={"rows": plan["batch"], "input_seed": seed},
         seed=seed,
     )
 
@@ -831,128 +797,16 @@ def chain(handle: Any, inputs: Any) -> Any:
     return lambda: mla_generate(layer, LAYER_IDX, x, st, rt)
 
 
-def _projection(modeling: Any, layer: Any, x: Any, st: Any, rt: Any) -> Any:
-    """``mla_generate``'s eager steps up to the logits weights: ``(q, latent, q8, w)``."""
-    n = st.num_tokens
-    qr, latent = modeling._mla_project(layer, x, st, rt)
-    q = modeling.rubin_linear(qr, layer.q_b, False)
-    k8, ks, w = modeling._idx_keys(layer, x)
-    q8, qs = modeling._idx_queries(layer, qr)
-    modeling._idx_insert(LAYER_IDX, k8[:n], ks[:n], n, st, rt)
-    w = modeling.rubin_idx_weights(w, qs, modeling._IDX_WEIGHT_SCALE)
-    return q, latent, q8, w
-
-
-def _rope_bufs(torch: Any, modeling: Any, x: Any, st: Any) -> tuple:
-    """The RoPE kernel's outputs ``mla_generate`` allocates before ``_mla_generation``."""
-    n, dev = st.num_tokens, x.device
-    seqs = st.num_contexts + st.num_generations + 1
-    return (
-        torch.empty(seqs, dtype=torch.int32, device=dev),
-        torch.empty(seqs, dtype=torch.int32, device=dev),
-        torch.empty(1, dtype=torch.uint32, device=dev),
-        torch.empty(2, dtype=torch.float32, device=dev),
-        torch.empty(1, dtype=torch.float32, device=dev),
-        torch.empty(
-            n, modeling._MLA_PAD_HEADS, modeling._MLA_LATENT, dtype=torch.uint8, device=dev
-        ),
-    )
-
-
-def _attention(torch: Any, modeling: Any, layer: Any, x: Any, staged: tuple, st: Any, rt: Any):
-    """``_mla_generation`` after ``mla_generate``'s fork: graph steps join the fork stream first."""
-    if st.cuda_graph:
-        rt.fork_stream.wait_stream(torch.cuda.current_stream())
-    return modeling._mla_generation(layer, LAYER_IDX, x, *staged, st, rt)
-
-
-def _composed(handle: Any, x: Any) -> Any:
-    import torch
-
-    modeling, s = handle.module, handle.state
-    layer, rt, st = s["layer"], s["rt"], s["st"]
-    n = st.num_tokens
-    q, latent, q8, w = _projection(modeling, layer, x, st, rt)
-    bufs = _rope_bufs(torch, modeling, x, st)
-    out, gate = _attention(torch, modeling, layer, x, (q[:n], latent[:n], q8, w, bufs), st, rt)
-    return modeling._mla_output(layer, x, out, n, gate)
-
-
-def _self_check(handle: Any, x: Any) -> dict[str, Any]:
-    """``mla_generate`` against the stage composition on the same step (identical cache state)."""
-    import torch
-
-    modeling, s = handle.module, handle.state
-    with torch.inference_mode():
-        ref = modeling.mla_generate(s["layer"], LAYER_IDX, x, s["st"], s["rt"]).float()
-        got = _composed(handle, x).float()
-    torch.cuda.synchronize(s["device"])
-    diff = (ref - got).abs()
-    return {
-        "compared": "mla_generate vs projection+attention+output stages",
-        "shape": list(ref.shape),
-        "finite": bool(torch.isfinite(ref).all().item()),
-        "allclose": bool(torch.allclose(ref, got, rtol=1e-2, atol=1e-2)),
-        "max_abs_diff": float(diff.max().item()),
-        "ref_abs_mean": float(ref.abs().mean().item()),
-    }
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """``mla_generate``'s production sub-functions on intermediates staged once here."""
-    import torch
-
-    modeling, s = handle.module, handle.state
-    x = inputs.tensors["hidden_states"]
-    layer, rt, st = s["layer"], s["rt"], s["st"]
-    n = st.num_tokens
-
-    def projection() -> Any:
-        return _projection(modeling, layer, x, st, rt)
-
-    with torch.inference_mode():
-        q, latent, q8, w = projection()
-        bufs = _rope_bufs(torch, modeling, x, st)
-    staged = (q[:n], latent[:n], q8, w, bufs)
-
-    def attention() -> Any:
-        # A graph step leaves g on the fork stream: join it so a stage capture ends joined.
-        out, gate = _attention(torch, modeling, layer, x, staged, st, rt)
-        if gate is not None:
-            gate[1].wait()
-        return out, gate
-
-    with torch.inference_mode():
-        out, gate = attention()
-    torch.cuda.synchronize(s["device"])
-    # The staged g's event belongs to the staging step; the output stage records its own one, so
-    # the gate's wait stays inside the stage's own launch (or capture).
-    g_ready = None if gate is None else torch.cuda.Event()
-
-    def output() -> Any:
-        if g_ready is None:
-            return modeling._mla_output(layer, x, out, n, None)
-        g_ready.record()
-        return modeling._mla_output(layer, x, out, n, (gate[0], g_ready))
-
-    return (
-        ChainStage("projection", projection),
-        ChainStage("attention", attention),
-        ChainStage("output", output),
-    )
-
-
 __all__ = [
     "GEOMETRY",
     "MODEL",
     "RECIPE",
+    "STAGE_PROBES",
     "build",
     "chain",
-    "check_composition",
     "checkpoint_shape",
     "helix_local_len",
     "make_inputs",
-    "stages",
     "step_plan",
     "text_config",
     "validate",

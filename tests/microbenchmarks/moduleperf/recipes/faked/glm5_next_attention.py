@@ -20,9 +20,8 @@ from typing import Any, Callable, Literal
 from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
 from ...specs import CaseSpec, RunContext, RunSpec
-from ..production import ProductionCompositionMismatch
 from ..production import glm5_next_attention as production
-from ..subgraph import ChainStage, SubgraphRecipe, register
+from ..subgraph import SubgraphRecipe, register
 from . import _paired_moe
 from ._paired_attention import production_run
 
@@ -59,7 +58,6 @@ def check_injection_boundary(mla: ModuleType) -> None:
     """Require the production score -> selector/remap -> sparse MLA flow on the measured wheel."""
     try:
         source = inspect.getsource(mla.MlaLayer.generation_partial)
-        production.check_composition(source)
         method = ast.parse(textwrap.dedent(source)).body[0]
         if not isinstance(method, ast.FunctionDef):
             raise TypeError("expected a Python MlaLayer.generation_partial")
@@ -106,7 +104,6 @@ def check_injection_boundary(mla: ModuleType) -> None:
     except (
         AttributeError,
         OSError,
-        ProductionCompositionMismatch,
         SyntaxError,
         TypeError,
         ValueError,
@@ -232,5 +229,4 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return production.chain(_forced_handle(handle, inputs), inputs)
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> tuple[ChainStage, ...]:
-    return production.stages(_forced_handle(handle, inputs), inputs)
+STAGE_PROBES = production.STAGE_PROBES

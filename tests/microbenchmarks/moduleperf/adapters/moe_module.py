@@ -3,7 +3,8 @@
 """V2 MoE module adapter: a dispatcher over the production-module recipe registry.
 
 Each production recipe module (``moduleperf.recipes.production.*_moe``) exports
-``RECIPE`` and ``specialize``/``validate``/``build``/``make_inputs``/``chain``/``stages``.
+``RECIPE`` and ``specialize``/``validate``/``build``/``make_inputs``/``chain``
+(and optionally ``STAGE_PROBES`` or ``stage_probes``).
 Recipe modules import CUDA/tensorrt_llm only inside function bodies, so row
 validation runs on a CPU-only control node.  The row, seed, parallel-layout and
 candidate helpers below are shared with the production MoE recipes.
@@ -23,7 +24,7 @@ from moduleperf.adapters.base import (
     version_incompatible_errors_as_skip,
 )
 from moduleperf.inputs.synthetic import input_seed, stable_seed
-from moduleperf.recipes.subgraph import ChainStage, load_impl
+from moduleperf.recipes.subgraph import StageProbe, load_impl
 from moduleperf.specs import (
     MOE_CSV_COLUMNS,
     PRIORITY_GROUPS,
@@ -410,6 +411,9 @@ class MoeV2ModuleAdapter:
     impl = IMPL
 
     def validate_row(self, row: Mapping[str, str]) -> CaseSpec:
+        row_impl = _text(row, "impl")
+        if row_impl and row_impl != self.impl:
+            raise ValueError(f"impl must be {self.impl!r} for this adapter; got {row_impl!r}")
         impl = _impl((row.get("recipe") or "").strip(), self.impl)
         common = _common_row(
             row,
@@ -463,9 +467,13 @@ class MoeV2ModuleAdapter:
     def run(self, handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
         return _impl(handle.introspection["op_name"], self.impl).chain(handle, inputs)
 
-    def stage_callables(self, handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-        """Per-stage callables in ``RECIPE.stages`` order for slice timing."""
-        return _impl(handle.introspection["op_name"], self.impl).stages(handle, inputs)
+    def stage_probes(self, handle: ModuleHandle, inputs: InputPack) -> Sequence[StageProbe]:
+        """Declarative in-chain probes for per-stage breakdown timing."""
+        impl = _impl(handle.introspection["op_name"], self.impl)
+        probe_fn = getattr(impl, "stage_probes", None)
+        if callable(probe_fn):
+            return tuple(probe_fn(handle, inputs))
+        return tuple(getattr(impl, "STAGE_PROBES", ()))
 
     def reset(self, handle: ModuleHandle) -> None:
         _reset_module_handle(handle)

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import sys
 import types
@@ -33,6 +34,7 @@ from moduleperf.specs import RunContext, TimingConfig, make_run_spec
 pytestmark = pytest.mark.cpu_only
 
 CSV_PATH = Path(__file__).resolve().parents[1] / "cases" / "smoke_attention_module.csv"
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _row(**overrides: str) -> dict[str, str]:
@@ -52,8 +54,9 @@ def test_recipe_is_registered_as_production_module():
     assert recipe.weight_semantics == "production_loader_synthetic"
     assert recipe.stages == ("projection", "attention", "output")
     assert recipe.import_path == prod.__name__
-    for fn in ("validate", "build", "make_inputs", "chain", "stages"):
+    for fn in ("validate", "build", "make_inputs", "chain"):
         assert callable(getattr(prod, fn))
+    assert not hasattr(prod, "stages")
 
 
 def test_case_row_matches_schema_and_identity():
@@ -106,71 +109,55 @@ def test_text_config_states_production_geometry():
     assert cfg["dsa_config"]["index_num_heads"] == prod.GEOMETRY["index_n_heads"]
 
 
-def _fake_production(forward_source: str, custom_op_source: str):
-    namespace: dict = {}
-    exec(  # noqa: S102 - builds classes whose source inspect can read back
-        compile(forward_source, "<fake_target>", "exec"), namespace
-    )
-    target = types.SimpleNamespace(**namespace)
-    ops_ns: dict = {}
-    exec(compile(custom_op_source, "<fake_graph_ops>", "exec"), ops_ns)  # noqa: S102
-    return target, types.SimpleNamespace(**ops_ns)
+def _module_symbols(module_path: str) -> set[str]:
+    source_path = REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return names
 
 
-_FORWARD = """
-class K31MLARuntime:
-    def forward(self, hidden_states, attn_metadata):
-        return self.mixer(None, hidden_states, attn_metadata)
-
-class K31MLA:
-    def forward(self, position_ids, hidden_states, attn_metadata):
-        attn_output = [create_mla_outputs(hidden_states, self.layer_idx_str)]
-        self._forward_custom_op(hidden_states, position_ids, attn_output)
-        out = self._apply_output_gate(hidden_states, None)
-        return self._project_output([out], position_ids, attn_metadata)
-"""
-_CUSTOM_OP = """
-def forward_sparse_attn_custom_op(self, hidden_states, position_ids, attn_output):
-    proj = torch.ops.trtllm.k31_mla_dsa_proj(hidden_states, position_ids, self.layer_idx_str)
-    maybe_bcg_mla_dsa_attn_inplace(*proj)
-"""
+def _class_methods(module_path: str) -> set[str]:
+    source_path = REPO_ROOT / Path(*module_path.split(".")).with_suffix(".py")
+    if not source_path.is_file():
+        pytest.skip(f"production source missing: {source_path}")
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    methods: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods.add(item.name)
+    return methods
 
 
-def test_check_composition_accepts_production_shape(monkeypatch):
-    import inspect
+def test_stage_probes_match_recipe_stages_and_production_symbols():
+    assert not hasattr(prod, "stages")
+    probes = prod.STAGE_PROBES
+    assert probes
+    assert all(isinstance(probe, subgraph.StageProbe) for probe in probes)
+    assert tuple(dict.fromkeys(probe.stage for probe in probes)) == prod.RECIPE.stages
+    assert "other" not in prod.RECIPE.stages
 
-    target, graph_ops = _fake_production(_FORWARD, _CUSTOM_OP)
-    sources = {
-        target.K31MLARuntime.forward: _FORWARD.split("class K31MLA:")[0],
-        target.K31MLA.forward: _FORWARD.split("class K31MLA:")[1],
-        graph_ops.forward_sparse_attn_custom_op: _CUSTOM_OP,
-    }
-    monkeypatch.setattr(inspect, "getsource", lambda fn: sources[fn])
-    prod.check_composition(target, graph_ops)
-
-
-@pytest.mark.parametrize(
-    ("old", "new", "match"),
-    [
-        ("self._apply_output_gate(", "self._gate(", "_apply_output_gate"),
-        ("self._forward_custom_op(", "self.forward_impl(", "_forward_custom_op"),
-        ("create_mla_outputs(", "self._create_outputs(", "create_mla_outputs"),
-        ("k31_mla_dsa_proj(", "k31_mla_proj(", "k31_mla_dsa_proj"),
-    ],
-)
-def test_check_composition_fails_on_renamed_production_call(monkeypatch, old, new, match):
-    import inspect
-
-    forward, custom_op = _FORWARD.replace(old, new), _CUSTOM_OP.replace(old, new)
-    target, graph_ops = _fake_production(forward, custom_op)
-    sources = {
-        target.K31MLARuntime.forward: forward.split("class K31MLA:")[0],
-        target.K31MLA.forward: forward.split("class K31MLA:")[1],
-        graph_ops.forward_sparse_attn_custom_op: custom_op,
-    }
-    monkeypatch.setattr(inspect, "getsource", lambda fn: sources[fn])
-    with pytest.raises(RuntimeError, match=match):
-        prod.check_composition(target, graph_ops)
+    modeling_methods = _class_methods(f"{prod._TARGET}.modeling")
+    for probe in probes:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        if root == "handle.state.mixer":
+            assert attr in modeling_methods, f"{probe.target} missing from modeling classes"
+        else:
+            assert attr in _module_symbols(root), f"{probe.target} missing from production source"
 
 
 @pytest.mark.parametrize("missing_symbol", [True, False])
@@ -179,7 +166,7 @@ def test_worker_preserves_production_wheel_skip_and_runtime_failure(
 ):
     def build(*_):
         if missing_symbol:
-            prod.check_composition(types.SimpleNamespace(), types.SimpleNamespace())
+            getattr(types.SimpleNamespace(), "K31MLARuntime")
         raise RuntimeError("unrelated production runtime error")
 
     monkeypatch.setattr(prod, "build", build)
@@ -267,64 +254,4 @@ def test_chain_calls_production_runtime_under_extra_attrs(fake_extra_attrs):
     assert calls == []
     assert call() == "out"
     assert calls == [("hidden", "metadata", [attrs])]
-    assert fake_extra_attrs == []
-
-
-def test_stages_call_production_custom_ops_on_staged_intermediates(monkeypatch, fake_extra_attrs):
-    torch = pytest.importorskip("torch")
-    attrs = {"attention_metadata": "ref"}
-    log = []
-
-    def dsa_proj(hidden, position_ids, layer):
-        log.append(("proj", hidden, position_ids, layer, bool(fake_extra_attrs)))
-        return ["q", "ckv", "kpe", "latent", "q_fp8", "k_fp8", "k_scale", "weights"]
-
-    def create_outputs(hidden, layer):
-        log.append(("create", hidden, layer))
-        return "core"
-
-    def attn_inplace(q, ckv, kpe, latent, intermediates, position_ids, layer, output):
-        log.append(
-            ("attn", (q, ckv, kpe, latent), tuple(intermediates), position_ids, layer, output)
-        )
-
-    trtllm = types.SimpleNamespace(
-        k31_mla_dsa_proj=dsa_proj,
-        k31_create_mla_outputs=create_outputs,
-        k31_mla_dsa_attn_inplace=attn_inplace,
-    )
-    monkeypatch.setattr(torch, "ops", types.SimpleNamespace(trtllm=trtllm))
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
-
-    class Mixer:
-        layer_idx_str = "0"
-
-        def _apply_output_gate(self, hidden, core):
-            log.append(("gate", hidden, core))
-            return "gated"
-
-        def _project_output(self, attn_output, position_ids, metadata):
-            log.append(("o_proj", tuple(attn_output), position_ids, metadata))
-            return "y"
-
-    inputs = InputPack(tensors={"hidden_states": "hidden"}, metadata={}, seed=0)
-    staged = prod.stages(_handle(None, Mixer(), attrs), inputs)
-    assert tuple(stage.name for stage in staged) == prod.RECIPE.stages
-    attn = ("attn", ("q", "ckv", "kpe", "latent"), ("q_fp8", "k_fp8", "k_scale", "weights"))
-    assert log == [
-        ("proj", "hidden", None, "0", True),
-        ("create", "hidden", "0"),
-        (*attn, None, "0", "core"),
-    ]
-    log.clear()
-    projection, attention, output = (stage.call for stage in staged)
-    projection()
-    attention()
-    assert output() == "y"
-    assert log == [
-        ("proj", "hidden", None, "0", True),
-        (*attn, None, "0", "core"),
-        ("gate", "hidden", "core"),
-        ("o_proj", ("gated",), None, "metadata"),
-    ]
     assert fake_extra_attrs == []

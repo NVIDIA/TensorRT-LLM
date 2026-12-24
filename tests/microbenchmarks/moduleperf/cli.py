@@ -110,8 +110,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--no_stage_timing",
         action="store_true",
         help=(
-            "skip per-stage timing of adapters exposing stage_callables "
-            "(stage timing adds about one chain timing per stage to each candidate)"
+            "skip in-chain per-stage probe timing of adapters exposing "
+            "stage_probes / STAGE_PROBES (adds one probed chain pass per candidate)"
         ),
     )
     parser.add_argument(

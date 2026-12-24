@@ -41,10 +41,9 @@ expert and no TP all-reduce are measured: the dep target runs every head on one 
 shared expert belongs to the MoE block (``_moe``), which is not part of ``_attention``. Nothing
 of the layer is re-chained here.
 
-Stages split the production ``_attention`` at its indexer boundary: ``indexer`` is
-``DecodeTarget._indexer`` (K-cache append + top-k selection, run standalone on the step's
-inputs) and ``attention`` is ``DecodeTarget._attention`` with ``_indexer`` no-opped so it reads
-the staged top-k selection.
+Stage timing instruments ``_attention`` via ``STAGE_PROBES``: ``indexer`` probes
+``DecodeTarget._indexer`` and ``attention`` probes the non-indexer query, SSMax, slot remap,
+absorbed BMM, latent append and FlashMLA sparse decode calls.
 
 Not built: the layer boundary before attention (all-reduce + residual + norm, and the FP8
 activation prequant it hands the query GEMM), so ``hidden`` reaches the query projection in
@@ -57,11 +56,12 @@ from __future__ import annotations
 import importlib
 from typing import Any, Mapping
 
-from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from ..subgraph import StageProbe, SubgraphRecipe, case_value, register
 
 MODEL = "mistral_large_4_nvfp4__sm_103__dep"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.mistral_large4"
 _TARGET = f"{_PACKAGE}.{MODEL}"
+_MODELING = f"{_TARGET}.modeling"
 
 RECIPE = register(
     SubgraphRecipe(
@@ -79,6 +79,18 @@ RECIPE = register(
         weight_semantics="production_loader_synthetic",
         impl="v2_module",
     )
+)
+
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("indexer", "handle.state.target:_indexer"),
+    StageProbe("attention", "handle.state.target:_linear_fp8"),
+    StageProbe("attention", f"{_MODELING}:ssmax_scaling_fused_q"),
+    StageProbe("attention", f"{_MODELING}:ssmax_scaling"),
+    StageProbe("attention", f"{_MODELING}:convert_req_index_to_global"),
+    StageProbe("attention", f"{_MODELING}:bmm_out"),
+    StageProbe("attention", "handle.state.target:_latent"),
+    StageProbe("attention", f"{_MODELING}:ds_mla_rope_append"),
+    StageProbe("attention", f"{_MODELING}:flash_mla_sparse_decode"),
 )
 
 #: One attention-DP rank of the production model (routing.py _SHAPE; dep replicates attention).
@@ -588,29 +600,3 @@ def chain(handle: Any, inputs: Any) -> Any:
         )  # fmt: skip
 
     return call
-
-
-def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
-    """The production sub-steps ``_attention`` composes on this step, each on staged inputs."""
-    s, x = handle.state, inputs.tensors
-    target, step, L = s["target"], s["step"], s["layer"]
-    indexer, attention = s["indexer"], s["attention"]
-    hidden, pos = x["hidden"], s["pos"]
-
-    def run_indexer() -> Any:
-        return indexer(step, hidden, pos, L, s["topk_buf"], s["skip_gen"])
-
-    def run_attention() -> Any:
-        # The indexer already staged the top-k selection; skip it inside _attention.
-        target._indexer = lambda *args, **kwargs: None
-        try:
-            return attention(
-                step, L, hidden, pos, s["req_idx"], s["topk_buf"], s["scratch"], s["skip_gen"]
-            )
-        finally:
-            del target._indexer
-
-    return (
-        ChainStage("indexer", run_indexer),
-        ChainStage("attention", run_attention),
-    )

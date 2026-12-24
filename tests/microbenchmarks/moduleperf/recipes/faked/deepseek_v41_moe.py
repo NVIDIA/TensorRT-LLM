@@ -16,16 +16,17 @@ import textwrap
 import weakref
 from dataclasses import replace
 from types import ModuleType
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.recipes.faked import _paired_moe
 from moduleperf.recipes.production import deepseek_v41_moe as production
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import SubgraphRecipe, register
 from moduleperf.specs import RunContext
 
 RECIPE_NAME = "deepseek_v41_moe_faked"
 QUANT = production.QUANT
+STAGE_PROBES = production.STAGE_PROBES
 RECIPE = register(
     SubgraphRecipe(
         name="deepseek_v41_moe_faked",
@@ -205,8 +206,3 @@ def _install_forced_route(handle: ModuleHandle, inputs: InputPack) -> None:
 def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     _install_forced_route(handle, inputs)
     return production.chain(handle, inputs)
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    _install_forced_route(handle, inputs)
-    return production.stages(handle, inputs)

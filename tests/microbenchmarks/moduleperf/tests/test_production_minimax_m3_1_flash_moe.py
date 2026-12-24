@@ -25,8 +25,9 @@ import pytest
 from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
 from moduleperf.adapters.registry import create_adapter_for_impl
+from moduleperf.recipes.faked import minimax_m3_1_flash_moe as faked
 from moduleperf.recipes.production import minimax_m3_1_flash_moe as recipe
-from moduleperf.recipes.subgraph import ChainStage, get_recipe
+from moduleperf.recipes.subgraph import get_recipe
 from moduleperf.runner.report import registered_stages
 from moduleperf.specs import RunContext
 
@@ -55,7 +56,8 @@ def test_recipe_is_registered_as_production_module():
     assert registered.module == "moe"
     assert registered.model_core == "minimax_m3"
     assert registered.weight_semantics == "production_loader_synthetic"
-    assert registered.stages == ("engine",)
+    assert registered.stages == ()
+    assert recipe.STAGE_PROBES == ()
     assert recipe.QUANT == "NVFP4"
 
 
@@ -67,7 +69,7 @@ def test_production_row_validates_with_real_tp4_geometry():
     assert case.config["local_num_experts"] == 128
     assert case.workload["hidden_size"] == 6144 and case.workload["top_k"] == 4
     assert case.provenance["recipe"]["weight_semantics"] == "production_loader_synthetic"
-    assert registered_stages(case) == ["engine"]
+    assert registered_stages(case) == []
 
 
 @pytest.mark.parametrize(
@@ -119,48 +121,13 @@ def test_chain_is_the_production_decode_moe_without_its_push():
     assert torch.equal(out, torch.ones_like(x))
 
 
-def test_the_stage_is_the_production_engine_launch_the_chain_takes():
-    events: list = []
-    x = torch.zeros(4, 6144, dtype=torch.bfloat16)
-    handle, inputs = _handle(events, x)
-    stages = recipe.stages(handle, inputs)
-    assert [s.name for s in stages] == list(recipe.RECIPE.stages) == ["engine"]
-    assert all(isinstance(s, ChainStage) for s in stages)
-    assert events == [("engine_lookup", 0, 4, True)], "stages() resolves the engine once"
-    events.clear()
-    stages[0].call()
-    assert events == [("m3_moe_engine", "engine", None, None)]
-
-
-def test_stages_fail_loudly_without_a_built_engine():
-    x = torch.zeros(4, 6144, dtype=torch.bfloat16)
-    handle, inputs = _handle([], x, engine=None)
-    with pytest.raises(RuntimeError, match="no 4-row MoE engine"):
-        recipe.stages(handle, inputs)
-
-
-_M31_MODELING = (
-    "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/"
-    "minimax_m3_1_flash_nvfp4__sm_107__tp4/modeling.py"
-)
-
-
-def test_production_moe_launches_the_engine_the_stage_times(production_source):
-    recipe.check_composition(production_source(_M31_MODELING, "DecodeTarget._moe"))
-
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        ("folded = m3_moe_engine(", "folded = m31_moe_engine("),
-        ("engine = core.engine(", "engine = core.moe_engine("),
-    ],
-)
-def test_check_composition_fails_when_the_engine_path_changes(production_source, old, new):
-    source = production_source(_M31_MODELING, "DecodeTarget._moe")
-    assert old in source
-    with pytest.raises(RuntimeError, match="production DecodeTarget._moe calls"):
-        recipe.check_composition(source.replace(old, new, 1))
+def test_fused_engine_declares_empty_stage_probes():
+    assert recipe.STAGE_PROBES == ()
+    assert recipe.RECIPE.stages == ()
+    assert faked.STAGE_PROBES == ()
+    assert faked.RECIPE.stages == ()
+    assert not hasattr(recipe, "stages")
+    assert not hasattr(faked, "stages")
 
 
 def _fake_cuda_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -208,7 +175,6 @@ def _fake_runtime(monkeypatch, engine):
     )
     monkeypatch.setattr(recipe, "build_holder", build_holder)
     monkeypatch.setattr(recipe, "_import", lambda name: modeling)
-    monkeypatch.setattr(recipe, "check_composition", lambda source: built.append("composition"))
     return built, holders
 
 
@@ -226,7 +192,7 @@ def test_build_agrees_the_production_engine_for_the_row_count(monkeypatch):
     run, ctx = _run(rank=1)
     handle = recipe.build(run, ctx)
     (core,) = holders
-    assert built == [(recipe.LAYER, 4), "composition"]
+    assert built == [(recipe.LAYER, 4)]
     assert core.moe_engines[recipe.LAYER] == {(4, True, True): engine}
     assert core.mapping.tp_size == 4 and core.mapping.rank == 1 and core.mapping.moe_ep_size == 1
     assert handle.module.target == ("target", core)

@@ -19,7 +19,7 @@ from ...adapters.base import InputPack, ModuleHandle
 from ...inputs.dsa_index import index_rows
 from ...specs import CaseSpec, RunContext, RunSpec
 from ..production import kimi_k31_attention as production
-from ..subgraph import ChainStage, SubgraphRecipe, register
+from ..subgraph import CompositionMismatch, SubgraphRecipe, register
 from ._paired_attention import production_run
 
 RECIPE = register(
@@ -47,14 +47,21 @@ def validate(case: CaseSpec) -> None:
         raise ValueError(f"{RECIPE.name} requires index_pattern=balanced or hotspot")
 
 
+def _source(fn: Any, name: str) -> str:
+    try:
+        return inspect.getsource(fn)
+    except (OSError, TypeError) as exc:
+        raise CompositionMismatch(f"{RECIPE.name}: cannot inspect production {name}") from exc
+
+
 def _method_ast(fn: Any, name: str) -> ast.FunctionDef:
-    source = production.composition_source(fn, name)
+    source = _source(fn, name)
     try:
         body = ast.parse(dedent(source)).body
     except SyntaxError as exc:
-        raise production.CompositionMismatch(f"{RECIPE.name}: cannot parse {name}") from exc
+        raise CompositionMismatch(f"{RECIPE.name}: cannot parse {name}") from exc
     if len(body) != 1 or not isinstance(body[0], ast.FunctionDef):
-        raise production.CompositionMismatch(f"{RECIPE.name}: expected a Python method for {name}")
+        raise CompositionMismatch(f"{RECIPE.name}: expected a Python method for {name}")
     return body[0]
 
 
@@ -117,9 +124,7 @@ def _passthrough_reads(method: ast.FunctionDef, name: str) -> bool:
         for child in ast.iter_child_nodes(parent):
             parents[id(child)] = parent
     for node in ast.walk(method):
-        if not (
-            isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
-        ):
+        if not (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)):
             continue
         parent = parents.get(id(node))
         if isinstance(parent, ast.Compare) and (
@@ -186,7 +191,7 @@ def _check_topk_flow(predict: Any, forward: Any) -> None:
             for node in ast.walk(prediction)
         )
     ):
-        raise production.CompositionMismatch(
+        raise CompositionMismatch(
             f"{RECIPE.name}: production DSA no longer remaps the predicted Top-K"
         )
 
@@ -198,14 +203,13 @@ def _check_topk_flow(predict: Any, forward: Any) -> None:
         and thop is not None
         and indices.lineno < thop.lineno
         and any(
-            kw.arg == "sparse_attn_indices"
-            and ast.unparse(kw.value) == "sparse_attn_indices"
+            kw.arg == "sparse_attn_indices" and ast.unparse(kw.value) == "sparse_attn_indices"
             for kw in thop.keywords
         )
         and _passthrough_reads(attention, "sparse_attn_indices")
         and not _returns_before(attention, thop, "output")
     ):
-        raise production.CompositionMismatch(
+        raise CompositionMismatch(
             f"{RECIPE.name}: production sparse MLA no longer consumes the remapped Top-K"
         )
 
@@ -218,17 +222,17 @@ def _decode_indexer(backend: Any) -> Any:
         forward = backend.forward
         from_projected = indexer.forward_from_projected
     except AttributeError as exc:
-        raise production.CompositionMismatch(
+        raise CompositionMismatch(
             f"{RECIPE.name}: production DSA indexer interface: {exc}"
         ) from exc
     if getattr(backend, "_k31_perf", False):
-        raise production.CompositionMismatch(
+        raise CompositionMismatch(
             f"{RECIPE.name}: expected the general TP1 DSA backend, not the paged Top-K perf target"
         )
     try:
         inspect.signature(from_projected).bind(None, None, None, is_generation=True)
     except (ValueError, TypeError) as exc:
-        raise production.CompositionMismatch(
+        raise CompositionMismatch(
             f"{RECIPE.name}: incompatible forward_from_projected signature: {exc}"
         ) from exc
     _check_topk_flow(predict, forward)
@@ -243,14 +247,13 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
         backend = handle.state["mixer"].mqa
         forward_dsa_attn = handle.state["graph_ops"]._forward_dsa_attn
     except AttributeError as exc:
-        raise production.CompositionMismatch(
-            f"{RECIPE.name}: production DSA graph interface: {exc}"
-        ) from exc
-    production.check_calls(
-        forward_dsa_attn,
-        "DSA attention graph op",
-        ("._update_k_cache(", "forward_generation_sparse_attn("),
-    )
+        raise CompositionMismatch(f"{RECIPE.name}: production DSA graph interface: {exc}") from exc
+    attn_source = _source(forward_dsa_attn, "DSA attention graph op")
+    for required in ("._update_k_cache(", "forward_generation_sparse_attn("):
+        if required not in attn_source:
+            raise CompositionMismatch(
+                f"{RECIPE.name}: production DSA attention graph op no longer calls {required}"
+            )
     indexer = _decode_indexer(backend)
     pattern = run.case.workload["index_pattern"]
     step = {
@@ -272,20 +275,20 @@ def _install_topk(indexer: Any, topk: Any, expected_metadata: Any) -> Callable[[
     def predict(metadata: Any, _hidden_states: Any, _intermediates: Any, is_generation=None):
         nonlocal calls
         if metadata is not expected_metadata or is_generation is not True:
-            raise production.CompositionMismatch(f"{RECIPE.name}: expected the staged decode step")
+            raise CompositionMismatch(f"{RECIPE.name}: expected the staged decode step")
         calls += 1
         return topk
 
     try:
         indexer.forward_from_projected = predict
     except (AttributeError, TypeError) as exc:
-        raise production.CompositionMismatch(
+        raise CompositionMismatch(
             f"{RECIPE.name}: cannot install the per-instance Top-K predictor"
         ) from exc
 
     def checked_calls() -> int:
         if getattr(indexer, "_gen_rows_paged", False):
-            raise production.CompositionMismatch(
+            raise CompositionMismatch(
                 f"{RECIPE.name}: fixed Top-K must be remapped from logical positions"
             )
         return calls
@@ -316,7 +319,7 @@ def _checked_topk(forward: Callable[[], Any], calls: Callable[[], int]) -> Calla
         previous = calls()
         output = forward()
         if calls() != previous + 1:
-            raise production.CompositionMismatch(
+            raise CompositionMismatch(
                 f"{RECIPE.name}: production decode must consume the fixed Top-K exactly once"
             )
         return output
@@ -329,13 +332,4 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return _checked_topk(production.chain(handle, inputs), inputs.metadata["index_topk_calls"])
 
 
-def stages(handle: ModuleHandle, inputs: InputPack) -> tuple[ChainStage, ...]:
-    """Keep all production stages; the sparse-attention stage consumes the same fixed buffer."""
-    calls = inputs.metadata["index_topk_calls"]
-    staged = _checked_topk(lambda: production.stages(handle, inputs), calls)()
-    return tuple(
-        replace(stage, call=_checked_topk(stage.call, calls))
-        if stage.name == "attention"
-        else stage
-        for stage in staged
-    )
+STAGE_PROBES = production.STAGE_PROBES

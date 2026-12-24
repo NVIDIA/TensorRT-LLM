@@ -287,23 +287,26 @@ def test_chain_is_the_production_latent_moe_on_a_decode_step(cuda_graph):
     assert events == [("latent_moe", 1, 0, 4, cuda_graph)]
 
 
-def test_stages_call_the_production_sub_steps_in_order():
-    events: list = []
-    handle, inputs = _fake_handle(events)
-    stages = MoeV2ModuleAdapter().stage_callables(handle, inputs)
-    assert tuple(s.name for s in stages) == _STAGES
-    prestaged = ["router", ("gemm", "latent_down"), "route", "quantize", "fc12"]
-    assert events == prestaged
-    events.clear()
-    for stage in stages:
-        stage.call()
-    assert events == [
-        *prestaged,
-        "shared",
-        ("allreduce", 0),
-        ("allreduce", 9),
-        ("gemm", "latent_up"),
+def test_stage_probes_match_recipe_stages_and_production_symbols(production_source):
+    assert not hasattr(recipe, "stages")
+    assert tuple(dict.fromkeys(p.stage for p in recipe.STAGE_PROBES)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
+    modeling_path = f"{recipe._TARGET_PATH}/modeling.py"
+    combined = production_source(modeling_path, "_moe_tp_gen") + production_source(
+        modeling_path, "_moe_tp_gen_streams"
+    )
+    for probe in recipe.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in combined
+    latent_calls = [
+        p.call_indices for p in recipe.STAGE_PROBES if p.target.endswith(":_moe_latent_gemm")
     ]
+    ar_calls = [
+        p.call_indices for p in recipe.STAGE_PROBES if p.target.endswith(":allreduce_module")
+    ]
+    assert latent_calls == [(0,), (1,)]
+    assert ar_calls == [(0,), (1,)]
 
 
 def test_step_follows_the_target_fields():

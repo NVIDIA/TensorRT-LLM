@@ -29,10 +29,9 @@ sparse-MLP layer, built the way ``Glm53FlashFp8Sm10xTp4Core`` builds it:
 ``chain()`` is ``MoeLayer.partial(x)``, the generation-step forward: at most
 ``decode_moe.MAX_ROWS`` rows take ``decode_moe`` (routing, routed and shared
 experts in one launch), more rows ``fp8_quantize_1x128`` + the TRTLLM-gen runner
-+ the shared expert. Stages: ``router`` is ``MoeLayer.router_logits(x)``;
-``experts`` is the same production ``partial`` on a copy of the layer whose
-``router_logits`` returns the prestaged logits, so it measures whatever
-``partial`` does after routing without re-chaining its ops.
++ the shared expert. ``STAGE_PROBES`` instruments ``dsv3_router_gemm`` as ``router``
+and ``decode_moe``, ``fp8_quantize_1x128``, ``MoeLayer._runner``, and
+``_gated_from_fp8`` as ``experts``.
 
 ``MoeLayer.partial`` performs no communication: it returns this rank's TP
 partial. Production reduces it outside the module (``DecodeTarget``: fused into
@@ -42,13 +41,12 @@ otherwise), so the all-reduce is not part of this module.
 
 from __future__ import annotations
 
-import copy
 import importlib
 import json
 import os
 import types
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_module import (
@@ -59,7 +57,7 @@ from moduleperf.adapters.moe_module import (
     _tokens_for_rank,
     _validate_parallel_geometry,
 )
-from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
+from moduleperf.recipes.subgraph import StageProbe, SubgraphRecipe, register
 
 RECIPE_NAME = "glm5_next_moe_module"
 QUANT = "FP8_BLOCK_SCALES"
@@ -79,6 +77,14 @@ CONFIG_ENV = "MODULEPERF_GLM5_NEXT_CONFIG"
 DEFAULT_CONFIG_PATHS = (
     "/llm-models/GLM-5.3-Flash/config.json",
     "/lustre/fsw/coreai_comparch_trtllm/common/llm-models/GLM-5.3-Flash/config.json",
+)
+
+STAGE_PROBES: tuple[StageProbe, ...] = (
+    StageProbe("router", f"{_FFN_MODULE}:dsv3_router_gemm"),
+    StageProbe("experts", f"{_FFN_MODULE}:decode_moe"),
+    StageProbe("experts", f"{_FFN_MODULE}:fp8_quantize_1x128"),
+    StageProbe("experts", "handle.module.layer:_runner"),
+    StageProbe("experts", f"{_FFN_MODULE}:_gated_from_fp8"),
 )
 
 RECIPE = register(
@@ -444,47 +450,17 @@ def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
     return lambda: layer.partial(x)
 
 
-def _prestaged_router(layer: Any, logits: Any) -> tuple[Any, list[int]]:
-    """A shallow copy of ``layer`` whose ``router_logits`` returns ``logits``, and its call count."""
-    staged = copy.copy(layer)
-    calls = [0]
-
-    def router_logits(flat: Any) -> Any:
-        if tuple(flat.shape[:1]) != tuple(logits.shape[:1]):
-            raise ValueError(f"prestaged logits {tuple(logits.shape)} for rows {tuple(flat.shape)}")
-        calls[0] += 1
-        return logits
-
-    staged.router_logits = router_logits
-    return staged, calls
-
-
-def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
-    x = inputs.tensors["x"]
-    layer = handle.module["layer"]
-    router = lambda: layer.router_logits(x)  # noqa: E731
-    staged, calls = _prestaged_router(layer, router())
-    experts = lambda: staged.partial(x)  # noqa: E731
-    experts()
-    if calls[0] != 1:
-        raise RuntimeError(
-            f"{_FFN_MODULE}.MoeLayer.partial no longer routes through router_logits once "
-            f"(called {calls[0]} times); the experts stage cannot prestage the router"
-        )
-    return (ChainStage("router", router), ChainStage("experts", experts))
-
-
 __all__ = [
     "GEOMETRIES",
     "QUANT",
     "RECIPE",
+    "STAGE_PROBES",
     "build",
     "chain",
     "experts_path",
     "get_geometry",
     "make_inputs",
     "specialize",
-    "stages",
     "synthetic_moe_checkpoint",
     "validate",
 ]

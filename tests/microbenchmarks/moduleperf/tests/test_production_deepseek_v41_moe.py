@@ -187,8 +187,9 @@ def test_registered_as_v2_module_production_recipe():
     assert registered.stages == ("router", "routed", "shared")
     assert registered.weight_semantics == "production_loader_synthetic"
     assert recipe.QUANT == "NVFP4"
-    for hook in ("specialize", "validate", "build", "make_inputs", "chain", "stages"):
+    for hook in ("specialize", "validate", "build", "make_inputs", "chain"):
         assert callable(getattr(recipe, hook))
+    assert not hasattr(recipe, "stages")
 
 
 def test_case_row_validates_with_real_two_rank_layout():
@@ -309,48 +310,17 @@ def test_chain_calls_the_production_ffn_boundary(monkeypatch):
     assert torch.equal(out, torch.ones_like(inputs.tensors["x"]))
 
 
-def test_fallback_stages_call_production_submethods(monkeypatch):
-    _, events, adapter, handle, inputs = _build(monkeypatch, "8")
-    events.clear()
-    stages = adapter.stage_callables(handle, inputs)
-    assert [s.name for s in stages] == ["router", "routed", "shared"]
-    x = inputs.tensors["x"]
-    assert events == [("route_quant", x, None)], "stages() prestages the routing once"
-    events.clear()
-    stages[0].call()
-    assert events == [("route_quant", x, None)]
-    events.clear()
-    stages[1].call()
-    assert events == [("moe_forward", x, [8, 8], None, None)], "routed must not route again"
-    assert "_route_quant" not in vars(handle.state["moe"])
-    stages[2].call()
-    assert events[-1][0] == "shared_forward" and events[-1][1] is x
-
-
-def test_fused_stages_prestage_the_boundary_quantization(monkeypatch):
-    _, events, adapter, handle, inputs = _build(monkeypatch, "1024")
-    assert handle.introspection["actual_config"]["experts_path"] == "fused"
-    events.clear()
-    stages = adapter.stage_callables(handle, inputs)
-    assert [e[0] for e in events] == ["nvfp4_fp8_quantize", "route_quant"]
-    assert events[-1][2] == ("fp4", "sf")
-    events.clear()
-    stages[0].call()
-    assert events[-1][0] == "route_quant" and events[-1][2] == ("fp4", "sf")
-    events.clear()
-    stages[1].call()
-    assert [e[0] for e in events] == ["moe_forward"] and events[0][4] == ("fp4", "sf")
-    stages[2].call()
-    assert events[-1][0] == "shared_forward_fp8" and events[-1][2] == "a_sf"
-
-
-def test_routed_stage_refuses_rows_other_than_the_staged_ones(monkeypatch):
-    _, events, adapter, handle, inputs = _build(monkeypatch, "8")
-    moe = handle.state["moe"]
-    routed = adapter.stage_callables(handle, inputs)[1]
-    monkeypatch.setattr(
-        type(moe), "__call__", lambda self, x, counts, pre=None: self._route_quant(x.clone(), pre)
+def test_stage_probes_match_recipe_stages_and_production_symbols(production_source):
+    assert tuple(dict.fromkeys(p.stage for p in recipe.STAGE_PROBES)) == recipe.RECIPE.stages
+    assert "other" not in recipe.RECIPE.stages
+    modeling_path = f"{recipe._TARGET}/modeling.py"
+    shared_path = f"{recipe._PKG.replace('.', '/')}/shared_expert.py"
+    combined = (
+        production_source(modeling_path, "_Layer._ffn")
+        + production_source(modeling_path, "_Moe._forward_a2a")
+        + production_source(shared_path, "SharedExpertFp8")
     )
-    with pytest.raises(RuntimeError, match="all-gather fallback"):
-        routed.call()
-    assert "_route_quant" not in vars(moe)
+    for probe in recipe.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in combined

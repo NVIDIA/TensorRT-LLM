@@ -46,6 +46,7 @@ from .aggregate import aggregate_per_rank_iterations, rank_keyed_iterations
 from .autotune import _inference_scope, run_untimed_prepass
 from .isolation import reset_process_state, snapshot_process_env
 from .mpi import mpi_allgather
+from .probes import StageProbe, time_stage_probes
 from .timing import time_callable
 
 
@@ -233,66 +234,50 @@ STAGE_BUDGET_FRACTION = 0.75
 
 
 def _time_stages(
+    timed_callable: Any,
     adapter: Any,
-    handle: ModuleHandle,
+    handle: Optional[ModuleHandle],
     inputs: InputPack,
     ctx: RunContext,
     timing: TimingConfig,
     *,
-    expected_names: Optional[Sequence[str]] = None,
     started: Optional[float] = None,
     stage_cost_s: float = 0.0,
 ) -> tuple[str, Optional[str], list[dict[str, Any]]]:
-    """Time each ChainStage like the chain; returns ``(status, error, stages)``.
+    """Time declared in-chain stage probes; returns ``(status, error, stages)``.
 
-    Every collective step is entered by all ranks so a failure on one rank
-    marks the stage failed everywhere instead of deadlocking the others.
-    ``expected_names`` (the registered recipe stages) must equal the returned
-    stage names.  With ``timing.stage_budget_s`` set, a stage whose estimated
-    cost ``stage_cost_s`` would end past the budget measured from ``started``
-    is skipped together with every later stage.
+    Every collective step is entered by all ranks so a rank-local failure marks
+    stage timing failed everywhere instead of deadlocking.  When
+    ``timing.stage_budget_s`` would be exceeded before the probed pass, stage
+    timing is skipped cleanly while keeping the bare chain row intact.
     """
-    local_names: Optional[list[str]] = None
-    local_calls: list[Any] = []
+    local_probes: tuple[StageProbe, ...] = ()
     setup_error: Optional[str] = None
     try:
         with _inference_scope():
-            stages = list(adapter.stage_callables(handle, inputs))
-        for stage in stages:
-            if not isinstance(getattr(stage, "name", None), str) or not callable(
-                getattr(stage, "call", None)
-            ):
-                raise TypeError("stage_callables must return ChainStage(name, call) items")
-        local_names = [stage.name for stage in stages]
-        local_calls = [stage.call for stage in stages]
+            probes = tuple(adapter.stage_probes(handle, inputs))
+        for probe in probes:
+            if not isinstance(probe, StageProbe):
+                raise TypeError("stage_probes must return StageProbe items")
+        local_probes = probes
     except Exception as exc:
         setup_error = f"{type(exc).__name__}: {exc}"
-    gathered = mpi_allgather({"names": local_names, "error": setup_error})
+    gathered = mpi_allgather({"count": len(local_probes), "error": setup_error})
     errors = [
         f"rank{index}: {state['error']}" for index, state in enumerate(gathered) if state["error"]
     ]
     if errors:
         return STATUS_FAILED, "; ".join(errors), []
-    if any(state["names"] != local_names for state in gathered):
-        return STATUS_FAILED, "stage names differ across ranks", []
-    if not local_names:
-        return STATUS_FAILED, "stage_callables returned no stages", []
-    if expected_names is not None and list(expected_names) != local_names:
-        return (
-            STATUS_FAILED,
-            f"stage_callables names {local_names} != registered recipe stages "
-            f"{list(expected_names)}",
-            [],
-        )
+    if any(state["count"] != len(local_probes) for state in gathered):
+        return STATUS_FAILED, "stage probe counts differ across ranks", []
+    if not local_probes:
+        return "not_supported", None, []
 
-    rows: list[dict[str, Any]] = []
-    over_budget = False
-    for name, call in zip(local_names, local_calls):
-        if not over_budget and timing.stage_budget_s is not None and started is not None:
-            local_over = time.monotonic() - started + stage_cost_s > timing.stage_budget_s
-            over_budget = any(mpi_allgather(local_over))
-        if over_budget:
-            rows.append(
+    declared_stages = list(dict.fromkeys(probe.stage for probe in local_probes))
+    if timing.stage_budget_s is not None and started is not None:
+        local_over = time.monotonic() - started + stage_cost_s > timing.stage_budget_s
+        if any(mpi_allgather(local_over)):
+            skipped_rows = [
                 {
                     "name": name,
                     "status": STATUS_SKIPPED,
@@ -300,64 +285,86 @@ def _time_stages(
                     "latency_ms": None,
                     "per_rank": None,
                 }
+                for name in declared_stages
+            ]
+            return (
+                "partial",
+                f"skipped stages (time budget): {','.join(declared_stages)}",
+                skipped_rows,
             )
-            continue
-        local_error: Optional[str] = None
-        local_times: list[float] = []
-        try:
-            timed = time_callable(
-                call,
-                timing.mode,
-                timing.warmup,
-                timing.iters,
-                timing.flush_l2,
-                lock_clock=timing.lock_clock,
-                device=ctx.device,
-            )
-            local_times = list(timed.get("forward_times_ms") or [])
-        except Exception as exc:
-            local_error = f"{type(exc).__name__}: {exc}"
-        states = mpi_allgather({"times": local_times, "error": local_error})
-        stage_errors = [
-            f"rank{index}: {state['error']}" for index, state in enumerate(states) if state["error"]
-        ]
-        if stage_errors:
-            rows.append(
-                {
-                    "name": name,
-                    "status": STATUS_FAILED,
-                    "error": "; ".join(stage_errors),
-                    "latency_ms": None,
-                    "per_rank": None,
-                }
-            )
-            continue
-        per_rank = [state["times"] for state in states]
+
+    local_error: Optional[str] = None
+    local_fired: list[str] = []
+    local_stage_times: dict[str, list[float]] = {}
+    local_other_times: list[float] = []
+    try:
+        probed = time_stage_probes(
+            timed_callable,
+            local_probes,
+            handle,
+            mode=timing.mode,
+            warmup=timing.warmup,
+            iters=timing.iters,
+            flush_l2=timing.flush_l2,
+            lock_clock=timing.lock_clock,
+            device=ctx.device,
+        )
+        local_fired = list(probed.get("fired_stages") or [])
+        local_stage_times = {
+            str(stage): [float(value) for value in times]
+            for stage, times in (probed.get("stage_times_ms") or {}).items()
+        }
+        local_other_times = [float(value) for value in (probed.get("other_times_ms") or [])]
+    except Exception as exc:
+        local_error = f"{type(exc).__name__}: {exc}"
+
+    states = mpi_allgather(
+        {
+            "fired_stages": local_fired,
+            "stage_times_ms": local_stage_times,
+            "other_times_ms": local_other_times,
+            "error": local_error,
+        }
+    )
+    probe_errors = [
+        f"rank{index}: {state['error']}" for index, state in enumerate(states) if state["error"]
+    ]
+    if probe_errors:
+        return STATUS_FAILED, "; ".join(probe_errors), []
+    if any(state["fired_stages"] != local_fired for state in states):
+        return STATUS_FAILED, "fired stage names differ across ranks", []
+    if not local_fired:
+        return STATUS_FAILED, "no stage probes fired during discovery pass", []
+
+    rows: list[dict[str, Any]] = []
+    for stage_name in local_fired:
+        per_rank = [state["stage_times_ms"][stage_name] for state in states]
         rows.append(
             {
-                "name": name,
+                "name": stage_name,
                 "status": STATUS_SUCCESS,
                 "error": None,
                 "latency_ms": aggregate_per_rank_iterations(per_rank),
                 "per_rank": rank_keyed_iterations(per_rank),
             }
         )
-    failed = [row["name"] for row in rows if row["status"] == STATUS_FAILED]
-    skipped = [row["name"] for row in rows if row["status"] == STATUS_SKIPPED]
-    if not failed and not skipped:
-        return STATUS_SUCCESS, None, rows
-    notes = []
-    if failed:
-        notes.append("failed stages: " + ",".join(failed))
-    if skipped:
-        notes.append("skipped stages (time budget): " + ",".join(skipped))
-    return "partial", "; ".join(notes), rows
+    other_per_rank = [state["other_times_ms"] for state in states]
+    rows.append(
+        {
+            "name": "other",
+            "status": STATUS_SUCCESS,
+            "error": None,
+            "latency_ms": aggregate_per_rank_iterations(other_per_rank),
+            "per_rank": rank_keyed_iterations(other_per_rank),
+        }
+    )
+    return STATUS_SUCCESS, None, rows
 
 
 def _record_stage_timing(
     result: RunResult,
+    timed_callable: Any,
     adapter: Any,
-    run: RunSpec,
     handle: Optional[ModuleHandle],
     inputs: InputPack,
     ctx: RunContext,
@@ -368,19 +375,22 @@ def _record_stage_timing(
 ) -> None:
     """Write ``timing.stages``/``stage_timing_status``; never changes row status."""
     payload = dict(result.timing)
-    if not callable(getattr(adapter, "stage_callables", None)):
+    if not callable(getattr(adapter, "stage_probes", None)):
         payload["stage_timing_status"] = "not_supported"
+        payload["stage_timing_mode"] = None
     elif not timing.stage_timing:
         payload["stage_timing_status"] = "disabled"
+        payload["stage_timing_mode"] = None
     else:
+        payload["stage_timing_mode"] = "in_chain_probe"
         try:
             status, error, stages = _time_stages(
+                timed_callable,
                 adapter,
                 handle,
                 inputs,
                 ctx,
                 timing,
-                expected_names=report.registered_stages(run.case),
                 started=started,
                 stage_cost_s=stage_cost_s,
             )
@@ -390,8 +400,9 @@ def _record_stage_timing(
         payload["stages"] = stages
         if error:
             payload["stage_timing_error"] = error
-        if stages:
-            payload["measured_boundary"] = [stage["name"] for stage in stages]
+        boundary = [stage["name"] for stage in stages if stage["name"] != "other"]
+        if boundary:
+            payload["measured_boundary"] = boundary
     result.timing = payload
 
 
@@ -492,8 +503,8 @@ def run_candidate(
         if inputs is not None:
             _record_stage_timing(
                 result,
+                timed_callable,
                 adapter,
-                run,
                 handle,
                 inputs,
                 ctx,

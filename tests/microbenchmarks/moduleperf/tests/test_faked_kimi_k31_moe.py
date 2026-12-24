@@ -172,7 +172,7 @@ def modeling() -> ModuleType:
     return module
 
 
-def test_forced_topk_reaches_production_context_without_global_patch(monkeypatch, modeling):
+def test_forced_topk_reaches_production_context_without_global_patch(modeling):
     faked.check_injection_boundary(modeling)
     events = []
     ids, weights = object(), object()
@@ -246,12 +246,11 @@ def test_forced_topk_reaches_production_context_without_global_patch(monkeypatch
     assert events[2][0] == "native_topk"
     assert events[5][1][:2] == ("native_ids", "native_weights")
 
-    events.clear()
-    monkeypatch.setitem(sys.modules, "torch", modeling.torch)
-    stages = adapter.stage_callables(handle, inputs)
-    assert [stage.name for stage in stages] == list(production.RECIPE.stages)
-    assert events[-1][1][:2] == (ids, weights)
-    assert all(name != "native_topk" for name, *_ in events)
+
+def test_faked_stage_probes_match_production():
+    assert not hasattr(faked, "stages")
+    assert faked.STAGE_PROBES == production.STAGE_PROBES
+    assert faked.RECIPE.stages == production.RECIPE.stages
 
 
 def test_adapter_skips_absent_target_but_fails_on_present_interface_drift(monkeypatch, modeling):

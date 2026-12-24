@@ -18,9 +18,9 @@ from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
 from moduleperf.recipes.faked import _paired_moe
 from moduleperf.recipes.faked import kimi_k31_dep16_gen_moe as forced_kimi
 from moduleperf.recipes.faked import minimax_m3_1_flash_dep16_gen_moe as forced_m31
-from moduleperf.recipes.production import ProductionCompositionMismatch
 from moduleperf.recipes.production import kimi_k31_dep16_gen_moe as kimi
 from moduleperf.recipes.production import minimax_m3_1_flash_dep16_gen_moe as m31
+from moduleperf.recipes.subgraph import CompositionMismatch
 
 pytestmark = pytest.mark.cpu_only
 _ROOT = Path(__file__).resolve().parents[1]
@@ -174,7 +174,7 @@ def test_kimi_generation_uses_graph_and_production_bucket(monkeypatch):
         and step.rows_per_gen == 4
         and step.num_ctx_tokens == 0
     )
-    with pytest.raises(ProductionCompositionMismatch):
+    with pytest.raises(CompositionMismatch):
         kimi._workspace(SimpleNamespace(megamoe=None), None, {}, None, 512)
     bucket = SimpleNamespace(topk_idx=_Buffer((512, 16)), topk_weights=_Buffer((512, 16)))
 
@@ -249,7 +249,6 @@ def test_minimax_production_launch_consumes_forced_ids(fused):
     moe = ModuleType("moe")
     exec(compile(tree, str(source), "exec"), moe.__dict__)
     moe.DepMoE = moe
-    m31._check_target(moe)
     inputs = _inputs(768, 4)
     bufs = SimpleNamespace(topk_idx_local=_Buffer((768, 4)), topk_weights=_Buffer((768, 4)))
     bucket = SimpleNamespace(
@@ -288,3 +287,24 @@ def test_minimax_production_launch_consumes_forced_ids(fused):
         inputs.tensors["expert_ids"],
         inputs.tensors["expert_weights"],
     )
+
+
+def test_generation_stage_probes_match_recipe_stages(production_source):
+    for mod in (kimi, forced_kimi, m31, forced_m31):
+        assert not hasattr(mod, "stages")
+    assert kimi.STAGE_PROBES == forced_kimi.STAGE_PROBES
+    assert (
+        tuple(dict.fromkeys(p.stage for p in kimi.STAGE_PROBES))
+        == kimi.RECIPE.stages
+        == forced_kimi.RECIPE.stages
+        == ("router", "route", "experts", "shared", "latent")
+    )
+    assert "other" not in kimi.RECIPE.stages
+    dep16_path = kimi._MODELING.replace(".", "/") + ".py"
+    gen_source = production_source(dep16_path, "_moe_dep_gen_streams")
+    for probe in kimi.STAGE_PROBES:
+        root, sep, attr = probe.target.partition(":")
+        assert sep == ":" and root and attr
+        assert attr in gen_source
+    assert m31.STAGE_PROBES == forced_m31.STAGE_PROBES == ()
+    assert m31.RECIPE.stages == forced_m31.RECIPE.stages == ()
