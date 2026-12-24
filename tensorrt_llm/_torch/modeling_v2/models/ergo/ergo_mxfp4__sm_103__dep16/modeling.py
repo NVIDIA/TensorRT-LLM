@@ -16,6 +16,7 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+from tensorrt_llm.logger import logger
 
 from ..core import (
     ErgoDecoder,
@@ -32,6 +33,7 @@ from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
+from ..ops.residual.ergo_gated_residual import VerifyResidualPlan
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -98,6 +100,27 @@ class DecodeTarget(StagedDecodeTarget):
             self._dp_verify_experts = functools.partial(
                 ergo_mxfp4_experts, decode_plan=plan, dep16_verify=True, exchange=core.comm
             )
+            group = core._shared_group
+            device = core.w["final_norm"].device
+            if (
+                self._enable_pdl
+                and core.comm is not None
+                and group is not None
+                and len(group) == 2
+                and device.type == "cuda"
+                and torch.cuda.get_device_capability(device) == (10, 3)
+            ):
+                try:
+                    self._verify_residual = VerifyResidualPlan(device)
+                except (
+                    DSLBaseError,
+                    ImportError,
+                    OSError,
+                    RuntimeError,
+                    MemoryError,
+                    ValueError,
+                ) as exc:
+                    logger.warning(f"Using the Triton verification join: {exc}")
 
         if (
             enabled

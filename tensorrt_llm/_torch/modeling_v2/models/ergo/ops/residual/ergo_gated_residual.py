@@ -36,6 +36,7 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...kernels.paged_verify_launch import QUERY_ROWS
 from ._persistent_gated_residual import _store_expert_input, persistent_gated_residual
 
 # Warps per program. One program holds one row of the model's width.
@@ -415,14 +416,84 @@ class ErgoGatedResidual(OpWrapper):
             )
 
 
+class VerifyResidualPlan:
+    """A precompiled PDL join for uniform DEP16 verification with paired shared experts."""
+
+    rows = range(6 * QUERY_ROWS, 11 * QUERY_ROWS, QUERY_ROWS)
+
+    def __init__(self, device: torch.device) -> None:
+        import cutlass.cute as cute
+        from cuda.bindings import driver
+        from cutlass import Float32, Int32, Int64
+
+        from ...kernels.collective_residual import ErgoVerifyResidualKernel
+
+        self.device = device
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(
+                device
+            ) != (10, 3):
+                raise RuntimeError("Prepare the verification join on SM103 before capture")
+            self._run = cute.compile(
+                ErgoVerifyResidualKernel(),
+                *([Int64(0)] * 10),
+                Float32(1e-6),
+                Int32(1),
+                driver.CUstream(torch.cuda.current_stream(device).cuda_stream),
+            )
+
+    def supports(
+        self, branch: torch.Tensor, residual: torch.Tensor, weights: tuple[torch.Tensor, ...]
+    ) -> bool:
+        return (
+            branch.ndim == 2
+            and branch.shape[1] == 8192
+            and branch.shape[0] in self.rows
+            and branch.dtype == torch.bfloat16
+            and residual.shape == branch.shape
+            and residual.dtype == torch.float32
+            and all(w.dtype == torch.float32 and w.shape == (8192,) for w in weights)
+            and all(
+                t.device == self.device and t.is_contiguous() and t.data_ptr() % 16 == 0
+                for t in (branch, residual, *weights)
+            )
+        )
+
+    def launch(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        weights: tuple[torch.Tensor, ...],
+        outputs: tuple[torch.Tensor, ...],
+        eps: float,
+    ) -> None:
+        from cuda.bindings import driver
+        from cutlass import Float32, Int32, Int64
+
+        self._run(
+            *(Int64(t.data_ptr()) for t in (branch, residual, *weights, *outputs)),
+            Float32(eps),
+            Int32(branch.shape[0]),
+            driver.CUstream(torch.cuda.current_stream(self.device).cuda_stream),
+        )
+
+
 class ErgoGatedResidualForExperts(OpWrapper):
-    """Return the FP32 stream, BF16 pre-norm, and its linear MXFP8 expert data and scales."""
+    """Return the FP32 stream, BF16 pre-norm, and its linear MXFP8 expert data and scales.
+
+    The DEP16 verification plan requires PDL. If it cannot serve the input, use
+    the original stream-ordered Triton join for that target.
+    """
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
         Cell(
             why="a short prefill with one program per row and dependent launch",
             spec=dict(tokens=32, hidden=8192, branch_dtype=torch.bfloat16, pdl=True),
+        ),
+        Cell(
+            why="nine verification requests with a four-CTA join",
+            spec=dict(tokens=81, hidden=8192, branch_dtype=torch.bfloat16, verify=True, pdl=True),
         ),
         Cell(
             why="a partial wave writing directly to the expert exchange buffers",
@@ -443,6 +514,7 @@ class ErgoGatedResidualForExperts(OpWrapper):
         *,
         enable_pdl: bool = False,
         expert_output: tuple[torch.Tensor, torch.Tensor] | None = None,
+        verify_plan: VerifyResidualPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         out = torch.empty_like(residual)
         nxt = torch.empty_like(branch)
@@ -451,6 +523,17 @@ class ErgoGatedResidualForExperts(OpWrapper):
             scales = torch.empty(branch.numel() // 32, device=branch.device, dtype=torch.uint8)
         else:
             data, scales = expert_output
+        if enable_pdl and verify_plan is not None:
+            weights = (norm_weight, branch_coeff, residual_coeff, next_weight)
+            # A normal epsilon keeps rsqrt inputs normal even on a zero row.
+            if (
+                expert_output is None
+                and eps >= 2.0**-126
+                and verify_plan.supports(branch, residual, weights)
+            ):
+                verify_plan.launch(branch, residual, weights, (out, nxt, data, scales), eps)
+                return out, nxt, data, scales
+            enable_pdl = False
         _launch_gated_residual(
             prefill_sms,
             out,
@@ -483,6 +566,7 @@ class ErgoGatedResidualForExperts(OpWrapper):
         *,
         enable_pdl: bool = False,
         expert_output: tuple[torch.Tensor, torch.Tensor] | None = None,
+        verify_plan: VerifyResidualPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         out, nxt = ergo_gated_residual.reference(
             branch,
@@ -516,6 +600,7 @@ class ErgoGatedResidualForExperts(OpWrapper):
         *,
         enable_pdl: bool = False,
         expert_output: tuple[torch.Tensor, torch.Tensor] | None = None,
+        verify_plan: VerifyResidualPlan | None = None,
     ) -> None:
         ergo_gated_residual.is_valid(
             branch,

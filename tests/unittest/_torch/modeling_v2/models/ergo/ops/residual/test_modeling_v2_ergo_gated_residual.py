@@ -12,6 +12,10 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
+    VerifyResidualPlan,
+    gate_coefficients,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
     ergo_feed_forward_join as join_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
@@ -22,9 +26,6 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residua
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
     ergo_prenorm as prenorm_op,
-)
-from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
-    gate_coefficients,
 )
 
 __extra_import_path__ = ["../../../.."]
@@ -170,9 +171,12 @@ def test_quantized_join(
             torch.empty_like(branch, dtype=torch.float8_e4m3fn),
             torch.empty(branch.numel() // 32, dtype=torch.uint8, device=branch.device),
         )
+    plan = VerifyResidualPlan(branch.device) if cell.spec.get("verify") else None
     stream, nxt, data, scales = expert_op(
-        *args, enable_pdl=cell.spec.get("pdl", False), expert_output=output
+        *args, enable_pdl=cell.spec.get("pdl", False), expert_output=output, verify_plan=plan
     )
+    if plan is not None:
+        assert plan.supports(branch, residual, (norm, b, r, next_weight))
     if output is not None:
         assert data is output[0] and scales is output[1]
     ref_stream, ref_next, _, _ = expert_op.reference(*args)

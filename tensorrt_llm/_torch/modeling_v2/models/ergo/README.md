@@ -203,9 +203,10 @@ For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
 `prefill_cuda_graph_backend: disabled` on both DP8 context and DP16 generation
 workers. Each rank holds all eight KV heads for its requests.
 Size the host cache per rank. Keep window recovery disabled. With a 512-token
-sliding window, DP8 can round a partial prefill chunk down to a 32-token
-page boundary while keeping the 256-token minimum budget. Prompt ends and
-explicit snapshot points retain their own boundaries.
+sliding window, DP8 can round a partial prefill chunk's length down to a
+multiple of 32 tokens while keeping the 256-token minimum budget. After a
+partial prefix hit, the chunk can start and end inside a page. Prompt ends
+and explicit snapshot points retain their own boundaries.
 
 For transfers from DP8 to DP16, the workers use the fabric batch writer
 when the receiving pools can be mapped and the transfer is eligible.
@@ -302,6 +303,9 @@ verification. Batch sizes count requests per rank after graph padding.
   Local routing can change the order of nearly tied experts.
   Other batches use the gathered path. The residual kernel can prepare the
   MXFP8 inputs from seven requests, or six with paired shared experts.
+  For 6–10 requests with paired shared experts, a four-CTA cluster per row
+  can join the attention output with the residual and prepare the MXFP8
+  expert inputs. Unsupported layouts use the existing Triton kernel.
   With paired shared experts, the residual join sums both BF16 contributions
   in FP32 for all 1–12 request batches on this path. It then rounds the sum to
   BF16 before normalization.

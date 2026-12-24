@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor-parallel BF16 sums with an FP32 residual join on SM103.
+"""Tensor-parallel and local attention residual joins on SM103.
 
-The cluster kernel uses three regions: publish in the current region, clear the one two
+The tensor-parallel cluster kernel uses three regions: publish in the current region, clear the one two
 steps ahead, and wait for every peer before advancing. One-shot transport broadcasts each
 partial; two-shot transport assigns each column tile to an owner that broadcasts its sum.
 The TP8 whole-row kernel uses two regions and clears each slot on consumption. All
@@ -209,6 +209,24 @@ def warp_sum(v: Float32) -> Float32:
     for k in range(5):
         v = _add(v, _shfl_bfly(v, Int32(16 >> k)))
     return v
+
+
+@cute.jit
+def _store_expert_input(yw, xq, xsf, rowe, tok, vi, tidx):
+    # FlashInfer's mxfp8_quantize of the stored BF16 row: a 32-value block = 4 adjacent threads
+    yb = unpack8(yw)
+    amax = absmax(yb)
+    amax = fmax(amax, _shfl_bfly(amax, Int32(1)))
+    amax = fmax(amax, _shfl_bfly(amax, Int32(2)))
+    code, inv = mxfp8_scale(amax, _rcp_approx(Float32(448.0)))
+    q = [clamp448(_mul(yb[e], inv)) for e in range(VEC)]
+    q01 = _e4m3x2(q[0], q[1])
+    q23 = _e4m3x2(q[2], q[3])
+    q45 = _e4m3x2(q[4], q[5])
+    q67 = _e4m3x2(q[6], q[7])
+    _st_v2(xq + rowe, q01 | (q23 << Int32(16)), q45 | (q67 << Int32(16)))
+    if tidx % Int32(4) == Int32(0):
+        st_u8(xsf + Int64(tok) * Int64(HIDDEN // 32) + Int64(vi // Int32(4)), code)
 
 
 class ErgoCollectiveResidualKernel:
@@ -918,20 +936,7 @@ class ErgoCollectiveResidualKernel:
         yw = pack8(y)
         _st_v4(xout + rowe * Int64(2), yw[0], yw[1], yw[2], yw[3])
         if const_expr(self.quant):
-            # FlashInfer's mxfp8_quantize of the stored BF16 row: a 32-value block = 4 adjacent threads
-            yb = unpack8(yw)
-            amax = absmax(yb)
-            amax = fmax(amax, _shfl_bfly(amax, Int32(1)))
-            amax = fmax(amax, _shfl_bfly(amax, Int32(2)))
-            code, inv = mxfp8_scale(amax, _rcp_approx(Float32(448.0)))
-            q = [clamp448(_mul(yb[e], inv)) for e in range(VEC)]
-            q01 = _e4m3x2(q[0], q[1])
-            q23 = _e4m3x2(q[2], q[3])
-            q45 = _e4m3x2(q[4], q[5])
-            q67 = _e4m3x2(q[6], q[7])
-            _st_v2(xq + rowe, q01 | (q23 << Int32(16)), q45 | (q67 << Int32(16)))
-            if tidx % Int32(4) == Int32(0):
-                st_u8(xsf + Int64(tok) * Int64(HIDDEN // 32) + Int64(vi // Int32(4)), code)
+            _store_expert_input(yw, xq, xsf, rowe, tok, vi, tidx)
 
 
 ErgoCollectiveResidualKernel.kernel.set_name_prefix(
@@ -940,4 +945,100 @@ ErgoCollectiveResidualKernel.kernel.set_name_prefix(
 
 ErgoCollectiveResidualKernel.row_kernel.set_name_prefix(
     "ErgoWholeRowResidual", remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+@dsl_user_op
+def _prefetch(addr: Int64, *, loc=None, ip=None) -> None:
+    _asm(None, [addr.ir_value(loc=loc, ip=ip)], "prefetch.global.L2 [$0];", "l", loc=loc, ip=ip)
+
+
+def _load_halves(ptr: Int64, col: Int64) -> list[Float32]:
+    return ld8f(ptr + col * Int64(4)) + ld8f(ptr + (col + Int64(HIDDEN // 2)) * Int64(4))
+
+
+class ErgoVerifyResidualKernel:
+    """Join one local attention row per four-CTA cluster and emit linear MXFP8 expert inputs."""
+
+    @cute.jit
+    def __call__(self, branch: Int64, residual: Int64, norm: Int64, bc: Int64, rc: Int64,
+                 next_norm: Int64, out: Int64, nxt: Int64, data: Int64, scales: Int64,
+                 eps: Float32, rows: Int32, stream: cuda.CUstream):  # fmt: skip
+        self.kernel(branch, residual, norm, bc, rc, next_norm, out, nxt, data, scales, eps).launch(
+            grid=(rows * Int32(4), 1, 1),
+            block=(128, 1, 1),
+            cluster=(4, 1, 1),
+            smem=2 * (64 + 8) + 64,
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.jit
+    def _inverse_rms(self, x, warp, lane, sums, barrier, eps):
+        # Match the 16-warp Triton reduction. Each thread owns eight contiguous
+        # values in each half of the row. Preserve its pairings and FMA order.
+        pairs = [_fma(x[i], x[i], _mul(x[i + 2], x[i + 2])) for i in (0, 1, 4, 5, 8, 9, 12, 13)]
+        groups = [_add(pairs[i], pairs[i + 2]) for i in (0, 1, 4, 5)]
+        subtotal = warp_sum(_add(_add(groups[0], groups[2]), _add(groups[1], groups[3])))
+        if lane < Int32(4):
+            _st_async_f32(sums + Int32(4) * warp, barrier, lane, subtotal)
+        mbar_wait_cluster(barrier, Int32(0))
+        return _rsqrt(_fma(Float32(1.0 / HIDDEN), _tree_sum_smem(sums, 16), eps))
+
+    @cute.kernel
+    def kernel(self, branch: Int64, residual: Int64, norm: Int64, bc: Int64, rc: Int64,
+               next_norm: Int64, out: Int64, nxt: Int64, data: Int64, scales: Int64,
+               eps: Float32):  # fmt: skip
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        row = bid // Int32(4)
+        thread = bid % Int32(4) * Int32(128) + tid
+        warp, lane = thread // Int32(32), tid % Int32(32)
+        col = Int64(thread) * Int64(VEC)
+        base = Int64(row) * Int64(HIDDEN) + col
+
+        # Both reductions exchange all sixteen warp sums with each CTA.
+        smem = cutlass.utils.SmemAllocator()
+        parts = smem.allocate_tensor(Float32, cute.make_layout((32,)), byte_alignment=16)
+        bars = smem.allocate_tensor(Int64, cute.make_layout((2,)), byte_alignment=8)
+        sums, barrier = _smem_addr(parts.iterator), _smem_addr(bars.iterator)
+        if tid == Int32(0):
+            _mbar_init(barrier, Int32(1))
+            _mbar_init(barrier + Int32(8), Int32(1))
+            _mbar_expect_tx(barrier, Int32(64))
+            _mbar_expect_tx(barrier + Int32(8), Int32(64))
+        _cluster_sync()  # Publish both barriers and byte counts before any remote store.
+
+        # Read only immutable weights before the wait. The residual hints
+        # return no data. Both producer outputs are loaded after the wait.
+        griddepcontrol_launch_dependents()
+        pw = _load_halves(norm, col)
+        b = _load_halves(bc, col)
+        r = _load_halves(rc, col)
+        nw = _load_halves(next_norm, col)
+        _prefetch(residual + base * Int64(4))
+        _prefetch(residual + (base + Int64(HIDDEN // 2)) * Int64(4))
+        griddepcontrol_wait()
+        raw = unpack8(_ld_v4(branch + base * Int64(2))) + unpack8(
+            _ld_v4(branch + (base + Int64(HIDDEN // 2)) * Int64(2))
+        )
+        prior = _load_halves(residual, base)
+        scale = self._inverse_rms(raw, warp, lane, sums, barrier, eps)
+        updated = [
+            _fma(_mul(_mul(scale, raw[i]), pw[i]), b[i], _mul(prior[i], r[i])) for i in range(16)
+        ]
+        st8f(out + base * Int64(4), updated[:8])
+        st8f(out + (base + Int64(HIDDEN // 2)) * Int64(4), updated[8:])
+        inv = self._inverse_rms(updated, warp, lane, sums + Int32(64), barrier + Int32(8), eps)
+        for half in cutlass.range_constexpr(2):
+            start = 8 * half
+            words = pack8([_mul(_mul(updated[start + i], inv), nw[start + i]) for i in range(8)])
+            offset = base + Int64(half * (HIDDEN // 2))
+            _st_v4(nxt + offset * Int64(2), words[0], words[1], words[2], words[3])
+            _store_expert_input(words, data, scales, offset, row, thread + Int32(half * 512), tid)
+        _cluster_sync()
+
+
+ErgoVerifyResidualKernel.kernel.set_name_prefix(
+    ErgoVerifyResidualKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
