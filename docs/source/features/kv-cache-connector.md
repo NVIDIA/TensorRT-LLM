@@ -1219,7 +1219,9 @@ are split over two copy streams. The executor runs its loop on a private CUDA st
 does not wait for the forward pass in flight.
 
 The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses a pool
-whose manifest names `nvlink`. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
+whose manifest names `nvlink`. A donor in a server with `protocol: nvlink` refuses a pool whose
+manifest or config file declares another protocol (for example, a master started without
+`--protocol nvlink`). A bare `host:port` declares no protocol. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
 `MC_*` variables EGM needs for the whole process before its first client. A late share that does not
 fit in one piece is lent as smaller segments, also on the node's other NUMA nodes that the rank can
 bind to. A late setup that fails ends all EGM lending on that rank for the run: its shares stay short
@@ -1230,9 +1232,8 @@ size such a segment is only logged and lending goes on: the room checks read the
 memory, which does see it. A segment set up without a node reading or a cgroup reading, or while its
 binding cgroup appeared or changed, stops further lending on that rank whatever the late size. The
 server keeps the capacity it already lent. An uncharged segment that stops lending also stops the
-server's other ranks on the node. The
-ranks share a stop found at startup after startup. A stop found later leaves a marker file beside
-the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks
+server's other ranks on the node. The ranks share a stop found at startup after startup. A stop
+found later leaves a marker file beside the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks
 the marker under the node lock before it lends a late share, so the stop also reaches a late pass
 that runs at the same time or after a delay.
 

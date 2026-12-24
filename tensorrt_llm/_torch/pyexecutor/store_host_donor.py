@@ -609,6 +609,30 @@ class PoolSettings:
     metadata_server: str = METADATA_SERVER
     protocol: str = "rdma"
     source: str = ""
+    #: Each protocol the pool's manifest or config file names, with the
+    #: file that names it; a bare ``host:port`` names none.
+    declared_protocols: Tuple[Tuple[str, str], ...] = ()
+
+
+class ProtocolDeclarationError(ValueError):
+    """A Mooncake client config whose ``protocol_declared`` is not a boolean."""
+
+
+def _declared_protocol(document: Mapping[str, Any], source: str) -> Optional[str]:
+    """The protocol a Mooncake client config names, or None.
+
+    A config the KV connector rendered from a pool that named none carries
+    the default, ``rdma``, with ``protocol_declared: false``.
+    """
+    protocol = document.get("protocol")
+    marker = document.get("protocol_declared", True)
+    if not isinstance(marker, bool):
+        raise ProtocolDeclarationError(
+            f"{LOG_TAG}: protocol_declared in {source} must be true or false"
+        )
+    if not protocol or (not marker and protocol == "rdma"):
+        return None
+    return str(protocol)
 
 
 def resolve_pool_settings(
@@ -658,11 +682,19 @@ def resolve_pool_settings(
                     "the pool's master, or raise store_host_donor.master_timeout if it "
                     "is only slow to start"
                 ) from None
+            declared = (
+                [(manifest.protocol, value)] if getattr(manifest, "protocol_declared", True) else []
+            )
+            # A config file that names the manifest can declare one too.
+            named = None if document is None else _declared_protocol(document, source)
+            if named is not None:
+                declared.append((named, source))
             return PoolSettings(
                 master=manifest.master_server_address,
                 metadata_server=manifest.metadata_server,
-                protocol=manifest.protocol,
+                protocol=declared[0][0] if declared else manifest.protocol,
                 source=value,
+                declared_protocols=tuple(declared),
             )
         host, separator, port = value.rpartition(":")
         if not separator or not host or not port.isdigit():
@@ -674,11 +706,46 @@ def resolve_pool_settings(
         if document is not None:
             settings.metadata_server = str(document.get("metadata_server") or METADATA_SERVER)
             settings.protocol = str(document.get("protocol") or "rdma")
+            named = _declared_protocol(document, source)
+            settings.declared_protocols = () if named is None else ((named, source),)
         return settings
     raise ValueError(
         "store_host_donor needs the Mooncake master: set store_host_donor.master, "
         f"or export {MASTER_ENV}=host:port (or {CONFIG_PATH_ENV}) for the workers."
     )
+
+
+def _pool_declarations(
+    configured: Optional[str], environ: Mapping[str, str], master: str, timeout: float
+) -> List[Tuple[str, str]]:
+    """Every protocol declared for the pool at ``master``, with where it is declared.
+
+    `resolve_pool_settings` takes the first source that names a pool; the
+    others can name the same pool and declare its protocol too, as the KV
+    connector of this server reads ``$MOONCAKE_CONFIG_PATH``. Each source is
+    resolved on its own (a ``file://`` reference included) and counts when
+    it reaches the same master. A source that cannot be read counts nothing;
+    an invalid declaration raises.
+    """
+    path = environ.get(CONFIG_PATH_ENV)
+    sources: List[Tuple[Optional[str], Dict[str, str]]] = [
+        (configured, {}),
+        (environ.get(MASTER_ENV), {}),
+        (None, {CONFIG_PATH_ENV: path} if path else {}),
+    ]
+    declared: List[Tuple[str, str]] = []
+    for value, env in sources:
+        if not value and not env:
+            continue
+        try:
+            pool = resolve_pool_settings(value, env, timeout=timeout)
+        except ProtocolDeclarationError:
+            raise
+        except (OSError, TimeoutError, ValueError):
+            continue
+        if pool.master == master:
+            declared += [d for d in pool.declared_protocols if d not in declared]
+    return declared
 
 
 def resolve_master(configured: Optional[str], environ: Optional[Mapping[str, str]] = None) -> str:
@@ -2760,7 +2827,19 @@ def _build_donor(
     master = pool.master
     egm = config.protocol == EGM_PROTOCOL
     if egm:
-        # Over EGM every client speaks nvlink whatever the pool config names.
+        declared = _pool_declarations(config.master, environ, master, config.master_timeout)
+        conflicting = [(p, where) for p, where in declared if p != EGM_PROTOCOL]
+        if conflicting:
+            # A donor without a KV connector has no other check against a
+            # pool whose other members speak what it declares.
+            protocol, where = conflicting[0]
+            raise ValueError(
+                f"{LOG_TAG}: {where} declares protocol {protocol!r} for the pool at "
+                f"{master}, but store_host_donor.protocol is {EGM_PROTOCOL!r}; declare "
+                f"{EGM_PROTOCOL!r} there (a master publishes it with --protocol "
+                f"{EGM_PROTOCOL}) or remove the declaration"
+            )
+        # Every client speaks nvlink over EGM; the pool names it or nothing.
         donor_kwargs = {"egm": True, **donor_kwargs}
     elif pool.protocol != config.protocol:
         raise ValueError(

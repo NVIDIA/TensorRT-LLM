@@ -139,6 +139,8 @@ class PoolManifest:
     #: Anything a newer master published that this reader does not know about,
     #: kept so a round trip through here does not drop it.
     extra: Dict[str, Any] = field(default_factory=dict)
+    #: Whether the manifest named `protocol`; False when it was left to the default.
+    protocol_declared: bool = True
 
     #: Fields spelled out above. Everything else in the file lands in `extra`.
     _KNOWN = (
@@ -183,6 +185,7 @@ class PoolManifest:
             metrics_port=raw.get("metrics_port"),
             eviction_ratio=raw.get("eviction_ratio"),
             extra={k: v for k, v in raw.items() if k not in PoolManifest._KNOWN},
+            protocol_declared=bool(raw.get("protocol")),
         )
 
     def describe(self) -> str:
@@ -263,7 +266,7 @@ def resolve_pool(pool: str, timeout: float = DEFAULT_MASTER_TIMEOUT) -> PoolMani
             "pool-wide settings take their defaults. Point pool at a "
             "file://<path> manifest to have the master state them instead."
         )
-        return PoolManifest(master_server_address=pool)
+        return PoolManifest(master_server_address=pool, protocol_declared=False)
 
     path = pool[len(POOL_FILE_SCHEME) :]
     return PoolManifest.from_json(_wait_for_manifest(path, timeout), path)
@@ -469,6 +472,9 @@ def _client_config(
         "master_server_address": manifest.master_server_address,
         "metadata_server": manifest.metadata_server,
         "protocol": manifest.protocol,
+        # Only when the pool named no protocol: a reader such as the store
+        # host donor then knows `protocol` above is the default.
+        **({} if manifest.protocol_declared else {"protocol_declared": False}),
         "namespace": manifest.namespace if pool.namespace is None else pool.namespace,
         # ---- this node's ----
         "device_name": device_name,

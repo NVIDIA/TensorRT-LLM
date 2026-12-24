@@ -514,6 +514,173 @@ def test_start_from_config_over_nvlink(logs):
     assert donor.close()
 
 
+@pytest.mark.parametrize(
+    "document, refused",
+    [
+        ({"protocol": "rdma"}, True),
+        ({"protocol": "nvlink"}, False),
+        ({}, False),
+        # The KV connector rendered it from a pool that named no protocol.
+        ({"protocol": "rdma", "protocol_declared": False}, False),
+    ],
+    ids=["declares_rdma", "declares_nvlink", "names_none", "rendered_default"],
+)
+def test_an_egm_donor_refuses_a_pool_that_declares_another_protocol(
+    logs, monkeypatch, tmp_path, document, refused
+):
+    # A donor without a KV connector checks the pool itself: a pool whose
+    # config says rdma is refused, and one that names no protocol is joined.
+    path = tmp_path / "mooncake.json"
+    path.write_text(json.dumps({"master_server_address": MASTER, **document}))
+    config = SimpleNamespace(
+        numa_nodes=[0, 1],
+        startup_size_per_node="2GiB",
+        late_size_per_node=0,
+        late_auto=None,
+        master=None,
+        master_timeout=1.0,
+        device_name=None,
+        protocol="nvlink",
+        local_buffer_size="1GiB",
+        local_hostname="10.0.0.2",
+        late_mode="auto",
+        late_delay_seconds=0.0,
+        hbm_lend_size_per_gpu=0,
+    )
+    node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+
+    def start():
+        return shd.start_store_host_donor(
+            config,
+            rank=0,
+            local_rank=0,
+            local_size=2,
+            environ={shd.CONFIG_PATH_ENV: str(path)},
+            store_factory=driver.factory(),
+            bind_thread=lambda numa: None,
+            meminfo=node.numa,
+            job_memory=node.job_memory,
+            node_lock=None,
+        )
+
+    if refused:
+        with pytest.raises(ValueError, match="declares protocol 'rdma' for the pool"):
+            start()
+        assert driver.calls == []
+        return
+    donor = start()
+    donor.wait_startup()
+    assert donor.egm
+    assert donor.close()
+
+
+def test_pool_protocol_declarations_survive_rendering_and_referral(tmp_path):
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import master
+
+    # A bare master address names no protocol, and the rendered client
+    # config says that its protocol is the default.
+    bare = master.resolve_pool("10.0.0.6:50051", 1.0)
+    assert not bare.protocol_declared
+    from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig
+
+    pool_config = MooncakeStoreConfig(pool="h:1", model_key="m")
+    rendered = master._client_config(pool_config, bare, "")
+    assert rendered["protocol"] == "rdma" and rendered["protocol_declared"] is False
+    declared = master.PoolManifest(master_server_address="h:1")
+    assert "protocol_declared" not in master._client_config(pool_config, declared, "")
+    assert (
+        master.PoolManifest.from_json({"master_server_address": "h:1"}).protocol_declared is False
+    )
+    assert master.PoolManifest.from_json(
+        {"master_server_address": "h:1", "protocol": "rdma"}
+    ).protocol_declared
+    # A config file that names a manifest declares the protocol the
+    # manifest left out.
+    path = tmp_path / "mooncake.json"
+    path.write_text(json.dumps({"master_server_address": "file:///p", "protocol": "rdma"}))
+    manifest = SimpleNamespace(
+        master_server_address="h:1",
+        metadata_server="P2PHANDSHAKE",
+        protocol="rdma",
+        protocol_declared=False,
+    )
+    pool = shd.resolve_pool_settings(
+        None, {shd.CONFIG_PATH_ENV: str(path)}, resolve_pool=lambda _p, _t: manifest
+    )
+    assert pool.declared_protocols == (("rdma", str(path)),) and pool.protocol == "rdma"
+    # Both declare, and they disagree: both are kept, so the conflict shows.
+    manifest.protocol, manifest.protocol_declared = "nvlink", True
+    pool = shd.resolve_pool_settings(
+        None, {shd.CONFIG_PATH_ENV: str(path)}, resolve_pool=lambda _p, _t: manifest
+    )
+    assert pool.declared_protocols == (("nvlink", "file:///p"), ("rdma", str(path)))
+
+
+def test_an_egm_donor_reads_the_client_config_behind_a_master_address(logs, tmp_path):
+    # The address takes precedence, but this server's KV connector reads the
+    # client config for the same pool, so its declaration still counts.
+    path = tmp_path / "mooncake.json"
+    path.write_text(json.dumps({"master_server_address": MASTER, "protocol": "rdma"}))
+    environ = {shd.CONFIG_PATH_ENV: str(path)}
+    assert shd._pool_declarations(MASTER, environ, MASTER, 1.0) == [("rdma", str(path))]
+    assert shd._pool_declarations(MASTER, environ, "other:1", 1.0) == []
+    # A file:// reference is resolved before the pools are compared, and the
+    # manifest is named as the one that declares.
+    manifest = tmp_path / "pool.json"
+    manifest.write_text(json.dumps({"master_server_address": MASTER, "protocol": "rdma"}))
+    path.write_text(json.dumps({"master_server_address": f"file://{manifest}"}))
+    assert shd._pool_declarations(MASTER, environ, MASTER, 1.0) == [("rdma", f"file://{manifest}")]
+    # So is a manifest in MOONCAKE_MASTER behind a configured address.
+    bare = {shd.MASTER_ENV: f"file://{manifest}"}
+    assert shd._pool_declarations(MASTER, bare, MASTER, 1.0) == [("rdma", f"file://{manifest}")]
+    # An invalid marker raises even behind an address.
+    marked = tmp_path / "marked.json"
+    marked.write_text(json.dumps({"master_server_address": MASTER, "protocol_declared": "false"}))
+    with pytest.raises(ValueError, match="protocol_declared"):
+        shd._pool_declarations(MASTER, {shd.CONFIG_PATH_ENV: str(marked)}, MASTER, 1.0)
+    node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    config = SimpleNamespace(
+        numa_nodes=[0, 1],
+        startup_size_per_node="2GiB",
+        late_size_per_node=0,
+        late_auto=None,
+        master=MASTER,
+        master_timeout=1.0,
+        device_name=None,
+        protocol="nvlink",
+        local_buffer_size="1GiB",
+        local_hostname="10.0.0.2",
+        late_mode="auto",
+        late_delay_seconds=0.0,
+        hbm_lend_size_per_gpu=0,
+    )
+    with pytest.raises(ValueError, match="declares protocol 'rdma' for the pool"):
+        shd.start_store_host_donor(
+            config,
+            rank=0,
+            local_rank=0,
+            local_size=2,
+            environ=environ,
+            store_factory=driver.factory(),
+            bind_thread=lambda numa: None,
+            meminfo=node.numa,
+            job_memory=node.job_memory,
+            node_lock=None,
+        )
+    # The marker covers only the rendered default, and must be a boolean.
+    path.write_text(
+        json.dumps({"master_server_address": "h:1", "protocol": "tcp", "protocol_declared": False})
+    )
+    assert shd.resolve_pool_settings(None, {shd.CONFIG_PATH_ENV: str(path)}).declared_protocols == (
+        ("tcp", str(path)),
+    )
+    path.write_text(json.dumps({"master_server_address": "h:1", "protocol_declared": "no"}))
+    with pytest.raises(ValueError, match="protocol_declared"):
+        shd.resolve_pool_settings(None, {shd.CONFIG_PATH_ENV: str(path)})
+
+
 # -- connector config and executor creation ---------------------------------------
 
 
