@@ -291,15 +291,16 @@ def page_end_tensor():
         check(driver.cuMemAddressFree(address, 2 * granularity))
 
 
+@pytest.mark.parametrize("total", [25, 3])
 @pytest.mark.parametrize("heads", [6, 9, 12])
 @torch.inference_mode()
-def test_engine_beta_ending_at_unmapped_page(heads: int, page_end_tensor) -> None:
+def test_engine_beta_ending_at_unmapped_page(heads: int, total: int, page_end_tensor) -> None:
     """With heads % 8 != 0 and T % g != 0 the engine reads no beta past its end."""
     from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_custom_ops import kda_prefill
 
     torch.manual_seed(1901)
-    # g = 4, 8, 2 for heads 6, 9, 12; 25 tokens leave a partial packed row.
-    total = 25
+    # g = 4, 8, 2 for heads 6, 9, 12. 25 tokens leave a partial packed row; 3 tokens are
+    # fewer than one packed row (T < g) for heads 6 and 9.
     q, k, v, g = [
         torch.randn(1, total, heads, 128, device="cuda", dtype=torch.bfloat16) * 0.2
         for _ in range(4)
@@ -309,7 +310,8 @@ def test_engine_beta_ending_at_unmapped_page(heads: int, page_end_tensor) -> Non
     page_end_beta.copy_(beta.flatten())
     page_end_beta = page_end_beta.view(beta.shape)
     slots = torch.tensor([2, 1, 0], device="cuda", dtype=torch.int32)
-    offsets = torch.tensor([0, 16, 20, total], device="cuda", dtype=torch.int64)
+    starts = [0, 16, 20] if total == 25 else [0, 1, 2]
+    offsets = torch.tensor([*starts, total], device="cuda", dtype=torch.int64)
     a_log = torch.linspace(-2, 1, heads, device="cuda")
     bias = torch.linspace(-1, 1, heads * 128, device="cuda").reshape(heads, 128)
     initial = torch.randn(3, heads, 128, 128, device="cuda", dtype=torch.bfloat16) * 0.1
