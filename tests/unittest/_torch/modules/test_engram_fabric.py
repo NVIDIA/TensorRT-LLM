@@ -14,6 +14,8 @@
 # limitations under the License.
 """Host Engram handle exchange and read-only GPU mappings."""
 
+import contextlib
+import errno
 import gc
 import json
 import os
@@ -425,6 +427,8 @@ def test_export_group_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def test_node_share_close_joins_server_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     entered_exit = threading.Event()
     allow_exit = threading.Event()
+    join_entered = threading.Event()
+    join_timeouts: list[float | None] = []
     original_serve = _node_share._serve
 
     def delayed_serve(listener: socket.socket, served: _node_share._Served) -> None:
@@ -432,7 +436,7 @@ def test_node_share_close_joins_server_thread(monkeypatch: pytest.MonkeyPatch) -
             original_serve(listener, served)
         finally:
             entered_exit.set()
-            assert allow_exit.wait(timeout=5.0)
+            allow_exit.wait(timeout=5.0)
 
     monkeypatch.setattr(_node_share, "_serve", delayed_serve)
     name = f"trtllm-test-node-share-close-{os.getpid()}-{uuid.uuid4().hex}"
@@ -445,9 +449,19 @@ def test_node_share_close_joins_server_thread(monkeypatch: pytest.MonkeyPatch) -
         share.mark_ready()
         server = share._served.thread
         assert server is not None
+        original_join = server.join
+
+        def spy_join(timeout: float | None = None) -> None:
+            join_timeouts.append(timeout)
+            join_entered.set()
+            original_join(timeout=timeout)
+
+        monkeypatch.setattr(server, "join", spy_join)
         closer = threading.Thread(target=share.close)
         closer.start()
         assert entered_exit.wait(timeout=5.0)
+        assert join_entered.wait(timeout=5.0)
+        assert join_timeouts == [_node_share._CLOSE_JOIN_TIMEOUT_S]
         assert closer.is_alive()
         assert server.is_alive()
     finally:
@@ -457,6 +471,24 @@ def test_node_share_close_joins_server_thread(monkeypatch: pytest.MonkeyPatch) -
         share.close()
     assert closer is not None and not closer.is_alive()
     assert server is not None and not server.is_alive()
+
+
+@pytest.mark.cpu_only
+def test_node_share_publish_after_close_closes_fds() -> None:
+    name = f"trtllm-test-node-share-closed-{os.getpid()}-{uuid.uuid4().hex}"
+    share = _node_share.NodeShare(name)
+    assert share.join(0.0) is None
+    share.close()
+    fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        share.publish([fd], {"fallback": True})
+        with pytest.raises(OSError) as exc_info:
+            os.fstat(fd)
+        assert exc_info.value.errno == errno.EBADF
+        assert share._served.thread is None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 @pytest.mark.cpu_only

@@ -106,20 +106,21 @@ def _serve(listener: socket.socket, served: _Served) -> None:
 
 
 def _close_listener(listener: socket.socket, served: _Served) -> None:
-    with served.lock:
-        served.closed = True
-        waiting, served.waiting = served.waiting, []
-        fds, served.fds = served.fds, []
-        thread, served.thread = served.thread, None
+    # Shutdown wakes a blocked accept and refuses new peers; close frees the name.
+    with contextlib.suppress(OSError):
+        listener.shutdown(socket.SHUT_RDWR)
+    listener.close()
+    thread: threading.Thread | None = None
     try:
-        # Shutdown wakes a blocked accept and refuses new peers; close frees the name.
-        with contextlib.suppress(OSError):
-            listener.shutdown(socket.SHUT_RDWR)
-        listener.close()
-        for connection in waiting:
-            connection.close()
-        for fd in fds:
-            os.close(fd)
+        with served.lock:
+            served.closed = True
+            thread, served.thread = served.thread, None
+            for connection in served.waiting:
+                connection.close()
+            served.waiting.clear()
+            for fd in served.fds:
+                os.close(fd)
+            served.fds = []
     finally:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=_CLOSE_JOIN_TIMEOUT_S)
