@@ -87,7 +87,7 @@ class ErgoDSparkWorker(DSparkWorker):
             batch = attn_metadata.num_seqs
             rows = attn_metadata.all_rank_num_tokens
             if (
-                1 <= batch <= 10
+                (1 <= batch <= 10 or batch in (14, 16))
                 and rows is not None
                 and len(rows) == 16
                 and all(n == batch * 9 for n in rows)

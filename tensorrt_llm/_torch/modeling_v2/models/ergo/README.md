@@ -318,7 +318,9 @@ verification. Batch sizes count requests per rank after graph padding.
 * **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
   each rank can send MXFP8 rows directly to the expert owners.
   Paired shared experts support up to 16 requests when the exchange
-  has space for all nine rows per request on each rank.
+  has space for all nine rows per request on each rank. In these uniform
+  verification batches, the target normalizes four rows per thread block
+  and applies rotary positions on local layers.
   The owners return BF16 partial sums for an FP32 reduction.
   Local routing can change the order of nearly tied experts.
   Other batches use the gathered path. The residual kernel can prepare the
@@ -366,9 +368,10 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   and DP16 for up to 16 requests per rank. TP8 also splits the input
   projection of the drafter and can fuse its reductions with normalization.
 * DP16 can shard projections for uniform captured batches with direct
-  expert exchange. It splits the draft MLP within each tray for 1–10
-  requests per rank. For 2–10 requests, one batched matrix multiplication
-  computes both gate and up projections from the existing weight views.
+  expert exchange. It splits the draft MLP within each tray for 1–10,
+  14 or 16 requests per rank. For these batches with multiple requests,
+  one batched matrix multiplication computes the gate and up projections
+  from views of the same weights.
   For up to 16 requests, the five draft layers can share one expanded page
   table per step when their block layouts match.
   With penalties enabled and `acceptance_rate_window_size` unset or zero,
