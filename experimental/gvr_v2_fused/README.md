@@ -3,15 +3,16 @@
 
 # GVR_V2_Fused for CSA2 prefill
 
-This optional SM100 implementation fuses MXFP4 indexer scoring with candidate filtering for
+This optional SM100 implementation fuses MXFP4 indexer scoring with clean-room native GVR V2
+self-sampling, threshold-ladder streaming filtering, and exact crossing-bin refinement for
 Top-512. Queries share a dense, causal key prefix. The default CSA2 selector stays enabled
 until a worker explicitly opts in.
 
 ## Build and verify
 
-Use a TensorRT-LLM development environment with CUDA 13, CuTe DSL and Blackwell kernels.
-Run the following from the TensorRT-LLM repository root. The builder needs the matching
-source checkout. The verification scripts need an SM100 GPU.
+Use a TensorRT-LLM development environment with CUDA 13, CuTe DSL and SM100 support.
+Run the following from the TensorRT-LLM repository root. The verification scripts need
+an SM100 GPU.
 
 ```bash
 work=$(mktemp -d)
@@ -23,19 +24,19 @@ python3 experimental/gvr_v2_fused/verify_safety.py
 ```
 
 When building from a separate copy of this directory, pass
-`--source-root /path/to/TensorRT-LLM`. The builder reads the checkout's `LICENSE` and
-`tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk`. It adapts the reduction
-order and allocator in a private copy and checks that all expected sites match. A mismatch
-fails the build. Use a fresh output directory after changing source revisions.
+`--source-root /path/to/TensorRT-LLM` so the builder can copy the repository `LICENSE`.
+Use a fresh output directory after changing source revisions.
 
-The output is a Python package named `tllm_gvr_v2_fused`. It uses the installed TensorRT-LLM
-GVR selector and needs no separate FlashInfer checkout or extra C++ extension. The builder
-checks Python syntax. CuTe DSL compiles the kernels on first use.
+The output is a self-contained Python package named `tllm_gvr_v2_fused`. It uses only
+in-tree CuTe DSL kernels and requires no separate FlashInfer checkout, no patched
+ThrowawayTopK sources, and no extra C++ extension. The builder checks Python syntax;
+CuTe DSL compiles the kernels on first use.
 
 The tests compare selected scores against exactly representable dense scores and check
 bounds, uniqueness and padding. They also cover tied scores, changing request addresses,
-graph reuse, stream isolation, cache eviction and forced recovery. To test eager execution,
-run the scripts again with `TLLM_GVR_V2_FUSED_GRAPH=0`.
+graph reuse, stream isolation, cache eviction, extreme E8M0/subnormal ranges and forced
+recovery. To test eager execution, run the scripts again with
+`TLLM_GVR_V2_FUSED_GRAPH=0`.
 
 ## Enable and roll back
 
@@ -112,44 +113,45 @@ The result is a **borrowed** int32 tensor `[M, 512]` of logical key indices with
 Consume or copy it on the calling stream before the next call. The caller must order any
 producer work on other streams before dispatch and keep inputs alive until the copies finish.
 
-## Selection and ties
+## Native GVR V2 five-stage pipeline
 
-The sampler estimates a threshold per query. The sampler, filter and recovery kernels sum
-even and odd FP32 head contributions separately before combining them. The short path uses
-the in-tree MXFP4 filter with this reduction. For long prefixes, each query tile shares
-key loads across four queries and skips tiles beyond the causal bound.
+All five stages run inside a single CUDA Graph with Programmatic Dependent Launch (PDL):
 
-The long filter doubles positive dot products and halves the weights for the first 24 heads.
-Device checks run on every invocation. The checks also run when a graph replays with new data.
-A scale byte above 159 can trigger recovery. A finite nonzero weight smaller than 2⁻¹²⁵ in magnitude also triggers recovery.
-A key scale can affect every row. A query scale or weight affects only its row.
-Recovery applies the strict ReLU with the original weights.
-Supply valid MXFP4 data with finite scales, weights, dot products and accumulated scores.
-
-The filter writes scores and positions into bounded banks. The compaction kernel forms
-a smaller FP32 matrix for the GVR selector. If a bank overflows or a row has too few
-candidates, dense recovery reprocesses the affected rows in groups of four. Its temporary
-storage reuses the candidate arena.
-
-The final mapping kernel converts compact indices to logical key IDs. If one selected
-entry has the cutoff score, it prefers the largest logical ID with that score in the compact
-candidate set. Multiple selected ties keep the selector's choice. Equal scores may still
-produce different valid indices. Compare score multisets against identical masked logits
-and validate generated tokens separately.
+1. **`GvrV2ZeroCopyCheck` (`stage_check.py`)**: Scans `k_scale` for the global maximum UE8M0
+   exponent byte, resets `miss_q`, and pre-transposes key scales into `tcgen05` UTCCP layout.
+2. **`GvrV2SelfSampleAndLadder` (`self_sample_ladder.py`)**: Performs native GVR V2 P1
+   shared-K strided MXFP4 self-sampling (16 tiles × 128 keys = 2,048 samples per query) and
+   P2 256-bin `Hs` histogram + triple-target threshold ladder `[T, Tk, HIC, TSH]`. Computes
+   per-head Higham depth-18 FP16 upper-bound weights and threshold floor so no true Top-512
+   key can be missed. Rows with non-finite values, subnormal weights, or overflow risk are
+   flagged `row_bad` for exact fallback.
+3. **`GvrV2FusedStream7Q` (`stream_filter.py`)**: 7-query shared-K MXFP4 streaming filter
+   using `tcgen05` UMMA and pre-transposed UTCCP key scales. Evaluates certified FP16
+   upper-bound scores and emits compact 32-bit `(raw12 << 20 | key_id)` candidates into
+   per-row private banks using L2 evict-first stores.
+4. **`GvrV2VerifyAndRefine` (`verify_refine.py`)**: Overlaps with Stage-3 tail via PDL.
+   Verifies guards, bank capacity, and minimum candidate count (`>= 512`), prunes candidates
+   via a 4,096-bin `raw12` histogram, rescores surviving keys to exact 0.0-ULP FP32 via
+   `tcgen05` UMMA, and completes native GVR V2 P4/P5/P6 256-bin `Hv` histogram + crossing-bin
+   `Bx` tie-aware Top-512 harvest directly in shared memory.
+5. **`GvrV2ExactStreamFallback` (`exact_fallback.py`)**: Zero-host-sync single-pass exact
+   FP32 streaming Top-512 recovery for any row queued in `miss_q` (underflow, overflow,
+   extreme UE8M0 scales, subnormal/non-finite weights). Exits immediately (~1.3 µs) when
+   `miss_q[0] == 0`.
 
 ## Graph and handle lifetime
 
-The first call for a padded shape warms the kernels. The second records a private graph
-and replays it. Later calls replay it directly. Input copies happen on the caller's stream
-before each launch, outside the private graph. Recording uses a separate non-blocking stream.
-The cache retains static buffers and compiled plans without retaining request tensors.
+For `prefill_topk()`, the first call for a padded shape warms the kernels, the second
+records a private graph and replays it, and later calls replay it directly. Input copies
+run on the caller's stream before each launch, outside the private graph. Recording uses
+a separate non-blocking stream. The cache retains static buffers and compiled plans without
+retaining request tensors.
 
-For a caller-owned CUDA graph, use a non-default stream. Create
-`plan = make(q, q_scale, weights, k, k_scale, ends)` and call `plan()` once before capture.
-Capture `plan()` on that stream. It records the input copies and kernels directly. Keep the
-handle alive through the final replay and update its input buffers in place. A handle binds
-its tensors, host thread, CUDA device and stream. Replay on the same stream and serialize
-calls that share storage.
+For `make(q, q_scale, weights, k, k_scale, ends)`, 16-byte-aligned contiguous inputs are
+bound zero-copy directly into the kernels (unaligned inputs stage automatically). For a
+caller-owned CUDA graph, use a non-default stream, call `plan()` once before capture, and
+capture `plan()` on that stream. Keep the handle alive through the final replay and update
+its input buffers in place. A handle binds its tensors, host thread, CUDA device and stream.
 
 `graph_stats()` reads host counters for the current thread, device and stream. `capture`
 counts recordings with their initial replay, `replay` counts subsequent replays and
@@ -158,23 +160,20 @@ counts recordings with their initial replay, `replay` counts subsequent replays 
 
 ## Memory limits
 
-The process caches up to four thread, device and stream combinations. Each one owns GVR
-scratch and up to two growable arenas. Query rows are padded to a multiple of eight and keys
-to a multiple of 256. Arena capacity rounds rows up to a power of two with a minimum of 512.
-The following sizes cover the main static tensors in **one** arena.
+The process caches up to four thread, device and stream combinations. Each cache owns a
+single growable arena (no separate wide arena or 64-bit bank/score buffers). Query rows
+for `prefill_topk()` are padded to a multiple of eight and keys to a multiple of 256.
+Arena capacity rounds rows up to a power of two with a minimum of 512.
 
-| Prefix | Candidate slots per row | 8,192 rows | 65,536 rows |
-| --- | ---: | ---: | ---: |
-| Up to 393,216 keys | 9,216 | 1.22 GiB | 9.51 GiB |
-| Above 393,216 keys | 16,384 | 2.66 GiB | 21.01 GiB |
+| Candidate slots per row | 512 rows | 2,048 rows | 8,192 rows | 65,536 rows |
+| --- | ---: | ---: | ---: | ---: |
+| 16,384 (32-bit packed) | 0.08 GiB | 0.19 GiB | 0.57 GiB | 4.35 GiB |
 
-Allow additional space for model state, inputs, GVR scratch, per-plan queues, allocator
-rounding, compilation and CUDA graphs. Both arenas can remain live. External handles may
-retain previous allocations after eviction or growth.
+Allow additional space for model state, inputs, allocator rounding, compilation and CUDA
+graphs. External handles may retain previous allocations after eviction or growth.
 
-Each cache holds up to 640 padded plans by default. Set `TLLM_GVR_V2_FUSED_PLANS` to
-an integer from 1 to 1024 before import to limit plan retention. Reducing this limit
-can increase repeated warm-up and recording. It does not reduce the size of one arena.
-Larger row capacities retire the cached plans for the affected prefix range.
-After outstanding work finishes, release caller-owned graphs and handles, then call
-`clear_cache()` outside capture on each originating thread and stream to release its cache.
+Each cache holds up to 640 plans by default. Set `TLLM_GVR_V2_FUSED_PLANS` to an integer
+from 1 to 1024 before import to limit plan retention. Larger row capacities retire the
+cached plans for that cache. After outstanding work finishes, release caller-owned graphs
+and handles, then call `clear_cache()` outside capture on each originating thread and
+stream to release its cache.

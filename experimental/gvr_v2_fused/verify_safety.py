@@ -24,54 +24,83 @@ from tllm_gvr_v2_fused import clear_cache, graph_stats, make, prefill, prefill_t
 from verify_reuse import check_output, inputs
 
 
+def _pack_tau16(row_tau16: list[int], qb_alloc: int, device: torch.device) -> torch.Tensor:
+    """Pack per-row FP16 threshold bits into w_meta[:, 112:116] layout."""
+    packed = torch.zeros((qb_alloc, 4), dtype=torch.int64, device=device)
+    for row, bits in enumerate(row_tau16):
+        qb, q_i = divmod(row, 7)
+        word = q_i >> 1
+        shift = (q_i & 1) * 16
+        packed[qb, word] |= (bits & 0xFFFF) << shift
+    return packed.to(torch.int32)
+
+
 def check_forced(keys: int) -> None:
-    """Override only K2's cutoff to trigger K4 without corrupting K1's sample metadata."""
+    """Override Stage-1 tau16 to trigger underflow, overflow, mixed and empty recovery."""
     clear_cache()
-    args = inputs(16, keys, seed=83)
+    rows = 16
+    args = inputs(rows, keys, seed=83)
     handle = make(*args)
     pipeline = handle.pipeline
-    sample, emit = pipeline.sample, pipeline.filter
-    threshold = pipeline.engine.thresholds
-    counts = pipeline.counts
-    forced = torch.empty_like(threshold)
-    before = torch.empty_like(counts)
+    sample, stream_filter = pipeline.sample, pipeline.stream_filter
+    qb_alloc = pipeline.w_meta.shape[0]
+    num_banks = pipeline.num_banks
+    span = pipeline.span
+    tau_slice = pipeline.w_meta[:, 112:116]
+    bank_headers = pipeline.cand_banks[:rows, :num_banks]
+    forced = torch.empty_like(tau_slice)
+    before = torch.empty_like(bank_headers)
 
-    def sample_and_override():
-        sample()
-        threshold.copy_(forced)
+    def sample_and_override(cs):
+        sample(cs)
+        tau_slice.copy_(forced)
 
-    def emit_and_snapshot():
-        emit()
-        before.copy_(counts)
+    def filter_and_snapshot(cs):
+        stream_filter(cs)
+        before.copy_(bank_headers)
 
     # All injected operations target fixed addresses. Only their values change on replay.
     pipeline.sample = sample_and_override
-    pipeline.filter = emit_and_snapshot
-    for phase in ("underflow", "overflow", "mixed", "empty", "mixed"):
-        forced.fill_(2.0 if phase == "underflow" else -1.0)
-        ends = args[5]
-        ends[4:] = keys
-        if phase == "mixed":
-            ends[4:8] = 513
-            forced[8:12] = 2.0
-        elif phase == "empty":
-            ends[4:] = 512
-        ids = handle()
-        check_output(ids, args)
-        queue = handle.recovery_queue
-        tasks = int(queue[0].item())
-        expected = [] if phase == "empty" else [2, 3] if phase == "mixed" else [1, 2, 3]
-        assert sorted(queue[1 : tasks + 1].tolist()) == expected, (keys, phase, tasks)
-        if phase == "underflow":
-            assert (before[4:] == 0).all()
-        elif phase == "overflow":
-            assert (before[4:] < 0).all()
-        elif phase == "mixed":
-            assert (before[4:8] == 513).all()
-            assert (before[8:12] == 0).all()
-            assert (before[12:] < 0).all()
-    print("Recovery passed", keys, handle.route, graph_stats())
-    clear_cache()
+    pipeline.stream_filter = filter_and_snapshot
+    try:
+        hi_f16 = 0x7BFF  # +65504.0 (guarantees 0 candidates -> underflow)
+        lo_f16 = 0xFBFF  # -65504.0 (guarantees all keys pass -> overflow for keys > capacity)
+        for phase in ("underflow", "overflow", "mixed", "empty", "mixed"):
+            row_tau = [hi_f16 if phase == "underflow" else lo_f16] * rows
+            ends = args[5]
+            ends[4:] = keys
+            if phase == "mixed":
+                ends[4:8] = 513
+                for r in range(8, 12):
+                    row_tau[r] = hi_f16
+            elif phase == "empty":
+                ends[4:] = 512
+            forced.copy_(_pack_tau16(row_tau, qb_alloc, tau_slice.device))
+            ids = handle()
+            check_output(ids, args)
+            queue = handle.recovery_queue
+            tasks = int(queue[0].item())
+            if phase == "empty":
+                expected = []
+            elif phase == "mixed":
+                expected = list(range(8, 16))
+            else:
+                expected = list(range(4, 16))
+            assert sorted(queue[1 : tasks + 1].tolist()) == expected, (keys, phase, tasks)
+            row_totals = before.sum(dim=1)
+            row_overflow = (before > span).any(dim=1)
+            if phase == "underflow":
+                assert (row_totals[4:] == 0).all()
+            elif phase == "overflow":
+                assert row_overflow[4:].all()
+            elif phase == "mixed":
+                assert (row_totals[4:8] == 513).all() and not row_overflow[4:8].any()
+                assert (row_totals[8:12] == 0).all()
+                assert row_overflow[12:].all()
+        print("Recovery passed", keys, handle.route, graph_stats())
+    finally:
+        del pipeline.sample, pipeline.stream_filter
+        clear_cache()
 
 
 def check_lifetime() -> None:
@@ -128,7 +157,7 @@ def check_threads(shared: bool) -> None:
 
 
 def check_finite_scores() -> None:
-    """Keep the strict Top-512 set when doubling a finite dot product would overflow."""
+    """Keep the strict Top-512 set when FP16 approximation ranges or subnormal weights trigger guard."""
     clear_cache()
     keys = 65533
     generator = torch.Generator(device="cuda").manual_seed(321)
@@ -154,7 +183,7 @@ def check_finite_scores() -> None:
         w = torch.zeros((16, 32), device="cuda", dtype=torch.float32)
         w[:, 0] = 2.0**-12
         if qs_byte == 143:
-            # Halving this subnormal weight would round it to zero.
+            # Subnormal weight cannot be represented in FP16; must route to exact FP32 fallback.
             w[5, 0] = 2.0**-149
         ends = torch.full((16,), keys, device="cuda", dtype=torch.int32)
         got = prefill_topk(q, qs, w, k, ks, ends)

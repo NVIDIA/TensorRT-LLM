@@ -19,29 +19,28 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from prepare_kernels import prepare
-
 _ROOT = Path(__file__).resolve().parent
-_SOURCE = "tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk"
+_FILES = (
+    "NOTICE",
+    "prefill.py",
+    "primitives.py",
+    "stage_check.py",
+    "self_sample_ladder.py",
+    "stream_filter.py",
+    "verify_refine.py",
+    "exact_fallback.py",
+)
 
 
 def build(output: Path, source_root: Path = _ROOT.parents[1]) -> None:
-    """Publish a complete package without writing into the original kernel tree."""
+    """Publish a self-contained tllm_gvr_v2_fused package into output."""
     package = output / "tllm_gvr_v2_fused"
     if package.exists():
         raise FileExistsError(f"Use a new output directory. {package} already exists.")
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
-        prepare(source_root / _SOURCE, stage / "_kernels")
-        for name in (
-            "NOTICE",
-            "prefill.py",
-            "compact.py",
-            "guard.py",
-            "filter.py",
-            "filter_kernel.py",
-        ):
+        for name in _FILES:
             shutil.copyfile(_ROOT / name, stage / name)
         shutil.copyfile(source_root / "LICENSE", stage / "LICENSE")
         (stage / "__init__.py").write_text(
@@ -62,7 +61,7 @@ if __name__ == "__main__":
         "--source-root",
         type=Path,
         default=_ROOT.parents[1],
-        help="TensorRT-LLM checkout containing LICENSE and tensorrt_llm",
+        help="TensorRT-LLM checkout containing LICENSE",
     )
     args = parser.parse_args()
     build(args.output.resolve(), args.source_root.resolve())

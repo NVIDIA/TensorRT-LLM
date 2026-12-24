@@ -1,16 +1,6 @@
-Fused GVR V2 prefill kernels
+Native GVR V2 fused prefill kernels
 Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-FlashInfer
-Copyright 2025-2026 NVIDIA
-Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
-Copyright (c) 2026 by FlashInfer team.
-
-The optional package uses code from the TensorRT-LLM source tree at
-tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk.
-This tree includes FlashInfer code under the Apache License, Version 2.0.
-See LICENSE in the package. The build preserves the source headers.
-
-NVIDIA adapted the MXFP4 filter for shared-key prefill, causal tile bounds,
-and candidate output. The private sampler, filter and recovery paths use
-an even and odd head reduction. The private plan uses a stream-local allocator.
+This optional package provides standalone SM100 CuTe DSL kernels for native
+GVR V2 fused MXFP4 prefill Top-512 selection under the Apache License,
+Version 2.0. See LICENSE in the package.

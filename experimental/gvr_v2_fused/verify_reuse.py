@@ -19,38 +19,6 @@ import weakref
 
 import torch
 from tllm_gvr_v2_fused import clear_cache, graph_stats, make, prefill_topk
-from tllm_gvr_v2_fused.compact import compile_compaction
-
-
-def check_cutoff() -> None:
-    """Cover single and multiple selected ties plus the tiny and recovery cases."""
-    _, remap = compile_compaction(8, torch.cuda.current_device())
-    logical = torch.arange(1024, device="cuda", dtype=torch.int32)
-    positions = logical.expand(8, -1).contiguous()
-    chosen = positions[:, :512].contiguous()
-    out = torch.empty_like(chosen)
-    scores = torch.zeros((8, 1024), device="cuda")
-    scores[:, :511] = 2
-    scores[:, 511] = 1
-    scores[:, 777] = 1
-    scores[:, 892] = 1
-    positions[:, 777] = 1001
-    positions[:, 1001] = 777
-    scores[1, 510] = 1
-    chosen[2, 511] = -1
-    lengths = torch.full((8,), 1024, dtype=torch.int32, device="cuda")
-    ends = lengths.clone()
-    ends[3] = 17
-    lengths[4] = 0
-    lengths[5] = 777
-    expected = chosen.clone()
-    expected[:, 511] = 1001
-    expected[1, 511] = expected[5, 511] = 511
-    expected[2, 511] = -1
-    expected[3, 17:] = -1
-    expected[4].fill_(-1)
-    remap(scores, chosen, positions, lengths, ends, out)
-    torch.testing.assert_close(out, expected)
 
 
 def inputs(rows: int, keys: int, seed: int) -> tuple[torch.Tensor, ...]:
@@ -76,7 +44,35 @@ def check_output(ids: torch.Tensor, args: tuple[torch.Tensor, ...]) -> None:
     ordered = ids.sort(dim=1).values
     assert ((ids >= -1) & (ids < ends[:, None])).all()
     assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()
+    torch.testing.assert_close((ids >= 0).sum(1).int(), ends.clamp_max(512))
     torch.testing.assert_close(selected.sort(descending=True).values, ref, atol=0, rtol=0)
+
+
+def check_cutoff_ties() -> None:
+    """Cover single/multi crossing-bin ties, all-equal ties, and short-row padding."""
+    clear_cache()
+    rows, keys = 16, 16384
+    q = torch.full((rows, 32, 64), 0x22, device="cuda", dtype=torch.int8)
+    qs = torch.full((rows, 32), 0x7F7F7F7F, device="cuda", dtype=torch.int32)
+    w = torch.full((rows, 32), 1 / 4096, device="cuda", dtype=torch.float32)
+    ks = torch.full((keys,), 0x7F7F7F7F, device="cuda", dtype=torch.int32)
+    ends = torch.full((rows,), keys, device="cuda", dtype=torch.int32)
+    ends[:5] = torch.tensor([0, 1, 17, 511, 512], device="cuda", dtype=torch.int32)
+    ends[5] = 513
+
+    # Case 1: Heavy tie cluster spanning the 512th cutoff (500 high keys + 1000 tied cutoff keys).
+    k = torch.zeros((keys, 64), device="cuda", dtype=torch.int8)
+    k[:500, :4] = 0x22
+    k[500:1500, :2] = 0x22
+    args = (q, qs, w, k, ks, ends)
+    check_output(prefill_topk(*args), args)
+
+    # Case 2: All keys tied (triggers bank overflow -> exact single-pass fallback).
+    k_all_tied = torch.full((keys, 64), 0x22, device="cuda", dtype=torch.int8)
+    args_tied = (q, qs, w, k_all_tied, ks, ends)
+    check_output(prefill_topk(*args_tied), args_tied)
+    print("Cutoff tie and short-row checks passed")
+    clear_cache()
 
 
 def check_private() -> None:
@@ -130,6 +126,6 @@ def check_external() -> None:
 
 
 if __name__ == "__main__":
-    check_cutoff()
+    check_cutoff_ties()
     check_private()
     check_external()
