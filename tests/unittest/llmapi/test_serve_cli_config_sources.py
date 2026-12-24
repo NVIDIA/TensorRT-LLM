@@ -662,3 +662,153 @@ def test_serve_preserves_yaml_cli_and_set_precedence_with_pre_extracted_server_y
     assert call["llm_args"]["max_num_tokens"] == 2048
     assert "allow_request_chat_template" not in call["llm_args"]
     assert "internal_request_auth_key" not in call["llm_args"]
+
+
+def test_pre_extracted_server_yaml_with_overrides_resolves_identically_and_rejects_mismatch() -> (
+    None
+):
+    raw_yaml = {
+        "max_batch_size": 16,
+        "kv_cache_config": {"enable_block_reuse": False},
+        "allow_request_chat_template": True,
+        "internal_request_auth_key": "key-x",
+    }
+    snapshot = copy.deepcopy(raw_yaml)
+    overrides = (
+        ConfigOverride(("max_batch_size",), 32),
+        ConfigOverride(("kv_cache_config", "free_gpu_memory_fraction"), 0.7),
+    )
+    extracted = extract_server_yaml("serve", raw_yaml, overrides=overrides)
+    assert raw_yaml == snapshot
+    assert extracted.applied_overrides == overrides
+    assert dict(extracted.remaining_yaml) == {
+        "max_batch_size": 32,
+        "kv_cache_config": {"enable_block_reuse": False, "free_gpu_memory_fraction": 0.7},
+    }
+
+    cli_llm_args = {
+        "max_batch_size": 8,
+        "kv_cache_config": KvCacheConfig(free_gpu_memory_fraction=0.5, dtype="fp8"),
+    }
+    cli_explicit = frozenset({"max_batch_size", "free_gpu_memory_fraction", "kv_cache_dtype"})
+    sources = ConfigSources(
+        command="serve",
+        yaml=extracted,
+        cli_llm_args=cli_llm_args,
+        cli_explicit=cli_explicit,
+        overrides=overrides,
+    )
+    direct = ConfigSources(
+        command="serve",
+        yaml=raw_yaml,
+        cli_llm_args=cli_llm_args,
+        cli_explicit=cli_explicit,
+        overrides=overrides,
+    ).resolve()
+    first = sources.resolve()
+    second = sources.resolve()
+    assert first == direct
+    assert second == direct
+    assert first.llm_args is not second.llm_args
+    assert first.llm_args["max_batch_size"] == 32
+    assert first.llm_args["kv_cache_config"] == {
+        "free_gpu_memory_fraction": 0.7,
+        "dtype": "fp8",
+        "enable_block_reuse": False,
+    }
+
+    with pytest.raises(ValueError, match="overrides do not match"):
+        ConfigSources(
+            command="serve",
+            yaml=extracted,
+            cli_llm_args=cli_llm_args,
+            cli_explicit=cli_explicit,
+        ).resolve()
+
+    with pytest.raises(ValueError, match="overrides do not match"):
+        ConfigSources(
+            command="serve",
+            yaml=extracted,
+            cli_llm_args=cli_llm_args,
+            cli_explicit=cli_explicit,
+            overrides=(ConfigOverride(("max_batch_size",), 64),),
+        ).resolve()
+
+
+def test_serve_validates_set_overrides_before_gpu_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _record_launcher(monkeypatch, "serve", "launch_server")
+    monkeypatch.setattr(inspect.getmodule(get_llm_args), "device_count", lambda: 0)
+    config = tmp_path / "serve.yaml"
+    config.write_text("max_batch_size: 8\n", encoding="utf-8")
+
+    with pytest.raises(
+        click.BadParameter,
+        match="Cannot set a child of configuration path 'max_batch_size'",
+    ) as info:
+        main(
+            args=[
+                "serve",
+                "org/model-x",
+                "--config",
+                str(config),
+                "--set",
+                "max_batch_size.child=1",
+            ],
+            standalone_mode=False,
+        )
+    assert info.value.param_hint == "--set"
+    assert calls == []
+
+
+def test_serve_validates_server_only_yaml_before_set_override_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _record_launcher(monkeypatch, "serve", "launch_server")
+    monkeypatch.setattr(inspect.getmodule(get_llm_args), "device_count", lambda: 0)
+    config = tmp_path / "serve.yaml"
+    config.write_text(
+        'allow_request_chat_template: "yes"\nmax_batch_size: 8\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="allow_request_chat_template must be a boolean, got str"):
+        main(
+            args=[
+                "serve",
+                "org/model-x",
+                "--config",
+                str(config),
+                "--set",
+                "max_batch_size.child=1",
+            ],
+            standalone_mode=False,
+        )
+    assert calls == []
+
+
+def test_serve_nested_set_still_beats_explicit_convenience_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _record_launcher(monkeypatch, "serve", "launch_server")
+    config = tmp_path / "serve.yaml"
+    config.write_text("kv_cache_config:\n  enable_block_reuse: false\n", encoding="utf-8")
+
+    main(
+        args=[
+            "serve",
+            "org/model-x",
+            "--config",
+            str(config),
+            "--free_gpu_memory_fraction",
+            "0.5",
+            "--set",
+            "kv_cache_config.free_gpu_memory_fraction=0.7",
+        ],
+        standalone_mode=False,
+    )
+
+    [call] = calls
+    assert call["llm_args"]["kv_cache_config"]["free_gpu_memory_fraction"] == 0.7
+    assert call["llm_args"]["kv_cache_config"]["enable_block_reuse"] is False

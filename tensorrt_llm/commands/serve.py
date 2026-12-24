@@ -2035,7 +2035,7 @@ def serve(
                 pass
         nonlocal server_role, allow_request_chat_template
         extracted_yaml = ConfigSources.extract_server_yaml(
-            "serve", raw_llm_args_extra_dict)
+            "serve", raw_llm_args_extra_dict, overrides=parsed_config_overrides)
         env_overrides = extracted_yaml.remaining_yaml.get("env_overrides")
         if isinstance(env_overrides, dict):
             try:

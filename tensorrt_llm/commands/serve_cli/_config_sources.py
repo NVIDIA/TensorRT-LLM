@@ -61,10 +61,17 @@ class ExtractedServerYaml:
     server_yaml: Mapping[str, Any]
     """Per early-extracted server YAML key of the subcommand: its validated YAML value, or its default."""
     remaining_yaml: Mapping[str, Any]
-    """Copy of the YAML mapping with early-extracted server-only keys removed."""
+    """Copy of the YAML mapping with early-extracted server-only keys removed and any
+    early-applied ``--set`` overrides applied."""
+    applied_overrides: tuple[ConfigOverride, ...] = ()
+    """The ``--set`` overrides already applied to ``remaining_yaml``."""
 
 
-def extract_server_yaml(command: ServeCommand, yaml: Mapping[str, Any]) -> ExtractedServerYaml:
+def extract_server_yaml(
+    command: ServeCommand,
+    yaml: Mapping[str, Any],
+    overrides: Sequence[ConfigOverride] = (),
+) -> ExtractedServerYaml:
     """Extract and validate ``command``'s early server-only YAML keys without mutating ``yaml``."""
     remaining = dict(yaml)
     server_yaml: dict[str, Any] = {}
@@ -76,10 +83,14 @@ def extract_server_yaml(command: ServeCommand, yaml: Mapping[str, Any]) -> Extra
         if option.yaml_validator is not None:
             value = option.yaml_validator(value)
         server_yaml[key] = value
+    applied_overrides = tuple(overrides)
+    if applied_overrides:
+        remaining = _apply_overrides(remaining, applied_overrides)
     return ExtractedServerYaml(
         command=command,
         server_yaml=server_yaml,
         remaining_yaml=remaining,
+        applied_overrides=applied_overrides,
     )
 
 
@@ -112,30 +123,44 @@ class ConfigSources:
     """The parsed ``--set`` assignments (``serve`` only)."""
 
     @staticmethod
-    def extract_server_yaml(command: ServeCommand, yaml: Mapping[str, Any]) -> ExtractedServerYaml:
+    def extract_server_yaml(
+        command: ServeCommand,
+        yaml: Mapping[str, Any],
+        overrides: Sequence[ConfigOverride] = (),
+    ) -> ExtractedServerYaml:
         """Extract and validate ``command``'s early server-only YAML keys without mutating ``yaml``."""
-        return extract_server_yaml(command, yaml)
+        return extract_server_yaml(command, yaml, overrides=overrides)
 
     def resolve(self) -> ResolvedConfig:
         """Apply the precedence and return new mappings."""
+        overrides = tuple(self.overrides)
         if isinstance(self.yaml, ExtractedServerYaml):
             if self.yaml.command != self.command:
                 raise ValueError(
                     f"ExtractedServerYaml for {self.yaml.command!r} cannot be resolved "
                     f"for {self.command!r}."
                 )
+            if self.yaml.applied_overrides and self.yaml.applied_overrides != overrides:
+                raise ValueError(
+                    "ExtractedServerYaml overrides do not match ConfigSources.overrides."
+                )
             extracted = self.yaml
+            yaml = (
+                dict(extracted.remaining_yaml)
+                if extracted.applied_overrides
+                else _apply_overrides(extracted.remaining_yaml, overrides)
+            )
         else:
-            extracted = extract_server_yaml(self.command, self.yaml)
+            extracted = extract_server_yaml(self.command, self.yaml, overrides=overrides)
+            yaml = dict(extracted.remaining_yaml)
         server_yaml = dict(extracted.server_yaml)
-        yaml = _apply_overrides(extracted.remaining_yaml, self.overrides)
         explicit = set(self.cli_explicit) - {
-            override.path[0] for override in self.overrides if len(override.path) == 1
+            override.path[0] for override in overrides if len(override.path) == 1
         }
         merged = update_llm_args_with_extra_dict(
             dict(self.cli_llm_args), yaml, explicit_cli_keys=explicit
         )
-        merged = _apply_overrides(merged, self.overrides)
+        merged = _apply_overrides(merged, overrides)
         return ResolvedConfig(llm_args=merged, server_yaml=server_yaml, llm_yaml=yaml)
 
 
