@@ -526,10 +526,11 @@ async def async_benchmark(
 
             if duration is None:
                 assert finished_requests == len(requests), "Benchmark failed"
-            elif finished_requests == 0 and backend._duration_exceeded():
+            elif (finished_requests == 0 and backend._duration_exceeded()
+                  and not backend._task_errors):
                 # The deadline dropped every request, so there is nothing to
-                # report. If the requests failed instead, backend.stop()
-                # raises their error.
+                # report. When a request failed, backend.stop() raises that
+                # error instead.
                 raise RuntimeError(
                     "No requests completed before the benchmark deadline. "
                     "Increase --duration to allow requests to finish.")
