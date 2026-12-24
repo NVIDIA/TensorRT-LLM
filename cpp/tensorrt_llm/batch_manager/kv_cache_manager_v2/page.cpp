@@ -20,9 +20,12 @@
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/kvCache.h"        // for KvCache
 #include "kv_cache_manager_v2/storageManager.h" // for StorageManager
+#include "kv_cache_manager_v2/utils/math.h"
 #include "kv_cache_manager_v2/utils/prefetch.h"
 
 #include "tensorrt_llm/common/assert.h"
+
+#include <algorithm>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
@@ -570,6 +573,101 @@ void SharedPageLock::releasePageIndex()
     (void) expectedBaseIndex;
 }
 
+namespace
+{
+// A transfer can evict host pages to make room for a prefix before it frees its own source slots.
+// Restore large prefixes in at most four batches. Each batch can reuse the previous batch's host slots.
+void restorePrefixBatches(StorageManager& storage, std::vector<SharedPtr<Page>> const& pages,
+    TypedVec<PoolGroupIndex, SlotCount>& requirements, MigrationRecorder const& onMove, DropRecorder const& onDrop)
+{
+    constexpr CacheLevel kHostLevel{1};
+    constexpr SlotCount kMinRestorePages = 1024;
+    constexpr SlotCount kMaxBatches = 4;
+    if (pages.size() < slotCountToSizeT(kMinRestorePages) || !storage.isLastLevel(kHostLevel)
+        || std::none_of(requirements.begin(), requirements.end(), [](SlotCount n) { return n >= kMinRestorePages; })
+        || storage.numLocalityDomains() != 1 || storage.cacheTier(kHostLevel) != CacheTier::HOST_MEM
+        || storage.sparseBackingMedium().has_value() || storage.hostDropAsync())
+    {
+        return;
+    }
+
+    std::optional<LifeCycleId> fullAttention;
+    for (LifeCycleId id{0}; id < storage.numLifeCycles(); ++id)
+    {
+        auto const* attn = std::get_if<AttnLifeCycle>(&storage.getLifeCycle(id));
+        if (!attn)
+        {
+            return;
+        }
+        if (!attn->windowSize && attn->reusePolicy == ReusePolicy::REQUIRED)
+        {
+            fullAttention = id;
+        }
+    }
+    if (!fullAttention)
+    {
+        return;
+    }
+    auto const hotGroup = storage.getPoolGroupIndex(kHotLevel, *fullAttention);
+    auto const total = requirements[hotGroup];
+    if (total < kMinRestorePages)
+    {
+        return;
+    }
+
+    // Each batch must release host slots in the same pool that receives the next group of evictions.
+    auto const hostGroup = storage.getPoolGroupIndex(kHostLevel, *fullAttention);
+    auto const exclusive = [&](CacheLevel level, PoolGroupIndex group)
+    {
+        auto const& mapping = storage.lifeCycleGrouping(level);
+        return std::count(mapping.begin(), mapping.end(), group) == 1;
+    };
+    if (!exclusive(kHotLevel, hotGroup) || !exclusive(kHostLevel, hostGroup))
+    {
+        return;
+    }
+    auto const gpuStats = storage.getStatistics(kHotLevel, hotGroup);
+    if (total > gpuStats.available() || total <= gpuStats.free)
+    {
+        return;
+    }
+    auto const freeSlots = gpuStats.free + storage.getStatistics(kHostLevel, hostGroup).free;
+    if (total <= freeSlots)
+    {
+        return;
+    }
+
+    // Use all free slots in the first batch. Limit the number of transfers when both pools are full.
+    auto const width = std::max(freeSlots, divUp(total, kMaxBatches));
+    std::vector<SharedPtr<Page>> batch;
+    batch.reserve(slotCountToSizeT(width));
+    // Reserve all other pools before the first transfer. A pool with held pages can reject the request.
+    auto demand = requirements;
+    demand[hotGroup] = width;
+    for (auto const& page : pages)
+    {
+        if (page->lifeCycle != *fullAttention || page->cacheLevel != kHostLevel)
+        {
+            continue;
+        }
+        batch.push_back(page);
+        if (batch.size() != slotCountToSizeT(width))
+        {
+            continue;
+        }
+        storage.prepareFreeSlots(kHotLevel, demand, onMove, onDrop);
+        storage.batchedMigrate(kHotLevel, batch, onMove);
+        requirements[hotGroup] -= width;
+        // The caller restores the last batch with the other pools. It skips pages already on the device.
+        if (requirements[hotGroup] <= width)
+        {
+            break;
+        }
+        batch.clear();
+    }
+}
+} // namespace
+
 // ---------------------------------------------------------------------------
 // batchedLockPages
 // ---------------------------------------------------------------------------
@@ -629,6 +727,7 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         for (auto const& page : pages)
             if (page->cacheLevel != kHotLevel)
                 ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
+        restorePrefixBatches(*storeMgr, pages, requirements, migrationRecorder, dropRecorder);
         storeMgr->prepareFreeSlots(
             kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
         storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
