@@ -265,6 +265,12 @@ with matching final-flush tokens, and the configured number of worker hosts. Ext
 PID collisions between nodes and repeated intermediate inputs cannot fill in a
 missing rank proof. The diagnostics do not feed CBTS selection.
 
+For CUDA Graph replay capture in `libcbts_cuda_hook.so`, single-node parameter updates
+(`cudaGraphExecKernelNodeSetParams` / `cuGraphExecKernelNodeSetParams`) conservatively retain the
+union of old and new kernel names on that executable handle (avoiding per-node handle maps while
+guaranteeing the updated kernel is never missed), whereas whole-graph `GraphExecUpdate` replaces
+the handle's kernel set from the walked update graph.
+
 ### First post-merge verification
 
 On the first official post-merge run, check all twelve stage result archives and

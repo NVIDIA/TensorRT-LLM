@@ -41,13 +41,14 @@ CBTS narrows the command-selected stage set. If it cannot make a selection, CI k
 
 ## Rules
 
-Eleven rules, registered in `cbts/command/main.py::RULE_CLASSES`:
+Twelve rules, registered in `cbts/command/main.py::RULE_CLASSES`:
 
 | Rule | Scope | Files |
 |---|---|---|
 | `PythonFormattingRule` | `noop` | Python files whose patch is a verified pure reformat: identical complete ASTs (docstrings and type comments included) and unchanged comments |
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
+| `CppTestsRule` | `cpptestsonly` | `cpp/tests/**` (excl. docs and out-of-scope metadata; wrapper-only controls require verified wrapper-only consumers: resolves CMake `add_subdirectory` targets to `cpp/test_unit_tests.py` and `cpp/test_multi_gpu.py`, widens C++ test headers/CMake to all C++ wrappers, and returns `scope=null` baseline fallback on shared resources such as `cpp/tests/resources/**` consumed by Python tests) |
 | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `VisualGenRule` | `visualgenonly` | VG source, including `tensorrt_llm/serve/api/visual_gen/**`, the exact VG serve schema, and the native build files VG shares with Modeling V2 (`cpp/cmake/modules/modeling_v2.cmake`, `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`); public VG/media changes also keep full CPU and shared serving tests, package sanity, and performance sanity; missing required validation forces fallback |
 | `SpecDecRule` | `specdeconly` | `tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py` (excl. docs; other suffixes incl. images kept as potential test fixtures) |
@@ -65,6 +66,7 @@ See `cbts/rules/README.md` for per-rule logic.
 |---|---|
 | `waiveonly` | `WaivesRule` fired solo: PR only edits `waives.txt`. |
 | `testdefonly` | `TestsDefRule` fired solo: PR only edits files under `tests/**/*`. |
+| `cpptestsonly` | `CppTestsRule` fired solo: wrapper-only controls require verified wrapper-only consumers; narrows only verified C++ GoogleTest files under `cpp/tests/**` (proven no-L0 targets compiled in build yield `noop`, while shared resources under `cpp/tests/resources/**` fall back to baseline). |
 | `testlistonly` | `TestListRule` fired solo: PR only adds entries under `tests/integration/test_lists/test-db/*.yml`. |
 | `visualgenonly` | `VisualGenRule` fired solo. Migrated VisualGen target changes select the mirrored target suite. Family and catalog changes include importing target suites, including VisualGen consumers of the LLM catalog and OpWrapper. Other internal VG changes, including the isolated HTTP serving package, select VG test entries; schema changes also retain schema validation. Public VG/media changes additionally retain the complete CPU suite, shared serving integration tests, package sanity, and performance sanity. Missing required validation forces `null` fallback. |
 | `specdeconly` | `SpecDecRule` fired solo: PR only touches speculative-decoding source paths (`tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py`; excl. docs). Narrows to blocks containing spec-dec test entries (eagle / medusa / redrafter / ngram / draft-target-model / MTP). |
@@ -72,7 +74,7 @@ See `cbts/rules/README.md` for per-rule logic.
 | `agentflowonly` | `AgentFlowRule` fired solo: PR only touches `agent-flow/**` source or test files (excl. docs). Runs `CPU-AgentFlow-UnitTest`. |
 | `openengineonly` | `OpenEngineRule` fired solo: PR only touches `tensorrt_llm/grpc/openengine/**` source files (excl. docs). Narrows to the registered OpenEngine unit tests: the stub-based ones on matching `CPU-Generic-*` stages, plus `test_capability_conformance.py` on `A10-PyTorch-*`, which needs a GPU. |
 | `docsonly` | `DocsRule` fired solo: all documentation changes run `CPU-Build_Docs`; changes under `docs/**` also run registered documentation-related CPU tests on matching `CPU-Generic-*` stages. Docs-only orchestration skips the SBSA track, so its resolved ARM stage is not launched. |
-| `testsonly` | Multiple rules from the testsonly family fired (`waiveonly`, `testdefonly`, `testlistonly`, `visualgenonly`, `specdeconly`, `modelingv2only`, `agentflowonly`, `openengineonly`, `docsonly`); their narrows union. |
+| `testsonly` | Multiple rules from the testsonly family fired (`waiveonly`, `testdefonly`, `cpptestsonly`, `testlistonly`, `visualgenonly`, `specdeconly`, `modelingv2only`, `agentflowonly`, `openengineonly`, `docsonly`); their narrows union. |
 | `noop` | Rule(s) claimed files without contributing tests. No implicit CPU tests. CBTS infrastructure changes explicitly select CPU scripts tests with `testsonly` scope. |
 | `null` (fallback) | A rule cannot decide, scopes don't combine, or there are unhandled files. Groovy defers to baseline filter chain. |
 
@@ -113,6 +115,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── _helpers.py    diff iteration + lookup-into-block_filters + stages_by_yaml_stem
 │   │   ├── waives.py
 │   │   ├── tests_def.py
+│   │   ├── cpp_tests.py
 │   │   ├── test_list.py
 │   │   ├── visual_gen.py
 │   │   ├── spec_dec.py
@@ -127,6 +130,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── selection/
 │   │   │   ├── SELECTION.md  how a decision is made: qualname concepts, decline gates, narrowing
 │   │   │   ├── selector.py   CoverageSelector.decide(): changed lines → qualnames → impacted / skippable per stage family
+│   │   │   ├── native_file_selector.py  pre-merge mechanical gates + file-v2 TouchDB lookup for C/C++/CUDA files
 │   │   │   ├── python_change_analysis.py  shared AST scopes, bindings, and local dependencies
 │   │   │   └── touch_db.py   read-only accessor over cbts_touchmap.sqlite + the untrusted-capture signals
 │   │   └── collection/    post-merge collection that produces the touch DB (see its README / COLLECTION.md)
@@ -140,8 +144,10 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
 │           │   └── explain.py  `coverage selection explain` — explain one commit's decision case by case (delegates to CoverageSelector)
 │           └── collection/
-│               ├── pystart_report.py    `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
-│               └── compact_touch_db.py  `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
+│               ├── pystart_report.py      `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
+│               ├── native_build_graph.py  `coverage collection native-build-graph` — extract CMake, Ninja, and ELF native build graph
+│               ├── toolchain_probe.py     `coverage collection toolchain-probe` — probe compiler/CUDA ABI and dynamic repo couplings
+│               └── compact_touch_db.py    `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
 └── cbts_injectors/        bare-importable guest hooks (NOT part of the `cbts` package)
     ├── sitecustomize.py   loaded automatically by Python's `site` machinery in every instrumented subprocess
     └── cbts_plugin.py     pytest plugin, loaded via `-p cbts_plugin`

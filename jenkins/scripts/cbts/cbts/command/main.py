@@ -30,6 +30,7 @@ Run from the TRT-LLM repo root or pass --repo-root.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -47,6 +48,12 @@ from cbts.blocks import (
     parse_stages_from_groovy,
     write_filtered_test_db,
 )
+from cbts.coverage.collection.compact_db import database_sha1
+from cbts.coverage.selection.native_file_selector import (
+    DEFAULT_NATIVE_MODE,
+    NATIVE_MODES,
+    NATIVE_NEEDS_DIFF_FOR,
+)
 from cbts.coverage.tier import (
     DEFAULT_NO_DATA_POLICY,
     NO_DATA_POLICIES,
@@ -60,6 +67,7 @@ from cbts.python_docstring_analysis import split_docstring_diff
 from cbts.rules._helpers import iter_diff_changes, strip_noop_diff_lines
 from cbts.rules.agent_flow import AgentFlowRule
 from cbts.rules.base import PRInputs, Rule, RuleResult, format_reason
+from cbts.rules.cpp_tests import CppTestsRule
 from cbts.rules.docs import DocsRule
 from cbts.rules.modeling_v2 import ModelingV2Rule
 from cbts.rules.openengine import OpenEngineRule
@@ -71,6 +79,18 @@ from cbts.rules.tests_def import TestsDefRule
 from cbts.rules.visual_gen import VisualGenRule
 from cbts.rules.waives import WaivesRule
 
+__all__ = [
+    "COVERAGE_NEEDS_DIFF_FOR",
+    "RULE_CLASSES",
+    "SelectionResult",
+    "Selector",
+    "_load_pr_inputs",
+    "build_rules",
+    "evaluate_tier1_and_preflight",
+    "main",
+    "resolve_checkout_paths",
+]
+
 # Files the coverage tier maps to qualnames; without their diffs it stays file-level.
 COVERAGE_NEEDS_DIFF_FOR: tuple[str, ...] = ("**/*.py",)
 
@@ -81,6 +101,7 @@ RULE_CLASSES: list[type[Rule]] = [
     PythonFormattingRule,
     WaivesRule,
     TestsDefRule,
+    CppTestsRule,
     TestListRule,
     VisualGenRule,
     SpecDecRule,
@@ -101,6 +122,7 @@ def build_rules(
         PythonFormattingRule(),
         WaivesRule(yaml_index, stages),
         TestsDefRule(yaml_index, stages, repo_root=repo_root),
+        CppTestsRule(yaml_index, stages, repo_root=repo_root),
         TestListRule(yaml_index, stages, repo_root=repo_root),
         VisualGenRule(yaml_index, stages, repo_root=repo_root),
         SpecDecRule(yaml_index, stages),
@@ -189,38 +211,52 @@ class SelectionResult:
         return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def _load_coverage_db_meta(path: Optional[str]) -> dict:
-    """artifact.py's selection JSON; empty when absent or unreadable."""
+def _load_coverage_db_meta(path: Optional[str]) -> tuple[dict, Optional[str]]:
+    """artifact.py's selection JSON and a load error; `({}, None)` when no path is given.
+
+    An unreadable or non-object sidecar yields `({}, error)` so the coverage tier declines
+    instead of treating a broken sidecar as an absent one.
+    """
     if not path:
-        return {}
+        return {}, None
     try:
         data = json.loads(Path(path).read_text())
     except (OSError, json.JSONDecodeError) as e:
         print(f"coverage DB meta unreadable ({path}): {e}", file=sys.stderr)
-        return {}
-    return data if isinstance(data, dict) else {}
+        return {}, f"coverage DB metadata unreadable ({path})"
+    if not isinstance(data, dict):
+        return {}, f"coverage DB metadata must be a JSON object ({path})"
+    return data, None
+
+
+_DECLINE_CATEGORY_MAP = (
+    ("a rule forced fallback", "rule_forced_fallback"),
+    ("no residual", "no_residual"),
+    ("non-core-Python residual file", "non_core_python"),
+    ("non-Python residual file", "non_python"),
+    ("shared test infrastructure change", "shared_test_infrastructure"),
+    ("zero-touch residual file", "zero_touch"),
+    ("native_zero_recorded_tests", "zero_touch"),
+    ("no usable diff", "no_usable_diff"),
+    ("native_no_diff", "no_usable_diff"),
+    ("import-executed change", "import_executed"),
+    ("unparsable source", "unparsable_source"),
+    ("native_unparsable", "unparsable_source"),
+    ("closure change", "closure_change"),
+    ("native_db_unavailable", "native_db_unavailable"),
+    ("native_untracked_or_build_file", "native_untracked"),
+    ("native_dlopen_initializer", "native_dlopen_init"),
+    ("native_include_topology_changed", "native_include_changed"),
+    ("native_preprocessor_changed", "native_include_changed"),
+    ("native_binding_or_ctor_changed", "native_binding_or_ctor"),
+    ("native_db_drift_conflict", "native_drift_conflict"),
+    ("coverage DB metadata", "metadata_mismatch"),
+    ("coverage tier errored", "tier_error"),
+)
 
 
 def _coverage_decline_category(reason: str) -> str:
-    """Map a human-readable Tier-2 decline reason to a stable telemetry category."""
-    categories = (
-        ("a rule forced fallback", "rule_forced_fallback"),
-        ("no residual", "no_residual"),
-        ("non-core-Python residual file", "non_core_python"),
-        ("non-Python residual file", "non_python"),
-        ("shared test infrastructure change", "shared_test_infrastructure"),
-        ("zero-touch residual file", "zero_touch"),
-        ("no usable diff", "no_usable_diff"),
-        ("import-executed change", "import_executed"),
-        ("unparsable source", "unparsable_source"),
-        ("closure change", "closure_change"),
-        ("coverage tier errored", "tier_error"),
-    )
-    return (
-        next((category for text, category in categories if text in reason), "other")
-        if reason
-        else ""
-    )
+    return next((c for k, c in _DECLINE_CATEGORY_MAP if k in reason), "other") if reason else ""
 
 
 def _rule_reason(rule, r) -> dict:
@@ -239,6 +275,7 @@ _TESTSONLY_FAMILY: frozenset[str] = frozenset(
         "testsonly",
         "waiveonly",
         "testdefonly",
+        "cpptestsonly",
         "testlistonly",
         "visualgenonly",
         "specdeconly",
@@ -365,7 +402,10 @@ class Selector:
 
 
 def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
-    data = json.loads(input_json_path.read_text())
+    return _load_pr_inputs_from_dict(json.loads(input_json_path.read_text()), repo_root)
+
+
+def _load_pr_inputs_from_dict(data: dict, repo_root: Path) -> PRInputs:
     # Pre-strip blank- and comment-only `+/-` lines once so every rule
     # sees a "meaningful changes only" diff. Avoids spurious anchor
     # walk-up and stage-select misfires from cosmetic edits.
@@ -403,6 +443,241 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
         docstring_only_files=docstring_only_files,
         formatting_only_files=formatting_only_files,
     )
+
+
+def resolve_checkout_paths(
+    repo_root: str | Path, test_db: Optional[str] = None, groovy_file: Optional[str] = None
+) -> tuple[Path, Path, Path]:
+    repo = Path(repo_root).resolve()
+    return (
+        repo,
+        Path(test_db) if test_db else repo / "tests/integration/test_lists/test-db",
+        Path(groovy_file) if groovy_file else repo / "jenkins/L0_Test.groovy",
+    )
+
+
+def _attach_fallback_decline(reasons: list[dict], decline_note: str) -> None:
+    if decline_note:
+        for item in reasons:
+            if isinstance(item, dict) and item.get("source") == "fallback":
+                item["coverage_declined"] = decline_note
+                break
+
+
+def evaluate_tier1_and_preflight(
+    raw_data: dict,
+    repo_root: Path,
+    yaml_index: YAMLIndex,
+    stages: dict[str, Stage],
+    *,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+) -> tuple[PRInputs, Selector, SelectionResult]:
+    pr = _load_pr_inputs_from_dict(raw_data, repo_root)
+    selector = Selector(stages)
+    result = selector.run(pr, build_rules(yaml_index, stages, repo_root))
+    if result.scope is None:
+        result.coverage_residual_files, result.coverage_decline_reason = coverage_preflight(
+            pr, selector.pairs, selector.handled, native_mode=native_mode, repo_root=repo_root
+        )
+        result.coverage_decline_category = _coverage_decline_category(
+            result.coverage_decline_reason
+        )
+        if result.coverage_decline_reason:
+            _attach_fallback_decline(result.reasons, result.coverage_decline_reason)
+    return pr, selector, result
+
+
+def _git_diff_name_only_no_renames(git_dir: Path, rev_a: str, rev_b: str) -> Optional[set[str]]:
+    proc = subprocess.run(
+        ["git", "-C", str(git_dir), "diff", "--no-renames", "--name-only", "-z", rev_a, rev_b],
+        capture_output=True,
+        check=False,
+    )
+    return (
+        {raw.decode("utf-8", "surrogateescape") for raw in proc.stdout.split(b"\0") if raw}
+        if proc.returncode == 0
+        else None
+    )
+
+
+def _is_nonempty_str_list(val: object) -> bool:
+    return isinstance(val, list) and all(isinstance(p, str) and bool(p) for p in val)
+
+
+def _resolve_drift_files(
+    repo_root: Path, meta: dict, db_commit: Optional[str]
+) -> Optional[set[str]]:
+    """Return changed files between `db_commit` and `base_commit`, or `None` if unverifiable."""
+    meta_commit, base_commit = meta.get("commit"), meta.get("base_commit")
+    if meta_commit and db_commit and str(meta_commit) != str(db_commit):
+        return None
+    if "drift_changed_files" in meta:
+        explicit = meta.get("drift_changed_files")
+        if explicit is None:
+            if meta.get("allow_git_drift_fallback") is False:
+                return None
+        elif not _is_nonempty_str_list(explicit):
+            return None
+        else:
+            if not (db_commit or meta_commit) or not base_commit:
+                return None
+            if (
+                meta.get("replay")
+                and not meta.get("check_db_drift")
+                and (not db_commit or str(db_commit) != str(base_commit))
+            ):
+                return None
+            local_no_ren = _git_diff_name_only_no_renames(
+                repo_root, str(db_commit or meta_commit), str(base_commit)
+            )
+            if local_no_ren is None:
+                return set(explicit) if meta.get("drift_no_renames") is True else None
+            return set(explicit) | local_no_ren
+
+    if (
+        meta.get("allow_git_drift_fallback") is False
+        or not (eff_commit := db_commit or meta_commit)
+        or not base_commit
+    ):
+        return None
+    if str(eff_commit) == str(base_commit):
+        if db_commit and str(db_commit) == str(base_commit):
+            return set()
+        return _git_diff_name_only_no_renames(repo_root, str(eff_commit), str(base_commit))
+
+    return _git_diff_name_only_no_renames(repo_root, str(eff_commit), str(base_commit))
+
+
+def _validate_coverage_db_meta(
+    meta: dict,
+    meta_load_error: Optional[str],
+    *,
+    has_meta_arg: bool,
+    coverage_db_path: str,
+    db: object,
+    residual_files: list[str],
+    has_native_res: bool,
+    input_base_commit: Optional[str] = None,
+    input_head_commit: Optional[str] = None,
+) -> Optional[str]:
+    if not has_meta_arg:
+        return None
+    if meta_load_error:
+        return meta_load_error
+    if (apply_status := meta.get("patch_apply_status")) is not None and apply_status != "clean":
+        raw_decl = str(meta.get("coverage_decline_reason") or "").strip()
+        return (
+            raw_decl.removeprefix("coverage tier declined: ")
+            if raw_decl
+            else f"coverage DB metadata patch_apply_status is {apply_status!r}"
+        )
+    if has_native_res and not meta.get("replay") and meta.get("coverage_db_sha1") is None:
+        return "coverage DB metadata missing prepared coverage_db_sha1 digest"
+    if (expected_sha1 := meta.get("coverage_db_sha1")) is not None:
+        try:
+            actual_sha1 = database_sha1(coverage_db_path)
+        except OSError:
+            return "coverage DB metadata SHA1 cannot be verified against unreadable database"
+        if actual_sha1 != str(expected_sha1):
+            return "coverage DB metadata SHA1 does not match opened database"
+    if (expected_path := meta.get("coverage_db_path")) is not None and Path(
+        coverage_db_path
+    ).resolve() != Path(str(expected_path)).resolve():
+        return "coverage DB metadata path does not match opened database"
+
+    embedded_commit = db.collection_commit() if db is not None else None
+    meta_commit = meta.get("commit")
+    prepared_sha1_bound = bool(
+        not meta.get("replay")
+        and meta.get("coverage_db_sha1")
+        and meta_commit
+        and meta.get("patch_apply_status") == "clean"
+        and (
+            meta.get("drift_no_renames") is True
+            or (
+                input_base_commit
+                and str(meta_commit) == str(input_base_commit)
+                and meta.get("drift") == 0
+            )
+        )
+    )
+    if not embedded_commit and has_native_res and not prepared_sha1_bound:
+        return "native_db_drift_conflict: unstamped coverage database cannot verify base commit"
+    if embedded_commit and meta_commit and str(meta_commit) != str(embedded_commit):
+        return (
+            f"coverage DB metadata commit {str(meta_commit)[:10]} "
+            f"does not match database commit {str(embedded_commit)[:10]}"
+        )
+    if meta.get("replay"):
+        if embedded_commit and not meta_commit:
+            return "coverage DB metadata missing replay commit"
+    if (
+        input_base_commit
+        and meta.get("base_commit")
+        and str(input_base_commit) != str(meta["base_commit"])
+    ):
+        return "coverage DB metadata base_commit does not match input base_commit"
+    if input_head_commit and meta.get("pr_head") and str(input_head_commit) != str(meta["pr_head"]):
+        return "coverage DB metadata pr_head does not match input head_commit"
+    if "checked_residual_files" in meta:
+        checked = meta.get("checked_residual_files")
+        if not _is_nonempty_str_list(checked):
+            return "coverage DB metadata checked_residual_files is malformed"
+        if not set(residual_files).issubset(set(checked)):
+            return "coverage DB metadata does not cover all residual paths"
+    if (
+        "drift_changed_files" in meta
+        and meta.get("drift_changed_files") is not None
+        and not _is_nonempty_str_list(meta.get("drift_changed_files"))
+    ):
+        return "native_db_drift_conflict: malformed drift_changed_files metadata"
+    return None
+
+
+def verify_db_meta_and_drift(
+    repo_root: Path,
+    coverage_db_path: str,
+    db: object,
+    meta: dict,
+    meta_load_error: Optional[str],
+    *,
+    has_meta_arg: bool,
+    residual_files: list[str],
+    has_native_res: bool,
+    input_base_commit: Optional[str] = None,
+    input_head_commit: Optional[str] = None,
+    require_clean_patch_status: bool = False,
+    fallback_commit: Optional[str] = None,
+) -> tuple[Optional[set[str]], Optional[str], bool]:
+    """Shared DB sidecar validation and `db_commit..base_commit` drift resolution."""
+    meta_err = _validate_coverage_db_meta(
+        meta,
+        meta_load_error,
+        has_meta_arg=has_meta_arg,
+        coverage_db_path=coverage_db_path,
+        db=db,
+        residual_files=residual_files,
+        has_native_res=has_native_res,
+        input_base_commit=input_base_commit,
+        input_head_commit=input_head_commit,
+    )
+    if meta_err is not None:
+        return None, meta_err, True
+    if require_clean_patch_status and meta.get("patch_apply_status") != "clean":
+        return None, "patch_apply_status='clean' is required before claiming omissions", True
+    if not has_native_res:
+        return None, None, False
+    embedded_rev = db.collection_commit() if db is not None else None
+    drift_files = _resolve_drift_files(
+        repo_root, meta, embedded_rev or fallback_commit or meta.get("commit")
+    )
+    if drift_files is None:
+        return (
+            None,
+            "native_db_drift_conflict: cannot verify db_commit..base_commit drift files",
+            False,
+        )
+    return drift_files, None, False
 
 
 # --- CLI --------------------------------------------------------------------
@@ -454,6 +729,13 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     "file's <module> touch set, 'ignore' treats it as impacting nothing "
     f"(default: {DEFAULT_NO_DATA_POLICY}).",
 )
+@click.option(
+    "--native-mode",
+    type=click.Choice(NATIVE_MODES),
+    default=DEFAULT_NATIVE_MODE,
+    help="'enabled' lets the coverage tier audit C/C++/CUDA residual files against the "
+    f"DB's native file-v2 rows; 'off' declines them (default: {DEFAULT_NATIVE_MODE}).",
+)
 def main(
     input_json,
     list_needed_diffs,
@@ -463,6 +745,7 @@ def main(
     coverage_db,
     coverage_db_meta,
     no_data_policy,
+    native_mode,
 ):
     """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
     args = _Args(
@@ -474,6 +757,7 @@ def main(
         coverage_db=coverage_db,
         coverage_db_meta=coverage_db_meta,
         no_data_policy=no_data_policy,
+        native_mode=native_mode,
     )
     sys.exit(_run(args))
 
@@ -488,11 +772,14 @@ class _Args:
     coverage_db: Optional[str]
     coverage_db_meta: Optional[str]
     no_data_policy: str
+    native_mode: str = DEFAULT_NATIVE_MODE
 
 
 def _run(args: _Args) -> int:
     if args.list_needed_diffs:
         patterns: set[str] = set(COVERAGE_NEEDS_DIFF_FOR)
+        if args.native_mode != "off":
+            patterns.update(NATIVE_NEEDS_DIFF_FOR)
         for cls in RULE_CLASSES:
             patterns.update(cls.needs_diff_for)
         for p in sorted(patterns):
@@ -511,12 +798,8 @@ def _run(args: _Args) -> int:
         print(f"error: INPUT_JSON not found: {input_path}", file=sys.stderr)
         return 2
 
-    repo_root = Path(args.repo_root).resolve()
-    test_db_dir = (
-        Path(args.test_db) if args.test_db else repo_root / "tests/integration/test_lists/test-db"
-    )
-    groovy_path = (
-        Path(args.groovy_file) if args.groovy_file else repo_root / "jenkins/L0_Test.groovy"
+    repo_root, test_db_dir, groovy_path = resolve_checkout_paths(
+        args.repo_root, args.test_db, args.groovy_file
     )
 
     if not test_db_dir.is_dir():
@@ -529,19 +812,16 @@ def _run(args: _Args) -> int:
     yaml_index = YAMLIndex.load(test_db_dir)
     # Return candidates from every stage; Groovy applies the command-selected scope.
     stages = parse_stages_from_groovy(groovy_path, include_post_merge=True)
-    pr = _load_pr_inputs(input_path, repo_root)
-    rules = build_rules(yaml_index, stages, repo_root)
-    selector = Selector(stages)
-    result = selector.run(pr, rules)
-    if result.scope is None:
-        result.coverage_residual_files, result.coverage_decline_reason = coverage_preflight(
-            pr, selector.pairs, selector.handled
-        )
-        result.coverage_decline_category = _coverage_decline_category(
-            result.coverage_decline_reason
-        )
+    raw_input_data = json.loads(input_path.read_text())
+    pr, selector, result = evaluate_tier1_and_preflight(
+        raw_input_data, repo_root, yaml_index, stages, native_mode=args.native_mode
+    )
+    # A preflight decline is final: no sidecar metadata, DB access or drift lookup.
+    preflight_declined = result.scope is None and bool(result.coverage_decline_reason)
 
-    meta = _load_coverage_db_meta(args.coverage_db_meta)
+    meta, meta_load_error = (
+        ({}, None) if preflight_declined else _load_coverage_db_meta(args.coverage_db_meta)
+    )
     result.coverage_db_build = meta.get("build")
     result.coverage_db_commit = meta.get("commit")
     result.coverage_db_lag = meta.get("lag")
@@ -555,25 +835,58 @@ def _run(args: _Args) -> int:
     result.coverage_decline_category = (
         meta.get("coverage_decline_category") or result.coverage_decline_category
     )
+    if result.scope is None and not args.coverage_db:
+        _attach_fallback_decline(result.reasons, result.coverage_decline_reason)
 
-    if args.coverage_db and result.scope is None:
-        tier = None
+    if args.coverage_db and result.scope is None and not preflight_declined:
+        tier, db = None, None
         result.coverage_freshness = "ok" if result.coverage_db_drift is not None else "unknown"
         try:
             db = open_db(args.coverage_db)
-            tier, note = apply_coverage_tier(
-                pr,
-                selector.pairs,
-                selector.handled,
-                stages,
-                yaml_index,
+            embedded_rev = db.collection_commit() if db is not None else None
+            if embedded_rev and not result.coverage_db_commit:
+                result.coverage_db_commit = embedded_rev
+            residual_files = list(result.coverage_residual_files)
+            drift_files, gate_err, is_meta_err = verify_db_meta_and_drift(
                 repo_root,
+                args.coverage_db,
                 db,
-                no_data_policy=args.no_data_policy,
+                meta,
+                meta_load_error,
+                has_meta_arg=bool(args.coverage_db_meta),
+                residual_files=residual_files,
+                has_native_res=args.native_mode != "off"
+                and any(not p.endswith(".py") for p in residual_files),
+                input_base_commit=raw_input_data.get("base_commit"),
+                input_head_commit=raw_input_data.get("head_commit"),
+                fallback_commit=result.coverage_db_commit,
             )
+            if gate_err is not None:
+                if is_meta_err and (
+                    result.coverage_compatibility == "clean" or not meta.get("patch_apply_status")
+                ):
+                    result.coverage_compatibility = "unknown"
+                note = f"coverage tier declined: {gate_err}"
+            else:
+                tier, note = apply_coverage_tier(
+                    pr,
+                    selector.pairs,
+                    selector.handled,
+                    stages,
+                    yaml_index,
+                    repo_root,
+                    db,
+                    no_data_policy=args.no_data_policy,
+                    native_mode=args.native_mode,
+                    drift_changed_files=drift_files,
+                    prechecked_residual=result.coverage_residual_files,
+                )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI
             note = f"coverage tier errored: {e}"
             tier = None
+        finally:
+            if db is not None:
+                db.close()
         if tier is not None:
             result.scope = "coverage"
             result.scopes = sorted(
@@ -608,10 +921,7 @@ def _run(args: _Args) -> int:
         elif note:
             result.coverage_decline_reason = note
             result.coverage_decline_category = _coverage_decline_category(note)
-            for x in result.reasons:
-                if isinstance(x, dict) and x.get("source") == "fallback":
-                    x["coverage_declined"] = note
-                    break
+            _attach_fallback_decline(result.reasons, note)
 
     # Layer 3: write narrowed test-db when any block was filtered.
     if result.scope is not None and result.block_filters:

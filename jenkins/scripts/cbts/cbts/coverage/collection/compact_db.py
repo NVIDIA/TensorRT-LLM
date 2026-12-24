@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sqlite3
@@ -73,6 +74,15 @@ def canonicalize_path(path: str, repository_root: Optional[str] = None) -> str:
 def _bare_test_id(test: str, stage: str) -> str:
     prefix = f"{stage}/"
     return test[len(prefix) :] if stage and test.startswith(prefix) else test
+
+
+def database_sha1(path: str | os.PathLike[str]) -> str:
+    """Hash a SQLite database in bounded O(1) memory across Python 3.10+."""
+    digest = hashlib.sha1()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def read_only_uri(path: str | os.PathLike[str]) -> str:
@@ -153,6 +163,12 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             key TEXT PRIMARY KEY,
             value TEXT
         );
+        CREATE TABLE native_touch (
+            case_stage_id INTEGER NOT NULL REFERENCES case_stage(id),
+            target TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            PRIMARY KEY(case_stage_id, target, kind)
+        ) WITHOUT ROWID;
 
         CREATE VIEW touch_rows AS
         SELECT CASE
@@ -265,6 +281,8 @@ def create_query_indexes(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS ix_case_test ON case_stage(test);
         CREATE INDEX IF NOT EXISTS ix_case_stage ON case_stage(stage_id, id);
         CREATE INDEX IF NOT EXISTS ix_touch_symbol ON touch(symbol_id, case_stage_id);
+        CREATE INDEX IF NOT EXISTS ix_native_touch_target
+            ON native_touch(target, kind, case_stage_id);
         CREATE INDEX IF NOT EXISTS ix_test_result_case
             ON test_result(case_stage_id, process_id);
         ANALYZE main;
@@ -276,7 +294,7 @@ def _new_database(path: str | os.PathLike[str]) -> sqlite3.Connection:
     output_path = Path(path)
     if output_path.exists():
         output_path.unlink()
-    connection = sqlite3.connect(output_path)
+    connection = sqlite3.connect(Path(os.path.abspath(output_path)).as_uri(), uri=True)
     _configure_writer(connection)
     _create_schema(connection)
     return connection
@@ -355,12 +373,26 @@ def write_leaf_database(
         )
         case_ids = dict(connection.execute("SELECT test, id FROM case_stage"))
 
-        canonical_touches = {
-            test: {
-                (canonicalize_path(file, repository_root), qualname) for file, qualname in symbols
-            }
-            for test, symbols in touches.items()
-        }
+        canonical_touches: dict[str, set[tuple[str, str]]] = {}
+        native_rows: list[tuple[int, str, str]] = []
+        for test, symbols in touches.items():
+            cs_id = case_ids[_bare_test_id(test, stage)]
+            py_set: set[tuple[str, str]] = set()
+            for file, qualname in symbols:
+                if file == "<native>":
+                    if qualname:
+                        native_rows.append((cs_id, qualname, "portal"))
+                elif qualname == "<native>":
+                    native_rows.append((cs_id, canonicalize_path(file, repository_root), "file"))
+                elif qualname == "<native_report_only>":
+                    native_rows.append(
+                        (cs_id, canonicalize_path(file, repository_root), "report_only")
+                    )
+                else:
+                    py_set.add((canonicalize_path(file, repository_root), qualname))
+            if py_set:
+                canonical_touches[test] = py_set
+
         symbol_keys = {symbol for symbols in canonical_touches.values() for symbol in symbols}
         files = sorted({file for file, _ in symbol_keys})
         connection.executemany("INSERT INTO file(path) VALUES (?)", ((file,) for file in files))
@@ -409,6 +441,23 @@ def write_leaf_database(
                 for symbol in symbols
             ),
         )
+        if native_rows:
+            connection.executemany(
+                "INSERT OR IGNORE INTO native_touch(case_stage_id, target, kind) VALUES (?, ?, ?)",
+                native_rows,
+            )
+        connection.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('db_role', 'leaf')")
+        env_commit = (
+            os.environ.get("CBTS_EXPECTED_COMMIT")
+            or os.environ.get("gitlabCommit")
+            or os.environ.get("GIT_COMMIT")
+            or ""
+        ).strip()
+        if len(env_commit) == 40 and all(c in "0123456789abcdefABCDEF" for c in env_commit):
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('commit', ?)",
+                (env_commit.lower(),),
+            )
         connection.executemany(
             "INSERT OR IGNORE INTO test_result "
             "(process_id, case_stage_id, outcome) VALUES (?, ?, ?)",
@@ -427,6 +476,12 @@ def write_leaf_database(
 
 
 def _merge_attached(connection: sqlite3.Connection) -> None:
+    has_src_native = (
+        connection.execute(
+            "SELECT 1 FROM source.sqlite_master WHERE type='table' AND name='native_touch'"
+        ).fetchone()
+        is not None
+    )
     connection.executescript(
         """
         INSERT OR IGNORE INTO main.stage(name)
@@ -439,13 +494,19 @@ def _merge_attached(connection: sqlite3.Connection) -> None:
         JOIN main.stage AS target_stage ON target_stage.name = source_stage.name;
 
         INSERT OR IGNORE INTO main.file(path)
-        SELECT path FROM source.file;
+        SELECT DISTINCT source_file.path
+        FROM source.file AS source_file
+        JOIN source.symbol AS source_symbol ON source_symbol.file_id = source_file.id
+        WHERE source_file.path != '<native>'
+          AND source_symbol.qualname NOT IN ('<native>', '<native_report_only>');
 
         INSERT OR IGNORE INTO main.symbol(file_id, qualname)
         SELECT target_file.id, source_symbol.qualname
         FROM source.symbol AS source_symbol
         JOIN source.file AS source_file ON source_file.id = source_symbol.file_id
-        JOIN main.file AS target_file ON target_file.path = source_file.path;
+        JOIN main.file AS target_file ON target_file.path = source_file.path
+        WHERE source_file.path != '<native>'
+          AND source_symbol.qualname NOT IN ('<native>', '<native_report_only>');
 
         INSERT OR IGNORE INTO main.process(uid, stage_id)
         SELECT source_process.uid, target_stage.id
@@ -468,7 +529,28 @@ def _merge_attached(connection: sqlite3.Connection) -> None:
         JOIN main.file AS target_file ON target_file.path = source_file.path
         JOIN main.symbol AS target_symbol
           ON target_symbol.file_id = target_file.id
-         AND target_symbol.qualname = source_symbol.qualname;
+         AND target_symbol.qualname = source_symbol.qualname
+        WHERE source_file.path != '<native>'
+          AND source_symbol.qualname NOT IN ('<native>', '<native_report_only>');
+
+        INSERT OR IGNORE INTO main.native_touch(case_stage_id, target, kind)
+        SELECT target_case.id,
+               CASE WHEN source_file.path = '<native>' THEN source_symbol.qualname ELSE source_file.path END,
+               CASE
+                   WHEN source_file.path = '<native>' THEN 'portal'
+                   WHEN source_symbol.qualname = '<native>' THEN 'file'
+                   ELSE 'report_only'
+               END
+        FROM source.touch AS source_touch
+        JOIN source.case_stage AS source_case ON source_case.id = source_touch.case_stage_id
+        JOIN source.stage AS source_stage ON source_stage.id = source_case.stage_id
+        JOIN main.stage AS target_stage ON target_stage.name = source_stage.name
+        JOIN main.case_stage AS target_case
+          ON target_case.test = source_case.test AND target_case.stage_id = target_stage.id
+        JOIN source.symbol AS source_symbol ON source_symbol.id = source_touch.symbol_id
+        JOIN source.file AS source_file ON source_file.id = source_symbol.file_id
+        WHERE source_file.path = '<native>'
+           OR source_symbol.qualname IN ('<native>', '<native_report_only>');
 
         INSERT OR IGNORE INTO main.test_result(
             process_id, case_stage_id, outcome
@@ -511,7 +593,7 @@ def _merge_attached(connection: sqlite3.Connection) -> None:
           ON target_case.test = source_case.test
          AND target_case.stage_id = target_case_stage.id;
 
-        INSERT OR IGNORE INTO main.process_diagnostic(process_id, key, value)
+        INSERT INTO main.process_diagnostic(process_id, key, value)
         SELECT target_process.id,
                source_diagnostic.key,
                source_diagnostic.value
@@ -521,9 +603,34 @@ def _merge_attached(connection: sqlite3.Connection) -> None:
         JOIN main.stage AS target_process_stage ON target_process_stage.name = process_stage.name
         JOIN main.process AS target_process
           ON target_process.uid = source_process.uid
-         AND target_process.stage_id = target_process_stage.id;
+         AND target_process.stage_id = target_process_stage.id
+        WHERE TRUE
+        ON CONFLICT(process_id, key) DO UPDATE SET value = CASE
+            WHEN excluded.key IN (
+                'cbts_cuda_probe', 'cbts_torch_probe', 'cbts_cuda_dlsym', 'cbts_dlsym_hook'
+            ) AND (main.process_diagnostic.value = '0' OR excluded.value = '0') THEN '0'
+            WHEN excluded.key IN (
+                'cbts_torch_loaded', 'cbts_torch_imported', 'cbts_torch_failed',
+                'cbts_native_final', 'cbts_aux_tracker'
+            ) AND (main.process_diagnostic.value = '1' OR excluded.value = '1') THEN '1'
+            ELSE excluded.value
+        END;
         """
     )
+    if has_src_native:
+        connection.executescript(
+            """
+            INSERT OR IGNORE INTO main.native_touch(case_stage_id, target, kind)
+            SELECT target_case.id, source_nt.target, source_nt.kind
+            FROM source.native_touch AS source_nt
+            JOIN source.case_stage AS source_case ON source_case.id = source_nt.case_stage_id
+            JOIN source.stage AS source_stage ON source_stage.id = source_case.stage_id
+            JOIN main.stage AS target_stage ON target_stage.name = source_stage.name
+            JOIN main.case_stage AS target_case
+              ON target_case.test = source_case.test
+             AND target_case.stage_id = target_stage.id;
+            """
+        )
 
 
 def merge_databases(
@@ -541,10 +648,23 @@ def merge_databases(
     if output in input_paths:
         raise ValueError(f"output database is also an input: {output}")
     connection = _new_database(output)
+    seen_commits: set[str] = set()
+    all_spool_only = bool(input_paths)
+    has_commit_conflict = False
+    single_meta: Optional[dict[str, str]] = None
     try:
         for input_path in input_paths:
             connection.execute("ATTACH DATABASE ? AS source", (read_only_uri(input_path),))
             try:
+                src_meta = dict(connection.execute("SELECT key, value FROM source.meta"))
+                if src_meta.get("commit_conflict") == "1":
+                    has_commit_conflict = True
+                if c_val := (src_meta.get("commit") or "").strip():
+                    seen_commits.add(c_val.lower())
+                if src_meta.get("spool_only") != "1":
+                    all_spool_only = False
+                if len(input_paths) == 1:
+                    single_meta = src_meta
                 _merge_attached(connection)
                 connection.commit()
             except sqlite3.Error:
@@ -552,6 +672,23 @@ def merge_databases(
                 raise
             finally:
                 connection.execute("DETACH DATABASE source")
+        if len(seen_commits) > 1 or has_commit_conflict:
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('commit_conflict', '1')"
+            )
+        elif len(seen_commits) == 1:
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('commit', ?)",
+                (next(iter(seen_commits)),),
+            )
+            if single_meta is not None:
+                for mk, mv in single_meta.items():
+                    if mk.startswith("native_") or mk in ("db_role", "spool_only"):
+                        connection.execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (mk, mv)
+                        )
+        if all_spool_only and input_paths:
+            connection.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('spool_only', '1')")
         if query_indexes:
             create_query_indexes(connection)
         connection.commit()
