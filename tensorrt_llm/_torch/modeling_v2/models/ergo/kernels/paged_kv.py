@@ -110,21 +110,24 @@ def _dequant_kernel(
     row = table + tl.load(requests + g).to(tl.int64) * ts
     n = tl.load(pages + g)
     if COMPACT:
-        tl.static_assert(HKV == 1)
         start = tl.load(spans + g).to(tl.int64)
         length = tl.load(lengths + g)
     else:
         start = tl.load(first + g).to(tl.int64) * PAGE * HKV
     i = tl.arange(0, HKV * PAGE * D)
+    token = (i // D) % PAGE
     for k in range(GROUP):
         p = base + k
         if p < n:
             kb = tl.load(row + p).to(tl.int64)
             vb = tl.load(row + vs + p).to(tl.int64)
-            off = (start + p * (HKV * PAGE)) * D + i
-            mask = (
-                p * PAGE + i // D < length if COMPACT else tl.full((HKV * PAGE * D,), True, tl.int1)
-            )
+            if COMPACT:
+                # Token-major rows: all KV heads of a token are adjacent, histories back to back.
+                off = ((start + p * PAGE + token) * HKV + i // (PAGE * D)) * D + i % D
+                mask = p * PAGE + token < length
+            else:
+                off = (start + p * (HKV * PAGE)) * D + i
+                mask = tl.full((HKV * PAGE * D,), True, tl.int1)
             tl.store(
                 keys + off,
                 tl.load(pool + kb * (HKV * PAGE * D) + i).to(tl.float32).to(tl.bfloat16),

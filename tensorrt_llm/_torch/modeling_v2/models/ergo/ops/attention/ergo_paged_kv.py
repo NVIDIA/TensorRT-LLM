@@ -151,7 +151,7 @@ class ErgoAppendKV(OpWrapper):
 
 
 class ErgoStageKV(OpWrapper):
-    """Stage K and V as BF16 pages or contiguous FP8 page runs for peer heads."""
+    """Stage K and V as BF16 pages, token-major BF16 histories or contiguous FP8 page runs for peer heads."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
@@ -171,6 +171,10 @@ class ErgoStageKV(OpWrapper):
         Cell(
             why="back-to-back histories with unaligned tails and untouched guard rows",
             spec=dict(pages=(2, 3), lengths=(35, 89)),
+        ),
+        Cell(
+            why="token-major histories of all eight KV heads with unaligned tails",
+            spec=dict(pages=(2, 3), lengths=(35, 89), kv_heads=8),
         ),
     )
 
@@ -237,7 +241,6 @@ class ErgoStageKV(OpWrapper):
             assert k.untyped_storage().data_ptr() != v.untyped_storage().data_ptr()
         assert 0 < max_pages <= table.size(2) and k.size(0) >= max_pages
         if compact is not None:
-            assert pool.size(1) == 1
             assert all(
                 t.shape == pages.shape
                 and t.dtype == torch.int32
@@ -284,7 +287,8 @@ class ErgoStageKV(OpWrapper):
                 if compact is None:
                     dst[start // 32 : start // 32 + n] = src
                 else:
-                    dst.view(-1, 128)[start : start + count] = src.view(-1, 128)[:count]
+                    tokens = src.transpose(1, 2).reshape(-1, pool.size(1), 128)
+                    dst.view(-1, pool.size(1), 128)[start : start + count] = tokens[:count]
         return keys, values
 
 

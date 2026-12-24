@@ -11,6 +11,9 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify import PagedVerifyPlan
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_cudnn_prefill import (
+    ergo_cudnn_prefill,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_kv import (
     ergo_append_kv,
     ergo_stage_kv,
@@ -334,6 +337,29 @@ def _prefill(cell: Cell, rng: torch.Generator) -> None:
     )
 
 
+def _cudnn(cell: Cell, rng: torch.Generator) -> None:
+    s = cell.spec
+    h, qs, kvs = s["kv_heads"], s["q"], s["kv"]
+    heads = 8 * h
+    # A packed cell reads Q from QKV rows that also carry K and V.
+    width = heads + 2 * h if s.get("packed") else heads
+    q = torch.randn(sum(qs), width, 128, device="cuda", dtype=BF16, generator=rng)[:, :heads]
+    # Staged histories hold E4M3 values widened to BF16.
+    k, v = torch.randn(2, sum(kvs), h, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
+    _check_attention(
+        ergo_cudnn_prefill,
+        q,
+        k,
+        v,
+        _i32(tuple(accumulate(qs, initial=0))),
+        _i32(tuple(accumulate(kvs, initial=0))),
+        torch.empty((sum(qs), heads, 128), dtype=BF16, device="cuda"),
+        torch.zeros(64 << 20, dtype=torch.uint8, device="cuda"),
+        max_q=max(qs),
+        max_kv=max(kvs),
+    )
+
+
 def _ragged(cell: Cell, rng: torch.Generator) -> None:
     qs, kvs = cell.spec["q"], cell.spec["kv"]
     q = torch.randn(sum(qs), 10, 128, device="cuda", dtype=BF16, generator=rng)[:, :8]
@@ -381,6 +407,7 @@ def _split(cell: Cell, rng: torch.Generator) -> None:
             (ergo_stage_kv, _stage),
             (ergo_paged_verify, _verify),
             (ergo_paged_prefill, _prefill),
+            (ergo_cudnn_prefill, _cudnn),
             (ergo_ragged_prefill, _ragged),
             (ergo_split_context, _split),
         )

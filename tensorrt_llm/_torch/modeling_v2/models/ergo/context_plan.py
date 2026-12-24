@@ -299,6 +299,60 @@ def _ragged_calls(pieces: list[Piece], limits: Limits) -> tuple[Call, ...]:
 
 
 @dataclass(frozen=True)
+class TokenCall:
+    """Requests with adjacent query rows whose histories are adjacent token-major staging rows."""
+
+    first_row: int
+    first_key: int
+    query_offsets: tuple[int, ...]
+    kv_offsets: tuple[int, ...]
+
+    @property
+    def max_q(self) -> int:
+        return max(b - a for a, b in zip(self.query_offsets, self.query_offsets[1:]))
+
+    @property
+    def max_kv(self) -> int:
+        return max(b - a for a, b in zip(self.kv_offsets, self.kv_offsets[1:]))
+
+
+def _token_calls(
+    reqs: Sequence[int],
+    starts: Sequence[int],
+    query_lengths: Sequence[int],
+    kv_lengths: Sequence[int],
+    keys: Sequence[int],
+) -> tuple[TokenCall, ...]:
+    """Merge consecutive requests while both their query rows and staged histories stay adjacent."""
+    calls = []
+    run: list[int] = []
+
+    def close() -> None:
+        r0 = run[0]
+        calls.append(
+            TokenCall(
+                starts[reqs[r0]],
+                keys[r0],
+                tuple(accumulate((query_lengths[reqs[i]] for i in run), initial=0)),
+                tuple(accumulate((kv_lengths[reqs[i]] for i in run), initial=0)),
+            )
+        )
+
+    for i, r in enumerate(reqs):
+        if run:
+            last = reqs[run[-1]]
+            rows_adjacent = starts[last] + query_lengths[last] == starts[r]
+            keys_adjacent = keys[run[-1]] + kv_lengths[last] == keys[i]
+            if not (rows_adjacent and keys_adjacent):
+                close()
+                run = []
+        run.append(i)
+    if run:
+        close()
+    return tuple(calls)
+
+
+@dataclass(frozen=True)
 class Stage:
     requests: tuple[int, ...]
     pages: tuple[int, ...]
@@ -306,8 +360,12 @@ class Stage:
     calls: tuple[Call, ...]
     split_calls: tuple[SplitCall, ...]
     ragged_calls: tuple[Call, ...]
+    token_calls: tuple[TokenCall, ...] = ()
+    token_spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
     def compact_spans(self) -> tuple[list[int], list[int]] | None:
+        if self.token_spans is not None:
+            return list(self.token_spans[0]), list(self.token_spans[1])
         if not any(len(c.pieces) > 1 for c in self.ragged_calls):
             return None
         starts = [p * PAGE_TOKENS for p in self.first_pages]
@@ -375,8 +433,11 @@ def plan_context(
     kv_lengths: Sequence[int],
     *,
     shared: frozenset[int] = frozenset(),
+    token_major: bool = False,
 ) -> ContextPlan:
-    """Group complete KV histories by staging capacity, and partition only query rows for FMHA."""
+    """Group complete KV histories by staging capacity, and partition only query rows for FMHA.
+
+    `token_major` stages whole requests token-major, from their first page under `paged_only`."""
     if len(query_lengths) != len(kv_lengths) or len(query_lengths) > limits.max_requests:
         raise ValueError("invalid context count")
     if (
@@ -396,6 +457,16 @@ def plan_context(
         reqs = tuple(i for i in range(group.start, group.stop) if pages[i])
         counts = tuple(pages[i] for i in reqs)
         first = tuple(accumulate(counts, initial=0))[:-1]
+        if token_major:
+            spans = None
+            if limits.paged_only:
+                keys = tuple(PAGE_TOKENS * f for f in first)
+            else:
+                keys = tuple(accumulate((kv_lengths[i] for i in reqs), initial=0))[:-1]
+                spans = (keys, tuple(kv_lengths[i] for i in reqs))
+            token_calls = _token_calls(reqs, starts, query_lengths, kv_lengths, keys)
+            stages.append(Stage(reqs, counts, first, (), (), (), token_calls, spans))
+            continue
         calls = []
         current = []
         tiles = 0

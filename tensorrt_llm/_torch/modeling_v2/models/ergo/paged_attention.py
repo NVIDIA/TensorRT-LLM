@@ -42,6 +42,7 @@ from .context_plan import (
 )
 from .kernels.paged_verify import CONTEXT_TILE_ROWS, PagedVerifyPlan
 from .kernels.paged_verify_launch import MAX_UNITS, QUERY_ROWS
+from .ops.attention.ergo_cudnn_prefill import ergo_cudnn_prefill
 from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
 from .ops.attention.ergo_paged_prefill import ergo_paged_prefill
 from .ops.attention.ergo_paged_verify import MAX_CONTEXT_TILES, ergo_paged_verify
@@ -86,6 +87,15 @@ class RaggedContext(NamedTuple):
     offsets: RaggedOffsets
 
 
+class TokenRun(NamedTuple):
+    rows: slice
+    keys: slice
+    cu_q: torch.Tensor
+    cu_kv: torch.Tensor
+    max_q: int
+    max_kv: int
+
+
 class PageGroup(NamedTuple):
     requests: torch.Tensor
     pages: torch.Tensor
@@ -95,6 +105,7 @@ class PageGroup(NamedTuple):
     split: tuple[SplitContextBatch, ...]
     ragged: tuple[RaggedContext, ...]
     compact: tuple[torch.Tensor, torch.Tensor] | None
+    tokens: tuple[TokenRun, ...] = ()
 
 
 class Context(NamedTuple):
@@ -114,9 +125,10 @@ def _prepare_context(
     ordinals: torch.Tensor,
     *,
     shared: frozenset[int] = frozenset(),
+    token_major: bool = False,
 ) -> Context:
     """Upload disjoint operands once per live batch, before any layer or graph break reads them."""
-    plan = plan_context(limits, q, kv, shared=shared)
+    plan = plan_context(limits, q, kv, shared=shared, token_major=token_major)
     words = plan.table_words
     counts = []
 
@@ -165,7 +177,18 @@ def _prepare_context(
             )
         spans = stage.compact_spans()
         compact = None if spans is None else (vector(spans[0]), vector(spans[1]))
-        groups.append((group, max(stage.pages), calls, split, tuple(ragged), compact))
+        tokens = tuple(
+            (
+                slice(t.first_row, t.first_row + t.query_offsets[-1]),
+                slice(t.first_key, t.first_key + t.kv_offsets[-1]),
+                vector(t.query_offsets),
+                vector(t.kv_offsets),
+                t.max_q,
+                t.max_kv,
+            )
+            for t in stage.token_calls
+        )
+        groups.append((group, max(stage.pages), calls, split, tuple(ragged), compact, tokens))
     host = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
     arr = host.numpy()
     for t, values in counts:
@@ -187,8 +210,9 @@ def _prepare_context(
             tuple(SplitContextBatch(gpu[t].view(-1, 6), gpu[r], ns, nq) for t, r, ns, nq in split),
             ragged,
             None if compact is None else (gpu[compact[0]], gpu[compact[1]]),
+            tuple(TokenRun(r, k, gpu[cq], gpu[ck], mq, mk) for r, k, cq, ck, mq, mk in tokens),
         )
-        for (requests, pages, first), maxp, calls, split, ragged, compact in groups
+        for (requests, pages, first), maxp, calls, split, ragged, compact, tokens in groups
     )
     return Context(gpu[cu_q], gpu[query_lens], gpu[kv_lens], sum(q), max(q), stages)
 
@@ -225,6 +249,30 @@ def _attend_paged(
         )
 
 
+def _attend_tokens(
+    runs: tuple[TokenRun, ...],
+    q: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    o: torch.Tensor,
+    workspace: torch.Tensor,
+) -> None:
+    # Token-major view of the staged pages: [tokens, KV heads, 128].
+    keys, values = (x.view(-1, x.size(1), x.size(3)) for x in (key, value))
+    for r in runs:
+        ergo_cudnn_prefill(
+            q[r.rows],
+            keys[r.keys],
+            values[r.keys],
+            r.cu_q,
+            r.cu_kv,
+            o[r.rows],
+            workspace,
+            max_q=r.max_q,
+            max_kv=r.max_kv,
+        )
+
+
 class _HeadWork(NamedTuple):
     rank: int
     requests: slice
@@ -247,7 +295,13 @@ class _HeadExchange:
     """Share staged global pages across the eight attention ranks of a prefill worker."""
 
     @classmethod
-    def build(cls, mapping: Mapping, limits: Limits, device: torch.device) -> _HeadExchange | None:
+    def build(
+        cls,
+        mapping: Mapping,
+        limits: Limits,
+        device: torch.device,
+        token_workspace: torch.Tensor,
+    ) -> _HeadExchange | None:
         if mpi_disabled():
             return None
         comm = _get_mnnvl_workspace_comm(mapping)
@@ -269,7 +323,7 @@ class _HeadExchange:
             raise ValueError("Prefill ranks disagree on their attention limits")
         exchange = None
         try:
-            exchange = cls(comm, mapping, limits, device)
+            exchange = cls(comm, mapping, limits, device, token_workspace)
         finally:
             # A binding or compiler failure must still participate in the peers' final vote.
             ready = _mnnvl_workspace_all_succeeded(comm, exchange is not None)
@@ -278,9 +332,15 @@ class _HeadExchange:
         return exchange
 
     def __init__(
-        self, comm: MPI.Comm, mapping: Mapping, limits: Limits, device: torch.device
+        self,
+        comm: MPI.Comm,
+        mapping: Mapping,
+        limits: Limits,
+        device: torch.device,
+        token_workspace: torch.Tensor,
     ) -> None:
         self.comm = comm
+        self.token_workspace = token_workspace
         self.rank = mapping.tp_rank
         self.group = list(range(8))
         self.limits = replace(limits, query_heads=8, paged_only=True)
@@ -371,7 +431,14 @@ class _HeadExchange:
                 )
                 tile_lengths = self.ends[:tiles] + (kv_rows[0] - padded)
             else:
-                ctx = _prepare_context(self.limits, q_rows, kv_rows, self.key.device, ordinals)
+                ctx = _prepare_context(
+                    self.limits,
+                    q_rows,
+                    kv_rows,
+                    self.key.device,
+                    ordinals,
+                    token_major=True,
+                )
                 group = ctx.groups[0]
             work.append(_HeadWork(rank, requests, start, rows, span, group, tile_lengths))
         return tuple(work)
@@ -383,8 +450,6 @@ class _HeadExchange:
         table: torch.Tensor,
         q: torch.Tensor,
         out: torch.Tensor,
-        workspace: torch.Tensor,
-        counter: torch.Tensor,
     ) -> None:
         owned = [item for item in work if item.rank == self.rank]
         for item in owned:
@@ -442,14 +507,13 @@ class _HeadExchange:
                 key, value = dst.unbind()
                 device_copy.copy(_CopySite.READ_KEY, self.key[: len(key), 0], key)
                 device_copy.copy(_CopySite.READ_VALUE, self.value[: len(value), 0], value)
-                _attend_paged(
-                    item.group.calls,
+                _attend_tokens(
+                    item.group.tokens,
                     self.query,
                     self.key,
                     self.value,
                     self.output,
-                    workspace,
-                    counter,
+                    self.token_workspace,
                 )
             device_copy.copy(
                 _CopySite.RETURN_HEAD, peer.output[self.rank, rows], self.output[pad:padded]
@@ -523,8 +587,16 @@ class PagedGlobalAttention:
         self.query_heads = limits.query_heads
         self.layers = tuple(layers)
         pages = limits.scratch_pages
+        # Context workers attend whole requests with cuDNN over token-major BF16 staging.
+        self.token_major = kv_heads == 8 and not generation_only
+        # Holds the shape-class graphs' TMA descriptors without falling back to exact shapes.
+        self.token_workspace = (
+            torch.zeros(64 << 20, dtype=torch.uint8, device=device) if self.token_major else None
+        )
         if share_heads and kv_heads == 8:
-            self.exchange = _HeadExchange.build(mapping, self.limits, device)
+            if self.token_workspace is None:
+                raise ValueError("Shared global attention runs on context workers only")
+            self.exchange = _HeadExchange.build(mapping, self.limits, device, self.token_workspace)
         self.ordinals = torch.arange(pages, dtype=torch.int32, device="cpu")
         if self.exchange is None:
             self.key = torch.zeros((pages, kv_heads, 32, 128), dtype=torch.bfloat16, device=device)
@@ -541,8 +613,10 @@ class PagedGlobalAttention:
             if self.limits.split_capacity and limits.max_sequence >= 16384
             else None
         )
-        self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device=device)
-        self.counter = torch.zeros(1 << 20, dtype=torch.uint8, device=device)
+        self.workspace = self.counter = None
+        if not self.token_major:
+            self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device=device)
+            self.counter = torch.zeros(1 << 20, dtype=torch.uint8, device=device)
         enable_pdl = get_env_enable_pdl()
         single_tep16 = self.query_heads == 4 and limits.max_requests == 1 and enable_pdl
         # The transposed kernel schedules one unit per request and KV head.
@@ -645,7 +719,15 @@ class PagedGlobalAttention:
                 for i in range(item.requests.start, item.requests.stop)
             )
         if q:
-            ctx = _prepare_context(self.limits, q, kv, self.key.device, self.ordinals, shared=owned)
+            ctx = _prepare_context(
+                self.limits,
+                q,
+                kv,
+                self.key.device,
+                self.ordinals,
+                shared=owned,
+                token_major=self.token_major,
+            )
         return PageStep(
             manager,
             pools,
@@ -709,6 +791,9 @@ class PagedGlobalAttention:
                 max_pages=group.max_pages,
                 compact=group.compact,
             )
+            if self.token_major:
+                _attend_tokens(group.tokens, q, key, value, o, self.token_workspace)
+                continue
             if self.split_workspace is not None:
                 for batch in group.split:
                     ergo_split_context(q[: ctx.rows], self.split_workspace, batch, o[: ctx.rows])
@@ -724,7 +809,7 @@ class PagedGlobalAttention:
                     )
             _attend_paged(group.calls, q, key, value, o, self.workspace, self.counter)
         if exchange is not None and step.shared:
-            exchange.run(step.shared, pages, table, q, o, self.workspace, self.counter)
+            exchange.run(step.shared, pages, table, q, o)
         if n < lengths.numel():
             ergo_paged_verify(
                 q[ctx.rows :],

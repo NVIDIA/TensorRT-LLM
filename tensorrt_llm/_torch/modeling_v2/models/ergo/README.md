@@ -265,6 +265,11 @@ even if no batch uses them. With `max_num_tokens: 8192` and 512 MiB multicast
 alignment, shared attention adds about 608 MiB per rank over local staging
 at `max_seq_len: 131072` or 1,056 MiB at `max_seq_len: 1048576`.
 
+DP8 context workers stage each global history as token-major BF16 rows and
+attend whole requests with one cuDNN call per run of adjacent requests, for
+local heads and for shared heads outside the 16-row tile kernel. The cuDNN
+graphs reserve 64 MiB per rank.
+
 With programmatic dependent launch (PDL) on one NVLink fabric, DP8 context
 workers can send MXFP8 rows directly to expert owners. This requires
 `cuda_graph_config: null` and at least one row on each rank.
