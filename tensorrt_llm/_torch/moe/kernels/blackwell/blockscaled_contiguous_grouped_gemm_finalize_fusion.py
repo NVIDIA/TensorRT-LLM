@@ -281,11 +281,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             )
         )
 
-        # Set barrier for cta sync, epilogue sync and tmem ptr sync
-        self.cta_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=1,
-            num_threads=self.threads_per_cta,
-        )
+        # Set the epilogue and TMEM pointer barriers.
         self.epilog_sync_barrier = pipeline.NamedBarrier(
             barrier_id=2,
             num_threads=32 * len(self.epilog_warp_id),
@@ -293,10 +289,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=3,
             num_threads=32 * len((self.mma_warp_id, *self.epilog_warp_id)),
-        )
-        self.sched_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=4,
-            num_threads=self.threads_per_warp,
         )
         self.num_smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
         # TMEM offset for final accumulator
@@ -981,6 +973,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             consumer_group=ab_pipeline_consumer_group,
             tx_count=self.num_tma_load_bytes,
             cta_layout_vmnk=cluster_layout_vmnk,
+            defer_sync=True,
         )
 
         # Initialize acc_pipeline (barrier) and states
@@ -997,6 +990,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             producer_group=acc_pipeline_producer_group,
             consumer_group=acc_pipeline_consumer_group,
             cta_layout_vmnk=cluster_layout_vmnk,
+            defer_sync=True,
         )
 
         # Initialize tile info pipeline (barrier) and states
@@ -1013,6 +1007,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             num_stages=self.num_tile_stage,
             producer_group=tile_info_pipeline_producer_group,
             consumer_group=tile_info_pipeline_consumer_group,
+            defer_sync=True,
         )
 
         # Initialize metadata pipeline (meta loader warp -> epilogue warps)
@@ -1029,6 +1024,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             num_stages=self.num_meta_stage,
             producer_group=meta_pipeline_producer_group,
             consumer_group=meta_pipeline_consumer_group,
+            defer_sync=True,
         )
 
         # Tensor memory dealloc barrier init
@@ -1040,9 +1036,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr,
         )
 
-        # Cluster arrive after barrier init
-        if cute.size(self.cluster_shape_mn) > 1:
-            cute.arch.cluster_arrive_relaxed()
+        # Publish all pipeline barriers together before any warp uses them.
+        pipeline.pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
 
         #
         # Setup smem tensor A/B/C/Scale/ExpandedIdx
@@ -1063,6 +1058,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             (self.num_tile_info_fields, self.num_tile_stage),
             stride=(1, self.num_tile_info_fields),
         )
+        # Only generic shared loads and stores access the descriptors. The
+        # scheduler warp synchronizes after its elected writer, then the
+        # tile-info pipeline publishes the descriptor to the consumer warps.
         sInfo = storage.sInfo.get_tensor(info_layout)
 
         # Per-row finalize metadata staged by the meta loader warp: (row, stage)
@@ -1233,13 +1231,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # (MMA, MMA_M, MMA_N, loopM, loopN, loopL)
         tCgC = thr_mma.partition_C(gC_mnl)
 
-        #
-        # Cluster wait before tensor memory alloc
-        #
-        if cute.size(self.cluster_shape_mn) > 1:
-            cute.arch.cluster_wait()
-        else:
-            self.cta_sync_barrier.arrive_and_wait()
+        pipeline.pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         griddepcontrol_wait()
 
@@ -1298,13 +1290,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                             sInfo[(4, tile_info_producer_state.index)] = mn_limit
                             if cutlass.const_expr(self.use_expert_counts):
                                 sInfo[(5, tile_info_producer_state.index)] = expanded_row_start
-                            # fence view async shared
-                        cute.arch.fence_proxy(
-                            "async.shared",
-                            space="cta",
-                        )
 
-                        self.sched_sync_barrier.arrive_and_wait()
+                        cute.arch.sync_warp()
                         tile_info_pipeline.producer_commit(tile_info_producer_state)
                         tile_info_producer_state.advance()
 
@@ -1342,13 +1329,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                             sInfo[(4, tile_info_producer_state.index)] = mn_limit
                             if cutlass.const_expr(self.use_expert_counts):
                                 sInfo[(5, tile_info_producer_state.index)] = expanded_row_start
-                            # fence view async shared
-                        cute.arch.fence_proxy(
-                            "async.shared",
-                            space="cta",
-                        )
 
-                        self.sched_sync_barrier.arrive_and_wait()
+                        cute.arch.sync_warp()
                         tile_info_pipeline.producer_commit(tile_info_producer_state)
                         tile_info_producer_state.advance()
 
@@ -1367,11 +1349,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 sInfo[(4, tile_info_producer_state.index)] = cutlass.Int32(0)
                 if cutlass.const_expr(self.use_expert_counts):
                     sInfo[(5, tile_info_producer_state.index)] = cutlass.Int32(-1)
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
-            self.sched_sync_barrier.arrive_and_wait()
+            cute.arch.sync_warp()
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -1396,10 +1374,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
             tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
@@ -1501,10 +1475,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
             #
@@ -1589,10 +1559,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
             tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
@@ -1742,10 +1708,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
             #
@@ -1774,7 +1736,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             if cutlass.const_expr(self.use_expert_counts):
                 tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy("async.shared", space="cta")
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
@@ -1825,7 +1786,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 if cutlass.const_expr(self.use_expert_counts):
                     tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy("async.shared", space="cta")
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
             meta_pipeline.producer_tail(meta_producer_state)
@@ -1888,10 +1848,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
             tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
@@ -2018,10 +1974,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
             #
