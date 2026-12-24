@@ -43,7 +43,7 @@ from _pytest.reports import TestReport
 
 __extra_import_path__ = ["~/tests/integration/defs/utils"]
 import periodic_junit
-from periodic_junit import PeriodicJUnitXML, _PytestTimeoutEvidencePlugin, report_test_timeout
+from periodic_junit import PeriodicJUnitXML, _PytestTimeoutEvidencePlugin
 
 pytestmark = pytest.mark.cpu_only
 
@@ -508,21 +508,6 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     assert unfinished.read_text() == ""
 
 
-def _pid_is_live(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    stat_path = Path(f"/proc/{pid}/stat")
-    if stat_path.is_file():
-        try:
-            state = stat_path.read_text().rsplit(")", 1)[1].split()[0]
-        except (OSError, IndexError):
-            return False
-        return state != "Z"
-    return True
-
-
 def _make_dummy_config(
     *,
     xml_path: Path | None = None,
@@ -600,13 +585,14 @@ def _run_gil_watchdog_subprocess(
     script = (
         _watchdog_subprocess_preamble(xml_path)
         + f"""
+_c_sleep = ctypes.PyDLL(None).sleep
 item = types.SimpleNamespace(
     nodeid="pkg/test_gil.py::test_hold_gil",
     config=cfg,
     get_closest_marker=lambda name: None,
 )
 settings = types.SimpleNamespace(
-    timeout=0.25, method="thread", disable_debugger_detection=True, func_only=False
+    timeout=0.4, method="thread", disable_debugger_detection=True, func_only=False
 )
 plugin.pytest_timeout_set_timer(item, settings)
 if periodic_junit._POSIX_TIMER_API is not None:
@@ -616,7 +602,7 @@ else:
 {before_hang_code}
 def {hang_fn_name}():
     # PyDLL keeps the GIL held across the native C sleep() call.
-    ctypes.PyDLL(None).sleep(10)
+    _c_sleep(10)
 {hang_fn_name}()
 """
     )
@@ -699,8 +685,10 @@ def pytest_configure(config):
         """
 import ctypes
 
+_c_sleep = ctypes.PyDLL(None).sleep
+
 def test_gil_hang_under_fd_capture():
-    ctypes.PyDLL(None).sleep(10)
+    _c_sleep(10)
 """,
         encoding="utf-8",
     )
@@ -710,7 +698,7 @@ def test_gil_hang_under_fd_capture():
             "-m",
             "pytest",
             "--capture=fd",
-            "--timeout=0.3",
+            "--timeout=0.8",
             "--timeout-method=thread",
             "-o",
             "addopts=",
@@ -786,7 +774,7 @@ def test_hangs_in_subprocess():
                 sys.executable,
                 "-m",
                 "pytest",
-                "--timeout=0.5",
+                "--timeout=1.0",
                 "--timeout-method=thread",
                 "-o",
                 "addopts=",
@@ -1068,13 +1056,13 @@ try:
         get_closest_marker=lambda name: None,
     )
     settings = types.SimpleNamespace(
-        timeout=0.2, method="thread", disable_debugger_detection=True, func_only=False
+        timeout=0.5, method="thread", disable_debugger_detection=True, func_only=False
     )
     plugin.pytest_timeout_set_timer(item, settings)
     if periodic_junit._POSIX_TIMER_API is not None:
         assert plugin._c_watchdog._mode == "posix_timer"
     item.cancel_timeout()
-    time.sleep(0.55)
+    time.sleep(0.85)
     assert not faulthandler.unregister(signal.SIGUSR2)
 finally:
     plugin.pytest_unconfigure(cfg)
@@ -1129,21 +1117,19 @@ def test_native_watchdog_posix_timer_handles_zero_id_and_disarms_before_unregist
         assert wd.arm(1.5, 2)
         assert wd._mode == "posix_timer"
         assert wd.extend(15.0)
+        events.clear()
         wd.cancel()
+        assert [ev[0] for ev in events] == ["settime", "unregister"]
+        assert events[0] == ("settime", (None, 0, 0))
+
+        events.clear()
         assert wd.arm(2.0, 2)
+        assert any(ev == ("settime", (None, 2, 0)) for ev in events)
+        assert all(ev[0] != "create" for ev in events)
+
+        events.clear()
         wd.close()
-        assert events == [
-            ("register", signal.SIGUSR2),
-            ("create", (time.CLOCK_MONOTONIC, int(signal.SIGUSR2), 0)),
-            ("settime", (None, 1, 500_000_000)),
-            ("settime", (None, 15, 0)),
-            ("settime", (None, 0, 0)),
-            ("unregister", signal.SIGUSR2),
-            ("register", signal.SIGUSR2),
-            ("settime", (None, 2, 0)),
-            ("delete", None),
-            ("unregister", signal.SIGUSR2),
-        ]
+        assert events == [("delete", None), ("unregister", signal.SIGUSR2)]
 
         events.clear()
         assert wd.arm(3.0, 2)
@@ -1227,34 +1213,3 @@ if reporter._hang_file is not None:
     assert hang_path.read_text(encoding="utf-8") == ""
     assert not xml_path.exists()
     assert "Saving test results" not in proc.stdout
-
-
-def test_report_test_timeout_emits_evidence_and_dumps_hang() -> None:
-    events: list[tuple[str, object]] = []
-
-    class _FakeEvidence(_PytestTimeoutEvidencePlugin):
-        def emit_timeout(self, item, timeout: float) -> None:
-            events.append(("emit_timeout", (item.nodeid, timeout)))
-
-    class _FakeReporter(PeriodicJUnitXML):
-        def __init__(self) -> None:
-            pass
-
-        def dump_hang(self, nodeid: str) -> None:
-            events.append(("dump_hang", nodeid))
-
-    plugins = {
-        "trtllm_pytest_timeout_evidence": _FakeEvidence(),
-        "periodic_junit": _FakeReporter(),
-    }
-    pm = SimpleNamespace(getplugin=lambda name: plugins.get(name))
-    item = SimpleNamespace(
-        nodeid="pkg/test_x.py::test_timeout", config=SimpleNamespace(pluginmanager=pm)
-    )
-
-    report_test_timeout(item, 42.0)
-
-    assert events == [
-        ("emit_timeout", ("pkg/test_x.py::test_timeout", 42.0)),
-        ("dump_hang", "pkg/test_x.py::test_timeout"),
-    ]

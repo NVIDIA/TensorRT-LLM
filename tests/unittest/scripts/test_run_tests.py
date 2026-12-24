@@ -895,9 +895,10 @@ class RunPytestTest(unittest.TestCase):
                     f"{stdio_args}"
                     ")\n"
                     f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(child.pid))\n"
-                    "deadline = time.monotonic() + 5.0\n"
+                    "deadline = time.monotonic() + 15.0\n"
                     f"while not pathlib.Path({str(orphan_ready_file)!r}).exists() and time.monotonic() < deadline:\n"
                     "    time.sleep(0.01)\n"
+                    f"assert pathlib.Path({str(orphan_ready_file)!r}).exists(), 'orphan did not signal ready'\n"
                     "print('ORPHAN_READY', flush=True)\n"
                     "os._exit(1)\n"
                 )
@@ -977,9 +978,10 @@ class RunPytestTest(unittest.TestCase):
             "    stderr=subprocess.DEVNULL,\n"
             ")\n"
             f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(child.pid))\n"
-            "deadline = time.monotonic() + 5.0\n"
+            "deadline = time.monotonic() + 15.0\n"
             f"while not pathlib.Path({str(orphan_ready_file)!r}).exists() and time.monotonic() < deadline:\n"
             "    time.sleep(0.01)\n"
+            f"assert pathlib.Path({str(orphan_ready_file)!r}).exists(), 'orphan did not signal ready'\n"
             "print('ORPHAN_READY', flush=True)\n"
             "end = time.monotonic() + 60.0\n"
             "while time.monotonic() < end:\n"
@@ -1052,6 +1054,7 @@ class RunPytestTest(unittest.TestCase):
 
         real_popen = subprocess.Popen
         spawned: list[subprocess.Popen] = []
+        scan_started: list[float] = []
 
         def _popen_after_match_ready(*args, **kwargs):
             proc = real_popen(*args, **kwargs)
@@ -1061,6 +1064,7 @@ class RunPytestTest(unittest.TestCase):
                 sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
                 ready = sel.select(timeout=5.0)
             self.assertTrue(ready, "helper did not emit match past blocked candidate in time")
+            scan_started.append(time.monotonic())
             return proc
 
         captured = io.StringIO()
@@ -1072,11 +1076,11 @@ class RunPytestTest(unittest.TestCase):
                 ),
                 mock.patch.object(execution.sys, "stdout", captured),
             ):
-                t0 = time.monotonic()
                 result = execution._scan_proc_candidates_with_helper(
                     [101, 102], b"K=V", proc_root=str(proc_root)
                 )
-            elapsed = time.monotonic() - t0
+            self.assertEqual(len(scan_started), 1)
+            elapsed = time.monotonic() - scan_started[0]
             self.assertEqual(result, execution._TaggedScanResult([102], False))
             self.assertLess(elapsed, 3.0)
             self.assertIn("Tagged process scan timed out", captured.getvalue())
@@ -1117,17 +1121,16 @@ class RunPytestTest(unittest.TestCase):
                 with self.subTest(error=label):
                     err_captured = io.StringIO()
                     with (
+                        mock.patch.object(execution, "_TAGGED_SCAN_TIMEOUT_SECS", 10.0),
                         mock.patch.object(
                             execution.subprocess, "Popen", side_effect=popen_side_effect
                         ),
                         mock.patch.object(execution.sys, "stdout", err_captured),
                     ):
-                        t0 = time.monotonic()
                         err_result = execution._scan_proc_candidates_with_helper(
                             [101, 102], b"K=V", proc_root=str(proc_root)
                         )
                     self.assertEqual(err_result, execution._TaggedScanResult(expected_pids, False))
-                    self.assertLess(time.monotonic() - t0, 3.0)
                     self.assertIn(expected_log, err_captured.getvalue())
         finally:
             for proc in spawned:

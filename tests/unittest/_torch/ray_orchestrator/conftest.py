@@ -29,7 +29,6 @@ _logger = logging.getLogger(__name__)
 
 
 def pytest_configure(config):
-    os.environ.setdefault("RAY_enable_open_telemetry", "0")
     if config.getoption("--run-ray"):
         os.environ["TLLM_DISABLE_MPI"] = "1"
         os.environ["TLLM_RAY_FORCE_LOCAL_CLUSTER"] = "1"

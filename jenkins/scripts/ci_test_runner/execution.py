@@ -196,6 +196,17 @@ def _collect_proc_candidates(min_starttime: int | None) -> list[int]:
     return sorted(candidates)
 
 
+def _terminate_helper(helper: subprocess.Popen[bytes]) -> None:
+    try:
+        helper.kill()
+    except OSError:
+        pass
+    try:
+        helper.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _scan_proc_candidates_with_helper(
     candidate_pids: list[int],
     needle: bytes,
@@ -261,14 +272,7 @@ def _scan_proc_candidates_with_helper(
         helper.stdout.close()
 
     if timed_out:
-        try:
-            helper.kill()
-        except OSError:
-            pass
-        try:
-            helper.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
+        _terminate_helper(helper)
         result = sorted(set(matched))
         print(
             f"[ORPHAN-CLEANUP] Tagged process scan timed out after "
@@ -280,14 +284,7 @@ def _scan_proc_candidates_with_helper(
     try:
         rc = helper.wait(timeout=1.0)
     except subprocess.TimeoutExpired:
-        try:
-            helper.kill()
-        except OSError:
-            pass
-        try:
-            helper.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
+        _terminate_helper(helper)
         result = sorted(set(matched))
         print(
             f"[ORPHAN-CLEANUP] Tagged process scan helper failed to exit after EOF; "
@@ -354,25 +351,14 @@ def _record_proc_starttimes(pids: list[int]) -> dict[int, int]:
     return starttimes
 
 
-def _has_live_known_pids(known_starttimes: dict[int, int]) -> bool:
-    """Return True if any recorded PID is still alive at its original starttime."""
+def _live_known_pids(known_starttimes: dict[int, int]) -> list[int]:
+    """Return recorded PIDs that are still alive at their original starttime."""
+    live: list[int] = []
     for pid, saved_start in known_starttimes.items():
         proc_stat = _read_proc_stat(pid)
         if proc_stat is not None and proc_stat[0] != "Z" and proc_stat[2] == saved_start:
-            return True
-    return False
-
-
-def _merge_live_known_pids(rescanned: list[int], known_starttimes: dict[int, int]) -> list[int]:
-    """Union rescanned PIDs with previously matched PIDs still alive at the same starttime."""
-    merged = set(rescanned)
-    for pid, saved_start in known_starttimes.items():
-        if pid in merged:
-            continue
-        proc_stat = _read_proc_stat(pid)
-        if proc_stat is not None and proc_stat[0] != "Z" and proc_stat[2] == saved_start:
-            merged.add(pid)
-    return sorted(merged)
+            live.append(pid)
+    return live
 
 
 def _filter_outside_pgid(pids: list[int], pgid: int) -> list[int]:
@@ -433,7 +419,7 @@ def _wait_for_tagged_exit(
         nonlocal last_scan, next_scan_at
         if check_pgid is not None and _process_group_has_live_members(check_pgid):
             return False
-        if _has_live_known_pids(tracked):
+        if _live_known_pids(tracked):
             return False
         if time.monotonic() < next_scan_at:
             return False
@@ -480,7 +466,7 @@ def _cleanup_leftover_tagged_processes(
             if last_scan is not None
             else _scan_tagged_pids(run_tag, min_starttime=min_starttime)
         )
-        survivors = _merge_live_known_pids(rescan.pids, known_starttimes)
+        survivors = sorted(set(rescan.pids).union(_live_known_pids(known_starttimes)))
         if survivors:
             survivor_starttimes = {
                 **known_starttimes,
@@ -566,9 +552,10 @@ def _kill_process_tree(
         pass
     except OSError:
         proc.kill()
-    remaining_tagged = _merge_live_known_pids(
-        _scan_tagged_pids(run_tag, min_starttime=min_starttime).pids,
-        known_starttimes,
+    remaining_tagged = sorted(
+        set(_scan_tagged_pids(run_tag, min_starttime=min_starttime).pids).union(
+            _live_known_pids(known_starttimes)
+        )
     )
     if remaining_tagged:
         known_starttimes = {
@@ -827,10 +814,11 @@ def run_pytest(
                         timer.join(timeout=20)
             finally:
                 try:
-                    if proc is not None and not completed and not collection_timed_out.is_set():
-                        _kill_process_tree(proc, run_tag=run_tag, min_starttime=min_starttime)
-                    if proc is not None:
-                        _cleanup_leftover_tagged_processes(run_tag, min_starttime=min_starttime)
+                    if proc is not None and not collection_timed_out.is_set():
+                        if completed:
+                            _cleanup_leftover_tagged_processes(run_tag, min_starttime=min_starttime)
+                        else:
+                            _kill_process_tree(proc, run_tag=run_tag, min_starttime=min_starttime)
                     if reader is not None and not reader.eof:
                         try:
                             for line in reader.drain_remaining():
