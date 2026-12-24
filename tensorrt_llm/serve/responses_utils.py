@@ -205,7 +205,8 @@ def _parse_response_input(
             msg = Message.from_role_and_content(role, text_prefix + content)
         elif isinstance(content, list):
             contents = [
-                TextContent(text=text_prefix + c["text"]) for c in content
+                TextContent(text=(text_prefix if i == 0 else "") + c["text"])
+                for i, c in enumerate(content)
             ]
             msg = Message.from_role_and_contents(role, contents)
         else:
