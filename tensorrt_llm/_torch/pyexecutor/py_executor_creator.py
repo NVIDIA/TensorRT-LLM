@@ -5,6 +5,7 @@ import copy
 import functools
 import gc
 import importlib
+import json
 import os
 import platform
 import threading
@@ -1277,10 +1278,12 @@ def _create_py_executor(
     dist = Distributed.get(mapping)
 
     # Registers on background threads while the model loads.
-    store_host_donor = _start_store_host_donor(llm_args.store_host_donor,
-                                               dist,
-                                               mapping.rank,
-                                               environ=_donor_environ(llm_args))
+    store_host_donor = _start_store_host_donor(
+        llm_args.store_host_donor,
+        dist,
+        mapping.rank,
+        environ=_donor_environ(llm_args),
+        connector_protocol=_connector_protocol(llm_args))
 
     vm_pools = {}
     sleep_config = llm_args.sleep_config
@@ -2217,11 +2220,36 @@ def _donor_environ(llm_args: TorchLlmArgs) -> Optional[dict]:
     return None if not path else {**os.environ, CONFIG_PATH_ENV: path}
 
 
+def _connector_protocol(llm_args: TorchLlmArgs) -> Optional[str]:
+    """The protocol this server's `mooncake-store` connector will use, if known.
+
+    The connector reads it from its client config, where an absent protocol
+    means rdma. None when the server runs no such connector or its config is
+    not there yet.
+    """
+    from .connectors.mooncake_store.config import (CONFIG_PATH_ENV, pool_config,
+                                                   provisioned_config_path)
+    pool = pool_config(llm_args)
+    if pool is None:
+        return None
+    path = os.environ.get(CONFIG_PATH_ENV) or provisioned_config_path(
+        pool.run_dir)
+    try:
+        with open(path or "") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    return str(document.get("protocol") or "rdma")
+
+
 def _start_store_host_donor(
         config: Optional["StoreHostDonorConfig"],
         dist: Distributed,
         rank: int,
-        environ: Optional[dict] = None) -> Optional[StoreHostDonor]:
+        environ: Optional[dict] = None,
+        connector_protocol: Optional[str] = None) -> Optional[StoreHostDonor]:
     """Start the donor on every rank, or fail every rank before model loading.
 
     The vote runs only when the (rank-uniform) config is set, so executors
@@ -2286,7 +2314,8 @@ def _start_store_host_donor(
                                        local_rank=node_rank,
                                        local_size=node_size,
                                        numa_nodes=numa_nodes,
-                                       environ=environ)
+                                       environ=environ,
+                                       connector_protocol=connector_protocol)
         owned = getattr(_construction_donors, "donors", None)
         if owned is not None and donor is not None:
             owned.append(donor)

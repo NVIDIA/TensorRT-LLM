@@ -1889,6 +1889,11 @@ def test_the_donor_reads_the_client_config_an_external_launcher_provisioned(monk
     assert creator._donor_environ(llm_args) is None
     monkeypatch.delenv(store_config.CONFIG_PATH_ENV)
     assert creator._donor_environ(SimpleNamespace(kv_connector_config=None)) is None
+    # The connector's protocol comes from the same file; absent means rdma.
+    assert creator._connector_protocol(llm_args) == "rdma"
+    rendered.write_text('{"protocol": "nvlink"}')
+    assert creator._connector_protocol(llm_args) == "nvlink"
+    assert creator._connector_protocol(SimpleNamespace(kv_connector_config=None)) is None
 
 
 def test_start_vote_fails_every_rank_before_model_load(monkeypatch):

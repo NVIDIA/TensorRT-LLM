@@ -2762,10 +2762,15 @@ def start_store_host_donor(
     local_size: int,
     environ: Optional[Mapping[str, str]] = None,
     numa_nodes: Optional[Sequence[int]] = None,
+    connector_protocol: Optional[str] = None,
     **donor_kwargs,
 ) -> Optional[StoreHostDonor]:
     """Create this process's donor from ``llm_args.store_host_donor`` and start
     its startup registrations. Returns None when the feature is off.
+
+    ``connector_protocol`` is the protocol this server's KV connector will
+    use, when the server runs one; a donor on another protocol is refused
+    before it registers anything.
 
     Every rank gets a donor when the config is set, including ranks that own
     no share, so the collective steps around the late phase stay uniform.
@@ -2785,6 +2790,18 @@ def start_store_host_donor(
         lock_path, named = node_lock_path(environ)
         if named:
             donor_kwargs["node_lock"] = lock_path
+    if (
+        connector_protocol is not None
+        and connector_protocol != config.protocol
+        and EGM_PROTOCOL in (connector_protocol, config.protocol)
+    ):
+        # The connector would refuse the pair only after the model loaded,
+        # while the donor's segments were already in the pool.
+        raise ValueError(
+            f"{LOG_TAG}: store_host_donor.protocol is {config.protocol!r} but this "
+            f"server's KV connector uses {connector_protocol!r}; set "
+            f"protocol {EGM_PROTOCOL!r} in both or in neither"
+        )
     _reserve_active_slot()
     try:
         donor = _build_donor(

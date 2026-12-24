@@ -621,6 +621,42 @@ def test_pool_protocol_declarations_survive_rendering_and_referral(tmp_path):
     assert pool.declared_protocols == (("nvlink", "file:///p"), ("rdma", str(path)))
 
 
+def test_a_donor_refuses_a_protocol_its_connector_does_not_use(logs):
+    # The connector would refuse the pair only after the model loaded.
+    node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    config = SimpleNamespace(
+        numa_nodes=[0, 1],
+        startup_size_per_node="2GiB",
+        late_size_per_node=0,
+        late_auto=None,
+        master=MASTER,
+        master_timeout=1.0,
+        device_name=None,
+        protocol="nvlink",
+        local_buffer_size="1GiB",
+        local_hostname="10.0.0.2",
+        late_mode="auto",
+        late_delay_seconds=0.0,
+        hbm_lend_size_per_gpu=0,
+    )
+    with pytest.raises(ValueError, match="KV connector uses 'rdma'"):
+        shd.start_store_host_donor(
+            config,
+            rank=0,
+            local_rank=0,
+            local_size=2,
+            environ={},
+            connector_protocol="rdma",
+            store_factory=driver.factory(),
+            bind_thread=lambda numa: None,
+            meminfo=node.numa,
+            job_memory=node.job_memory,
+            node_lock=None,
+        )
+    assert driver.calls == [] and shd.active_donor() is None
+
+
 def test_same_master_compares_hosts_by_address():
     assert shd._same_master("Node:50051", "node:50051")
     assert shd._same_master("localhost:50051", "127.0.0.1:50051")
