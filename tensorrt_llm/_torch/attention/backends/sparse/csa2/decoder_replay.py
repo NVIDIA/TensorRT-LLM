@@ -227,6 +227,8 @@ def enter_decoder_replay(
     first_layer: Optional[int] = None,
 ) -> None:
     """Rebuild query views and carry encoder publications across the boundary."""
+    metadata.csa2_indexer_offload = None
+    metadata._csa2_offload_pieces = None
     if plan.replay_all_rank_num_tokens is not None:
         metadata.all_rank_num_tokens = plan.replay_all_rank_num_tokens
     if not plan.updates_local_metadata:
@@ -288,6 +290,8 @@ def enter_remote_tail_decoder(metadata: "CSA2TrtllmMetadata", context_starts: Li
     decoder layers must see only SWA written at or after each context's split.
     Generation rows retain their ordinary visibility.
     """
+    metadata.csa2_indexer_offload = None
+    metadata._csa2_offload_pieces = None
     if len(context_starts) != metadata.num_contexts:
         raise ValueError("remote-tail starts must match the context rows")
     starts = metadata._copy_csa2_tensor(

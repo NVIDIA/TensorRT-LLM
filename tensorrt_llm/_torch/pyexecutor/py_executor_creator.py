@@ -10,8 +10,8 @@ import platform
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, Callable, Optional, Tuple
+from contextlib import ExitStack, contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 import torch
 from strenum import StrEnum
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import (KvCacheConnectorAdmissionConfig,
                                               StoreHostDonorConfig)
 
+    from ..distributed.peer_offload_v2 import PeerOffloadV2Session
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
 from ..attention.backends.fp4_mla.config import \
@@ -1055,6 +1056,111 @@ def _move_model_engine_metrics(py_executor: PyExecutor,
     model_engine.metrics.clear()
 
 
+def _init_peer_offload_session(
+    *,
+    model_engine: Any,
+    mapping: Mapping,
+    sparse_attention_config: Any,
+    max_num_tokens: int,
+    sleep_config: Any,
+    startup_cleanup: ExitStack,
+    peer_offload_transferred: list[bool],
+    allocation_scope: Callable[[ExecutorMemoryType],
+                               Any] = (lambda _stage: nullcontext()),
+) -> "Optional[PeerOffloadV2Session]":
+    """Negotiate and attach the optional CSA2 PeerOffload V2 session during startup."""
+    if getattr(sparse_attention_config, "algorithm", None) != "csa2":
+        return None
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import \
+        CSA2Layout
+    from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+        PeerOffloadV2Session, peer_offload_v2_mapping_eligible)
+
+    if not peer_offload_v2_mapping_eligible(mapping):
+        return None
+    mc = getattr(model_engine.model, "model_config", None)
+    pretrained = getattr(mc, "pretrained_config", None)
+    csa2_layout = (CSA2Layout.from_hf_config(pretrained) if getattr(
+        pretrained, "layer_descriptors", None) is not None else None)
+    raw_model = getattr(model_engine.model, "_orig_mod", model_engine.model)
+    lm = getattr(raw_model, "language_model", raw_model)
+    inner = getattr(lm, "model", lm)
+    model_supported = bool(
+        getattr(inner, "_supports_csa2_peer_offload", False)
+        or getattr(lm, "_supports_csa2_peer_offload", False))
+    scope_cm = allocation_scope(ExecutorMemoryType.MODEL_EXTRA)
+    scope_entered = False
+    preflight_error: Optional[BaseException] = None
+    try:
+        scope_cm.__enter__()
+        scope_entered = True
+    except BaseException as exc:
+        preflight_error = exc
+    peer_offload_session = None
+    create_exc: Optional[BaseException] = None
+    try:
+        peer_offload_session = PeerOffloadV2Session.create_collective(
+            mapping,
+            sparse_attention_config=sparse_attention_config,
+            max_num_tokens=max_num_tokens,
+            layout=csa2_layout,
+            sleep_config=sleep_config,
+            model_supported=model_supported,
+            preflight_error=preflight_error,
+        )
+        # Register startup rollback before post-stage memory queries or attribute
+        # mutations so any failure quarantines IPC safely without blocking on streams.
+        if peer_offload_session is not None:
+            startup_cleanup.callback(lambda s=peer_offload_session: (
+                not peer_offload_transferred[0]) and s.quarantine())
+    except BaseException as exc:
+        create_exc = exc
+        if peer_offload_session is not None:
+            peer_offload_session.quarantine()
+        raise
+    finally:
+        if scope_entered:
+            if create_exc is not None:
+                try:
+                    scope_cm.__exit__(type(create_exc), create_exc,
+                                      create_exc.__traceback__)
+                except BaseException:
+                    pass
+            else:
+                scope_exit_err: Optional[Exception] = None
+                try:
+                    scope_cm.__exit__(None, None, None)
+                except Exception as exc:
+                    scope_exit_err = exc
+                from tensorrt_llm._torch.distributed.communicator import \
+                    Distributed
+                from tensorrt_llm._torch.distributed.peer_buffers import \
+                    tp_allgather_host
+
+                dist = Distributed.get(mapping)
+                exit_errors = tp_allgather_host(
+                    dist,
+                    None
+                    if scope_exit_err is None else _describe(scope_exit_err),
+                )
+                if scope_exit_err is not None:
+                    raise scope_exit_err
+                peer_exit_errors = [e for e in exit_errors if e is not None]
+                if peer_exit_errors:
+                    raise RuntimeError(
+                        "PeerOffload V2 allocation_scope exit failed on peer rank: "
+                        + peer_exit_errors[0])
+    setattr(lm, "_peer_offload_negotiated", True)
+    if mc is not None:
+        setattr(mc, "_peer_offload_negotiated", True)
+    if peer_offload_session is not None:
+        setattr(lm, "_peer_offload_session", peer_offload_session)
+        setattr(inner, "_peer_offload_session", peer_offload_session)
+        if mc is not None:
+            setattr(mc, "_peer_offload_session", peer_offload_session)
+    return peer_offload_session
+
+
 def _create_py_executor_impl(
     llm_args: TorchLlmArgs,
     _startup_timer: _StartupTimer,
@@ -1929,6 +2035,18 @@ def _create_py_executor(
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
+    peer_offload_transferred = [False]
+    peer_offload_session = _init_peer_offload_session(
+        model_engine=model_engine,
+        mapping=mapping,
+        sparse_attention_config=sparse_attention_config,
+        max_num_tokens=max_num_tokens,
+        sleep_config=sleep_config,
+        startup_cleanup=startup_cleanup,
+        peer_offload_transferred=peer_offload_transferred,
+        allocation_scope=allocation_scope,
+    )
+
     if not skip_est:
         log_memory_usage("after loading weights")
 
@@ -2040,6 +2158,8 @@ def _create_py_executor(
             # Originally, peft_cache_config might be mutated inside
             # create_py_executor_instance. Restore it here.
             peft_cache_config = py_executor.peft_cache_config
+            if peer_offload_session is not None:
+                py_executor._peer_offload_session = peer_offload_session
     except BaseException as error:
         # A failed warmup or capture leaves the donation with no owner that
         # would withdraw it before exit.
@@ -2175,6 +2295,8 @@ def _create_py_executor(
             with _startup_timer.phase("store_host_donor_late"):
                 _register_store_host_donor_late(py_executor, store_host_donor,
                                                 dist)
+        if peer_offload_session is not None:
+            _check_peer_offload_startup_fault(peer_offload_session, dist)
         if start_worker:
             _start_worker(py_executor, store_host_donor, _startup_timer,
                           creation_metrics)
@@ -2187,6 +2309,9 @@ def _create_py_executor(
 
     py_executor.metrics.update(initial_model_engine_metrics)
     _move_model_engine_metrics(py_executor, model_engine, "final")
+    if peer_offload_session is not None:
+        py_executor._peer_offload_session = peer_offload_session
+        peer_offload_transferred[0] = True
 
     return py_executor
 
@@ -2198,6 +2323,33 @@ def _describe(error: BaseException) -> str:
         parts.append(f"{type(error).__name__}: {error}")
         error = error.__cause__
     return " <- ".join(parts)
+
+
+def _check_peer_offload_startup_fault(
+    peer_offload_session: "PeerOffloadV2Session",
+    dist: Distributed,
+) -> None:
+    """Agree across TP ranks that the PeerOffload V2 session is fault-free before worker start."""
+    from tensorrt_llm._torch.distributed.peer_buffers import tp_allgather_host
+
+    fault_error: Optional[Exception] = None
+    try:
+        peer_offload_session.check_fault(sync=True)
+    except Exception as exc:  # noqa: BLE001 - re-raised after the vote
+        fault_error = exc
+    failures = [
+        failure for failure in tp_allgather_host(
+            dist,
+            None if fault_error is
+            None else f"rank {dist.rank}: {_describe(fault_error)}",
+        ) if failure is not None
+    ]
+    if fault_error is not None:
+        raise fault_error
+    if failures:
+        raise RuntimeError(
+            "PeerOffload V2 startup fault check failed on peer rank(s): " +
+            "; ".join(failures))
 
 
 def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:

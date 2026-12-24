@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 from queue import Queue
-from threading import Event
+from threading import Event, Lock
 from typing import Optional
 
 import nvtx
@@ -81,8 +81,11 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         self.shutdown_event = Event()
         self._rpc_collective_shutdown = False
         self._rpc_shutdown_attempted = False
+        self._rpc_shutdown_converged = False
         self._rpc_shutdown_ready = False
         self._rpc_shutdown_committed = False
+        self._rpc_shutdown_lock = Lock()
+        self._rpc_setup_delivery_error: Optional[BaseException] = None
 
         self._response_queue = Queue()
         self.set_result_queue(self._response_queue)
@@ -91,13 +94,19 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         # to avoid thread leaks. Instead, we use asyncio.to_thread() which
         # manages threads internally.
 
-    def setup_engine(self):
+    def setup_engine(self) -> bool:
         # Force all the ranks to wait here, and start creating the executor simultaneously.
         # Only call barrier if we have multiple ranks to avoid hanging in single-process tests
         if mpi_comm().Get_size() > 1:
             mpi_comm().barrier()
 
-        super().setup_engine()
+        try:
+            collective = super().setup_engine()
+        except BaseException:
+            self._rpc_collective_shutdown = False
+            raise
+        self._rpc_collective_shutdown = collective
+        return collective
 
     def shutdown(self):
         if getattr(self, "_rpc_shutdown_committed", False):
@@ -105,43 +114,70 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
 
         logger_debug(f"[worker] RpcWorker #{mpi_rank()} is shutting down",
                      color="yellow")
+        if getattr(self, "_setup_failed", False):
+            self._quarantine_failed_setup_engine()
+            self.shutdown_event.set()
+            return
         if not getattr(self, "_rpc_collective_shutdown", False):
             self.shutdown_event.set()
             super().shutdown()
             return
 
-        # Followers wait between attempts. Wake them only when rank zero is
-        # explicitly retrying a failed, fully-converged shutdown attempt.
-        if mpi_rank() == 0 and self._rpc_shutdown_attempted:
-            mpi_comm().bcast(_RPC_SHUTDOWN_RETRY, root=0)
-        self._rpc_shutdown_attempted = True
-        self._rpc_shutdown_ready = False
+        shutdown_lock = getattr(self, "_rpc_shutdown_lock", None)
+        if shutdown_lock is None:
+            shutdown_lock = Lock()
+            self._rpc_shutdown_lock = shutdown_lock
+        with shutdown_lock:
+            if (getattr(self, "_rpc_shutdown_committed", False)
+                    or getattr(self, "_rpc_shutdown_ready", False)):
+                return
+            # Followers wait between attempts. Wake them only when rank zero is
+            # explicitly retrying a failed, fully-converged shutdown attempt.
+            if mpi_rank() == 0 and self._rpc_shutdown_attempted:
+                if not getattr(self, "_rpc_shutdown_converged", False):
+                    raise RuntimeError(
+                        "Previous RPC worker collective shutdown did not converge; "
+                        "cannot broadcast retry")
+                mpi_comm().bcast(_RPC_SHUTDOWN_RETRY, root=0)
+            self._rpc_shutdown_attempted = True
+            self._rpc_shutdown_converged = False
+            self._rpc_shutdown_ready = False
 
-        local_error = None
-        try:
-            super().shutdown()
-        except BaseException as error:
-            local_error = error
+            if getattr(self, "engine", None) is not None:
+                for client_id in list(getattr(self, "_results", ())):
+                    try:
+                        self.abort_request(client_id)
+                    except Exception as error:  # best effort: never skip the cleanup below
+                        logger_debug(
+                            f"[worker] abort of client {client_id} before shutdown failed: {error}",
+                            color="yellow")
 
-        # Do not acknowledge rank zero until every rank has completed cleanup.
-        # A peer-only failure must be reported to the client as well, otherwise
-        # a shared MPI pool could be reused while that peer is still tearing down.
-        local_failure = (None if local_error is None else
-                         f"{type(local_error).__name__}: {local_error}")
-        failures = mpi_comm().allgather(local_failure)
-        failures = [
-            f"rank {rank}: {failure}" for rank, failure in enumerate(failures)
-            if failure is not None
-        ]
-        if failures:
-            if local_error is not None:
-                raise local_error
-            raise RuntimeError("RPC worker shutdown failed: " +
-                               "; ".join(failures))
+            local_error = None
+            try:
+                super().shutdown()
+            except BaseException as error:
+                local_error = error
 
-        self._rpc_shutdown_ready = True
-        logger_debug(f"[worker] RpcWorker #{mpi_rank()} is shutdown",
-                     color="yellow")
+            # Do not acknowledge rank zero until every rank has completed cleanup.
+            # A peer-only failure must be reported to the client as well, otherwise
+            # a shared MPI pool could be reused while that peer is still tearing down.
+            local_failure = (None if local_error is None else
+                             f"{type(local_error).__name__}: {local_error}")
+            failures = mpi_comm().allgather(local_failure)
+            self._rpc_shutdown_converged = True
+            failures = [
+                f"rank {rank}: {failure}"
+                for rank, failure in enumerate(failures) if failure is not None
+            ]
+            if failures:
+                if local_error is not None:
+                    raise local_error
+                raise RuntimeError("RPC worker shutdown failed: " +
+                                   "; ".join(failures))
+
+            self._rpc_shutdown_ready = True
+            logger_debug(f"[worker] RpcWorker #{mpi_rank()} is shutdown",
+                         color="yellow")
 
     def commit_shutdown(self) -> None:
         """Commit an all-rank cleanup after its RPC response was acknowledged."""
@@ -160,6 +196,27 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         if not self._rpc_shutdown_committed:
             raise RuntimeError("RPC worker shutdown was not committed")
         self.shutdown_event.set()
+
+    def _on_rpc_response_sent(
+        self,
+        method_name: str,
+        sent: bool,
+        error: Optional[BaseException],
+    ) -> None:
+        """Wake main_task after a terminal RPC response has been sent."""
+        if method_name == "commit_shutdown" and (
+            (sent and error is None)
+                or getattr(self, "_rpc_shutdown_committed", False)):
+            self._complete_shutdown_commit()
+        elif method_name == "setup_engine" and (error is not None or not sent):
+            self._quarantine_failed_setup_engine()
+            if not sent:
+                detail = f": {error}" if error is not None else ""
+                self._rpc_setup_delivery_error = RuntimeError(
+                    f"Failed to deliver setup_engine RPC response{detail}")
+            else:
+                self._rpc_setup_delivery_error = error
+            self.shutdown_event.set()
 
     def start(self):
         pass
@@ -188,8 +245,8 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             hf_model_dir=hf_model_dir,
             tokenizer=tokenizer,
         )
-        # Only the per-layer dynamic EPLB fabric arena needs the all-rank
-        # two-phase shutdown; other configurations keep rank-local teardown.
+        # Seed static collective-shutdown mode from EPLB config; setup_engine()
+        # updates this from the constructed engine (e.g. CSA2 PeerOffload V2).
         worker._rpc_collective_shutdown = uses_collective_shutdown(llm_args)
 
         if mpi_rank() != 0:
@@ -244,6 +301,9 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
                 color="yellow")
             worker.shutdown_event.wait()
             rpc_server.shutdown()
+            delivery_error = getattr(worker, "_rpc_setup_delivery_error", None)
+            if delivery_error is not None:
+                raise delivery_error
 
     def __enter__(self):
         return self
