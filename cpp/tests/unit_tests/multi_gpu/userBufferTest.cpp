@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -66,3 +66,25 @@ TEST(UserBuffer, basic)
     tr::ub::ub_deallocate(p0);
     tr::ub::ub_deallocate(p1);
 }
+
+#if ENABLE_MULTI_DEVICE
+TEST(UserBuffer, registerRegionBoundsCheck)
+{
+    tr::ub::communicator comm{};
+    void* gpuBuff = nullptr;
+    constexpr size_t kBufferBytes = 1024;
+
+    comm.free_region = MAX_REGIONS;
+    EXPECT_EQ(tr::ub::register_user_buffer_collective(&gpuBuff, kBufferBytes, &comm), -1);
+    EXPECT_EQ(comm.free_region, MAX_REGIONS);
+    EXPECT_EQ(gpuBuff, nullptr);
+
+    comm.free_region = MAX_REGIONS + 1;
+    EXPECT_EQ(tr::ub::register_user_buffer_collective(&gpuBuff, kBufferBytes, &comm), -1);
+    EXPECT_EQ(comm.free_region, MAX_REGIONS + 1);
+
+    comm.free_region = -1;
+    EXPECT_EQ(tr::ub::register_user_buffer_collective(&gpuBuff, kBufferBytes, &comm), -1);
+    EXPECT_EQ(comm.free_region, -1);
+}
+#endif

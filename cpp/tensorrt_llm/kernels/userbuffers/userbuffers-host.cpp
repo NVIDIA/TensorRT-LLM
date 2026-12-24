@@ -336,8 +336,10 @@ void destroy_communicator(communicator* comm)
 
 int register_user_buffer_collective(void** gpubuff, size_t bytes, communicator* comm)
 {
-    if (comm->free_region > MAX_REGIONS)
+    if (comm->free_region < 0 || comm->free_region >= MAX_REGIONS)
+    {
         return -1;
+    }
     int const hndl = comm->free_region;
     comm->peer_ptr[hndl] = (void**) malloc(sizeof(void*) * (comm->nvsize));
     size_t aligned_size = bytes;
