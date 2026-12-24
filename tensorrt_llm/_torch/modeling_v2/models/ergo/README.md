@@ -302,6 +302,15 @@ also run FlashInfer during KV sizing to account for its temporary buffers.
 nine-row verification. It reads E4M3 pages, keeps queries in BF16 and
 accumulates in FP32. The order of the reductions can affect rounding.
 
+With `attention_dp_config.enable_kv_balanced_admission: true`, paged DP16
+generation workers can account for each request's maximum output length.
+This requires a fixed GPU-only pool with block reuse disabled. The planner
+reserves space for speculative steps and padding in its placement budget.
+It leaves requests queued when no rank can fit them. Set realistic output
+limits because large limits can reduce concurrency. If any request in the
+admission window specifies a rank or has multiple return sequences, the
+whole window uses the default routing path.
+
 DP16 generation workers reserve BF16 staging for global K/V before sizing
 the KV cache. With `enable_chunked_prefill: true`, a short chunk can attend
 to the entire cached prefix. Each rank reserves 4 KiB per token up to
