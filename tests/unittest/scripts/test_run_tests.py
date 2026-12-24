@@ -1192,6 +1192,62 @@ class RunPytestTest(unittest.TestCase):
         self.assertEqual(events[0], ("killpg", (5000, signal.SIGTERM)))
         self.assertEqual(events[1], ("scan_tagged", ("tag-1", 12345)))
         self.assertEqual(events[2], ("signal_pids", ([6000], signal.SIGTERM)))
+        sigterm_targets = [
+            pids for name, (pids, sig) in events if name == "signal_pids" and sig == signal.SIGTERM
+        ]
+        self.assertEqual(sigterm_targets, [[6000]])
+
+    def test_kill_process_tree_sigkills_worker_discovered_during_verification(self) -> None:
+        signaled: list[tuple[list[int], int]] = []
+        fake_proc = mock.Mock()
+        fake_proc.pid = 5000
+        fake_proc.wait.return_value = 0
+        fake_psutil = SimpleNamespace(
+            Process=mock.Mock(return_value=SimpleNamespace(children=lambda recursive=True: [])),
+            Error=Exception,
+            wait_procs=mock.Mock(return_value=([], [])),
+        )
+        # Scan 1 (SIGTERM), Scan 2 (pre-SIGKILL), Scan 3 (verification finds new PID 7000),
+        # Scan 4 (post-SIGKILL confirms empty).
+        scan_results = iter(
+            [
+                execution._TaggedScanResult([], True),
+                execution._TaggedScanResult([], True),
+                execution._TaggedScanResult([7000], True),
+                execution._TaggedScanResult([], True),
+            ]
+        )
+        killed_pids: set[int] = set()
+
+        def _fake_signal_pids(pids, sig: int) -> None:
+            pid_list = list(pids)
+            signaled.append((pid_list, sig))
+            if sig == signal.SIGKILL:
+                killed_pids.update(pid_list)
+
+        def _fake_record_starttimes(pids):
+            return {pid: 999 for pid in pids if pid not in killed_pids}
+
+        def _fake_live_known(known):
+            return [pid for pid in known if pid not in killed_pids]
+
+        captured = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"psutil": fake_psutil}),
+            mock.patch.object(execution.os, "killpg"),
+            mock.patch.object(execution, "_scan_tagged_pids", side_effect=scan_results),
+            mock.patch.object(
+                execution, "_record_proc_starttimes", side_effect=_fake_record_starttimes
+            ),
+            mock.patch.object(execution, "_live_known_pids", side_effect=_fake_live_known),
+            mock.patch.object(execution, "_signal_pids", side_effect=_fake_signal_pids),
+            mock.patch.object(execution, "_process_group_has_live_members", return_value=False),
+            mock.patch.object(execution.sys, "stdout", captured),
+        ):
+            execution._kill_process_tree(fake_proc, run_tag="tag-1", min_starttime=12345)
+
+        self.assertEqual(signaled, [([7000], signal.SIGKILL)])
+        self.assertNotIn("did not confirm full exit", captured.getvalue())
 
 
 class AppendTargetFilesTest(unittest.TestCase):

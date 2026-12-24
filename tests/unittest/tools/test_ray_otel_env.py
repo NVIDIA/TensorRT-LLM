@@ -59,18 +59,16 @@ def _is_otel_setdefault_stmt(stmt: ast.stmt) -> bool:
     )
 
 
-def _is_otel_overwrite(node: ast.AST) -> bool:
-    if not isinstance(node, ast.Assign):
-        return False
-    for target in node.targets:
-        if (
-            isinstance(target, ast.Subscript)
-            and _is_os_environ(target.value)
-            and isinstance(target.slice, ast.Constant)
-            and target.slice.value == _ENV_KEY
-        ):
-            return True
-    return False
+def _has_non_setdefault_otel_reference(tree: ast.Module) -> bool:
+    key_refs = sum(
+        1 for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value == _ENV_KEY
+    )
+    setdefault_stmts = sum(
+        1
+        for node in ast.walk(tree)
+        if isinstance(node, ast.stmt) and _is_otel_setdefault_stmt(node)
+    )
+    return key_refs != setdefault_stmts
 
 
 def _imports_ray(node: ast.AST) -> bool:
@@ -121,8 +119,8 @@ def test_conftests_disable_ray_open_telemetry_with_setdefault_before_ray() -> No
         "tests/integration/defs/conftest.py",
     ):
         tree = _parse(rel_path)
-        assert not any(_is_otel_overwrite(node) for node in ast.walk(tree)), (
-            f"{rel_path} must use os.environ.setdefault so explicit overrides work"
+        assert not _has_non_setdefault_otel_reference(tree), (
+            f"{rel_path} must only reference {_ENV_KEY} via os.environ.setdefault({_ENV_KEY!r}, '0')"
         )
 
     # 1. tests/unittest/conftest.py sets the default before top-level `import ray`

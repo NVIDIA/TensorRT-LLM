@@ -255,8 +255,6 @@ def _scan_proc_candidates_with_helper(
                     break
                 events = selector.select(timeout=min(0.05, remaining))
                 if not events:
-                    if helper.poll() is not None:
-                        break
                     continue
                 chunk = os.read(fd, 4096)
                 if not chunk:
@@ -410,8 +408,10 @@ def _wait_for_tagged_exit(
     timeout: float,
     poll_interval: float = 0.02,
     check_pgid: int | None = None,
+    on_new_signal: int | None = None,
 ) -> tuple[bool, _TaggedScanResult | None]:
     """Wait until tracked PIDs (and optional process group) exit and a scan finds none."""
+    signaled = dict(tracked)
     last_scan: _TaggedScanResult | None = None
     next_scan_at = 0.0
 
@@ -419,11 +419,24 @@ def _wait_for_tagged_exit(
         nonlocal last_scan, next_scan_at
         if check_pgid is not None and _process_group_has_live_members(check_pgid):
             return False
-        if _live_known_pids(tracked):
+        if _live_known_pids(signaled):
             return False
         if time.monotonic() < next_scan_at:
             return False
         last_scan = _scan_tagged_pids(run_tag, min_starttime=min_starttime)
+        if on_new_signal is not None and last_scan.pids:
+            new_starttimes = _record_proc_starttimes(last_scan.pids)
+            new_pids = [
+                pid
+                for pid in last_scan.pids
+                if pid not in signaled
+                or (pid in new_starttimes and signaled[pid] != new_starttimes[pid])
+            ]
+            if new_pids:
+                for pid in new_pids:
+                    if pid in new_starttimes:
+                        signaled[pid] = new_starttimes[pid]
+                _signal_pids(new_pids, on_new_signal)
         if not last_scan.complete or not last_scan.pids:
             return True
         next_scan_at = time.monotonic() + 0.1
@@ -480,7 +493,12 @@ def _cleanup_leftover_tagged_processes(
             )
             _signal_pids(survivors, signal.SIGKILL)
             cleaned, _ = _wait_for_tagged_exit(
-                run_tag, min_starttime, survivor_starttimes, timeout=2.0, poll_interval=0.01
+                run_tag,
+                min_starttime,
+                survivor_starttimes,
+                timeout=2.0,
+                poll_interval=0.01,
+                on_new_signal=signal.SIGKILL,
             )
             if not cleaned:
                 print(
@@ -579,6 +597,7 @@ def _kill_process_tree(
         timeout=2.0,
         poll_interval=0.01,
         check_pgid=proc.pid,
+        on_new_signal=signal.SIGKILL,
     )
     if not cleaned:
         print(
