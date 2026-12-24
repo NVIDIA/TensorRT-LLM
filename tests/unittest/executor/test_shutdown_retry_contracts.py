@@ -81,17 +81,29 @@ _RpcExecutorMixin = _extract_class(
     _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy_mixin.py",
     "RpcExecutorMixin",
     {
+        "_prefer_shutdown_error",
         "_get_shutdown_lock",
         "_close_rpc_client",
+        "_stop_main_loop",
+        "setup_mainloop",
         "_get_admission_lock",
         "_close_request_admission",
     },
     {
+        "asyncio": __import__("asyncio"),
+        "atexit": __import__("atexit"),
         "threading": threading,
+        "time": __import__("time"),
         "Any": object,
+        "Callable": object,
+        "List": list,
+        "Optional": __import__("typing").Optional,
         "_SyncQueue": _FakeSyncQueue,
         "ErrorResponse": _FakeErrorResponse,
-        "logger": SimpleNamespace(warning=lambda *args, **kwargs: None),
+        "logger": SimpleNamespace(
+            warning=lambda *args, **kwargs: None,
+            debug=lambda *args, **kwargs: None,
+        ),
     },
 )
 
@@ -193,6 +205,7 @@ def _ray_executor(ray, per_layer_dynamic=True):
         _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
         "RayExecutor",
         {
+            "_kill_workers",
             "shutdown_complete",
             "_unregister_atexit_if_clean",
             "shutdown",
@@ -477,12 +490,16 @@ def _rpc_proxy(per_layer_dynamic=True):
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
         {
+            "_finalize_failed_init_cleanup",
             "_uses_collective_shutdown",
             "shutdown_remote",
             "_is_worker_process_gone",
             "_is_mpi_worker_world_dead",
+            "_collect_pending_futures_on_interrupt",
+            "_probe_mpi_worker_world_dead",
             "_abandon_mpi_session",
             "_register_shared_pool_exit_hook",
+            "_register_owned_mpi_exit_abandon",
             "shutdown_complete",
             "_release_exit_hooks_if_clean",
             "_release_shared_pool_at_exit",
@@ -1701,17 +1718,24 @@ load_defs(
     {{'_detach_future_exception'}},
     pns,
 )
+mtree = ast.parse((root / 'tensorrt_llm/llmapi/engine_client/rpc_proxy_mixin.py').read_text())
+mcls = next(n for n in mtree.body if isinstance(n, ast.ClassDef) and n.name == 'RpcExecutorMixin')
+mcls.bases = []
+mcls.body = [n for n in mcls.body if isinstance(n, ast.FunctionDef) and n.name == '_prefer_shutdown_error']
+exec(compile(ast.fix_missing_locations(ast.Module(body=[mcls], type_ignores=[])), 'rpc_proxy_mixin.py', 'exec'), pns)
 ptree = ast.parse((root / 'tensorrt_llm/llmapi/engine_client/rpc_proxy.py').read_text())
 pcls = next(n for n in ptree.body if isinstance(n, ast.ClassDef) and n.name == 'GenerationExecutorRpcProxy')
-pcls.bases = []
+pcls.bases = [ast.Name(id='RpcExecutorMixin', ctx=ast.Load())]
 keep = {{
     '_uses_collective_shutdown', 'shutdown_remote', '_is_worker_process_gone',
-    '_is_mpi_worker_world_dead', '_abandon_mpi_session', '_register_shared_pool_exit_hook',
+    '_is_mpi_worker_world_dead', '_collect_pending_futures_on_interrupt',
+    '_probe_mpi_worker_world_dead',
+    '_abandon_mpi_session', '_register_shared_pool_exit_hook',
     '_release_exit_hooks_if_clean', '_release_shared_pool_at_exit', '_wait_for_worker_futures',
     'shutdown', '_shutdown_collective', '_shutdown_rank_local',
 }}
 pcls.body = [n for n in pcls.body if isinstance(n, ast.FunctionDef) and n.name in keep]
-exec(compile(ast.Module(body=[pcls], type_ignores=[]), 'rpc_proxy.py', 'exec'), pns)
+exec(compile(ast.fix_missing_locations(ast.Module(body=[pcls], type_ignores=[])), 'rpc_proxy.py', 'exec'), pns)
 Proxy = pns['GenerationExecutorRpcProxy']
 Proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
 Proxy._RANK_LOCAL_SHUTDOWN_TIMEOUT_S = 30.0
@@ -1761,6 +1785,8 @@ p._get_shutdown_lock = lambda lock=p._shutdown_lock: lock
 p._close_request_admission = lambda: None
 p._close_rpc_client = lambda: None
 p._rpc_client_close_pending = False
+p._stop_main_loop = lambda: None
+p._main_loop_join_pending = False
 p.main_loop = None
 p.main_loop_task_obj = None
 p.main_loop_thread = None
@@ -2017,8 +2043,11 @@ def test_clean_shutdown_releases_atexit_strong_refs_for_gc(
             "setup_engine_remote",
             "_is_worker_process_gone",
             "_is_mpi_worker_world_dead",
+            "_collect_pending_futures_on_interrupt",
+            "_probe_mpi_worker_world_dead",
             "_abandon_mpi_session",
             "_register_shared_pool_exit_hook",
+            "_register_owned_mpi_exit_abandon",
             "shutdown_complete",
             "_release_exit_hooks_if_clean",
             "_release_shared_pool_at_exit",
@@ -6982,3 +7011,2346 @@ def test_llm_shutdown_resources_defers_owned_mpi_session_until_executors_complet
     assert llm_enc.check_health() is False
     llm_enc._encoder_executor = None
     assert llm_enc.check_health() is False
+
+
+def test_ray_shutdown_retains_executor_and_retries_pending_main_loop_join() -> None:
+    """When RayExecutor's response thread outlives the 2s join, retry joins it without repeating Ray cleanup."""
+    import atexit
+
+    llm_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/llm.py",
+        "BaseLLM",
+        {"_shutdown_resources"},
+        {},
+    )
+    ray = _FakeRay()
+    ray.is_initialized = lambda: True
+    ray.util.remove_placement_group = Mock()
+    ray.shutdown = Mock()
+
+    class _SlowMainLoopThread:
+        def __init__(self, alive_after_joins: list[bool]) -> None:
+            self._alive_after_joins = list(alive_after_joins)
+            self.join_timeouts: list[float | None] = []
+            self._alive = True
+
+        def join(self, timeout: float | None = None) -> None:
+            self.join_timeouts.append(timeout)
+            self._alive = self._alive_after_joins.pop(0)
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+    worker = _RayWorker([_Ref([None])])
+    executor = _ray_executor(ray, per_layer_dynamic=False)
+    executor.workers = [worker]
+    executor.placement_group = object()
+    executor.has_start_local_cluser = True
+    executor._wait_for_cluster_resource_release = Mock()
+    executor.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    cancel_calls: list[object] = []
+    executor.main_loop = SimpleNamespace(
+        call_soon_threadsafe=lambda fn: (cancel_calls.append(fn), fn())
+    )
+    executor.main_loop_task_obj = SimpleNamespace(cancel=Mock())
+    thread = _SlowMainLoopThread([True, True, False])
+    executor.main_loop_thread = thread
+    atexit.register(executor.shutdown)
+    ref = weakref.ref(executor)
+
+    llm = llm_cls()
+    llm._executor = executor
+
+    # Initial shutdown: Ray/worker/RPC teardown complete, but response thread outlives the 2s join.
+    llm._shutdown_resources()
+    assert executor.shutdown_complete is False
+    assert llm._executor is executor
+    assert worker.shutdown.calls == 1
+    assert ray.killed == [worker]
+    ray.util.remove_placement_group.assert_called_once()
+    executor._wait_for_cluster_resource_release.assert_called_once_with(timeout=30.0)
+    ray.shutdown.assert_called_once()
+    executor.rpc_client.close.assert_called_once()
+    assert thread.join_timeouts == [2.0]
+
+    # Second shutdown: response thread still alive -> stays retained, completed Ray/RPC cleanup not repeated.
+    llm._shutdown_resources()
+    assert executor.shutdown_complete is False
+    assert llm._executor is executor
+    assert thread.join_timeouts == [2.0, 2.0]
+    assert worker.shutdown.calls == 1
+    ray.util.remove_placement_group.assert_called_once()
+    ray.shutdown.assert_called_once()
+    executor.rpc_client.close.assert_called_once()
+
+    # Third shutdown: response thread exits during bounded join -> complete, atexit unregistered, executor dropped.
+    llm._shutdown_resources()
+    assert executor.shutdown_complete is True
+    assert llm._executor is None
+    assert thread.join_timeouts == [2.0, 2.0, 2.0]
+    assert worker.shutdown.calls == 1
+    ray.util.remove_placement_group.assert_called_once()
+    ray.shutdown.assert_called_once()
+    executor.rpc_client.close.assert_called_once()
+
+    # Subsequent shutdown is a no-op and atexit no longer pins the executor.
+    executor.shutdown()
+    assert thread.join_timeouts == [2.0, 2.0, 2.0]
+    del executor
+    gc.collect()
+    assert ref() is None
+
+
+def test_ray_shutdown_from_main_loop_thread_defers_join_for_retry() -> None:
+    """Calling RayExecutor.shutdown() from main_loop_thread marks the join pending until another thread retries."""
+    ray = _FakeRay()
+    executor = _ray_executor(ray, per_layer_dynamic=False)
+    executor.workers = None
+    executor.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _run() -> None:
+        executor.shutdown()
+        entered.set()
+        assert release.wait(timeout=5.0)
+
+    thread = threading.Thread(target=_run, daemon=True)
+    executor.main_loop_thread = thread
+    thread.start()
+    assert entered.wait(timeout=5.0)
+    assert executor.shutdown_complete is False
+
+    release.set()
+    executor.shutdown()
+    assert executor.shutdown_complete is True
+    assert not thread.is_alive()
+    executor.rpc_client.close.assert_called_once()
+
+
+def test_rpc_proxy_shutdown_retains_executor_and_retries_pending_main_loop_join() -> None:
+    """RpcProxy tracks pending response-thread join and retries without repeating remote/MPI teardown."""
+    llm_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/llm.py",
+        "BaseLLM",
+        {"_shutdown_resources"},
+        {},
+    )
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy.mpi_session = None
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+
+    class _SlowMainLoopThread:
+        def __init__(self) -> None:
+            self.join_timeouts: list[float | None] = []
+            self._alive = True
+
+        def join(self, timeout: float | None = None) -> None:
+            self.join_timeouts.append(timeout)
+            if len(self.join_timeouts) >= 2:
+                self._alive = False
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+    thread = _SlowMainLoopThread()
+    proxy.main_loop_thread = thread
+    llm = llm_cls()
+    llm._executor = proxy
+
+    llm._shutdown_resources()
+    assert proxy.shutdown_complete is False
+    assert llm._executor is proxy
+    proxy.shutdown_remote.assert_called_once()
+    proxy.rpc_client.close.assert_called_once()
+    assert thread.join_timeouts == [2.0]
+
+    llm._shutdown_resources()
+    assert proxy.shutdown_complete is True
+    assert llm._executor is None
+    proxy.shutdown_remote.assert_called_once()
+    proxy.rpc_client.close.assert_called_once()
+    assert thread.join_timeouts == [2.0, 2.0]
+
+
+@pytest.mark.parametrize("kind", ["ray", "rpc_rank_local", "rpc_collective"])
+def test_main_loop_stop_interrupts_preserve_retry_and_complete_other_teardown(kind: str) -> None:
+    """BaseException during main-loop cancel or initial join preserves retry and still cleans up resources."""
+    # 1. KeyboardInterrupt during initial thread.join() still tears down workers/MPI/RPC and preserves join retry.
+    if kind == "ray":
+        ray = _FakeRay()
+        worker = _RayWorker([_Ref([None])])
+        executor = _ray_executor(ray, per_layer_dynamic=False)
+        executor.workers = [worker]
+    else:
+        executor = _rpc_proxy(per_layer_dynamic=(kind == "rpc_collective"))
+        executor.mpi_session = SimpleNamespace(shutdown=Mock())
+        executor.shutdown_remote = Mock()
+    executor.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    executor.main_loop = SimpleNamespace(call_soon_threadsafe=Mock())
+    executor.main_loop_task_obj = SimpleNamespace(cancel=Mock())
+    executor.main_loop_thread = SimpleNamespace(
+        join=Mock(side_effect=KeyboardInterrupt()),
+        is_alive=Mock(return_value=True),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        executor.shutdown()
+
+    assert executor.shutdown_complete is False
+    executor.rpc_client.close.assert_called_once()
+    if kind == "ray":
+        assert executor.workers is None
+    else:
+        assert executor.mpi_session is None
+
+    # 2. KeyboardInterrupt during cancel on retry keeps _main_loop_join_pending set so a later retry still joins.
+    executor.main_loop.call_soon_threadsafe.side_effect = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        executor.shutdown()
+
+    assert executor.shutdown_complete is False
+
+    # 3. Subsequent clean retry finishes the join without repeating RPC/worker/MPI cleanup.
+    executor.main_loop.call_soon_threadsafe.side_effect = None
+    executor.main_loop_thread.join.side_effect = None
+    executor.main_loop_thread.is_alive.return_value = False
+    executor.shutdown()
+    assert executor.shutdown_complete is True
+    executor.rpc_client.close.assert_called_once()
+
+
+def test_real_main_loop_thread_signal_interrupt_does_not_report_shutdown_complete_early() -> None:
+    """Signal-interrupted main-loop wait keeps shutdown_complete=False while the real thread runs."""
+    import asyncio
+    import signal
+
+    started = threading.Event()
+    release = threading.Event()
+
+    async def _stubborn_task() -> None:
+        started.set()
+        try:
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            release.wait(timeout=5.0)
+
+    ray = _FakeRay()
+    executor = _ray_executor(ray, per_layer_dynamic=False)
+    executor.workers = None
+    executor.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    executor.setup_mainloop(tasks=[_stubborn_task], thread_name="test_stubborn_main_loop")
+    assert started.wait(timeout=5.0)
+
+    def _raise_interrupt(_signum, _frame) -> None:
+        raise KeyboardInterrupt()
+
+    prev_handler = signal.signal(signal.SIGALRM, _raise_interrupt)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.05)
+        with pytest.raises(KeyboardInterrupt):
+            executor.shutdown()
+        assert executor.shutdown_complete is False
+        assert executor.main_loop_thread.is_alive()
+
+        # Short retry while the thread is still blocked must still observe pending completion.
+        executor._stop_main_loop(timeout=0.02)
+        assert executor.shutdown_complete is False
+        assert not executor._main_loop_done_event.is_set()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        release.set()
+
+    executor.shutdown()
+    assert executor.shutdown_complete is True
+    assert executor._main_loop_done_event.is_set()
+    assert not executor.main_loop_thread.is_alive()
+    executor.rpc_client.close.assert_called_once()
+
+
+def test_rpc_rank_local_propagates_keyboard_interrupt_over_remote_exception() -> None:
+    """Control-flow BaseException from _stop_main_loop is not masked by an earlier remote Exception."""
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy.mpi_session = None
+    proxy.shutdown_remote = Mock(side_effect=RuntimeError("remote shutdown failed"))
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy.main_loop = SimpleNamespace(call_soon_threadsafe=Mock())
+    proxy.main_loop_task_obj = SimpleNamespace(cancel=Mock())
+    proxy.main_loop_thread = SimpleNamespace(
+        join=Mock(side_effect=KeyboardInterrupt()),
+        is_alive=Mock(return_value=True),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+
+
+def test_ray_collective_shutdown_propagates_keyboard_interrupt_over_worker_exception() -> None:
+    """Ray collective shutdown keeps KeyboardInterrupt priority while preserving retry state."""
+    ray = _FakeRay()
+    executor = _ray_executor(ray, per_layer_dynamic=True)
+    executor.workers = [_RayWorker([_Ref([RuntimeError("worker failed")]), _Ref([None])])]
+    executor.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    executor.main_loop = SimpleNamespace(call_soon_threadsafe=Mock())
+    executor.main_loop_task_obj = SimpleNamespace(cancel=Mock())
+    executor.main_loop_thread = SimpleNamespace(
+        join=Mock(side_effect=KeyboardInterrupt("join interrupted")),
+        is_alive=Mock(return_value=True),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        executor.shutdown()
+    assert executor._main_loop_join_pending is True
+    assert not executor._shutdown_event.is_set()
+    assert executor.workers is not None
+    assert executor.shutdown_complete is False
+
+    executor.main_loop_thread.join.side_effect = None
+    executor.main_loop_thread.is_alive.return_value = False
+    executor.shutdown()
+    assert executor.shutdown_complete is True
+    executor.rpc_client.close.assert_called_once()
+
+
+def test_rpc_mpi_retry_propagates_keyboard_interrupt_over_timeout_error() -> None:
+    """MPI retry abandon KeyboardInterrupt is not masked by an earlier worker wait TimeoutError."""
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._shutdown_event.set()
+    proxy._worker_futures_wait_pending = True
+    proxy._wait_for_worker_futures = Mock(return_value=([object()], TimeoutError("wait timed out")))
+    proxy._is_mpi_worker_world_dead = lambda: True
+    proxy._abandon_mpi_session = Mock(side_effect=KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        proxy.shutdown()
+    assert proxy._mpi_session_abandon_pending is True
+    assert proxy.shutdown_complete is False
+
+
+@pytest.mark.parametrize("stage", ["before", "after"])
+def test_rpc_mpi_remote_retry_propagates_keyboard_interrupt_from_worker_future(stage: str) -> None:
+    """Zero-timeout worker polls around remote shutdown retry preserve control-flow BaseExceptions."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy.mpi_session = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._owns_mpi_session = False
+    proxy._is_mpi_worker_world_dead = lambda: False
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut]
+    proxy.shutdown_remote = Mock(side_effect=RuntimeError("remote shutdown failed"))
+
+    with pytest.raises(RuntimeError, match="remote shutdown failed"):
+        proxy.shutdown()
+    assert proxy._remote_shutdown_pending is True
+
+    if stage == "before":
+        fut.set_exception(KeyboardInterrupt())
+    else:
+
+        def _fail_and_interrupt() -> None:
+            fut.set_exception(KeyboardInterrupt())
+            raise RuntimeError("remote retry failed")
+
+        proxy.shutdown_remote = _fail_and_interrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    proxy.rpc_client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("site", ["remote_retry", "worker_retry"])
+def test_rpc_mpi_multi_future_keyboard_interrupt_retires_done_future_for_convergence(
+    site: str,
+) -> None:
+    """A KeyboardInterrupt on one worker future does not permanently wedge subsequent retries."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy.mpi_session = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy._is_mpi_worker_world_dead = lambda: False
+    fut_a: concurrent.futures.Future = concurrent.futures.Future()
+    fut_b: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut_a, fut_b]
+
+    if site == "remote_retry":
+        proxy.shutdown_remote = Mock(side_effect=[RuntimeError("remote failed"), None])
+        with pytest.raises(RuntimeError, match="remote failed"):
+            proxy.shutdown()
+        assert proxy._remote_shutdown_pending is True
+    else:
+        proxy.shutdown_remote = Mock(return_value=None)
+        with pytest.raises(TimeoutError):
+            proxy.shutdown()
+        assert proxy._worker_futures_wait_pending is True
+
+    fut_a.set_exception(KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+    assert proxy.worker_futures == [fut_b]
+
+    fut_b.set_result(None)
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy.worker_futures == []
+    assert proxy.mpi_session is None
+    proxy.rpc_client.close.assert_called_once()
+
+
+def test_setup_mainloop_thread_start_failure_does_not_wedge_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed Thread.start() in setup_mainloop cleans up thread/done_event so shutdown completes."""
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = SimpleNamespace()
+    proxy.worker_futures = []
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._register_shared_pool_exit_hook()
+    holder = proxy._shared_pool_exit_holder
+
+    monkeypatch.setattr(
+        threading.Thread,
+        "start",
+        Mock(side_effect=RuntimeError("can't start new thread")),
+    )
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        proxy.setup_mainloop(tasks=[])
+    assert proxy.main_loop_thread is None
+    assert proxy._main_loop_done_event is None
+
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy._main_loop_join_pending is False
+    assert holder[0] is None
+    assert proxy._shared_pool_exit_holder is None
+
+
+def test_setup_mainloop_start_keyboard_interrupt_retains_running_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KeyboardInterrupt during Thread.start() keeps tracking the live main-loop thread."""
+    started = threading.Event()
+    release = threading.Event()
+
+    async def _blocking_task() -> None:
+        started.set()
+        release.wait(timeout=5.0)
+
+    ray = _FakeRay()
+    executor = _ray_executor(ray, per_layer_dynamic=False)
+    executor.workers = None
+    executor.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+
+    orig_start = threading.Thread.start
+
+    def _start_then_interrupt(self_thread: threading.Thread) -> None:
+        orig_start(self_thread)
+        assert started.wait(timeout=5.0)
+        raise KeyboardInterrupt("interrupted during start wait")
+
+    monkeypatch.setattr(threading.Thread, "start", _start_then_interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="interrupted during start wait"):
+            executor.setup_mainloop(tasks=[_blocking_task], thread_name="test_start_interrupt")
+        assert executor.main_loop_thread is not None
+        assert executor._main_loop_done_event is not None
+        assert executor.main_loop_thread.is_alive()
+
+        orig_stop = executor._stop_main_loop
+        executor._stop_main_loop = lambda timeout=0.05: orig_stop(timeout=timeout)
+        executor.shutdown()
+        assert executor.shutdown_complete is False
+        assert executor._main_loop_join_pending is True
+    finally:
+        release.set()
+
+    executor._stop_main_loop = orig_stop
+    executor.shutdown()
+    assert executor.shutdown_complete is True
+    assert executor._main_loop_join_pending is False
+    assert not executor.main_loop_thread.is_alive()
+
+
+@pytest.mark.parametrize("interrupt_point", ["entry", "before_os_spawn"])
+def test_setup_mainloop_pre_start_keyboard_interrupt_clears_unstarted_thread(
+    interrupt_point: str,
+) -> None:
+    """KeyboardInterrupt before Thread.start() spawns an OS thread does not wedge shutdown."""
+    import inspect
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = SimpleNamespace()
+    proxy.worker_futures = []
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._register_shared_pool_exit_hook()
+    holder = proxy._shared_pool_exit_holder
+
+    spawn_lineno: int | None = None
+    if interrupt_point == "before_os_spawn":
+        src_lines, start_lineno = inspect.getsourcelines(threading.Thread.start)
+        spawn_idx = next(
+            (
+                idx
+                for idx, line in enumerate(src_lines)
+                if "_start_new_thread(" in line or "_start_joinable_thread(" in line
+            ),
+            None,
+        )
+        assert spawn_idx is not None
+        spawn_lineno = start_lineno + spawn_idx
+
+    prev_trace = sys.gettrace()
+    interrupted_threads: list[threading.Thread] = []
+
+    def _trace(frame, event, _arg):
+        if frame.f_code is threading.Thread.start.__code__:
+            if interrupt_point == "entry" and event == "call":
+                raise KeyboardInterrupt("interrupted before OS thread spawn")
+            if (
+                interrupt_point == "before_os_spawn"
+                and event == "line"
+                and frame.f_lineno == spawn_lineno
+            ):
+                thread_obj = frame.f_locals.get("self")
+                if isinstance(thread_obj, threading.Thread):
+                    interrupted_threads.append(thread_obj)
+                raise KeyboardInterrupt("interrupted before OS thread spawn")
+        return _trace
+
+    sys.settrace(_trace)
+    try:
+        try:
+            with pytest.raises(KeyboardInterrupt, match="interrupted before OS thread spawn"):
+                proxy.setup_mainloop(tasks=[])
+        finally:
+            sys.settrace(prev_trace)
+
+        assert proxy.main_loop_thread is None
+        assert getattr(proxy, "_main_loop_done_event", None) is None
+
+        proxy.shutdown()
+        assert proxy.shutdown_complete is True
+        assert proxy._main_loop_join_pending is False
+        assert holder[0] is None
+        assert proxy._shared_pool_exit_holder is None
+    finally:
+        # CPython's Thread.start() only cleans threading._limbo on `except Exception`,
+        # so injecting KeyboardInterrupt before _start_new_thread leaves a synthetic limbo entry.
+        limbo = getattr(threading, "_limbo", None)
+        limbo_lock = getattr(threading, "_active_limbo_lock", None)
+        if limbo is not None and interrupted_threads:
+            if limbo_lock is not None:
+                with limbo_lock:
+                    for thread_obj in interrupted_threads:
+                        limbo.pop(thread_obj, None)
+            else:
+                for thread_obj in interrupted_threads:
+                    limbo.pop(thread_obj, None)
+
+
+@pytest.mark.parametrize("kind", ["ray", "rpc_rank_local", "rpc_collective"])
+@pytest.mark.parametrize("interrupt_on_retry", [False, True])
+def test_stop_main_loop_entry_interrupt_preserves_pending_join(
+    kind: str,
+    interrupt_on_retry: bool,
+) -> None:
+    """KeyboardInterrupt at _stop_main_loop() entry retains pending join on initial & retry shutdown."""
+    if kind == "ray":
+        executor = _ray_executor(_FakeRay(), per_layer_dynamic=False)
+        executor.workers = None
+    else:
+        executor = _rpc_proxy(per_layer_dynamic=kind == "rpc_collective")
+        executor.mpi_session = None
+        executor.shutdown_remote = Mock()
+    executor.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    async def _blocking_task():
+        started.set()
+        release.wait(10.0)
+
+    executor.setup_mainloop(tasks=[_blocking_task])
+    assert started.wait(timeout=3.0)
+    thread = executor.main_loop_thread
+    assert thread is not None
+
+    stop_code = executor._stop_main_loop.__func__.__code__
+
+    def _trace(frame, event, _arg):
+        if frame.f_code is stop_code and event == "call":
+            raise KeyboardInterrupt("interrupted at _stop_main_loop entry")
+        return _trace
+
+    prev_trace = sys.gettrace()
+    try:
+        if interrupt_on_retry:
+            orig_stop = executor._stop_main_loop
+            executor._stop_main_loop = lambda: orig_stop(timeout=0.001)
+            executor.shutdown()
+            assert executor.shutdown_complete is False
+            assert executor._main_loop_join_pending is True
+            executor._stop_main_loop = orig_stop
+
+        sys.settrace(_trace)
+        try:
+            with pytest.raises(KeyboardInterrupt, match="interrupted at _stop_main_loop entry"):
+                executor.shutdown()
+        finally:
+            sys.settrace(prev_trace)
+
+        assert thread.is_alive() is True
+        assert executor._main_loop_join_pending is True
+        assert executor.shutdown_complete is False
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+
+    executor.shutdown()
+    assert executor.shutdown_complete is True
+    assert executor._main_loop_join_pending is False
+
+
+@pytest.mark.parametrize("per_layer_dynamic", [False, True])
+def test_rpc_mpi_retry_client_close_entry_interrupt_preserves_pending(
+    per_layer_dynamic: bool,
+) -> None:
+    """Entry KeyboardInterrupt in _close_rpc_client() during MPI retry retains close-pending."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=per_layer_dynamic)
+    proxy.mpi_session = SimpleNamespace()
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.001
+    proxy._is_mpi_worker_world_dead = lambda: False
+    worker_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [worker_future]
+    proxy.shutdown_remote = Mock()
+
+    close_calls = 0
+
+    def _close_client():
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls == 1:
+            raise RuntimeError("close failed")
+        proxy.rpc_client._closed = True
+
+    proxy.rpc_client = SimpleNamespace(close=_close_client, _closed=False)
+
+    with pytest.raises(TimeoutError):
+        proxy.shutdown()
+    assert proxy._worker_futures_wait_pending is True
+    assert proxy._rpc_client_close_pending is True
+    assert proxy.shutdown_complete is False
+
+    worker_future.set_result(None)
+    close_code = proxy._close_rpc_client.__func__.__code__
+
+    def _trace(frame, event, _arg):
+        if frame.f_code is close_code and event == "call":
+            raise KeyboardInterrupt("interrupted at _close_rpc_client entry")
+        return _trace
+
+    prev_trace = sys.gettrace()
+    sys.settrace(_trace)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="interrupted at _close_rpc_client entry"):
+            proxy.shutdown()
+    finally:
+        sys.settrace(prev_trace)
+
+    assert proxy.rpc_client._closed is False
+    assert proxy._rpc_client_close_pending is True
+    assert proxy.shutdown_complete is False
+
+    proxy.shutdown()
+    assert proxy.rpc_client._closed is True
+    assert proxy._rpc_client_close_pending is False
+    assert proxy.shutdown_complete is True
+    assert close_calls == 2
+
+
+@pytest.mark.parametrize("all_done_before_interrupt", [False, True])
+def test_rpc_collective_worker_retry_interrupt_preserves_done_worker_error(
+    monkeypatch: pytest.MonkeyPatch,
+    all_done_before_interrupt: bool,
+) -> None:
+    """Interrupting collective worker retry wait does not lose a done worker future's exception."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = SimpleNamespace()
+    fut_a: concurrent.futures.Future = concurrent.futures.Future()
+    fut_b: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut_a] if all_done_before_interrupt else [fut_a, fut_b]
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.01
+
+    with pytest.raises(TimeoutError):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+
+    fut_a.set_exception(RuntimeError("lost worker error"))
+    orig_wait = concurrent.futures.wait
+    monkeypatch.setattr(concurrent.futures, "wait", Mock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        proxy.shutdown()
+    assert proxy.worker_futures == ([] if all_done_before_interrupt else [fut_b])
+    assert proxy.shutdown_complete is False
+    assert proxy._worker_futures_wait_pending is True
+
+    monkeypatch.setattr(concurrent.futures, "wait", orig_wait)
+    if not all_done_before_interrupt:
+        fut_b.set_result(None)
+    with pytest.raises(RuntimeError, match="lost worker error"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy._worker_futures_wait_pending is False
+    assert proxy.mpi_session is None
+
+
+def test_rpc_collective_initial_wait_interrupt_recovers_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KeyboardInterrupt in initial collective worker wait still closes client and converges on retry."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = SimpleNamespace()
+    proxy._is_mpi_worker_world_dead = lambda: False
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+
+    worker_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [worker_future]
+
+    orig_wait = concurrent.futures.wait
+    monkeypatch.setattr(
+        concurrent.futures, "wait", Mock(side_effect=KeyboardInterrupt("wait interrupted"))
+    )
+    with pytest.raises(KeyboardInterrupt, match="wait interrupted"):
+        proxy.shutdown()
+    assert proxy.rpc_client.close.call_count == 1
+    assert proxy._worker_futures_wait_pending is True
+    assert proxy.shutdown_complete is False
+
+    monkeypatch.setattr(concurrent.futures, "wait", orig_wait)
+    worker_future.set_result(None)
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy._worker_futures_wait_pending is False
+    assert proxy.mpi_session is None
+    assert proxy.shutdown_remote.call_count == 1
+
+
+@pytest.mark.parametrize("case", ["done_race", "initial_close_interrupt", "retry_close_interrupt"])
+def test_rpc_collective_worker_error_not_lost_on_race_or_subsequent_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Collective worker errors survive single-pass done() partitioning and later close interrupts."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = SimpleNamespace()
+    proxy._is_mpi_worker_world_dead = lambda: False
+    proxy.shutdown_remote = Mock()
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.001
+
+    worker_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [worker_future]
+
+    if case == "done_race":
+        proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+
+        def _done_completes_on_first_check() -> bool:
+            was_done = concurrent.futures.Future.done(worker_future)
+            if not was_done:
+                worker_future.set_exception(RuntimeError("worker failed"))
+            return was_done
+
+        worker_future.done = _done_completes_on_first_check  # type: ignore[method-assign]
+        orig_wait = concurrent.futures.wait
+        monkeypatch.setattr(concurrent.futures, "wait", Mock(side_effect=KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+        monkeypatch.setattr(concurrent.futures, "wait", orig_wait)
+    elif case == "initial_close_interrupt":
+        close_mock = Mock(side_effect=[KeyboardInterrupt(), None])
+        proxy.rpc_client = SimpleNamespace(close=close_mock, _closed=True)
+        worker_future.set_exception(RuntimeError("worker failed"))
+        with pytest.raises(KeyboardInterrupt):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+    else:
+        close_mock = Mock(side_effect=[RuntimeError("close failed"), KeyboardInterrupt(), None])
+        proxy.rpc_client = SimpleNamespace(close=close_mock, _closed=True)
+        with pytest.raises(TimeoutError):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+        worker_future.set_exception(RuntimeError("worker failed"))
+        with pytest.raises(KeyboardInterrupt):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+
+    with pytest.raises(RuntimeError, match="worker failed"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy.mpi_session is None
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+
+
+@pytest.mark.parametrize("owns_session", [True, False])
+def test_rpc_collective_interrupt_with_done_and_pending_workers_preserves_error(
+    monkeypatch: pytest.MonkeyPatch,
+    owns_session: bool,
+) -> None:
+    """Wait KeyboardInterrupt with a done failing worker preserves its error for both owned and shared MPI."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = owns_session
+    proxy.mpi_session = SimpleNamespace(abandon=Mock())
+    proxy._is_mpi_worker_world_dead = lambda: False
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+
+    fut_a: concurrent.futures.Future = concurrent.futures.Future()
+    fut_b: concurrent.futures.Future = concurrent.futures.Future()
+    fut_a.set_exception(RuntimeError("worker failed"))
+    proxy.worker_futures = [fut_a, fut_b]
+
+    orig_wait = concurrent.futures.wait
+    monkeypatch.setattr(concurrent.futures, "wait", Mock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+
+    monkeypatch.setattr(concurrent.futures, "wait", orig_wait)
+    fut_b.set_result(None)
+    with pytest.raises(RuntimeError, match="worker failed"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy._collective_worker_error is None
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+
+
+def test_rpc_collective_retry_future_exception_keyboard_interrupt_precedes_prior_worker_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KeyboardInterrupt while reading a completed worker future is not masked by a prior worker RuntimeError."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = SimpleNamespace()
+    proxy._is_mpi_worker_world_dead = lambda: False
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.001
+
+    fut_a: concurrent.futures.Future = concurrent.futures.Future()
+    fut_b: concurrent.futures.Future = concurrent.futures.Future()
+    fut_a.set_exception(RuntimeError("worker failed"))
+    proxy.worker_futures = [fut_a, fut_b]
+
+    with pytest.raises(RuntimeError, match="worker failed"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+
+    fut_b.set_result(None)
+    monkeypatch.setattr(
+        fut_b, "exception", Mock(side_effect=KeyboardInterrupt("interrupted reading worker B"))
+    )
+    with pytest.raises(KeyboardInterrupt, match="interrupted reading worker B"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+
+    monkeypatch.undo()
+    with pytest.raises(RuntimeError, match="worker failed"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy._collective_worker_error is None
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+
+
+@pytest.mark.parametrize("mode", ["owned", "shared", "pending", "fallback"])
+def test_rpc_collective_mixed_done_worker_error_and_keyboard_interrupt_preserves_error(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Simultaneous done worker RuntimeError and KeyboardInterrupt raises interrupt first, then RuntimeError."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = mode == "owned"
+    proxy.mpi_session = SimpleNamespace(shutdown=Mock(), abandon=Mock())
+    proxy.shutdown_remote = Mock()
+    proxy._is_mpi_worker_world_dead = lambda: False
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+
+    fut_a: concurrent.futures.Future = concurrent.futures.Future()
+    fut_b: concurrent.futures.Future = concurrent.futures.Future()
+    fut_c: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut_a, fut_b] + ([fut_c] if mode == "pending" else [])
+
+    if mode == "fallback":
+        with pytest.raises(TimeoutError):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+
+    fut_a.set_exception(RuntimeError("worker failed"))
+    fut_b.set_result(None)
+    monkeypatch.setattr(fut_b, "exception", Mock(side_effect=KeyboardInterrupt("read")))
+
+    if mode == "fallback":
+        orig_wait = concurrent.futures.wait
+        monkeypatch.setattr(concurrent.futures, "wait", Mock(side_effect=KeyboardInterrupt("wait")))
+        with pytest.raises(KeyboardInterrupt, match="wait"):
+            proxy.shutdown()
+        monkeypatch.setattr(concurrent.futures, "wait", orig_wait)
+    else:
+        with pytest.raises(KeyboardInterrupt, match="read"):
+            proxy.shutdown()
+    assert proxy.shutdown_complete is False
+
+    monkeypatch.undo()
+    fut_c.set_result(None)
+    with pytest.raises(RuntimeError, match="worker failed"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy._collective_worker_error is None
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+
+
+@pytest.mark.parametrize("mode", ["initial_owned", "initial_shared", "retry", "fallback"])
+def test_rpc_collective_same_future_exception_read_interrupt_retains_future_for_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """KeyboardInterrupt while reading a failing future's exception retains that future for retry."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = mode == "initial_owned"
+    proxy.mpi_session = SimpleNamespace(shutdown=Mock(), abandon=Mock())
+    proxy.shutdown_remote = Mock()
+    proxy._is_mpi_worker_world_dead = lambda: False
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut]
+
+    if mode in ("retry", "fallback"):
+        with pytest.raises(TimeoutError):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+
+    fut.set_exception(RuntimeError("worker failed"))
+    monkeypatch.setattr(fut, "exception", Mock(side_effect=KeyboardInterrupt("read")))
+    if mode == "fallback":
+        monkeypatch.setattr(concurrent.futures, "wait", Mock(side_effect=KeyboardInterrupt("wait")))
+        with pytest.raises(KeyboardInterrupt, match="wait"):
+            proxy.shutdown()
+    else:
+        with pytest.raises(KeyboardInterrupt, match="read"):
+            proxy.shutdown()
+    assert proxy.shutdown_complete is False
+
+    monkeypatch.undo()
+    with pytest.raises(RuntimeError, match="worker failed"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy._collective_worker_error is None
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+
+
+@pytest.mark.parametrize("mode", ["initial", "retry"])
+def test_rpc_collective_world_dead_probe_keyboard_interrupt_preserves_retry_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """KeyboardInterrupt inside _is_mpi_worker_world_dead() does not skip retry registration or client close."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = SimpleNamespace()
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+
+    fut_a: concurrent.futures.Future = concurrent.futures.Future()
+    fut_b: concurrent.futures.Future = concurrent.futures.Future()
+    fut_a.set_exception(RuntimeError("A failed"))
+    proxy.worker_futures = [fut_a, fut_b]
+
+    if mode == "initial":
+        monkeypatch.setattr(
+            fut_a, "exception", Mock(side_effect=[RuntimeError("A failed"), KeyboardInterrupt()])
+        )
+        with pytest.raises(KeyboardInterrupt):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+        assert proxy._worker_futures_wait_pending is True
+        proxy.rpc_client.close.assert_called_once()
+
+        monkeypatch.undo()
+        fut_b.set_result(None)
+        with pytest.raises(RuntimeError, match="A failed"):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is True
+        assert proxy.mpi_session is None
+    else:
+        with pytest.raises(RuntimeError, match="A failed"):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+        assert proxy._worker_futures_wait_pending is True
+        proxy.rpc_client.close.assert_called_once()
+
+        fut_b.set_result(None)
+        monkeypatch.setattr(
+            fut_b, "exception", Mock(side_effect=[None, KeyboardInterrupt(), None, None])
+        )
+        with pytest.raises(KeyboardInterrupt):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+        assert proxy._worker_futures_wait_pending is True
+
+        monkeypatch.undo()
+        with pytest.raises(RuntimeError, match="A failed"):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is True
+        assert proxy.mpi_session is None
+
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+
+
+@pytest.mark.parametrize("collective", [False, True])
+def test_rpc_broken_executor_death_signal_survives_world_dead_probe_interrupt(
+    collective: bool,
+) -> None:
+    """BrokenExecutor on a done future latches dead-world state even if check_worker_error is interrupted."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=collective)
+    proxy._owns_mpi_session = False
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+    session = SimpleNamespace(
+        check_worker_error=Mock(side_effect=[KeyboardInterrupt(), None]),
+        release_exit_joins=Mock(),
+    )
+    proxy.mpi_session = session
+
+    fut_a: concurrent.futures.Future = concurrent.futures.Future()
+    fut_b: concurrent.futures.Future = concurrent.futures.Future()
+    fut_a.set_exception(concurrent.futures.BrokenExecutor("dead"))
+    proxy.worker_futures = [fut_a, fut_b]
+
+    expected_first = concurrent.futures.BrokenExecutor if collective else TimeoutError
+    with pytest.raises(expected_first):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+    assert session.release_exit_joins.call_count == 1
+
+    fut_b.set_result(None)
+    if collective:
+        with pytest.raises(concurrent.futures.BrokenExecutor, match="dead"):
+            proxy.shutdown()
+    else:
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert session.release_exit_joins.call_count >= 1
+
+
+@pytest.mark.parametrize("mode", ["all_done", "close_interrupt", "race"])
+def test_rpc_collective_shared_all_done_broken_executor_and_atomic_unread_publish(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Shared collective shutdown releases exit joins on BrokenExecutor and publishes unread futures atomically."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy.shutdown_remote = Mock()
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+    session = SimpleNamespace(release_exit_joins=Mock())
+    proxy.mpi_session = session
+
+    fut_a: concurrent.futures.Future = concurrent.futures.Future()
+    fut_b: concurrent.futures.Future = concurrent.futures.Future()
+    fut_a.set_exception(concurrent.futures.BrokenExecutor("dead"))
+
+    if mode == "all_done":
+        proxy.worker_futures = [fut_a]
+        proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+        with pytest.raises(concurrent.futures.BrokenExecutor, match="dead"):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is True
+        assert proxy.mpi_session is None
+        session.release_exit_joins.assert_called_once()
+        return
+
+    if mode == "close_interrupt":
+        proxy.worker_futures = [fut_a]
+        close_calls = 0
+
+        def _close_interrupt_once() -> None:
+            nonlocal close_calls
+            close_calls += 1
+            if close_calls == 1:
+                raise KeyboardInterrupt()
+
+        proxy.rpc_client = SimpleNamespace(close=_close_interrupt_once, _closed=True)
+        with pytest.raises(KeyboardInterrupt):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is False
+        assert proxy.mpi_session is session
+        session.release_exit_joins.assert_called_once()
+
+        with pytest.raises(concurrent.futures.BrokenExecutor, match="dead"):
+            proxy.shutdown()
+        assert proxy.shutdown_complete is True
+        assert proxy.mpi_session is None
+        session.release_exit_joins.assert_called_once()
+        return
+
+    proxy.worker_futures = [fut_a, fut_b]
+    monkeypatch.setattr(fut_a, "exception", Mock(side_effect=KeyboardInterrupt()))
+
+    race_errors: list[BaseException] = []
+    observed_before_race: list[object] = []
+
+    def _close_with_concurrent_retry() -> None:
+        observed_before_race.extend(proxy.worker_futures)
+        fut_b.set_result(None)
+
+        def _runner() -> None:
+            try:
+                proxy.shutdown()
+            except BaseException as exc:
+                race_errors.append(exc)
+
+        t = threading.Thread(target=_runner)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    proxy.rpc_client = SimpleNamespace(close=_close_with_concurrent_retry, _closed=True)
+    with pytest.raises(KeyboardInterrupt):
+        proxy.shutdown()
+    assert observed_before_race == [fut_a, fut_b]
+    assert any(isinstance(err, KeyboardInterrupt) for err in race_errors)
+    assert proxy.shutdown_complete is False
+    assert proxy.mpi_session is session
+
+    monkeypatch.undo()
+    with pytest.raises(concurrent.futures.BrokenExecutor, match="dead"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy.mpi_session is None
+    session.release_exit_joins.assert_called_once()
+
+
+def test_rpc_rank_local_ordinary_wait_exception_preserves_pending_futures_and_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary Exception from wait() in rank-local shutdown is not swallowed as None."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    session = SimpleNamespace(release_exit_joins=Mock())
+    proxy.mpi_session = session
+
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut]
+
+    monkeypatch.setattr(concurrent.futures, "wait", Mock(side_effect=TimeoutError("alarm")))
+    with pytest.raises(TimeoutError, match="alarm"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+    assert proxy.mpi_session is session
+    assert proxy.worker_futures == [fut]
+    assert proxy._worker_futures_wait_pending is True
+
+    monkeypatch.undo()
+    fut.set_result(None)
+    proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy.mpi_session is None
+
+
+@pytest.mark.parametrize("mode", ["pending_retry", "all_done_retry", "all_done_exit_hook"])
+def test_rpc_probe_call_entry_interrupt_preserves_mpi_retry_and_closes_client(
+    mode: str,
+) -> None:
+    """A KeyboardInterrupt on _probe_mpi_worker_world_dead() call entry preserves retry state."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy.shutdown_remote = Mock()
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+    close_mock = Mock()
+    proxy.rpc_client = SimpleNamespace(close=close_mock, _closed=True)
+    session = SimpleNamespace(release_exit_joins=Mock())
+    proxy.mpi_session = session
+
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    if mode != "pending_retry":
+        fut.set_exception(concurrent.futures.BrokenExecutor("dead"))
+    proxy.worker_futures = [fut]
+
+    probe_code = proxy._probe_mpi_worker_world_dead.__func__.__code__
+    injected = False
+
+    def _trace(frame, event, arg):
+        nonlocal injected
+        del arg
+        if not injected and event == "call" and frame.f_code is probe_code:
+            injected = True
+            sys.settrace(None)
+            raise KeyboardInterrupt()
+        return _trace
+
+    sys.settrace(_trace)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            proxy.shutdown()
+    finally:
+        sys.settrace(None)
+
+    assert injected is True
+    assert close_mock.call_count == 1
+    assert proxy.shutdown_complete is False
+    assert proxy.mpi_session is session
+    assert proxy._worker_futures_wait_pending is True
+
+    if mode == "pending_retry":
+        fut.set_result(None)
+        proxy.shutdown()
+        assert proxy.shutdown_complete is True
+        assert proxy.mpi_session is None
+    elif mode == "all_done_retry":
+        with pytest.raises(concurrent.futures.BrokenExecutor, match="dead"):
+            proxy.shutdown()
+        session.release_exit_joins.assert_called_once()
+        assert proxy.shutdown_complete is True
+        assert proxy.mpi_session is None
+    else:
+        proxy._release_shared_pool_at_exit()
+        session.release_exit_joins.assert_called_once()
+
+
+@pytest.mark.parametrize("interrupt_stage", ["ray_get", "ray_kill", "ray_kill_retry_error"])
+def test_ray_non_collective_shutdown_and_kill_interrupts_recover_on_retry(
+    interrupt_stage: str,
+) -> None:
+    """Non-collective Ray shutdown recovers from KeyboardInterrupt and kill errors on retry."""
+    ray = _FakeRay()
+    executor = _ray_executor(ray, per_layer_dynamic=False)
+    executor.placement_group = object()
+    close_mock = Mock()
+    executor.rpc_client = SimpleNamespace(close=close_mock, _closed=True)
+    w0 = SimpleNamespace(shutdown=SimpleNamespace(remote=Mock(return_value="ref0")))
+    w1 = SimpleNamespace(shutdown=SimpleNamespace(remote=Mock(return_value="ref1")))
+    executor.workers = [w0, w1]
+
+    if interrupt_stage == "ray_get":
+        ray.get = Mock(side_effect=KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            executor.shutdown()
+        assert ray.killed == [w0, w1]
+        assert executor.workers is None
+        assert executor.placement_group is None
+        assert close_mock.call_count == 1
+        assert executor.shutdown_complete is True
+        return
+
+    ray.get = Mock(return_value=None)
+    orig_kill = ray.kill
+    kill_calls = 0
+
+    def _kill_with_faults(worker, no_restart=True):
+        nonlocal kill_calls
+        kill_calls += 1
+        if kill_calls == 2:
+            raise KeyboardInterrupt()
+        if interrupt_stage == "ray_kill_retry_error" and kill_calls == 3:
+            raise RuntimeError("transient kill failure")
+        return orig_kill(worker, no_restart=no_restart)
+
+    ray.kill = _kill_with_faults
+    with pytest.raises(KeyboardInterrupt):
+        executor.shutdown()
+    assert ray.killed == [w0]
+    assert executor.workers == [w1]
+    assert executor._workers_kill_pending is True
+    assert executor._ray_resources_cleanup_pending is True
+    assert executor.placement_group is not None
+    assert close_mock.call_count == 1
+    assert executor.shutdown_complete is False
+
+    if interrupt_stage == "ray_kill_retry_error":
+        with pytest.raises(RuntimeError, match="transient kill failure"):
+            executor.shutdown()
+        assert ray.killed == [w0]
+        assert executor.workers == [w1]
+        assert executor.placement_group is not None
+        assert executor.shutdown_complete is False
+
+    executor.shutdown()
+    assert ray.killed == [w0, w1]
+    assert executor.workers is None
+    assert executor.placement_group is None
+    assert executor.shutdown_complete is True
+
+
+def test_setup_mainloop_concurrent_shutdown_does_not_leak_atexit_strong_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent shutdown finishing before setup_mainloop() returns does not re-register atexit."""
+    import asyncio
+    import atexit
+
+    ray = _FakeRay()
+    executor = _ray_executor(ray, per_layer_dynamic=False)
+    executor._rpc_client_close_pending = False
+    executor.workers = None
+
+    started = threading.Event()
+    triggered = False
+    holder = [executor]
+
+    async def _run() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    orig_start = threading.Thread.start
+
+    def _start_then_concurrent_shutdown(self_thread: threading.Thread) -> None:
+        nonlocal triggered
+        orig_start(self_thread)
+        if not triggered and self_thread.name == "rpc_proxy_main_loop":
+            triggered = True
+            assert started.wait(timeout=5.0)
+            t = threading.Thread(target=holder[0].shutdown)
+            orig_start(t)
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+
+    monkeypatch.setattr(threading.Thread, "start", _start_then_concurrent_shutdown)
+    executor.setup_mainloop(tasks=[_run])
+    monkeypatch.undo()
+
+    assert triggered is True
+    assert executor.shutdown_complete is True
+    assert executor.main_loop_thread is not None
+    assert not executor.main_loop_thread.is_alive()
+    ref = weakref.ref(executor)
+    holder.clear()
+    del executor
+    gc.collect()
+    try:
+        assert ref() is None
+    finally:
+        if ref() is not None:
+            atexit.unregister(ref().shutdown)
+
+
+@pytest.mark.parametrize("collective", [False, True])
+def test_rpc_late_broken_executor_releases_shared_pool_exit_joins(collective: bool) -> None:
+    """A pending future failing with BrokenExecutor after timeout still releases joins at exit."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=collective)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    session = SimpleNamespace(release_exit_joins=Mock())
+    proxy.mpi_session = session
+
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut]
+
+    with pytest.raises(TimeoutError):
+        proxy.shutdown()
+    assert session.release_exit_joins.call_count == 0
+
+    fut.set_exception(concurrent.futures.BrokenExecutor("late death"))
+    proxy._release_shared_pool_at_exit()
+    session.release_exit_joins.assert_called_once()
+
+
+def test_rpc_collective_ordinary_wait_error_preserves_worker_error_and_detach_interrupt_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary wait errors do not mask collective worker errors, and detach interrupts stay retriable."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy.mpi_session = SimpleNamespace(release_exit_joins=Mock())
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut]
+
+    with pytest.raises(TimeoutError):
+        proxy.shutdown()
+
+    fut.set_exception(RuntimeError("worker failed"))
+    monkeypatch.setattr(concurrent.futures, "wait", Mock(side_effect=TimeoutError("alarm")))
+    with pytest.raises(TimeoutError, match="alarm"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+
+    monkeypatch.undo()
+    with pytest.raises(RuntimeError, match="worker failed"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy.mpi_session is None
+
+    proxy2 = _rpc_proxy(per_layer_dynamic=True)
+    proxy2._owns_mpi_session = False
+    proxy2._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+    proxy2.shutdown_remote = Mock()
+    close2 = Mock()
+    proxy2.rpc_client = SimpleNamespace(close=close2, _closed=True)
+    session2 = SimpleNamespace(release_exit_joins=Mock())
+    proxy2.mpi_session = session2
+    fut2: concurrent.futures.Future = concurrent.futures.Future()
+    fut2.set_exception(RuntimeError("worker failed 2"))
+    proxy2.worker_futures = [fut2]
+
+    orig_detach = proxy2._shutdown_collective.__globals__["_detach_future_exception"]
+    monkeypatch.setitem(
+        proxy2._shutdown_collective.__globals__,
+        "_detach_future_exception",
+        Mock(side_effect=KeyboardInterrupt()),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        proxy2.shutdown()
+    assert close2.call_count == 1
+    assert proxy2.shutdown_complete is False
+    assert proxy2.mpi_session is session2
+
+    monkeypatch.setitem(
+        proxy2._shutdown_collective.__globals__,
+        "_detach_future_exception",
+        orig_detach,
+    )
+    with pytest.raises(RuntimeError, match="worker failed 2"):
+        proxy2.shutdown()
+    assert proxy2.shutdown_complete is True
+    assert proxy2.mpi_session is None
+
+
+@pytest.mark.parametrize("abandon_fails", [False, True])
+def test_rpc_finalize_failed_init_cleanup_releases_exit_joins_on_broken_executor(
+    abandon_fails: bool,
+) -> None:
+    """Failed-init finalizer releases shared MPI exit joins when the last worker fails with BrokenExecutor."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy._shutdown_event.set()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    release_mock = (
+        Mock(side_effect=[RuntimeError("transient release error"), None])
+        if abandon_fails
+        else Mock()
+    )
+    session = SimpleNamespace(release_exit_joins=release_mock)
+    proxy.mpi_session = session
+    holder = [proxy]
+    proxy._shared_pool_exit_holder = holder
+
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    fut.set_exception(concurrent.futures.BrokenExecutor("late init death"))
+    proxy.worker_futures = [fut]
+
+    proxy._finalize_failed_init_cleanup()
+
+    if not abandon_fails:
+        release_mock.assert_called_once()
+        assert proxy.mpi_session is None
+        assert holder[0] is None
+    else:
+        assert release_mock.call_count == 1
+        assert proxy._mpi_session_abandon_pending is True
+        assert proxy.mpi_session is session
+        assert holder[0] is proxy
+        proxy._release_shared_pool_at_exit()
+        assert release_mock.call_count == 2
+        assert proxy._mpi_session_abandon_pending is False
+
+
+@pytest.mark.parametrize("retry_also_fails", [False, True])
+def test_ray_init_failure_retries_kill_and_releases_ray_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    retry_also_fails: bool,
+) -> None:
+    """Failed RayExecutor.__init__ retries transient kill failure and still releases Ray resources."""
+    fake_atexit = SimpleNamespace(register=Mock(), unregister=Mock())
+
+    ray = _FakeRay()
+    setattr(ray, "init", Mock())
+    ray.is_initialized = lambda: True
+    ray.util = SimpleNamespace(
+        remove_placement_group=Mock(),
+        get_node_ip_address=Mock(return_value="127.0.0.1"),
+    )
+    ray.shutdown = Mock()
+
+    class _FakeBase:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self._shutdown_event = threading.Event()
+            self.shutdown_event = self._shutdown_event
+
+    init_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+        "RayExecutor",
+        {
+            "__init__",
+            "_kill_workers",
+            "shutdown_complete",
+            "_unregister_atexit_if_clean",
+            "shutdown",
+            "_shutdown_workers_collectively",
+            "_cleanup_ray_resources",
+        },
+        {
+            "RpcExecutorMixin": _RpcExecutorMixin,
+            "_FakeBase": _FakeBase,
+            "Dict": dict,
+            "Optional": object,
+            "PostprocWorkerConfig": object,
+            "atexit": fake_atexit,
+            "os": __import__("os"),
+            "ray": ray,
+            "threading": threading,
+            "time": __import__("time"),
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger": SimpleNamespace(warning=Mock(), error=Mock(), debug=Mock(), info=Mock()),
+            "logger_debug": lambda *a, **k: None,
+        },
+        bases=("RpcExecutorMixin", "_FakeBase"),
+    )
+    init_cls._wait_for_cluster_resource_release = lambda self, timeout=30.0: None
+
+    w0 = SimpleNamespace(shutdown=SimpleNamespace(remote=Mock(return_value="r0")))
+    orig_kill = ray.kill
+    kill_calls = 0
+
+    def _flaky_kill(worker, no_restart=True):
+        nonlocal kill_calls
+        kill_calls += 1
+        if kill_calls == 1 or (retry_also_fails and kill_calls == 2):
+            raise RuntimeError("transient kill error")
+        return orig_kill(worker, no_restart=no_restart)
+
+    ray.kill = _flaky_kill
+    ray.get = Mock(return_value=None)
+
+    def _fake_init_rpc(self):
+        self.hmac_key = b"k"
+        self.rpc_addr = "ipc://fake"
+
+    def _fake_init_workers(self):
+        self.workers = [w0]
+        self.placement_group = object()
+        self.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+
+    init_cls.init_rpc_executor = _fake_init_rpc
+    init_cls.init_workers_sync = _fake_init_workers
+    init_cls.setup_engine_remote = Mock(side_effect=RuntimeError("remote init failed"))
+
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("RAY_DEDUP_LOGS", "0")
+    monkeypatch.setenv("TLLM_RAY_FORCE_LOCAL_CLUSTER", "1")
+
+    with pytest.raises(RuntimeError, match="remote init failed"):
+        init_cls({"llm_args": _llm_args(False)}, 1, object(), True)
+
+    assert kill_calls == 2
+    ray.util.remove_placement_group.assert_called_once()
+    ray.shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize("backend", ["ray", "rpc_collective", "rpc_rank_local"])
+def test_client_close_failure_publishes_pending_once_under_concurrent_retry(
+    backend: str,
+) -> None:
+    """_close_rpc_client() failure does not double-publish _rpc_client_close_pending."""
+    if backend == "ray":
+        executor = _ray_executor(_FakeRay(), per_layer_dynamic=False)
+        executor.workers = None
+    else:
+        executor = _rpc_proxy(per_layer_dynamic=(backend == "rpc_collective"))
+        executor.shutdown_remote = Mock()
+        executor.mpi_session = None
+
+    close_calls = 0
+
+    def _close_fail_once() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls == 1:
+            raise RuntimeError("close failed once")
+
+    executor.rpc_client = SimpleNamespace(close=_close_fail_once, _closed=True)
+    orig_close = executor._close_rpc_client
+    pending_on_inner_raise: list[bool] = []
+
+    def _observe_inner_raise() -> None:
+        try:
+            orig_close()
+        except BaseException:
+            pending_on_inner_raise.append(
+                bool(getattr(executor, "_rpc_client_close_pending", False))
+            )
+            raise
+
+    executor._close_rpc_client = _observe_inner_raise
+
+    with pytest.raises(RuntimeError, match="close failed once"):
+        executor.shutdown()
+    assert pending_on_inner_raise == [False]
+    assert close_calls == 1
+    assert executor._rpc_client_close_pending is True
+    assert executor.shutdown_complete is False
+
+    executor.shutdown()
+    assert close_calls == 2
+    assert executor._rpc_client_close_pending is False
+    assert executor.shutdown_complete is True
+
+
+@pytest.mark.parametrize("phase", ["initial", "retry", "fallback"])
+def test_rpc_collective_future_exception_ordinary_read_error_preserves_worker_error(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """An ordinary TimeoutError raised by future.exception() retains the unread future for retry."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy.mpi_session = SimpleNamespace(release_exit_joins=Mock())
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut]
+
+    if phase != "initial":
+        with pytest.raises(TimeoutError):
+            proxy.shutdown()
+
+    fut.set_exception(RuntimeError("worker failed"))
+    monkeypatch.setattr(fut, "exception", Mock(side_effect=TimeoutError("read alarm")))
+    if phase == "fallback":
+        monkeypatch.setattr(
+            concurrent.futures, "wait", Mock(side_effect=TimeoutError("wait alarm"))
+        )
+
+    with pytest.raises(TimeoutError):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is False
+    assert proxy.worker_futures == [fut]
+
+    monkeypatch.undo()
+    with pytest.raises(RuntimeError, match="worker failed"):
+        proxy.shutdown()
+    assert proxy.shutdown_complete is True
+    assert proxy.mpi_session is None
+
+
+@pytest.mark.parametrize("interrupt_on", ["first", "second"])
+def test_ray_init_failure_keyboard_interrupt_in_kill_still_releases_ray_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt_on: str,
+) -> None:
+    """KeyboardInterrupt during failed-init ray.kill() still releases placement group and Ray."""
+    fake_atexit = SimpleNamespace(register=Mock(), unregister=Mock())
+
+    ray = _FakeRay()
+    setattr(ray, "init", Mock())
+    ray.is_initialized = lambda: True
+    ray.util = SimpleNamespace(
+        remove_placement_group=Mock(),
+        get_node_ip_address=Mock(return_value="127.0.0.1"),
+    )
+    ray.shutdown = Mock()
+
+    class _FakeBase:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self._shutdown_event = threading.Event()
+            self.shutdown_event = self._shutdown_event
+
+    init_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+        "RayExecutor",
+        {
+            "__init__",
+            "_kill_workers",
+            "shutdown_complete",
+            "_unregister_atexit_if_clean",
+            "shutdown",
+            "_shutdown_workers_collectively",
+            "_cleanup_ray_resources",
+        },
+        {
+            "RpcExecutorMixin": _RpcExecutorMixin,
+            "_FakeBase": _FakeBase,
+            "Dict": dict,
+            "Optional": object,
+            "PostprocWorkerConfig": object,
+            "atexit": fake_atexit,
+            "os": __import__("os"),
+            "ray": ray,
+            "threading": threading,
+            "time": __import__("time"),
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger": SimpleNamespace(warning=Mock(), error=Mock(), debug=Mock(), info=Mock()),
+            "logger_debug": lambda *a, **k: None,
+        },
+        bases=("RpcExecutorMixin", "_FakeBase"),
+    )
+    init_cls._wait_for_cluster_resource_release = lambda self, timeout=30.0: None
+
+    w0 = SimpleNamespace(shutdown=SimpleNamespace(remote=Mock(return_value="r0")))
+    kill_calls = 0
+
+    def _interrupting_kill(worker, no_restart=True):
+        nonlocal kill_calls
+        kill_calls += 1
+        if interrupt_on == "first" and kill_calls == 1:
+            raise KeyboardInterrupt("kill interrupted 1")
+        if interrupt_on == "second" and kill_calls == 1:
+            raise RuntimeError("transient kill error")
+        if interrupt_on == "second" and kill_calls == 2:
+            raise KeyboardInterrupt("kill interrupted 2")
+
+    ray.kill = _interrupting_kill
+    ray.get = Mock(return_value=None)
+
+    def _fake_init_rpc(self):
+        self.hmac_key = b"k"
+        self.rpc_addr = "ipc://fake"
+
+    def _fake_init_workers(self):
+        self.workers = [w0]
+        self.placement_group = object()
+        self.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+
+    init_cls.init_rpc_executor = _fake_init_rpc
+    init_cls.init_workers_sync = _fake_init_workers
+    init_cls.setup_engine_remote = Mock(side_effect=RuntimeError("remote init failed"))
+
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("RAY_DEDUP_LOGS", "0")
+    monkeypatch.setenv("TLLM_RAY_FORCE_LOCAL_CLUSTER", "1")
+
+    with pytest.raises(KeyboardInterrupt):
+        init_cls({"llm_args": _llm_args(False)}, 1, object(), True)
+
+    ray.util.remove_placement_group.assert_called_once()
+    ray.shutdown.assert_called_once()
+
+
+def test_rpc_finalize_failed_init_cleanup_preserves_retry_on_probe_or_close_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed-init finalizer preserves exit hooks on transient future read or RPC close failures."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._shutdown_event.set()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    release_mock = Mock()
+    session = SimpleNamespace(release_exit_joins=release_mock)
+    proxy.mpi_session = session
+    holder = [proxy]
+    proxy._shared_pool_exit_holder = holder
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    fut.set_exception(concurrent.futures.BrokenExecutor("late init death"))
+    proxy.worker_futures = [fut]
+
+    monkeypatch.setattr(fut, "exception", Mock(side_effect=TimeoutError("transient read")))
+    proxy._finalize_failed_init_cleanup()
+    assert proxy.shutdown_complete is False
+    assert proxy.mpi_session is session
+    assert holder[0] is proxy
+    assert release_mock.call_count == 0
+
+    monkeypatch.undo()
+    proxy._release_shared_pool_at_exit()
+    release_mock.assert_called_once()
+
+    proxy2 = _rpc_proxy(per_layer_dynamic=False)
+    proxy2._owns_mpi_session = False
+    proxy2._shutdown_event.set()
+    proxy2.mpi_session = None
+    proxy2.worker_futures = []
+    close_calls = 0
+
+    def _flaky_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls == 1:
+            raise RuntimeError("close failed")
+
+    proxy2.rpc_client = SimpleNamespace(close=_flaky_close, _closed=False)
+    registered: list[object] = []
+    unregistered: list[object] = []
+    monkeypatch.setattr(
+        proxy2._finalize_failed_init_cleanup.__globals__["atexit"],
+        "register",
+        registered.append,
+    )
+    monkeypatch.setattr(
+        proxy2._finalize_failed_init_cleanup.__globals__["atexit"],
+        "unregister",
+        unregistered.append,
+    )
+    proxy2._finalize_failed_init_cleanup()
+    assert proxy2._rpc_client_close_pending is True
+    assert proxy2.shutdown_complete is False
+    assert registered == [proxy2.shutdown]
+
+
+def test_ray_init_failure_collective_keyboard_interrupt_still_releases_all_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KeyboardInterrupt in collective ray.get() during failed init still cleans all Ray resources."""
+    fake_atexit = SimpleNamespace(register=Mock(), unregister=Mock())
+
+    ray = _FakeRay()
+    setattr(ray, "init", Mock())
+    ray.is_initialized = lambda: True
+    ray.util = SimpleNamespace(
+        remove_placement_group=Mock(),
+        get_node_ip_address=Mock(return_value="127.0.0.1"),
+    )
+    ray.shutdown = Mock()
+
+    class _FakeBase:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self._shutdown_event = threading.Event()
+            self.shutdown_event = self._shutdown_event
+
+    init_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+        "RayExecutor",
+        {
+            "__init__",
+            "_kill_workers",
+            "shutdown_complete",
+            "_unregister_atexit_if_clean",
+            "shutdown",
+            "_shutdown_workers_collectively",
+            "_cleanup_ray_resources",
+        },
+        {
+            "RpcExecutorMixin": _RpcExecutorMixin,
+            "_FakeBase": _FakeBase,
+            "Dict": dict,
+            "Optional": object,
+            "PostprocWorkerConfig": object,
+            "atexit": fake_atexit,
+            "os": __import__("os"),
+            "ray": ray,
+            "threading": threading,
+            "time": __import__("time"),
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger": SimpleNamespace(warning=Mock(), error=Mock(), debug=Mock(), info=Mock()),
+            "logger_debug": lambda *a, **k: None,
+        },
+        bases=("RpcExecutorMixin", "_FakeBase"),
+    )
+    init_cls._wait_for_cluster_resource_release = lambda self, timeout=30.0: None
+
+    close_mock = Mock()
+    ref = _Ref([KeyboardInterrupt("collective wait interrupted")])
+    w0 = _RayWorker([ref])
+
+    def _fake_init_rpc(self):
+        self.hmac_key = b"k"
+        self.rpc_addr = "ipc://fake"
+        self.rpc_client = SimpleNamespace(
+            close=Mock(
+                side_effect=lambda: (
+                    close_mock(),
+                    setattr(self.rpc_client, "_closed", True),
+                )
+            ),
+            _closed=False,
+        )
+
+    def _fake_init_workers(self):
+        self.workers = [w0]
+        self.placement_group = object()
+
+    init_cls.init_rpc_executor = _fake_init_rpc
+    init_cls.init_workers_sync = _fake_init_workers
+    init_cls.setup_engine_remote = Mock(side_effect=RuntimeError("remote init failed"))
+
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("RAY_DEDUP_LOGS", "0")
+    monkeypatch.setenv("TLLM_RAY_FORCE_LOCAL_CLUSTER", "1")
+
+    with pytest.raises(KeyboardInterrupt, match="collective wait interrupted"):
+        init_cls({"llm_args": _llm_args(True)}, 1, object(), True)
+
+    assert ray.killed == [w0]
+    ray.util.remove_placement_group.assert_called_once()
+    ray.shutdown.assert_called_once()
+    close_mock.assert_called_once()
+
+
+@pytest.mark.parametrize("phase", ["initial", "fallback"])
+def test_rpc_rank_local_fallback_propagates_worker_keyboard_interrupt_after_read_error(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """Rank-local fallback paths propagate KeyboardInterrupt returned by future.exception()."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.0
+    proxy.shutdown_remote = Mock()
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy.mpi_session = SimpleNamespace(release_exit_joins=Mock())
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [fut]
+
+    if phase == "fallback":
+        with pytest.raises(TimeoutError):
+            proxy.shutdown()
+        fut.set_exception(KeyboardInterrupt("worker interrupted"))
+        monkeypatch.setattr(
+            concurrent.futures, "wait", Mock(side_effect=TimeoutError("wait alarm"))
+        )
+    else:
+        fut.set_exception(KeyboardInterrupt("worker interrupted"))
+        orig_exception = fut.exception
+        calls = 0
+
+        def _flaky_exception(timeout: float | None = None) -> BaseException | None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise TimeoutError("read alarm")
+            return orig_exception(timeout=timeout)
+
+        monkeypatch.setattr(fut, "exception", _flaky_exception)
+
+    with pytest.raises(KeyboardInterrupt, match="worker interrupted"):
+        proxy.shutdown()
+
+
+def test_failed_init_fallback_kill_interrupt_and_bounded_close_retry_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fallback kill interrupt still releases Ray resources, and bounded close overruns register strong exit retry."""
+    import concurrent.futures
+
+    fake_atexit = SimpleNamespace(register=Mock(), unregister=Mock())
+
+    # 1. Ray failed-init: collective error -> fallback _kill_workers raises KeyboardInterrupt ->
+    #    placement group, Ray cluster, and RPC client are still cleaned up.
+    ray = _FakeRay()
+    setattr(ray, "init", Mock())
+    ray.is_initialized = lambda: True
+    ray.util = SimpleNamespace(
+        remove_placement_group=Mock(),
+        get_node_ip_address=Mock(return_value="127.0.0.1"),
+    )
+    ray.shutdown = Mock()
+    ray.kill = Mock(side_effect=KeyboardInterrupt("fallback kill interrupted"))
+
+    class _FakeBase:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self._shutdown_event = threading.Event()
+            self.shutdown_event = self._shutdown_event
+
+    init_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+        "RayExecutor",
+        {
+            "__init__",
+            "_kill_workers",
+            "shutdown_complete",
+            "_unregister_atexit_if_clean",
+            "shutdown",
+            "_shutdown_workers_collectively",
+            "_cleanup_ray_resources",
+        },
+        {
+            "RpcExecutorMixin": _RpcExecutorMixin,
+            "_FakeBase": _FakeBase,
+            "Dict": dict,
+            "Optional": object,
+            "PostprocWorkerConfig": object,
+            "atexit": fake_atexit,
+            "os": __import__("os"),
+            "ray": ray,
+            "threading": threading,
+            "time": __import__("time"),
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger": SimpleNamespace(warning=Mock(), error=Mock(), debug=Mock(), info=Mock()),
+            "logger_debug": lambda *a, **k: None,
+        },
+        bases=("RpcExecutorMixin", "_FakeBase"),
+    )
+    init_cls._wait_for_cluster_resource_release = lambda self, timeout=30.0: None
+    close_mock = Mock()
+    w0 = _RayWorker([_Ref([RuntimeError("collective shutdown failed")])])
+
+    def _fake_init_rpc(self):
+        self.hmac_key = b"k"
+        self.rpc_addr = "ipc://fake"
+        self.rpc_client = SimpleNamespace(
+            close=Mock(
+                side_effect=lambda: (
+                    close_mock(),
+                    setattr(self.rpc_client, "_closed", True),
+                )
+            ),
+            _closed=False,
+        )
+
+    def _fake_init_workers(self):
+        self.workers = [w0]
+        self.placement_group = object()
+
+    init_cls.init_rpc_executor = _fake_init_rpc
+    init_cls.init_workers_sync = _fake_init_workers
+    init_cls.setup_engine_remote = Mock(side_effect=RuntimeError("setup failed"))
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("RAY_DEDUP_LOGS", "0")
+    monkeypatch.setenv("TLLM_RAY_FORCE_LOCAL_CLUSTER", "1")
+
+    with pytest.raises(KeyboardInterrupt, match="fallback kill interrupted"):
+        init_cls({"llm_args": _llm_args(True)}, 1, object(), True)
+    ray.util.remove_placement_group.assert_called_once()
+    ray.shutdown.assert_called_once()
+    close_mock.assert_called_once()
+
+    # 2. Collective RPC failed-init with bounded close overrun sets _shutdown_event and retries only close().
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = SimpleNamespace(release_exit_joins=Mock())
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    fut.set_result(None)
+    proxy.worker_futures = [fut]
+    proxy.shutdown_remote = Mock(side_effect=TimeoutError("rank offline"))
+    close_calls = 0
+
+    def _bounded_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls >= 2:
+            proxy.rpc_client._closed = True
+
+    proxy.rpc_client = SimpleNamespace(close=_bounded_close, _closed=False)
+    registered: list[object] = []
+    monkeypatch.setattr(
+        proxy._finalize_failed_init_cleanup.__globals__["atexit"],
+        "register",
+        registered.append,
+    )
+    monkeypatch.setattr(
+        proxy._finalize_failed_init_cleanup.__globals__["atexit"],
+        "unregister",
+        lambda *_a, **_k: None,
+    )
+    cleanup_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
+        "GenerationExecutorRpcProxy",
+        {"_cleanup_failed_init"},
+        {"atexit": proxy._finalize_failed_init_cleanup.__globals__["atexit"], "logger": Mock()},
+    )
+    cleanup_cls._cleanup_failed_init(proxy)
+    assert proxy._shutdown_event.is_set() is True
+    assert proxy._rpc_client_close_pending is True
+    assert registered == [proxy.shutdown]
+    proxy.shutdown()
+    assert proxy.shutdown_remote.call_count == 1
+    assert close_calls == 2
+    assert proxy.shutdown_complete is True
+
+    # 3. Owned RPC failed-init where shutdown() returns normally with bounded close overrun registers strong retry.
+    proxy_owned = _rpc_proxy(per_layer_dynamic=False)
+    proxy_owned._owns_mpi_session = True
+    proxy_owned.mpi_session = SimpleNamespace(shutdown=Mock())
+    proxy_owned.worker_futures = []
+    proxy_owned.shutdown_remote = Mock()
+    proxy_owned.rpc_client = SimpleNamespace(close=Mock(), _closed=False)
+    registered.clear()
+    cleanup_cls._cleanup_failed_init(proxy_owned)
+    assert proxy_owned._rpc_client_close_pending is True
+    assert registered == [proxy_owned.shutdown]
+
+    # 4. Shared RPC failed-init finalizer retains strong retry for _main_loop_join_pending
+    #    and does not double-close an already-closed rpc_client.
+    proxy_loop = _rpc_proxy(per_layer_dynamic=False)
+    proxy_loop._owns_mpi_session = False
+    proxy_loop.mpi_session = SimpleNamespace(release_exit_joins=Mock())
+    proxy_loop.worker_futures = []
+    proxy_loop.shutdown_remote = Mock(side_effect=RuntimeError("remote boom"))
+    proxy_loop.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy_loop.main_loop_thread = SimpleNamespace(join=Mock(), is_alive=lambda: True)
+    registered.clear()
+    cleanup_cls._cleanup_failed_init(proxy_loop)
+    assert proxy_loop._main_loop_join_pending is True
+    assert proxy_loop.shutdown_complete is False
+    assert proxy_loop.rpc_client.close.call_count == 1
+    assert registered == [proxy_loop.shutdown]
+
+    # 5. Owned RPC failed-init KeyboardInterrupt during client close registers strong retry and propagates.
+    proxy_ki = _rpc_proxy(per_layer_dynamic=False)
+    proxy_ki._owns_mpi_session = True
+    proxy_ki.mpi_session = SimpleNamespace(shutdown=Mock())
+    proxy_ki.worker_futures = []
+    proxy_ki.shutdown_remote = Mock()
+    proxy_ki.rpc_client = SimpleNamespace(
+        close=Mock(side_effect=KeyboardInterrupt("close interrupted")),
+        _closed=False,
+    )
+    registered.clear()
+    with pytest.raises(KeyboardInterrupt, match="close interrupted"):
+        cleanup_cls._cleanup_failed_init(proxy_ki)
+    assert proxy_ki._rpc_client_close_pending is True
+    assert proxy_ki.shutdown_complete is False
+    assert registered == [proxy_ki.shutdown]
+
+    # 6. Pre-launch / partial launch_workers() failure:
+    #    - owned pre-launch: graceful session.shutdown()
+    #    - owned partial launch: non-blocking abandon() via _abandon_mpi_session()
+    #    - shared pre-launch: detach without touching external pool
+    #    - shared partial launch: release_exit_joins() without blocking on collective shutdown_remote()
+    for owned_case, launch_started in [(True, False), (True, True), (False, False), (False, True)]:
+        proxy_pre = _rpc_proxy(per_layer_dynamic=True)
+        proxy_pre._owns_mpi_session = owned_case
+        session_mock = SimpleNamespace(
+            shutdown=Mock(),
+            abandon=Mock(),
+            release_exit_joins=Mock(),
+        )
+        proxy_pre.mpi_session = session_mock
+        proxy_pre.worker_futures = []
+        proxy_pre.shutdown_remote = Mock(side_effect=AssertionError("must not call remote"))
+        proxy_pre.rpc_client = SimpleNamespace(
+            close=Mock(side_effect=lambda p=proxy_pre: setattr(p.rpc_client, "_closed", True)),
+            _closed=False,
+        )
+        registered.clear()
+        cleanup_cls._cleanup_failed_init(
+            proxy_pre,
+            workers_launched=False,
+            launch_workers_started=launch_started,
+        )
+        assert proxy_pre.shutdown_remote.call_count == 0
+        assert proxy_pre.rpc_client.close.call_count == 1
+        assert proxy_pre.mpi_session is None
+        assert proxy_pre.shutdown_complete is True
+        assert registered == []
+        if owned_case and not launch_started:
+            session_mock.shutdown.assert_called_once_with()
+            session_mock.abandon.assert_not_called()
+        elif owned_case and launch_started:
+            session_mock.shutdown.assert_not_called()
+            session_mock.abandon.assert_called_once_with()
+        elif launch_started:
+            session_mock.release_exit_joins.assert_called_once()
+        else:
+            session_mock.release_exit_joins.assert_not_called()
+
+    # 7. Ray failed-init fallback resource cleanup KeyboardInterrupt still closes rpc_client
+    #    and registers strong atexit retry for pending Ray resource cleanup.
+    ray2 = _FakeRay()
+    setattr(ray2, "init", Mock())
+    ray2.is_initialized = lambda: True
+    ray2.util = SimpleNamespace(
+        remove_placement_group=Mock(side_effect=KeyboardInterrupt("pg interrupt")),
+        get_node_ip_address=lambda: "127.0.0.1",
+    )
+    setattr(ray2, "shutdown", Mock())
+    ray2.kill = Mock()
+    fake_atexit2 = SimpleNamespace(register=Mock(), unregister=Mock())
+    created2: list[object] = []
+
+    class _FakeBase2:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+    init_cls2 = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+        "RayExecutor",
+        {
+            "__init__",
+            "shutdown",
+            "shutdown_complete",
+            "_unregister_atexit_if_clean",
+            "_shutdown_workers_collectively",
+            "_kill_workers",
+            "_cleanup_ray_resources",
+            "_wait_for_cluster_resource_release",
+        },
+        {
+            "RpcExecutorMixin": _RpcExecutorMixin,
+            "_FakeBase": _FakeBase2,
+            "Dict": dict,
+            "Optional": object,
+            "PostprocWorkerConfig": object,
+            "atexit": fake_atexit2,
+            "os": __import__("os"),
+            "ray": ray2,
+            "threading": threading,
+            "time": __import__("time"),
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger_debug": lambda *a, **k: None,
+            "logger": SimpleNamespace(
+                info=lambda *a, **k: None,
+                warning=lambda *a, **k: None,
+                debug=lambda *a, **k: None,
+                error=lambda *a, **k: None,
+            ),
+        },
+        bases=("RpcExecutorMixin", "_FakeBase"),
+    )
+
+    def _init_rpc2(self) -> None:
+        self.hmac_key = b"k"
+        self.rpc_addr = "inproc://test2"
+        self._shutdown_event = threading.Event()
+        self.rpc_client = SimpleNamespace(
+            close=Mock(side_effect=lambda: setattr(self.rpc_client, "_closed", True)),
+            _closed=False,
+        )
+        self.main_loop = None
+        self.main_loop_task_obj = None
+        self.main_loop_thread = None
+
+    def _init_workers2(self) -> None:
+        created2.append(self)
+        self.placement_group = object()
+        self.workers = [_RayWorker([_Ref([RuntimeError("collective boom")])])]
+
+    setattr(init_cls2, "init_rpc_executor", _init_rpc2)
+    setattr(init_cls2, "init_workers_sync", _init_workers2)
+    setattr(init_cls2, "setup_engine_remote", Mock(side_effect=RuntimeError("init boom")))
+    setattr(init_cls2, "setup_mainloop", Mock())
+
+    with pytest.raises(KeyboardInterrupt, match="pg interrupt"):
+        init_cls2({"llm_args": _llm_args(True)}, 1, object(), True)
+
+    inst2 = created2[0]
+    assert getattr(inst2, "_ray_resources_cleanup_pending") is True
+    assert getattr(inst2, "rpc_client").close.call_count == 1
+    assert getattr(inst2, "shutdown_complete") is False
+    fake_atexit2.register.assert_called_once_with(getattr(inst2, "shutdown"))
+
+    # 8. Owned collective RPC failed-init where shutdown_remote() fails falls back to
+    #    non-blocking _abandon_mpi_session() + rpc_client.close() so exit never hangs on MPI joins.
+    proxy_owned_coll = _rpc_proxy(per_layer_dynamic=True)
+    proxy_owned_coll._owns_mpi_session = True
+    owned_session = SimpleNamespace(shutdown=Mock(), abandon=Mock())
+    proxy_owned_coll.mpi_session = owned_session
+    proxy_owned_coll.worker_futures = []
+    proxy_owned_coll.shutdown_remote = Mock(side_effect=TimeoutError("rank 0 unreachable"))
+    proxy_owned_coll.rpc_client = SimpleNamespace(
+        close=Mock(side_effect=lambda: setattr(proxy_owned_coll.rpc_client, "_closed", True)),
+        _closed=False,
+    )
+    registered.clear()
+    cleanup_cls._cleanup_failed_init(proxy_owned_coll)
+    owned_session.abandon.assert_called_once_with()
+    owned_session.shutdown.assert_not_called()
+    assert proxy_owned_coll.rpc_client.close.call_count == 1
+    assert proxy_owned_coll.mpi_session is None
+    assert proxy_owned_coll.shutdown_complete is True
+    assert registered == []
+
+    # 9. Interrupted owned MPI abandon() during failed-init registers early threading._register_atexit
+    #    hook (so exit never hangs before atexit runs), and clean retry releases the hook holder.
+    proxy_owned_ki = _rpc_proxy(per_layer_dynamic=True)
+    proxy_owned_ki._owns_mpi_session = True
+    abandon_calls = 0
+
+    def _flaky_abandon() -> None:
+        nonlocal abandon_calls
+        abandon_calls += 1
+        if abandon_calls == 1:
+            raise KeyboardInterrupt("abandon interrupted")
+
+    owned_ki_session = SimpleNamespace(shutdown=Mock(), abandon=_flaky_abandon)
+    proxy_owned_ki.mpi_session = owned_ki_session
+    proxy_owned_ki.worker_futures = []
+    proxy_owned_ki.shutdown_remote = Mock(side_effect=TimeoutError("rank 0 unreachable"))
+    proxy_owned_ki.rpc_client = SimpleNamespace(
+        close=Mock(side_effect=lambda: setattr(proxy_owned_ki.rpc_client, "_closed", True)),
+        _closed=False,
+    )
+    early_hooks: list[object] = []
+    monkeypatch.setattr(threading, "_register_atexit", early_hooks.append)
+    registered.clear()
+    with pytest.raises(KeyboardInterrupt, match="abandon interrupted"):
+        cleanup_cls._cleanup_failed_init(proxy_owned_ki)
+    assert proxy_owned_ki._mpi_session_abandon_pending is True
+    assert proxy_owned_ki.mpi_session is owned_ki_session
+    assert len(early_hooks) == 1
+    assert registered == [proxy_owned_ki.shutdown]
+    # Simulate early threading._shutdown() hook firing before mpi4py's manager thread join.
+    early_hook = early_hooks[0]
+    assert callable(early_hook)
+    early_hook()
+    assert abandon_calls == 2
+    assert proxy_owned_ki.mpi_session is None
+    assert proxy_owned_ki.shutdown_complete is True
+    proxy_owned_ki._release_exit_hooks_if_clean()
+    assert getattr(proxy_owned_ki, "_owned_mpi_exit_holder", None) is None

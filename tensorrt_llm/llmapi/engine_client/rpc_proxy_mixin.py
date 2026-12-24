@@ -17,6 +17,7 @@ import asyncio
 import atexit
 import os
 import threading
+import time
 from typing import TYPE_CHECKING, Callable, List, Optional
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
@@ -50,6 +51,8 @@ class RpcExecutorMixin(_ExecutorBase):
     """
 
     _rpc_client_close_pending: bool = False
+    _main_loop_join_pending: bool = False
+    _main_loop_done_event: Optional[threading.Event] = None
 
     def init_rpc_executor(self):
         self.rpc_addr = get_unique_ipc_addr()
@@ -60,22 +63,68 @@ class RpcExecutorMixin(_ExecutorBase):
         self._shutdown_event = threading.Event()
         self._shutdown_lock = threading.Lock()
         self._rpc_client_close_pending = False
+        self._main_loop_join_pending = False
+        self._main_loop_done_event = None
         self.main_loop_task_obj = None
         self.main_loop = None
         self.main_loop_thread = None
+
+    @staticmethod
+    def _prefer_shutdown_error(
+        current: Optional[BaseException], candidate: BaseException
+    ) -> BaseException:
+        if current is None or (
+            isinstance(current, Exception)
+            and isinstance(candidate, BaseException)
+            and not isinstance(candidate, Exception)
+        ):
+            return candidate
+        return current
 
     def _get_shutdown_lock(self) -> threading.Lock:
         return self.__dict__.setdefault("_shutdown_lock", threading.Lock())
 
     def _close_rpc_client(self) -> None:
         """Close the RPC client and remember to retry if bounded teardown overran."""
-        closed = False
-        try:
-            self.rpc_client.close()
-            closed = bool(getattr(self.rpc_client, "_closed", True))
-        finally:
-            with self._get_shutdown_lock():
-                self._rpc_client_close_pending = not closed
+        self.rpc_client.close()
+        closed = bool(getattr(self.rpc_client, "_closed", True))
+        with self._get_shutdown_lock():
+            self._rpc_client_close_pending = not closed
+
+    def _stop_main_loop(self, timeout: float = 2.0) -> None:
+        """Cancel the response loop task and join its thread with a bounded wait."""
+        thread = getattr(self, "main_loop_thread", None)
+        done_event = getattr(self, "_main_loop_done_event", None)
+        main_loop = getattr(self, "main_loop", None)
+        main_loop_task = getattr(self, "main_loop_task_obj", None)
+        if main_loop is not None and main_loop_task is not None:
+            logger.debug("Cancelling main loop task.")
+            try:
+                main_loop.call_soon_threadsafe(main_loop_task.cancel)
+            except Exception as e:
+                logger.debug(f"Error cancelling main loop task: {e}")
+
+        if thread is None:
+            still_alive = False
+        elif threading.current_thread() != thread:
+            if done_event is not None:
+                deadline = time.monotonic() + timeout
+                done_event.wait(timeout=timeout)
+                remaining = max(0.0, deadline - time.monotonic())
+                if done_event.is_set():
+                    thread.join(timeout=remaining)
+                still_alive = (not done_event.is_set()) or bool(thread.is_alive())
+            else:
+                thread.join(timeout=timeout)
+                still_alive = bool(thread.is_alive())
+            if still_alive:
+                logger.warning("Main loop thread did not exit gracefully")
+        else:
+            still_alive = (done_event is not None and not done_event.is_set()) or bool(
+                thread.is_alive()
+            )
+        with self._get_shutdown_lock():
+            self._main_loop_join_pending = still_alive
 
     def setup_mainloop(
         self, tasks: Optional[List[Callable]] = None, thread_name: str = "rpc_proxy_main_loop"
@@ -99,24 +148,48 @@ class RpcExecutorMixin(_ExecutorBase):
         async def main_loop_task():
             await asyncio.gather(*[task() for task in tasks])
 
+        done_event = threading.Event()
+        with self._get_shutdown_lock():
+            self.main_loop_thread = None
+            self._main_loop_done_event = None
+
         def _run_main_loop_task():
             """Local method to run the main loop task."""
-            self.main_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self.main_loop)
-
-            self.main_loop_task_obj = self.main_loop.create_task(main_loop_task())
             try:
-                self.main_loop.run_until_complete(self.main_loop_task_obj)
-            except asyncio.CancelledError:
-                pass  # Task cancellation is expected during shutdown
-            finally:
-                self.main_loop.close()
+                with self._get_shutdown_lock():
+                    shutdown_event = getattr(self, "_shutdown_event", None)
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        return
+                    self.main_loop_thread = threading.current_thread()
+                    self._main_loop_done_event = done_event
+                self.main_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(self.main_loop)
 
-        self.main_loop_thread = threading.Thread(
-            target=_run_main_loop_task, daemon=True, name=thread_name
-        )
-        self.main_loop_thread.start()
-        atexit.register(self.shutdown)
+                self.main_loop_task_obj = self.main_loop.create_task(main_loop_task())
+                try:
+                    self.main_loop.run_until_complete(self.main_loop_task_obj)
+                except asyncio.CancelledError:
+                    pass  # Task cancellation is expected during shutdown
+                finally:
+                    self.main_loop.close()
+            finally:
+                done_event.set()
+
+        thread = threading.Thread(target=_run_main_loop_task, daemon=True, name=thread_name)
+        try:
+            thread.start()
+        except BaseException:
+            if thread.ident is not None or thread.is_alive() or done_event.is_set():
+                with self._get_shutdown_lock():
+                    self.main_loop_thread = thread
+                    self._main_loop_done_event = done_event
+            raise
+        with self._get_shutdown_lock():
+            self.main_loop_thread = thread
+            self._main_loop_done_event = done_event
+            shutdown_event = getattr(self, "_shutdown_event", None)
+            if not (shutdown_event is not None and shutdown_event.is_set() is True):
+                atexit.register(self.shutdown)
 
     _accepting_requests: bool = True
 
