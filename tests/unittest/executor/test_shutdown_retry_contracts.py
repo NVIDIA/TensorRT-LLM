@@ -193,6 +193,7 @@ def _ray_executor(ray, per_layer_dynamic=True):
         _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
         "RayExecutor",
         {
+            "shutdown_complete",
             "_unregister_atexit_if_clean",
             "shutdown",
             "_shutdown_workers_collectively",
@@ -482,6 +483,7 @@ def _rpc_proxy(per_layer_dynamic=True):
             "_is_mpi_worker_world_dead",
             "_abandon_mpi_session",
             "_register_shared_pool_exit_hook",
+            "shutdown_complete",
             "_release_exit_hooks_if_clean",
             "_release_shared_pool_at_exit",
             "_wait_for_worker_futures",
@@ -2017,6 +2019,7 @@ def test_clean_shutdown_releases_atexit_strong_refs_for_gc(
             "_is_mpi_worker_world_dead",
             "_abandon_mpi_session",
             "_register_shared_pool_exit_hook",
+            "shutdown_complete",
             "_release_exit_hooks_if_clean",
             "_release_shared_pool_at_exit",
             "_wait_for_worker_futures",
@@ -6774,3 +6777,208 @@ def test_postproc_final_abort_pending_does_not_expose_abort_sent_false_to_delive
     assert retired2 == [88]
     assert res2._postproc_terminal_published.is_set()
     assert res2.queue.qsize() == 1
+
+
+def test_llm_shutdown_resources_retains_incomplete_executors_and_clears_when_complete() -> None:
+    """BaseLLM._shutdown_resources retains executors with shutdown_complete=False until retry finishes."""
+    from unittest.mock import MagicMock
+
+    llm_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/llm.py",
+        "BaseLLM",
+        {"_shutdown_resources"},
+        {},
+    )
+
+    class _DeferredRpcClient:
+        def __init__(self) -> None:
+            self._closed = False
+            self.allow_close = False
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            if self.allow_close:
+                self._closed = True
+
+    # 1. RayExecutor with deferred rpc_client.close()
+    ray_rpc = _DeferredRpcClient()
+    ray_exec = _ray_executor(_FakeRay(), per_layer_dynamic=False)
+    ray_exec.workers = None
+    ray_exec.rpc_client = ray_rpc
+    llm_ray = llm_cls()
+    llm_ray._executor = ray_exec
+    llm_ray._shutdown_resources()
+    assert ray_exec.shutdown_complete is False
+    assert ray_exec.doing_shutdown is True
+    assert llm_ray._executor is ray_exec
+    assert ray_rpc.close_calls == 1
+    ray_rpc.allow_close = True
+    llm_ray._shutdown_resources()
+    assert ray_exec.shutdown_complete is True
+    assert llm_ray._executor is None
+    assert ray_rpc.close_calls == 2
+    llm_ray._shutdown_resources()
+    assert ray_rpc.close_calls == 2
+
+    # 2. GenerationExecutorRpcProxy with deferred rpc_client.close()
+    rpc_client = _DeferredRpcClient()
+    rpc_exec = _rpc_proxy(per_layer_dynamic=False)
+    rpc_exec.mpi_session = None
+    rpc_exec.shutdown_remote = lambda: None
+    rpc_exec.rpc_client = rpc_client
+    llm_rpc = llm_cls()
+    llm_rpc._executor = rpc_exec
+    llm_rpc._shutdown_resources()
+    assert rpc_exec.shutdown_complete is False
+    assert rpc_exec.doing_shutdown is True
+    assert llm_rpc._executor is rpc_exec
+    assert rpc_client.close_calls == 1
+    rpc_client.allow_close = True
+    llm_rpc._shutdown_resources()
+    assert rpc_exec.shutdown_complete is True
+    assert llm_rpc._executor is None
+    assert rpc_client.close_calls == 2
+    llm_rpc._shutdown_resources()
+    assert rpc_client.close_calls == 2
+
+    # 3. MagicMock executor (no explicit shutdown_complete=False) is cleared on first shutdown
+    mock_exec = MagicMock()
+    llm_mock = llm_cls()
+    llm_mock._executor = mock_exec
+    llm_mock._shutdown_resources()
+    mock_exec.shutdown.assert_called_once_with()
+    assert llm_mock._executor is None
+
+    # 4. Encoder executor is also retained while shutdown_complete is False
+    class _TwoStepEncoder:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.shutdown_complete = False
+
+        def shutdown(self) -> None:
+            self.calls += 1
+            if self.calls >= 2:
+                self.shutdown_complete = True
+
+    enc = _TwoStepEncoder()
+    llm_enc = llm_cls()
+    llm_enc._encoder_executor = enc
+    llm_enc._shutdown_resources()
+    assert llm_enc._encoder_executor is enc
+    llm_enc._shutdown_resources()
+    assert llm_enc._encoder_executor is None
+    llm_enc._shutdown_resources()
+    assert enc.calls == 2
+
+
+def test_llm_shutdown_resources_defers_owned_mpi_session_until_executors_complete() -> None:
+    """BaseLLM._shutdown_resources defers LLM-owned mpi_session teardown while an executor is incomplete."""
+    from unittest.mock import MagicMock
+
+    llm_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/llm.py",
+        "BaseLLM",
+        {"_shutdown_resources", "check_health"},
+        {"set_api_status": lambda _status: (lambda fn: fn)},
+    )
+
+    # 1. Concurrent / re-entrant shutdown while RPC remote shutdown is in flight
+    entered_remote = threading.Event()
+    release_remote = threading.Event()
+    rpc_exec = _rpc_proxy(per_layer_dynamic=False)
+    mpi_session = MagicMock()
+    rpc_exec.mpi_session = mpi_session
+    rpc_exec._owns_mpi_session = False
+    rpc_exec.rpc_client = SimpleNamespace(close=lambda: None, _closed=True)
+
+    def _blocking_remote_shutdown() -> None:
+        entered_remote.set()
+        assert release_remote.wait(timeout=5.0)
+
+    rpc_exec.shutdown_remote = _blocking_remote_shutdown
+    llm = llm_cls()
+    llm._executor = rpc_exec
+    llm._encode_only = False
+    llm.mpi_session = mpi_session
+    llm._owns_mpi_session = True
+
+    errors: list[BaseException] = []
+
+    def _thread_a() -> None:
+        try:
+            llm._shutdown_resources()
+        except BaseException as exc:  # pragma: no cover - diagnostic
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=_thread_a)
+    thread_a.start()
+    assert entered_remote.wait(timeout=5.0)
+
+    # Thread B re-enters while Thread A is in flight: must NOT tear down mpi_session
+    llm._shutdown_resources()
+    assert rpc_exec._shutdown_inflight == 1
+    assert rpc_exec.shutdown_complete is False
+    assert llm._executor is rpc_exec
+    assert llm.mpi_session is mpi_session
+    assert mpi_session.shutdown.call_count == 0
+
+    release_remote.set()
+    thread_a.join(timeout=5.0)
+    assert not thread_a.is_alive()
+    assert errors == []
+    assert rpc_exec.shutdown_complete is True
+    assert llm._executor is None
+    assert llm.mpi_session is None
+    assert mpi_session.shutdown.call_count == 1
+
+    # Subsequent call is a clean no-op
+    llm._shutdown_resources()
+    assert mpi_session.shutdown.call_count == 1
+
+    # 2. Sequential deferred teardown also retains LLM-owned mpi_session until retry completes
+    class _DeferredRpcClient:
+        def __init__(self) -> None:
+            self._closed = False
+            self.allow_close = False
+
+        def close(self) -> None:
+            if self.allow_close:
+                self._closed = True
+
+    seq_rpc_client = _DeferredRpcClient()
+    seq_exec = _rpc_proxy(per_layer_dynamic=False)
+    seq_mpi = MagicMock()
+    seq_exec.mpi_session = seq_mpi
+    seq_exec._owns_mpi_session = False
+    seq_exec.shutdown_remote = lambda: None
+    seq_exec.rpc_client = seq_rpc_client
+
+    llm_seq = llm_cls()
+    llm_seq._executor = seq_exec
+    llm_seq._encode_only = False
+    llm_seq.mpi_session = seq_mpi
+    llm_seq._owns_mpi_session = True
+
+    llm_seq._shutdown_resources()
+    assert seq_exec.shutdown_complete is False
+    assert llm_seq._executor is seq_exec
+    assert llm_seq.mpi_session is seq_mpi
+    assert seq_mpi.shutdown.call_count == 0
+
+    seq_rpc_client.allow_close = True
+    llm_seq._shutdown_resources()
+    assert seq_exec.shutdown_complete is True
+    assert llm_seq._executor is None
+    assert llm_seq.mpi_session is None
+    assert seq_mpi.shutdown.call_count == 1
+
+    # 3. encode_only check_health() reports unhealthy while retained encoder is shutting down
+    llm_enc = llm_cls()
+    llm_enc._encode_only = True
+    llm_enc._encoder_executor = MagicMock()
+    assert llm_enc.check_health() is True
+    llm_enc._encoder_executor = SimpleNamespace(doing_shutdown=True)
+    assert llm_enc.check_health() is False
+    llm_enc._encoder_executor = None
+    assert llm_enc.check_health() is False

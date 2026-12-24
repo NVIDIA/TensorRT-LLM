@@ -4410,6 +4410,11 @@ class GenerationExecutorProxy(GenerationExecutor):
             abandon()
         return True
 
+    @property
+    def shutdown_complete(self) -> bool:
+        """Whether ``shutdown()`` has completed all pending teardown work."""
+        return bool(self._shutdown_complete)
+
     def shutdown(self):
         """Shut down workers, helper threads, and IPC transports with bounded waits.
 
@@ -4715,6 +4720,8 @@ class GenerationExecutorProxy(GenerationExecutor):
     def _shutdown_locked_with_deadline(self, *, workers_started: bool,
                                        request_lane_deadline: float):
         if not workers_started:
+            with self._get_admission_lock():
+                self.doing_shutdown = True
             nonconsuming_remote_death_check = (
                 not self._shutdown_sentinel_pending)
             initial_sentinel_err: Optional[BaseException] = (

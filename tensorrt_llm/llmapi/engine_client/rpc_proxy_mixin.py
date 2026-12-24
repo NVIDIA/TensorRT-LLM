@@ -131,6 +131,7 @@ class RpcExecutorMixin(_ExecutorBase):
         async_queues_by_loop: dict[object, list[object]] = {}
         with self._get_admission_lock():
             self._accepting_requests = False
+            self.doing_shutdown = True
             results_map = getattr(self, "_results", None)
             if not results_map:
                 return

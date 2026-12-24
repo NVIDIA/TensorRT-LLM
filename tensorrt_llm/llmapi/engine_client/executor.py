@@ -376,6 +376,16 @@ class GenerationExecutor(ABC):
         return self.doing_shutdown or self._fatal_error is not None
 
     @property
+    def shutdown_complete(self) -> bool:
+        """Whether ``shutdown()`` has finished all local and remote cleanup.
+
+        Executors that defer cleanup on bounded-wait overrun or transient
+        failure override this property to return ``False`` until a retry
+        ``shutdown()`` completes all pending teardown.
+        """
+        return True
+
+    @property
     def fatal_error(self) -> Optional[BaseException]:
         """The unrecoverable engine error recorded by ``_set_fatal_error``, or None."""
         return self._fatal_error

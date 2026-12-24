@@ -806,6 +806,16 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             ray.shutdown()
         self.has_start_local_cluser = False
 
+    @property
+    def shutdown_complete(self) -> bool:
+        """Whether ``shutdown()`` has completed all pending teardown work."""
+        with self._get_shutdown_lock():
+            shutdown_event = getattr(self, "_shutdown_event", None)
+            return ((shutdown_event is None or shutdown_event.is_set())
+                    and getattr(self, "_shutdown_inflight", 0) == 0 and
+                    not getattr(self, "_ray_resources_cleanup_pending", False)
+                    and not getattr(self, "_rpc_client_close_pending", False))
+
     def _unregister_atexit_if_clean(self) -> None:
         with self._get_shutdown_lock():
             shutdown_event = getattr(self, "_shutdown_event", None)

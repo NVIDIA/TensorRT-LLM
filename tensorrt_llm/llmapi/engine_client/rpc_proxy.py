@@ -560,6 +560,22 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             self._shared_pool_atexit_cb = _release_at_exit
             atexit.register(_release_at_exit)
 
+    @property
+    def shutdown_complete(self) -> bool:
+        """Whether ``shutdown()`` has completed all pending teardown work."""
+        with self._get_shutdown_lock():
+            shutdown_event = getattr(self, "_shutdown_event", None)
+            return ((shutdown_event is not None and shutdown_event.is_set())
+                    and getattr(self, "_shutdown_inflight", 0) == 0
+                    and getattr(self, "_mpi_retry_inflight", 0) == 0
+                    and getattr(self, "mpi_session", None) is None
+                    and not getattr(self, "_remote_shutdown_pending", False)
+                    and not getattr(self, "_worker_futures_wait_pending", False)
+                    and not getattr(
+                        self, "_mpi_session_graceful_shutdown_pending", False)
+                    and not getattr(self, "_mpi_session_abandon_pending", False)
+                    and not getattr(self, "_rpc_client_close_pending", False))
+
     def _release_exit_hooks_if_clean(self) -> None:
         """Release strong exit-hook references once all shutdown work is complete."""
         with self._get_shutdown_lock():

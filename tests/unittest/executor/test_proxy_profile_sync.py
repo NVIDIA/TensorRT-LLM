@@ -1418,3 +1418,177 @@ def test_proto_admin_start_profile_translates_real_zmq_control_invalid_argument_
     proxy._proto_admin_client = _InvalidArgAdmin()
     with pytest.raises(ValueError, match="bad profile step"):
         proxy.start_profile()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("workers_started", [False, True])
+def test_llm_shutdown_retains_proxy_until_deferred_profile_ack_cleanup_completes(
+    bare_proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    workers_started: bool,
+) -> None:
+    """LLM._shutdown_resources retains the proxy until deferred profile ACK cleanup finishes."""
+    from tensorrt_llm.llmapi.llm import LLM
+
+    proxy = bare_proxy
+    proxy._shutdown_complete = False
+    proxy.workers_started = workers_started
+    if workers_started:
+        done_future: concurrent.futures.Future = concurrent.futures.Future()
+        done_future.set_result(None)
+        proxy.mpi_futures = [done_future]
+        proxy._results = {}
+        proxy._error_queue = queue.Queue()
+        proxy._fatal_error = None
+        proxy.dispatch_result_thread = None
+        proxy._stop_dispatch_thread = lambda drain=True: True
+        proxy.result_queue = MagicMock()
+        proxy._result_queue_close_state = "none"
+    entered = threading.Event()
+    release = threading.Event()
+    abandoned = 0
+    closed = 0
+
+    class _StuckAckQueue:
+        address = ("inproc://stuck-llm", b"key")
+
+        def get(self, timeout=None):
+            del timeout
+            entered.set()
+            release.wait(timeout=5.0)
+            raise queue.Empty()
+
+        def abandon_on_del(self):
+            nonlocal abandoned
+            abandoned += 1
+
+        def close(self):
+            nonlocal closed
+            closed += 1
+
+    proxy.profile_ack_queue = _StuckAckQueue()
+    llm = object.__new__(LLM)
+    llm._executor = proxy
+    llm._encode_only = False
+    llm._encoder_executor = None
+
+    monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 0.05)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            fut = caller.submit(proxy.start_profile)
+            assert entered.wait(timeout=2.0)
+
+            # First shutdown defers ACK queue cleanup while profile op is running.
+            llm.shutdown()
+            assert proxy.shutdown_complete is False
+            assert llm._executor is proxy
+            assert llm.shutdown_started is True
+            assert llm.check_health() is False
+            assert abandoned >= 1
+            assert closed == 0
+
+            # Once the profile op owner exits, two subsequent LLM.shutdown()
+            # calls close the ACK queue exactly once and release the executor.
+            release.set()
+            with pytest.raises(RuntimeError, match="shutting down"):
+                fut.result(timeout=2.0)
+
+            monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 2.0)
+            llm.shutdown()
+            assert proxy.shutdown_complete is True
+            assert llm._executor is None
+            assert llm.executor_available is False
+            assert closed == 1
+
+            llm.shutdown()
+            assert llm._executor is None
+            assert closed == 1
+    finally:
+        release.set()
+        monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 2.0)
+        proxy._close_profile_control()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("executor_kind", ["rpc_proxy", "ray_executor"])
+def test_llm_shutdown_retains_rpc_and_ray_executor_until_rpc_client_closes(
+    executor_kind: str,
+) -> None:
+    """LLM._shutdown_resources retains RPC/Ray executors when rpc_client.close() defers."""
+    from tensorrt_llm.llmapi.llm import LLM
+
+    class _DeferredCloseRpcClient:
+        def __init__(self) -> None:
+            self._closed = False
+            self.allow_close = False
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            if self.allow_close:
+                self._closed = True
+
+    rpc_client = _DeferredCloseRpcClient()
+    if executor_kind == "rpc_proxy":
+        from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
+
+        executor = object.__new__(GenerationExecutorRpcProxy)
+        executor._shutdown_event = threading.Event()
+        executor._shutdown_lock = threading.Lock()
+        executor._admission_lock = threading.Lock()
+        executor._results = {}
+        executor._error_queue = queue.Queue()
+        executor._fatal_error = None
+        executor.doing_shutdown = False
+        executor.main_loop = None
+        executor.main_loop_task_obj = None
+        executor.main_loop_thread = None
+        executor.mpi_session = None
+        executor._owns_mpi_session = False
+        executor.worker_futures = []
+        executor.rpc_client = rpc_client
+        executor._uses_collective_shutdown = lambda: False
+        executor.shutdown_remote = lambda: None
+    else:
+        pytest.importorskip("ray")
+        from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
+
+        executor = object.__new__(RayExecutor)
+        executor._shutdown_event = threading.Event()
+        executor._shutdown_lock = threading.Lock()
+        executor._admission_lock = threading.Lock()
+        executor._results = {}
+        executor._error_queue = queue.Queue()
+        executor._fatal_error = None
+        executor.doing_shutdown = False
+        executor.main_loop = None
+        executor.main_loop_task_obj = None
+        executor.main_loop_thread = None
+        executor.workers = None
+        executor.placement_group = None
+        executor.bundle_indices = None
+        executor.has_start_local_cluser = False
+        executor.rpc_client = rpc_client
+        executor._cleanup_ray_resources = lambda: None
+
+    llm = object.__new__(LLM)
+    llm._executor = executor
+    llm._encode_only = False
+    llm._encoder_executor = None
+
+    llm.shutdown()
+    assert executor.shutdown_complete is False
+    assert llm._executor is executor
+    assert llm.shutdown_started is True
+    assert llm.check_health() is False
+    assert rpc_client.close_calls == 1
+
+    rpc_client.allow_close = True
+    llm.shutdown()
+    assert executor.shutdown_complete is True
+    assert llm._executor is None
+    assert rpc_client.close_calls == 2
+
+    llm.shutdown()
+    assert llm._executor is None
+    assert rpc_client.close_calls == 2
