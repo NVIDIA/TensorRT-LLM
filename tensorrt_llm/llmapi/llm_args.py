@@ -10053,8 +10053,8 @@ class TorchLlmArgs(BaseLlmArgs):
     @classmethod
     def infer_cuda_graph_config_mode(cls, v, info: ValidationInfo):
         if isinstance(v, dict):
-            return _infer_cuda_graph_config_mode(
-                v, encode_only=info.data.get("encode_only", False))
+            encode_only = info.data.get("encode_only", False)
+            return _infer_cuda_graph_config_mode(v, encode_only=encode_only)
         return v
 
     multimodal_config: MultimodalConfig = Field(
