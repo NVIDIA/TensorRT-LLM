@@ -195,7 +195,8 @@ void PerLevelEvictionController::scheduleForEviction(Page& page, bool evictFirst
 }
 
 TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionController::evict(
-    TypedVec<PoolGroupIndex, SlotCount> const& minNumPages, std::optional<LocalityDomainId> localityDomainId)
+    TypedVec<PoolGroupIndex, SlotCount> const& minNumPages, std::optional<LocalityDomainId> localityDomainId,
+    std::set<Page const*> const* excluded)
 {
     TLLM_CHECK_DEBUG(minNumPages.size() == numPoolGroups());
 
@@ -215,7 +216,7 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionControlle
             {
                 throw OutOfPagesError("Not enough pages to evict in group " + std::to_string(pgIdx.value()));
             }
-            if (localityDomainId.has_value())
+            if (localityDomainId.has_value() || excluded)
             {
                 // One pass over the queue: pages of other domains are skipped once, and the
                 // generator is finished before any removal can invalidate it.
@@ -224,8 +225,12 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionControlle
                 while (slotCountValueFromSize(candidates.size()) < count)
                 {
                     auto const* candidate = gen();
-                    TLLM_CHECK_DEBUG(candidate != nullptr);
-                    if ((*candidate)->localityDomainId() == localityDomainId)
+                    if (!candidate)
+                    {
+                        throw OutOfPagesError("Not enough eligible pages to evict");
+                    }
+                    if ((!localityDomainId || (*candidate)->localityDomainId() == localityDomainId)
+                        && (!excluded || !excluded->count(candidate->get())))
                     {
                         candidates.push_back(*candidate);
                     }

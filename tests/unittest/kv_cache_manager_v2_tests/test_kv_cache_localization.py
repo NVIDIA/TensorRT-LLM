@@ -278,12 +278,12 @@ class TestLocalizedReuse(_ManagerTestCase):
         self.manager = _make_localized_manager(gpu_quota=32 << 20, host_quota=32 << 20)
         scope = ReuseScope()
         tokens = list(range(_TOKENS_PER_BLOCK))
-        self.assertFalse(self.manager._prefetch_reuse_to_gpu(scope, tokens, 1))
+        self.assertEqual(self.manager._prefetch_reuse_to_gpu(scope, tokens, 1), (0, False))
         cache = self.manager.create_kv_cache(locality_domain_id=0)
         self._commit_and_close(cache, tokens, len(tokens))
         del cache
         self.assertGreater(self.manager.probe_reuse_domains(scope, tokens)[0], 0)
-        self.assertFalse(self.manager._prefetch_reuse_to_gpu(scope, tokens, 1))
+        self.assertEqual(self.manager._prefetch_reuse_to_gpu(scope, tokens, 1), (0, False))
 
         # Fill domain zero with private pages. The prefix must now reside on the host.
         filler = self.manager.create_kv_cache(locality_domain_id=0)
@@ -295,9 +295,11 @@ class TestLocalizedReuse(_ManagerTestCase):
             self.assertEqual(self.manager.probe_reuse_domains(scope, tokens), [0, 0])
             self.assertEqual(self.manager.probe_reuse(scope, tokens), len(tokens))
             self.assertGreater(_introspection.locality_domain_free_slots(self.manager)[1], 0)
-            self.assertEqual(self.manager._prefetch_reuse_to_gpu(scope, tokens, 0), 0)
+            self.assertEqual(self.manager._prefetch_reuse_to_gpu(scope, tokens, 0), (0, True))
             self.assertEqual(self.manager.probe_reuse_domains(scope, tokens), [0, 0])
-            self.assertGreater(self.manager._prefetch_reuse_to_gpu(scope, tokens, 1), 0)
+            moved, insufficient_slots = self.manager._prefetch_reuse_to_gpu(scope, tokens, 1)
+            self.assertGreater(moved, 0)
+            self.assertFalse(insufficient_slots)
         finally:
             filler.close()
         self.assertTrue(self.manager.prefetch_reuse(scope, tokens, GPU_LEVEL, locality_domain_id=1))

@@ -2609,6 +2609,8 @@ class TestKvCacheManagerV2AutoResolution:
                 kv_cache_config=KvCacheConfig(
                     use_kv_cache_manager_v2="auto",
                     disagg_gen_prealloc_tokens=96,
+                    enable_disagg_completion_reservation=True,
+                    host_cache_size=0,
                 ),
                 cache_transceiver_config=CacheTransceiverConfig(
                     backend=backend, transceiver_runtime=runtime),
@@ -2616,6 +2618,10 @@ class TestKvCacheManagerV2AutoResolution:
             with pytest.raises(ValueError,
                                match="disagg_gen_prealloc_tokens requires"):
                 _resolve_kv_cache_manager_v2_auto(demoted, self._PreferV2)
+            assert demoted.kv_cache_config.use_kv_cache_manager_v2 == "auto"
+            demoted.cache_transceiver_config.transceiver_runtime = "PYTHON"
+            assert _resolve_kv_cache_manager_v2_auto(demoted, self._PreferV2)
+            assert demoted.kv_cache_config.enable_disagg_completion_reservation is True
 
     def test_auto_v2_keeps_python_nixl_preference(self):
         llm_args = TorchLlmArgs(

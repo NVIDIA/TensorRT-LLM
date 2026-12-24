@@ -58,6 +58,7 @@ struct BackgroundPrefetch
 {
     std::optional<CachedCudaStream> completion; //!< Joins migration events before the API lock drops.
     size_t submittedPages = 0;                  //!< Pages submitted across all source levels.
+    bool insufficientSlots = false;             //!< A destination pool lacked room in the requested domain.
     //! Only storage may retain the staging lease and pages between operations.
     std::weak_ptr<RemotePrefetchRead> read;
     std::function<bool()> cancelled; //!< Checked outside the API lock before publication.
@@ -762,8 +763,9 @@ private:
     static void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
         CUstream stream, std::unique_ptr<StagingBuffer>& staging, std::list<UnquiescedRemoteTransfer>& quarantine);
 
-    //! Withhold slots still used as RDMA sources from intermediate-tier eviction planning.
-    void excludePrefetchSources(CacheLevel level, std::vector<SharedPtr<Page>>& excluded);
+    //! Identify in-flight sources without touching the order of the eviction queue.
+    void collectPrefetchSources(CacheLevel level, PoolGroupIndex group, std::optional<LocalityDomainId> domain,
+        std::set<Page const*>& excluded) const;
 
     //! Reserve staging and retain the source pages under the API lock.
     void stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level, std::vector<SharedPtr<Page>> const& pages,

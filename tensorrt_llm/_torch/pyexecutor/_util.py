@@ -6478,8 +6478,10 @@ def create_py_executor_resources(
             and not mapping.has_pp() and not mapping.enable_attention_dp):
         logger.warning(
             "scheduler_config.gen_handoff_seat is ignored: it needs a "
-            "disaggregated server with an explicit generation role, the KV cache manager V2 scheduler, no "
-            "pipeline parallelism and no attention DP")
+            "disaggregated server with an explicit generation role "
+            "(--server_role GENERATION), the KV cache manager V2 scheduler, "
+            "no pipeline parallelism and no attention DP. All forward slots "
+            "remain available.")
         gen_handoff_seat = False
     gen_init_pause_after_release = (
         scheduler_config is not None

@@ -65,6 +65,7 @@ class KvHostHelper:
         # Claim and retire work under the queue condition. A caller draining
         # releases must not wait for an unrelated, potentially slow remote read.
         self._running: int | None = None
+        self._hold_prefetch = False
         self._queues: tuple[deque, deque] = (deque(), deque())
         self._in_forward = False
         self._in_wait = False
@@ -96,9 +97,7 @@ class KvHostHelper:
     def submit(self, kind: int, item: Callable[[], None]) -> None:
         """Queue ``item``; it runs on the helper thread in a window that allows ``kind``."""
         with self._cond:
-            if self._error is not None:
-                error, self._error = self._error, None
-                raise error
+            self._raise_pending_error_locked()
             if self._stopped:
                 raise RuntimeError(f"{self._name} is stopped")
             self._queues[kind].append(item)
@@ -155,6 +154,14 @@ class KvHostHelper:
         with self._cond:
             return self._allowed(kind)
 
+    def hold_running_prefetch(self) -> bool:
+        """Keep new reads out until a capacity probe observes the end of this read."""
+        with self._cond:
+            # The scheduler can only record a retry if this call returns.
+            self._raise_pending_error_locked()
+            self._hold_prefetch = self._running == PREFETCH
+            return self._hold_prefetch
+
     def wait_for_running(self, kind: int) -> None:
         """Wait for the current item only. Keep queued work for the next window."""
         with self._cond:
@@ -186,8 +193,11 @@ class KvHostHelper:
     def raise_pending_error(self) -> None:
         """Re-raise, on the executor thread, the first error an item raised on the helper."""
         with self._cond:
+            self._raise_pending_error_locked()
+
+    def _raise_pending_error_locked(self) -> None:
+        if self._error is not None:
             error, self._error = self._error, None
-        if error is not None:
             raise error
 
     def stop(self) -> None:
@@ -206,7 +216,7 @@ class KvHostHelper:
     def _allowed(self, kind: int) -> bool:
         if kind == RELEASE:
             return self._in_forward or self._in_wait
-        if not self._in_forward:
+        if not self._in_forward or self._hold_prefetch:
             return False
         ema = self._forward_ema
         if ema is None:

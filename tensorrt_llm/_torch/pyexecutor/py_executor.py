@@ -13528,10 +13528,14 @@ class PyExecutor:
         # A KV retry can displace a running decode whenever admission exceeds
         # forward capacity. Only count the extra seats enabled on this worker.
         spec = self.model_engine.spec_config
-        self._retain_displaced_drafts = (
-            v2 is not None and
-            (v2.reserves_handoff_seat or self.disagg_gen_prefetch_requests > 0)
-            and spec is not None and spec.spec_dec_mode.use_one_engine())
+        self._draft_forward_capacity: int | None = None
+        self._retain_displaced_drafts = False
+        if (v2 is not None and spec is not None and
+            (spec.spec_dec_mode.is_dflash() or spec.spec_dec_mode.is_dspark())):
+            self._draft_forward_capacity = v2.max_num_requests
+            self._retain_displaced_drafts = (
+                v2.reserves_handoff_seat
+                or self.disagg_gen_prefetch_requests > 0)
         self._kv_blocked_drafts: dict[int, object] = {}
 
     def _retained_decode_ids(self, output: SchedulerOutput,
@@ -13544,8 +13548,13 @@ class PyExecutor:
             paused = policy.paused_ids
             forced = policy.forced_resumed_ids
         previous = self._kv_blocked_drafts
-        if not (output.kv_blocked_ids or previous or forced
-                or self._retain_displaced_drafts):
+        # An early resume can exceed the forward limit even without a
+        # transfer seat. A later transfer can displace that decode again.
+        capacity = self._draft_forward_capacity
+        track_missed = self._retain_displaced_drafts or (
+            policy is not None and capacity is not None
+            and len(self.active_requests) > capacity)
+        if not (output.kv_blocked_ids or previous or forced or track_missed):
             return paused
         scheduled = {req.py_request_id for req in output.generation_requests}
         released = {
@@ -13561,7 +13570,7 @@ class PyExecutor:
         for req in self.active_requests:
             rid = req.py_request_id
             blocked = rid in output.kv_blocked_ids or rid in previous
-            if not (blocked or displaced or self._retain_displaced_drafts):
+            if not (blocked or displaced or track_missed):
                 continue
             if (rid in released or rid in excluded_ids
                     or rid in self.canceled_req_ids
@@ -13590,7 +13599,7 @@ class PyExecutor:
                 policy.record_displaced(req)
                 retained.add(rid)
                 displaced -= 1
-            elif self._retain_displaced_drafts:
+            elif track_missed:
                 retained.add(rid)
         self._kv_blocked_drafts = owners
         return frozenset(retained)
@@ -17703,8 +17712,30 @@ class PyExecutor:
                 open_ids = list(getattr(manager, "kv_cache_map", ()))
                 clear_routes = partial(route_capture.clear_shared,
                                        open_request_ids=open_ids)
-            manager.reset_reuse_state(
-                on_cleared=self._build_v2_reuse_clear_callback(clear_routes))
+            invalidate = self._build_v2_reuse_clear_callback(clear_routes)
+            target_cleared = False
+
+            def on_cleared() -> None:
+                nonlocal target_cleared
+                target_cleared = True
+                if invalidate is not None:
+                    invalidate()
+
+            try:
+                manager.reset_reuse_state(on_cleared=on_cleared)
+            except Exception as target_error:
+                # A late helper or event error does not undo the native clear.
+                if target_cleared and self.enable_joint_kv_cache_reuse:
+                    from tensorrt_llm.runtime.kv_cache_manager_v2 import \
+                        CorruptedError
+
+                    try:
+                        self.draft_kv_cache_manager.reset_reuse_state()
+                    except CorruptedError:
+                        raise
+                    except Exception as draft_error:
+                        raise target_error from draft_error
+                raise
             route_capture = None
         else:
             manager.reset_reuse_state()

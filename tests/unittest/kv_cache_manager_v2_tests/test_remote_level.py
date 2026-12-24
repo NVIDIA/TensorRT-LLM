@@ -40,6 +40,8 @@ import cuda.bindings.driver as drv
 import pytest
 from parameterized import parameterized_class
 
+from tensorrt_llm.runtime.kv_cache_manager_v2 import ResourceBusyError
+
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ADDED_TEST_DIR = _TEST_DIR not in sys.path
 if _ADDED_TEST_DIR:
@@ -468,7 +470,7 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         self.assertTrue(self.manager.resize(cast(CacheLevel, CacheLevel(0)), 64 << 20))
         scope = base.ReuseScope()
         prefetch = self.manager._prefetch_reuse_to_gpu
-        self.assertEqual(prefetch(scope, prompt, is_cancelled=lambda: True), 0)
+        self.assertEqual(prefetch(scope, prompt, is_cancelled=lambda: True), (0, False))
         self.assertEqual(self._residency(prompt), cold)
 
         # The cancellation check runs after the remote read and before
@@ -480,11 +482,73 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
             self.manager.materialize_gpu_memory()
             return False
 
-        self.assertEqual(prefetch(scope, prompt, is_cancelled=sleep_and_wake), 0)
+        self.assertEqual(prefetch(scope, prompt, is_cancelled=sleep_and_wake), (0, False))
         self.assertGreater(self.manager.get_reuse_state_version(), version)
         self.assertEqual(self._residency(prompt), cold)
-        self.assertGreater(prefetch(scope, prompt), 0)
+        moved, insufficient_slots = prefetch(scope, prompt)
+        self.assertGreater(moved, 0)
+        self.assertFalse(insufficient_slots)
         self._reuse_and_check(prompt, stream)
+
+    def test_partial_nixl_prefetch_releases_unread_pages_and_keeps_demand_copy(self) -> None:
+        if self.transport != "nixl":
+            self.skipTest("Mapped transfers need no host wait")
+        cfg = self._config(with_host=False)
+        gpu, remote = cfg.cache_tiers
+        assert isinstance(remote, RemoteCacheTierConfig)
+        self.cfg = replace(
+            cfg,
+            layers=cfg.layers[:1],
+            cache_tiers=[gpu, replace(remote, keep_copy_after_restore=True)],
+        )
+        self.manager = KVCacheManager(self.cfg)
+        self.engine = FakeEngine(self.cfg)
+        stream_holder = base.CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        prompt = self._prompt(4 * self.tokens_per_block)
+        self._prefill(prompt, stream)
+        self._push_to_last_level(prompt, stream)
+        hot, cold = CacheLevel(0), CacheLevel(1)
+        self.assertTrue(self.manager.resize(hot, 64 << 20))
+        filler = self.manager.create_kv_cache()
+        try:
+            self.assertTrue(filler.resume(stream))
+            free = self.manager.get_storage_statistics(hot)[0].free
+            self.assertGreater(free, 1)
+            filler.capacity = (free - 1) * self.tokens_per_block
+            self.assertEqual(self.manager.get_storage_statistics(hot)[0].free, 1)
+            before = self.manager.get_storage_statistics(cold)[0]
+
+            def restore_before_publication() -> bool:
+                self.assertEqual(
+                    self.manager.get_storage_statistics(cold)[0].evictable, before.evictable - 1
+                )
+                filler.close()
+                self.assertFalse(self.manager.resize(cold, 256 << 20))
+                self.assertEqual(self.manager.get_storage_statistics(cold)[0].total, before.total)
+                self._reuse_and_check(prompt, stream)
+                version = self.manager.get_reuse_state_version()
+                with self.assertRaises(ResourceBusyError):
+                    self.manager.release_gpu_memory(discard=False)
+                self.assertTrue(self.manager.is_memory_ready())
+                self.assertEqual(self.manager.get_reuse_state_version(), version)
+                return True
+
+            moved = self.manager._prefetch_reuse_to_gpu(
+                base.ReuseScope(), prompt, is_cancelled=restore_before_publication
+            )
+            self.assertEqual(moved, (0, False))
+            self.assertEqual(
+                self.manager.get_storage_statistics(cold)[0].retained_copies,
+                before.retained_copies + len(prompt) // self.tokens_per_block,
+            )
+            self.assertTrue(self.manager.resize(cold, 256 << 20))
+            self.assertLess(self.manager.get_storage_statistics(cold)[0].total, before.total)
+            self.manager.release_gpu_memory(discard=False)
+            self.manager.materialize_gpu_memory()
+            self.assertTrue(self.manager.is_memory_ready())
+        finally:
+            filler.close()
 
     def test_round_trip_through_host_and_remote(self) -> None:
         """GPU -> host -> remote on eviction (codec encode, host-to-remote WRITE), remote -> GPU on reuse."""

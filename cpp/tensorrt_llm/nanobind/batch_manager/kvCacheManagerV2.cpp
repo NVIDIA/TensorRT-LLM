@@ -3811,9 +3811,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                             nb::gil_scoped_acquire acquire;
                             return !isCancelled.is_none() && nb::cast<bool>(isCancelled());
                         };
+                        bool complete = false;
                         try
                         {
-                            self->prefetchReuse(
+                            complete = self->prefetchReuse(
                                 std::move(reuseScope), view, kv::kHotLevel, knownNoDigest, domainId, &progress);
                         }
                         catch (kv::RemoteMemError const& error)
@@ -3832,7 +3833,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                             progress.completion->synchronize();
                         }
                         KVCM2_REJECT_IF_POISONED();
-                        return progress.submittedPages;
+                        // A failed migration may have submitted more work than
+                        // the completed batches account for.
+                        auto const moved = complete ? std::optional<size_t>{progress.submittedPages} : std::nullopt;
+                        return std::make_pair(moved, progress.insufficientSlots);
                     });
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("locality_domain_id").none() = std::nullopt,

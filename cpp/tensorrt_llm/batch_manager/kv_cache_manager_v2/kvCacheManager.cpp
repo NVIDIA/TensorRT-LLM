@@ -493,6 +493,10 @@ void KvCacheManager::shutdown()
         return;
     }
     _checkNoLivingKvCaches("shutdown()");
+    if (mStorage->mRemotePrefetch)
+    {
+        throw ResourceBusyError("Drain the background KV read before shutdown");
+    }
     clearReusableBlocks();
     TLLM_CHECK_DEBUG(mStorage);
 
@@ -566,6 +570,10 @@ void KvCacheManager::validateMemoryRelease(bool discard, std::vector<std::shared
 void KvCacheManager::_validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring) const
 {
     TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1, "KV cache sleep with multiple locality domains is not supported");
+    if (discard && mStorage->mRemotePrefetch)
+    {
+        throw ResourceBusyError("Drain the background KV read before discarding cache memory");
+    }
     std::set<Page const*> requiredPages;
 
     struct References
@@ -1054,19 +1062,19 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
             close.run();
             return success;
         }
+        // The read owns just its sources. Release the rest of the match before
+        // dropping the API lock so that demand can use those slots immediately.
+        cache->close();
+        cache.reset();
         version = mReuseStateVersion;
     }
 
-    // Keep the transient cache open across the read. Its holds keep the
-    // pages alive, and the manager cannot tear down their storage.
     StorageManager::readRemotePrefetch(*background);
     bool const publish = !background->cancelled || !background->cancelled();
     auto const apiLock = lockExclusive();
     KVCM2_REJECT_IF_POISONED();
-    // A preserving sleep can replace GPU backing without invalidating this
-    // suspended cache. Discard reads from any earlier memory generation.
-    bool const current = !mShutDown && mMemoryState == MemoryState::kActive && mReuseStateVersion == version
-        && !cache->mReuseStateInvalidated;
+    // A tree clear or a preserving sleep invalidates the read's generation.
+    bool const current = !mShutDown && mMemoryState == MemoryState::kActive && mReuseStateVersion == version;
     mStorage->finishRemotePrefetch(*background, publish && current);
     close.run();
     return success;

@@ -25,6 +25,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
     _Req,
     create_gen_preemption,
 )
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.llmapi.llm_args import GenPreemptionConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -577,11 +578,10 @@ def test_kv_block_recovered_decode_takes_the_only_forward_seat(preemption, hando
     reqs = [request(i) for i in range(1, 7)]
     scheduler = Mock()
     ex = executor_for_preemption(p, reqs, scheduler)
-    ex.model_engine.spec_config = SimpleNamespace(
-        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True)
-    )
+    ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.DFLASH)
     ex.disagg_gen_prefetch_requests = 0 if handoff else 1
-    PyExecutor._configure_decode_drafts(ex, SimpleNamespace(reserves_handoff_seat=handoff))
+    v2 = SimpleNamespace(reserves_handoff_seat=handoff, max_num_requests=1)
+    PyExecutor._configure_decode_drafts(ex, v2)
     ex.inflight_req_ids = {3}
     ex.canceled_req_ids = [4]
     reqs[4].py_request_termination_requested = True
@@ -604,8 +604,35 @@ def test_kv_block_recovered_decode_takes_the_only_forward_seat(preemption, hando
     else:
         # Without either source of extra admissions, don't retain stale slots.
         ex.disagg_gen_prefetch_requests = 0
-        PyExecutor._configure_decode_drafts(ex, SimpleNamespace(reserves_handoff_seat=False))
+        v2.reserves_handoff_seat = False
+        PyExecutor._configure_decode_drafts(ex, v2)
         assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
+
+
+def test_nonforced_resume_protects_only_live_parallel_drafts() -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+
+    p = policy()
+    reqs = [request(1), request(2)]
+    p.observe(reqs, 100.0)
+    p._pause(reqs[0])
+    p.step(reqs, 100.01, 1, 2, None, retry_paused=True)
+    assert p.resumed_ids == {1} and not p.forced_resumed_ids
+    p.step(reqs, 100.02, 1, 2, None)
+    assert not p.resumed_ids
+    ex = executor_for_preemption(p, reqs, Mock())
+    v2 = SimpleNamespace(reserves_handoff_seat=False, max_num_requests=1)
+    out = SchedulerOutput([], [], reqs[1:], [], [], 1)
+    for mode in (SpeculativeDecodingMode.DFLASH, SpeculativeDecodingMode.DSPARK):
+        ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=mode)
+        PyExecutor._configure_decode_drafts(ex, v2)
+        assert ex._retained_decode_ids(out, set()) == {1}
+        assert not p.paused_ids
+    ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.MTP)
+    ex.disagg_gen_prefetch_requests = 1
+    PyExecutor._configure_decode_drafts(ex, v2)
+    assert not ex._retained_decode_ids(out, set())
 
 
 def test_kv_block_recycled_id_does_not_inherit_a_policy_pause():

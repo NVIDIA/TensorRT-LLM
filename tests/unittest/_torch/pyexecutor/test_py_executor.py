@@ -6586,7 +6586,7 @@ def test_reset_prefix_cache_clears_target_and_draft_reuse_trees():
     stub.draft_kv_cache_manager.reset_reuse_state.assert_called_once_with()
 
 
-@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear", "flush"])
+@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear", "flush", "helper"])
 def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_stage):
     from tensorrt_llm._torch.pyexecutor.kv_cache_events import StreamingKVCacheEventManager
     from tensorrt_llm._torch.route_capture import RouteCapture
@@ -6600,6 +6600,9 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
         failing_step = manager.impl.clear_reusable_blocks
     elif failure_stage == "conversation_clear":
         failing_step = manager.conversation_manager.clear
+    elif failure_stage == "helper":
+        manager._host_helper = Mock()
+        failing_step = manager._host_helper.raise_pending_error
     else:
         manager.event_manager = Mock(spec=StreamingKVCacheEventManager)
         manager.flush_iteration_events = Mock()
@@ -6611,13 +6614,21 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     stub.kv_connector_manager = None
     stub.dense_dwdp_manager = None
     stub.kv_cache_manager = manager
-    stub.enable_joint_kv_cache_reuse = False
+    stub.enable_joint_kv_cache_reuse = True
+    stub.draft_kv_cache_manager = Mock()
     stub.model_engine = types.SimpleNamespace(route_capture=route_capture)
+    if failure_stage == "helper":
+        stub.draft_kv_cache_manager.reset_reuse_state.side_effect = ValueError("draft failed")
 
-    with pytest.raises(RuntimeError, match="reset failed"):
+    with pytest.raises(RuntimeError, match="reset failed") as failure:
         PyExecutor.reset_prefix_cache(stub)
 
     manager.impl.clear_reusable_blocks.assert_called_once()
+    assert stub.draft_kv_cache_manager.reset_reuse_state.call_count == int(
+        failure_stage != "native_clear"
+    )
+    if failure_stage == "helper":
+        assert isinstance(failure.value.__cause__, ValueError)
     assert bool(route_capture._shared) == (failure_stage == "native_clear")
 
 

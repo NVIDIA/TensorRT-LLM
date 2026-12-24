@@ -118,7 +118,8 @@ class BudgetTracker:
         # Requests admitted with a 0-token charge because the KV connector will
         # park them for an asynchronous load; they still count in num_requests.
         self.num_uncharged_parks = 0
-        self.gen_init_blocked = False
+        self.gen_admission_blocked = False
+        self.demotion: _ContextDemotionPass | None = None
 
         # PEFT accounting
         self._peft_cache_manager = peft_cache_manager
@@ -285,8 +286,10 @@ class _ContextDemotionPass:
         self.starters: set[int] = set()
         self.priority: set[int] = set()
         self.draining: set[int | None] = set()
-        self.reserved_domains: set[int | None] = set()
+        self.reservations: dict[int | None, int | None] = {}
+        self.promoted: RequestList = []
         self.checked_headroom = False
+        self.shared_starter: int | None = None
 
     @staticmethod
     def domain(req: LlmRequest) -> int | None:
@@ -294,80 +297,68 @@ class _ContextDemotionPass:
         return domain if isinstance(domain, int) else None
 
     def order_fcfs(self, pending: RequestList) -> RequestList:
-        """Move only the continuations an expired first chunk must wait for."""
+        """Move a continuation only as far as the first waiter in its own domain."""
         if not self.priority or not self.holders:
             return pending
-        waiting_domains: set[int | None] = set()
-        continuations, remaining = [], []
-        first_waiter = len(pending)
+        waiters: dict[int | None, int] = {}
+        before: dict[int, RequestList] = {}
+        remaining = []
         for req in pending:
             rid = req.py_request_id
             if rid in self.priority:
-                if not waiting_domains:
-                    first_waiter = len(remaining)
-                waiting_domains.add(self.domain(req))
-            if rid in self.holders and self.domain(req) in waiting_domains:
-                continuations.append(req)
+                waiters.setdefault(self.domain(req), rid)
+            if rid in self.holders and (waiter := waiters.get(self.domain(req))) is not None:
+                before.setdefault(waiter, []).append(req)
             else:
                 remaining.append(req)
-        remaining[first_waiter:first_waiter] = continuations
-        return remaining
+        if not before:
+            return pending
+        ordered = []
+        for req in remaining:
+            ordered.extend(before.get(req.py_request_id, ()))
+            ordered.append(req)
+        return ordered
 
     def order_aged(
-        self,
-        pending: RequestList,
-        starved: RequestList,
-        srpt_aged: Callable[[LlmRequest], bool] | None,
+        self, pending: RequestList, starved: RequestList
     ) -> tuple[RequestList, RequestList]:
-        """Apply both aging policies before reserving tokens or request slots.
-
-        Reserving a share for a waiter can leave its holder without a slot
-        or enough tokens for an indivisible chunk. Visit aged requests in
-        order, finishing each domain's prerequisites before its first waiter.
-        """
-        if not self.holders:
-            return pending, starved
-        aged = list(starved)
-        fresh = pending
-        if srpt_aged is not None:
-            fresh = []
-            for req in pending:
-                if srpt_aged(req):
-                    aged.append(req)
-                else:
-                    fresh.append(req)
-
-        for req in aged:
-            rid = req.py_request_id
-            if rid in self.starters:
-                # Either aging policy can mature before the demotion limit.
-                self.priority.add(rid)
-            # Even a short prompt may need several chunks. Its reserved
-            # share can block the holder that must finish before it starts.
-            self.draining.add(self.domain(req))
-        if not self.draining:
+        """Give a blocked starter's turn to the continuations that can release its pages."""
+        if not self.holders or not (starved or self.promoted):
             return pending, starved
 
-        # Pages are local to a domain, seats and token budgets are shared.
-        # Within a domain the shortest continuation can free pages first.
-        # Across domains a stream of short continuations cannot cut ahead
-        # of an older request that requires an indivisible chunk.
+        # Only new starters depend on other requests. Keep the shares
+        # of runnable continuations and waiters in independent domains.
         by_domain: dict[int | None, RequestList] = {}
         for holder in self.holders.values():
             by_domain.setdefault(self.domain(holder), []).append(holder)
-        if self.draining.isdisjoint(by_domain):
+        front = []
+        waiters = {req.py_request_id: req for req in (*starved, *self.promoted)}
+        for req in waiters.values():
+            rid = req.py_request_id
+            if rid in self.holders:
+                continue
+            domain = self.domain(req)
+            group = by_domain.get(domain)
+            if group is None:
+                continue
+            self.draining.add(domain)
+            self.priority.add(rid)
+            if group:
+                front.extend(sorted(group, key=lambda r: r.context_remaining_length))
+                group.clear()
+            front.append(req)
+        if not front:
             return pending, starved
-        for group in by_domain.values():
-            group.sort(key=lambda req: req.context_remaining_length)
-        ordered = []
-        for req in aged:
-            ordered.extend(by_domain.pop(self.domain(req), ()))
-            if req.py_request_id not in self.holders:
-                ordered.append(req)
-        for group in by_domain.values():
-            ordered.extend(group)
-        ordered.extend(req for req in fresh if req.py_request_id not in self.holders)
-        return ordered, []
+
+        moved = {req.py_request_id for req in front}
+        front.extend(req for req in pending if req.py_request_id not in moved)
+        return front, [req for req in starved if req.py_request_id not in moved]
+
+    def reserve(self, req: LlmRequest, producer: int | None) -> None:
+        """Allow only a producer shared by every funded waiter in the domain."""
+        domain = self.domain(req)
+        if self.reservations.setdefault(domain, producer) != producer:
+            self.reservations[domain] = None
 
     def waits(self, req: LlmRequest) -> bool:
         return req.py_request_id in self.starters and self.busy[self.domain(req)] > 0
@@ -554,6 +545,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._remote_tail_generation_ids: frozenset[int] = frozenset()
         self.max_num_tokens = max_num_tokens
         self._stalled_schedules = 0
+        self._retry_after_prefetch = False
         self.max_num_requests = (
             scheduler_capacity if scheduler_capacity is not None else max_batch_size
         )
@@ -1401,10 +1393,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         pending_multistep_request_id: int | None = None,
     ) -> SchedulerOutput:
         """Schedule the next batch. Only single-request decode can have a pending multi-step group."""
-        # The last allocation attempt must see pages released by an outstanding
-        # prefetch. The transfer owns its timeout. Do not reset the stall count.
-        if self._stalled_schedules == self._DEADLOCK_STALL_ITERS - 1:
-            self.kv_cache_manager.wait_for_running_prefetch()
+        # A new arrival can fit while a previous read still holds pages.
+        # Try admission now, but require a read-free attempt before failure.
+        if self._retry_after_prefetch or self._stalled_schedules == self._DEADLOCK_STALL_ITERS - 1:
+            self._retry_after_prefetch = self.kv_cache_manager.hold_running_prefetch() is True
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
         self.kv_cache_manager.begin_completion_admission(active_requests)
         if not self._adp_prefill_hold:
@@ -1712,13 +1704,20 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # candidate. Try untested requests first, then the least recently
                 # tried, even when every candidate is in the same state.
                 received = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
-                requests_list.sort(
-                    key=lambda req: (
+                departed = set(self._decode_last_attempt)
+
+                def attempt_order(req: LlmRequest) -> tuple[bool, int, bool]:
+                    key = request_lifetime(req)
+                    departed.discard(key)
+                    return (
                         req.state_value not in (decoding, received),
-                        self._decode_last_attempt.get(request_lifetime(req), 0),
+                        self._decode_last_attempt.get(key, 0),
                         req.state_value != received,
-                    ),
-                )
+                    )
+
+                requests_list.sort(key=attempt_order)
+                for key in departed:
+                    del self._decode_last_attempt[key]
             else:
                 requests_list.sort(key=lambda req: req.state_value != decoding)
 
@@ -1877,6 +1876,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
+                    # A paused decode can own the last adapter slot.
+                    budget.gen_admission_blocked = True
                     if self.enable_recompute_pause:
                         break
                     # Let existing owners finish, but do not admit more users of the slot.
@@ -1953,6 +1954,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
+                    # A paused decode can own the last adapter slot.
+                    budget.gen_admission_blocked = True
                     if self.enable_recompute_pause:
                         break
                     # Let existing owners finish, but do not admit more users of the slot.
@@ -2005,6 +2008,25 @@ class KVCacheV2Scheduler(RequestScheduler):
             pending_ctx = [
                 req for req in pending_ctx if req.state_value == self._encoder_init_state_value
             ]
+        phase_skips = None
+        if self._ctx_demote_uncached_tokens and (
+            defer_remote_tail_context or exclusive_remote_mode is not None
+        ):
+            phase_skips = {}
+            eligible = []
+            for req in pending_ctx:
+                if self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode):
+                    eligible.append(req)
+                else:
+                    rid = req.py_request_id
+                    if rid in self._ctx_demote_skips:
+                        phase_skips[rid] = self._ctx_demote_skips[rid]
+                    if (
+                        self._ctx_starvation_iterations is not None
+                        and req.py_ctx_sched_since_iter is None
+                    ):
+                        req.py_ctx_sched_since_iter = self._sched_iter
+            pending_ctx = eligible
         arrival_ctx = pending_ctx
         waiting_ctx_count = sum(
             1 for req in pending_ctx if req.state_value == self._context_init_state_value
@@ -2018,6 +2040,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             pending_ctx, demoted_ids, demotion = self._defer_long_context(
                 pending_ctx, defer_remote_tail_context, exclusive_remote_mode
             )
+            budget.demotion = demotion
 
         def preempt_for_pages(req: LlmRequest) -> bool:
             """Free pages for `req` by giving up one started request.
@@ -2101,7 +2124,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
 
         if self._ctx_shortest_first or self._swa_scratch_reuse or demotion:
-            pending_ctx, starved_ctx = self._order_context_passes(pending_ctx, demotion)
+            pending_ctx, starved_ctx = self._order_context_passes(pending_ctx, budget)
         else:
             starved_ctx = []
         # New requests that wait for a prefix another request prefills, planned
@@ -2161,11 +2184,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             # A token share is unusable if the fill pass creates a holder
             # that the reserved request must then wait for.
-            demotion.reserved_domains.update(
-                demotion.domain(req)
-                for req, share in zip(starved_ctx, starved_shares, strict=True)
-                if share and prefix_waits.get(req.py_request_id, req.py_request_id) is not None
-            )
+            for req, share in zip(starved_ctx, starved_shares, strict=True):
+                rid = req.py_request_id
+                if share and prefix_waits.get(rid, rid) is not None:
+                    demotion.reserve(req, prefix_waits.get(rid))
         held = 0
         ctx_stopped = False
         num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
@@ -2205,7 +2227,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 held = sum(starved_shares)
                 budget.release(held, len(starved_ctx))
                 if demotion:
-                    demotion.reserved_domains.clear()
+                    demotion.reservations.clear()
                 if ctx_stopped:
                     break
             # A DEFER reinserts its request later in this pass, so the pass
@@ -2311,7 +2333,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 else:
                     try:
                         action, tokens, chunking_flag = self._try_schedule_context(
-                            req, budget, preempt_for_pages, token_cap, demotion
+                            req, budget, preempt_for_pages, token_cap
                         )
                     except RemoteMemError as error:
                         # Raised by its cache's resume, before anything was taken for it.
@@ -2434,16 +2456,17 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # starter is visited. Preserve that starter's place for next time.
                 assert demotion is not None
                 demoted_ids.update(demotion.priority - self._ctx_demote_released)
-                self._ctx_demote_skips = {
-                    rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
-                }
+                skips = self._ctx_demote_skips
+                self._ctx_demote_skips = {rid: skips.get(rid, 0) + 1 for rid in demoted_ids}
+                if phase_skips:
+                    self._ctx_demote_skips.update(phase_skips)
 
         first_attempt = False
         if track_decode_stalls:
             first_attempt = self._record_decode_attempt(
                 requests_list,
                 stalled_gen,
-                kv_blocked=bool(blocked) or budget.gen_init_blocked,
+                kv_blocked=bool(blocked) or budget.gen_admission_blocked,
                 made_progress=made_progress,
             )
 
@@ -2503,17 +2526,20 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._decode_untried = None
         elif stalled_gen is not None:
             # Bound the grace period to the original cohort. Arrivals cannot renew it.
-            live = {request_lifetime(r) for r in requests if r.is_generation_in_progress_state}
             if self._decode_untried is None:
-                self._decode_untried = live.copy()
+                self._decode_untried = {
+                    request_lifetime(r) for r in requests if r.is_generation_in_progress_state
+                }
             key = request_lifetime(stalled_gen)
             first_attempt = key in self._decode_untried
             self._decode_untried.discard(key)
-            self._decode_last_attempt = {
-                k: step for k, step in self._decode_last_attempt.items() if k in live
-            }
             self._decode_last_attempt[key] = self._sched_iter
         if self._gen_preemption_enabled:
+            if not self.recover_lost_kv_per_rank:
+                # Lockstep peers can disagree on local INIT capacity. Only the
+                # shared clock or a free seat can resume a paused request.
+                # Its deadline bounds the wait before we can declare a stall.
+                return first_attempt or bool(self._gen_paused_ids)
             # Both handoff and GEN prefetch can fill admission without
             # filling the forward. A tiered STOP leaves the same opportunity
             # to resume a resident on its current page as a GPU-only refusal.
@@ -2615,9 +2641,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             and demotion.domain(req) in demotion.draining
         ):
             return True
-        if not demotion.waits(req) or self._can_share_prefill(demotion, req):
+        if not demotion.waits(req):
             return False
         rid = req.py_request_id
+        if self._can_share_prefill(demotion, req):
+            demotion.shared_starter = rid
+            return False
         if rid in demotion.priority:
             demotion.draining.add(demotion.domain(req))
         demoted_ids.add(rid)
@@ -2633,17 +2662,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         if rid in demotion.holders:
             return False
         domain = demotion.domain(req)
-        if domain in demotion.reserved_domains:
+        if domain in demotion.reservations and demotion.reservations[domain] != rid:
             return True
-        if rid in demotion.starters or not demotion.busy[domain]:
+        if domain in demotion.draining and rid not in demotion.priority:
+            return True
+        if not demotion.busy[domain]:
             return False
-        if domain in demotion.draining:
-            return True
-        return (
-            self._ctx_shortest_first
-            and self.kv_cache_manager.can_evict
-            and not self._can_share_prefill(demotion, req)
+        if rid == demotion.shared_starter:
+            return False
+        must_fit = self._ctx_demote_before_start_only or (
+            self._ctx_shortest_first and self.kv_cache_manager.can_evict
         )
+        return must_fit and not self._can_share_prefill(demotion, req)
 
     def _can_share_prefill(
         self,
@@ -3241,27 +3271,33 @@ class KVCacheV2Scheduler(RequestScheduler):
         return min(reused, limit)
 
     def _order_context_passes(
-        self, pending_ctx: RequestList, demotion: _ContextDemotionPass | None
+        self, pending_ctx: RequestList, budget: BudgetTracker
     ) -> tuple[RequestList, RequestList]:
         """Resolve policy order and dependencies before prefix planning and budget holds."""
+        demotion = budget.demotion
         if self._ctx_shortest_first:
             if len(pending_ctx) > 1:
-                pending_ctx = self._order_ctx_shortest_first(pending_ctx)
-        elif demotion:
+                pending_ctx = self._order_ctx_shortest_first(pending_ctx, demotion)
+        elif demotion and not self._ctx_demote_before_start_only:
             pending_ctx = demotion.order_fcfs(pending_ctx)
         starved_ctx: RequestList = []
         if self._ctx_starvation_iterations is not None:
             pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
-        if (
-            demotion
-            and (starved_ctx or self._ctx_srpt_aged_slots)
-            and self.kv_cache_manager.can_evict
-        ):
-            pending_ctx, starved_ctx = demotion.order_aged(
-                pending_ctx,
-                starved_ctx,
-                self._is_ctx_srpt_aged if self._ctx_srpt_aged_slots else None,
-            )
+        if demotion and self.kv_cache_manager.can_evict:
+            pending_ctx, starved_ctx = demotion.order_aged(pending_ctx, starved_ctx)
+            # A continuation can take its turn first only if its cap leaves
+            # room for other work and no second waiter has a reserved share.
+            limit = self._context_chunk_limit()
+            if (
+                len(starved_ctx) == 1
+                and limit is not None
+                and budget.remaining_tokens is not None
+                and limit < budget.remaining_tokens
+                and starved_ctx[0].py_request_id in self._ctx_demote_released
+                and starved_ctx[0].py_request_id in demotion.holders
+            ):
+                pending_ctx = starved_ctx + pending_ctx
+                starved_ctx = []
         # After any reordering: pre-grown requests go first in each pass so no
         # other request takes the budget their replay needs (stable sort).
         if self._swa_scratch_reuse:
@@ -3279,7 +3315,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
         return pending_ctx, starved_ctx
 
-    def _order_ctx_shortest_first(self, pending_ctx: RequestList) -> RequestList:
+    def _order_ctx_shortest_first(
+        self, pending_ctx: RequestList, demotion: _ContextDemotionPass | None = None
+    ) -> RequestList:
         """Order context requests by uncached prompt tokens, fewest first.
 
         The sort is stable, so requests with equal counts keep their arrival
@@ -3301,6 +3339,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                     fresh.append(((self._uncached_tokens(req), pos), req))
             aged.sort(key=lambda item: item[:2])
             fresh.sort(key=lambda item: item[0])
+            if demotion and demotion.holders and aged and self.kv_cache_manager.can_evict:
+                demotion.promoted = [req for _, _, req in aged[:slots]]
+                # When a continuation uses the promotion, an aged starter
+                # must not lose the released pages to a replacement partial.
+                for _, _, req in aged[slots:]:
+                    if req.py_request_id not in demotion.holders:
+                        demotion.draining.add(demotion.domain(req))
+                        demotion.priority.add(req.py_request_id)
             return (
                 [req for _, _, req in aged[:slots]]
                 + [req for _, req in fresh]
@@ -3355,6 +3401,21 @@ class KVCacheV2Scheduler(RequestScheduler):
             share = max(0, min(uncached, cap, left))
             if share < uncached:
                 share = share // unit * unit
+            if share and self._ctx_demote_max_iters and self._ctx_demote_uncached_tokens:
+                # Keep the first complete image block in the reservation.
+                # Recheck the actual cursor after the cache claims the prefix.
+                share = max(
+                    share,
+                    self._align_chunk_to_mm_block(
+                        req,
+                        share,
+                        left,
+                        uncached,
+                        position=req.context_current_position
+                        + req.context_remaining_length
+                        - uncached,
+                    ),
+                )
             shares.append(share)
             left -= share
         return shares
@@ -3565,7 +3626,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Waiting transfers can fill admission while a paused decode could run on its
             # current page. Keep trying other transfers and leave decode retry IDs alone.
             if budget is not None:
-                budget.gen_init_blocked = True
+                budget.gen_admission_blocked = True
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                 disagg_diagnostics.emit_kv_admission_result(
                     req, self.kv_cache_manager, admitted=False
@@ -3580,7 +3641,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         budget: BudgetTracker,
         preempt_for_pages: Callable[[LlmRequest], bool],
         token_cap: Optional[int] = None,
-        demotion: _ContextDemotionPass | None = None,
     ) -> tuple[ScheduleAction, int, bool]:
         """Try to schedule a context request (chunked or non-chunked).
 
@@ -3617,7 +3677,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     return gated, 0, False
                 self._oop_gate_fail_kind = None
             result = self._try_schedule_context_chunked(
-                req, budget, preempt_for_pages, token_cap, demotion
+                req, budget, preempt_for_pages, token_cap, budget.demotion
             )
         else:
             result = self._try_schedule_context_full(req, budget, preempt_for_pages)
@@ -4036,10 +4096,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         # gets a fresh budget; under steady-state load this resolves quickly.
         if chunk_size <= 0:
             return ScheduleAction.SKIP, 0, False
+        can_hold = self._ctx_decoder_hold_window and not force_chunk and pregrown == 0
         if (
             demotion is not None
-            and (demotion.holders or demotion.reserved_domains)
-            and (chunk_size < context_remaining or self._ctx_decoder_hold_window)
+            and (demotion.holders or demotion.reservations or demotion.draining)
+            and (chunk_size < context_remaining or (can_hold and ctx_decoder_batch.holdable(req)))
             and self._partial_prefill_waits(demotion, req)
         ):
             return ScheduleAction.SKIP, 0, False
@@ -4048,7 +4109,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._defer_for_completion_headroom(req):
             return ScheduleAction.SKIP, 0, False
         # A pre-grown chunk replays exactly (see above), so it is never cut back.
-        if self._ctx_decoder_hold_window and not force_chunk and pregrown == 0:
+        if can_hold:
             chunk_size = self._ctx_decoder_hold_chunk(req, chunk_size)
             if chunk_size <= 0:
                 # Held whole for one pass: it keeps its prepared KV and its place in the queue,
@@ -4355,6 +4416,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         remaining_budget: Optional[int],
         context_remaining: int,
         limit: Optional[int] = None,
+        *,
+        position: int | None = None,
     ) -> int:
         """Adjust *chunk_size* so a boundary never lands inside a multimodal
         soft-token run that requires intact bidirectional attention.
@@ -4396,7 +4459,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return chunk_size
 
         unit_size = self.chunk_unit_size
-        lo = req.context_current_position
+        lo = req.context_current_position if position is None else position
         end_abs = lo + chunk_size
         prompt_len = lo + context_remaining
         if end_abs >= prompt_len or end_abs <= 0:
@@ -5158,8 +5221,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             # Defer terminal failure until a non-held pass tests Phase 2 admission.
             return
-        if first_attempt or (
-            self._gen_init_paused and not num_gen_candidates and not num_ctx_candidates
+        if (
+            first_attempt
+            or self._retry_after_prefetch
+            or (self._gen_init_paused and not num_gen_candidates and not num_ctx_candidates)
         ):
             return
 

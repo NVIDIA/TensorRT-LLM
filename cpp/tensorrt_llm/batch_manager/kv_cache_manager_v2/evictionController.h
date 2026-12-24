@@ -27,6 +27,7 @@
 #include <list>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -173,10 +174,12 @@ public:
 
     // Evict at least minNumPages[pgIdx] pages per pool group. With localityDomainId, only pages
     // whose slot lives in that domain are taken, in eviction order.
+    // Excluded pages keep their position in the queue. The caller subtracts them from the available count.
     // Returns evicted pages per pool group.
     // On failure, re-queues any already-evicted pages and throws OutOfPagesError.
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> evict(TypedVec<PoolGroupIndex, SlotCount> const& minNumPages,
-        std::optional<LocalityDomainId> localityDomainId = std::nullopt);
+        std::optional<LocalityDomainId> localityDomainId = std::nullopt,
+        std::set<Page const*> const* excluded = nullptr);
 
     // Remove a page from the queue by its NodeRef.
     void remove(NodeRef node);

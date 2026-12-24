@@ -2078,8 +2078,8 @@ class KVCacheManager:
         input_tokens: Sequence[TokenIdExt],
         locality_domain_id: int | None = None,
         is_cancelled: Callable[[], bool] | None = None,
-    ) -> int:
-        """Return the number of pages restored into free slots after migration completes."""
+    ) -> tuple[int | None, bool]:
+        """Return the synchronized page count (None if uncertain) and whether a pool lacked slots."""
     def probe_reuse(
         self,
         reuse_scope: ReuseScope | None = None,

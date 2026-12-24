@@ -173,6 +173,28 @@ def test_an_item_error_is_raised_on_the_executor_thread() -> None:
     helper.begin_forward(may_capture=True)  # raised once
 
 
+def test_failed_capacity_probe_does_not_block_later_prefetches() -> None:
+    helper = _helper()
+
+    def failing_close():
+        raise RuntimeError("close failed")
+
+    def probe_during_read():
+        # run_one drives both sides on this thread, with the read still in flight.
+        with pytest.raises(RuntimeError, match="close failed"):
+            helper.hold_running_prefetch()
+
+    helper.submit(RELEASE, failing_close)
+    helper.submit(PREFETCH, probe_during_read)
+    helper.submit(PREFETCH, lambda: None)
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one()
+    assert helper.run_one()
+    helper.raise_pending_error()
+    assert helper.run_one()
+    helper.end_forward()
+
+
 def test_drain_runs_inline_and_drops_the_queued_items() -> None:
     helper = _helper()
     ran = []
@@ -476,6 +498,7 @@ def _prefetch_manager(limit, cls=KVCacheManagerV2, *, releases=False):
     manager.kv_cache_manager_py_config = None
     manager._derive_reuse_salt = lambda salt: None
     manager._can_evict = True  # a host or disk tier below the GPU
+    manager.impl._prefetch_reuse_to_gpu.return_value = (limit, False)
     helper = manager.enable_host_helper(
         None, releases=releases, prefetch_blocks=limit, start_thread=False
     )
@@ -641,7 +664,7 @@ def test_no_work_refunds_once_and_full_budget_does_not_build_keys(remote_failure
     if remote_failure:
         manager.impl._prefetch_reuse_to_gpu.side_effect = RemoteMemError("retired")
     else:
-        manager.impl._prefetch_reuse_to_gpu.return_value = False
+        manager.impl._prefetch_reuse_to_gpu.return_value = (0, False)
     manager._context_reuse_tokens = Mock(wraps=manager._context_reuse_tokens)
     first, second = _context_request(5, num_tokens=16), _context_request(6, num_tokens=16)
     oversized = _context_request(7, num_tokens=32)
@@ -655,6 +678,8 @@ def test_no_work_refunds_once_and_full_budget_does_not_build_keys(remote_failure
     manager.impl.probe_reuse.assert_not_called()
     assert manager._prefetches[5].item is None
 
+    # A close cannot make an unmatched prefix eligible for retry.
+    manager._close_deferred(Mock())
     # The second request takes the budget while the first one still waits.
     assert manager.offer_context_prefetch([first, second]) == 1
     assert manager._context_reuse_tokens.call_count == 2
@@ -664,13 +689,34 @@ def test_no_work_refunds_once_and_full_budget_does_not_build_keys(remote_failure
     assert manager._prefetch_blocks == 4
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_capacity_miss_retries_only_once_after_a_close(deferred) -> None:
+    manager, helper = _prefetch_manager(limit=4)
+    manager.impl._prefetch_reuse_to_gpu.return_value = (0, True)
+    req = _context_request(5, num_tokens=16)
+    helper.begin_forward(may_capture=False)
+    for attempt in range(2):
+        assert manager.offer_context_prefetch([req]) == 1
+        assert helper.run_one()
+        helper.raise_pending_error()
+        assert manager.context_prefetch_block_room() == 4
+        assert manager.has_context_prefetch(5)
+        assert manager.offer_context_prefetch([req]) == 0
+        if deferred:
+            manager._close_deferred(Mock())
+        else:
+            manager.kv_cache_map[6] = Mock()
+            manager._remove_kv_cache(6)
+        assert manager.has_context_prefetch(5) == (attempt == 1)
+    assert manager.offer_context_prefetch([req]) == 0
+    assert manager.impl._prefetch_reuse_to_gpu.call_count == 2
+
+
 @pytest.mark.parametrize("raises", [False, True])
 def test_a_possible_migration_keeps_its_blocks(raises: bool) -> None:
     manager, helper = _prefetch_manager(limit=4)
     if raises:
         manager.impl._prefetch_reuse_to_gpu.side_effect = RuntimeError("partial migration")
-    else:
-        manager.impl._prefetch_reuse_to_gpu.return_value = True
     first, second = _context_request(5, num_tokens=16), _context_request(6, num_tokens=16)
     manager.offer_context_prefetch([first])
     helper.begin_forward(may_capture=False)
@@ -683,6 +729,26 @@ def test_a_possible_migration_keeps_its_blocks(raises: bool) -> None:
     assert manager._prefetch_blocks == 4
     assert manager._prefetches[5].item is None  # run: the tokens are not kept
     assert manager.offer_context_prefetch([first]) == 0  # nor is it offered again
+
+
+@pytest.mark.parametrize("pages,one_to_one,room", [(1, True, 63), (1, False, 0), (None, True, 0)])
+def test_only_clean_dense_prefetch_refunds_unused_blocks(pages, one_to_one, room) -> None:
+    manager, helper = _prefetch_manager(limit=64)
+    manager._prefetch_one_page_per_block = one_to_one
+    manager.impl._prefetch_reuse_to_gpu.return_value = (pages, True)
+    assert manager.offer_context_prefetch([_context_request(5, num_tokens=256)]) == 1
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one()
+    helper.raise_pending_error()
+    assert manager._prefetch_blocks == 64
+    assert manager.context_prefetch_block_room() == room
+    assert manager.context_prefetch_block_room() == room
+    manager._close_deferred(Mock())
+    assert manager.has_context_prefetch(5)
+    second = _context_request(6, num_tokens=252)
+    assert manager.offer_context_prefetch([second]) == int(room == 63)
+    manager._end_prefetch(5)
+    assert manager.context_prefetch_block_room() == 64 - room
 
 
 def test_rejected_submission_returns_its_entire_charge() -> None:
@@ -705,7 +771,7 @@ def test_late_refund_cannot_cancel_a_new_reservation_with_the_same_id() -> None:
         assert is_cancelled()
         assert manager.context_prefetch_block_room() == 0
         assert manager.offer_context_prefetch([_context_request(5, num_tokens=16)]) == 0
-        return False
+        return 0, True
 
     manager.impl._prefetch_reuse_to_gpu.side_effect = reissue_before_refund
     assert manager.offer_context_prefetch([req]) == 1
@@ -909,7 +975,7 @@ def test_wait_for_running_prefetch_without_release_thread(action: str) -> None:
         started.set()
         assert release.wait(timeout=5.0)
         finished.set()
-        return True
+        return 4, False
 
     manager.impl._prefetch_reuse_to_gpu.side_effect = slow_prefetch
     worker = threading.Thread(target=helper.run_one)
@@ -930,6 +996,7 @@ def test_wait_for_running_prefetch_without_release_thread(action: str) -> None:
 
         if action == "cancel_then_retry":
             manager._end_prefetch(5)
+            assert manager.hold_running_prefetch()
         with _release_when_waiting(helper, release) as wait:
             if action == "hot_reload":
                 manager.forward_hot_reload_keep_cache_support = lambda: None
@@ -944,6 +1011,13 @@ def test_wait_for_running_prefetch_without_release_thread(action: str) -> None:
         if action in ("retry", "cancel_then_retry"):
             assert helper.num_pending(PREFETCH) == 1
             assert manager.has_context_prefetch(6)
+            if action == "cancel_then_retry":
+                helper._forward_ema = None
+                helper.begin_forward(may_capture=False)
+                assert not helper.run_one()
+                assert not manager.hold_running_prefetch()
+                assert helper.run_one()
+                helper.end_forward()
         else:
             assert manager._prefetches == {}
             assert manager._prefetch_blocks == 0
