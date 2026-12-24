@@ -34,6 +34,8 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.mapping import Mapping
 
+from . import DEP16_MAX_BATCH, TP_LINEAR_MAX_BATCH
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.pyexecutor.sampler.penalties import PenaltyState
@@ -152,6 +154,7 @@ class ErgoDSparkWorker(DSparkWorker):
             accepted = _tp_leader_accepted(*accepted, self._tp_sample_mapping)
         return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
 
+    _linear_batch_limit = TP_LINEAR_MAX_BATCH
     _linear_edit: (
         Callable[
             [
@@ -184,6 +187,8 @@ class ErgoDSparkWorker(DSparkWorker):
             or os.environ.get("FORCE_DETERMINISTIC") == "1"
         ):
             return
+        if self.mapping.enable_attention_dp:
+            self._linear_batch_limit = DEP16_MAX_BATCH
         self.enable_fused_logit_edits()
         self.enable_linear_rejection_sampling(batched=True)
 
@@ -205,7 +210,7 @@ class ErgoDSparkWorker(DSparkWorker):
         if (
             edit is not None
             and num_contexts == 0
-            and 1 <= batch_size <= 12
+            and 1 <= batch_size <= self._linear_batch_limit
             and logits.is_cuda
             and draft_tokens.shape == (batch_size, 8)
             and isinstance(spec_metadata, SpecMetadata)
@@ -233,8 +238,11 @@ class ErgoDSparkWorker(DSparkWorker):
             verify_linear_rejection,
             pdl=get_env_enable_pdl(),
             worker=proxy(self) if batched else None,
+            max_batch=self._linear_batch_limit,
         )
-        self._single_request_commit = commit_linear_requests
+        self._single_request_commit = partial(
+            commit_linear_requests, max_batch=self._linear_batch_limit
+        )
 
     _single_block_verify: (
         Callable[

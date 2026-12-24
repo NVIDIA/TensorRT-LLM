@@ -22,6 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
+from . import DEP16_MAX_BATCH
 from .ergo_draft_book import _check
 
 if TYPE_CHECKING:
@@ -282,7 +283,7 @@ def decode_table(
     batch = lengths.numel()
     if batch == 1 and query.shape == (8, 4, 128):
         heads = 1
-    elif 1 <= batch <= 12 and query.shape == (8 * batch, 64, 128):
+    elif 1 <= batch <= DEP16_MAX_BATCH and query.shape == (8 * batch, 64, 128):
         heads = 8
     else:
         return table

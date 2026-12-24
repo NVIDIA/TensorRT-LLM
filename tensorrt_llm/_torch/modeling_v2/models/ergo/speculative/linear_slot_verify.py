@@ -24,6 +24,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from . import DEP16_MAX_BATCH, TP_LINEAR_MAX_BATCH
 from .linear_block_emission import sample_block_emission, start_program
 from .linear_block_verify import (
     VERIFICATION_FP_OPTIONS,
@@ -269,6 +270,7 @@ def verify_linear_rejection(
     *,
     pdl: bool,
     worker: SpecWorkerBase | None = None,
+    max_batch: int = TP_LINEAR_MAX_BATCH,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Verify each edited nine-row target block, or decline unsupported layouts.
 
@@ -280,6 +282,7 @@ def verify_linear_rejection(
         offset: The request's int64 acceptance offset.
         pdl: Use programmatic dependent launch for verification and emission.
         worker: The engine sampler for batched generation, if enabled.
+        max_batch: Request limit for the bound worker layout.
     """
     if tokens.ndim != 2:
         return None
@@ -291,7 +294,7 @@ def verify_linear_rejection(
         proposals is None
         or slots is None
         or not logits.is_cuda
-        or not 1 <= batch <= (12 if worker is not None else 1)
+        or not 1 <= batch <= (max_batch if worker is not None else 1) <= DEP16_MAX_BATCH
         or logits.shape != (batch * 9, 262144)
         or logits.dtype != torch.float32
         or not logits.is_contiguous()

@@ -350,10 +350,11 @@ def prepare_expert_exchange(
         and not os.environ.get("TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB")
         and (not verify or torch.ops.trtllm.moe_a2a_sentinel_available())
     )
-    votes = comm.allgather((plan_error is None, supported))
-    if not all(ok for ok, _ in votes):
+    votes = comm.allgather((plan_error is None, supported, max_rows))
+    if not all(ok for ok, _, _ in votes):
         raise RuntimeError("Could not prepare DEP16 expert plans on all ranks") from plan_error
-    if not all(ready for _, ready in votes):
+    # Every peer must allocate the same number of slots for each source rank.
+    if not all(ready and rows == max_rows for _, ready, rows in votes):
         return None
     reason, _ = nvlink_domain_error(comm)
     if reason is not None:

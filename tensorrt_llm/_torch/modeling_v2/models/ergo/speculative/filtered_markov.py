@@ -29,6 +29,7 @@ from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
+from . import DEP16_MAX_BATCH
 from .linear_block_verify import draft_rng_offsets, zero_padding_rows_inplace
 
 if TYPE_CHECKING:
@@ -40,7 +41,6 @@ _VOCAB = 262144
 _DIM = 256
 _STEPS = 8
 _TP = 16
-_MAX_BATCH_ROWS = 12
 _TIMEOUT = CommTimeout("ErgoFilteredMarkov", 20)
 
 
@@ -92,7 +92,7 @@ class FilteredMarkovSampler:
         self.device = device
         self.pdl = pdl
         self.distributed = buffers is not None
-        if not 1 <= max_rows <= (1 if self.distributed else _MAX_BATCH_ROWS):
+        if not 1 <= max_rows <= (1 if self.distributed else DEP16_MAX_BATCH):
             raise ValueError("Unsupported batch limit for the Markov sampler")
         self.max_rows = max_rows
         self.buffers = buffers
@@ -178,7 +178,7 @@ class FilteredMarkovSampler:
                     pdl,
                     buffers,
                     mapping.tp_rank if buffers else 0,
-                    max_rows=10 if tp8 else (_MAX_BATCH_ROWS if replicated else 1),
+                    max_rows=10 if tp8 else (DEP16_MAX_BATCH if replicated else 1),
                 )
                 compiled = True
             except (

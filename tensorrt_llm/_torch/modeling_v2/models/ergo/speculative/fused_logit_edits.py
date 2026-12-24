@@ -24,6 +24,8 @@ import triton.language as tl
 
 from tensorrt_llm._torch.speculative import logit_edits
 
+from . import DEP16_MAX_BATCH, TP_LINEAR_MAX_BATCH
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.sampler.penalties import PenaltyState
 
@@ -188,7 +190,7 @@ def edit_linear_requests(
         or logits.requires_grad
         or logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)
         or drafts.ndim != 2
-        or not 1 <= drafts.shape[0] <= 12
+        or not 1 <= drafts.shape[0] <= DEP16_MAX_BATCH
         or not 1 <= drafts.shape[1] <= 8
         or drafts.dtype not in (torch.int32, torch.int64)
         or not drafts.is_contiguous()
@@ -327,6 +329,8 @@ def commit_linear_requests(
     slots: torch.Tensor | None,
     penalty: PenaltyState | None,
     edits: logit_edits.LogitEditState | None,
+    *,
+    max_batch: int = TP_LINEAR_MAX_BATCH,
 ) -> bool:
     """Update occurrence counts and bad-word tails of the accepted batch.
 
@@ -336,6 +340,7 @@ def commit_linear_requests(
         slots: Int64 slot IDs in batch order.
         penalty: Persistent occurrence counts and slot activation flags.
         edits: Persistent logit edits and token history.
+        max_batch: Request limit for the bound worker layout.
 
     Returns:
         True after launch. Unsupported layouts return False without updating state.
@@ -347,7 +352,7 @@ def commit_linear_requests(
     requests = accepted_tokens.shape[0]
     if (
         not accepted_tokens.is_cuda
-        or not 1 <= requests <= 12
+        or not 1 <= requests <= max_batch <= DEP16_MAX_BATCH
         or slots.ndim != 1
         or not slots.is_contiguous()
         or slots.numel() < requests

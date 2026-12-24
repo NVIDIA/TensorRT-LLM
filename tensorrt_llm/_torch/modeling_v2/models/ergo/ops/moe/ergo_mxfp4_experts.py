@@ -56,6 +56,7 @@ _COMBINE_WARPS = 16
 
 # Each verification block contributes nine tokens from each of the 16 DP ranks.
 _DEP16_BLOCK_ROWS = 16 * 9
+DEP16_MAX_VERIFY_BATCH = 16
 # The two smaller expert tiles cover up to this many verification blocks per rank.
 DEP16_NARROW_TILE_BLOCKS = 6
 
@@ -836,6 +837,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 assert (
                     dep16_verify
                     and exchange.ep_size == 16
+                    and exchange.max_num_tokens_per_rank >= tokens
                     and exchange.sentinel_max_tokens >= tokens
                 )
             else:
@@ -853,7 +855,9 @@ class ErgoMxfp4Experts(OpWrapper):
             assert decode_plan is not None and not decode_plan.prefill
             assert local_num_experts == 16 and num_experts == 256 and append is None
             rows = tokens if exchange is None else tokens * exchange.ep_size
-            assert rows in range(_DEP16_BLOCK_ROWS, 12 * _DEP16_BLOCK_ROWS + 1, _DEP16_BLOCK_ROWS)
+            assert rows in range(
+                _DEP16_BLOCK_ROWS, DEP16_MAX_VERIFY_BATCH * _DEP16_BLOCK_ROWS + 1, _DEP16_BLOCK_ROWS
+            )
         if append_stream is not None:
             assert append is not None and append.device == append_stream.device == x.device
         if decode_plan is not None:
