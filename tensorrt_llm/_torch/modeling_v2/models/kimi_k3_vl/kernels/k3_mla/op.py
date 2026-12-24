@@ -608,3 +608,26 @@ def k3_mla_attn_vb_out(
 @k3_mla_attn.register_fake
 def _(q, pool, row_stride, page_table, seq_len, softmax_scale, workspace):
     return q.new_empty((q.shape[0], q.shape[1] // 576 * 512), dtype=torch.bfloat16)
+
+
+@k3_mla_attn_out.register_fake
+def _(q, pool, row_stride, page_table, page_offset, seq_len, softmax_scale, out, workspace):
+    return None
+
+
+@k3_mla_attn_vb_out.register_fake
+def _(
+    q,
+    pool,
+    row_stride,
+    page_table,
+    page_offset,
+    seq_len,
+    softmax_scale,
+    w_vb,
+    out,
+    workspace,
+    gate=None,
+    gate_col0=0,
+):
+    return None

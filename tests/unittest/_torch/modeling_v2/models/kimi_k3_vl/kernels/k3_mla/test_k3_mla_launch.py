@@ -6,6 +6,8 @@ from pathlib import Path
 
 import cuda.bindings.driver as cuda_driver
 import pytest
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 source = (
     Path(__file__).resolve().parents[8]
@@ -155,3 +157,56 @@ def test_unknown_cluster_stream_owner_is_closed(monkeypatch, stream_queries, clu
         RuntimeError, match="cuStreamGetGreenCtx failed: CUDA_ERROR_INVALID_CONTEXT"
     ):
         launch._attn_no_cluster(cuda_driver.CUstream(11), clusters, 16, 7)
+
+
+def test_k3_mla_attn_out_ops_trace_under_fake_tensor_mode():
+    """Verify k3_mla_attn_out and k3_mla_attn_vb_out trace under FakeTensorMode."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3_mla import op  # noqa: F401
+
+    num_tokens, heads, row_stride = 2, 6, 576
+    with FakeTensorMode():
+        q = torch.empty((num_tokens, heads * 576), dtype=torch.bfloat16)
+        pool = torch.empty((64 * row_stride,), dtype=torch.bfloat16)
+        page_table = torch.empty((1, 1), dtype=torch.int32)
+        seq_len = torch.empty((1,), dtype=torch.int32)
+        workspace = torch.empty((16,), dtype=torch.float16)
+        out_attn = torch.empty((num_tokens, heads * 512), dtype=torch.bfloat16)
+        w_vb = torch.empty((heads, 128, 512), dtype=torch.bfloat16)
+        out_vb = torch.empty((num_tokens, heads * 128), dtype=torch.bfloat16)
+        gate = torch.empty((num_tokens, heads * 128 + 64), dtype=torch.bfloat16)
+
+        res = torch.ops.trtllm.k3_mla_attn_out(
+            q, pool, row_stride, page_table, 0, seq_len, 1.0, out_attn, workspace
+        )
+        assert res is None
+
+        res = torch.ops.trtllm.k3_mla_attn_vb_out(
+            q, pool, row_stride, page_table, 0, seq_len, 1.0, w_vb, out_vb, workspace
+        )
+        assert res is None
+
+        res = torch.ops.trtllm.k3_mla_attn_vb_out(
+            q, pool, row_stride, page_table, 0, seq_len, 1.0, w_vb, out_vb, workspace, gate, 64
+        )
+        assert res is None
+
+        res = torch.ops.trtllm.k3_mla_attn_vb_out(
+            q,
+            pool,
+            row_stride,
+            page_table,
+            0,
+            seq_len,
+            1.0,
+            w_vb,
+            out_vb,
+            workspace,
+            gate=gate,
+            gate_col0=64,
+        )
+        assert res is None
+
+    assert tuple(out_attn.shape) == (num_tokens, heads * 512)
+    assert out_attn.dtype == torch.bfloat16
+    assert tuple(out_vb.shape) == (num_tokens, heads * 128)
+    assert out_vb.dtype == torch.bfloat16
