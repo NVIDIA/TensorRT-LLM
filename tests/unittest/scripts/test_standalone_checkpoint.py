@@ -17,6 +17,7 @@
 import importlib
 import json
 import os
+import re
 import select
 import signal
 import subprocess
@@ -714,8 +715,9 @@ def test_sigint_during_restore_keeps_deployment_fenced(
             request = json.load(sys.stdin)
             if request["action"] != "restore":
                 sys.exit(1)  # No proof of containment on discard.
-            print(request["attempt"], file=sys.stderr, flush=True)
             signal.alarm(20)
+            print("Adapter diagnostic", file=sys.stderr)
+            print("restore-attempt=" + request["attempt"], file=sys.stderr, flush=True)
             signal.pause()
             """),
         encoding="utf-8",
@@ -727,20 +729,30 @@ def test_sigint_during_restore_keeps_deployment_fenced(
         [sys.executable, *cli, "--template", TEMPLATE, "restore"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=True,
     ) as proc:
         try:
             assert proc.stderr is not None
-            assert select.select([proc.stderr], [], [], 10)[0], "Restore did not reach the adapter"
-            attempt = proc.stderr.readline().strip()
+            # A diagnostic and the marker can arrive in one read or across several reads.
+            dispatched = re.compile(rb"^restore-attempt=([0-9a-f]{32})\n", re.MULTILINE)
+            deadline = time.monotonic() + 10
+            diagnostics = b""
+            while (marker := dispatched.search(diagnostics)) is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([proc.stderr], [], [], remaining)[0]:
+                    pytest.fail(f"Timed out waiting for restore dispatch: {diagnostics!r}")
+                chunk = os.read(proc.stderr.fileno(), 4096)
+                if not chunk:
+                    pytest.fail(f"stderr closed before restore dispatch: {diagnostics!r}")
+                diagnostics = diagnostics[-4096:] + chunk
+            attempt = marker[1].decode("ascii")
             active = tmp_path / TEMPLATE / "active-restore.json"
             assert json.loads(active.read_bytes()) == {"attempt": attempt}
             proc.send_signal(signal.SIGINT)
             stdout, stderr = proc.communicate(timeout=10)
         finally:
             proc.kill()
-    assert proc.returncode != 0 and stdout == "", stderr
+    assert proc.returncode != 0 and stdout == b"", stderr
     journal = active.parent / attempt
     assert not (journal / "publishing.json").exists()
     assert not (journal / "published.json").exists()

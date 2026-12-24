@@ -211,7 +211,9 @@ integrity checks, compatibility checks, engine validation or serving authority.
 
 ## Failure and qualification
 
-Only one coordinator command can run per deployment, including generation.
+The source launcher and coordinator share one deployment lock, including during generation.
+If a coordinator or PageBroker operation remains unconfirmed, the launcher refuses
+to start a source, even for a new template.
 Use the same private state directory for each custom-adapter deployment.
 Run setup and source launch separately; do not administer containers during a transaction.
 The bundled coordinator records its claim before the inspection helper starts.
@@ -269,6 +271,15 @@ The bundled adapter reserves two seconds of the capture or restore budget for
 the helper reply. It requires at least one more second for the helper to run.
 Capture also needs 0.25 seconds for the source entrypoint probe. Allow extra
 time for setup, the Snapshot operation and cleanup.
+
+If the adapter cannot persist the start gate, it does not send `docker start`.
+It leaves the helper in place and tries to clear only its own matching broker record.
+The operation fails. Run `reconcile` before reuse. It uses the recorded ID or,
+if the gate is missing, the helper labels to verify ownership before removal.
+Another storage error, a timeout, Ctrl-C or a host crash can leave insufficient
+evidence for cleanup. If records conflict or cleanup remains unconfirmed, keep
+the entire deployment isolated. Repeated `reconcile` attempts cannot replace missing evidence.
+
 Before cleanup, the adapter tries to record a verified helper result or proof
 that it did not send the start request. A failure report must prove that the
 executor never started or already committed the broker transaction.

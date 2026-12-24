@@ -1439,32 +1439,77 @@ def test_helper_cleanup_after_receipt_io_error(
         assert host.call("discard") == {"contained": True}
 
 
-def test_helper_start_gate_sync_error(host: ExternalHost, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Do not mistake a linked start gate for a dispatched start after a sync error."""
+@pytest.mark.parametrize("fault", ["sync", "expired", "crash", "conflict", "broker-unlink"])
+def test_helper_start_gate_sync_error(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Keep the unstarted helper available for discard even if the gate does not survive."""
     captured = host.capture()
     host.calls.clear()
     state = host.cfg.root / "warp-state"
     token = "8" * 32
     gate = state / ATTEMPT / ("helper-" + token)
+    pending = state / "broker-pending.json"
+    intent = gate.parent / "helper-pending"
     sync = coordinator._sync_dir
+    unlink = Path.unlink
+
+    def fail_broker_unlink(path: Path, missing_ok: bool = False) -> None:
+        """Keep the matching broker record after the gate sync failure."""
+        if path == pending:
+            raise OSError(errno.EIO, "broker unlink failed")
+        unlink(path, missing_ok=missing_ok)
 
     def fail_gate_sync(path: Path) -> None:
-        """Fail the directory sync immediately after the start gate is linked."""
+        """Fail the gate sync and, for a crash, all later syncs of the same directory."""
         if path == gate.parent and gate.exists():
-            patch.setattr(coordinator, "_sync_dir", sync)
+            if fault != "crash":
+                patch.setattr(coordinator, "_sync_dir", sync)
+                patch.setattr(adapter, "_sync_dir", sync)
+            if fault == "expired":
+                late = time.monotonic() + 300
+                patch.setattr(coordinator, "time", SimpleNamespace(monotonic=lambda: late))
+            elif fault == "conflict":
+                record = json.loads(pending.read_bytes())
+                pending.write_text(json.dumps({**record, "helper": SOURCE}))
+            elif fault == "broker-unlink":
+                patch.setattr(Path, "unlink", fail_broker_unlink)
             raise OSError(errno.EIO, "start gate sync failed")
         sync(path)
 
     with monkeypatch.context() as patch:
+        use_docker_cli(host, patch)
         patch.setattr(adapter, "secrets", SimpleNamespace(token_hex=lambda n: token))
         patch.setattr(coordinator, "_sync_dir", fail_gate_sync)
-        with pytest.raises(OSError, match="start gate sync failed"):
+        patch.setattr(adapter, "_sync_dir", fail_gate_sync)
+        if fault == "conflict":
+            error = pytest.raises(ValueError, match="PageBroker transaction unconfirmed")
+        elif fault == "broker-unlink":
+            error = pytest.raises(OSError, match="broker unlink failed")
+        else:
+            error = pytest.raises(OSError, match="start gate sync failed")
+        with error:
             host.restore(captured)
 
     assert not any(cmd[:2] == ["start", "--attach"] for cmd in host.calls)
     assert not (gate.parent / "published.json").exists()
-    assert not (state / "broker-pending.json").exists() and HELPER not in host.objects
+    if fault in ("conflict", "broker-unlink"):
+        assert pending.is_file() and HELPER in host.objects
+        for _ in range(2):
+            with pytest.raises(ValueError, match="PageBroker transaction unconfirmed"):
+                host.call("discard")
+            assert pending.is_file() and host.objects[TARGET]["state"]["Running"]
+            assert not (gate.parent / "published.json").exists()
+        return
+    if fault == "crash":
+        # Lose the unsynced gate. The earlier helper intent must still be available.
+        gate.unlink()
+    assert intent.is_file()
+    assert not pending.exists()
+    assert host.objects[HELPER]["state"]["Status"] == "created"
     assert host.call("discard") == {"contained": True}
+    assert HELPER not in host.objects and not intent.exists()
+    assert not host.objects[TARGET]["state"]["Running"]
 
 
 @pytest.mark.parametrize("legacy_fence", [False, True])

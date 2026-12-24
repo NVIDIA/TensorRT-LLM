@@ -14,6 +14,7 @@
 # limitations under the License.
 """CPU-only coverage of the warm source profile. Never invoke a Docker daemon."""
 
+import errno
 import importlib
 import json
 import os
@@ -104,6 +105,48 @@ def site(launcher: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(subprocess, "run", run)
     yield site
     assert all(not os.path.lexists(config) for config in configs)
+
+
+@pytest.mark.parametrize("record", ["pending-operation.json", "warp-state/broker-pending.json"])
+def test_unconfirmed_operation_blocks_new_source(
+    launcher: ModuleType, site: Mock, tmp_path: Path, record: str
+) -> None:
+    """Reject a new template without changing the previous operation's evidence."""
+    pending = tmp_path / record
+    evidence = json.dumps({"attempt": "a" * 32})
+    pending.write_text(evidence)
+    with pytest.raises(RuntimeError, match="Unconfirmed"):
+        launcher.launch(site.config, TEMPLATE, PIN, KEY, 60)
+    assert pending.read_text() == evidence
+    assert not site.mock_calls
+    assert not (tmp_path / "controls" / TEMPLATE).exists()
+
+
+def test_unreadable_broker_record_blocks_launch(
+    launcher: ModuleType, site: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Do not treat an I/O error as a missing broker record."""
+    lstat = Path.lstat
+
+    def fail_lookup(path: Path) -> os.stat_result:
+        """Fail only the broker record lookup."""
+        if path == tmp_path / "warp-state/broker-pending.json":
+            raise OSError(errno.EIO, "broker lookup failed")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_lookup)
+    with pytest.raises(OSError, match="broker lookup failed"):
+        launcher.launch(site.config, TEMPLATE, PIN, KEY, 60)
+    assert not site.mock_calls
+
+
+def test_busy_deployment_blocks_launch(launcher: ModuleType, site: Mock, tmp_path: Path) -> None:
+    """Keep the GPU reserved while the coordinator holds the deployment lock."""
+    coordinator = importlib.import_module("coordinator")
+    with coordinator._transaction(tmp_path, tmp_path, "a" * 32, "restore", 60, bundled=True):
+        with pytest.raises(RuntimeError, match="Deployment is busy"):
+            launcher.launch(site.config, TEMPLATE, PIN, KEY, 60)
+    assert not site.mock_calls
 
 
 def test_private_warm_source(launcher: ModuleType, site: Mock, tmp_path: Path) -> None:

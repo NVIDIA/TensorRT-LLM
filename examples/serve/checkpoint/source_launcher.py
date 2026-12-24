@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 import deployment
+from coordinator import _entry_exists, _transaction
 from docker_adapter import LABEL, LAUNCHER, PORT, Adapter
 from engine_client import EngineClient, _remaining, generate_tokens
 
@@ -77,8 +78,27 @@ def launch(
         if not probe_out.parent.is_dir():
             raise NotADirectoryError(probe_out.parent)
     deadline = time.monotonic() + budget
-    deployment.check_health(config, deadline=deadline)
     host = Adapter(config, template, template, deadline)
+    with _transaction(config.root, host.state, template, "launch", budget, bundled=True):
+        if _entry_exists(host.broker_pending):
+            raise RuntimeError("Unconfirmed PageBroker operation; reconcile before launch")
+        return _launch_locked(host, image, key, probe_out)
+
+
+def _launch_locked(host: Adapter, image: str, key: str, probe_out: Path | None) -> str:
+    """Create and probe one source while the launcher holds the deployment lock.
+
+    Args:
+        host: Adapter for the new source template.
+        image: Digest-pinned workload image.
+        key: Engine control credential.
+        probe_out: Optional output path for the reference tokens.
+
+    Returns:
+        The full container ID of the ready source.
+    """
+    config, template, deadline = host.config, host.template, host.deadline
+    deployment.check_health(config, deadline=deadline)
     info = json.loads(host.docker("image", "inspect", "--format", _IMAGE_INFO, image))
     if (
         not re.fullmatch("sha256:[0-9a-f]{64}", info["id"])

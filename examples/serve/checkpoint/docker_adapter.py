@@ -563,17 +563,20 @@ class Adapter:
         broker_op = self.broker_record(intent, helper)
         if mutating:
             _save(self.broker_pending, broker_op, deadline=self.deadline)
-        gate = broker_op["start_gate"]
-        gate_record = {"helper": helper}
         try:
-            self.save(gate, gate_record)
+            self.save(broker_op["start_gate"], {"helper": helper})
         except FileExistsError:
             raise
         except OSError:
-            # The link can survive a failed directory sync. Only this caller knows that
-            # Docker start was not sent; a later discard cannot infer that from the gate.
-            if _entry_exists(self.journal / gate, regular=True) and self.read(gate) == gate_record:
-                self.retire_helper(helper, intent, never_started=True)
+            # We have not sent Docker start. Keep the helper for discard to find by
+            # its labels if the start gate does not survive a crash.
+            if mutating:
+                _require(
+                    _json(self.broker_pending.read_bytes()) == broker_op,
+                    "PageBroker transaction unconfirmed",
+                )
+                self.broker_pending.unlink()
+                _sync_dir(self.state)
             raise
         confirmed_exit = None
         start_unsent = False
