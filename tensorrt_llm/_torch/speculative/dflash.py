@@ -2392,15 +2392,20 @@ class DFlashWorker(SpecWorkerBase):
         *,
         guards_allocation_and_updates_lengths: bool = False,
     ) -> bool:
-        """Install a target's one-launch context advance + read view on a bound draft pool (None, the default, keeps
-        the stock path).
+        """Install a context update and read view for a bound draft pool.
 
-        ``advance(slots, rows, num_accepted, ctx_len, max_ctx, dummy_slot, block_counts, base_pages, tables,
-        tables_read, page_size, block_size)`` must leave ``ctx_len`` and ``tables_read[rows]`` exactly as
-        _advance_ctx_len and the read view below do and return the advertised context lengths, or None (writing
-        nothing) for a layout it does not reproduce. With ``guards_allocation_and_updates_lengths``,
-        the hook also checks the allocation before it exposes a unified-cache row and sets the
-        device sequence length.
+        Pass ``None`` to keep the standard path.
+        The worker calls ``advance(slots, rows, num_accepted, ctx_len, max_ctx, dummy_slot,
+        block_counts, base_pages, tables, tables_read, page_size, block_size)``.
+        The hook must match the standard updates to ``ctx_len`` and ``tables_read[rows]``
+        and return the context lengths for the read view.
+        For an unsupported layout, it must return ``None`` without writing.
+
+        With ``guards_allocation_and_updates_lengths=True``, the worker also passes
+        ``unified``, ``seq_lens`` and ``step_width`` by keyword.
+        The hook must check the allocation before exposing a unified-cache row
+        and set ``seq_lens[rows]`` to ``step_width``.
+        Only hooks with this flag can run on a unified cache.
         """
         self._advance_updates_lengths = guards_allocation_and_updates_lengths
         self._fused_ctx_advance = advance

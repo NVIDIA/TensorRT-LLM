@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Weight table: Ergo / MXFP4 routed experts / sm_103 / default.
+"""Shared weight table for Ergo MXFP4 on SM103.
 
 One `W` per weight role, carrying its shape, checkpoint source, dtype and load-time transform,
 declared at this rank's share. Every share is computed once, in `dims`, from the engine's

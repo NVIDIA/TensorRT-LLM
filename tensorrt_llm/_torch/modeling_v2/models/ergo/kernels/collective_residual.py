@@ -5,8 +5,9 @@
 The tensor-parallel cluster kernel uses three regions: publish in the current region, clear the one two
 steps ahead, and wait for every peer before advancing. One-shot transport broadcasts each
 partial; two-shot transport assigns each column tile to an owner that broadcasts its sum.
-The TP8 whole-row kernel uses two regions and clears each slot on consumption. All
-invocations must be ordered on device, in the same sequence on every rank.
+The TP8 whole-row kernel uses two regions and clears each slot on consumption.
+All ranks must run the tensor-parallel joins in the same order on the device.
+The local attention join does not synchronize ranks.
 """
 
 import cuda.bindings.driver as cuda
@@ -129,22 +130,6 @@ def fabs(a: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def clamp448(a: Float32, *, loc=None, ip=None) -> Float32:
-    """``tl.maximum(tl.minimum(q, 448.0), -448.0)``."""
-    return Float32(
-        _asm(
-            T.f32(),
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "{\n\t.reg .f32 t;\n\tmin.f32 t, $1, 0f43E00000;\n\tmax.f32 $0, t, 0fC3E00000;\n\t}",
-            "=f,f",
-            False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def st_u8(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
     _asm(
         None,
@@ -212,14 +197,17 @@ def warp_sum(v: Float32) -> Float32:
 
 
 @cute.jit
-def _store_expert_input(yw, xq, xsf, rowe, tok, vi, tidx):
-    # FlashInfer's mxfp8_quantize of the stored BF16 row: a 32-value block = 4 adjacent threads
+def _store_expert_input(
+    yw: list[Int32], xq: Int64, xsf: Int64, rowe: Int64, tok: Int32, vi: Int32, tidx: Int32
+) -> None:
+    # Four adjacent threads quantize a block of 32 BF16 values.
     yb = unpack8(yw)
     amax = absmax(yb)
     amax = fmax(amax, _shfl_bfly(amax, Int32(1)))
     amax = fmax(amax, _shfl_bfly(amax, Int32(2)))
     code, inv = mxfp8_scale(amax, _rcp_approx(Float32(448.0)))
-    q = [clamp448(_mul(yb[e], inv)) for e in range(VEC)]
+    # The saturating conversion preserves NaNs without changing the other lanes.
+    q = [_mul(yb[e], inv) for e in range(VEC)]
     q01 = _e4m3x2(q[0], q[1])
     q23 = _e4m3x2(q[2], q[3])
     q45 = _e4m3x2(q[4], q[5])
@@ -944,7 +932,7 @@ ErgoCollectiveResidualKernel.kernel.set_name_prefix(
 )
 
 ErgoCollectiveResidualKernel.row_kernel.set_name_prefix(
-    "ErgoWholeRowResidual", remove_cutlass_symbol=True, keep_mangled_name=False
+    ErgoCollectiveResidualKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
 
 
@@ -963,7 +951,7 @@ class ErgoVerifyResidualKernel:
     @cute.jit
     def __call__(self, branch: Int64, residual: Int64, norm: Int64, bc: Int64, rc: Int64,
                  next_norm: Int64, out: Int64, nxt: Int64, data: Int64, scales: Int64,
-                 eps: Float32, rows: Int32, stream: cuda.CUstream):  # fmt: skip
+                 eps: Float32, rows: Int32, stream: cuda.CUstream) -> None:  # fmt: skip
         self.kernel(branch, residual, norm, bc, rc, next_norm, out, nxt, data, scales, eps).launch(
             grid=(rows * Int32(4), 1, 1),
             block=(128, 1, 1),
@@ -974,7 +962,15 @@ class ErgoVerifyResidualKernel:
         )
 
     @cute.jit
-    def _inverse_rms(self, x, warp, lane, sums, barrier, eps):
+    def _inverse_rms(
+        self,
+        x: list[Float32],
+        warp: Int32,
+        lane: Int32,
+        sums: Int32,
+        barrier: Int32,
+        eps: Float32,
+    ) -> Float32:
         # Match the 16-warp Triton reduction. Each thread owns eight contiguous
         # values in each half of the row. Preserve its pairings and FMA order.
         pairs = [_fma(x[i], x[i], _mul(x[i + 2], x[i + 2])) for i in (0, 1, 4, 5, 8, 9, 12, 13)]
@@ -988,7 +984,7 @@ class ErgoVerifyResidualKernel:
     @cute.kernel
     def kernel(self, branch: Int64, residual: Int64, norm: Int64, bc: Int64, rc: Int64,
                next_norm: Int64, out: Int64, nxt: Int64, data: Int64, scales: Int64,
-               eps: Float32):  # fmt: skip
+               eps: Float32) -> None:  # fmt: skip
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         row = bid // Int32(4)

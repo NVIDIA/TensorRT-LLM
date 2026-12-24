@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from subprocess import CalledProcessError  # nosec B404 - exception type only
 from typing import TYPE_CHECKING
 
 import torch
@@ -42,9 +43,19 @@ _DIM = 256
 _STEPS = 8
 _TP = 16
 _TIMEOUT = CommTimeout("ErgoFilteredMarkov", 20)
+_TRITON_ERRORS = getattr(getattr(triton, "runtime", None), "errors", None)
+_COMPILE_ERRORS = (
+    ImportError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    MemoryError,
+    CalledProcessError,
+    getattr(_TRITON_ERRORS, "TritonError", RuntimeError),
+)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["token"])
 def _gather_anchor(token, weight, out, vocab: tl.constexpr, width: tl.constexpr):
     request = tl.program_id(0)
     index = tl.load(token + request).to(tl.int64)
@@ -53,6 +64,27 @@ def _gather_anchor(token, weight, out, vocab: tl.constexpr, width: tl.constexpr)
     row = tl.where(valid, index, 0)
     values = tl.load(weight + row * width + columns)
     tl.store(out + request * width + columns, tl.where(valid, values, tl.zeros_like(values)))
+
+
+def _anchor_embedding(previous: torch.Tensor, w1: torch.Tensor) -> torch.Tensor:
+    rows = previous.numel()
+    anchor = w1.new_empty((rows, _DIM))
+    _gather_anchor[(rows,)](previous, w1, anchor, _VOCAB, _DIM, num_warps=1)
+    return anchor
+
+
+def _warmup_markov_inputs(w1: torch.Tensor) -> None:
+    """Compile each input specialization before the TEP16 ranks start polling one another."""
+    slot = torch.ones(1, dtype=torch.int64, device=w1.device)
+    if draft_rng_offsets(slot, 0, 1, _STEPS, _STEPS + 1, _RNG_SLOT_SPAN) is None:
+        raise ValueError("Cannot prepare Markov random offsets")
+    # Verification and drafting share the padding op with different token counts.
+    logits = torch.empty((_STEPS + 1, _VOCAB), dtype=torch.float32, device=w1.device)
+    for rows in (_STEPS, _STEPS + 1):
+        if zero_padding_rows_inplace(logits[:rows], slot, 1, rows) is None:
+            raise ValueError("Cannot prepare Markov padding")
+    _anchor_embedding(slot, w1)
+    _anchor_embedding(slot.int(), w1)
 
 
 def _supported_weights(w1: torch.Tensor, w2: torch.Tensor) -> bool:
@@ -139,14 +171,6 @@ class FilteredMarkovSampler:
                 and _supported_weights(w1, w2)
                 and torch.cuda.get_device_capability(w1.device) == (10, 3)
             )
-            if usable:
-                try:
-                    from cutlass.base_dsl.common import DSLBaseError
-                except (ImportError, OSError, RuntimeError, MemoryError) as exc:
-                    logger.warning(
-                        f"Cannot load the Markov sampler on rank {mapping.tp_rank}: {exc}"
-                    )
-                    usable = False
             capable = (
                 usable
                 # The sharded bias kernel requires 16 ranks serving the same requests.
@@ -156,6 +180,24 @@ class FilteredMarkovSampler:
                 and MnnvlMemory.supports_mnnvl()
                 and torch.cuda.get_device_properties(w1.device).multi_processor_count >= 64
             )
+            if usable:
+                with torch.cuda.device(w1.device):
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "Prepare the ancestral sampler before CUDA graph capture"
+                        )
+                    try:
+                        from cutlass.base_dsl.common import DSLBaseError
+
+                        # Both implementations use these inputs. Decline both on failure
+                        # before any peer allocation or rank starts polling.
+                        if capable:
+                            _warmup_markov_inputs(w1)
+                    except _COMPILE_ERRORS as exc:
+                        logger.warning(
+                            f"Cannot prepare Markov sampling on rank {mapping.tp_rank}: {exc}"
+                        )
+                        usable = capable = False
             vote = (mapping.tp_rank, usable, capable, get_env_enable_pdl())
         finally:
             ranks = comm.allgather(vote)
@@ -181,14 +223,7 @@ class FilteredMarkovSampler:
                     max_rows=10 if tp8 else (DEP16_MAX_BATCH if replicated else 1),
                 )
                 compiled = True
-            except (
-                DSLBaseError,
-                ImportError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                MemoryError,
-            ) as exc:
+            except (DSLBaseError, *_COMPILE_ERRORS) as exc:
                 compiled = False
                 logger.warning(
                     f"Cannot prepare the Markov sampler on rank {mapping.tp_rank}: {exc}"
@@ -201,8 +236,6 @@ class FilteredMarkovSampler:
             return plan if all(results) else None
 
         with torch.cuda.device(w1.device):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("Prepare the ancestral sampler before CUDA graph capture")
             if all(r[2] for r in ranks):
                 # Two epochs of eight BF16 projection rows. Every peer word starts empty.
                 buffers = _PeerBuffers.create_mnnvl(mapping, 2 * _STEPS * _VOCAB * 2, 0xFF, comm)
@@ -299,8 +332,7 @@ class FilteredMarkovSampler:
         import cuda.bindings.driver as cuda
         import cutlass
 
-        anchor = w1.new_empty((rows, _DIM))
-        _gather_anchor[(rows,)](previous, w1, anchor, _VOCAB, _DIM, num_warps=1)
+        anchor = _anchor_embedding(previous, w1)
         tokens = logits.new_empty((rows, _STEPS), dtype=torch.int32)
         i64, i32 = cutlass.Int64, cutlass.Int32
         stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)

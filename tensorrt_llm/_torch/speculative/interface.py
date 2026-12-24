@@ -2545,15 +2545,10 @@ class SpecWorkerBase(nn.Module, ABC):
     fused_sample_accept: bool = False
     # A worker that drafts during prefill declares this capability at load.
     supports_context_draft: bool = False
-    # A worker can bind these operations at load. They return None or False
-    # to use the standard path for an unsupported shape.
+    # A verifier can decline a step by returning None.
     _slot_verifier: Optional[Callable[
         [torch.Tensor, torch.Tensor, SpecMetadata, torch.Tensor, torch.Tensor],
         Optional[tuple[torch.Tensor, torch.Tensor]]]] = None
-    _single_request_commit: Optional[Callable[[
-        torch.Tensor, torch.Tensor, torch.Tensor, Optional[
-            penalty_ops.PenaltyState], Optional[logit_edits.LogitEditState]
-    ], bool]] = None
 
     #: Whether the target logits may stay in the LM head's dtype (no fp32
     #: copy). The acceptance helpers compute in fp32 either way; a worker opts
@@ -3751,15 +3746,6 @@ class SpecWorkerBase(nn.Module, ABC):
         slot_ids = spec_metadata.batch_slot_ids
         if slot_ids is None:
             return accepted
-        if (self._single_request_commit is not None
-                and not spec_metadata.is_ragged_verify
-                and not spec_metadata.is_spec_dec_tree
-                and not spec_metadata.is_spec_dec_dynamic_tree):
-            if self._single_request_commit(accepted_tokens, num_accepted_tokens,
-                                           slot_ids,
-                                           spec_metadata.penalty_state,
-                                           spec_metadata.logit_edit_state):
-                return accepted
         slot_rows = slot_ids[:batch_size].to(torch.int64)
         penalty_ops.update_penalty_counts(spec_metadata, slot_rows,
                                           accepted_tokens, num_accepted_tokens)

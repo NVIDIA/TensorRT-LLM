@@ -272,13 +272,12 @@ def st_g_bf16_p(addr: Int64, v: Float32, pred: Int32, *, loc=None, ip=None) -> N
 
 @dsl_user_op
 def st_g_e4m3_p(addr: Int64, v: Float32, pred: Int32, *, loc=None, ip=None) -> None:
-    """Clamp to the finite E4M3 range and store the low byte of the packed pair."""
+    """Saturate overflow, preserve NaNs and store the low E4M3 byte for active rows."""
     _asm(
         None,
         _ir((Int64(addr), Float32(v), Int32(pred)), loc, ip),
-        "{\n\t.reg .pred p;\n\t.reg .f32 a, z;\n\t.reg .b16 h;\n\tsetp.ne.s32 p, $2, 0;\n\t"
-        "max.f32 a, $1, 0fC3E00000;\n\tmin.f32 a, a, 0f43E00000;\n\tmov.f32 z, 0f00000000;\n\t"
-        "cvt.rn.satfinite.e4m3x2.f32 h, z, a;\n\t@p st.global.b8 [$0], h;\n\t}",
+        "{\n\t.reg .pred p;\n\t.reg .b16 h;\n\tsetp.ne.s32 p, $2, 0;\n\t"
+        "cvt.rn.satfinite.e4m3x2.f32 h, 0f00000000, $1;\n\t@p st.global.b8 [$0], h;\n\t}",
         "l,f,r",
         loc=loc,
         ip=ip,

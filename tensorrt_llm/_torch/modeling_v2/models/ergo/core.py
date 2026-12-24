@@ -43,9 +43,9 @@ dimension, so their outputs are partial sums like the attention's. The shared ex
 rides in the routed experts' all-reduce: it is normalized after the sum, so the two halves of
 the message stay separate rows.
 
-The collectives are plain sums over the TP group: `comm/allreduce` with no fusion inside one
-node, the family's `ergo_mnnvl_sum` when the group spans nodes. The post-norms read the
-completed sum, so the residual-add + norm fusion the other families use does not apply.
+On eligible TP steps, `ergo_collective_join` and `ergo_collective_experts` fuse the reduction
+with the gated residual update and normalization. Other TP steps sum the partials before
+the residual join. They use `comm/allreduce` within a node and `ergo_mnnvl_sum` across nodes.
 
 Each chain of elementwise and reduction steps above is one kernel of the family's `ops/`. A
 residual join also writes the pre-norm the next sublayer reads (`ergo_gated_residual`, and
@@ -117,7 +117,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS
 from tensorrt_llm._utils import get_hf_rope_theta, mpi_comm, mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp
-from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from . import weights as _weights
@@ -150,7 +150,7 @@ from .placement import replica_assignments
 from .prefill_attention import LayerAttention, PrefillAttentionReplay
 
 if TYPE_CHECKING:
-    from types import SimpleNamespace
+    from types import SimpleNamespace, TracebackType
 
     from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
@@ -315,8 +315,38 @@ def _layer_views(
     return layers
 
 
+class _TargetSetup(AbstractContextManager["_TargetSetup"]):
+    """Report local plan failures before the next collective."""
+
+    def __init__(self, core: ErgoDecoder) -> None:
+        from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+
+        mapping = core.model_config.mapping
+        self._comm = (
+            TpMnnvlMemory.get_comm(mapping)
+            if mapping.world_size > 1 and core.w["final_norm"].is_cuda
+            else None
+        )
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if self._comm is None:
+            return
+        status = None if exc is None else f"{type(exc).__name__}: {exc}"
+        outcomes = self._comm.allgather(status)
+        # The failing rank propagates its original exception and traceback.
+        if exc is None:
+            for rank, failure in enumerate(outcomes):
+                if failure is not None:
+                    raise RuntimeError(f"Ergo target setup failed on rank {rank}: {failure}")
+
+
 def prepare_expert_exchange(
-    core: ErgoDecoder, enabled: bool, max_rows: int, *, plan_error: Exception | None = None
+    core: ErgoDecoder, enabled: bool, max_rows: int
 ) -> NVLinkOneSided | None:
     """Select the same transport on each rank before the first capture."""
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
@@ -350,11 +380,9 @@ def prepare_expert_exchange(
         and not os.environ.get("TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB")
         and (not verify or torch.ops.trtllm.moe_a2a_sentinel_available())
     )
-    votes = comm.allgather((plan_error is None, supported, max_rows))
-    if not all(ok for ok, _, _ in votes):
-        raise RuntimeError("Could not prepare DEP16 expert plans on all ranks") from plan_error
+    votes = comm.allgather((supported, max_rows))
     # Every peer must allocate the same number of slots for each source rank.
-    if not all(ready and rows == max_rows for _, ready, rows in votes):
+    if not all(ready and rows == max_rows for ready, rows in votes):
         return None
     reason, _ = nvlink_domain_error(comm)
     if reason is not None:
@@ -577,28 +605,29 @@ class ErgoDecoder(DecoderModel):
             )
         )
 
-    def post_load_weights(self) -> None:
-        """Construct the two Targets, now that the weights are real.
+    def prepare_targets(self) -> None:
+        """Build both targets from materialized weights before the shell configures DSpark."""
+        with _TargetSetup(self):
+            tp_sum = _tp_sum(self)
+            prefill, decode = self._build_targets(tp_sum)
+        with _TargetSetup(self):
+            decode.prepare_communication()
+            if decode._collective is not None:
+                self.add_module("_row_exchange", decode._collective.whole_rows)
+        self._prefill, self._decode = prefill, decode
 
-        Must only be called after meta init is over, never from `__init__`, where the shell's
-        containers are still meta.
-
-        Named for the shell hook that drives it. Not an override: that hook lives on
-        DecoderModelForCausalLM, and a core derives from DecoderModel, which has no such
-        method -- so there is no super() to call here.
-        """
-        tp_sum = _tp_sum(self)
+    def _build_targets(self, tp_sum: Callable) -> tuple[LayerTarget, LayerTarget]:
         layers = _layer_views(self.w, self.dims, self.is_local)
         prefill, decode = self._targets
         if self._prepare_global_attention is None:
-            self._prefill = prefill(self, layers, tp_sum)
-            self._decode = decode(self, layers, tp_sum)
-        else:
-            if not issubclass(prefill, PagedTarget) or not issubclass(decode, PagedTarget):
-                raise TypeError("Paged attention needs a paged prefill and decode target")
-            paths = self._prepare_global_attention(self)
-            self._prefill = prefill(self, layers, tp_sum, bind_attention=paths.bind_prefill)
-            self._decode = decode(self, layers, tp_sum, bind_attention=paths.bind_generation)
+            return prefill(self, layers, tp_sum), decode(self, layers, tp_sum)
+        if not issubclass(prefill, PagedTarget) or not issubclass(decode, PagedTarget):
+            raise TypeError("Paged attention needs a paged prefill and decode target")
+        paths = self._prepare_global_attention(self)
+        return (
+            prefill(self, layers, tp_sum, bind_attention=paths.bind_prefill),
+            decode(self, layers, tp_sum, bind_attention=paths.bind_generation),
+        )
 
     def _select_target(self, attn_metadata: AttentionMetadata) -> "LayerTarget":
         """Which Target runs this step.
@@ -724,6 +753,15 @@ class LayerTarget:
         w = core.w
         device = w["final_norm"].device
         mapping = core.model_config.mapping
+        self._bind_context_batch = self._bind_context_batch or (
+            not decode
+            and not core.attention_dp
+            and device.type == "cuda"
+            and mapping.tp_size == mapping.world_size in (4, 8)
+            and mapping.gpus_per_node == 4
+            and d.dtype == torch.bfloat16
+            and (d.heads_q, d.heads_kv, cfg.head_dim) in ((16, 2, 128), (8, 1, 128))
+        )
         # Mixed storage and explicit expert replicas select the specialized TP kernels.
         specialized = mixed_global or d.replica_offset is not None
         self._fuse_local_rope = (
@@ -747,6 +785,7 @@ class LayerTarget:
         self._projections: DecodeProjectionPlan | None = None
         self._shared_projection: SharedProjectionPlan | None = None
         self._collective = None
+        self._build_collective: Callable[[], CollectiveResidualPlan] | None = None
         self._row_join = None
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
@@ -775,7 +814,8 @@ class LayerTarget:
 
                 offset = 0 if short_replicas else d.expert_offset
                 local = d.local_slots if short_replicas else d.local_experts
-                self._collective = CollectiveResidualPlan.build(
+                self._build_collective = functools.partial(
+                    CollectiveResidualPlan.build,
                     mapping,
                     cfg.rms_norm_eps,
                     offset,
@@ -789,12 +829,7 @@ class LayerTarget:
                     and mpi_comm().Get_size() == mapping.tp_size
                     and mpi_comm().Get_rank() == mapping.tp_rank,
                 )
-                self._collective_rows = self._collective.max_tokens
-                if self._collective.whole_rows is not None:
-                    core.add_module("_row_exchange", self._collective.whole_rows)
-                    self._row_join = self._collective.for_balanced_slots()
-                if short_replicas:
-                    self._collective_rows = min(self._collective_rows, MAX_REPLICA_ROWS)
+                self._short_replicas = short_replicas
         self._tp16_prefill = False
         if self._single_request_prefill:
             self._prepare_prefill_experts(device)
@@ -838,6 +873,17 @@ class LayerTarget:
             for L in layers
         ]
         self._next_norm = [L.norm1 for L in layers[1:]] + [w["final_norm"]]
+
+    def prepare_communication(self) -> None:
+        """Connect peers only after all ranks finish their local setup."""
+        if self._build_collective is None:
+            return
+        self._collective = self._build_collective()
+        self._collective_rows = self._collective.max_tokens
+        if self._short_replicas:
+            self._collective_rows = min(self._collective_rows, MAX_REPLICA_ROWS)
+        if self._collective.whole_rows is not None:
+            self._row_join = self._collective.for_balanced_slots()
 
     def _prepare_short_replicas(self, device: torch.device) -> None:
         from .kernels.replica_router import ReplicaRouterPlan
@@ -1063,7 +1109,7 @@ class LayerTarget:
         )
         expert_opts = attn_opts
         if uniform_verify and expert_join_sms and pdl and self._verify_residual is not None:
-            expert_opts = {"enable_pdl": True, "verify_plan": self._verify_residual}
+            expert_opts = {**attn_opts, "verify_plan": self._verify_residual}
         projections = self._projections if captured and num_tokens == QUERY_ROWS else None
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)
         projected = self._projected_attention(attn_metadata, x, pos)
@@ -1750,9 +1796,22 @@ class ErgoModel(SpecDecOneEngineForCausalLM[ErgoDecoder, PretrainedConfig]):
     ) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
 
+    def _can_bind_ancestral_sampler(self) -> bool:
+        """Check this rank's DSpark sampling policy and draft head before the group vote."""
+        spec = self.spec_config
+        return (
+            self.spec_worker is not None
+            and self.draft_model is not None
+            and spec is not None
+            and spec.use_rejection_sampling
+            and spec.rejection_sample_method == "block"
+            and spec.advanced_sampling_mode is AdvancedSamplingMode.FULL
+            and self.spec_worker.can_bind_ancestral_sampler(self.draft_model)
+        )
+
     def post_load_weights(self) -> None:
         super().post_load_weights()
-        self.model.post_load_weights()
+        self.model.prepare_targets()
 
 
 class StagedDecoder(ErgoDecoder):
@@ -1776,17 +1835,26 @@ class StagedDecoder(ErgoDecoder):
         if mixed_global:
             self._declare_global_storage()
 
-    def post_load_weights(self) -> None:
-        tp_sum = _tp_sum(self)
-        layers = _layer_views(self.w, self.dims, self.is_local)
+    def _build_targets(self, tp_sum: Callable) -> tuple[LayerTarget, LayerTarget]:
         pages = None
         if self._mixed_global:
-            from .paged_attention import PagedGlobalAttention
+            # Head sharing starts with a collective. Check local limits before it.
+            with _TargetSetup(self) if self._share_heads else nullcontext():
+                from .paged_attention import PagedGlobalAttention
 
+                device = self.w["final_norm"].device
+                global_layers = [i for i, local in enumerate(self.is_local) if not local]
+                limits = PagedGlobalAttention.staging_limits(
+                    self.model_config,
+                    device,
+                    self.dims.heads_kv,
+                    generation_only=self._generation_only,
+                )
             pages = PagedGlobalAttention(
-                self.model_config,
-                [i for i, local in enumerate(self.is_local) if not local],
-                self.w["final_norm"].device,
+                self.model_config.mapping,
+                limits,
+                global_layers,
+                device,
                 self.dims.heads_kv,
                 share_heads=self._share_heads,
                 generation_only=self._generation_only,
@@ -1794,8 +1862,8 @@ class StagedDecoder(ErgoDecoder):
         prefill, decode = self._targets
         if not issubclass(prefill, StagedTarget) or not issubclass(decode, StagedTarget):
             raise TypeError("Staged attention needs a staged prefill and decode target")
-        self._prefill = prefill(self, layers, tp_sum, pages=pages)
-        self._decode = decode(self, layers, tp_sum, pages=pages)
+        layers = _layer_views(self.w, self.dims, self.is_local)
+        return prefill(self, layers, tp_sum, pages=pages), decode(self, layers, tp_sum, pages=pages)
 
 
 class BreakableModel(ErgoModel):

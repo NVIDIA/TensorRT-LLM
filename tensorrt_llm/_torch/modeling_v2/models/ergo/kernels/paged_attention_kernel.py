@@ -920,10 +920,6 @@ class PagedGlobalAttentionKernel:
                     cute.arch.mbarrier_wait(bars["s_full"] + bb, g // 2 & 1)
                     P.fence_after_thread_sync()
                     tile_start = (s0 + PPT * i) * PAGE
-                    _, m0 = P.tmem_ld_red_max(tmem_lane0, s_col, 64)
-                    _, m1 = P.tmem_ld_red_max(tmem_lane0, s_col + 64, 64)
-                    P.wait_ld()
-                    raw_max = cute.arch.fmax(m0, m1)
                     if tile_start + TILE > lim_all:
                         neg_old = neg_max
                         tmax = self._masked_max_rolled(
@@ -945,6 +941,10 @@ class PagedGlobalAttentionKernel:
                             row_lim=row_lim,
                         )
                     else:
+                        _, m0 = P.tmem_ld_red_max(tmem_lane0, s_col, 64)
+                        _, m1 = P.tmem_ld_red_max(tmem_lane0, s_col + 64, 64)
+                        P.wait_ld()
+                        raw_max = cute.arch.fmax(m0, m1)
                         _, neg_max, row_sum = self._update_max(
                             raw_max * scale_log2 + neg_max,
                             tmem_lane0,

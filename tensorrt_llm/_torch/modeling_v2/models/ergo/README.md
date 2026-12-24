@@ -148,8 +148,12 @@ The loader reads these controls at model selection. Use the same settings on all
   during serving on a mixed-storage TP4 context worker. Enable block reuse and
   partial reuse. Disable scheduler overlap and SWA scratch reuse. Leave this
   control unset or `0` on all other workers. Each recovery reserves temporary
-  pages only in the target sliding-window group. The global and draft groups
-  keep their reusable pages.
+  pages only in the target sliding-window group. The worker reuses matched
+  global pages. It rebuilds the draft window if it does not cover the prefix.
+  If recovery cannot reserve or resume its pages,
+  or the first replay chunk cannot grow its cache, subsequent admissions of
+  that request use the prefix shared by all three groups. This includes a
+  refusal at the cache utilization limit.
 
 Disaggregated mixed storage requires SM103, TRTLLM attention, Python NIXL
 and fixed native V2 pools with 32-token pages. Use standalone DSpark with
@@ -202,11 +206,24 @@ For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
 **Attention DP.** Set `enable_attention_dp: true` and
 `prefill_cuda_graph_backend: disabled` on both DP8 context and DP16 generation
 workers. Each rank holds all eight KV heads for its requests.
-Size the host cache per rank. Keep window recovery disabled. With a 512-token
-sliding window, DP8 can round a partial prefill chunk's length down to a
-multiple of 32 tokens while keeping the 256-token minimum budget. After a
-partial prefix hit, the chunk can start and end inside a page. Prompt ends
-and explicit snapshot points retain their own boundaries.
+Size the host cache per rank. Keep window recovery disabled.
+
+For KV-aware routing on the DP8 context worker, use these settings in `context.yaml`.
+
+```yaml
+kv_cache_config:
+  enable_block_reuse: true
+attention_dp_config:
+  enable_kv_cache_aware_routing: true
+```
+
+Leave `attention_dp_config.kv_cache_routing_conversation_affinity` disabled.
+Conversation affinity takes precedence over KV-aware routing.
+
+With a 512-token sliding window, DP8 can round a partial prefill chunk's
+length down to a multiple of 32 tokens. The minimum budget stays at 256 tokens.
+After a partial prefix hit, the chunk can start and end inside a page.
+Prompt ends and explicit snapshot points retain their own boundaries.
 
 For transfers from DP8 to DP16, the workers use the fabric batch writer
 when the receiving pools can be mapped and the transfer is eligible.
@@ -306,9 +323,10 @@ verification. Batch sizes count requests per rank after graph padding.
   Local routing can change the order of nearly tied experts.
   Other batches use the gathered path. The residual kernel can prepare the
   MXFP8 inputs from seven requests, or six with paired shared experts.
-  For 6–10 requests with paired shared experts, a four-CTA cluster per row
-  can join the attention output with the residual and prepare the MXFP8
-  expert inputs. Unsupported layouts use the existing Triton kernel.
+  For 6–10 requests with paired shared experts, the kernel can use a
+  four-CTA cluster per row. The cluster adds the attention output to the
+  residual and prepares the MXFP8 expert inputs. Other layouts use the
+  Triton kernel.
   With paired shared experts, the residual join sums both BF16 contributions
   in FP32 for all batches on this path. It then rounds the sum to
   BF16 before normalization.
@@ -333,9 +351,11 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   `get_spec_worker` to use `ErgoDSparkWorker`. The drafter shares the target's embedding and LM head.
 * The drafter uses BF16 KV, including with FP8 target KV. A unified cache keeps
   separate BF16 draft layers.
-* On TP8 generation workers, ranks exchange sampled draft blocks in full
-  sampling mode. Single-token steps after the acceptance-rate gate and the
-  DFlash block-sampler fallback still sample independently on each rank.
+* On paged TP8 generation workers, ranks exchange sampled draft blocks in
+  full sampling mode. Single-token steps after the acceptance-rate gate and
+  the DFlash block-sampler fallback still sample independently on each rank.
+* On TP16, each rank samples its own draft block. The ranks do not exchange
+  these samples.
 * On mixed-KV TP8 and DP16 generation workers, set `advanced_sampling_mode: full`
   and `enable_penalty: true` under `speculative_config` for batched verification.
   The verifier can read proposal slots directly for up to 12 requests per

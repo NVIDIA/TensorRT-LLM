@@ -430,10 +430,11 @@ class VerifyResidualPlan:
 
         self.device = device
         with torch.cuda.device(device):
-            if torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(
-                device
-            ) != (10, 3):
-                raise RuntimeError("Prepare the verification join on SM103 before capture")
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Cannot prepare the verification join during CUDA graph capture")
+            major, minor = torch.cuda.get_device_capability(device)
+            if (major, minor) != (10, 3):
+                raise RuntimeError(f"The verification join requires SM103, got SM{major}{minor}")
             self._run = cute.compile(
                 ErgoVerifyResidualKernel(),
                 *([Int64(0)] * 10),
@@ -481,8 +482,7 @@ class VerifyResidualPlan:
 class ErgoGatedResidualForExperts(OpWrapper):
     """Return the FP32 stream, BF16 pre-norm, and its linear MXFP8 expert data and scales.
 
-    The DEP16 verification plan requires PDL. If it cannot serve the input, use
-    the original stream-ordered Triton join for that target.
+    The DEP16 verification plan uses PDL. The target sets ``enable_pdl`` for the Triton fallback.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -523,7 +523,7 @@ class ErgoGatedResidualForExperts(OpWrapper):
             scales = torch.empty(branch.numel() // 32, device=branch.device, dtype=torch.uint8)
         else:
             data, scales = expert_output
-        if enable_pdl and verify_plan is not None:
+        if verify_plan is not None:
             weights = (norm_weight, branch_coeff, residual_coeff, next_weight)
             # A normal epsilon keeps rsqrt inputs normal even on a zero row.
             if (
@@ -533,7 +533,6 @@ class ErgoGatedResidualForExperts(OpWrapper):
             ):
                 verify_plan.launch(branch, residual, weights, (out, nxt, data, scales), eps)
                 return out, nxt, data, scales
-            enable_pdl = False
         _launch_gated_residual(
             prefill_sms,
             out,

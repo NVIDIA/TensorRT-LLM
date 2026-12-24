@@ -87,8 +87,11 @@ class DecodeTarget(PagedTarget):
     ) -> None:
         super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
         self._sliding: dict[int, SlidingAttention] = {}
+
+    def prepare_communication(self) -> None:
+        super().prepare_communication()
         if self._collective is not None:
-            self._prepare_projections(core, layers)
+            self._prepare_projections(self.core, self._layers)
 
     def _prepare_projections(self, core: ErgoDecoder, layers: list[LayerWeights]) -> None:
         """Choose the same router accumulation order and expert assignment on all ranks."""
@@ -233,17 +236,10 @@ class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
         mapping = self.model.model_config.mapping
         if mapping.tp_size != 8 or mapping.world_size != 8 or mapping.enable_attention_dp:
             return
-        spec = self.spec_config
         eligible = (
-            self.spec_worker is not None
-            and self.draft_model is not None
-            and spec is not None
-            and spec.use_rejection_sampling
-            and spec.rejection_sample_method == "block"
-            and spec.advanced_sampling_mode is AdvancedSamplingMode.FULL
-            and not torch.are_deterministic_algorithms_enabled()
+            not torch.are_deterministic_algorithms_enabled()
             and os.environ.get("FORCE_DETERMINISTIC") != "1"
-            and self.spec_worker.can_bind_ancestral_sampler(self.draft_model)
+            and self._can_bind_ancestral_sampler()
         )
         if all(TpMnnvlMemory.get_comm(mapping).allgather(eligible)):
             assert self.spec_worker is not None and self.draft_model is not None

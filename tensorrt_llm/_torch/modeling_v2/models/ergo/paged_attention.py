@@ -474,25 +474,18 @@ class PageStep:
 class PagedGlobalAttention:
     exchange: _HeadExchange | None = None
 
-    def __init__(
-        self,
-        config: ModelConfig,
-        layers: Iterable[int],
-        device: torch.device,
-        kv_heads: int,
-        *,
-        share_heads: bool = False,
-        generation_only: bool = False,
-    ) -> None:
+    @staticmethod
+    def staging_limits(
+        config: ModelConfig, device: torch.device, kv_heads: int, *, generation_only: bool
+    ) -> Limits:
+        """Validate the local geometry before any rank starts the head exchange."""
         if config.pretrained_config is None:
             raise ValueError("Global FP8 attention requires the model configuration")
-        self.kv_heads = kv_heads
-        self.query_heads = config.pretrained_config.num_attention_heads // (
+        query_heads = config.pretrained_config.num_attention_heads // (
             1 if config.mapping.enable_attention_dp else config.mapping.attn_tp_size
         )
-        if (kv_heads, self.query_heads) not in ((1, 4), (1, 8), (2, 16), (8, 64)):
+        if (kv_heads, query_heads) not in ((1, 4), (1, 8), (2, 16), (8, 64)):
             raise ValueError("Unsupported rank-local query and KV head counts")
-        self.layers = tuple(layers)
         max_seq = config.max_seq_len
         if not max_seq or not config.max_batch_size:
             raise ValueError("global FP8 KV requires resolved sequence and batch limits")
@@ -501,17 +494,34 @@ class PagedGlobalAttention:
         if generation_only and config.extra_attrs.get("ergo_chunked_prefill") is False:
             max_seq = min(max_seq, config.max_num_tokens)
         pages = (max_seq + 31) // 32
-        self.limits = Limits(
-            self.query_heads,
+        return Limits(
+            query_heads,
             torch.cuda.get_device_properties(device).multi_processor_count,
             pages,
             max_seq,
             config.max_batch_size,
             config.max_num_tokens,
         )
-        self.ordinals = torch.arange(pages, dtype=torch.int32, device="cpu")
+
+    def __init__(
+        self,
+        mapping: Mapping,
+        limits: Limits,
+        layers: Iterable[int],
+        device: torch.device,
+        kv_heads: int,
+        *,
+        share_heads: bool = False,
+        generation_only: bool = False,
+    ) -> None:
+        self.limits = limits
+        self.kv_heads = kv_heads
+        self.query_heads = limits.query_heads
+        self.layers = tuple(layers)
+        pages = limits.scratch_pages
         if share_heads and kv_heads == 8:
-            self.exchange = _HeadExchange.build(config.mapping, self.limits, device)
+            self.exchange = _HeadExchange.build(mapping, self.limits, device)
+        self.ordinals = torch.arange(pages, dtype=torch.int32, device="cpu")
         if self.exchange is None:
             self.key = torch.zeros((pages, kv_heads, 32, 128), dtype=torch.bfloat16, device=device)
             self.value = torch.zeros_like(self.key)
@@ -523,17 +533,17 @@ class PagedGlobalAttention:
             else None
         )
         self.ragged_workspace = (
-            RaggedWorkspace(device, config.max_batch_size)
-            if self.limits.split_capacity and max_seq >= 16384
+            RaggedWorkspace(device, limits.max_requests)
+            if self.limits.split_capacity and limits.max_sequence >= 16384
             else None
         )
         self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device=device)
         self.counter = torch.zeros(1 << 20, dtype=torch.uint8, device=device)
         enable_pdl = get_env_enable_pdl()
-        single_tep16 = self.query_heads == 4 and config.max_batch_size == 1 and enable_pdl
+        single_tep16 = self.query_heads == 4 and limits.max_requests == 1 and enable_pdl
         # The transposed kernel schedules one unit per request and KV head.
         use_transposed = (
-            generation_only and kv_heads == 8 and config.max_batch_size * kv_heads <= MAX_UNITS
+            generation_only and kv_heads == 8 and limits.max_requests * kv_heads <= MAX_UNITS
         )
         self.verify_plans = {
             r: PagedVerifyPlan.for_dp_generation(device, enable_pdl=enable_pdl)

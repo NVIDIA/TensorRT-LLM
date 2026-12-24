@@ -216,7 +216,7 @@ def verify_single_block(
     return accepted, count
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["dummy"], do_not_specialize_on_alignment=["slots"])
 def _zero_padding(
     logits, slots, dummy, rows: tl.constexpr, vocab: tl.constexpr, tile: tl.constexpr
 ):
@@ -258,7 +258,7 @@ def zero_padding_rows_inplace(
     return logits
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["src"])
 def _draft_offsets(src, dst, first, span: tl.constexpr, steps: tl.constexpr):
     k = tl.arange(0, steps)
     row = tl.program_id(0)

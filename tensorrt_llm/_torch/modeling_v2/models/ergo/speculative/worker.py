@@ -71,6 +71,7 @@ class ErgoDSparkWorker(DSparkWorker):
     _prefill_rows: tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     _tp_sample_mapping: Mapping | None = None
+    _linear_commit: Callable[..., bool] | None = None
     _ancestral_sampler: "FilteredMarkovSampler | None" = None
     block_mlp: Callable | None = None
 
@@ -152,6 +153,21 @@ class ErgoDSparkWorker(DSparkWorker):
             # Seeded floating-point sampling can differ across ranks. Agree before
             # updating penalties, advancing draft KV or finishing requests.
             accepted = _tp_leader_accepted(*accepted, self._tp_sample_mapping)
+        if (
+            self._linear_commit is not None
+            and getattr(spec_metadata, "enable_penalty", False)
+            and spec_metadata.batch_slot_ids is not None
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+            and self._linear_commit(
+                *accepted,
+                spec_metadata.batch_slot_ids,
+                spec_metadata.penalty_state,
+                spec_metadata.logit_edit_state,
+            )
+        ):
+            return accepted
         return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
 
     _linear_batch_limit = TP_LINEAR_MAX_BATCH
@@ -240,9 +256,7 @@ class ErgoDSparkWorker(DSparkWorker):
             worker=proxy(self) if batched else None,
             max_batch=self._linear_batch_limit,
         )
-        self._single_request_commit = partial(
-            commit_linear_requests, max_batch=self._linear_batch_limit
-        )
+        self._linear_commit = partial(commit_linear_requests, max_batch=self._linear_batch_limit)
 
     _single_block_verify: (
         Callable[
@@ -527,16 +541,6 @@ class ErgoDSparkWorker(DSparkWorker):
         accepted_tokens: torch.Tensor,
         gen_draft_tokens: torch.Tensor,
     ) -> torch.Tensor | None:
-        if (
-            attn_metadata.num_contexts == 0
-            and attn_metadata.num_seqs == 1
-            and spec_metadata.use_rejection_sampling
-            and not spec_metadata.wants_advanced_draft_sampling
-            and self._d2t is None
-        ):
-            from .ergo_draft_book import write_greedy_proposals
-
-            write_greedy_proposals(spec_metadata, gen_draft_tokens)
         if attn_metadata.num_contexts != 1 or attn_metadata.num_seqs != 1:
             return None
         pending = spec_metadata.context_draft

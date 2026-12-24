@@ -941,13 +941,12 @@ class ErgoRoutedExpertsKernel:
     @cute.jit
     def _produce_tokens(self, st, x_addr: Int64, x_sf_addr: Int64, h_addr: Int64, h_sf_addr: Int64,
                         done1_addr: Int64, rbase: Int32, nt: Int32, bid: Int32, nctas: Int32):  # fmt: skip
-        """cp.async of the tile's rows (128 bytes of one K block per row, 16-byte chunks into the
-        128B-swizzled K-major layout the MMA reads; 8 lanes a row so a warp instruction reads 4 whole rows)
-        and of their 4 scales (one 4-byte word a row into the scale atom). Rows past the tile's row count
-        are not loaded (their accumulator columns are never stored). Each lane's
-        ``cp.async.mbarrier.arrive.noinc`` signals the stage's full barrier once its copies landed. FC1 rows
-        are the tile's tokens of ``x``; FC2 rows are the tile's route rows of ``h``, read once the tile's
-        FC1 units are all done (acquire on the tile's counter)."""
+        """Stage token rows and scales for the MMA with ``cp.async``.
+
+        Eight lanes copy each 128-byte K block in 16-byte segments into the swizzled K-major layout.
+        The warp skips invalid rows. FC1 reads token rows from ``x``.
+        FC2 waits for all FC1 units of the tile before it reads route rows from ``h``.
+        Each lane signals the full barrier when its copies finish."""
         S = self.num_stages
         n_tile = self.n_tile
         cpl = n_tile * (KBLK // 16) // 32  # 16-byte chunks per lane and stage
@@ -1172,11 +1171,12 @@ class ErgoRoutedExpertsKernel:
     @cute.jit
     def _epi_fc1(self, rAcc, tTR_cAcc, epi_base, rcp448, warp, lane, col, h_addr: Int64, sf_slots: Int64,
                  row0, rows, mi):  # fmt: skip
-        """ReLU^2 + MXFP8 of this warp's 32-row block (one 32-block of the intermediate row) for each valid
-        token column: block amax across the warp, the scale byte by lane 0 (byte ``warp`` of the token's
-        slot in ``sf_slots``, this m-tile's = FC2's K block's slots of the tile), each lane's E4M3 byte
-        staged at its unshuffled position, then 16-byte stores (two a token row and warp). Ends with an
-        epilogue-warp barrier."""
+        """Apply squared ReLU and quantize each valid token column to MXFP8.
+
+        Each warp finds the maximum of 32 intermediate values.
+        Lane 0 writes the scale to byte ``warp`` of the token's slot in ``sf_slots``.
+        Each lane stages its E4M3 byte in column order.
+        The warp stores two 16-byte vectors per token. The four epilogue warps then synchronize."""
         epi_n = self.epi_n
         for i in cutlass.range_constexpr(cute.size(rAcc)):
             _r, n = tTR_cAcc[i]

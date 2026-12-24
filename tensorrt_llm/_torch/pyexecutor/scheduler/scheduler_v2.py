@@ -1866,20 +1866,20 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._adp_cap_held_tokens = held_cap
         # A request that waits for a prefix from an earlier pass cannot run in this pass.
         # Keep the reservation if the owner is new. Admission can still fail for that owner.
-        uncounted_ids: set[int] = {
+        prior_waiter_ids: set[int] = {
             req_id for req_id, owner_id in prefix_waits.items() if owner_id is None
         }
         starved_candidates = starved_ctx
         # Only lend the budget where an allocation failure cannot preempt the prefix owner.
         if (
             starved_ctx
-            and uncounted_ids
+            and prior_waiter_ids
             and self._lend_prefix_wait_budget
             and self.kv_cache_manager.has_cache_tier_below_gpu
             and not self.has_cp_helix
         ):
             starved_candidates = [
-                req for req in starved_ctx if req.py_request_id not in uncounted_ids
+                req for req in starved_ctx if req.py_request_id not in prior_waiter_ids
             ]
         # Reserve each remaining share before filling the budget in shortest-first order.
         starved_shares = self._starved_ctx_shares(starved_candidates, budget)
@@ -1888,6 +1888,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx_stopped = False
         num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
         self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_pass(num_ctx_candidates)
+        # Track requests already excluded from eligible_left. DEFER can revisit a request.
+        uncounted_ids = prior_waiter_ids
         eligible_left = (
             sum(
                 self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
@@ -1936,7 +1938,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # the invariant below.
                     owner_id = prefix_waits[req.py_request_id]
                     if owner_id is None or any(r.py_request_id == owner_id for r in scheduled_ctx):
-                        # It takes no share of the budget this pass.
+                        # A waiting request can still have a reservation for this pass.
                         uncount(req)
                         continue
                 # A radix probe cannot affect admission once the chunk token budget

@@ -25,8 +25,6 @@ from tensorrt_llm._torch.speculative.dflash import (
     dflash_rebased_ctx_view,
 )
 
-from .ergo_draft_book import write_greedy_proposals
-
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends import AttentionMetadata
     from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
@@ -70,7 +68,7 @@ def draft_first_block(
     spec_metadata: DFlashSpecMetadata | None,
     accepted_tokens: torch.Tensor,
 ) -> torch.Tensor | None:
-    """Return int32 [1, 8] drafts with their stored proposals, or None to keep placeholders.
+    """Return int32 [1, 8] drafts, or None to keep placeholders.
 
     The caller has stored the last prompt chunk. The first column of int32
     accepted_tokens [1, K+1] contains the sampled token at the prompt boundary.
@@ -197,7 +195,5 @@ def draft_first_block(
             return None
     if tokens.shape != (1, _BLOCK):
         return None
-    tokens = tokens.to(torch.int32)
-    if not spec_metadata.wants_advanced_draft_sampling:
-        write_greedy_proposals(spec_metadata, tokens)
-    return tokens
+    # This worker serves one request at a time. Only sampled blocks need stored probabilities.
+    return tokens.to(torch.int32)
