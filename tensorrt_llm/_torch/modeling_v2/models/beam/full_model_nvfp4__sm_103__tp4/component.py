@@ -16,36 +16,35 @@ replicated FP32 router with its diagnostic-mode all-rank agreement check, dispat
 norms, depth residuals and head -- uses that component's code on
 the checkpoint's BF16/FP32 tensors copied byte for byte. The experts stay packed:
 
-    storage   per sparse layer and projection kind, banks indexed by global expert id: packed
+    storage   each sparse layer stores up and gate together in FC1, in that order.
+              Each projection has separate scalar scales. The expert ID indexes the packed
               E2M1 codes ``[256, rows, K/2]`` u8 and E4M3 block scales in the GEMM's 128x4
               swizzled order ``[256, rows * K/16]`` u8 (the rank's slice, see ``layout``), and
               ``input_scale``, ``weight_scale_2``, ``g = 1/input_scale``, ``alpha =
               input_scale * weight_scale_2`` ``[256]`` fp32
-    compute   ``expert.nvfp4_swiglu_expert``: per selected expert, activation quantization,
-              three CUTLASS NVFP4 GEMMs and the fp32 SwiGLU, as the expert provider of
-              ``beam_dispatch_combine``; the combination (bf16 routes, fp32 ascending-expert
-              sum, x2.5, bf16) is unchanged, and the one MoE all-reduce sums the four bf16 rank
-              partials in fp32 and rounds the sum to bf16 once
+    compute   Compatible layers use device-side grouped NVFP4 dispatch. Layers with independent
+              expert input scales retain per-expert execution. Both paths combine weighted
+              BF16 routes in ascending expert order and reduce the rank partials once in FP32.
 
 Loading streams bounded tiles straight into that storage and is a transaction: metadata
 (config.json, hf_quant_config.json, every index/header entry) is validated against the whole
-model before any storage changes, and the component is usable only after every rank loaded
-every selected tensor. Packed codes, block scales and derived scalars are all registered
-parameters.
+model and expert scales are checked for dispatch compatibility before any storage changes.
+The component is usable only after every rank loaded every selected tensor. Packed codes,
+block scales and derived scalars are all registered parameters.
 """
 
 from __future__ import annotations
 
 import hashlib
-import struct
-from typing import Optional
+from typing import Mapping, Optional
 
 import torch
 from torch import nn
 
 from .. import dispatch_combine
-from .._tp4.component_bf16 import BeamCheckpointLayoutBf16Sm103Tp4, LoadError, _attr
+from .._tp4.component_bf16 import BeamCheckpointLayoutBf16Sm103Tp4, LoadError, _attr, capturing
 from . import expert as nvfp4_expert
+from . import routed_experts
 from .layout import (
     PROJECTIONS,
     QuantSpec,
@@ -71,9 +70,22 @@ from .loader import (
 BANK_FIELDS = ("weight", "weight_scale", "input_scale", "weight_scale_2", "g", "alpha")
 _KINDS = tuple(p.removesuffix("_proj") for p in PROJECTIONS)
 
+FC1_KINDS = ("up", "gate")
 
-def _f32_bits(value: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+def _supports_grouped_scales(scales: Mapping[str, Mapping[str, torch.Tensor]]) -> bool:
+    """The grouped kernel shares its input scales across experts and FC1 alpha across gate/up.
+
+    The loader calls this on the stored CPU FP32 values, after validating they are positive
+    and finite. Independently calibrated experts retain their original per-expert scales.
+    """
+    gate, up, down = (scales[kind] for kind in ("gate", "up", "down"))
+    return (
+        torch.equal(gate["input_scale"], up["input_scale"])
+        and torch.equal(gate["weight_scale_2"], up["weight_scale_2"])
+        and bool((gate["input_scale"] == gate["input_scale"][0]).all())
+        and bool((down["input_scale"] == down["input_scale"][0]).all())
+    )
 
 
 class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
@@ -87,6 +99,8 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
     validates the configuration and layout; it reads no checkpoint data.
     """
 
+    require_grouped_experts: bool = False
+
     _tensor_specs = staticmethod(tensor_specs)
     _check_partition = staticmethod(check_partition)
 
@@ -94,6 +108,7 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         self.bank_names: list = []
         self.expert_names: list = []
         experts = self.config["num_experts"]
+        packed_shapes = {}
         for spec in self.specs.values():
             if isinstance(spec, QuantSpec):
                 self.expert_names.append(spec.name)
@@ -101,20 +116,27 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
                     continue
                 rows, half = spec.local_packed_shape(self.rank)
                 _, scale_cols = spec.local_scale_shape(self.rank)
-                fields = {
-                    "weight": ((experts, rows, half), torch.uint8),
-                    "weight_scale": ((experts, swizzled_numel(rows, scale_cols)), torch.uint8),
-                    "input_scale": ((experts,), torch.float32),
-                    "weight_scale_2": ((experts,), torch.float32),
-                    "g": ((experts,), torch.float32),
-                    "alpha": ((experts,), torch.float32),
-                }
-                for field, (shape, dtype) in fields.items():
+                scale_bytes = swizzled_numel(rows, scale_cols)
+                fc1 = spec.proj.removesuffix("_proj") in FC1_KINDS
+                packed = f"layers.{spec.layer}.experts.fc1" if fc1 else spec.bank
+                count = len(FC1_KINDS) if fc1 else 1
+                if packed in packed_shapes:
+                    if packed_shapes[packed] != (rows, half, scale_bytes):
+                        raise ValueError(f"layer {spec.layer}: gate and up slices differ in shape")
+                else:
+                    packed_shapes[packed] = (rows, half, scale_bytes)
+                    for field, shape in (
+                        ("weight", (experts, count * rows, half)),
+                        ("weight_scale", (experts, count * scale_bytes)),
+                    ):
+                        data = torch.empty(shape, dtype=torch.uint8, device=self.device)
+                        self.register_parameter(
+                            _attr(f"{packed}.{field}"), nn.Parameter(data, requires_grad=False)
+                        )
+                for field in BANK_FIELDS[2:]:
+                    data = torch.empty(experts, dtype=torch.float32, device=self.device)
                     self.register_parameter(
-                        _attr(f"{spec.bank}.{field}"),
-                        nn.Parameter(
-                            torch.empty(shape, dtype=dtype, device=self.device), requires_grad=False
-                        ),
+                        _attr(f"{spec.bank}.{field}"), nn.Parameter(data, requires_grad=False)
                     )
                 self.bank_names.append(spec.bank)
                 continue
@@ -126,6 +148,7 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
             self.register_parameter(_attr(spec.name), param)
         #: Per sparse layer, per global expert: gate and up input scales bitwise equal.
         self._shared_fc1: dict = {}
+        self._grouped_layers: set[int] = set()
 
     # ------------------------------------------------------------------ storage
 
@@ -139,20 +162,49 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         return getattr(self, _attr(name))
 
     def bank(self, bank: str, field: str = "weight") -> torch.Tensor:
-        """The current ``[256, ...]`` storage of one field of one sparse layer's expert bank."""
+        """Return an expert bank or a projection view into the packed FC1 parameter."""
         if field not in BANK_FIELDS:
             raise ValueError(f"unknown bank field {field!r}; expected one of {BANK_FIELDS}")
+        if field in ("weight", "weight_scale"):
+            stem, kind = bank.rsplit(".", 1)
+            if kind in FC1_KINDS:
+                fused = getattr(self, _attr(f"{stem}.fc1.{field}"))
+                return fused.chunk(len(FC1_KINDS), dim=1)[FC1_KINDS.index(kind)]
         return getattr(self, _attr(f"{bank}.{field}"))
 
-    def expert_bank(self, layer: int) -> dict:
-        """``{"gate"|"up"|"down": {field: [256, ...] storage}}`` of sparse layer ``layer``."""
+    def _check_sparse_layer(self, layer: int) -> None:
         self._check_usable(layer)
         if not self.schedule.is_sparse(layer):
             raise ValueError(f"layer {layer} has a dense feed-forward")
+
+    def expert_bank(self, layer: int) -> dict:
+        """Return one view per projection for per-expert dispatch."""
+        self._check_sparse_layer(layer)
         return {
             kind: {f: self.bank(f"layers.{layer}.experts.{kind}", f) for f in BANK_FIELDS}
             for kind in _KINDS
         }
+
+    def expert_operands(self, layer: int) -> routed_experts.ExpertOperands:
+        """Read the current parameters directly, including after a storage replacement."""
+        self._check_sparse_layer(layer)
+        base = f"layers.{layer}.experts."
+        fc1 = self.bank(base + "fc1")
+        down = self.bank(base + "down")
+        return routed_experts.ExpertOperands(
+            fc1_weight=fc1.view(torch.int64),
+            fc1_block_scales=self.bank(base + "fc1", "weight_scale")
+            .view(*fc1.shape[:2], -1)
+            .view(torch.int32),
+            fc1_alpha=self.bank(base + "gate", "alpha"),
+            fc1_input_scale_inv=self.bank(base + "gate", "g")[0],
+            fc2_weight=down.view(torch.int64),
+            fc2_block_scales=self.bank(base + "down", "weight_scale")
+            .view(*down.shape[:2], -1)
+            .view(torch.int32),
+            fc2_alpha=self.bank(base + "down", "alpha"),
+            fc2_input_scale_inv=self.bank(base + "down", "g"),
+        )
 
     # ------------------------------------------------------------------ loading
 
@@ -193,7 +245,9 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
             "source_sha256": digest.hexdigest() if digest is not None else None,
         }
 
-    def _load_scalars(self, catalog, reader, layer: int) -> dict:
+    def _read_layer_scales(
+        self, catalog: SafetensorsCatalog, reader: TileReader, layer: int
+    ) -> tuple[dict, bool]:
         experts = [s for s in self.specs.values() if isinstance(s, QuantSpec) and s.layer == layer]
         names = [s.name + suffix for s in experts for suffix in (".input_scale", ".weight_scale_2")]
         values = read_scalars(catalog, reader, names)
@@ -201,30 +255,45 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         if bad:
             raise CheckpointFormatError(f"non-finite or non-positive scalars: {bad[:4]}")
         n_experts = self.config["num_experts"]
-        shared = [False] * n_experts
+        stored = {}
         for kind in _KINDS:
-            s = torch.empty(n_experts, dtype=torch.float32)
-            w2 = torch.empty(n_experts, dtype=torch.float32)
-            for e in range(n_experts):
-                p = f"model.layers.{layer}.mlp.experts.{e}.{kind}_proj"
-                s[e], w2[e] = values[p + ".input_scale"], values[p + ".weight_scale_2"]
-            g = torch.ones(n_experts, dtype=torch.float32) / s
-            alpha = s * w2
+            prefix = [f"model.layers.{layer}.mlp.experts.{e}.{kind}_proj" for e in range(n_experts)]
+            stored[kind] = {
+                field: torch.tensor(
+                    [values[f"{p}.{field}"] for p in prefix], dtype=torch.float32, device="cpu"
+                )
+                for field in ("input_scale", "weight_scale_2")
+            }
+        # MV2-EXCEPTION(routing): only the checkpoint tensors reveal whether the grouped
+        # kernel can share scales. Reject incompatible graphs before loading bulk weights.
+        grouped = _supports_grouped_scales(stored)
+        if self.require_grouped_experts and not grouped:
+            raise CheckpointFormatError(
+                f"Beam layer {layer} needs per-expert scales; disable decode CUDA graphs "
+                "to run this checkpoint with eager expert dispatch"
+            )
+        return stored, grouped
+
+    def _load_scalars(self, layer: int, stored: dict, grouped: bool) -> dict:
+        for kind, fields in stored.items():
+            s, w2 = fields["input_scale"], fields["weight_scale_2"]
             bank = f"layers.{layer}.experts.{kind}"
             for field, value in (
                 ("input_scale", s),
                 ("weight_scale_2", w2),
-                ("g", g),
-                ("alpha", alpha),
+                ("g", torch.ones_like(s) / s),
+                ("alpha", s * w2),
             ):
                 self.bank(bank, field).copy_(value)
-        for e in range(n_experts):
-            p = f"model.layers.{layer}.mlp.experts.{e}."
-            shared[e] = _f32_bits(values[p + "gate_proj.input_scale"]) == _f32_bits(
-                values[p + "up_proj.input_scale"]
-            )
+        shared = (stored["gate"]["input_scale"] == stored["up"]["input_scale"]).tolist()
         self._shared_fc1[layer] = shared
-        return {"scalars": len(values), "gate_up_input_scales_shared": sum(shared)}
+        if grouped:
+            self._grouped_layers.add(layer)
+        return {
+            "scalars": sum(t.numel() for fields in stored.values() for t in fields.values()),
+            "gate_up_input_scales_shared": sum(shared),
+            "grouped_dispatch": grouped,
+        }
 
     def _validate_catalog(
         self, checkpoint_dir: str, catalog: SafetensorsCatalog, stored: dict
@@ -235,11 +304,13 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         return {
             "recipe": recipe,
             "contract": dict(nvfp4_expert.CONTRACT),
+            "grouped_contract": dict(routed_experts.CONTRACT),
             "expert_projections": len(self.expert_names),
         }
 
     def _reset_loaded_state(self) -> None:
         self._shared_fc1 = {}
+        self._grouped_layers = set()
 
     @staticmethod
     def _entry_name(spec: TensorSpec | QuantSpec) -> str:
@@ -260,13 +331,17 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         record.pop("slot")
         return record
 
-    def _load_extra(self, catalog: SafetensorsCatalog, reader: TileReader) -> dict:
-        scalars = {
-            layer: self._load_scalars(catalog, reader, layer)
+    def _read_expert_scales(self, catalog: SafetensorsCatalog, reader: TileReader) -> dict:
+        return {
+            layer: self._read_layer_scales(catalog, reader, layer)
             for layer in self.layers
             if self.schedule.is_sparse(layer)
         }
-        return {"scalars": scalars}
+
+    def _load_extra(self, scales: dict) -> dict:
+        return {
+            "scalars": {layer: self._load_scalars(layer, *data) for layer, data in scales.items()}
+        }
 
     # ------------------------------------------------------------------ computations
 
@@ -275,21 +350,34 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         """Normalized input ``[T, hidden]`` -> MoE output after the one all-reduce.
 
         The replicated FP32 router, the diagnostic-mode all-rank agreement on its input, ids
-        and weights and the combination are the BF16 component's; each selected expert runs
-        ``expert.nvfp4_swiglu_expert`` on this rank's packed slice. The rank partials are
+        and weights are the BF16 component's. Grouped and per-expert dispatch both use
+        this rank's packed weights and stored scales. The rank partials are
         reduced once, in FP32, then rounded to BF16.
         """
         routing = self.route(layer, h)
         ids, weights = routing["ids"], routing["weights"]
         if self.diagnostics:
             self._digests_agree((h, ids, weights))
-        bank = self.expert_bank(layer)
-        shared = self._shared_fc1[layer]
+        if layer in self._grouped_layers:
+            local = routed_experts.nvfp4_routed_experts(
+                h,
+                ids,
+                weights,
+                self.expert_operands(layer),
+                tune_max_rows=routed_experts.EXPERTS_PER_TOKEN * self.max_tokens,
+            )
+        else:
+            if capturing():
+                raise RuntimeError(
+                    f"Beam layer {layer} has independently calibrated expert scales and requires eager dispatch"
+                )
+            bank = self.expert_bank(layer)
+            shared = self._shared_fc1[layer]
 
-        def provider(expert_id: int, rows: torch.Tensor) -> torch.Tensor:
-            return nvfp4_expert.nvfp4_swiglu_expert(rows, bank, expert_id, shared[expert_id])
+            def provider(expert_id: int, rows: torch.Tensor) -> torch.Tensor:
+                return nvfp4_expert.nvfp4_swiglu_expert(rows, bank, expert_id, shared[expert_id])
 
-        local = dispatch_combine.dispatch_and_combine(h, ids, weights, provider)
+            local = dispatch_combine.dispatch_and_combine(h, ids, weights, provider)
         # The four BF16 rank partials are summed once in FP32 and the sum is rounded once.
         out = self.all_reduce(local.float()).to(torch.bfloat16)
         return out

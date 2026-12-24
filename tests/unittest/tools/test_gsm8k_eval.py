@@ -24,6 +24,7 @@ import dataclasses
 import errno
 import json
 import os
+import signal
 import subprocess
 import sys
 from contextlib import contextmanager, nullcontext
@@ -530,6 +531,68 @@ def test_completed_run_score_threshold(tmp_path):
         records.verdict(summary, min_correct=3)
 
 
+@pytest.mark.parametrize(
+    "second,completion,expected",
+    [
+        ({"num_spec_steps": 3, "total_accepted_draft_tokens": 0}, 300, 2.0),
+        (None, 1, 5.0),
+        (None, 2, None),
+        (None, True, None),
+        ({"num_spec_steps": 0, "total_accepted_draft_tokens": 0}, 1, None),
+        ("invalid", 1, None),
+    ],
+)
+def test_dflash_acceptance_length_counts_only_completed_scored_requests(
+    tmp_path, second, completion, expected
+):
+    problems = [_problem(0), _problem(1)]
+    ledger = _ledger(tmp_path / "ledger.jsonl", problems)
+    failed = _record(problems[0], status=records.ERROR)
+    failed["speculative_decoding"] = {
+        "num_spec_steps": 10,
+        "total_accepted_draft_tokens": 70,
+    }
+    ledger.append(failed)
+    first = {"num_spec_steps": 1, "total_accepted_draft_tokens": 4}
+    for problem, stats, tokens in zip(problems, [first, second], [300, completion]):
+        payload = json.loads(_payload(completion=tokens))
+        if stats is not None:
+            payload["choices"][0]["speculative_decoding"] = stats
+        status, error, fields = records.interpret_reply(200, json.dumps(payload))
+        assert status == records.OK and error is None
+        ledger.append(
+            records.make_record(
+                problem,
+                {"model": "served", "messages": []},
+                status,
+                error,
+                fields,
+                identity="run",
+                attempt=1,
+                started_at="t0",
+                finished_at="t1",
+                latency_s=1,
+            )
+        )
+    summary = records.summarize(ledger.load(), problems, protocol.PROTOCOL_ID)
+    assert records.verdict(summary, 2)["passed"]
+    if expected is None:
+        with pytest.raises(ValueError, match=f"missing valid DFlash counters.*{problems[1].id}"):
+            records.measured_acceptance_length(summary)
+    else:
+        assert records.measured_acceptance_length(summary) == expected
+
+
+def test_dflash_acceptance_length_requires_a_measured_step():
+    problem = _problem(0)
+    reply = _record(problem)
+    reply["completion_tokens"] = 1
+    state = records.LedgerState(completed={problem.id: reply})
+    summary = records.summarize(state, [problem], protocol.PROTOCOL_ID)
+    with pytest.raises(ValueError, match="no DFlash verification steps"):
+        records.measured_acceptance_length(summary)
+
+
 def test_reasoning_only_reply_is_a_visible_parse_failure():
     record = _record(_problem(0), content=None)
     assert (record["status"], record["parse_status"], record["correct"]) == (
@@ -610,7 +673,7 @@ def test_ledger_moves_an_interrupted_last_line_aside(tmp_path):
 def test_non_object_reply_is_recorded_as_error(payload):
     status, error, fields = records.interpret_reply(200, json.dumps(payload))
     assert status == records.ERROR
-    assert error.startswith("malformed reply:")
+    assert error is not None and error.startswith("malformed reply:")
     assert fields == {"http_status": 200}
 
 
@@ -749,9 +812,88 @@ def test_failed_append_does_not_complete_or_corrupt_previous_record(tmp_path, mo
     assert set(ledger.load().completed) == {p.id for p in problems}
 
 
+def test_beam_scale_identity_uses_the_effective_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "TRTLLM_MODELING_V2_KV_CACHE_SCALES"
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    config = recipe / "config.yaml"
+    config.write_text("max_seq_len: 69632\n")
+    bundled = recipe / "scales.json"
+    override = tmp_path / "scales.json"
+    bundled.write_text('{"target": {"layers": 52, "scale": 2}}')
+    override.write_text('{"target": {"layers": 52, "scale": 4}}')
+    args = eval_gsm8k.build_parser().parse_args(
+        ["--model", "model", "--config", str(config), "--output-dir", "out", "--dataset-dir", "."]
+    )
+    assert "kv_scales_sha256" not in eval_gsm8k._managed(args)[0].settings
+    monkeypatch.setenv(key, "scales.json")
+    with pytest.raises(runner.EvaluationError, match="absolute path"):
+        eval_gsm8k._managed(args)
+    monkeypatch.setenv(key, str(override))
+    assert eval_gsm8k._managed(args)[0].settings["kv_scales_sha256"] == protocol.sha256_file(
+        override
+    )
+    args.server_env = [(key, str(bundled))]
+    explicit = eval_gsm8k._managed(args)[0].settings
+    assert explicit["kv_scales_sha256"] == protocol.sha256_file(bundled)
+    assert str(bundled) not in json.dumps(explicit)
+    args.server_env = [(key, str(override))]
+    config.write_text(f"max_seq_len: 69632\nenv_overrides:\n  {key}: {bundled}\n")
+    assert eval_gsm8k._managed(args)[0].settings["kv_scales_sha256"] == protocol.sha256_file(
+        bundled
+    )
+    bundled.unlink()
+    with pytest.raises(runner.EvaluationError, match="cannot read KV-cache scales") as exc:
+        eval_gsm8k._managed(args)
+    assert "recipe/scales.json" not in str(exc.value)
+
+
+@pytest.mark.parametrize("inherited", [signal.SIG_IGN, signal.SIG_DFL])
+def test_evaluator_respects_inherited_hangup_policy(monkeypatch, inherited):
+    def run(**kwargs):
+        expected = signal.SIG_IGN if inherited == signal.SIG_IGN else eval_gsm8k._interrupt
+        assert signal.getsignal(signal.SIGHUP) == expected
+        assert signal.getsignal(signal.SIGTERM) == eval_gsm8k._interrupt
+        return {"verdict": {"passed": True, "problems": []}}
+
+    monkeypatch.setattr(runner, "run", run)
+    args = ["--endpoint", "http://unused", "--dataset-dir", ".", "--output-dir", "."]
+    previous = signal.signal(signal.SIGHUP, inherited)
+    try:
+        assert eval_gsm8k.main(args) == 0
+        assert signal.getsignal(signal.SIGHUP) == inherited
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+
+@pytest.mark.parametrize("option", ["--config", "--extra_llm_api_options"])
+def test_generated_recipe_rejects_explicit_config_before_setup(tmp_path, option):
+    for args in [(option, "other.yaml"), (f"{option}=other.yaml",)]:
+        managed = runner.ManagedServer(
+            argv=("trtllm-serve", "model", *args), env={}, generated_config="max_batch_size: 1"
+        )
+        with pytest.raises(runner.EvaluationError, match="generated_config.*" + option):
+            runner.run(
+                dataset_dir=tmp_path / "absent",
+                output_dir=tmp_path / "output",
+                concurrency=1,
+                time_budget_s=60,
+                managed=managed,
+            )
+        assert not (tmp_path / "output").exists()
+
+
 def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, monkeypatch, capfd):
     config = tmp_path / "config.yaml"
+    monkeypatch.delenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", raising=False)
     config.write_text("max_batch_size: 1\nmax_seq_len: 69632\n")
+    monkeypatch.setenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", str(tmp_path / "kv.json"))
+    scales = tmp_path / "kv.json"
+    scales.write_text('{"target": {"layers": 52, "scale": 2}}')
     output = tmp_path / "results"
     problems = [_problem(0), _problem(1)]
     monkeypatch.setattr(protocol, "load_problems", lambda *args: (problems, {}))
@@ -762,6 +904,8 @@ def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, m
 
     @contextmanager
     def launch(argv, env, log_path):
+        assert argv.count("--config") == 1
+        assert argv[argv.index("--config") + 1] == str(config)
         launches.append(dict(env))
         yield SimpleNamespace(poll=lambda: None)
 
@@ -814,13 +958,14 @@ def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, m
         )
         == 2
     )
+    # Reject a calibration change before launching another server or reusing replies.
+    scales.write_text('{"target": {"layers": 52, "scale": 4}}')
+    rotated = ["--server-env", "MODE=second", "--server-env", "HF_TOKEN=fake-new-secret"]
+    assert eval_gsm8k.main(common + rotated) == 2
+    assert len(launches) == 1
+    scales.write_text('{"target": {"layers": 52, "scale": 2}}')
     # Reordering overrides and rotating their values preserve the resume identity.
-    assert (
-        eval_gsm8k.main(
-            common + ["--server-env", "MODE=second", "--server-env", "HF_TOKEN=fake-new-secret"]
-        )
-        == 0
-    )
+    assert eval_gsm8k.main(common + rotated) == 0
     manifest = json.loads((output / "run_manifest.json").read_text())
     assert manifest["identity_sha256"] == first["identity_sha256"]
     assert manifest["attempts"][1]["already_completed"] == 1
@@ -833,6 +978,7 @@ def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, m
     assert all(item["server_env_names"] == ["HF_TOKEN", "MODE"] for item in settings)
     assert all("server_env" not in item for item in settings)
     captured = capfd.readouterr()
+    assert "use a fresh output directory" in captured.err
     persisted = "".join(path.read_text() for path in output.iterdir()) + captured.out + captured.err
     for secret in (
         "fake-old-secret",
@@ -910,6 +1056,8 @@ def test_managed_run_owns_directory_and_removes_stale_address(tmp_path, monkeypa
     @contextmanager
     def launch(argv, env, log_path):
         assert not addr.exists()
+        assert argv.count("--config") == 1
+        assert Path(argv[argv.index("--config") + 1]).read_text() == "original recipe"
         manifest = (tmp_path / "run_manifest.json").read_bytes()
         # An independent process cannot acquire the lock while the server is alive.
         child = subprocess.run(
@@ -946,13 +1094,24 @@ with open(sys.argv[1], 'a') as lock:
         ),
         post=AsyncMock(return_value=(200, _payload())),
     )
-    managed = runner.ManagedServer(argv=("trtllm-serve", "model"), env={})
+    managed = runner.ManagedServer(
+        argv=("trtllm-serve", "model"), env={}, generated_config="original recipe"
+    )
     if interrupt:
         with pytest.raises(KeyboardInterrupt):
             runner.run(**options, managed=managed, deps=deps)
     else:
         result = runner.run(**options, managed=managed, deps=deps)
         assert result["verdict"]["passed"]
+    with pytest.raises(runner.EvaluationError, match="different|identity"):
+        runner.run(
+            **options,
+            managed=runner.ManagedServer(
+                argv=managed.argv, env={}, generated_config="different recipe"
+            ),
+            deps=deps,
+        )
+    assert [p.read_text() for p in tmp_path.glob("recipe-*.yaml")] == ["original recipe"]
     # Both normal exit and interruption release ownership without deleting the lock inode.
     with runner._output_lock(tmp_path):
         assert (tmp_path / ".lock").is_file()

@@ -57,6 +57,7 @@ import math
 import os
 import signal
 import sys
+from contextlib import ExitStack
 from typing import Any, Optional, Sequence
 
 from gsm8k_eval import protocol, runner
@@ -204,6 +205,8 @@ def _managed(args: argparse.Namespace) -> tuple[runner.ManagedServer, Optional[i
     if not isinstance(config, dict):
         raise runner.EvaluationError(f"{args.config} is not a YAML mapping")
     argv = ["trtllm-serve", args.model, "--config", args.config]
+    if args.served_model_name is not None:
+        argv += ["--served_model_name", args.served_model_name]
     if args.chat_template:
         argv += ["--chat_template", args.chat_template]
     env = dict(os.environ)
@@ -218,6 +221,19 @@ def _managed(args: argparse.Namespace) -> tuple[runner.ManagedServer, Optional[i
         else None,
         "server_env_names": sorted({name for name, _ in args.server_env}),
     }
+    # Worker env_overrides take precedence over the server process environment.
+    key = "TRTLLM_MODELING_V2_KV_CACHE_SCALES"
+    overrides = config.get("env_overrides") or {}
+    if not isinstance(overrides, dict):
+        raise runner.EvaluationError("env_overrides must be a mapping")
+    scale_path = overrides.get(key, env.get(key))
+    if scale_path is not None:
+        if not isinstance(scale_path, str) or not os.path.isabs(scale_path):
+            raise runner.EvaluationError(f"{key} must be an absolute path")
+        try:
+            settings["kv_scales_sha256"] = protocol.sha256_file(scale_path)
+        except OSError as error:
+            raise runner.EvaluationError(f"cannot read KV-cache scales: {error.strerror}") from None
     batch, seq = config.get("max_batch_size"), config.get("max_seq_len")
     runner.check_max_seq_len(seq)
     return (
@@ -262,23 +278,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 }
             elif concurrency is None:
                 concurrency = DEFAULT_CONCURRENCY
-        signal.signal(signal.SIGTERM, _interrupt)
-        summary = runner.run(
-            dataset_dir=args.dataset_dir,
-            output_dir=args.output_dir,
-            num_questions=args.num_questions,
-            concurrency=concurrency,
-            time_budget_s=args.time_budget_s,
-            endpoint=args.endpoint,
-            served_model=args.served_model_name,
-            managed=managed,
-            max_seq_len=max_seq_len,
-            min_correct=args.min_correct,
-            request_timeout_s=args.request_timeout_s,
-            chat_template_kwargs=args.chat_template_kwargs,
-            identity_extra=identity_extra,
-            attempt_extra={"client_concurrency": concurrency},
-        )
+        with ExitStack() as handlers:
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                # Preserve the hangup policy inherited from nohup.
+                if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                    continue
+                previous = signal.signal(sig, _interrupt)
+                handlers.callback(signal.signal, sig, previous)
+            summary = runner.run(
+                dataset_dir=args.dataset_dir,
+                output_dir=args.output_dir,
+                num_questions=args.num_questions,
+                concurrency=concurrency,
+                time_budget_s=args.time_budget_s,
+                endpoint=args.endpoint,
+                served_model=args.served_model_name,
+                managed=managed,
+                max_seq_len=max_seq_len,
+                min_correct=args.min_correct,
+                request_timeout_s=args.request_timeout_s,
+                chat_template_kwargs=args.chat_template_kwargs,
+                identity_extra=identity_extra,
+                attempt_extra={"client_concurrency": concurrency},
+            )
         for problem in summary["verdict"]["problems"]:
             print(f"problem: {problem}", file=sys.stderr)
         return 0 if summary["verdict"]["passed"] else 1

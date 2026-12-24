@@ -94,6 +94,14 @@ def interpret_reply(
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         return ERROR, f"malformed reply: {error}", fields
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
+    stats = choices[0].get("speculative_decoding")
+    if isinstance(stats, dict):
+        fields["speculative_decoding"] = {
+            key: stats.get(key) for key in ("num_spec_steps", "total_accepted_draft_tokens")
+        }
+    elif stats is not None:
+        # A malformed counter payload must not look like an omitted one.
+        fields["speculative_decoding"] = {}
     finish = choices[0].get("finish_reason")
     fields.update(
         content=content,
@@ -173,6 +181,7 @@ def make_record(
         "reasoning_chars": None,
         "reasoning_sha256": None,
         "usage": None,
+        "speculative_decoding": None,
         "prompt_tokens": None,
         "completion_tokens": None,
         "parsed_answer": score.parsed,
@@ -352,7 +361,41 @@ def summarize(
     def ids(predicate) -> list[str]:
         return [q["id"] for q in per_question if predicate(q)]
 
+    valid = []
+    missing_counter_ids = []
+    for problem in problems:
+        record = state.completed.get(problem.id)
+        stats = record.get("speculative_decoding") if record else None
+        if (
+            isinstance(stats, dict)
+            and type(stats.get("num_spec_steps")) is int
+            and stats["num_spec_steps"] > 0
+            and type(stats.get("total_accepted_draft_tokens")) is int
+            and stats["total_accepted_draft_tokens"] >= 0
+        ):
+            valid.append(stats)
+        elif (
+            stats is None
+            and record is not None
+            and record["status"] == OK
+            and record["finish_reason"] == "stop"
+            and type(record["completion_tokens"]) is int
+            and record["completion_tokens"] == 1
+        ):
+            # The first token can finish the reply before DFlash gets a verification step.
+            continue
+        else:
+            missing_counter_ids.append(problem.id)
+    steps = sum(c["num_spec_steps"] for c in valid)
+    accepted = sum(c["total_accepted_draft_tokens"] for c in valid)
     return {
+        "speculative_decoding": {
+            "requests_with_counters": len(valid),
+            "missing_counter_ids": missing_counter_ids,
+            "num_spec_steps": steps,
+            "total_accepted_draft_tokens": accepted,
+            "mean_acceptance_length": 1 + accepted / steps if steps else None,
+        },
         "protocol_id": protocol_id,
         "distinct_completed": len(completed),
         "status_counts": dict(sorted(counts.items())),
@@ -369,6 +412,17 @@ def summarize(
         "completion_tokens": {"sum": sum(tokens), "max": max(tokens)} if tokens else None,
         "per_question": per_question,
     }
+
+
+def measured_acceptance_length(summary: Mapping[str, Any]) -> float:
+    """Pool measured verification steps, allowing normal one-token stops without counters."""
+    stats = summary["speculative_decoding"]
+    if missing := stats["missing_counter_ids"]:
+        raise ValueError(f"missing valid DFlash counters for: {', '.join(missing)}")
+    measured = stats["mean_acceptance_length"]
+    if measured is None:
+        raise ValueError("no DFlash verification steps were measured")
+    return measured
 
 
 def _distribution(values: Sequence[float]) -> Optional[dict[str, float]]:

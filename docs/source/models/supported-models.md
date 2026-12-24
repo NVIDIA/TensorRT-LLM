@@ -71,14 +71,6 @@ The following is a table of supported models for the PyTorch backend:
 | `T5ForConditionalGeneration`         | T5, Flan-T5, ByT5                  | `google/flan-t5-small`                       |
 | `WhisperForConditionalGeneration`    | Whisper                            | `openai/whisper-large-v3`                    |
 
-
-Beam uses the experimental ModelingV2/StairCase path on **four GB300 GPUs** with
-NVFP4 experts, TP4/EP1 and BF16 KV cache. This checkout supports eager baseline
-serving through `trtllm-serve` and `LLM()`, with overlap scheduling disabled.
-Speculative decoding, FP8 KV cache, disaggregated serving, Dynamo and CUDA graphs
-are outside this baseline. Follow the [Beam deployment guide](../deployment-guide/deployment-guide-for-beam-on-trtllm.md)
-for its configuration and build requirements; an older release image may not include it.
-
 ## Models Supported outside main branch
 
 Some newly released models are first supported on a dedicated feature branch, with release
@@ -104,6 +96,7 @@ statuses for the same architecture in the two matrices.
 
 | Model Architecture/Feature       | Overlap Scheduler | CUDA Graph | Attention Data Parallelism | Disaggregated Serving | Chunked Prefill | Speculative Decoding [^18] | Torch Sampler | KV Cache Reuse | Sliding Window Attention | Logits Post Processor | Guided Decoding |
 | -------------------------------- | ----------------- | ---------- | -------------------------- | --------------------- | --------------- | -------------------------- | ------------- | -------------- | ------------------------ | --------------------- | --------------- |
+| `BeamForCausalLM`                | Yes               | Yes (decode only) | No                         | No                    | Yes             | DFlash (DFlash2, greedy)   | Yes           | Yes            | Yes                      | Untested              | Untested        |
 | `DeepseekV3ForCausalLM`          | Yes               | Yes        | Yes                        | Yes                   | Yes [^1]        | MTP                        | Yes           | Yes [^2]       | N/A                      | Yes                   | Yes             |
 | `DeepseekV32ForCausalLM`         | Yes               | Yes        | Yes                        | Yes                   | Yes             | MTP                        | Yes           | Yes            | N/A                      | Yes                   | Yes             |
 | `GlmMoeDsaForCausalLM`           | Yes               | Yes        | Yes                        | Yes                   | Yes             | MTP                        | Yes           | Yes            | N/A                      | Yes                   | Yes             |

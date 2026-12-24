@@ -129,7 +129,15 @@ class ResponseChannel:
         Returns:
             ``(request_id, response, queue)`` triples for ``deliver``.
         """
-        return [(req_id, resp, self.result_wait_queues.get(req_id)) for req_id, resp in responses]
+        routed = []
+        for req_id, resp in responses:
+            # Local pickup and Ray forwarding use the same parent ID for all sequences.
+            key = resp.request_id if type(resp) is LlmResponse else req_id
+            routed.append((key, resp, self.result_wait_queues.get(key)))
+            if type(resp) is LlmResponse and resp.ends_sequence_group:
+                # The error retains its queue even if a sibling never retires.
+                self.release(key)
+        return routed
 
     def _ordered_responses(
         self, routed: Iterable[tuple[int, LlmResponse, ActorHandle | None]]
@@ -158,13 +166,12 @@ class ResponseChannel:
                 return
             if self.ordered_postproc:
                 routed = self._ordered_responses(routed)
-            for req_id, resp, result_wait_queue in routed:
+            for key, resp, result_wait_queue in routed:
                 # A sequence group's responses all carry its parent's id; one
                 # bucket keeps them in delivery order, ahead of its error. That
                 # error ends the client's result, so no token of that client
                 # follows it, even after a reader took the error, until
                 # ``retire``. A later request reusing the key reopens it.
-                key = resp.request_id if type(resp) is LlmResponse else req_id
                 if type(resp) is LlmResponse:
                     if resp.ends_sequence_group:
                         self._ended.pop(key, None)
