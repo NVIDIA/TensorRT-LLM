@@ -5,7 +5,12 @@ from dataclasses import replace
 
 import torch
 
-from .lora_test_utils import CUDAGraphLoRATestParams, compare_cuda_graph_lora_params_filler
+from .lora_test_utils import (
+    CUDAGraphLoRATestParams,
+    compare_cuda_graph_lora_params_filler,
+    compare_grouped_gemm_params,
+    create_grouped_gemm_params_filler_input,
+)
 
 
 def test_lora_cuda_graph_params_filling_kernel_special_cases():
@@ -60,3 +65,26 @@ def test_lora_cuda_graph_params_filling_kernel_special_cases():
     mask[-1, -4] = False
     test_params6 = replace(test_params5, layer_module_mask=mask)
     compare_cuda_graph_lora_params_filler(test_params6)
+
+    # test one module with max_lora_size equal to the kernel block size (256, 288 and 320 threads).
+    # A batch without LoRA runs first. Its blocks write a row count of 0 to shared memory.
+    for max_lora_size in (256, 288, 320):
+        test_params7 = CUDAGraphLoRATestParams(
+            batch_slot_ids=list(range(4)) * 4,
+            input_hidden_size=4096,
+            slot_ranks=[8] * max_lora_size,
+            max_lora_rank=8,
+            output_hidden_sizes=[4096],
+            layer_module_mask=None,
+            dtype=torch.bfloat16,
+            seed=42,
+        )
+        no_lora_params = replace(test_params7, batch_slot_ids=[max_lora_size] * 1024)
+        no_lora_input, no_lora_layer = create_grouped_gemm_params_filler_input(no_lora_params)
+        test_input, layer = create_grouped_gemm_params_filler_input(test_params7)
+        no_lora_layer._prepare_grouped_gemm_buffers_fused(no_lora_input)
+        output_fused = layer._prepare_grouped_gemm_buffers_fused(test_input)
+        output_pytorch = layer.prepare_grouped_gemm_buffers(test_input)
+        compare_grouped_gemm_params(
+            output_fused, output_pytorch, test_input, params_to_store_msg=None
+        )
