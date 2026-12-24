@@ -1450,7 +1450,21 @@ std::vector<Slot> StorageManager::allocatePreferring(
     {
         return pg.allocateMultiple(numSlots, domain);
     }
-    std::vector<Slot> slots = pg.allocateMultiple(std::min(numSlots, pg.numFreeSlots(domain)), domain);
+    std::vector<Slot> slots;
+    slots.reserve(slotCountToSizeT(numSlots));
+    auto releaseGuard = FuncGuard(
+        [&]() noexcept
+        {
+            for (auto& slot : slots)
+            {
+                pg.release(std::move(slot));
+            }
+        });
+    auto preferred = pg.allocateMultiple(std::min(numSlots, pg.numFreeSlots(domain)), domain);
+    for (auto& slot : preferred)
+    {
+        slots.push_back(std::move(slot));
+    }
     for (LocalityDomainId d{0}; d < pg.numLocalityDomains(); ++d)
     {
         SlotCount const missing = numSlots - slotCountValueFromSize(slots.size());
@@ -1459,8 +1473,12 @@ std::vector<Slot> StorageManager::allocatePreferring(
             continue;
         }
         auto more = pg.allocateMultiple(std::min(missing, pg.numFreeSlots(d)), d);
-        std::move(more.begin(), more.end(), std::back_inserter(slots));
+        for (auto& slot : more)
+        {
+            slots.push_back(std::move(slot));
+        }
     }
+    releaseGuard.cancel();
     return slots;
 }
 
@@ -5556,7 +5574,6 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     pg.resizePools(newNumSlots, localityDomainId);
     finishShrinkGuard.cancel();
     allocator.compactRecycledStorage();
-    allocator.scrubEvents();
 }
 
 SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
@@ -5873,7 +5890,11 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         _handOffEvictedPages(toDrop, level);
     }
 
-    // From prepareForShrink through shrinkPoolsLive, leaving an unfinished shrink or mismatched
+    // Prepare allocator before arming shrinkGuard: prepareForShrink() reserves mOverflowSlots
+    // before mutating allocator state, so a std::bad_alloc there leaves layout unchanged.
+    allocator.prepareForShrink(newNumSlots);
+
+    // From here through shrinkPoolsLive, leaving an unfinished shrink or mismatched
     // allocator/backing capacity would corrupt future allocations and accounting. Poison KVCM2 if
     // an unexpected exception escapes before both the allocator and pool backing are updated.
     auto shrinkGuard = FuncGuard(
@@ -5882,8 +5903,6 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
             Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
                 "exception left SlotAllocator and pool backing inconsistent during tail shrink");
         });
-
-    allocator.prepareForShrink(newNumSlots);
 
     // Reclaim unreserved retained copies in [newNumSlots, activeSlots).
     for (auto it : tailRetainedCopies)

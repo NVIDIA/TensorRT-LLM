@@ -165,7 +165,14 @@ void SlotAllocator::ensureRecycledCapacityForIssued(SlotCount targetIssued)
     size_t const maxCap = slotCountToSizeT(mCapacity);
     size_t const doubled = cap == 0 ? size_t{16} : (cap > maxCap / 2 ? maxCap : cap * 2);
     size_t const nextCap = std::min(maxCap, std::max(needed, doubled));
-    mRecycledSlots.reserve(nextCap);
+    try
+    {
+        mRecycledSlots.reserve(nextCap);
+    }
+    catch (std::bad_alloc const&)
+    {
+        throw HostOOMError("SlotAllocator: failed to grow recycled slot ring");
+    }
 }
 
 Slot SlotAllocator::allocate()
@@ -334,7 +341,7 @@ void SlotAllocator::abortShrink() noexcept
     }
     mOverflowSlots.clear();
     mTargetCapacity = mCapacity;
-    assert(check());
+    TLLM_CHECK_DEBUG(check());
 }
 
 void SlotAllocator::prepareFinishShrink()

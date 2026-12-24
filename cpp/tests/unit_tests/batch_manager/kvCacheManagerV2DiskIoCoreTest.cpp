@@ -1379,6 +1379,7 @@ TEST(DiskIoCoreTest, ZeroQuotaFastPathAndResolvedHelpersSixteenThreadBatch)
         writeTransfer->writes.push_back(DiskIoWriteTask{
             zeroFile.fd(), pos, srcPages[i].data(), resolvedGen, nullptr, 0, {}, false, resolvedHandle});
     }
+    ASSERT_TRUE(writeTransfer->ensureWriteTaskStates(writeTransfer->writes.size()));
     pool.submit(writeTransfer);
     writeTransfer->wait();
     ASSERT_TRUE(writeTransfer->ok.load());
@@ -3688,6 +3689,95 @@ TEST(DiskIoCoreTest, QueuedReaderPreflightBlocksSamePageWithoutStallingCleanPage
 
     wb.unregisterFile(file.fd(), gen);
     wb.unregisterInstance(std::move(inst));
+}
+
+TEST(DiskIoCoreTest, UnrepairableEmergencySlotFailsWritesClosedAndReleaseEpochTracksTrims)
+{
+    constexpr ssize_t kSlotBytes = 4096;
+    constexpr size_t kSlots = 80;
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(/*chunkBytes=*/kSlotBytes, /*writeBehind=*/&wb);
+    pool.start(/*numWorkers=*/2);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(4 * kSlotBytes));
+    auto makeManagedFd = [&]()
+    {
+        TempFile tf(kSlots * static_cast<size_t>(kSlotBytes));
+        int const ownedFd = ::dup(tf.fd());
+        EXPECT_GE(ownedFd, 0);
+        return ownedFd;
+    };
+
+    auto hA = wb.registerOwnedFile(makeManagedFd(), inst);
+    wb.reserveFileSlots(hA, kSlotBytes, kSlots);
+
+    // 65 simultaneous OOM failures exhaust the 64-entry detail table on hA, making slot 64 unrepairable.
+    wb.injectFailureRecordAllocFailuresForTesting(65);
+    for (size_t i = 0; i < 65; ++i)
+    {
+        wb.recordUntrackedWriteFailure(hA->fd, hA->fileGeneration, static_cast<ssize_t>(i * kSlotBytes));
+    }
+    ssize_t const unrepairablePos = static_cast<ssize_t>(64 * kSlotBytes);
+    ssize_t const healthyPos = static_cast<ssize_t>(70 * kSlotBytes);
+    EXPECT_TRUE(wb.isUnrepairableEmergencySlot(hA->fd, hA->fileGeneration, unrepairablePos, hA.get()));
+    EXPECT_FALSE(wb.isUnrepairableEmergencySlot(hA->fd, hA->fileGeneration, healthyPos, hA.get()));
+
+    auto const payload = makePattern(kSlotBytes, 0x3C);
+    // Sync write to the unrepairable 65th slot must fail closed instead of returning success on an unreadable slot.
+    EXPECT_FALSE(wb.writePageSync(nullptr, hA->fd, hA->fileGeneration, unrepairablePos, payload.data(), kSlotBytes));
+    EXPECT_TRUE(wb.writePageSync(nullptr, hA->fd, hA->fileGeneration, healthyPos, payload.data(), kSlotBytes));
+    EXPECT_TRUE(wb.preflightReadSource(hA->fd, healthyPos));
+
+    // Async direct untracked write to the unrepairable slot must also fail closed.
+    auto directTx = std::make_shared<DiskIoTransfer>();
+    directTx->isRead = false;
+    directTx->writeBehind = &wb;
+    directTx->numBytes = kSlotBytes;
+    directTx->writes.push_back(
+        DiskIoWriteTask{hA->fd, unrepairablePos, payload.data(), hA->fileGeneration, nullptr, 0, {}, false, hA});
+    ASSERT_TRUE(directTx->acquireFileOps());
+    pool.submit(directTx);
+    directTx->wait();
+    EXPECT_FALSE(directTx->ok.load());
+
+    // Async staged write to the unrepairable slot must fail closed and release its staging reservation cleanly.
+    uint64_t stagedSeq = 0;
+    auto stagedSlot = wb.prepareWriteSlotResolved(
+        hA->fd, unrepairablePos, /*requireSlot=*/true, hA->fileGeneration, inst, hA, &stagedSeq);
+    ASSERT_NE(stagedSlot, nullptr);
+    ASSERT_EQ(wb.tryReserveStagingPages(inst, static_cast<size_t>(kSlotBytes), 1), 1u);
+    auto stagedTx = std::make_shared<DiskIoTransfer>();
+    stagedTx->isRead = false;
+    stagedTx->writeBehind = &wb;
+    stagedTx->numBytes = kSlotBytes;
+    stagedTx->stagedTaskCount = 1;
+    stagedTx->stagedInstance = inst;
+    stagedTx->unconsumedStagingBytes.store(static_cast<size_t>(kSlotBytes), std::memory_order_relaxed);
+    stagedTx->writes.push_back(DiskIoWriteTask{
+        hA->fd, unrepairablePos, payload.data(), hA->fileGeneration, stagedSlot, stagedSeq, {}, false, hA});
+    ASSERT_TRUE(stagedTx->acquireFileOps());
+    pool.submit(stagedTx);
+    stagedTx->wait();
+    EXPECT_FALSE(stagedTx->ok.load());
+    EXPECT_EQ(wb.stats().logicalReservedBytes, 0u);
+
+    // Physical staging buffer release advances releaseBeginEpoch so concurrent budget samplers detect shrinkage.
+    auto const snapBefore = wb.hostBudgetSnapshot();
+    auto buf = wb.takeBuffer(static_cast<size_t>(kSlotBytes));
+    ASSERT_NE(buf, nullptr);
+    wb.returnPhysicalBuffer(std::move(buf), static_cast<size_t>(kSlotBytes));
+    wb.trimIdleBuffers();
+    auto const snapAfter = wb.hostBudgetSnapshot();
+    EXPECT_GT(snapAfter.releaseBeginEpoch, snapBefore.releaseBeginEpoch);
+    EXPECT_EQ(snapAfter.releasingBytes, 0u);
+
+    pool.waitIdle();
+    wb.retireFile(hA);
+    wb.discardPages(hA->fd, 0, hA->fileGeneration);
+    wb.unregisterFile(hA->fd, hA->fileGeneration);
+    hA.reset();
+    wb.unregisterInstance(std::move(inst));
+    EXPECT_FALSE(wb.hasFailureState());
 }
 
 } // namespace

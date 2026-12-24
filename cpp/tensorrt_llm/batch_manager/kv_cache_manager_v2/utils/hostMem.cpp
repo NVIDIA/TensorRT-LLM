@@ -474,7 +474,17 @@ size_t HostMem::committedBytes() const noexcept
     {
         size_t const chunkBytes = std::min(batchBytes, rangeEnd - offset);
         size_t const numPages = chunkBytes / pageSize;
-        if (::mincore(reinterpret_cast<void*>(mAddr + offset), chunkBytes, vec.data()) == 0)
+        int rc = -1;
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            rc = ::mincore(reinterpret_cast<void*>(mAddr + offset), chunkBytes, vec.data());
+            if (rc == 0 || errno != EAGAIN)
+            {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        if (rc == 0)
         {
             for (size_t i = 0; i < numPages; ++i)
             {

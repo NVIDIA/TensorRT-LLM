@@ -288,6 +288,7 @@ def cgroup_available_host_memory() -> int | None:
 class CgroupMemoryConstraint:
     key: tuple[str, str]
     available_bytes: int
+    hard_available_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -327,7 +328,7 @@ def _parse_cgroup_mounts(
     """Return ``(v2_mount, v1_memory_mount, status)`` from Linux ``mountinfo``.
 
     Each mount entry is ``(fs_root, mount_point)``. ``status`` is ``"ok"``, ``"missing"``, or
-    ``"unreadable"``.
+    ``"unreadable"``. Later mounts at the same mount point shadow earlier ones.
     """
     try:
         lines = mountinfo_path.read_text().splitlines()
@@ -335,8 +336,7 @@ def _parse_cgroup_mounts(
         return None, None, "missing"
     except (OSError, UnicodeError):
         return None, None, "unreadable"
-    v2_mount: tuple[str, Path] | None = None
-    v1_memory_mount: tuple[str, Path] | None = None
+    active_by_mp: dict[Path, tuple[str, str, set[str]]] = {}
     for line in lines:
         before_sep, sep, after_sep = line.partition(" - ")
         if not sep:
@@ -349,11 +349,43 @@ def _parse_cgroup_mounts(
         mount_point = Path(_unescape_mountinfo_field(left[4]))
         fs_type = right[0]
         super_opts = set(right[2].split(","))
-        if fs_type == "cgroup2" and v2_mount is None:
-            v2_mount = (fs_root, mount_point)
-        elif fs_type == "cgroup" and "memory" in super_opts and v1_memory_mount is None:
-            v1_memory_mount = (fs_root, mount_point)
+        active_by_mp[mount_point] = (fs_type, fs_root, super_opts)
+
+    def _mount_priority(mount_point: Path, fs_root: str, default_mp: Path) -> tuple[int, int]:
+        return (1 if fs_root == "/" else 0, 1 if mount_point == default_mp else 0)
+
+    v2_mount: tuple[str, Path] | None = None
+    v2_prio = (-1, -1)
+    v1_memory_mount: tuple[str, Path] | None = None
+    v1_prio = (-1, -1)
+    for mount_point, (fs_type, fs_root, super_opts) in active_by_mp.items():
+        if fs_type == "cgroup2":
+            prio = _mount_priority(mount_point, fs_root, Path("/sys/fs/cgroup"))
+            if prio > v2_prio:
+                v2_mount = (fs_root, mount_point)
+                v2_prio = prio
+        elif fs_type == "cgroup" and "memory" in super_opts:
+            prio = _mount_priority(mount_point, fs_root, Path("/sys/fs/cgroup/memory"))
+            if prio > v1_prio:
+                v1_memory_mount = (fs_root, mount_point)
+                v1_prio = prio
     return v2_mount, v1_memory_mount, "ok"
+
+
+def _read_cgroup_stat_field(stat_path: Path, field_name: str) -> int | None:
+    try:
+        lines = stat_path.read_text().splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for line in lines:
+        name, _, value = line.partition(" ")
+        if name == field_name:
+            try:
+                parsed = int(value)
+            except ValueError:
+                return None
+            return parsed if parsed >= 0 else None
+    return None
 
 
 def _read_cgroup_limit_state(
@@ -474,11 +506,18 @@ def cgroup_memory_snapshot(
         else:
             # Per Linux cgroup v2 docs, the true host root never exposes memory.max/memory.high.
             # Their presence at mount_root indicates a private cgroup namespace root remounted at
-            # "/", which hides parent limits outside the namespace.
+            # "/", which hides parent limits outside the namespace. Similarly, a cgroup v1 mount
+            # root with a finite memory.limit_in_bytes is a private namespace root, not host root.
             if unified and (
                 (mount_root / "memory.max").exists() or (mount_root / "memory.high").exists()
             ):
                 verified = False
+            elif not unified:
+                root_state, _ = _read_cgroup_limit_state(
+                    mount_root / "memory.limit_in_bytes", unlimited_threshold=1 << 60
+                )
+                if root_state == "finite":
+                    verified = False
             leaf = mount_root / rel_path
             if not leaf.is_dir():
                 verified = False
@@ -487,6 +526,11 @@ def cgroup_memory_snapshot(
         if not leaf.is_dir():
             verified = False
             continue
+        v1_visible_min_limit: int | None = None
+        v1_leaf_hier_limit: int | None = None
+        v1_leaf_current: int | None = None
+        v1_leaf_in_use: int | None = None
+        v1_leaf_key: tuple[str, str] | None = None
         for path in _walk_to_mount_root(leaf, mount_root):
             rel_from_mount = path.relative_to(mount_root)
             canonical = _canonical_cgroup_path(fs_root, rel_from_mount)
@@ -513,11 +557,29 @@ def cgroup_memory_snapshot(
             finite_limits = [
                 val for state, val in limit_states if state == "finite" and val is not None
             ]
+            if not unified and finite_limits:
+                min_here = min(finite_limits)
+                v1_visible_min_limit = (
+                    min_here
+                    if v1_visible_min_limit is None
+                    else min(v1_visible_min_limit, min_here)
+                )
+            if not unified and path == leaf:
+                hier = _read_cgroup_stat_field(path / "memory.stat", "hierarchical_memory_limit")
+                if hier is not None and hier < (1 << 60):
+                    v1_leaf_hier_limit = hier
+                    v1_leaf_key = key
             if not finite_limits:
                 if canonical != "/" and all(state == "missing" for state, _ in limit_states):
                     if not unified or (path / "memory.current").exists():
                         verified = False
                         unreadable_limit = True
+                if not unified and path == leaf and v1_leaf_hier_limit is not None:
+                    cur_state, current = _read_cgroup_limit_state(path / "memory.usage_in_bytes")
+                    if cur_state == "finite" and current is not None:
+                        reclaimable = _reclaimable_file_cache(path / "memory.stat", False) or 0
+                        v1_leaf_current = current
+                        v1_leaf_in_use = max(0, current - max(0, reclaimable))
                 continue
             cur_file = path / ("memory.current" if unified else "memory.usage_in_bytes")
             cur_state, current = _read_cgroup_limit_state(cur_file)
@@ -537,8 +599,37 @@ def cgroup_memory_snapshot(
                 else:
                     reclaimable -= protected
             in_use = max(0, current - max(0, reclaimable))
+            if not unified and path == leaf:
+                v1_leaf_current = current
+                v1_leaf_in_use = in_use
             avail = min(max(0, limit - in_use) for limit in finite_limits)
-            constraints.append(CgroupMemoryConstraint(key=key, available_bytes=avail))
+            hard_avail = min(max(0, limit - current) for limit in finite_limits)
+            constraints.append(
+                CgroupMemoryConstraint(
+                    key=key,
+                    available_bytes=avail,
+                    hard_available_bytes=hard_avail,
+                )
+            )
+        if (
+            not unified
+            and v1_leaf_hier_limit is not None
+            and (v1_visible_min_limit is None or v1_leaf_hier_limit < v1_visible_min_limit)
+        ):
+            # A tighter hierarchical_memory_limit proves a finite ancestor exists outside this mount.
+            verified = False
+            if (
+                v1_leaf_key is not None
+                and v1_leaf_current is not None
+                and v1_leaf_in_use is not None
+            ):
+                constraints.append(
+                    CgroupMemoryConstraint(
+                        key=v1_leaf_key,
+                        available_bytes=max(0, v1_leaf_hier_limit - v1_leaf_in_use),
+                        hard_available_bytes=max(0, v1_leaf_hier_limit - v1_leaf_current),
+                    )
+                )
 
     return CgroupMemorySnapshot(
         host_available=phys_avail,

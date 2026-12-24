@@ -2630,9 +2630,14 @@ class TestKvCacheManagerV2AutoResolution:
                            match="requires use_kv_cache_manager_v2"):
             KvCacheConfig(**wb_opts, use_kv_cache_manager_v2=False)
 
+        with pytest.raises(ValidationError,
+                           match="enable_disagg_completion_reservation"):
+            KvCacheConfig(**wb_opts,
+                          enable_disagg_completion_reservation=True,
+                          use_kv_cache_manager_v2="auto")
+
         for kv_opts, model_cls, transceiver, pattern in (
-            (dict(wb_opts, enable_disagg_completion_reservation=True), None,
-             None, "disk_io_threads, disk_write_behind_mib"),
+            (wb_opts, None, None, "disk_io_threads, disk_write_behind_mib"),
             (wb_opts, self._PreferV2,
              CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP"),
              "disk_io_threads, disk_write_behind_mib"),
@@ -2650,8 +2655,6 @@ class TestKvCacheManagerV2AutoResolution:
                     f"{pattern} requires KV cache manager v2.*resolved to V1"):
                 _resolve_kv_cache_manager_v2_auto(args, model_cls)
             assert args.kv_cache_config.use_kv_cache_manager_v2 == "auto"
-            if kv_opts.get("enable_disagg_completion_reservation"):
-                assert args.kv_cache_config.enable_disagg_completion_reservation is True
 
         v2_args = TorchLlmArgs(
             model="/tmp/dummy_model",

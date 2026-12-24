@@ -1427,6 +1427,29 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                 }
             }
 
+            if (transfer->writes.size() > 1)
+            {
+                bool hasExtraUntracked = false;
+                for (size_t i = 1; i < transfer->writes.size(); ++i)
+                {
+                    if (transfer->writes[i].slot == nullptr)
+                    {
+                        hasExtraUntracked = true;
+                        break;
+                    }
+                }
+                if (hasExtraUntracked && !transfer->ensureWriteTaskStates(transfer->writes.size()))
+                {
+                    size_t const unconsumed = transfer->unconsumedStagingBytes.exchange(0, std::memory_order_acq_rel);
+                    if (unconsumed > 0)
+                    {
+                        wb.unreserveStaging(transfer->stagedInstance, unconsumed);
+                    }
+                    rollbackPrepared();
+                    return CUDA_ERROR_OUT_OF_MEMORY;
+                }
+            }
+
             registerUntrackedNodesForBatch(
                 wb, *transfer, transfer->submitOrder, &matchTransferWritePos, untrackedHandles);
             auto const leaseStatus = preparedSlots.empty() ? transfer->acquireFileOpsFromHandles(untrackedHandles)

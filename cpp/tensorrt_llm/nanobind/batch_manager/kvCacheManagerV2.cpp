@@ -2586,6 +2586,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             out["process_capacity_bytes"] = snap.processCapacityBytes;
             out["active_positive_instances"] = snap.activePositiveInstances;
             out["resident_bytes"] = snap.residentBytes;
+            out["releasing_bytes"] = snap.releasingBytes;
+            out["release_begin_epoch"] = snap.releaseBeginEpoch;
             return out;
         },
         "Return production disk write-behind host-budget snapshot (process cap, active positive instances, physically "

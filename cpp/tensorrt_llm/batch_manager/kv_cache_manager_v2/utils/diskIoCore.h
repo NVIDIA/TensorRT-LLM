@@ -74,6 +74,8 @@ struct DiskWriteBehindHostBudgetSnapshot
     size_t processCapacityBytes = 0;
     size_t residentBytes = 0;
     size_t activePositiveInstances = 0;
+    size_t releasingBytes = 0;
+    uint64_t releaseBeginEpoch = 0;
 };
 
 //! Environment variable limiting concurrent disk write workers (0: unlimited).
@@ -802,6 +804,8 @@ public:
 
     //! Read-only host-memory budget snapshot for production sizing.
     [[nodiscard]] DiskWriteBehindHostBudgetSnapshot hostBudgetSnapshot() const noexcept;
+    [[nodiscard]] bool isUnrepairableEmergencySlot(
+        int fd, uint64_t fileGen, ssize_t pos, DiskFileHandle const* handle = nullptr) const noexcept;
 
     //! Testing only: reset monotonic counters (allocations, reuses, peak physical, failure counters).
     void resetCountersForTesting() noexcept;
@@ -875,6 +879,7 @@ private:
     size_t mAllocatingBytes = 0;
     size_t mFreeBytes = 0;
     size_t mReleasingBytes = 0;
+    uint64_t mReleaseBeginEpoch = 0;
     size_t mPeakPhysicalBytes = 0;
     uint64_t mBufferAllocations = 0;
     uint64_t mBufferReuses = 0;

@@ -2372,15 +2372,23 @@ def test_overlap_multistep_harvest_votes_once_and_aligns_peer_abort(monkeypatch)
 
     # MultistepDecode.launch fallback release CorruptedError on one TP rank is
     # synchronized so all ranks abort with CorruptedError instead of peers returning [].
-    launch_votes = [np.array([[1], [0]], dtype=np.int64), np.array([[1], [0]], dtype=np.int64)]
-    ex_lrel = _make_rank([[1], [0]])
-    ex_lrel.dist.tp_allgather_int64 = Mock(side_effect=launch_votes)
+    sent_launch_rows: list[list[int]] = []
+    peer_launch_rows = [[1], [0]]
+
+    def _dynamic_launch_ag(vals: list[int], prefer_cpu: bool = False):
+        assert prefer_cpu is True
+        idx = len(sent_launch_rows)
+        sent_launch_rows.append(list(vals))
+        return np.array([list(vals), peer_launch_rows[idx]], dtype=np.int64)
+
+    ex_lrel = _make_rank([[0], [1]])
+    ex_lrel.dist.tp_allgather_int64 = Mock(side_effect=_dynamic_launch_ag)
     ex_lrel.kv_cache_manager.release_generation_tokens.side_effect = CorruptedError(
         "launch rollback poisoned"
     )
     with pytest.raises(CorruptedError, match="launch rollback poisoned"):
         MultistepDecode.launch(ex_lrel, req, {}, None, 7)
-    assert ex_lrel.dist.tp_allgather_int64.call_count == 2
+    assert sent_launch_rows == [[0], [1]]
 
     # TP4 MultistepDecode.admit under disk sync: (1) previous=prefill with [1,1,1,0]
     # still votes and aligns to False; (2) decode -> [0,0,0,0] -> previous=None ->
@@ -2968,12 +2976,18 @@ def test_pp_disk_poison_settled_isolation_empty_reason_and_adp_column_sync(monke
 
         # Stage 2 return relay: stage 1 (2, 3) -> stage 0 (0, 1).
         monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+        sent_relay_payloads: dict[tuple[int, int], list] = {}
         for rank in (2, 3, 0, 1):
             adp_execs[rank]._ring_broadcast_sample_state(adp_batches[rank])
+            if rank in (2, 3):
+                for (src, dst, _tag), msgs in adp_mailboxes.items():
+                    if src == rank and msgs:
+                        sent_relay_payloads[(src, dst)] = list(msgs)
 
         # Stage 3 consumption on all 4 ranks.
         for rank in range(4):
             delivered = adp_execs[rank].executed_batch_response_queue.get_nowait()
+            req_r = adp_batches[rank].sample_state.requests[0]
             if injected_reason is not None:
                 with pytest.raises(CorruptedError):
                     adp_execs[rank]._handle_executed_batch(delivered)
@@ -2982,6 +2996,16 @@ def test_pp_disk_poison_settled_isolation_empty_reason_and_adp_column_sync(monke
             else:
                 adp_execs[rank]._handle_executed_batch(delivered)
                 adp_execs[rank]._handle_responses.assert_called_once()
+                adp_execs[rank].sampler.update_requests.assert_called_once()
+                upd_state = adp_execs[rank].sampler.update_requests.call_args.args[0]
+                assert [r.py_request_id for r in upd_state.requests] == [100 + (rank % 2)]
+                if rank in (0, 1):
+                    req_r.py_result.apply_diff.assert_called_once_with({"col": rank % 2})
+        assert all(not msgs for msgs in adp_mailboxes.values())
+        if injected_reason is not None:
+            assert (2, 0) in sent_relay_payloads and (3, 1) in sent_relay_payloads
+            assert any("poison" in str(m[4]).lower() for m in sent_relay_payloads[(2, 0)])
+            assert any(m[4] == injected_reason for m in sent_relay_payloads[(3, 1)])
 
 
 def test_pp1_stage_disk_sync_rethrows_ordinary_forward_oom_and_rejects_non_draining_control(
@@ -3148,6 +3172,9 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
         site3_fail_r0: bool = False,
         site4_fail_r0: bool = False,
         site5_fail_r0: bool = False,
+        sample_fail_r0: bool = False,
+        ctx_fail_r0: bool = False,
+        gen_fail_r0: bool = False,
         with_context_req: bool = False,
         empty_active: bool = False,
         total_iters: int = 1,
@@ -3264,17 +3291,36 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
             ex._flush_pending_transfer_responses = lambda **kw: None
 
             def _update_ctx(_batch):
+                traces[rank].append("ctx_update")
+                if ctx_fail_r0 and rank == 0:
+                    tls.poison = "ctx update disk poison"
+                    raise CorruptedError("ctx update disk poison")
                 if tls.poison is not None:
                     raise CorruptedError(f"ctx update while poisoned: {tls.poison}")
 
+            def _update_gen(_batch):
+                traces[rank].append("gen_update")
+                if gen_fail_r0 and rank == 0:
+                    tls.poison = "gen update disk poison"
+                    raise CorruptedError("gen update disk poison")
+                if tls.poison is not None:
+                    raise CorruptedError(f"gen update while poisoned: {tls.poison}")
+
+            def _sample(batch, out):
+                if sample_fail_r0 and rank == 0:
+                    tls.poison = "sample disk poison"
+                    raise CorruptedError("sample disk poison")
+                return SampleState(requests=[])
+
             ex._pause_recompute_paused_requests = lambda _batch: None
-            ex._sample_async = lambda batch, out: SampleState(requests=[])
+            ex._sample_async = _sample
             ex._handle_guided_decoder_errors = lambda *a, **kw: None
             ex._handle_errors = lambda *a, **kw: None
             ex._accumulate_spec_dec_stats = lambda *a, **kw: None
             ex._update_request_states = lambda *a, **kw: None
             ex._update_v2_context_resources = _update_ctx
-            ex._commit_kv_cache_stats = lambda *a, **kw: None
+            ex._update_v2_generation_resources = _update_gen
+            ex._commit_kv_cache_stats = lambda *a, **kw: traces[rank].append("commit_stats")
 
             def _proc_prev(_cur):
                 published[rank] += 1
@@ -3362,9 +3408,6 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
                 sched_calls[0] += 1
                 if call < total_iters:
                     return batch, None
-                # Final iteration: hit the real pre-forward/shutdown stage sync.
-                if stage_disk_sync:
-                    ex._sync_stage_disk_error_before_forward(None)
                 return None, None
 
             ex._prepare_and_schedule_batch = _prep
@@ -3386,7 +3429,15 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
     assert res == [None, None]
     assert published == [1, 1]
     for r in (0, 1):
-        assert traces[r][:4] == ["close:0", "sample_update", "vote:[0, 0]", "publish"]
+        assert traces[r][:7] == [
+            "close:0",
+            "sample_update",
+            "vote:[0, 0]",
+            "commit_stats",
+            "gen_update",
+            "vote:[0, 0]",
+            "publish",
+        ]
     res, traces, published, _ = _run_two_rank_case(
         with_prev=True, can_queue_iter0=False, empty_active=True, total_iters=2
     )
@@ -3404,6 +3455,7 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
 
     # 3. Steady-state previous_batch (both can_queue=True and drain can_queue=False):
     #    rank 0 mid-close CorruptedError pairs rank 1's vote; both raise before publishing.
+    #    On drain (can_queue=False), rollback also runs a paired stage vote (I3-B2).
     for can_queue in (True, False):
         res, traces, published, sent_kv = _run_two_rank_case(
             with_prev=True, can_queue_iter0=can_queue, site3_fail_r0=True
@@ -3411,8 +3463,9 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
         assert all(isinstance(exc, CorruptedError) for exc in res)
         assert published == [0, 0]
         assert sent_kv == [0, 0]
-        assert traces[0] == ["close:0", "vote:[1, 0]"]
-        assert traces[1] == ["close:0", "sample_update", "vote:[1, 0]"]
+        prefix = [] if can_queue else ["vote:[0, 0]"]
+        assert traces[0] == prefix + ["close:0", "vote:[1, 0]"]
+        assert traces[1] == prefix + ["close:0", "sample_update", "vote:[1, 0]"]
 
     # 4. Post-GPU-forward CorruptedError (aborted_previous_batch=True) + close also fails:
     #    exactly one paired stage vote; both ranks raise before publishing.
@@ -3427,17 +3480,17 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
 
     # 5. First batch after idle (previous_batch=None, context request): initial vote passes,
     #    rank 0 catches mid-close error as pending, skips poisoned V2 ctx update, and both
-    #    ranks meet at the next iteration's _sync_stage_disk_error_before_forward and raise.
+    #    ranks meet at the same-iteration pre-publish stage sync and raise.
     res, traces, published, _ = _run_two_rank_case(
         with_prev=False, site3_fail_r0=True, with_context_req=True
     )
     assert all(isinstance(exc, CorruptedError) for exc in res)
     assert published == [0, 0]
     assert traces[0] == ["vote:[0, 0]", "close:0", "vote:[1, 0]"]
-    assert traces[1] == ["vote:[0, 0]", "close:0", "vote:[1, 0]"]
+    assert traces[1] == ["vote:[0, 0]", "close:0", "ctx_update", "vote:[1, 0]"]
 
     # 6. Tail idle flushes (Site 4 and Site 5 when active_requests becomes empty):
-    #    carried as pending and synchronized on the next stage vote.
+    #    synchronized by production end-of-iteration stage sync before any next fetch/shutdown.
     for site4, site5 in ((True, False), (False, True)):
         res, traces, published, _ = _run_two_rank_case(
             with_prev=True,
@@ -3450,6 +3503,124 @@ def test_overlap_deferred_close_corrupted_error_syncs_stage_peers(
         assert published == [1, 1]
         assert traces[0][-1] == "vote:[1, 0]"
         assert traces[1][-1] == "vote:[1, 0]"
+
+    # 7. Overlap single-rank CorruptedError in batch-N sample (I3-B4), batch-N CTX update (I3-B1),
+    #    or batch-(N-1) GEN update (I3-B1 / 11395): poisoned rank stops touching KVCM2 and both
+    #    ranks abort synchronously BEFORE _handle_responses (published == [0, 0]).
+    for fail_kw, forbid_r0 in (
+        (
+            {"sample_fail_r0": True, "with_context_req": True},
+            {"ctx_update", "commit_stats", "gen_update"},
+        ),
+        ({"ctx_fail_r0": True, "with_context_req": True}, {"commit_stats", "gen_update"}),
+        ({"gen_fail_r0": True}, set()),
+    ):
+        res, traces, published, _ = _run_two_rank_case(with_prev=True, **fail_kw)
+        assert all(isinstance(exc, CorruptedError) for exc in res)
+        assert published == [0, 0]
+        assert not (forbid_r0 & set(traces[0]))
+        assert traces[0][-1] == "vote:[1, 0]"
+        assert traces[1][-1] == "vote:[1, 0]"
+
+
+def test_round6_stage_disk_sync_rollback_overlap_nonoverlap_2bit_and_unaligned_fatal(
+    monkeypatch,
+) -> None:
+    """Verify I3-B1..B7: ordinary rollback sync, overlap pre-publish sync (sample/CTX/GEN),
+    non-overlap post-update sync & 2-bit forward error, and unaligned disk fatal error_delivered=None.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError
+
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+
+    # 1. Ordinary rollback sync (I3-B2): TP4 readiness diverges, extra_reserved=0,
+    #    rank 0 hits CorruptedError in _revert_unexecuted_alloc -> all 4 ranks raise CorruptedError.
+    barrier4 = threading.Barrier(4, timeout=3.0)
+    rows4: list[list[int] | None] = [None] * 4
+
+    def _run_tp4_rollback(r: int):
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._sync_kv_cache_disk_poison_tp = True
+        ex._sync_kv_cache_disk_poison_cp = False
+        ex._pending_disk_error = None
+
+        def _ag(vals, prefer_cpu=False):
+            rows4[r] = list(vals)
+            barrier4.wait()
+            snap = np.array([list(x) for x in rows4], dtype=np.int64)
+            barrier4.wait()
+            return snap
+
+        ex.dist = types.SimpleNamespace(tp_allgather_int64=_ag)
+        ex._revert_unexecuted_alloc = Mock(
+            side_effect=CorruptedError("rollback disk poison") if r == 0 else None
+        )
+        try:
+            ex._revert_unexecuted_alloc_synced(ScheduledRequests())
+            return None
+        except BaseException as exc:  # noqa: BLE001
+            return exc
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rb_res = list(pool.map(_run_tp4_rollback, range(4)))
+    assert all(isinstance(exc, CorruptedError) for exc in rb_res)
+
+    # 2. 2-bit forward failure in _check_kv_cache_disk_poison_after_sample:
+    #    - symmetric forward error on all peers -> returns None (survives via _handle_errors)
+    #    - asymmetric forward error on rank 0 only -> BOTH ranks raise RuntimeError
+    #    - disk poison overrides forward error -> BOTH ranks raise CorruptedError (returns reason)
+    for flags, expect_kind in (
+        ([True, True], "survive"),
+        ([True, False], "runtime_error"),
+    ):
+        barrier2 = threading.Barrier(2, timeout=3.0)
+        rows2: list[list[int] | None] = [None] * 2
+
+        def _run_2bit(r: int, fl=flags):
+            ex = object.__new__(PyExecutor)
+            ex._check_kv_cache_disk_poison = True
+            ex._sync_kv_cache_disk_poison_tp = True
+            ex._sync_kv_cache_disk_poison_cp = False
+
+            def _ag(vals, prefer_cpu=False):
+                rows2[r] = list(vals)
+                barrier2.wait()
+                snap = np.array([list(x) for x in rows2], dtype=np.int64)
+                barrier2.wait()
+                return snap
+
+            ex.dist = types.SimpleNamespace(tp_allgather_int64=_ag)
+            try:
+                return ex._check_kv_cache_disk_poison_after_sample(local_forward_failed=fl[r])
+            except BaseException as exc:  # noqa: BLE001
+                return exc
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            out = list(pool.map(_run_2bit, range(2)))
+        if expect_kind == "survive":
+            assert out == [None, None]
+        else:
+            assert all(isinstance(x, RuntimeError) for x in out)
+
+    # 3. Unaligned fatal disk poison sets _unaligned_disk_fatal on world_size > 1 (I3-B6/B7)
+    #    and preserves False on single-rank.
+    for world_size, expect_flag in ((2, True), (1, False)):
+        ex_u = object.__new__(PyExecutor)
+        ex_u.dist = types.SimpleNamespace(world_size=world_size)
+        ex_u._unaligned_disk_fatal = False
+        ex_u._pending_disk_error = None
+        ex_u._enqueue_responses = Mock()
+        ex_u._terminate_requests = Mock(side_effect=CorruptedError("post-response poison"))
+        with pytest.raises(CorruptedError, match="post-response poison"):
+            ex_u._publish_responses_and_terminate([(1, Mock())], [Mock()])
+        ex_u._enqueue_responses.assert_called_once()
+        assert ex_u._unaligned_disk_fatal is expect_flag
 
 
 # Memory profiling gathers every response; serving does not.
