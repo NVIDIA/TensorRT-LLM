@@ -2959,6 +2959,7 @@ class DecoderInputPreparer:
             # Graph padding normally reuses an existing input buffer. An idle
             # rank has no real row to initialize that buffer on its first step.
             input_ids = [1] * len(position_ids)
+            host.lists.unwritten_input_id_rows.clear()
         num_tokens = len(input_ids)
         num_draft_tokens = len(draft_tokens)
         total_num_tokens = len(position_ids)
@@ -2985,13 +2986,26 @@ class DecoderInputPreparer:
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
-            input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(self._buffers.input_ids_cuda[:num_tokens], input_ids)
+            input_ids_t = torch.tensor(
+                input_ids,
+                dtype=torch.int,
+                pin_memory=prefer_pinned() and not device_copy.merges_now(CopySite.INPUT_IDS),
+            )
+            device_copy.copy(
+                CopySite.INPUT_IDS, self._buffers.input_ids_cuda[:num_tokens], input_ids_t
+            )
 
         if num_draft_tokens > 0 and not staged:
-            draft_tokens = torch.tensor(draft_tokens, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(
-                self._buffers.draft_tokens_cuda[: len(draft_tokens)], draft_tokens
+            draft_tokens_t = torch.tensor(
+                draft_tokens,
+                dtype=torch.int,
+                pin_memory=prefer_pinned()
+                and not device_copy.merges_now(CopySite.INPUT_DRAFT_TOKENS),
+            )
+            device_copy.copy(
+                CopySite.INPUT_DRAFT_TOKENS,
+                self._buffers.draft_tokens_cuda[: len(draft_tokens_t)],
+                draft_tokens_t,
             )
         step_fold = (
             self.runtime_hooks.spec_step_fold

@@ -2127,11 +2127,11 @@ class KvCacheCreator:
         return reserve
 
     def _get_penalty_workspace_reserve(self, py_executor) -> int:
-        """Reserve the overlap-headroom seats' penalty workspace.
+        """Bytes the overlap headroom adds to the sampler's penalty workspace.
 
-        Sized from the profiling executor's own ``PenaltyStore``, so it follows
-        the sampler that will serve. See
-        ``get_overlap_headroom_penalty_workspace_bytes``.
+        See ``get_overlap_headroom_penalty_workspace_bytes``. Sized from the
+        profiling executor's own ``PenaltyStore`` so it follows the sampler that
+        will serve.
         """
         store = get_penalty_store(getattr(py_executor, "sampler", None))
         if store is None:
@@ -6813,6 +6813,7 @@ def create_torch_sampler_args(
     enable_speculative_beam_history_d2h: bool,
     max_num_sequences: int,
     share_beam_search_state: bool,
+    is_sampling_rank: bool = True,
     watermark_config=None,
 ):
     # The sampler's per-slot state is indexed by sequence slots, so it must
@@ -6833,6 +6834,7 @@ def create_torch_sampler_args(
         enable_speculative_beam_history_d2h=enable_speculative_beam_history_d2h,
         watermark_config=watermark_config,
         share_beam_search_state=share_beam_search_state,
+        is_sampling_rank=is_sampling_rank,
     )
 
 
@@ -6869,6 +6871,7 @@ def instantiate_sampler(
         # Only the last pipeline-parallel rank samples; the others need its
         # beam-search state.
         share_beam_search_state=mapping.pp_size > 1,
+        is_sampling_rank=mapping.is_last_pp_rank(),
     )
     if engine.spec_config is not None and engine.spec_config.spec_dec_mode.has_spec_decoder(
     ):
