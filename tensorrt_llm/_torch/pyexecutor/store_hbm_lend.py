@@ -26,8 +26,9 @@ until it exits, so the store never points at freed memory.
 At shutdown the bridge (below) retires the segment with a grace period: the
 master keeps it readable for ``RETIRE_GRACE_S`` seconds and then removes it,
 and the client deregisters the memory only after that, so a peer read that
-started before the removal finishes first. The buffer is freed once the
-client reports the release. The binding refuses a grace period for caller
+started before the removal finishes first. The buffer is not freed after
+that, since Mooncake reports a release even when the memory stayed
+registered; it stays allocated until the process exits. The binding refuses a grace period for caller
 memory, so without the bridge the segment goes at once and a peer read in
 flight can fail; the KV connector treats such a failure as fatal. Use the
 bridge where other servers keep reading the pool while this one restarts.
@@ -419,6 +420,10 @@ class StoreHbmLend:
         self._mount_unknown = False
         #: Segments retired with a grace period whose memory is not yet released.
         self._retiring: List[str] = []
+        #: The mount succeeded, so peers may read the segments from now on.
+        self._published = False
+        #: A buffer retired with a grace period, held until the process exits.
+        self._kept_buffer: Any = None
 
     def mount(self, hostname: str) -> None:
         """Lend the buffer under ``hostname``."""
@@ -504,6 +509,8 @@ class StoreHbmLend:
                 f"{LOG_TAG}: mount_segment failed with status {ret} without naming its "
                 "segments; GPU memory retained until process exit"
             )
+        if ret == 0:
+            self._published = True
         if ret != 0:
             if self.close():
                 raise RuntimeError(f"{LOG_TAG}: mount_segment failed with status {ret}")
@@ -555,9 +562,9 @@ class StoreHbmLend:
 
         Only the bridge can wait for a graceful retirement to release the
         memory; the binding refuses a grace period for caller memory. A lend
-        that never finished mounting has served no reads.
+        whose mount failed has served no reads.
         """
-        if self.record is None or not callable(getattr(self._mounter, "released", None)):
+        if not self._published or not callable(getattr(self._mounter, "released", None)):
             return 0
         return RETIRE_GRACE_S
 
@@ -576,10 +583,12 @@ class StoreHbmLend:
         Through the bridge the segments retire with a grace period: the
         master stops placing objects in them and keeps them readable for
         `RETIRE_GRACE_S`, then removes them, and the client deregisters the
-        memory only after that. A peer read that started before the removal
-        then finishes before the buffer is freed. Through the binding, which
-        refuses a grace period for caller memory, the segments go at once,
-        and a peer read in flight can fail.
+        memory about 10 s after that. A peer read that started before the
+        removal and ends within those 10 s finishes before the memory is
+        deregistered; a read stalled for longer can still fail. The buffer is
+        then kept, unused, until the process exits. Through the binding,
+        which refuses a grace period for caller memory, the segments go at
+        once, the buffer is freed, and a peer read in flight can fail.
 
         Returns False when the segment could not be unmounted, or its memory
         was not released in time; the buffer and the client are then kept
@@ -611,13 +620,19 @@ class StoreHbmLend:
             )
             return False
         self.segment_ids = []
-        if self._retiring and not self._wait_released():
-            record["retiring"] = self._retiring
-            logger.error(
-                f"{LOG_TAG}_RETIRE_FAILED {json.dumps(record, sort_keys=True)}; the memory "
-                "was not released in time, so it is retained until process exit"
-            )
-            return False
+        if self._retiring:
+            if not self._wait_released():
+                record["retiring"] = self._retiring
+                logger.error(
+                    f"{LOG_TAG}_RETIRE_FAILED {json.dumps(record, sort_keys=True)}; the memory "
+                    "was not released in time, so it is retained until process exit"
+                )
+                return False
+            # Mooncake reports a release even when the transfer engine kept
+            # the memory registered, so the buffer is never freed: it stays
+            # allocated, unused, until the process exits.
+            self._kept_buffer, self.buffer = self.buffer, None
+            record["buffer"] = "kept until process exit"
         closed, close_status = self._release()
         if self.buffer is not None:
             # The buffer could not be freed; it and the client are kept.

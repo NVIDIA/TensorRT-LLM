@@ -118,6 +118,9 @@ def check(library):
         status = bridge.gpu_lend_retire(capsule, 0, 0, 0, error, len(error))
         if status != -2:
             raise RuntimeError(f"retiring an unknown segment did not fail natively: {status}")
+        status = bridge.gpu_lend_released(0, 0)
+        if status != 0:
+            raise RuntimeError(f"an unknown segment was reported released: {status}")
         status = store.close()
         store = None
         if status:

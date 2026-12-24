@@ -185,7 +185,7 @@ def make_lend(journal, *, store=None, free=80 * GIB, **kwargs):
         rank=3,
         store_factory=store or functools.partial(LendStore, journal=journal),
         allocate=lambda s, d, p: Buffer(s, d, p, journal),
-        free_memory=lambda device: free,
+        free_memory=free if callable(free) else (lambda device: free),
         device=lambda: 1,
         **kwargs,
     )
@@ -250,15 +250,11 @@ def test_a_bridge_mounts_and_retires_in_order(logs):
     assert failed["status"] == "-2: busy" and failed["segment_ids"] == ["7-9"]
     bridge.retire_status = 0
     assert lend.close()
-    # The segment retires with a grace period, and its memory is freed only
-    # once the client released it; the client goes last.
+    # The segment retires with a grace period, and the client closes once
+    # the release came; the buffer is kept, unused, until the process exits.
     grace_ms = lend_mod.RETIRE_GRACE_S * 1000
-    assert journal[1:] == [
-        ("retire", *SEGMENT_ID, grace_ms),
-        ("released", *SEGMENT_ID),
-        ("free", POINTER),
-        ("close",),
-    ]
+    assert journal[1:] == [("retire", *SEGMENT_ID, grace_ms), ("released", *SEGMENT_ID), ("close",)]
+    assert lend._kept_buffer is not None
     assert lend.close()
 
 
@@ -281,13 +277,7 @@ def test_a_gen_shutdown_keeps_the_buffer_until_a_ctx_read_in_flight_ends(logs, m
     reads.append("read started")
     journal.clear()
     assert lend.close()
-    assert [entry[0] for entry in journal] == [
-        "retire",
-        "peer read ended",
-        "released",
-        "free",
-        "close",
-    ]
+    assert [entry[0] for entry in journal] == ["retire", "peer read ended", "released", "close"]
     # Memory the client does not release in time is kept until the process
     # exits, rather than freed under a read that may still be running.
     monkeypatch.setattr(lend_mod, "RELEASE_TIMEOUT_S", -lend_mod.RETIRE_GRACE_S - 1)
@@ -296,11 +286,22 @@ def test_a_gen_shutdown_keeps_the_buffer_until_a_ctx_read_in_flight_ends(logs, m
     stuck.mount("10.0.0.2")
     assert not stuck.close() and stuck.buffer is not None and ("free", POINTER) not in journal
     assert any("not released in time" in line for line in logs)
-    # A failed mount served no reads, so it retires at once.
+    # A failed mount served no reads, so it retires at once; a published one
+    # retires gracefully even if what follows the mount raises.
     journal.clear()
-    failed = make_bridged_lend(journal, Bridge(journal))
-    failed._mounter = None
+    failed = make_bridged_lend(journal, Bridge(journal, mount_status=-2))
+    with pytest.raises(RuntimeError):
+        failed.mount("10.0.0.2")
     assert failed._grace_seconds() == 0
+    readings = iter([80 * GIB])
+
+    def memory(device):
+        return next(readings)  # the reading after the mount raises
+
+    raising = make_bridged_lend(journal, Bridge(journal), free=memory)
+    with pytest.raises(StopIteration):
+        raising.mount("10.0.0.2")
+    assert raising.record is None and raising._grace_seconds() == lend_mod.RETIRE_GRACE_S
 
 
 def test_a_refused_bridge_takes_nothing_and_a_failed_bridge_mount_keeps_the_buffer(logs):
@@ -631,8 +632,8 @@ def test_the_donor_lends_through_the_bridge(monkeypatch, egm):
         ("mount", POINTER, 16 * GIB, protocol.encode()),
     ]
     assert shd.close_active_donor()
-    assert journal[-3:] == [
+    assert journal[-2:] == [
         ("retire", *SEGMENT_ID, lend_mod.RETIRE_GRACE_S * 1000),
         ("released", *SEGMENT_ID),
-        ("free", POINTER),
     ]
+    assert ("free", POINTER) not in journal

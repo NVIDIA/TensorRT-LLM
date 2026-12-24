@@ -931,7 +931,8 @@ kv_connector_config:
 
 Both are per-server settings like `transfer_batch_size`, rendered into the client config and read
 back from an inherited `MOONCAKE_CONFIG_PATH`. Servers sharing a pool should agree on
-`soft_pin_ttl_ms`, since the master evicts unpinned pages first.
+`soft_pin_ttl_ms`, since the master evicts unpinned pages first. With `group_blocks`, the
+`host_tier_chain` puts keep the store's defaults, so `soft_pin_ttl_ms` does not apply to them.
 
 ### Settings this connector overrides
 
@@ -1254,10 +1255,14 @@ examples/disaggregated/mooncake_gpu_lend/build_bridge.sh <mooncake commit> <stor
 python3 examples/disaggregated/mooncake_gpu_lend/check_bridge.py <out dir>/mooncake_gpu_lend_bridge.so
 ```
 
+When you build the bridge into an image, keep the sources it downloads (the Mooncake headers,
+yalantinglibs, and jsoncpp where the image lacks it), as `3rdparty/cpp-thirdparty.md` asks.
+
 At shutdown the bridge retires the lent segment with a 10 s grace period. The master keeps the
-segment readable for that time and then removes it. The client releases the memory about 10 s
-later, and the server frees the buffer only after that release. So a peer read that started
-before the removal finishes first, and a later read finds nothing and recomputes. A release that
+segment readable for that time and then removes it. The client deregisters the memory about 10 s
+later, and the server waits for that release; it then keeps the buffer, unused, until it exits. So a peer read that started
+before the removal and ends within those 10 s finishes first, and a later read finds nothing and
+recomputes. A read stalled for longer can still fail. A release that
 does not come within a minute keeps the buffer until the process exits. Without the bridge, the
 binding refuses a grace period for caller memory, so the segment goes at once. A peer read in
 flight at that moment then fails, and the KV connector treats the failure as fatal. Use the

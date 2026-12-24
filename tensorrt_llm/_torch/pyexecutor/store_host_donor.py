@@ -2827,7 +2827,14 @@ def _build_donor(
     master = pool.master
     egm = config.protocol == EGM_PROTOCOL
     if egm:
-        declared = _pool_declarations(config.master, environ, master, config.master_timeout)
+        # What the pool's own source declared, then what the other sources
+        # that reach the same master declare.
+        declared = list(pool.declared_protocols)
+        declared += [
+            d
+            for d in _pool_declarations(config.master, environ, master, config.master_timeout)
+            if d not in declared
+        ]
         conflicting = [(p, where) for p, where in declared if p != EGM_PROTOCOL]
         if conflicting:
             # A donor without a KV connector has no other check against a

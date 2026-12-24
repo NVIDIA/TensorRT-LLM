@@ -567,6 +567,10 @@ def test_an_egm_donor_refuses_a_pool_that_declares_another_protocol(
     if refused:
         with pytest.raises(ValueError, match="declares protocol 'rdma' for the pool"):
             start()
+        # The pool's own source counts even when a second read finds nothing.
+        monkeypatch.setattr(shd, "_pool_declarations", lambda *args: [])
+        with pytest.raises(ValueError, match="declares protocol 'rdma' for the pool"):
+            start()
         assert driver.calls == []
         return
     donor = start()
@@ -703,8 +707,14 @@ def test_connector_transport():
     shd._ACTIVE = SimpleNamespace(egm=True)
     with pytest.raises(ValueError, match="names protocol .rdma."):
         config.with_store_transport(0, environ={})
-    shd._ACTIVE = SimpleNamespace(egm=False)
+    shd._ACTIVE = SimpleNamespace(egm=False, protocol="rdma")
     assert config.with_store_transport(0, environ={}) == (config, 210 * GIB)
+    # The other way round too, even for a connector that lends nothing.
+    for segment in (210 * GIB, 0):
+        with pytest.raises(ValueError, match="lends over 'rdma'"):
+            connector_config(protocol="nvlink", global_segment_size=segment).with_store_transport(
+                0, environ={}
+            )
     shd._ACTIVE = None
     egm, store_bytes = connector_config(protocol="nvlink").with_store_transport(3, environ={})
     assert store_bytes == 210 * GIB

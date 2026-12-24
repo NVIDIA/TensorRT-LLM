@@ -4653,6 +4653,20 @@ def test_scheduler_async_load_stops_at_the_honoured_prefix(store_config):
     assert scheduler._requests[1].async_loaded_upto == 2
 
 
+@pytest.mark.parametrize("unmappable", [False, True])
+def test_scheduler_async_load_keeps_pool_copies_the_chain_cannot_write_back(
+    store_config, unmappable
+):
+    """As in the synchronous path, an exclusive pool keeps what the chain cannot put back."""
+    scheduler = make_async_scheduler(store_config, hit_blocks=2)
+    request = make_request(1, list(range(6 * TOKENS_PER_BLOCK)))
+    scheduler.get_num_new_matched_tokens(request, 0)
+    scheduler._requests[1].unmappable = unmappable
+    settle_offer(scheduler, request, 2 * TOKENS_PER_BLOCK, [20, 21])
+    (transfers,) = take_async_loads(scheduler)
+    assert transfers.keep_pool_copy is unmappable
+
+
 @pytest.mark.parametrize("pages", [[], [[20]], [[20, BAD_PAGE_INDEX]]])
 def test_scheduler_async_load_rejects_incomplete_honoured_prefix(store_config, pages):
     scheduler = make_async_scheduler(store_config, hit_blocks=2)

@@ -534,6 +534,12 @@ class MooncakeStoreConnectorConfig:
                     f"names protocol {self.protocol!r}; set protocol {EGM_PROTOCOL!r} in both"
                 )
             return self, self.global_segment_size
+        donor = active_donor()
+        if donor is not None and not donor.egm:
+            raise ValueError(
+                f"The Mooncake config names protocol {EGM_PROTOCOL!r} but store_host_donor "
+                f"lends over {donor.protocol!r}; set protocol {EGM_PROTOCOL!r} in both"
+            )
         if self.tenant_id:
             raise ValueError(
                 f"An {EGM_PROTOCOL} pool is served from store host donor clients, "
