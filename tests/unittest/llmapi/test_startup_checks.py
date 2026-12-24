@@ -133,6 +133,7 @@ def _quant_args(quant_algo=None, kv_cache_quant_algo=None, nvfp4_backends=None):
     "sm, quant_algo, kv_cache_quant_algo, backends",
     [
         (80, QuantAlgo.FP8, None, None),
+        (75, QuantAlgo.FP8_BLOCK_SCALES, None, None),
         (80, QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN, None, None),
         (90, QuantAlgo.NVFP4, None, None),
         (80, QuantAlgo.NVFP4, None, ["marlin"]),

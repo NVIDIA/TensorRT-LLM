@@ -21,6 +21,7 @@ def test_raw_byte_decode_is_exact() -> None:
     expected = src.view(torch.float8_e4m3fn).to(torch.bfloat16)
     decoded = torch.empty_like(expected)
     _decode_kernel[(1,)](src, decoded, N=256)
+    assert torch.equal(decoded.isnan(), expected.isnan())
     finite = ~expected.isnan()
     # Compare bits to cover signed zeros.
     assert torch.equal(decoded[finite].view(torch.int16), expected[finite].view(torch.int16))

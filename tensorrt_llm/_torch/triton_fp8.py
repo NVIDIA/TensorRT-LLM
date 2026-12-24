@@ -20,5 +20,5 @@ def fp8_to_bf16(values):
         bits = ((bits & 0x80) << 8) | ((bits & 0x7F) << 4)
         # 2**120 corrects the exponent bias (127 - 7), also for subnormals.
         scaled = bits.to(tl.bfloat16, bitcast=True).to(tl.float32) * 1.329227995784916e36
-        return scaled.to(tl.bfloat16)
+        return tl.where((values & 0x7F) == 0x7F, float("nan"), scaled).to(tl.bfloat16)
     return values.to(tl.bfloat16)
