@@ -814,7 +814,7 @@ def _serve_schema() -> dict:
 
 
 def _whole_any_case(*tokens: str) -> str:
-    """A pattern matching a whole string equal to one of ``tokens`` in any case."""
+    """A pattern matching a whole string equal to one of `tokens` in any case."""
     return "^(?:" + "|".join(_any_case(token) for token in tokens) + r")$(?![\s\S])"
 
 

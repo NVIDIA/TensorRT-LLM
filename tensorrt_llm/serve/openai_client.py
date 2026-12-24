@@ -91,7 +91,7 @@ MSGPACK_HEADERS = {"Content-Type": "application/json", "X-TRTLLM-Msgpack": "1"}
 _SSE_DONE_EVENT = b"data: [DONE]\n\n"
 
 
-# A stream whose last bytes are these has ended with a whole [DONE] event: one that starts a line.
+# The last bytes of a stream that has carried a whole [DONE] event, one that starts a line.
 _SSE_DONE_TAIL = b"\n" + _SSE_DONE_EVENT
 
 
@@ -106,10 +106,10 @@ _COMPLETED_RESPONSES_STATUSES = frozenset(("completed", "incomplete"))
 class _TurnEndScan:
     """How a stream's turn ended, for a router that sizes turns.
 
-    `status` is "error" once an in-band error event starts (a chat or completions worker sends one
-    before [DONE]). For a Responses stream it is the status in the payload of its terminal event
-    once that whole event has passed: a cancelled response also ends in `response.completed`. Only
-    frames that start at a frame boundary count.
+    `status` is "error" once an in-band error event starts, which a chat or completions worker sends
+    before [DONE]. For a Responses stream it is the status in the terminal event's payload, once the
+    whole event has passed; a cancelled response also ends in `response.completed`. Only frames that
+    start at a frame boundary count.
     """
 
     # JSON payloads escape newlines, so these match only at a frame boundary.
@@ -344,9 +344,8 @@ class OpenAIClient(ABC):
         """Finish the request in the router.
 
         ``success`` lets the router distinguish completed vs failed requests
-        (e.g. for routed-block tracking). ``turn_completed``, for a router that
-        sizes turns only, says whether the turn completed; None leaves it to
-        ``success``.
+        (e.g. for routed-block tracking). `turn_completed`, given only to a
+        router that sizes turns, overrides it for sizing.
         """
         ...
 
@@ -746,15 +745,14 @@ class OpenAIHttpClient(OpenAIClient):
                 )
 
     def _sizes_turns(self) -> bool:
-        """Whether the router sizes turns from a turn_completed of their own."""
+        """Whether the router sizes turns, and so takes turn_completed."""
         return getattr(self._router, "sizes_turns", False) is True
 
     def _turn_completed(self, request: UCompletionRequest, status: Optional[str]) -> Optional[bool]:
         """Whether the turn completed, for a router that sizes turns; else None.
 
-        A Responses turn completes with status completed or incomplete (a token limit). Another
-        request's turn does not complete after an in-band error; otherwise None leaves it to
-        the request's success.
+        A Responses turn completes with status completed or incomplete (a token limit). Any other
+        turn does not complete after an in-band error; otherwise None leaves it to the success.
         """
         if not self._sizes_turns():
             return None
@@ -895,8 +893,7 @@ class OpenAIHttpClient(OpenAIClient):
     ) -> AsyncGenerator[Any, None]:
         success = False
         renew_task: Optional[asyncio.Task[None]] = None
-        # The last bytes of the stream, at least len(_SSE_DONE_TAIL) of them once that many
-        # arrived; the stream start counts as a line start.
+        # The stream's last len(_SSE_DONE_TAIL) bytes; the stream start counts as a line start.
         tail = b"\n"
         tail_len = len(_SSE_DONE_TAIL)
         # Only a router that sizes turns reads how the turn ended.
@@ -911,8 +908,7 @@ class OpenAIHttpClient(OpenAIClient):
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
                 async for chunk in response_generator:
-                    # A stream that has carried a whole [DONE] succeeded, even if the consumer
-                    # closes it there or the worker sends more.
+                    # A stream that has carried a whole [DONE] succeeded, whatever follows it.
                     if not success:
                         tail = chunk if len(chunk) >= tail_len else (tail + chunk)[-tail_len:]
                         success = tail.endswith(_SSE_DONE_TAIL)

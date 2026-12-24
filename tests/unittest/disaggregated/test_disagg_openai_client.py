@@ -176,8 +176,8 @@ class _StatusStandIn:
 class _FinishCase(NamedTuple):
     """One cell of the finish matrix: a response format, its outcome and how the consumer reads it.
 
-    `success` is the finish flag every router gets, as on main: the stream ended, a whole [DONE] passed, or the
-    JSON reply was read. `turn_completed` is what a router that sizes turns also gets: whether a Responses turn
+    `success` is the finish flag every router gets: the stream ended, a whole [DONE] passed, or the JSON reply
+    was read. `turn_completed` is what a router that sizes turns also gets: whether a Responses turn
     completed, or False for a turn with an in-band error. None leaves sizing to `success`.
     """
 
@@ -703,7 +703,7 @@ class TestOpenAIHttpClient:
     async def test_finish_semantics_matrix(
         self, openai_client, mock_session, mock_router, monkeypatch, case, sizes_turns
     ):
-        """Each response format, outcome and way of reading the reply gives the router main's success.
+        """Each response format, outcome and way of reading the reply gives every router the expected success.
 
         A router that sizes turns also gets whether the turn completed, and sizes the conversation from it
         (from success when it gets none): earlier turns of 10 s (a) and 5 s (b), then this 2 s turn of a,

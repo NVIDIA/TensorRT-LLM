@@ -321,8 +321,7 @@ def allocate_gpus(
 # A custom router plugin owns its queue_order, so its context router keeps it.
 GEN_ONLY_ROUTER_KEYS = ("max_requests_per_server", "max_queue_wait_s",
                         "queue_order")
-# tensorrt_llm.llmapi.disagg_utils.BUILTIN_ROUTER_TYPES; the router default is
-# round_robin.
+# A copy of tensorrt_llm.llmapi.disagg_utils.BUILTIN_ROUTER_TYPES.
 BUILTIN_ROUTER_TYPES = ("round_robin", "load_balancing", "kv_cache_aware",
                         "conversation")
 

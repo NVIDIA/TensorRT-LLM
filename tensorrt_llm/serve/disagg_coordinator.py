@@ -647,8 +647,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
             if turn_completed is not None and router.sizes_turns:
                 await router.finish_request_by_id(req_id, success, turn_completed=turn_completed)
             else:
-                # A router that does not size turns (one configured without
-                # shortest_previous_turn) takes no turn_completed.
+                # Only a router that sizes turns takes turn_completed.
                 await router.finish_request_by_id(req_id, success)
         self._api_lat(f"finish[{role}]").record(time.monotonic() - _t0)
 

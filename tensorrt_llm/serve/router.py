@@ -393,8 +393,8 @@ class Router(ABC):
     # then runs its select outside the reservation lock that its finish takes, waits for it longer
     # (POOLED_SELECT_TIMEOUT_S), and fails its waiters (fail_waiters) when it stops.
     pooled: bool = False
-    # True for a router that sizes a conversation's turns from their finish: it takes a
-    # turn_completed argument in finish_request and finish_request_by_id. No other router gets it.
+    # True for a router that sizes conversations from their turns. Only such a router takes
+    # turn_completed in finish_request and finish_request_by_id.
     sizes_turns: bool = False
 
     def __init__(
@@ -1361,9 +1361,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     def routing_key(self, request: OpenAIRequest) -> dict:
         """The parent's key plus the priority and, past the context phase, ``orig_elapsed_s``.
 
-        With shortest_previous_turn, also its routing id as conversation_id: the
-        conversation_id, or the subagent parent id when one is set; None for a request
-        without one, or with an id generated for that request alone.
+        With shortest_previous_turn, also conversation_id (see _conversation_id).
         """
         key = super().routing_key(request)
         key["priority"] = priority_or_default(self._request_priority(request))
@@ -3717,8 +3715,8 @@ class CoordinatorDelegatingRouter(Router):
     async def _finish_batch_async(self, batch: list[tuple]) -> None:
         """POST a batched ``/finish`` payload with retries and single-item fallback.
 
-        Each item is ``(req_id, success)`` or ``(req_id, success, turn_completed)``. Only a router that
-        is not pooled batches, so no batched item has a turn_completed to send.
+        Each item is `(req_id, success)` or `(req_id, success, turn_completed)`. Only a router that is
+        not pooled batches, so no batched item has a turn_completed.
         """
         _t0 = time.monotonic()
         try:

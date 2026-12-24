@@ -775,7 +775,7 @@ async def test_fleet_worker_sizes_conversations_at_the_coordinator() -> None:
 
     async def finish(request):
         body = msgpack.unpackb(await request.read(), raw=False)
-        assert "items" not in body  # a pooled router never batches
+        assert "items" not in body  # A pooled router never batches.
         await coordinator.finish(
             body["role"], body["req_id"], body.get("success", True), body.get("turn_completed")
         )

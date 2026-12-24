@@ -726,12 +726,10 @@ def _check_pooled_router_args(ctx_router_config: Optional[RouterConfig],
                               predicts_output_length: bool) -> None:
     """Validate the pooled generation dispatch options of both routers.
 
-    For a router of any type, ``max_queue_wait_s`` is a generation router
-    option that needs ``max_requests_per_server``. The other rules apply to
-    built-in routers only, as a custom router plugin owns its arguments: a
-    null option is unset, and a ``queue_order`` that is the default order is
-    dropped, any other one lowercased, so built-in routers that take no such
-    option accept them.
+    For every router type, `max_queue_wait_s` is a generation router option
+    that needs `max_requests_per_server`. A built-in router also gets the
+    `queue_order` rules, and its null options and default `queue_order` are
+    dropped. A custom router plugin gets its arguments as written.
     """
     # Imported here: seat_pool pulls in the executor request types.
     from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,

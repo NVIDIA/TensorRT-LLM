@@ -3359,7 +3359,7 @@ _LB = "load_balancing"
         ("context_servers", {"type": _LB, "queue_order": "priority"}, True),
         ("context_servers", {"type": _LB, "queue_order": None}, True),
         ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
-        # null means unset, also for a router that takes neither option.
+        # A null option is unset, also for a router that takes neither option.
         (
             "context_servers",
             {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},

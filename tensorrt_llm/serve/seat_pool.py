@@ -23,12 +23,11 @@ arrival goes ahead of every request that has not, earliest arrival first (``(arr
 the order of the generation server's ``AgingPriorityWaitingQueue``).
 
 With order shortest_previous_turn, the pool ignores the request priority. A request's size is the
-seat time of its conversation's last successful request, read when the request joins the queue.
-The conversation is the request's routing id (none for an id the server generated for one request),
-and the seat time runs from placement to finish, so with several requests of one conversation at
-once the last to finish sets its size. Waiters that are not aged go shortest first, ties in arrival
-order. A request without a size keeps its arrival position: among the waiters that may use a freed
-server, no request that arrived after it goes ahead of it.
+seat time, from placement to finish, of its conversation's last completed request, read when it
+joins the queue. The conversation is the request's routing id; an id the server generated for one
+request names none. Waiters that are not aged go shortest first, ties in arrival order. A request
+without a size keeps its arrival position: no later arrival that may use the same freed server goes
+ahead of it.
 
 A request that comes from a finished context phase carries ``orig_elapsed_s``, its time since it
 reached the orchestrator: its wait counts from that arrival. With ``kv_transfer_timeout_s`` (the
@@ -87,7 +86,7 @@ class NoGenerationSeatError(ValueError):
 
 
 def is_positive_number(value: Any) -> bool:
-    """Whether ``value`` is a finite real number > 0 (not a bool)."""
+    """Whether `value` is a finite real number > 0 (not a bool)."""
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
@@ -159,8 +158,8 @@ class _Bucket:
     def discard(self) -> None:
         """One of its waiters left; drop the entries of departed waiters once they dominate.
 
-        Any heap can hold them: a granted waiter leaves ``ranked`` or ``unsized`` at its head,
-        while ``by_arrival`` is popped only with a wait cap.
+        Any heap can hold them: a granted waiter leaves `ranked` or `unsized` at its head, while
+        `by_arrival` is popped only with a wait cap.
         """
         self.live -= 1
         if (
@@ -445,8 +444,7 @@ class SeatPool:
     def record_finish(self, rid: int, success: bool, turn_completed: Optional[bool] = None) -> None:
         """A seated request finished; its seat time sizes its conversation if the turn completed.
 
-        `turn_completed` says whether the turn completed, apart from how its transport ended; None means
-        the turn completed if it succeeded.
+        `turn_completed` overrides `success` when given.
         """
         seated = self._seated.pop(rid, None)
         if seated is None or not (success if turn_completed is None else turn_completed):
