@@ -621,6 +621,51 @@ def test_pool_protocol_declarations_survive_rendering_and_referral(tmp_path):
     assert pool.declared_protocols == (("nvlink", "file:///p"), ("rdma", str(path)))
 
 
+def test_same_master_compares_hosts_by_address():
+    assert shd._same_master("Node:50051", "node:50051")
+    assert shd._same_master("localhost:50051", "127.0.0.1:50051")
+    assert not shd._same_master("localhost:50051", "127.0.0.1:50052")
+    assert not shd._same_master("no-such-host.invalid:1", "other.invalid:1")
+
+
+def test_an_rdma_donor_refuses_a_pool_its_client_config_declares_nvlink(logs, tmp_path):
+    # The donor registers while the model loads, before any connector could
+    # notice the pool speaks NVLink.
+    path = tmp_path / "mooncake.json"
+    path.write_text(json.dumps({"master_server_address": MASTER, "protocol": "nvlink"}))
+    node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    config = SimpleNamespace(
+        numa_nodes=[0, 1],
+        startup_size_per_node="2GiB",
+        late_size_per_node=0,
+        late_auto=None,
+        master=MASTER,
+        master_timeout=1.0,
+        device_name="mlx5_0",
+        protocol="rdma",
+        local_buffer_size="1GiB",
+        local_hostname="10.0.0.2",
+        late_mode="auto",
+        late_delay_seconds=0.0,
+        hbm_lend_size_per_gpu=0,
+    )
+    with pytest.raises(ValueError, match="declares protocol 'nvlink' for the pool"):
+        shd.start_store_host_donor(
+            config,
+            rank=0,
+            local_rank=0,
+            local_size=2,
+            environ={shd.CONFIG_PATH_ENV: str(path)},
+            store_factory=driver.factory(),
+            bind_thread=lambda numa: None,
+            meminfo=node.numa,
+            job_memory=node.job_memory,
+            node_lock=None,
+        )
+    assert driver.calls == []
+
+
 def test_an_egm_donor_reads_the_client_config_behind_a_master_address(logs, tmp_path):
     # The address takes precedence, but this server's KV connector reads the
     # client config for the same pool, so its declaration still counts.

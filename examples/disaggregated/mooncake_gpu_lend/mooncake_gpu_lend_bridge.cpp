@@ -115,7 +115,8 @@ extern "C" int gpu_lend_mount(PyObject* capsule, uint64_t address, uint64_t byte
 
 // Unmount a segment mounted by gpu_lend_mount. With graceMs 0 it is gone when this returns 0. With graceMs > 0 the
 // master stops placing objects in it, keeps it readable for graceMs, then removes it; the client deregisters the memory
-// once the master no longer lists it, which is when gpu_lend_released reports it. Free the allocation only then.
+// once the master no longer lists it, and gpu_lend_released then reports it. Mooncake reports that release even when
+// the deregistration failed, so the caller keeps the allocation until the process exits.
 // On failure the caller must keep the allocation alive.
 extern "C" int gpu_lend_retire(
     PyObject* capsule, uint64_t high, uint64_t low, uint64_t graceMs, char* error, size_t errorSize) noexcept
@@ -152,7 +153,7 @@ extern "C" int gpu_lend_retire(
     }
 }
 
-// 1 once a segment that gpu_lend_retire retired with a grace period is released (its memory deregistered), else 0.
+// 1 once Mooncake reported the release of a segment that gpu_lend_retire retired with a grace period, else 0.
 // Reports each release once.
 extern "C" int gpu_lend_released(uint64_t high, uint64_t low) noexcept
 {

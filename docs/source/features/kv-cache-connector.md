@@ -934,6 +934,13 @@ back from an inherited `MOONCAKE_CONFIG_PATH`. Servers sharing a pool should agr
 `soft_pin_ttl_ms`, since the master evicts unpinned pages first. With `group_blocks`, the
 `host_tier_chain` puts keep the store's defaults, so `soft_pin_ttl_ms` does not apply to them.
 
+With `host_tier_chain`, `exclusive_pool: true` removes the pool copy of a block that a load brought
+back into GPU pages, so each block lives in one tier. The removal starts `exclusive_delete_delay_s`
+(default 12) seconds after the load. That delay must exceed the master's `--default_kv_lease_ttl`,
+because the master refuses to remove a block whose read lease is still running. A request that the
+chain cannot write back, such as one with multimodal inputs, keeps its pool copies. These settings
+are read from the `mooncake_store` block or from an inherited client config.
+
 ### Settings this connector overrides
 
 For a role that transfers KV, the pool *is* the deployment's offload tier, so the server's own
@@ -943,7 +950,7 @@ naming each, rather than rejected:
 
 | Setting | Effective value | Why |
 |---|---|---|
-| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. |
+| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. A role that saves with `host_tier_chain: true` keeps its host tier, which then writes to the pool only what it drops; the disk tier is still `0`. |
 | `kv_cache_config.enable_partial_reuse` | `False` | The connector addresses whole blocks, so a partial match leaves the matched length off a block boundary and the lookup is declined — trading part of one block for every stored block of the remaining prefix. |
 
 Both are settled in the `LLM` constructor, before the ranks are spawned and before the usage report
@@ -1255,15 +1262,16 @@ examples/disaggregated/mooncake_gpu_lend/build_bridge.sh <mooncake commit> <stor
 python3 examples/disaggregated/mooncake_gpu_lend/check_bridge.py <out dir>/mooncake_gpu_lend_bridge.so
 ```
 
-When you build the bridge into an image, keep the sources it downloads (the Mooncake headers,
-yalantinglibs, and jsoncpp where the image lacks it), as `3rdparty/cpp-thirdparty.md` asks.
+When you build the bridge into an image, set `THIRD_PARTY_SOURCE_DIR` for `build_bridge.sh`: it
+then keeps an archive of the sources it downloads there, as `3rdparty/cpp-thirdparty.md` asks.
 
 At shutdown the bridge retires the lent segment with a 10 s grace period. The master keeps the
-segment readable for that time and then removes it. The client deregisters the memory about 10 s
-later, and the server waits for that release; it then keeps the buffer, unused, until it exits. So a peer read that started
-before the removal and ends within those 10 s finishes first, and a later read finds nothing and
-recomputes. A read stalled for longer can still fail. A release that
-does not come within a minute keeps the buffer until the process exits. Without the bridge, the
+segment readable for that time and then removes it. The client deregisters the memory once it sees
+the segment removed, at least 20 s after the retirement. The server waits for that release and
+then keeps the buffer, unused, until it exits. A peer read that started before the removal and
+ends before the deregistration finishes first; a later read finds nothing and recomputes. A read
+still running at the deregistration can fail. If the release does not come within a minute, the
+server keeps the client too. Without the bridge, the
 binding refuses a grace period for caller memory, so the segment goes at once. A peer read in
 flight at that moment then fails, and the KV connector treats the failure as fatal. Use the
 bridge when other servers keep reading the pool while a server that lends GPU memory restarts.

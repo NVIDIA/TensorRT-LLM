@@ -25,10 +25,11 @@ until it exits, so the store never points at freed memory.
 
 At shutdown the bridge (below) retires the segment with a grace period: the
 master keeps it readable for ``RETIRE_GRACE_S`` seconds and then removes it,
-and the client deregisters the memory only after that, so a peer read that
-started before the removal finishes first. The buffer is not freed after
-that, since Mooncake reports a release even when the memory stayed
-registered; it stays allocated until the process exits. The binding refuses a grace period for caller
+and the client deregisters the memory only once it sees the removal, so a
+peer read that started before the removal and ends before the
+deregistration finishes first. The buffer is not freed after that, since
+Mooncake reports a release even when the memory stayed registered; it stays
+allocated until the process exits. The binding refuses a grace period for caller
 memory, so without the bridge the segment goes at once and a peer read in
 flight can fail; the KV connector treats such a failure as fatal. Use the
 bridge where other servers keep reading the pool while this one restarts.
@@ -312,8 +313,8 @@ class BridgeMount:
     def unmount_segment(self, segment_ids: List[str], grace_period_seconds: int = 0) -> Any:
         """Retire ``segment_ids``: 0, or the first failure with the bridge's message.
 
-        With a grace period the segments are only retiring when this returns:
-        free their memory once `released` reports them.
+        With a grace period the segments are only retiring when this returns;
+        `released` reports when Mooncake considers them gone.
         """
         for segment_id in segment_ids:
             high, low = _segment_halves(segment_id)
@@ -326,7 +327,7 @@ class BridgeMount:
         return 0
 
     def released(self, segment_id: str) -> bool:
-        """Whether a segment retired with a grace period has its memory deregistered."""
+        """Whether Mooncake reported the release of a segment retired with a grace period."""
         return self._bridge.gpu_lend_released(*_segment_halves(segment_id)) == 1
 
 
@@ -582,10 +583,11 @@ class StoreHbmLend:
 
         Through the bridge the segments retire with a grace period: the
         master stops placing objects in them and keeps them readable for
-        `RETIRE_GRACE_S`, then removes them, and the client deregisters the
-        memory about 10 s after that. A peer read that started before the
-        removal and ends within those 10 s finishes before the memory is
-        deregistered; a read stalled for longer can still fail. The buffer is
+        `RETIRE_GRACE_S`, then removes them; the client deregisters the memory
+        once it sees them removed, at least `RETIRE_GRACE_S` + 10 s after the
+        retirement. A peer read that started before the removal and ends
+        before the deregistration finishes first; a read still running at the
+        deregistration can fail. The buffer is
         then kept, unused, until the process exits. Through the binding,
         which refuses a grace period for caller memory, the segments go at
         once, the buffer is freed, and a peer read in flight can fail.

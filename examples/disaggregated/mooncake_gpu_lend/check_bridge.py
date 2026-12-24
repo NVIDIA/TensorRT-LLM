@@ -89,6 +89,9 @@ def check(library):
                 if time.monotonic() > deadline:
                     raise
                 time.sleep(0.1)
+        # Discovery could install RDMA on a tcp client, and the negative mount
+        # below must never reach a registration.
+        os.environ["MC_MS_AUTO_DISC"] = "0"
         store = MooncakeDistributedStore()
         status = store.setup(
             f"127.0.0.1:{client_port}", "P2PHANDSHAKE", 0, 0, "tcp", "", f"127.0.0.1:{master_port}"

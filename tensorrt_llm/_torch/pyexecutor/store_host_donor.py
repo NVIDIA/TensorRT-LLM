@@ -743,9 +743,32 @@ def _pool_declarations(
             raise
         except (OSError, TimeoutError, ValueError):
             continue
-        if pool.master == master:
+        if _same_master(pool.master, master):
             declared += [d for d in pool.declared_protocols if d not in declared]
     return declared
+
+
+def _same_master(a: str, b: str) -> bool:
+    """Whether two ``host:port`` strings name the same master.
+
+    Host names compare without case; otherwise the ports must match and the
+    hosts must resolve to a common address. A host that does not resolve
+    matches only itself.
+    """
+    if a.lower() == b.lower():
+        return True
+    host_a, _, port_a = a.rpartition(":")
+    host_b, _, port_b = b.rpartition(":")
+    if port_a != port_b:
+        return False
+
+    def addresses(host: str) -> Set[str]:
+        try:
+            return {info[4][0] for info in socket.getaddrinfo(host.strip("[]"), None)}
+        except (OSError, UnicodeError):
+            return set()
+
+    return bool(addresses(host_a) & addresses(host_b))
 
 
 def resolve_master(configured: Optional[str], environ: Optional[Mapping[str, str]] = None) -> str:
@@ -2826,26 +2849,26 @@ def _build_donor(
     pool = resolve_pool_settings(config.master, environ, timeout=config.master_timeout)
     master = pool.master
     egm = config.protocol == EGM_PROTOCOL
+    # What the pool's own source declared, then what the other sources that
+    # reach the same master declare. A donor without a KV connector has no
+    # other check against a pool whose other members speak another protocol,
+    # and it registers before any connector could check.
+    declared = list(pool.declared_protocols)
+    declared += [
+        d
+        for d in _pool_declarations(config.master, environ, master, config.master_timeout)
+        if d not in declared
+    ]
+    conflicting = [(p, where) for p, where in declared if p != config.protocol]
+    if conflicting and (egm or any(p == EGM_PROTOCOL for p, _ in conflicting)):
+        protocol, where = conflicting[0]
+        raise ValueError(
+            f"{LOG_TAG}: {where} declares protocol {protocol!r} for the pool at "
+            f"{master}, but store_host_donor.protocol is {config.protocol!r}; declare "
+            f"one protocol for the pool (a master publishes it with --protocol), or "
+            "remove the declaration"
+        )
     if egm:
-        # What the pool's own source declared, then what the other sources
-        # that reach the same master declare.
-        declared = list(pool.declared_protocols)
-        declared += [
-            d
-            for d in _pool_declarations(config.master, environ, master, config.master_timeout)
-            if d not in declared
-        ]
-        conflicting = [(p, where) for p, where in declared if p != EGM_PROTOCOL]
-        if conflicting:
-            # A donor without a KV connector has no other check against a
-            # pool whose other members speak what it declares.
-            protocol, where = conflicting[0]
-            raise ValueError(
-                f"{LOG_TAG}: {where} declares protocol {protocol!r} for the pool at "
-                f"{master}, but store_host_donor.protocol is {EGM_PROTOCOL!r}; declare "
-                f"{EGM_PROTOCOL!r} there (a master publishes it with --protocol "
-                f"{EGM_PROTOCOL}) or remove the declaration"
-            )
         # Every client speaks nvlink over EGM; the pool names it or nothing.
         donor_kwargs = {"egm": True, **donor_kwargs}
     elif pool.protocol != config.protocol:

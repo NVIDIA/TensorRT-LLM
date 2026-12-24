@@ -25,6 +25,7 @@
 #                       omitted
 # The third-party headers the store headers include and a runtime image may lack are fetched from GitHub and checked:
 # yalantinglibs at the commit that Mooncake commit pins, and jsoncpp unless installed. Any mismatch fails the build.
+# Set THIRD_PARTY_SOURCE_DIR to keep an archive of each downloaded source there, as a runtime image build must.
 #
 # Output in <out dir>: mooncake_gpu_lend_bridge.so and mooncake_gpu_lend_bridge.so.mooncake_store.sha256, the
 # sha256 and path of the store library it links. The lend loads the bridge only in a process that loaded that
@@ -57,7 +58,19 @@ got=$(sha256sum "${STORE}" | cut -c1-64)
 [ "${got}" = "${MOONCAKE_STORE_SHA256}" ] || fail "${STORE} sha256 ${got} != ${MOONCAKE_STORE_SHA256}"
 
 WORK=$(mktemp -d)
-trap 'rm -rf "${WORK}"' EXIT
+keep_sources() {
+    # THIRD_PARTY_SOURCE_DIR keeps an archive of every downloaded source, as image builds must.
+    if [ -n "${THIRD_PARTY_SOURCE_DIR:-}" ]; then
+        mkdir -p "${THIRD_PARTY_SOURCE_DIR}"
+        for d in mooncake yalantinglibs jsoncpp; do
+            if [ -d "${WORK}/${d}" ]; then
+                tar -czf "${THIRD_PARTY_SOURCE_DIR}/gpu-lend-bridge-${d}.tar.gz" -C "${WORK}" "${d}"
+            fi
+        done
+    fi
+    rm -rf "${WORK}"
+}
+trap keep_sources EXIT
 
 if [ -n "${MOONCAKE_SOURCE_DIR}" ]; then
     SRC=${MOONCAKE_SOURCE_DIR}
