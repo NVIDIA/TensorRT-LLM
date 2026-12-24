@@ -19,7 +19,11 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.custom_ops import torch_custom_ops as tco
+from tensorrt_llm._torch.distributed import ops as dist_ops
+from tensorrt_llm._torch.utils import model_extra_attrs
+from tensorrt_llm.bindings.internal.thop import BufferKind
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.mapping import Mapping
 
 SYMM = AllReduceStrategy.NCCL_SYMMETRIC.value
 NCCL = AllReduceStrategy.NCCL.value
@@ -53,3 +57,39 @@ def test_nccl_symmetric_is_never_tuned(rows, hidden):
 
 def test_separate_tuning_cache_entries():
     assert _runner(True).unique_id() != _runner(False).unique_id()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        AllReduceStrategy.AUTO,
+        AllReduceStrategy.NCCL,
+        AllReduceStrategy.NCCL_SYMMETRIC,
+    ],
+)
+@pytest.mark.parametrize("env_tune_symmetric", ["1", "0"])
+@pytest.mark.parametrize("exclude_attr", [False, True])
+def test_uses_nccl_symmetric_memory_window_obeys_exclusion(
+    monkeypatch: pytest.MonkeyPatch,
+    strategy: AllReduceStrategy,
+    env_tune_symmetric: str,
+    exclude_attr: bool,
+) -> None:
+    """Disable NCCL window output buffers when NCCL symmetric is excluded."""
+    monkeypatch.setattr(dist_ops, "_NCCL_SYMMETRIC_ZERO_COPY", True)
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(dist_ops, "get_allreduce_workspace", lambda _mapping: None)
+    monkeypatch.setattr(
+        dist_ops.MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *args, **kwargs: False)
+    )
+    monkeypatch.setenv("TRTLLM_AR_TUNE_NCCL_SYMMETRIC", env_tune_symmetric)
+
+    mapping = Mapping(world_size=2, rank=0, tp_size=2, gpus_per_node=2)
+    with model_extra_attrs({"allreduce_exclude_nccl_symmetric": exclude_attr}):
+        ar = dist_ops.AllReduce(mapping=mapping, strategy=strategy)
+
+    expected = (env_tune_symmetric == "1") and not exclude_attr
+    assert ar.uses_nccl_symmetric_memory_window() is expected
+    expected_kind = int(BufferKind.NCCL_WINDOW if expected else BufferKind.DEFAULT)
+    assert ar.output_buffer_kind == expected_kind
