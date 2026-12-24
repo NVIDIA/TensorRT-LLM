@@ -84,6 +84,9 @@ def test_lora_cuda_graph_params_filling_kernel_special_cases():
         test_input, layer = create_grouped_gemm_params_filler_input(test_params7)
         no_lora_layer._prepare_grouped_gemm_buffers_fused(no_lora_input)
         output_fused = layer._prepare_grouped_gemm_buffers_fused(test_input)
+        # The reference also clears these buffers, so check them before it runs.
+        assert torch.all(test_input.intermediate_buffer == 0)
+        assert torch.all(test_input.output_buffer == 0)
         output_pytorch = layer.prepare_grouped_gemm_buffers(test_input)
         compare_grouped_gemm_params(
             output_fused, output_pytorch, test_input, params_to_store_msg=None
