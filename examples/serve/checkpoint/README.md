@@ -269,6 +269,13 @@ The bundled adapter reserves two seconds of the capture or restore budget for
 the helper reply. It requires at least one more second for the helper to run.
 Capture also needs 0.25 seconds for the source entrypoint probe. Allow extra
 time for setup, the Snapshot operation and cleanup.
+
+If the adapter cannot persist the start gate, it does not send `docker start`.
+It clears only its own matching broker record and leaves the helper in place.
+The operation fails. Run `reconcile` before reuse. It verifies and removes the
+unstarted helper by its recorded ID or, if the gate was lost, by its labels.
+Conflicting records keep the deployment isolated.
+
 Before cleanup, the adapter tries to record a verified helper result or proof
 that it did not send the start request. A failure report must prove that the
 executor never started or already committed the broker transaction.
