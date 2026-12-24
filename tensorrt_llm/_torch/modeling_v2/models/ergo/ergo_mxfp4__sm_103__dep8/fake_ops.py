@@ -14,5 +14,16 @@ def _context_expert_layout() -> list[int]:
 
 
 @torch.library.register_fake(f"{namespace_of(__name__)}::context_experts")
-def _(buffers, rank, fc1_w, fc1_s, fc2_w, fc2_s, gamma, rows, eps, timeout_seconds):
+def _context_experts(
+    buffers: list[torch.Tensor],
+    rank: int,
+    fc1_w: torch.Tensor,
+    fc1_s: torch.Tensor,
+    fc2_w: torch.Tensor,
+    fc2_s: torch.Tensor,
+    gamma: torch.Tensor,
+    rows: int,
+    eps: float,
+    timeout_seconds: int,
+) -> torch.Tensor:
     return fc1_w.new_empty((rows, 8192), dtype=torch.bfloat16)

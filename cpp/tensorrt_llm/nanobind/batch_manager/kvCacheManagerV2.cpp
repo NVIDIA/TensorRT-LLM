@@ -2067,7 +2067,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
-                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment)
+                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment, bool batchHostRestores)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2084,6 +2084,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->enablePartialReuse = enablePartialReuse;
                 cfg->reuseMatchBackoff = reuseMatchBackoff;
                 cfg->reuseMatchAlignment = reuseMatchAlignment;
+                cfg->batchHostRestores = batchHostRestores;
                 cfg->typicalStep = std::move(typicalStep);
                 cfg->constraints = std::move(constraints);
                 cfg->initialPoolRatio = std::move(initialPoolRatio);
@@ -2113,7 +2114,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("host_sparse_pool_quota").none() = std::nullopt,
             nb::arg("regions") = std::vector<kv::RegionConfig>{},
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
-            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1)
+            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1,
+            nb::arg("_batch_host_restores") = false)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
@@ -2150,6 +2152,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("host_mem_backing", &kv::KVCacheManagerConfig::hostMemBacking)
         .def_rw("enable_stats", &kv::KVCacheManagerConfig::enableStats)
         .def_rw("text_only", &kv::KVCacheManagerConfig::textOnly)
+        .def_rw("_batch_host_restores", &kv::KVCacheManagerConfig::batchHostRestores)
         .def_rw("pool_rebalance", &kv::KVCacheManagerConfig::poolRebalance)
         .def_prop_ro("enable_swa_scratch_reuse", &kv::KVCacheManagerConfig::enableSwaScratchReuse)
         .def("validate", &kv::KVCacheManagerConfig::validate) DEF_COPY(kv::KVCacheManagerConfig);

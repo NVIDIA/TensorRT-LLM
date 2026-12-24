@@ -666,6 +666,7 @@ class KVCacheManagerConfig:
     # Rounds each match candidate down to a multiple of this; must divide
     # tokens_per_block. 1 keeps token-granular reuse.
     reuse_match_alignment: int = 1
+    _batch_host_restores: bool = False
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 

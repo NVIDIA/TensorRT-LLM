@@ -6244,17 +6244,24 @@ class TestRetention(TestKVCacheManagerV2):
 
     def test_restore_reuses_host_slots_before_evicting_more_prefixes(self) -> None:
         # Each tier holds 2,048 pages. Each page holds four tokens and two 1 KiB buffers.
-        self.prepare(4 << 20, 4 << 20, 0, 1, None, 0, tokens_per_block=4, kv_buf_size=1024)
-        prefix = [1] * 4096
-        survivor = [3] * 2048
-        for tokens in (prefix, [2] * 2048, survivor, [4] * 4096, [5] * 4096):
-            self._cache(tokens)
+        cfg = create_config(4, 4 << 20, 4 << 20, 0, 1, None, 0, kv_buf_size=1024)
+        self.assertFalse(cfg._batch_host_restores)
+        self.cfg = replace(cfg, _batch_host_restores=True)
+        self.engine = FakeEngine(self.cfg)
+        self.manager = KVCacheManager(self.cfg)
+        tokens = list(range(16384))
+        prefix = tokens[:4096]
+        survivor = tokens[6144:8192]
+        for seq in (prefix, tokens[4096:6144], survivor, tokens[8192:12288], tokens[12288:]):
+            self._cache(seq)
             self._close_caches()
 
         # Restore the oldest prefix. Its host slots can hold the pages that leave the GPU.
         cache = self._new_cache(prefix)
         self.assertEqual(list(cache.cached_tokens_by_level), [0, len(prefix)])
         self.assertTrue(cache.resume(self.stream.handle))
+        self.assertEqual(cache.num_committed_tokens, len(prefix))
+        self.engine.execute([Step(cache, [], prefix)], self.stream.handle)
         self.assertEqual(self.manager.probe_reuse(None, survivor), len(survivor))
         self.stream.synchronize()
 

@@ -2043,7 +2043,9 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
     if (mScratch)
+    {
         throw LogicError("Cannot resize a fixed scratch reservation");
+    }
     if (mStatus == Status::UNMATERIALIZED)
     {
         throw LogicError("Cannot resize while cache memory is released");
@@ -4492,7 +4494,9 @@ void KvCache::setEnableSwaScratchReuse(bool enable)
     if (enable)
     {
         if (mScratch)
+        {
             throw LogicError("Cannot change the mode of a fixed scratch reservation");
+        }
         if (!mManager->isSwaScratchReuseEnabled())
             throw std::invalid_argument(
                 "Cannot enable SWA scratch reuse for a request when it is disabled in KV cache manager config");

@@ -336,6 +336,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         native_generation_admission: bool = False,
         connector_admission: Optional[KvCacheConnectorAdmissionConfig] = None,
         block_aligned_context_chunks: bool = False,
+        lend_prefix_wait_budget: bool = False,
     ) -> None:
         """Build the scheduler.
 
@@ -413,6 +414,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 charge. Needs context chunking.
             block_aligned_context_chunks: Allow a partial chunk to end on a KV block
                 boundary while keeping the minimum scheduling budget of one chunk unit.
+            lend_prefix_wait_budget: Let other requests use the slot and tokens reserved
+                for a starved request that must wait for a prefix throughout this pass.
         """
         self.remote_tail_phase: RemoteTailPhase | None = None
         self._remote_tail_context_ids: frozenset[int] = frozenset()
@@ -726,6 +729,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             context_scheduling_policy == ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST
         )
         self._ctx_starvation_iterations = context_starvation_iterations
+        self._lend_prefix_wait_budget = lend_prefix_wait_budget
         if context_starvation_iterations is not None and not (
             self._ctx_shortest_first and self.chunking_enabled and max_num_tokens is not None
         ):
@@ -1870,13 +1874,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         if (
             starved_ctx
             and uncounted_ids
+            and self._lend_prefix_wait_budget
             and self.kv_cache_manager.has_cache_tier_below_gpu
             and not self.has_cp_helix
         ):
             starved_candidates = [
                 req for req in starved_ctx if req.py_request_id not in uncounted_ids
             ]
-        # Reserve tokens and slots for the starved requests that can still run.
+        # Reserve each remaining share before filling the budget in shortest-first order.
         starved_shares = self._starved_ctx_shares(starved_candidates, budget)
         budget.hold(sum(starved_shares), len(starved_candidates))
         held = 0

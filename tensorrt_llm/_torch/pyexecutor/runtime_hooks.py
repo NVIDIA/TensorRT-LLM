@@ -464,6 +464,8 @@ class RuntimeHooks:
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
     # Prefer a cached prefix over the soft request quota when routing prefill work.
     prefer_cached_prefix: bool = field(default=False, kw_only=True)
+    # Let runnable requests use the slots and tokens of requests waiting for an active prefix.
+    lend_prefix_wait_budget: bool = field(default=False, kw_only=True)
     # Release stale sliding windows when later prefills extend the same prefix.
     retain_prefix_windows: bool = field(default=False, kw_only=True)
     # The prefill kernels accept KV-block boundaries within a scheduler chunk unit.
