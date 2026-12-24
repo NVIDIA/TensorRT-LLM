@@ -110,6 +110,10 @@ GEN_ONLY_MODES = ("gen_only", GEN_ONLY_NO_CONTEXT_MODE)
 
 GEN_ONLY_NO_CONTEXT_RUNTIME = "gen_only_no_context_server"
 GEN_ONLY_NO_CONTEXT_ENV = "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"
+# gen_only_no_context on the aggregated launcher: task 0 writes its own output to
+# gen_server_0.log, and srun writes every other task's output to this file
+# (jenkins/scripts/perf/aggregated/slurm_launch_draft.sh).
+GEN_ONLY_NO_CONTEXT_OTHER_TASKS_LOG = "gen_server_0.other_tasks.log"
 
 DISAGG_CONFIG_RUNTIMES = ("multi_node_disagg_server", GEN_ONLY_NO_CONTEXT_RUNTIME)
 
@@ -4869,9 +4873,15 @@ class AggrGenOnlyNoContextCmds(NamedTuple):
     def _gen_worker_log(self, server_idx: int, gen_idx: int = 0) -> str:
         return os.path.join(self.test_output_dir, f"gen_server_{gen_idx}.log")
 
+    def _gen_worker_logs(self, server_idx: int) -> List[str]:
+        """Every log the gen worker's tasks write: task 0's, then all the others'."""
+        logs = [self._gen_worker_log(server_idx, i) for i in range(self.num_gen_servers)]
+        logs.append(os.path.join(self.test_output_dir, GEN_ONLY_NO_CONTEXT_OTHER_TASKS_LOG))
+        return logs
+
     def get_server_logs(self, server_idx: int) -> List[str]:
         """Logs wait_for_endpoint_ready scans for a fatal error while polling."""
-        server_logs = [self._gen_worker_log(server_idx, i) for i in range(self.num_gen_servers)]
+        server_logs = self._gen_worker_logs(server_idx)
         server_logs.append(os.path.join(self.test_output_dir, "disagg_server.log"))
         server_logs.extend(
             sorted(
@@ -5022,7 +5032,7 @@ class AggrGenOnlyNoContextCmds(NamedTuple):
                     )
                     observation = collect_startup_observation(
                         f"{gen_host}:{gen_port}",
-                        [gen_log_path],
+                        self._gen_worker_logs(server_idx),
                         "gen",
                         "GEN_0",
                     )
@@ -5124,6 +5134,10 @@ class AggrGenOnlyNoContextCmds(NamedTuple):
                     proc.terminate()
                     proc.wait()
 
+        # Read once, right after the gen worker exited. Rank 0's executor logs
+        # its rows from task 0, whose output the launcher appends to
+        # gen_server_0.log on this node, so the read waits on no other host's
+        # write (aggregated/slurm_launch_draft.sh).
         append_gen_worker_device_step_time(
             self.test_output_dir,
             self.num_gen_servers,
