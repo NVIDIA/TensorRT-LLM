@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
 
 
-# KV cache sizing exercises the fallback and includes its full route buffers.
+# FlashInfer exchange width when native context experts are unavailable.
 _EXCHANGE_ROWS = 4096
 
 
@@ -121,8 +121,7 @@ class ContextDecoder(StagedDecoder):
         layout = native_ops.context_expert_layout()
         if not layout:
             return None
-        # Leave space for at least one full fallback tile's BF16 route outputs. KV sizing
-        # measures the complete temporary peak after allocating the persistent workspace.
+        # Keep headroom for a full fallback tile until every peer accepts the layout.
         scratch = _EXCHANGE_ROWS * mapping.moe_ep_size * d.top_k * d.hidden * 2
         if torch.cuda.mem_get_info(device)[0] < layout[0] + scratch:
             return None
@@ -131,21 +130,15 @@ class ContextDecoder(StagedDecoder):
     def _context_exchange(
         self, md: TrtllmAttentionMetadata, rows: int, sizes: list[int] | None
     ) -> tuple[ContextExperts | None, list[list[int]] | None]:
-        # A dummy can select the decode target while its peers prefill. Both targets see the
-        # same rank vector and the same engine-wide CUDA graph and KV sizing modes.
+        # Idle ranks supply one physical dummy row. Both step targets use the same
+        # transport for sizing and serving once all ranks have accepted the layout.
         plan = self._context_experts
-        if (
-            plan is not None
-            and not md.is_cuda_graph
-            and md.kv_cache_manager is not None
-            and not md.kv_cache_manager.is_estimating_kv_cache
-        ):
+        if plan is not None and not md.is_cuda_graph and md.kv_cache_manager is not None:
             counts = sizes if sizes is not None else [rows] * plan.ep_size
             if (
                 len(counts) == plan.ep_size
                 and min(counts) > 0
                 and max(counts) <= plan.max_num_tokens_per_rank
-                and sum(counts) >= 2 * _MOE_MAX_ROWS
             ):
                 return plan, [counts]
         return None, self._context_exchange_chunks(rows, sizes)

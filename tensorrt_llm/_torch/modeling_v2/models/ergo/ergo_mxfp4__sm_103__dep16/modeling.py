@@ -32,7 +32,7 @@ from ..core import (
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
-from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
+from ..ops.moe.ergo_mxfp4_experts import DEP16_MAX_VERIFY_BATCH, ergo_mxfp4_experts
 from ..ops.residual.ergo_gated_residual import VerifyResidualPlan
 
 if TYPE_CHECKING:
@@ -47,7 +47,9 @@ class DecodeTarget(StagedDecodeTarget):
 
     overlap = True
     _verify_sms = 0
-    _verify_rows = range(QUERY_ROWS, 12 * QUERY_ROWS + 1, QUERY_ROWS)
+    _verify_batch_limit = 12
+    _verify_rows = range(QUERY_ROWS, _verify_batch_limit * QUERY_ROWS + 1, QUERY_ROWS)
+    _exchange_rows = _verify_rows
 
     def __init__(
         self,
@@ -92,15 +94,25 @@ class DecodeTarget(StagedDecodeTarget):
                     ValueError,
                 ) as exc:
                     error = exc
-        core.comm = prepare_expert_exchange(
-            core, plan is not None, self._verify_rows[-1], plan_error=error
-        )
+        # Size the exchange for the padded graph, including all source ranks.
+        rows = self._verify_rows
+        batch = core.model_config.max_batch_size
+        group = core._shared_group
+        if (
+            group is not None
+            and len(group) == 2
+            and batch is not None
+            and self._verify_batch_limit < batch <= DEP16_MAX_VERIFY_BATCH
+        ):
+            rows = range(QUERY_ROWS, batch * QUERY_ROWS + 1, QUERY_ROWS)
+        core.comm = prepare_expert_exchange(core, plan is not None, rows[-1], plan_error=error)
+        if core.comm is not None:
+            self._exchange_rows = rows
         if plan is not None:
             self._verify_sms = plan.num_sms
             self._dp_verify_experts = functools.partial(
                 ergo_mxfp4_experts, decode_plan=plan, dep16_verify=True, exchange=core.comm
             )
-            group = core._shared_group
             device = core.w["final_norm"].device
             if (
                 self._enable_pdl
@@ -161,7 +173,7 @@ class DecodeTarget(StagedDecodeTarget):
         captured: bool,
         collective: CollectiveResidualPlan | None,
     ) -> bool:
-        return captured and dp_sizes is None and num_tokens in self._verify_rows
+        return captured and dp_sizes is None and num_tokens in self._exchange_rows
 
 
 class ModelingV2ErgoDep16(ErgoModel):

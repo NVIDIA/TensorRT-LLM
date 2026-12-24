@@ -257,18 +257,19 @@ at `max_seq_len: 131072` or 1,056 MiB at `max_seq_len: 1048576`.
 
 With programmatic dependent launch (PDL) on one NVLink fabric, DP8 context
 workers can send MXFP8 rows directly to expert owners. This requires
-`cuda_graph_config: null`, at least one row on each rank and a total of
-at least 32,768 rows.
+`cuda_graph_config: null` and at least one row on each rank.
 
 * With `max_num_tokens: 8192`, the SM103 DEP8 native library can fuse routing
   communication, both expert projections, squared ReLU and per-expert
   normalization. Each rank requests an additional 4.32 GiB of symmetric
   memory (4.5 GiB with 512 MiB multicast alignment).
-  The kernel reads the existing MXFP4 expert weights. It runs on eager
-  serving steps when all ranks can allocate the workspace and run the kernel.
-* At `max_num_tokens` from 4,096 to 8,192, FlashInfer can process up to
-  4,096 rows per source rank in each communication round. This requires
-  at least five times as many total rows as the busiest rank holds.
+  The kernel reads the existing MXFP4 expert weights. When all ranks accept
+  the layout, it runs for 1 to 8,192 rows per rank, including idle ranks
+  padded with a single row. KV sizing and serving use the same exchange.
+* When the native exchange is unavailable and `max_num_tokens` is between
+  4,096 and 8,192, FlashInfer can process up to 4,096 rows per source rank
+  in each communication round. This requires at least 32,768 total rows
+  and at least five times as many total rows as the busiest rank holds.
   Each rank participates even after sending all its rows. The exchange
   requests about 1,026 MiB per rank, including when the native kernel is available.
 
@@ -276,9 +277,9 @@ On DP8 context workers, `TRTLLM_FORCE_COMM_METHOD=ALLGATHER` skips both
 expert workspaces and still allows head sharing. Setting `max_num_tokens`
 above 8,192 disables both direct expert exchange and head sharing.
 
-KV cache sizing uses the FlashInfer paths to include their temporary buffers.
 If neither direct exchange applies, the ranks gather the rows and use
-reduce-scatter to return the expert sums.
+reduce-scatter to return the expert sums. Workers without the native exchange
+also run FlashInfer during KV sizing to account for its temporary buffers.
 
 **Generation.** TP8 and DP16 share a transposed attention kernel for
 nine-row verification. It reads E4M3 pages, keeps queries in BF16 and
@@ -299,6 +300,8 @@ verification. Batch sizes count requests per rank after graph padding.
   expert tiles in the same range.
 * **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
   each rank can send MXFP8 rows directly to the expert owners.
+  Paired shared experts support up to 16 requests when the exchange
+  has space for all nine rows per request on each rank.
   The owners return BF16 partial sums for an FP32 reduction.
   Local routing can change the order of nearly tied experts.
   Other batches use the gathered path. The residual kernel can prepare the
@@ -307,7 +310,7 @@ verification. Batch sizes count requests per rank after graph padding.
   can join the attention output with the residual and prepare the MXFP8
   expert inputs. Unsupported layouts use the existing Triton kernel.
   With paired shared experts, the residual join sums both BF16 contributions
-  in FP32 for all 1–12 request batches on this path. It then rounds the sum to
+  in FP32 for all batches on this path. It then rounds the sum to
   BF16 before normalization.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
@@ -335,18 +338,19 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   DFlash block-sampler fallback still sample independently on each rank.
 * On mixed-KV TP8 and DP16 generation workers, set `advanced_sampling_mode: full`
   and `enable_penalty: true` under `speculative_config` for batched verification.
-  The verifier can read proposal slots directly for up to 12 requests per rank.
+  The verifier can read proposal slots directly for up to 12 requests per
+  rank on TP8 and 16 on DP16.
   During logit editing, a low-temperature request can compute its row maximum
   from the edited tiles. The worker subtracts only finite maxima.
   In full sampling mode, TP8 can batch Markov draws for up to 10 requests
-  and DP16 for up to 12 requests per rank. TP8 also splits the input
+  and DP16 for up to 16 requests per rank. TP8 also splits the input
   projection of the drafter and can fuse its reductions with normalization.
 * DP16 can shard projections for uniform captured batches with direct
   expert exchange. It splits the draft MLP within each tray for 1–10
   requests per rank. For 2–10 requests, one batched matrix multiplication
   computes both gate and up projections from the existing weight views.
-  The five draft layers can share one expanded page table per step when
-  their block layouts match.
+  For up to 16 requests, the five draft layers can share one expanded page
+  table per step when their block layouts match.
   With penalties enabled and `acceptance_rate_window_size` unset or zero,
   the target and drafter can also split the vocabulary projection.
   Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.
