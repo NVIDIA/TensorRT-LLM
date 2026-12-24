@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""KVCacheV2Scheduler context opt-ins: preemption victims, context fill, store-aware ranking and
-the disaggregated generation prefetch forward batch."""
+"""KVCacheV2Scheduler context opt-ins: preemption victims, context fill, store-aware ranking, the
+disaggregated generation prefetch forward batch and the out-of-pages context retry gate."""
 
 import itertools
 from types import SimpleNamespace
@@ -20,7 +20,11 @@ from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
 )
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import _StoreLeaseTouch
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+    _OOP_GATE_MAX_SKIP,
+    ScheduleAction,
+    _StoreLeaseTouch,
+)
 from tensorrt_llm.llmapi.llm_args import ContextSchedulingPolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -37,6 +41,7 @@ ENV = (
     "TLLM_CTX_REQUEST_CHUNK_CAP",
     "TRTLLM_DISABLE_CTX_FILL",
     "TLLM_STORE_LEASE_TOUCH",
+    "TRTLLM_CTX_OOP_RETRY_GATE",
 )
 
 
@@ -248,3 +253,135 @@ def test_prefetch_forward_batch_never_exceeds_max_batch_size():
         if all(k == 0 for k in combo):
             # Only decoding requests: the batch is full, not merely bounded.
             assert len(out.generation_requests) == mbs, combo
+
+
+# ---- out-of-pages context retry gate ----
+
+# The (free, evictable) pages of each pool group when the first chunk fails, per cache level.
+GPU_PAGES = [(2, 6), (0, 4)]
+HOST_PAGES = [(4, 0), (4, 0)]
+
+
+class _PageCounts:
+    """Storage statistics stand-in: the (free, evictable) pages of each pool group per cache level,
+    GPU first. Its available count holds both, as the native count does."""
+
+    cache_tier_list = ("gpu", "host")
+
+    def __init__(self):
+        self.levels = [list(GPU_PAGES), list(HOST_PAGES)]
+        self.reads = 0
+
+    def get_storage_statistics(self, cache_level):
+        self.reads += 1
+        return [
+            SimpleNamespace(free=free, evictable=evictable, available=free + evictable)
+            for free, evictable in self.levels[cache_level]
+        ]
+
+
+def _gate_scheduler(gate=True):
+    """A chunked scheduler whose first chunks fail to prepare, as with a full KV cache."""
+    mgr = make_kv_cache_manager(prepare_context_fn=lambda req: False)
+    mgr.impl = _PageCounts()
+    sched = make_scheduler(
+        mgr, max_num_tokens=1000, ctx_chunk_config=(None, 64), ctx_oop_retry_gate=gate
+    )
+    return sched, mgr
+
+
+def _fail_first_chunk(sched, req):
+    """Record a first chunk that failed to prepare, as a scheduling pass does."""
+    assert sched._oop_gate_track
+    sched._oop_gate_fail_kind = "prepare"
+    sched._oop_gate_record(req, True, ScheduleAction.SKIP)
+
+
+def _replays(sched, req, passes=1):
+    """After *passes* more passes, whether the gate replays the failure instead of an attempt."""
+    sched._oop_gate_iter += passes
+    sched._oop_gate_begin_phase2([req])
+    budget = SimpleNamespace(remaining_tokens=None)
+    return sched._oop_gate_check(req, budget, lambda _: False) is ScheduleAction.SKIP
+
+
+@pytest.mark.parametrize(
+    ("gpu", "host"),
+    [
+        (GPU_PAGES, [(9, 0), (4, 0)]),
+        ([(3, 5), (0, 4)], [(3, 1), (4, 0)]),
+        ([(0, 8), (0, 4)], HOST_PAGES),
+    ],
+    ids=["host_pages_freed", "gpu_page_offloaded_to_host", "gpu_free_pages_turned_evictable"],
+)
+def test_oop_gate_replays_without_more_gpu_room(gpu, host):
+    """A lower cache level's rise gives the first chunk no GPU room, and neither do pages that only
+    move between free and evictable. The gate keeps replaying the failure."""
+    sched, mgr = _gate_scheduler()
+    req = make_ctx_request(0, 500)
+    _fail_first_chunk(sched, req)
+    mgr.impl.levels = [gpu, host]
+    assert _replays(sched, req)
+
+
+@pytest.mark.parametrize(
+    "gpu",
+    [[(3, 6), (0, 4)], [(2, 7), (0, 4)], [(2, 6), (1, 4)]],
+    ids=["gpu_page_freed", "gpu_page_turned_reusable", "second_pool_group"],
+)
+def test_oop_gate_attempts_once_gpu_room_rises(gpu):
+    """More free or evictable GPU pages in any pool group end the replay, so the next pass
+    attempts."""
+    sched, mgr = _gate_scheduler()
+    req = make_ctx_request(0, 500)
+    _fail_first_chunk(sched, req)
+    mgr.impl.levels[0] = gpu
+    assert not _replays(sched, req)
+
+
+def test_oop_gate_pass_cap_still_ends_the_replay():
+    """Without more GPU room, the replay still ends after the request's pass cap."""
+    sched, mgr = _gate_scheduler()
+    req = make_ctx_request(5, 500)
+    cap = _OOP_GATE_MAX_SKIP + 5 % _OOP_GATE_MAX_SKIP
+    _fail_first_chunk(sched, req)
+    mgr.impl.levels[1] = [(9, 0), (4, 0)]
+    assert _replays(sched, req, passes=cap - 1)
+    assert not _replays(sched, req)
+
+
+@pytest.mark.parametrize(("gate", "env"), [(None, None), (True, "0")], ids=["default", "env_off"])
+def test_oop_gate_off_prepares_every_pass(monkeypatch, gate, env):
+    """Off by default, or turned off over a model opt-in, the gate reads no page counts, and every
+    pass prepares the first chunk again."""
+    if env is not None:
+        monkeypatch.setenv("TRTLLM_CTX_OOP_RETRY_GATE", env)
+    sched, mgr = _gate_scheduler(gate)
+    req = make_ctx_request(0, 500)
+    sched.schedule_request([req], set())
+    per_pass = mgr.prepare_context.call_count
+    sched.schedule_request([req], set())
+    sched.schedule_request([req], set())
+    assert not sched._oop_gate_track
+    assert per_pass > 0
+    assert mgr.prepare_context.call_count == 3 * per_pass
+    assert mgr.impl.reads == 0
+
+
+@pytest.mark.parametrize(("gate", "env"), [(True, None), (None, "1")], ids=["opt_in", "env_on"])
+def test_oop_gate_skips_preparation_until_gpu_room_rises(monkeypatch, gate, env):
+    """With the gate on, a first chunk that failed to prepare waits while only host pages free up.
+    It prepares again once GPU room rises."""
+    if env is not None:
+        monkeypatch.setenv("TRTLLM_CTX_OOP_RETRY_GATE", env)
+    sched, mgr = _gate_scheduler(gate)
+    req = make_ctx_request(0, 500)
+    sched.schedule_request([req], set())
+    assert sched._oop_gate_track
+    assert mgr.prepare_context.call_count == 1
+    mgr.impl.levels[1] = [(9, 0), (4, 0)]
+    sched.schedule_request([req], set())
+    assert mgr.prepare_context.call_count == 1
+    mgr.impl.levels[0] = [(3, 6), (0, 4)]
+    sched.schedule_request([req], set())
+    assert mgr.prepare_context.call_count == 2
