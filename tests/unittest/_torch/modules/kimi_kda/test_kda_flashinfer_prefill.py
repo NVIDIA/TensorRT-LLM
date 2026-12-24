@@ -241,6 +241,93 @@ def test_prefill_beta_views_match_compact_eager_and_graph(
         torch.testing.assert_close(tensor, snapshot, rtol=0, atol=0)
 
 
+@pytest.fixture
+def page_end_tensor():
+    """Place a 16-byte-aligned tensor so it ends just before an unmapped page."""
+    from cuda.bindings import driver
+
+    def check(result):
+        assert result[0] == driver.CUresult.CUDA_SUCCESS, result
+        return result[1] if len(result) > 1 else None
+
+    mappings = []
+
+    def make(nbytes: int, dtype: torch.dtype) -> torch.Tensor:
+        prop = driver.CUmemAllocationProp()
+        prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+        prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+        prop.location.id = torch.cuda.current_device()
+        granularity = check(
+            driver.cuMemGetAllocationGranularity(
+                prop, driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+            )
+        )
+        # Reserve two pages and map only the first.
+        address = int(check(driver.cuMemAddressReserve(2 * granularity, 0, 0, 0)))
+        handle = check(driver.cuMemCreate(granularity, prop, 0))
+        check(driver.cuMemMap(address, granularity, 0, handle, 0))
+        mappings.append((address, granularity, handle))
+        access = driver.CUmemAccessDesc()
+        access.location = prop.location
+        access.flags = driver.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        check(driver.cuMemSetAccess(address, granularity, [access], 1))
+        start = address + (granularity - nbytes) // 16 * 16
+
+        class Buffer:
+            __cuda_array_interface__ = {
+                "shape": (nbytes,),
+                "typestr": "|u1",
+                "data": (start, False),
+                "version": 3,
+            }
+
+        return torch.as_tensor(Buffer(), device="cuda").view(dtype)
+
+    yield make
+    torch.cuda.synchronize()
+    for address, granularity, handle in mappings:
+        check(driver.cuMemUnmap(address, granularity))
+        check(driver.cuMemRelease(handle))
+        check(driver.cuMemAddressFree(address, 2 * granularity))
+
+
+@pytest.mark.parametrize("heads", [6, 9, 12])
+@torch.inference_mode()
+def test_engine_beta_ending_at_unmapped_page(heads: int, page_end_tensor) -> None:
+    """With heads % 8 != 0 and T % g != 0 the engine reads no beta past its end."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_custom_ops import kda_prefill
+
+    torch.manual_seed(1901)
+    # g = 4, 8, 2 for heads 6, 9, 12; 25 tokens leave a partial packed row.
+    total = 25
+    q, k, v, g = [
+        torch.randn(1, total, heads, 128, device="cuda", dtype=torch.bfloat16) * 0.2
+        for _ in range(4)
+    ]
+    beta = torch.randn(1, total, heads, device="cuda", dtype=torch.bfloat16)
+    page_end_beta = page_end_tensor(beta.numel() * beta.element_size(), beta.dtype)
+    page_end_beta.copy_(beta.flatten())
+    page_end_beta = page_end_beta.view(beta.shape)
+    slots = torch.tensor([2, 1, 0], device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([0, 16, 20, total], device="cuda", dtype=torch.int64)
+    a_log = torch.linspace(-2, 1, heads, device="cuda")
+    bias = torch.linspace(-1, 1, heads * 128, device="cuda").reshape(heads, 128)
+    initial = torch.randn(3, heads, 128, 128, device="cuda", dtype=torch.bfloat16) * 0.1
+
+    def run(beta_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        state = initial.clone()
+        output = kda_prefill(
+            q, k, v, g, beta_input, state, slots, offsets, a_log, bias, 128**-0.5, -5.0, "engine"
+        )
+        torch.cuda.synchronize()
+        return output, state
+
+    expected_output, expected_state = run(beta)
+    output, state = run(page_end_beta)
+    torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
+    torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("conv_mode", ["separate", "fused_all"])
 @torch.inference_mode()
 def test_module_continuation_decode_and_verify(conv_mode: str) -> None:

@@ -1347,7 +1347,7 @@ def kda_chunked_mma_reference(
 #     -- 16B rows, the CTA fetches only its 8-head group.  Verified H96/64/32,
 #     H96-T8192 engine 450.6 -> 434.2us (beats head-major 438.0; NCU: the
 #     +786K-sector LSU signature vanishes exactly).
-#   g > 1: PAIR-PACKED view (g*heads, ceil(T/g)) over the same memory -- one
+#   g > 1: PAIR-PACKED view (g*heads, floor(T/g)) over the same memory -- one
 #     packed row = g consecutive tokens x all heads, so the row stride
 #     g*heads*2B is a legal 16B multiple even when heads % 8 != 0 (H12 = TP8
 #     of H96: g=2, 48B).  Box = one packed row x (BT/g + 1) rows; the +1
@@ -1355,7 +1355,9 @@ def kda_chunked_mma_reference(
 #     to the packed grain and consume at offset (start % g).  Verified H12
 #     bitwise incl. odd-bos varlen; requires heads <= 14 when heads % 8 != 0
 #     (SMEM stage cap + Int8 box dims), which covers every TP split of
-#     production head counts.
+#     production head counts.  When T % g != 0 the last T % g tokens do not
+#     fill a packed row; the view stops before them (a partial row would make
+#     TMA read past the end of beta) and the TMA warp loads them with LSU.
 # The descriptor needs beta.data_ptr() 16B-aligned: guaranteed for allocator-
 # fresh tensors (512B granule) and checked loudly in the wrapper; only an
 # odd-token-offset *view* at g > 1 can violate it (see test_beta_alignment).
@@ -1371,7 +1373,9 @@ def tma_stage_load_inputs(
     tma_desc_v: cutlass.GridConstant[cuda.TensorMap],
     tma_desc_gate: cutlass.GridConstant[cuda.TensorMap],
     beta_tile_stage,
+    beta,
     beta_g,
+    beta_tma_tokens,
     heads32,
     raw_q_smem,
     raw_k_smem,
@@ -1408,6 +1412,10 @@ def tma_stage_load_inputs(
             if beta_g > cutlass.Int32(1):
                 b_idx = (sequence_start % beta_g + lane) * heads32 + head_idx
             beta_logit = beta_tile_stage[b_idx].to(cutlass.Float32)
+            # Tail tokens past the last whole packed row are outside the
+            # descriptor (zero-filled in the tile): read them directly.
+            if global_chunk_start + lane >= beta_tma_tokens:
+                beta_logit = beta[0, global_chunk_start + lane, head_idx].to(cutlass.Float32)
             half = cutlass.Float32(0.5)
             beta_value = cute.math.tanh(beta_logit * half, approx=True) * half + half
         raw_beta_smem[lane] = beta_value
@@ -5371,6 +5379,8 @@ def kernel(
     heads32 = cutlass.Int32(cute.arch.grid_dim()[0])
     beta_lsb = heads32 & (-heads32)
     beta_g = cutlass.Int32(8) // cutlass.min(beta_lsb, cutlass.Int32(8))
+    # Tokens covered by whole packed rows of the beta descriptor (see host).
+    beta_tma_tokens = (cutlass.Int32(beta.shape[1]) // beta_g) * beta_g
     sequence_end = cutlass.Int32(cu_seqlens[bidx + 1])
     seqlen = sequence_end - sequence_start
     num_chunks = cute.ceil_div(seqlen, BT)
@@ -5871,7 +5881,9 @@ def kernel(
                     tma_desc_v,
                     tma_desc_gate,
                     beta_tile_smem.subview(beta_tile_slot * BETA_TILE_STAGE_ELEMS),
+                    beta,
                     beta_g,
+                    beta_tma_tokens,
                     heads32,
                     raw_q_stage,
                     raw_k_stage,
@@ -6929,15 +6941,25 @@ def host(
     # beta transport: one descriptor family over the SAME contiguous [T, H]
     # memory, runtime-shaped by g = 8/gcd(heads, 8) (see the constants block).
     # g == 1: view (heads, T) box (8, BT) -- per-head-group 16B rows.
-    # g > 1 : packed view (g*heads, ceil(T/g)) box (g*heads, BT/g + 1).
+    # g > 1 : packed view (g*heads, floor(T/g)) box (g*heads, BT/g + 1).
+    #         Only whole packed rows: with T % g != 0 a partial last row would
+    #         run up to (g - T % g) * heads elements past the end of beta.
+    #         The kernel reads the T % g tail tokens with LSU instead.
     beta_heads = cutlass.Int32(beta.shape[2])
     beta_lsb = beta_heads & (-beta_heads)
     beta_g = cutlass.Int32(8) // cutlass.min(beta_lsb, cutlass.Int32(8))
     beta_is_pair = cutlass.Int32(1)
     if beta_g == cutlass.Int32(1):
         beta_is_pair = cutlass.Int32(0)
-    beta_rows = (cutlass.Int32(beta.shape[1]) + beta_g - cutlass.Int32(1)) // beta_g
+    beta_tokens = cutlass.Int32(beta.shape[1])
     beta_inner = beta_g * beta_heads
+    beta_rows = beta_tokens // beta_g
+    beta_extent = beta_inner
+    if beta_rows == cutlass.Int32(0):
+        # T < g: no whole row. Keep a valid descriptor over just the T*heads
+        # elements; the kernel reads every token directly.
+        beta_rows = cutlass.Int32(1)
+        beta_extent = beta_tokens * beta_heads
     beta_box_inner = (
         cutlass.Int32(8) * (cutlass.Int32(1) - beta_is_pair) + beta_inner * beta_is_pair
     )
@@ -6947,7 +6969,7 @@ def host(
     )
     beta_tma_view = cute.make_tensor(
         beta.iterator,
-        cute.make_layout((beta_inner, beta_rows), stride=(1, beta_inner)),
+        cute.make_layout((beta_extent, beta_rows), stride=(1, beta_inner)),
     )
     tma_desc_beta = cuda.create_tensor_map_tiled_from_view(
         beta_tma_view,

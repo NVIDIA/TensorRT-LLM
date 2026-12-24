@@ -1,5 +1,5 @@
 diff --git a/kda_chunked_bt16.py b/kda_chunked_bt16.py
-index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25aa2028456 100644
+index 38903d429cbcfa05c3363a760f3c32902532e7cf..f79071a4bbd013c9a73f74546ce3cc9e72ec89eb 100644
 --- a/kda_chunked_bt16.py
 +++ b/kda_chunked_bt16.py
 @@ -102,6 +102,47 @@ import cutlass.experimental.primitives as prims
@@ -85,7 +85,48 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
  }
  
  CLI_DTYPES: dict[str, type] = {
-@@ -4592,6 +4647,629 @@ def tcgen05_store_final_state_tmem(
+@@ -1292,7 +1347,7 @@ def kda_chunked_mma_reference(
+ #     -- 16B rows, the CTA fetches only its 8-head group.  Verified H96/64/32,
+ #     H96-T8192 engine 450.6 -> 434.2us (beats head-major 438.0; NCU: the
+ #     +786K-sector LSU signature vanishes exactly).
+-#   g > 1: PAIR-PACKED view (g*heads, ceil(T/g)) over the same memory -- one
++#   g > 1: PAIR-PACKED view (g*heads, floor(T/g)) over the same memory -- one
+ #     packed row = g consecutive tokens x all heads, so the row stride
+ #     g*heads*2B is a legal 16B multiple even when heads % 8 != 0 (H12 = TP8
+ #     of H96: g=2, 48B).  Box = one packed row x (BT/g + 1) rows; the +1
+@@ -1300,7 +1355,9 @@ def kda_chunked_mma_reference(
+ #     to the packed grain and consume at offset (start % g).  Verified H12
+ #     bitwise incl. odd-bos varlen; requires heads <= 14 when heads % 8 != 0
+ #     (SMEM stage cap + Int8 box dims), which covers every TP split of
+-#     production head counts.
++#     production head counts.  When T % g != 0 the last T % g tokens do not
++#     fill a packed row; the view stops before them (a partial row would make
++#     TMA read past the end of beta) and the TMA warp loads them with LSU.
+ # The descriptor needs beta.data_ptr() 16B-aligned: guaranteed for allocator-
+ # fresh tensors (512B granule) and checked loudly in the wrapper; only an
+ # odd-token-offset *view* at g > 1 can violate it (see test_beta_alignment).
+@@ -1316,7 +1373,9 @@ def tma_stage_load_inputs(
+     tma_desc_v: cutlass.GridConstant[cuda.TensorMap],
+     tma_desc_gate: cutlass.GridConstant[cuda.TensorMap],
+     beta_tile_stage,
++    beta,
+     beta_g,
++    beta_tma_tokens,
+     heads32,
+     raw_q_smem,
+     raw_k_smem,
+@@ -1353,6 +1412,10 @@ def tma_stage_load_inputs(
+             if beta_g > cutlass.Int32(1):
+                 b_idx = (sequence_start % beta_g + lane) * heads32 + head_idx
+             beta_logit = beta_tile_stage[b_idx].to(cutlass.Float32)
++            # Tail tokens past the last whole packed row are outside the
++            # descriptor (zero-filled in the tile): read them directly.
++            if global_chunk_start + lane >= beta_tma_tokens:
++                beta_logit = beta[0, global_chunk_start + lane, head_idx].to(cutlass.Float32)
+             half = cutlass.Float32(0.5)
+             beta_value = cute.math.tanh(beta_logit * half, approx=True) * half + half
+         raw_beta_smem[lane] = beta_value
+@@ -4592,6 +4655,629 @@ def tcgen05_store_final_state_tmem(
                  )
  
  
@@ -715,7 +756,12 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
  PACKED_METADATA_THREADS: int = 256
  
  
-@@ -4696,6 +5374,29 @@ def kernel(
+@@ -4693,9 +5379,34 @@ def kernel(
+     heads32 = cutlass.Int32(cute.arch.grid_dim()[0])
+     beta_lsb = heads32 & (-heads32)
+     beta_g = cutlass.Int32(8) // cutlass.min(beta_lsb, cutlass.Int32(8))
++    # Tokens covered by whole packed rows of the beta descriptor (see host).
++    beta_tma_tokens = (cutlass.Int32(beta.shape[1]) // beta_g) * beta_g
      sequence_end = cutlass.Int32(cu_seqlens[bidx + 1])
      seqlen = sequence_end - sequence_start
      num_chunks = cute.ceil_div(seqlen, BT)
@@ -745,7 +791,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
      input_dtype = q.element_type
      if cutlass.const_expr(
          k.element_type != input_dtype or v.element_type != input_dtype
-@@ -4713,23 +5414,35 @@ def kernel(
+@@ -4713,23 +5424,35 @@ def kernel(
          raise TypeError("KDA CUTLASS primitives kernel expects cu_seqlens to use int64")
      if cutlass.const_expr(initial_state is not None):
          if cutlass.const_expr(
@@ -785,7 +831,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
      # Buffers are declaration-ordered and intentionally non-aliased.
      tma_mbar = cutlass.Array(
          cutlass.Int64,
-@@ -4737,6 +5450,14 @@ def kernel(
+@@ -4737,6 +5460,14 @@ def kernel(
          space=cutlass.AddressSpace.smem,
          alignment=8,
      )
@@ -800,7 +846,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
      qstate_acc_ready_mbar = cutlass.Array(
          cutlass.Int64,
          1,
-@@ -5047,6 +5768,8 @@ def kernel(
+@@ -5047,6 +5778,8 @@ def kernel(
      if is_tmem_user_warp(warp_idx):
          if warp_idx == ROLES.tcgen05_mma:
              prims.tcgen05_alloc(tmem_ptr_i32, KDA_TMEM_ALLOC_COLS, group="cta_1")
@@ -809,7 +855,17 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
          tmem_user_sync()
          if warp_idx == ROLES.tcgen05_mma:
              prims.tcgen05_relinquish_alloc_permit(group="cta_1")
-@@ -5470,6 +6193,12 @@ def kernel(
+@@ -5148,7 +5881,9 @@ def kernel(
+                     tma_desc_v,
+                     tma_desc_gate,
+                     beta_tile_smem.subview(beta_tile_slot * BETA_TILE_STAGE_ELEMS),
++                    beta,
+                     beta_g,
++                    beta_tma_tokens,
+                     heads32,
+                     raw_q_stage,
+                     raw_k_stage,
+@@ -5470,6 +6205,12 @@ def kernel(
          cg0_a_log_exp = cutlass.Float32(1.0)
          cg0_dt_bias_value = cutlass.Float32(0.0)
          tmem_raw_addr = cutlass.Int32(0)
@@ -822,7 +878,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
          if num_chunks > 0:
              raw_ready_wait(tma_mbar.subview(0), 0)
              prefix_dim = cg0_local_warp * THREADS_PER_WARP + lane
-@@ -5725,12 +6454,20 @@ def kernel(
+@@ -5725,12 +6466,20 @@ def kernel(
          state_slot = bidx
          if cutlass.const_expr(state_indices is not None):
              state_slot = cutlass.Int32(state_indices[bidx])
@@ -844,7 +900,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              tcgen05_store_initial_state_tmem(
                  tmem_raw_addr,
                  initial_state,
-@@ -6077,7 +6814,18 @@ def kernel(
+@@ -6077,7 +6826,18 @@ def kernel(
              )
              output_ready_arrive(output_ready_mbar.subview(final_o_stage))
  
@@ -864,7 +920,44 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              final_lane = cute.arch.lane_idx()
              tcgen05_store_final_state_tmem(
                  tmem_raw_addr,
-@@ -8685,6 +9433,29 @@ def kernel_chain_dv2(
+@@ -6181,15 +6941,25 @@ def host(
+     # beta transport: one descriptor family over the SAME contiguous [T, H]
+     # memory, runtime-shaped by g = 8/gcd(heads, 8) (see the constants block).
+     # g == 1: view (heads, T) box (8, BT) -- per-head-group 16B rows.
+-    # g > 1 : packed view (g*heads, ceil(T/g)) box (g*heads, BT/g + 1).
++    # g > 1 : packed view (g*heads, floor(T/g)) box (g*heads, BT/g + 1).
++    #         Only whole packed rows: with T % g != 0 a partial last row would
++    #         run up to (g - T % g) * heads elements past the end of beta.
++    #         The kernel reads the T % g tail tokens with LSU instead.
+     beta_heads = cutlass.Int32(beta.shape[2])
+     beta_lsb = beta_heads & (-beta_heads)
+     beta_g = cutlass.Int32(8) // cutlass.min(beta_lsb, cutlass.Int32(8))
+     beta_is_pair = cutlass.Int32(1)
+     if beta_g == cutlass.Int32(1):
+         beta_is_pair = cutlass.Int32(0)
+-    beta_rows = (cutlass.Int32(beta.shape[1]) + beta_g - cutlass.Int32(1)) // beta_g
++    beta_tokens = cutlass.Int32(beta.shape[1])
+     beta_inner = beta_g * beta_heads
++    beta_rows = beta_tokens // beta_g
++    beta_extent = beta_inner
++    if beta_rows == cutlass.Int32(0):
++        # T < g: no whole row. Keep a valid descriptor over just the T*heads
++        # elements; the kernel reads every token directly.
++        beta_rows = cutlass.Int32(1)
++        beta_extent = beta_tokens * beta_heads
+     beta_box_inner = (
+         cutlass.Int32(8) * (cutlass.Int32(1) - beta_is_pair) + beta_inner * beta_is_pair
+     )
+@@ -6199,7 +6969,7 @@ def host(
+     )
+     beta_tma_view = cute.make_tensor(
+         beta.iterator,
+-        cute.make_layout((beta_inner, beta_rows), stride=(1, beta_inner)),
++        cute.make_layout((beta_extent, beta_rows), stride=(1, beta_inner)),
+     )
+     tma_desc_beta = cuda.create_tensor_map_tiled_from_view(
+         beta_tma_view,
+@@ -8685,6 +9455,29 @@ def kernel_chain_dv2(
      chunk_base = cutlass.Int32(cu_chunks[bidx])
      input_dtype = v.element_type
  
@@ -894,7 +987,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
      # --- mbarriers (identical topology to the base chain) ----------------
      tma_mbar = cutlass.Array(
          cutlass.Int64,
-@@ -8713,8 +9484,10 @@ def kernel_chain_dv2(
+@@ -8713,8 +9506,10 @@ def kernel_chain_dv2(
      u_input_ready_mbar = cutlass.Array(
          cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8
      )
@@ -906,7 +999,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
      )
      shared_acc_ready_mbar = cutlass.Array(
          cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8
-@@ -8823,12 +9596,16 @@ def kernel_chain_dv2(
+@@ -8823,12 +9618,16 @@ def kernel_chain_dv2(
                  prims.mbarrier_init(stateq_done_mbar.subview(stage), 1)
              # CG1 fuses the right-half pack/scale while idle CG0 warps 4-7
              # fuse the left half. Both groups must finish before delta.
@@ -924,7 +1017,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
      elif warp_idx == ROLES.epilogue:
          if prims.elect_sync():
              for stage in cutlass.range_constexpr(K2_QSTATE_STAGE_COUNT):
-@@ -8836,6 +9613,9 @@ def kernel_chain_dv2(
+@@ -8836,6 +9635,9 @@ def kernel_chain_dv2(
                  prims.mbarrier_init(output_consumed_mbar.subview(stage), 1)
      prims.fence_mbarrier_init()
      cta_sync()
@@ -934,7 +1027,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
  
      if is_tmem_user_warp(warp_idx):
          if warp_idx == ROLES.tcgen05_mma:
-@@ -8921,7 +9701,6 @@ def kernel_chain_dv2(
+@@ -8921,7 +9723,6 @@ def kernel_chain_dv2(
      elif warp_idx == ROLES.super_mma:
          tmem_raw_addr = tmem_ptr_i32.load()
          si_phase12 = cutlass.Int32(0)
@@ -942,7 +1035,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
          for chunk in cutlass.range(num_chunks, unroll=1):
              raw_stage = chunk % K2_RAW_STAGE_COUNT
              qstate_stage = chunk % K2_QSTATE_STAGE_COUNT
-@@ -8958,7 +9737,7 @@ def kernel_chain_dv2(
+@@ -8958,7 +9759,7 @@ def kernel_chain_dv2(
                  True,
                  DV_HALF,
              )
@@ -951,7 +1044,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
              xpack_col12 = tcgen05_shared_input_tmem_col_offset(acc_stage)
              tcgen05_chain_issue_qkv_mma(
-@@ -8976,7 +9755,6 @@ def kernel_chain_dv2(
+@@ -8976,7 +9777,6 @@ def kernel_chain_dv2(
          tmem_raw_addr = tmem_ptr_i32.load()
          si_l_phase = cutlass.Int32(0)
          si_phase = cutlass.Int32(0)
@@ -959,7 +1052,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
          for chunk in cutlass.range(num_chunks, unroll=1):
              raw_stage = chunk % K2_RAW_STAGE_COUNT
              raw_phase = (chunk // K2_RAW_STAGE_COUNT) % 2
-@@ -9018,7 +9796,7 @@ def kernel_chain_dv2(
+@@ -9018,7 +9818,7 @@ def kernel_chain_dv2(
              )
  
              xpack_col = tcgen05_shared_input_tmem_col_offset(acc_stage)
@@ -968,7 +1061,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
              tcgen05_chain_issue_delta_half_mma(
                  w_stage_smem, tmem_raw_addr, xpack_col, input_dtype, 0
-@@ -9073,6 +9851,11 @@ def kernel_chain_dv2(
+@@ -9073,6 +9873,11 @@ def kernel_chain_dv2(
          state_slot = bidx
          if cutlass.const_expr(state_indices is not None):
              state_slot = cutlass.Int32(state_indices[bidx])
@@ -980,7 +1073,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
          ckpt_slot = cutlass.Int32(0)
          if cutlass.const_expr(state_ckpt is not None):
              # cu_ckpts supplies the per-sequence base slot offsets.  A
-@@ -9080,7 +9863,18 @@ def kernel_chain_dv2(
+@@ -9080,7 +9885,18 @@ def kernel_chain_dv2(
              ckpt_stride = checkpoint_stride_chunks
              ckpt_next = ckpt_stride
              ckpt_slot = cutlass.Int32(cu_ckpts[bidx])
@@ -1000,7 +1093,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              tcgen05_store_initial_state_tmem(
                  tmem_raw_addr,
                  initial_state,
-@@ -9153,7 +9947,7 @@ def kernel_chain_dv2(
+@@ -9153,7 +9969,7 @@ def kernel_chain_dv2(
                  input_dtype,
              )
              post_scale_lane = cute.arch.lane_idx()
@@ -1009,7 +1102,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              if cutlass.const_expr(state_ckpt is not None):
                  # Peeled chunk 0's checkpoint (stride 1 only).
                  checkpoint_due = ckpt_next == cutlass.Int32(1)
-@@ -9233,7 +10027,7 @@ def kernel_chain_dv2(
+@@ -9233,7 +10049,7 @@ def kernel_chain_dv2(
                  input_dtype,
              )
              post_scale_lane = cute.arch.lane_idx()
@@ -1018,7 +1111,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              if cutlass.const_expr(state_ckpt is not None):
                  # Same contract as the engine-side checkpoint; both M=64 TMEM
                  # halves wait their own k_restore parity slot (the same wait
-@@ -9287,7 +10081,21 @@ def kernel_chain_dv2(
+@@ -9287,7 +10103,21 @@ def kernel_chain_dv2(
              tcgen05_wait_acc_buffer_ready(
                  k_restore_consumed_mbar.subview(last % 2), last_kr_phase
              )
@@ -1041,7 +1134,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              final_lane = cute.arch.lane_idx()
              tcgen05_store_final_state_tmem(
                  tmem_raw_addr,
-@@ -9340,7 +10148,7 @@ def kernel_chain_dv2(
+@@ -9340,7 +10170,7 @@ def kernel_chain_dv2(
                      cutlass.Int32(0),
                  )
                  prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
@@ -1050,7 +1143,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
              for chunk in cutlass.range(1, num_chunks, 1, unroll=1):
                  prev = chunk - cutlass.Int32(1)
                  raw_stage = chunk % K2_RAW_STAGE_COUNT
-@@ -9379,7 +10187,7 @@ def kernel_chain_dv2(
+@@ -9379,7 +10209,7 @@ def kernel_chain_dv2(
                      state_input_ready_l_mbar,
                      0,
                  )
@@ -1059,7 +1152,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
  
  
  @cute.jit
-@@ -9514,6 +10322,12 @@ def host_chain_dv2(
+@@ -9514,6 +10344,12 @@ def host_chain_dv2(
      ).launch(
          grid=(num_sequences, launch_heads * 2, 1),
          block=(THREADS, 1, 1),
@@ -1072,7 +1165,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
          stream=stream,
          min_blocks_per_mp=1,
          preferred_smem_carveout=100,
-@@ -9608,63 +10422,7 @@ def host_unified(
+@@ -9608,63 +10444,7 @@ def host_unified(
      else:
          free_sms = sm_count - n_seq * heads * 2
          route_decomp = free_sms >= cutlass.Int32(0)
@@ -1137,7 +1230,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
          # ------------------------------ ENGINE ------------------------------
          host(
              q,
-@@ -9691,6 +10449,90 @@ def host_unified(
+@@ -9691,6 +10471,90 @@ def host_unified(
              THREADS,
              gate_dtype,
          )
@@ -1228,7 +1321,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
  
  
  def _unified_fakes(
-@@ -9750,6 +10592,13 @@ def _unified_fakes(
+@@ -9750,6 +10614,13 @@ def _unified_fakes(
      )
  
      def state_pool_fake():
@@ -1242,7 +1335,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
          return cute.runtime.make_fake_tensor(
              state_dtype,
              shape=(sp, sh, DV, DK),
-@@ -10325,8 +11174,10 @@ def compile(  # noqa: A001
+@@ -10325,8 +11196,10 @@ def compile(  # noqa: A001
  
      if dtype not in CLI_DTYPES.values():
          raise ValueError(f"Unsupported dtype: {dtype}")
@@ -1254,7 +1347,7 @@ index 38903d429cbcfa05c3363a760f3c32902532e7cf..8e38784c2e4dc60770c6ecfa6784d25a
      if has_checkpoint_state_indices and not has_state_ckpt:
          raise ValueError("checkpoint state indices require checkpoint state output")
      validate_gate_dtype(gate_dtype)
-@@ -10432,8 +11283,16 @@ def _eager_module_load(
+@@ -10432,8 +11305,16 @@ def _eager_module_load(
              gate_dtype=gate_dtype,
          )
          out = torch.zeros_like(v)
