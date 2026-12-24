@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """A node-local resource that the first process to claim its name loads and then serves, as file descriptors,
 to the user's other processes, over an abstract UNIX socket."""
 
@@ -24,6 +36,8 @@ _UNSERVED_TIMEOUT_S = 30
 _OWNER_TIMEOUT_S = 30 * 60  # 30 min
 # How often a joiner says it is still waiting for its owner.
 _WAIT_LOG_INTERVAL_S = 60  # 1 min
+# Maximum time close() waits for the serving thread to exit.
+_CLOSE_JOIN_TIMEOUT_S = 5.0
 _READY = b"ready"
 
 _T = TypeVar("_T")
@@ -47,6 +61,7 @@ class _Served:
         self.ready = False
         self.closed = False
         self.waiting: list[socket.socket] = []
+        self.thread: threading.Thread | None = None
 
 
 def _serve(listener: socket.socket, served: _Served) -> None:
@@ -58,6 +73,9 @@ def _serve(listener: socket.socket, served: _Served) -> None:
             except OSError as error:
                 if error.errno in (errno.EINVAL, errno.EBADF):
                     return
+                with served.lock:
+                    if served.closed:
+                        return
                 logger.warning(f"Engram node share: accept failed: {error}")
                 # Persistent errors such as EMFILE would otherwise spin.
                 time.sleep(1)
@@ -88,18 +106,23 @@ def _serve(listener: socket.socket, served: _Served) -> None:
 
 
 def _close_listener(listener: socket.socket, served: _Served) -> None:
-    # Shutdown wakes a blocked accept and refuses new peers; close frees the name.
-    with contextlib.suppress(OSError):
-        listener.shutdown(socket.SHUT_RDWR)
-    listener.close()
     with served.lock:
         served.closed = True
-        for connection in served.waiting:
+        waiting, served.waiting = served.waiting, []
+        fds, served.fds = served.fds, []
+        thread, served.thread = served.thread, None
+    try:
+        # Shutdown wakes a blocked accept and refuses new peers; close frees the name.
+        with contextlib.suppress(OSError):
+            listener.shutdown(socket.SHUT_RDWR)
+        listener.close()
+        for connection in waiting:
             connection.close()
-        served.waiting.clear()
-        for fd in served.fds:
+        for fd in fds:
             os.close(fd)
-        served.fds = []
+    finally:
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=_CLOSE_JOIN_TIMEOUT_S)
 
 
 def _forget_in_child(listener: weakref.ReferenceType, served: _Served) -> None:
@@ -115,6 +138,7 @@ def _forget_in_child(listener: weakref.ReferenceType, served: _Served) -> None:
     for fd in served.fds:
         os.close(fd)
     served.fds = []
+    served.thread = None
     served.closed = True
 
 
@@ -239,15 +263,22 @@ class NodeShare:
     def publish(self, fds: list[int], meta: dict) -> None:
         """Owner: serve ``fds``, which this share then owns, and ``meta`` to joiners, who wait for
         ``mark_ready`` before they use the content."""
+        payload = json.dumps(meta).encode()
         with self._served.lock:
+            if self._served.closed:
+                for fd in fds:
+                    os.close(fd)
+                return
             self._served.fds = fds
-            self._served.payload = json.dumps(meta).encode()
-        threading.Thread(
-            target=_serve,
-            args=(self._listener, self._served),
-            name="engram-node-share",
-            daemon=True,
-        ).start()
+            self._served.payload = payload
+            thread = threading.Thread(
+                target=_serve,
+                args=(self._listener, self._served),
+                name="engram-node-share",
+                daemon=True,
+            )
+            thread.start()
+            self._served.thread = thread
 
     def mark_ready(self) -> None:
         """Owner: the content is complete; release the joiners waiting for it."""
