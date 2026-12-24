@@ -719,14 +719,19 @@ def _check_pooled_router_args(ctx_args: dict, gen_args: dict,
                               predicts_output_length: bool) -> None:
     """Validate the pooled generation dispatch options of both routers.
 
-    Lowercases ``queue_order`` and drops it when it is the default order, which
-    any router accepts.
+    Drops a null option, which means unset, and a ``queue_order`` that is the
+    default order. Lowercases any other ``queue_order``. Routers that take no
+    such option then accept the arguments.
     """
     # Imported here: seat_pool pulls in the executor request types.
     from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
                                               ORDER_SHORTEST_PREVIOUS_TURN,
                                               QUEUE_ORDERS, is_positive_number)
 
+    for args in (ctx_args, gen_args):
+        for pooled_key in ("max_queue_wait_s", "queue_order"):
+            if pooled_key in args and args[pooled_key] is None:
+                del args[pooled_key]
     for role, args in (("context_servers", ctx_args), ("generation_servers",
                                                        gen_args)):
         order = args.get("queue_order")

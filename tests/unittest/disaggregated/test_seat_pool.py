@@ -596,6 +596,24 @@ def test_shortest_previous_turn_needs_a_wait_cap(monkeypatch: pytest.MonkeyPatch
     assert near_timeout_warnings() == 2
 
 
+@pytest.mark.parametrize("role", ["context_servers", "generation_servers"])
+def test_null_pooled_options_are_unset_for_any_router(role):
+    """A null queue_order or max_queue_wait_s, which the schema accepts, means unset: a router without them builds."""
+    config = extract_disagg_cfg(
+        **{
+            role: {
+                "router": {"type": "conversation", "queue_order": None, "max_queue_wait_s": None}
+            }
+        }
+    )
+    router_config = (
+        config.ctx_router_config if role == "context_servers" else config.gen_router_config
+    )
+    assert "queue_order" not in router_config.args
+    assert "max_queue_wait_s" not in router_config.args
+    assert isinstance(create_router(router_config, ["s"]), router_module.ConversationRouter)
+
+
 def test_extract_disagg_cfg_gives_the_pooled_router_the_ctx_kv_timeout():
     pooled = {"router": {"type": "load_balancing", "max_requests_per_server": 1}}
     default = extract_disagg_cfg(generation_servers=dict(pooled, router=dict(pooled["router"])))
