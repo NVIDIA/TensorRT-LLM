@@ -29,11 +29,7 @@ from tensorrt_llm._torch.modules.fla.fused_sigmoid_gating_recurrent import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from tensorrt_llm._torch.modules.fla.utils import tensor_cache
-from tensorrt_llm._utils import (
-    is_flashinfer_gdn_decode_supported_arch,
-    is_flashinfer_gdn_prefill_supported_arch,
-    is_sm_100f,
-)
+from tensorrt_llm._utils import get_sm_version, is_flashinfer_gdn_prefill_supported_arch, is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -375,7 +371,7 @@ _GDN_PREFILL_CP_MIN_TOKENS = 4096
 @functools.lru_cache(maxsize=1)
 def _gdn_prefill_plain_pin_applies() -> bool:
     """Whether this GPU is one the plain-kernel pin was chosen for."""
-    return is_flashinfer_gdn_decode_supported_arch()
+    return get_sm_version() in (90, 100, 103)
 
 
 def _gdn_prefill_use_cp(num_prefill_tokens: int):
