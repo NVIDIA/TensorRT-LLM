@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import os
 
 import openai
@@ -41,7 +43,8 @@ def combine_params_with_chat_task(worker, params: dict, task: ChatTask):
             params["seed"] = 42  # Fixed seed for reproducibility
 
 
-def fill_chat_task_with_response(task: ChatTask, response: openai.Completion):
+def fill_chat_task_with_response(task: ChatTask,
+                                 response: openai.types.chat.ChatCompletion):
     task.output_str = response.choices[0].message.content
     task.finish_reason = response.choices[0].finish_reason
     task.tool_calls = response.choices[0].message.tool_calls

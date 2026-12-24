@@ -407,6 +407,8 @@ class ADPRouter(ABC):
                 max_sessions=attention_dp_config.kv_cache_routing_max_sessions,
                 fair_share_multiplier=attention_dp_config.kv_cache_routing_fair_share_multiplier,
                 new_conv_placement=attention_dp_config.kv_cache_routing_new_conv_placement,
+                cached_token_weight=attention_dp_config.kv_cache_routing_cached_token_weight,
+                cached_token_threshold=attention_dp_config.kv_cache_routing_cached_token_threshold,
                 home_wait_rounds=attention_dp_config.kv_cache_routing_home_wait_rounds,
                 strict_affinity=attention_dp_config.kv_cache_routing_strict_conversation_affinity,
                 strict_affinity_max_wait_iters=(
@@ -1426,7 +1428,7 @@ class ConversationAwareADPRouter(ADPRouter):
     ``strict_affinity_max_wait_iters`` iterations (0: no limit).
 
     With ``least_prefill`` placement, or while long-prefill demotion is on
-    (``TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS``), every routed request gets
+    (``scheduler_config.context_demote_uncached_tokens`` or its environment fallback), every routed request gets
     ``py_uncached_prefill_tokens`` once placed: a conversation's prompt grows by
     appending, so a later turn on the rank that served its previous turn there adds
     ``prompt_len`` minus that turn's prompt, which the rank caches; a first turn, a
@@ -1434,7 +1436,8 @@ class ConversationAwareADPRouter(ADPRouter):
     overflows off its conversation's rank leaves that rank's record unchanged.
     ``least_prefill`` places by these pending-prefill tokens instead of the prompt
     lengths of ``least_tokens``, which multi-turn traffic with long cached histories
-    dominates.
+    dominates. A nonzero cached token weight also charges a fraction of the
+    estimated cached prefix for placement, including active decode requests.
     """
 
     # Default LRU cap on the conversation->rank map (entries are ~tens of
@@ -1464,6 +1467,8 @@ class ConversationAwareADPRouter(ADPRouter):
         home_wait_rounds: Optional[int] = None,
         strict_affinity: bool = False,
         strict_affinity_max_wait_iters: int = 0,
+        cached_token_weight: float = 0.0,
+        cached_token_threshold: int = 0,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._strict_affinity = strict_affinity
@@ -1485,13 +1490,28 @@ class ConversationAwareADPRouter(ADPRouter):
         self._max_sessions = max(1, int(max_sessions))
         self._fair_share_multiplier = max(1.0, float(fair_share_multiplier))
         self._round_robin_cursor = 0
+        self._cached_token_weight = (
+            cached_token_weight if self._new_conv_placement == "least_prefill" else 0.0
+        )
+        self._cached_token_threshold = cached_token_threshold
+
+    def _prefill_load(self, pending: int, prompt_len: int) -> int:
+        """Weight prompt tokens already cached or processed, including during decode."""
+        if prompt_len <= self._cached_token_threshold:
+            return pending
+        return pending + int(max(0, prompt_len - pending) * self._cached_token_weight)
 
     def create_rank_state(
         self,
         active_requests: list[LlmRequest],
         new_requests: list[RequestQueueItem],
     ) -> RankState:
-        if self._new_conv_placement == "least_prefill":
+        if self._cached_token_weight:
+            num_active_tokens = sum(
+                self._prefill_load(_pending_prefill_tokens(req), req.prompt_len)
+                for req in active_requests
+            )
+        elif self._new_conv_placement == "least_prefill":
             num_active_tokens = sum(_pending_prefill_tokens(req) for req in active_requests)
         elif self.dist.has_cp_helix:
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
@@ -1820,7 +1840,11 @@ class ConversationAwareADPRouter(ADPRouter):
 
         def placement_tokens(req_item: RequestQueueItem) -> int:
             if self._new_conv_placement == "least_prefill" and req_item.request is not None:
-                return req_item.request.py_uncached_prefill_tokens
+                pending = req_item.request.py_uncached_prefill_tokens
+                assert pending is not None
+                if self._cached_token_weight:
+                    return self._prefill_load(pending, _item_num_input_tokens(req_item))
+                return pending
             return _item_num_input_tokens(req_item)
 
         token_load: list[int] = []
@@ -1956,7 +1980,7 @@ class WorkAwareADPRouter(ADPRouter):
     requests, so the tables stay identical across ranks. `create_rank_state`
     only reads them. The estimate is also published as
     `py_uncached_prefill_tokens` for the V2 scheduler's long-prefill demotion
-    (`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS`) while that is enabled (see
+    when enabled by configuration or environment (see
     `set_publish_uncached_estimate`).
     """
 

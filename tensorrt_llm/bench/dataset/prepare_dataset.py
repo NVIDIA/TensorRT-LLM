@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -53,7 +53,7 @@ class RootArgs(BaseModel):
                 f"{e}\nPlease set tokenizer to the directory that contains "
                 "the tokenizer, or set to a model name in HuggingFace."
             )
-        tokenizer.pad_token = tokenizer.eos_token
+        setattr(tokenizer, "pad_token", tokenizer.eos_token)
         self.tokenizer = tokenizer
 
         return self

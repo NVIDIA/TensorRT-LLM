@@ -859,39 +859,50 @@ class PythonMambaCacheManager(BaseResourceManager):
         layer_offset = self.mamba_layer_offsets[layer_idx]
         return self.mamba_cache.at_layer_idx(layer_offset).intermediate_conv_window
 
+    def _replay_cache(self) -> Optional[SpeculativeState]:
+        if self._use_replay_state_update and isinstance(self.mamba_cache, self.SpeculativeState):
+            return self.mamba_cache
+        return None
+
     def get_replay_old_x(self, layer_idx: int) -> Optional[torch.Tensor]:
-        if not self._use_replay_state_update:
+        cache = self._replay_cache()
+        if cache is None:
             return None
         layer_offset = self.mamba_layer_offsets[layer_idx]
-        return self.mamba_cache.old_x[layer_offset]
+        return cache.old_x[layer_offset]
 
     def get_replay_old_B(self, layer_idx: int) -> Optional[torch.Tensor]:
-        if not self._use_replay_state_update:
+        cache = self._replay_cache()
+        if cache is None:
             return None
         layer_offset = self.mamba_layer_offsets[layer_idx]
-        return self.mamba_cache.old_B[layer_offset]
+        return cache.old_B[layer_offset]
 
     def get_replay_old_dt(self, layer_idx: int) -> Optional[torch.Tensor]:
-        if not self._use_replay_state_update:
+        cache = self._replay_cache()
+        if cache is None:
             return None
         layer_offset = self.mamba_layer_offsets[layer_idx]
-        return self.mamba_cache.old_dt[layer_offset]
+        return cache.old_dt[layer_offset]
 
     def get_replay_old_dA_cumsum(self, layer_idx: int) -> Optional[torch.Tensor]:
-        if not self._use_replay_state_update:
+        cache = self._replay_cache()
+        if cache is None:
             return None
         layer_offset = self.mamba_layer_offsets[layer_idx]
-        return self.mamba_cache.old_dA_cumsum[layer_offset]
+        return cache.old_dA_cumsum[layer_offset]
 
     def get_replay_cache_buf_idx(self) -> Optional[torch.Tensor]:
-        if not self._use_replay_state_update:
+        cache = self._replay_cache()
+        if cache is None:
             return None
-        return self.mamba_cache.cache_buf_idx
+        return cache.cache_buf_idx
 
     def get_replay_prev_num_accepted_tokens(self) -> Optional[torch.Tensor]:
-        if not self._use_replay_state_update:
+        cache = self._replay_cache()
+        if cache is None:
             return None
-        return self.mamba_cache.prev_num_accepted_tokens
+        return cache.prev_num_accepted_tokens
 
     def is_speculative(self) -> bool:
         return isinstance(self.mamba_cache, self.SpeculativeState)
@@ -1034,6 +1045,7 @@ class PythonMambaCacheManager(BaseResourceManager):
         )
         state_indices_d = state_indices[num_contexts : num_contexts + num_gens]
         src_state_indices = self.intermediate_state_indices[:num_gens]
+        cache: PythonMambaCacheManager.SpeculativeState = self.mamba_cache
 
         if self._use_kda_replay_update:
             # KDA replay: the fused verify kernel already committed the SSM
@@ -1042,7 +1054,7 @@ class PythonMambaCacheManager(BaseResourceManager):
             # many of those drafts the sampler accepted, so the next round's
             # kernel launch replays exactly that prefix.
             is_dummy_request = self._dummy_request_mask[num_contexts : num_contexts + num_gens]
-            prev = self.mamba_cache.prev_num_accepted_tokens
+            prev = cache.prev_num_accepted_tokens
             current = prev[state_indices_d]
             accepted = num_accepted_draft_tokens.to(torch.int32).clamp(min=0)
             prev[state_indices_d] = torch.where(is_dummy_request, current, accepted)
@@ -1060,14 +1072,14 @@ class PythonMambaCacheManager(BaseResourceManager):
             )
         else:
             # Legacy: copy accepted SSM state from intermediate cache.
-            ssm_states = self.mamba_cache.temporal
-            intermediate_ssm_cache = self.mamba_cache.intermediate_ssm
+            ssm_states = cache.temporal
+            intermediate_ssm_cache = cache.intermediate_ssm
             accepted_ssm_state = intermediate_ssm_cache[:, src_state_indices, accepted_positions]
             ssm_states[:, state_indices_d, :] = accepted_ssm_state
 
         # Conv: both paths save all intermediate conv windows, carry over the accepted one.
-        conv_states = self.mamba_cache.conv
-        intermediate_conv_window_cache = self.mamba_cache.intermediate_conv_window
+        conv_states = cache.conv
+        intermediate_conv_window_cache = cache.intermediate_conv_window
         accepted_conv_state = intermediate_conv_window_cache[
             :, src_state_indices, accepted_positions
         ]
@@ -1241,7 +1253,7 @@ class MambaCacheManager(BaseResourceManager, BaseMambaCacheManager):
 
     def mamba_layer_cache(
         self, layer_idx: int
-    ) -> Union[PythonMambaCacheManager.State, PythonMambaCacheManager.SpeculativeState, None]:
+    ) -> PythonMambaCacheManager.State | PythonMambaCacheManager.SpeculativeState:
         return self._impl.mamba_layer_cache(layer_idx)
 
     def shutdown(self):
@@ -1274,6 +1286,18 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
     """
 
     _supports_additional_snapshot_offsets = False
+
+    if TYPE_CHECKING:
+        local_num_mamba_layers: int
+        ssm_state_shape: list[int]
+        ssm_state_dtype: torch.dtype
+        conv_state_shape: list[int]
+        conv_state_dtype: torch.dtype
+        _mamba_ssm_stochastic_rounding: bool
+        _seed_rank_offset: int
+        _seed_request_counter: int
+        _n_groups_per_rank: int
+        _host_state_indices: torch.Tensor
 
     def _setup_mtp_intermediate_states(self, spec_config, max_batch_size: int) -> None:
         self.spec_config = spec_config
@@ -1450,7 +1474,7 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
 
     def mamba_layer_cache(
         self, layer_idx: int
-    ) -> Union[PythonMambaCacheManager.State, PythonMambaCacheManager.SpeculativeState, None]:
+    ) -> PythonMambaCacheManager.State | PythonMambaCacheManager.SpeculativeState:
         conv = self.get_conv_states(layer_idx)
         ssm = self.get_ssm_states(layer_idx)
         if self.spec_config is not None:

@@ -29,7 +29,7 @@ from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.model_loader import (has_deferred_tensors,
                                                          is_deferred_tensor)
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
-    BaseResourceManager, ResourceManagerType)
+    BaseResourceManager, KVCacheCompressionManager, ResourceManagerType)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
                                  mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -61,6 +61,7 @@ from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
+from ..host_completion import host_completion_policy
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import schema as monitor_schema
@@ -772,6 +773,7 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         raise ValueError(
             "Context parallelism is not supported for non-generation models; "
             "set context_parallel_size=1.")
+    runtime = llm_args.executor_runtime_config
     checks = (
         ("lora_config", llm_args.lora_config is not None),
         ("speculative_config", llm_args.speculative_config is not None),
@@ -785,6 +787,8 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         ("sleep_config", llm_args.sleep_config is not None),
         ("store_host_donor", llm_args.store_host_donor is not None),
         ("orchestrator_type='ray'", llm_args.orchestrator_type == "ray"),
+        ("executor_runtime_config", runtime is not None
+         and bool(runtime.model_dump(exclude_defaults=True))),
         ("enable_client_io_during_gpu_wait",
          llm_args.enable_client_io_during_gpu_wait),
     )
@@ -800,6 +804,17 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         raise ValueError(message)
 
 
+def _executor_dist(mapping: Mapping) -> Distributed:
+    """The executor's communicator, after this rank reads its host-completion setting.
+
+    Each rank reads TLLM_HOST_COMPLETION_EVENTS (host_completion.py) before
+    the communicator's first collective, so a bad value set on every rank
+    stops them all here, not one rank inside a collective its peers entered.
+    """
+    host_completion_policy()
+    return Distributed.get(mapping)
+
+
 def _create_scheduled_encoder_executor(
         llm_args: TorchLlmArgs,
         checkpoint_dir: Optional[str],
@@ -809,7 +824,7 @@ def _create_scheduled_encoder_executor(
         start_worker: bool = True) -> ScheduledEncoderExecutor:
     mapping = _get_mapping(llm_args.parallel_config.to_mapping())
     _check_scheduled_encoder_support(llm_args, mapping)
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
     startup_timer.mark_initialization("configuration_and_distributed_init")
     with startup_timer.phase("scheduled_encoder_creation",
                              metrics=creation_metrics,
@@ -1008,7 +1023,7 @@ def create_encoder_executor(
         llm_args, checkpoint_dir)
 
     mapping = _get_mapping(llm_args.parallel_config.to_mapping())
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
 
     return EncoderExecutor.create(
         llm_args,
@@ -1211,8 +1226,10 @@ def _create_py_executor(
     # The MSA kernels require a page size of 128; the Triton reference uses TRT-LLM's default
     # of 32.
     m3_sparse_config = llm_args.sparse_attention_config
+    uses_msa = False
     if is_minimax_m3(m3_sparse_config):
-        tokens_per_block = 128 if m3_sparse_config.implementation == "msa" else 32
+        uses_msa = m3_sparse_config.implementation == "msa"
+        tokens_per_block = 128 if uses_msa else 32
         kv_cache_config.tokens_per_block = tokens_per_block
 
     spec_config = llm_args.speculative_config
@@ -1275,7 +1292,7 @@ def _create_py_executor(
             "dwdp_rank": dwdp_rank
         })
 
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
 
     # Registers on background threads while the model loads.
     store_host_donor = _start_store_host_donor(
@@ -1310,7 +1327,7 @@ def _create_py_executor(
         # MUST equal the global max_batch_size to avoid OOB; we populate it
         # here as the single source of truth.
         if hasattr(spec_config, '_max_batch_size'):
-            spec_config._max_batch_size = max_batch_size
+            setattr(spec_config, '_max_batch_size', max_batch_size)
 
         # WAR for https://nvbugs/5807902 (Eagle3 disagg RMSNorm crash, closed
         # will-not-fix). Keep the blanket disable; carve out only the standalone
@@ -1326,7 +1343,7 @@ def _create_py_executor(
             spec_config._allow_separate_draft_kv_cache = False
         # The triton reference backend runs multi-token verify through its
         # prefill builder, which cannot be CUDA-graph captured.
-        if (is_m3_eagle3 and m3_sparse_config.implementation != "msa"
+        if (is_m3_eagle3 and not uses_msa
                 and llm_args.cuda_graph_config is not None):
             raise ValueError(
                 "MiniMax-M3 Eagle3 on the triton reference backend does not "
@@ -1366,13 +1383,13 @@ def _create_py_executor(
         if moe_tactic is not None:
             from tensorrt_llm._torch.moe.fused_moe.moe_resolution import \
                 moe_impl_request
-            impls = moe_impl_request(tactic=moe_tactic).impls
+            request = moe_impl_request(tactic=moe_tactic)
             if not any(impl_cls.capabilities.supports_dwdp
-                       for impl_cls in impls):
+                       for impl_cls in request.impls):
                 raise ValueError(
                     "DWDP requires a MoE implementation that supports it, but "
                     f"moe_config.tactic={moe_tactic!r} matches "
-                    f"{[impl_cls.descriptor.impl_id for impl_cls in impls]}, "
+                    f"{request.impl_ids()}, "
                     "none of which does. Name a CuteDSL NVFP4 implementation, "
                     "for example 'cutedsl.grouped_gemm.nvfp4'.")
         elif llm_args.moe_config.backend.upper() not in ("CUTEDSL",
@@ -1774,6 +1791,17 @@ def _create_py_executor(
 
                 connector_worker = connector_worker_task.result()
 
+            if (llm_args.kv_cache_compression_config is not None
+                    or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+                    in llm_args.extra_resource_managers):
+                from ..kv_cache_compression.runtime import validate_connector
+                try:
+                    validate_connector(llm_args, connector_worker,
+                                       speculative_prefill_only)
+                except Exception:
+                    connector_worker.shutdown()
+                    raise
+
             forward_pass_callable = connector_worker.register_forward_pass_callable(
             )
             if forward_pass_callable:
@@ -2024,6 +2052,13 @@ def _create_py_executor(
         # would withdraw it before exit.
         if kv_cache_creator is not None:
             kv_cache_creator.close_remote_donor(error)
+        # No executor took ownership of the initial binding.
+        compression = resources.get(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        if isinstance(compression, KVCacheCompressionManager):
+            from ..kv_cache_compression.runtime import \
+                release_compression_manager
+            release_compression_manager(compression)
         raise
 
     if estimating_kv_cache:

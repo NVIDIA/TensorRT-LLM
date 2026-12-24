@@ -37,7 +37,19 @@ To implement a custom KV connector, you need to implement both the scheduler and
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Protocol,
+    Set,
+    Tuple,
+    TypeVar,
+)
 
 import torch
 
@@ -62,8 +74,13 @@ if TYPE_CHECKING:
 
 _SchedulerResult = TypeVar("_SchedulerResult")
 
-#: See `KvCacheConnectorWorker.get_allocation_fence`.
-AllocationFence = Callable[[Iterable[int]], None]
+
+class AllocationFence(Protocol):
+    """See `KvCacheConnectorWorker.get_allocation_fence`."""
+
+    def __call__(
+        self, request_ids: Iterable[int], *, wait_kind: Literal["result", "background"] = "result"
+    ) -> None: ...
 
 
 def _is_dummy_request(request: LlmRequest) -> bool:
@@ -75,7 +92,7 @@ def _is_dummy_request(request: LlmRequest) -> bool:
     return request.is_dummy_request is True
 
 
-def is_one_token_request(request: LlmRequest) -> bool:
+def is_one_token_request(request: PythonLlmRequest) -> bool:
     """Whether a combined request ends with its context phase.
 
     A beam-width-one context-and-generation request with max_tokens=1 takes its
@@ -358,7 +375,9 @@ class KvCacheConnectorWorker(ABC):
         """A callable that blocks until the named requests' pages are free of earlier GPU work.
 
         A writer no CUDA stream orders, such as the NIC, must call it with the
-        requests it is about to write into first.
+        requests it is about to write into first. A call from a thread other
+        than the executor's passes ``wait_kind="background"``, so its host wait
+        is a helper's (see ``host_completion``).
 
         Returns:
             The fence, or None when the KV cache manager offers none.
@@ -861,7 +880,7 @@ class KvCacheConnectorSchedulerOutputRequest:
         self.block_ids_by_layer_group: List[List[int]] = []
         self.tokens = []
 
-    def update_and_build_data(self, req: LlmRequest, kv_cache_manager: "KVCacheManager"):
+    def update_and_build_data(self, req: PythonLlmRequest, kv_cache_manager: "KVCacheManager"):
         from ..kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
         is_v2 = isinstance(kv_cache_manager, KVCacheManagerV2)
@@ -1444,7 +1463,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def accept_prefix_load(
         self,
-        request: LlmRequest,
+        request: PythonLlmRequest,
         start: int,
         end: int,
         block_ids_by_layer_group: List[List[int]],
@@ -1616,7 +1635,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         return num_tokens, load_kv_async
 
     def commit_new_matched_tokens(
-        self, request: LlmRequest, num_tokens: int, load_kv_async: bool
+        self, request: PythonLlmRequest, num_tokens: int, load_kv_async: bool
     ) -> None:
         """Register the runtime's side of an answered query.
 
@@ -1694,7 +1713,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.commit_new_matched_tokens(request, num_tokens, load_kv_async)
         return num_tokens
 
-    def refuses(self, request: LlmRequest) -> bool:
+    def refuses(self, request: PythonLlmRequest) -> bool:
         """Whether this request can violate the connector's append-only contract."""
         return (
             self.speculative_prefill_only

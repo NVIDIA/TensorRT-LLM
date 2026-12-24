@@ -487,12 +487,12 @@ def _listen_on_launcher_uds(llm: PyTorchLLM) -> tuple[socket.socket, str]:
     It lives in the multi-frontend ipc dir, which is private to the user and
     removed, socket file included, when the executor proxy shuts down.
     """
-    # Only the classic IPC proxy has the attribute.
+    # Populated by the classic IPC or external gRPC executor proxy in launcher mode.
     ipc_dir = getattr(llm._executor, "_multi_frontend_ipc_dir", None)
     if not ipc_dir:
         raise ValueError(
-            "num_serve_frontends > 1 requires the classic IPC executor "
-            "proxy in multi-frontend mode")
+            "num_serve_frontends > 1 requires the classic IPC or external gRPC "
+            "executor proxy in multi-frontend mode")
     path = os.path.join(ipc_dir, LAUNCHER_UDS_NAME)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -638,15 +638,14 @@ def _effective_remote_disagg_env(
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     """Refuse dense DWDP on a generation server; warn without the context role.
 
-    Dense DWDP (``dwdp_config.enable_dense``) gathers the dense weights of
-    every covered layer in every forward, decode steps included, so it is
-    meant for context servers. The role is the one the server's ranks see in
-    ``TRTLLM_DISAGG_ROLE`` (read by :func:`_serving_role`): ``launch_server``
-    publishes it from ``--server_role``, the disaggregated MPI worker from its
-    server's type, and a gRPC server, which takes no ``--server_role``, keeps
-    the one its environment holds. A server without the context role gets a
-    warning that names the remedy. Runs before the LLM is built, so a refused
-    launch fails before the model loads.
+    Dense DWDP (``dwdp_config.enable_dense``) gathers dense weights for every
+    covered layer in every forward, including decode steps, so it targets
+    context servers. :func:`_serving_role` reads the role from
+    ``TRTLLM_DISAGG_ROLE``. ``launch_server`` and external gRPC servers publish
+    it from ``--server_role``; the disaggregated MPI worker publishes it from
+    the server type; a local gRPC server keeps its environment value. A server
+    without the context role logs a warning naming the remedy. This check runs
+    before the LLM builds, so a refused launch fails before model loading.
 
     Args:
         llm_args: The merged LLM arguments of the server.
@@ -1566,9 +1565,9 @@ def _validate_parser_choice(value: str, choices: list[str],
     default=8,
     help="Number of HTTP or OpenEngine frontend processes serving one "
     "executor; values > 1 share the serving port via "
-    "SO_REUSEPORT (classic IPC executor path only). Without an explicit "
-    "value, --grpc and configurations that support a single frontend only "
-    "use 1 and log why.",
+    "SO_REUSEPORT (classic IPC or external gRPC executor path). Without an "
+    "explicit value, --grpc, TLLM_ENGINE_ENDPOINT, and single-frontend-only "
+    "configurations default to 1.",
     status="beta")
 @stability_option("--num_input_processor_workers",
                   type=click.IntRange(min=1),
@@ -1906,7 +1905,6 @@ def serve(
         conflicting = {
             "--grpc (--grpc-protocol smg)": grpc
             and grpc_protocol != "openengine",
-            "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
             "--visual_gen_args": visual_gen_args,
@@ -2278,19 +2276,20 @@ def serve(
                     "num_serve_frontends",
                     llm_args.get("num_serve_frontends"),
                     default=1)
-                if coerced_frontends != 1:
+                if coerced_frontends < 1:
                     raise click.UsageError(
-                        "TLLM_ENGINE_ENDPOINT currently supports only num_serve_frontends=1"
-                    )
-            updated_llm_args = {**llm_args, "num_serve_frontends": 1}
+                        "TLLM_ENGINE_ENDPOINT requires num_serve_frontends >= 1, "
+                        f"got {coerced_frontends}")
+                updated_llm_args = {
+                    **llm_args,
+                    "num_serve_frontends": coerced_frontends,
+                }
+            else:
+                updated_llm_args = {**llm_args, "num_serve_frontends": 1}
             postprocess_workers = _coerce_external_engine_int(
                 "num_postprocess_workers",
                 llm_args.get("num_postprocess_workers"),
                 default=0)
-            if postprocess_workers > 0:
-                raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does not "
-                    "support num_postprocess_workers > 0")
             if postprocess_workers < 0:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT requires non-negative "
@@ -2376,6 +2375,8 @@ def serve(
 
             # gRPC mode: launch gRPC server instead of OpenAI HTTP server
             # Check for unsupported arguments that are silently ignored in gRPC mode
+            allow_remote_openengine_role = (engine_endpoint is not None
+                                            and grpc_protocol == "openengine")
             unsupported_args = {
                 "tool_parser":
                 tool_parser,
@@ -2391,7 +2392,7 @@ def serve(
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
-                server_role,
+                None if allow_remote_openengine_role else server_role,
                 "disagg_cluster_config":
                 disagg_cluster_config,
             }
@@ -2401,6 +2402,17 @@ def serve(
                         f"Argument '{name}' is not supported when running in gRPC mode. "
                         f"The gRPC server is designed for use with external routers that handle "
                         f"these features (e.g., tool parsing, chat templates).")
+            if allow_remote_openengine_role and server_role is not None:
+                role = server_role.name.lower()
+                os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
+                llm_args = {
+                    **llm_args,
+                    "env_overrides": {
+                        **(llm_args.get("env_overrides") or {}),
+                        DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value:
+                        role,
+                    },
+                }
             if internal_disagg_auth_key is not None:
                 _set_rank_info_auth_key(
                     llm_args, internal_disagg_auth_key.encode("utf-8"))

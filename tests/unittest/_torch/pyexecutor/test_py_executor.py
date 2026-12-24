@@ -136,11 +136,12 @@ def _forward_step_executor(
         _stream_ordering_events=(Mock(), Mock()),
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
+        _on_context_chunk_end=None,
         kv_cache_manager=Mock(),
     )
 
 
-def _run_forward_step(executor, batch, new_tensors=None):
+def _run_forward_step(executor, batch, new_tensors=None, *, microbatch_id=None):
     with (
         patch(
             "tensorrt_llm._torch.pyexecutor.py_executor.current_cuda_stream", return_value=Mock()
@@ -150,17 +151,72 @@ def _run_forward_step(executor, batch, new_tensors=None):
         ),
         patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
     ):
-        return PyExecutor._forward_step(executor, batch, new_tensors)
+        return PyExecutor._forward_step(executor, batch, new_tensors, microbatch_id=microbatch_id)
+
+
+@pytest.mark.usefixtures("host_completion_mode")
+def test_intermediate_pp_records_blocking_sampler_event_before_host_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the actual intermediate-PP producer and SamplerEvent host wait.
+
+    CUDA work is substituted here; GPU ordering/liveness validation remains
+    separate. The factory arguments catch an ordinary-event regression.
+    """
+    from tensorrt_llm._torch.pyexecutor.sampler import SampleState
+
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda: operations.append("record")
+    event.synchronize.side_effect = lambda: operations.append("host-wait")
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    context_request, generation_request = object(), object()
+    batch = types.SimpleNamespace(
+        context_requests_last_chunk=[context_request], generation_requests=[generation_request]
+    )
+    start, end = object(), object()
+    perf = Mock(record_perf_events=Mock(return_value=nullcontext()))
+    executor = types.SimpleNamespace(
+        perf_manager=perf,
+        _forward_step=Mock(
+            side_effect=lambda value, *, microbatch_id=None: operations.append("forward")
+        ),
+        _update_request_states=Mock(side_effect=lambda value: operations.append("update")),
+        sampler=types.SimpleNamespace(SampleState=SampleState),
+        runtime_draft_len=0,
+    )
+
+    state = PyExecutor._forward_step_inter_pp(executor, batch, start, end)
+
+    factory.assert_called_once_with(blocking=True)
+    perf.record_perf_events.assert_called_once_with(start, end)
+    executor._forward_step.assert_called_once_with(batch, microbatch_id=None)
+    executor._update_request_states.assert_called_once_with(batch)
+    event.record.assert_called_once_with()
+    event.synchronize.assert_not_called()
+    assert state.requests == [context_request, generation_request]
+    assert state.runtime_draft_len == 0
+    assert operations == ["forward", ("event", {"blocking": True}), "record", "update"]
+
+    # The PP loop performs this exact wrapper wait before relaying a batch;
+    # do not substitute a GPU stream wait for its host completion contract.
+    state.sampler_event.synchronize()
+    event.synchronize.assert_called_once_with()
+    assert operations[-1] == "host-wait"
 
 
 @pytest.mark.parametrize(
-    ("shutdown_method", "releases_model_owned_graphs"),
+    ("shutdown_method", "releases_model_owned_graphs", "legacy"),
     [
-        ("shutdown", True),
-        ("release_resources", False),
+        ("shutdown", True, False),
+        ("release_resources", False, False),
+        ("release_resources", False, True),
     ],
 )
-def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_graphs: bool) -> None:
+def test_shutdown_graph_lifecycle(
+    shutdown_method: str, releases_model_owned_graphs: bool, legacy: bool
+) -> None:
     engine = Mock()
     executor = object.__new__(PyExecutor)
     executor._closed = False
@@ -187,7 +243,24 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     executor.kv_connector_manager = None
     executor.model_engine = engine
     executor.draft_model_engine = None
-    executor.resource_manager = types.SimpleNamespace(resource_managers={})
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
+
+    observer = (
+        Mock()
+        if legacy
+        else KVCacheCompressionManager(types.SimpleNamespace(changes_physical_kv_length=False))
+    )
+    bind_compression_manager(
+        observer, types.SimpleNamespace(world_size=1), Mock(spec=KVCacheManagerV2), None
+    )
+    if not legacy:
+        observer.unbind_kv_cache_managers = Mock(wraps=observer.unbind_kv_cache_managers)
+        observer.shutdown = Mock(wraps=observer.shutdown)
+    key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+    registered = {key: observer}
+    executor.llm_args = types.SimpleNamespace(extra_resource_managers=registered)
+    executor.resource_manager = types.SimpleNamespace(resource_managers=registered.copy())
     executor.virtual_memory_pools = None
     executor.sampler = object()
     executor.dwdp_manager = None
@@ -197,11 +270,32 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     with patch("torch.cuda.is_available", return_value=False):
         getattr(executor, shutdown_method)()
 
+    if releases_model_owned_graphs:
+        observer.shutdown.assert_called_once_with()
+    else:
+        from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+
+        creator = object.__new__(KvCacheCreator)
+        creator._llm_args = executor.llm_args
+        resources = registered.copy()
+        creator.teardown_managers(resources)
+        assert key not in resources and registered[key] is observer
+        if legacy:
+            observer.shutdown.assert_called_once_with()
+        else:
+            observer.unbind_kv_cache_managers.assert_called_once_with()
+            observer.shutdown.assert_not_called()
     executor.executor_request_queue.enqueue_shutdown_request.assert_called_once()
     executor._profile_manager.cleanup.assert_called_once()
     engine.release_executor_resources.assert_called_once_with(
         release_model_owned_graphs=releases_model_owned_graphs
     )
+    if not releases_model_owned_graphs:
+        # Failure between profiling and the next bind still ends the observer's lifetime.
+        executor.shutdown()
+        observer.shutdown.assert_called_once_with()
+        if not legacy:
+            observer.unbind_kv_cache_managers.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -359,6 +453,57 @@ def test_forward_step_finishes_inforward_snapshots_before_the_stream_handoff():
     _run_forward_step(executor, batch)
 
     assert calls == [("finish", batch), "handoff"]
+
+
+@pytest.mark.parametrize(
+    "case", ["first", "last", "intermediate_pp", "last_pp", "dummy", "warmup", "failed"]
+)
+def test_context_chunk_end(case):
+    engine = Mock(route_capture=None)
+    pp = case.endswith("_pp")
+    engine.forward.return_value = None if pp else {}
+    if case == "failed":
+        engine.forward.side_effect = ValueError("model")
+    executor = _forward_step_executor(engine)
+    executor.dist = types.SimpleNamespace(is_last_pp_rank=case == "last_pp")
+    executor.is_warmup = case == "warmup"
+    observer = executor._on_context_chunk_end = Mock()
+    batch = ScheduledRequests()
+    req = types.SimpleNamespace(is_dummy=case == "dummy", context_chunk_size=2)
+    if case == "first":
+        batch.context_requests_chunking = [req]
+    else:
+        batch.context_requests_last_chunk = [req]
+    _run_forward_step(executor, batch, microbatch_id=0 if pp else None)
+    engine.forward.assert_called_once()
+    if case == "failed":
+        executor._handle_errors.assert_called_once_with("model")
+    else:
+        executor._handle_errors.assert_not_called()
+    if case in ("first", "last", "intermediate_pp"):
+        observer.assert_called_once_with([req])
+    else:
+        observer.assert_not_called()
+
+
+def test_chunk_observer_runs_after_forward_handoff_and_before_position_changes():
+    ex = _forward_step_executor(Mock(route_capture=None))
+    batch = ScheduledRequests()
+    req = types.SimpleNamespace(is_dummy=False, context_current_position=0, context_chunk_size=4)
+    batch.context_requests_chunking = [req]
+    observed = []
+
+    def observe(requests):
+        ex._kv_connector_wait_for_save.assert_called_once()
+        ex._stream_ordering_events[1].record.assert_called_once_with(ex.execution_stream)
+        observed.append(requests[0].context_current_position)
+        raise ValueError("observer")
+
+    ex._on_context_chunk_end = observe
+    with pytest.raises(ValueError, match="observer"):
+        _run_forward_step(ex, batch)
+    assert observed == [0]
+    ex._handle_errors.assert_not_called()
 
 
 def test_forward_step_keeps_draft_len_when_forward_fails():
@@ -2824,6 +2969,51 @@ def test_async_encoder_step_lifecycle():
     executor.execution_stream.wait_event.assert_not_called()
     encoder_output.record_stream.assert_called_once_with(executor.execution_stream)
     assert active_request.py_encoder_output_ready_event is None
+
+
+@pytest.mark.usefixtures("host_completion_mode")
+def test_an_encoder_step_returns_a_ready_event_that_blocks_under_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run the encoder step's producer on substituted CUDA bindings.
+
+    The TP encoder paths wait on the step's ready event from the host, so the producer creates
+    it through the host-completion factory, which makes it blocking under ``auto``. It records
+    the event on the encoder stream after the encoder's forward and returns that same event.
+    """
+    operations = []
+    event = Mock()
+    event.record.side_effect = lambda stream: operations.append(("record", stream))
+    factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
+    monkeypatch.setattr(torch.cuda, "Event", factory)
+    monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    hidden_states, sequence_lengths = object(), object()
+
+    def forward_encoder(
+        requests: list[object], *, resource_manager: object
+    ) -> tuple[object, object]:
+        operations.append("forward")
+        return hidden_states, sequence_lengths
+
+    executor = types.SimpleNamespace(
+        device_id=0,
+        encoder_stream=object(),
+        resource_manager=object(),
+        model_engine=types.SimpleNamespace(forward_encoder=forward_encoder),
+    )
+
+    result = PyExecutor._run_encoder_step_unchecked(executor, [object()])
+
+    factory.assert_called_once_with(blocking=True)
+    assert operations == [
+        "forward",
+        ("event", {"blocking": True}),
+        ("record", executor.encoder_stream),
+    ]
+    assert result.ready_event is event
+    assert result.hidden_states is hidden_states
+    assert result.sequence_lengths is sequence_lengths
 
 
 def test_tp_encoder_step_synchronizes_and_publishes_inline():
@@ -8126,7 +8316,8 @@ def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
     assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
 
 
-def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
+@pytest.mark.parametrize("stage", [False, True])
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(stage: bool) -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm.bindings import executor as native
 
@@ -8148,6 +8339,8 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     request.add_new_tokens([4])
     request.py_decoding_iter = 1
     executor.active_requests = [request]
+    executor._stage_responses_enabled = stage
+    executor._start_response_staging_iteration()
     batch = types.SimpleNamespace(all_requests=lambda: [request])
 
     executor._emit_first_token_responses(batch)
@@ -8161,6 +8354,9 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._emit_first_token_responses(batch)
     assert len(executor._response_channel.responses[42]) == 1
     executor._handle_responses(emit_first_iter=False)
+    if stage:
+        assert len(executor._response_channel.responses[42]) == 1
+        executor._flush_staged_responses()
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._response_channel.responses[42][-1].result.is_final
     executor._terminate_request.assert_called_once_with(request)

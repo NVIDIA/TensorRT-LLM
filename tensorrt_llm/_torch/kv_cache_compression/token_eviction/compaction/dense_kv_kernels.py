@@ -21,11 +21,14 @@ each round the caller writes its keep decision into the agreed rows and
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+if TYPE_CHECKING:
+    from .dense_kv import KVLayout
 
 
 @triton.jit
@@ -36,21 +39,20 @@ def _pack_move_sources_kernel(
     dense_move_indices,
     swa_move_offsets,
     swa_move_indices,
+    selected_counts,
     KEEP_COUNT: tl.constexpr,
     DECISION_ROWS: tl.constexpr,
     MOVE_CAPACITY: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
-    PER_LAYER: tl.constexpr,
     DENSE_TOTAL: tl.constexpr,
-    SWA_TOTAL: tl.constexpr,
-    SWA_WINDOW: tl.constexpr,
+    WINDOWS: tl.constexpr,
+    OFFSET_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr = 256,
 ):
     """Pack one decision row into one family's move sources: dense rows emit the
     kept tokens then the protected tail; SWA rows emit the latest window
     (ascending order: the native copy moves in place)."""
     BROADCAST: tl.constexpr = DECISION_ROWS == 1
-    HAS_SWA: tl.constexpr = SWA_TOTAL > 0
     request = tl.program_id(0)
     decision_row = tl.program_id(1)
     row = request * DECISION_ROWS + decision_row
@@ -59,18 +61,11 @@ def _pack_move_sources_kernel(
     dense_end = tl.load(dense_move_offsets + request + 1)
     dense_count = dense_end - dense_begin
     valid_len = tl.load(valid_seq_lens + request)
-    if HAS_SWA:
-        swa_begin = tl.load(swa_move_offsets + request)
-        swa_end = tl.load(swa_move_offsets + request + 1)
-        swa_count = swa_end - swa_begin
+    selected = tl.load(selected_counts + request)
     for move_start in tl.static_range(0, MOVE_CAPACITY, BLOCK):
         move = move_start + tl.arange(0, BLOCK)
-        kept = tl.load(
-            kept_row + move,
-            mask=move < KEEP_COUNT,
-            other=0,
-        )
-        dense_source = tl.where(move < KEEP_COUNT, kept, valid_len + move - KEEP_COUNT)
+        kept = tl.load(kept_row + move, mask=move < selected, other=0)
+        dense_source = tl.where(move < selected, kept, valid_len + move - selected)
         if BROADCAST:
             # The one decision row per request feeds every KV head's packed row.
             for head in tl.static_range(0, NUM_KV_HEADS):
@@ -82,42 +77,32 @@ def _pack_move_sources_kernel(
         else:
             dense_output = decision_row.to(tl.int64) * DENSE_TOTAL + dense_begin.to(tl.int64) + move
             tl.store(dense_move_indices + dense_output, dense_source, mask=move < dense_count)
-        if HAS_SWA:
-            swa_source = valid_len - SWA_WINDOW + move
-            if BROADCAST:
-                for head in tl.static_range(0, NUM_KV_HEADS):
-                    tl.store(
-                        swa_move_indices + head * SWA_TOTAL + swa_begin.to(tl.int64) + move,
-                        swa_source,
-                        mask=move < swa_count,
-                    )
-            else:
-                swa_mask = move < swa_count
-                if PER_LAYER:
-                    # SWA has one shared row per head; the first layer's decision rows write it.
-                    swa_mask = swa_mask & (decision_row < NUM_KV_HEADS)
-                head = decision_row % NUM_KV_HEADS
-                swa_output = head.to(tl.int64) * SWA_TOTAL + swa_begin.to(tl.int64) + move
-                tl.store(
-                    swa_move_indices + swa_output,
-                    swa_source,
-                    mask=swa_mask,
-                )
+        # All heads in a sliding layer share the same trailing positions.
+        for group in tl.static_range(len(WINDOWS)):
+            start = swa_move_offsets + group * OFFSET_STRIDE + request
+            begin = tl.load(start)
+            count = tl.load(start + 1) - begin
+            tl.store(
+                swa_move_indices[group] + begin + move,
+                valid_len - WINDOWS[group] + move,
+                mask=(decision_row == 0) & (move < count),
+            )
 
 
 @dataclass
 class CompactionParams:
     decision_rows: int = 0
-    pack_args: Tuple[Optional[torch.Tensor], ...] = ()
+    pack_args: Tuple[object, ...] = ()
     pack_constexprs: Dict[str, object] = field(default_factory=dict)
     compact_args: List[Tuple[object, ...]] = field(default_factory=list)
 
 
 def build_compaction_params(
-    layout: Dict[str, object],
+    layout: "KVLayout",
     *,
     block_offsets: torch.Tensor,
     kept_ordinals: torch.Tensor,
+    selected_counts: torch.Tensor,
     source_lengths: torch.Tensor,
     dense_destination_bases: torch.Tensor,
     dense_move_offsets: torch.Tensor,
@@ -126,10 +111,9 @@ def build_compaction_params(
     swa_destination_bases: Optional[torch.Tensor] = None,
 ) -> CompactionParams:
     """Pre-bind one compacted cache's launch parameters; only :func:`compact` reads them."""
-    layer_pools = layout["layer_pools"]
-    dense_layers = tuple(int(layer) for layer in layout["dense_layers"])
-    swa_layers = tuple(int(layer) for layer in layout["swa_layers"])
-    layer_pool_ids = tuple(int(pool_id) for pool_id in layout["layer_pool_ids"])
+    layer_pools = layout.layer_pools
+    dense_layers = layout.dense_layers
+    layer_pool_ids = layout.layer_pool_ids
     kv_block_offsets = block_offsets
     kept_ordinal_rows = kept_ordinals
     valid_seq_lens = source_lengths
@@ -144,6 +128,17 @@ def build_compaction_params(
     params.decision_rows = int(kept_ordinal_rows.shape[0]) // max_requests
     # Pool shape [pages, K/V, heads, tokens, dim].
     num_kv_heads = int(first_pool.shape[2])
+    if any(pool.shape[2] != num_kv_heads for pool in layer_pools):
+        raise ValueError("Dense KV compaction requires the same number of KV heads in each layer")
+    if (
+        selected_counts.shape != (max_requests,)
+        or selected_counts.dtype != torch.int32
+        or selected_counts.device != device
+        or not selected_counts.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected one contiguous int32 selection count per request on the KV device"
+        )
     if params.decision_rows * max_requests != int(kept_ordinal_rows.shape[0]):
         raise ValueError("kept_ordinal_rows rows must be a multiple of max_requests")
     if params.decision_rows not in (1, num_kv_heads, len(dense_layers) * num_kv_heads):
@@ -172,54 +167,49 @@ def build_compaction_params(
         {layer: slot for slot, layer in enumerate(dense_layers)} if per_layer_sources else None
     )
 
-    swa_move_indices = None
-    swa_window = 0
-    # One move group per family axis (dense / SWA): the layers + the tensors driving their moves.
+    swa_move_indices = []
+    windows = tuple(layout.sliding_layers)
     move_groups = [
         (dense_entries, dense_move_indices, dense_move_offsets, token_starts, dense_slots),
     ]
-    if swa_layers:
-        swa_window = int(layout["swa_window"])
-        swa_move_indices = torch.empty(
-            (num_kv_heads, (swa_window + protected_tail_capacity) * max_requests),
-            dtype=torch.int32,
-            device=device,
+    for group, (window, layers) in enumerate(layout.sliding_layers.items()):
+        if swa_move_offsets is None or swa_destination_bases is None:
+            raise ValueError("Sliding layers need destination starts and move offsets")
+        indices = torch.empty(
+            (1, (window + protected_tail_capacity) * max_requests), dtype=torch.int32, device=device
         )
-        # SWA layers stage against their own page-table slots.
-        swa_entries = [
-            (
-                layer,
-                layer_pools[layer],
-                kv_block_offsets[layer_pool_ids[layer], :max_requests, 0],
-            )
-            for layer in swa_layers
+        swa_move_indices.append(indices)
+        entries = [
+            (i, layer_pools[i], block_offsets[layer_pool_ids[i], :max_requests, 0]) for i in layers
         ]
         move_groups.append(
-            (swa_entries, swa_move_indices, swa_move_offsets, swa_destination_bases, None)
+            (
+                entries,
+                indices,
+                swa_move_offsets[group],
+                swa_destination_bases[group, :max_requests],
+                None,
+            )
         )
 
-    # Widest per-request move count any staged offsets may express.
-    move_capacity = keep_count + protected_tail_capacity
-    if swa_layers:
-        move_capacity = max(move_capacity, swa_window + protected_tail_capacity)
-
+    move_capacity = max((keep_count, *windows)) + protected_tail_capacity
     params.pack_args = (
         kept_ordinal_rows,
         valid_seq_lens,
         dense_move_offsets,
         dense_move_indices,
         swa_move_offsets,
-        swa_move_indices,
+        tuple(swa_move_indices),
+        selected_counts,
     )
     params.pack_constexprs = dict(
         KEEP_COUNT=keep_count,
         DECISION_ROWS=params.decision_rows,
         MOVE_CAPACITY=move_capacity,
         NUM_KV_HEADS=num_kv_heads,
-        PER_LAYER=per_layer_sources,
         DENSE_TOTAL=int(dense_move_indices.shape[-1]),
-        SWA_TOTAL=int(swa_move_indices.shape[-1]) if swa_move_indices is not None else 0,
-        SWA_WINDOW=swa_window,
+        WINDOWS=windows,
+        OFFSET_STRIDE=max_requests + 1,
     )
     for entries, move_indices, move_offsets, destination_bases, slots in move_groups:
         grouped = {}
