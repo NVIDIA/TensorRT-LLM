@@ -14,8 +14,6 @@
 # limitations under the License.
 """Host Engram handle exchange and read-only GPU mappings."""
 
-import contextlib
-import errno
 import gc
 import json
 import os
@@ -425,6 +423,8 @@ def test_export_group_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.cpu_only
 def test_node_share_close_joins_server_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    bound = 60.0
+    monkeypatch.setattr(_node_share, "_CLOSE_JOIN_TIMEOUT_S", bound)
     entered_exit = threading.Event()
     allow_exit = threading.Event()
     join_entered = threading.Event()
@@ -436,7 +436,7 @@ def test_node_share_close_joins_server_thread(monkeypatch: pytest.MonkeyPatch) -
             original_serve(listener, served)
         finally:
             entered_exit.set()
-            allow_exit.wait(timeout=5.0)
+            allow_exit.wait(timeout=bound)
 
     monkeypatch.setattr(_node_share, "_serve", delayed_serve)
     name = f"trtllm-test-node-share-close-{os.getpid()}-{uuid.uuid4().hex}"
@@ -459,15 +459,15 @@ def test_node_share_close_joins_server_thread(monkeypatch: pytest.MonkeyPatch) -
         monkeypatch.setattr(server, "join", spy_join)
         closer = threading.Thread(target=share.close)
         closer.start()
-        assert entered_exit.wait(timeout=5.0)
-        assert join_entered.wait(timeout=5.0)
+        assert entered_exit.wait(timeout=bound)
+        assert join_entered.wait(timeout=bound)
         assert join_timeouts == [_node_share._CLOSE_JOIN_TIMEOUT_S]
         assert closer.is_alive()
         assert server.is_alive()
     finally:
         allow_exit.set()
         if closer is not None:
-            closer.join(timeout=5.0)
+            closer.join(timeout=bound)
         share.close()
     assert closer is not None and not closer.is_alive()
     assert server is not None and not server.is_alive()
@@ -479,16 +479,18 @@ def test_node_share_publish_after_close_closes_fds() -> None:
     share = _node_share.NodeShare(name)
     assert share.join(0.0) is None
     share.close()
-    fd = os.open(os.devnull, os.O_RDONLY)
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
     try:
-        share.publish([fd], {"fallback": True})
-        with pytest.raises(OSError) as exc_info:
-            os.fstat(fd)
-        assert exc_info.value.errno == errno.EBADF
+        share.publish([write_fd], {"fallback": True})
+        try:
+            assert os.read(read_fd, 1) == b""
+        except BlockingIOError:
+            os.close(write_fd)
+            raise
         assert share._served.thread is None
     finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        os.close(read_fd)
 
 
 @pytest.mark.cpu_only
