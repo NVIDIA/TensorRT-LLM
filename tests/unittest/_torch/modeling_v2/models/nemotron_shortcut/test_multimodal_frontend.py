@@ -473,6 +473,18 @@ def test_chat_placeholder_and_disabled_encoder(
     assert model.embedding_dtype == torch.bfloat16
     assert model.text_embedding_layer.weight is model.llm.model.w["embed"]
     assert model.text_embedding_layer(torch.tensor([1])).shape == (1, text.hidden_size)
+    assert model.llm.model.supports_prefill_cuda_graph is True
+    text_only = model.prepare_breakable_cuda_graph_inputs({"input_ids": torch.tensor([1, 2])})
+    assert text_only["input_ids"] is None
+    torch.testing.assert_close(
+        text_only["inputs_embeds"], model.text_embedding_layer(torch.tensor([1, 2]))
+    )
+    fused = torch.randn(3, text.hidden_size, dtype=torch.bfloat16)
+    fused_inputs = model.prepare_breakable_cuda_graph_inputs(
+        {"input_ids": torch.tensor([1, 2, 3]), "inputs_embeds": fused}
+    )
+    assert fused_inputs["input_ids"] is None
+    assert fused_inputs["inputs_embeds"] is fused
     assert model.multimodal_token_ids.tolist() == [1]
     assert model.lora_owner.module_path == "llm.model"
     assert model.requires_kv_cache_manager_v2()
@@ -545,6 +557,37 @@ def test_chat_placeholder_and_disabled_encoder(
     for kind in ("image", "video"):
         with pytest.raises(ValueError, match=f"no local multimodal encoder for {kind}"):
             _validate_multimodal_input(model, {kind: {}})
+
+
+def test_routed_targets_opt_in_to_multimodal_breakable_cuda_graphs() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.multimodal import (
+        ShortcutBf16ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.multimodal import (
+        ShortcutBf16Sm90ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.multimodal import (
+        ShortcutMxfp8ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.multimodal import (
+        ShortcutMxfp8Sm90ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.multimodal import (
+        ShortcutNvfp4ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.multimodal import (
+        ShortcutNvfp4Sm90ForConditionalGenerationV2,
+    )
+
+    for cls in (
+        ShortcutBf16ForConditionalGenerationV2,
+        ShortcutBf16Sm90ForConditionalGenerationV2,
+        ShortcutMxfp8ForConditionalGenerationV2,
+        ShortcutMxfp8Sm90ForConditionalGenerationV2,
+        ShortcutNvfp4ForConditionalGenerationV2,
+        ShortcutNvfp4Sm90ForConditionalGenerationV2,
+    ):
+        assert vars(cls)["supports_multimodal_breakable_cuda_graph"] is True
 
 
 def _small_media_config() -> NemotronShortcutConfig:

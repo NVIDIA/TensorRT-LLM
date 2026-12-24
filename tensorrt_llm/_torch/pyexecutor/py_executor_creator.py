@@ -28,7 +28,7 @@ from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.model_loader import (has_deferred_tensors,
                                                          is_deferred_tensor)
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
-    BaseResourceManager, ResourceManagerType)
+    BaseResourceManager, KVCacheCompressionManager, ResourceManagerType)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
                                  mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -1772,6 +1772,17 @@ def _create_py_executor(
 
                 connector_worker = connector_worker_task.result()
 
+            if (llm_args.kv_cache_compression_config is not None
+                    or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+                    in llm_args.extra_resource_managers):
+                from ..kv_cache_compression.runtime import validate_connector
+                try:
+                    validate_connector(llm_args, connector_worker,
+                                       speculative_prefill_only)
+                except Exception:
+                    connector_worker.shutdown()
+                    raise
+
             forward_pass_callable = connector_worker.register_forward_pass_callable(
             )
             if forward_pass_callable:
@@ -2022,6 +2033,13 @@ def _create_py_executor(
         # would withdraw it before exit.
         if kv_cache_creator is not None:
             kv_cache_creator.close_remote_donor(error)
+        # No executor took ownership of the initial binding.
+        compression = resources.get(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        if isinstance(compression, KVCacheCompressionManager):
+            from ..kv_cache_compression.runtime import \
+                release_compression_manager
+            release_compression_manager(compression)
         raise
 
     if estimating_kv_cache:

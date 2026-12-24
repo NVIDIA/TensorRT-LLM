@@ -29,7 +29,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
-from tensorrt_llm.serve.anthropic_protocol import (
+from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
 )

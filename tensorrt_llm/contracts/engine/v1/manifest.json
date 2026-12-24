@@ -2,11 +2,11 @@
   "contract": "trtllm.engine.v1",
   "files": {
     "engine/v1/capabilities.proto": "0219578a96804501f09dbe4dfc7813cbf76e6c24a7f9b49b321407df4b9c0feb",
-    "engine/v1/common.proto": "444110173ebaea7dd70f66cb8b8fba8ac085848f78799dfdb6699c535cabdc1d",
+    "engine/v1/common.proto": "572cfcbd12a097159d09e5e7e82a449adae7920bde19b85b613c0bf5ce51582c",
     "engine/v1/control.proto": "4b87abab24314ef075527210593d67321f412aecdf90c63b2caec22ccd81be0b",
     "engine/v1/disagg.proto": "3349fafe49f3444ed27d0a20e01e8e331081c529f0b87cd485ed80b5dbb0e0ce",
     "engine/v1/output.proto": "3e20819af604423961e8aeeabbcf0f663c5146d931c56a4666e9c2b3be9d1f35",
-    "engine/v1/request.proto": "4570b1a3b8866b6578eca8b650b07ee4c4ce101b12ee1bfdc10a470ab76c919c",
+    "engine/v1/request.proto": "40419dd3355664d8841500ffcb20a343f0508c70c90d8358b82aac03eab479a8",
     "engine/v1/session.proto": "42f053cf4e2bc35565bcf642d5a4e766e6723493aba0095494c4e617f09bfd48",
     "engine/v1/stats.proto": "19f937e6a9c68816969c34252aff637a709edfa602e1e3f8ba9e2d861ce9130e"
   },
@@ -17,5 +17,5 @@
   "runtime_floors": {
     "protobuf": "6.33.6"
   },
-  "tree_digest": "sha256-tree-v1:2c2bab7105663f6da8387196e8ff68cb40eebf2dab0c74632dd15b63684fa221"
+  "tree_digest": "sha256-tree-v1:2834c9c0cb7b4f44ddd350dfb2be15855aafb7eab501757c7c55738e111d9ff7"
 }

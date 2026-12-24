@@ -4665,10 +4665,10 @@ def test_mark_engine_dead_with_frontend_postproc_pool_does_not_deadlock_with_thi
     release_publish = threading.Event()
     orig_pub4 = pool4._publish_terminal
 
-    def _paused_publish(res: Any, out: Any, retire: Any) -> None:
+    def _paused_publish(res: Any, out: Any, retire: Any, *, front: bool = False) -> None:
         fail_claimed.set()
         assert release_publish.wait(timeout=2.0)
-        orig_pub4(res, out, retire)
+        orig_pub4(res, out, retire, front=front)
 
     pool4._publish_terminal = _paused_publish
     h4_acquired = threading.Event()
@@ -4768,10 +4768,10 @@ def test_mark_engine_dead_with_frontend_postproc_pool_does_not_deadlock_with_thi
     release_put = threading.Event()
     orig_put6 = pool6._put_output
 
-    def _slow_put(res: Any, out: Any) -> None:
+    def _slow_put(res: Any, out: Any, *, front: bool = False) -> None:
         put_entered.set()
         assert release_put.wait(timeout=2.0)
-        orig_put6(res, out)
+        orig_put6(res, out, front=front)
 
     pool6._put_output = _slow_put
 

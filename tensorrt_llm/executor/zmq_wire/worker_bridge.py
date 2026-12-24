@@ -46,6 +46,8 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+from tensorrt_llm.executor.whisper_suppress import attach_whisper_suppress_tokens
+from tensorrt_llm.executor.worker_capabilities import resolve_worker_vocab_size
 from tensorrt_llm.logger import logger
 
 from ..ipc import RawServeEngineFrame
@@ -808,28 +810,12 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     from tensorrt_llm.scheduling_params import SchedulingParams
 
     sp = _build_native_sampling_params(dreq)
-    suppress = dreq.stop.get("suppress_token_ids", ())
-    begin_suppress = sp._begin_suppress_token_ids
-    if suppress or begin_suppress:
-        from tensorrt_llm._whisper_logits import _WhisperSuppressTokensLogitsProcessor
-
-        vocab_size = _worker_vocab_size(worker)
-        for field, tokens in (
-            ("suppress_token_ids", suppress),
-            ("begin_suppress_token_ids", begin_suppress),
-        ):
-            for token in tokens:
-                if token < 0 or (vocab_size is not None and token >= vocab_size):
-                    raise ValueError(
-                        f"{field} contains invalid token ID {token} (vocab_size={vocab_size})"
-                    )
-        sp.logits_processor = [
-            _WhisperSuppressTokensLogitsProcessor(
-                suppress_token_ids=tuple(dict.fromkeys(suppress)),
-                begin_suppress_token_ids=tuple(dict.fromkeys(begin_suppress)),
-            )
-        ]
-        sp._begin_suppress_token_ids = ()
+    attach_whisper_suppress_tokens(
+        sp,
+        dreq.stop.get("suppress_token_ids", ()),
+        sp._begin_suppress_token_ids,
+        vocab_size=resolve_worker_vocab_size(worker),
+    )
 
     # Reconstruct sparse logit_bias as the native EmbeddingBias tuple of (token_id, bias) pairs.
     # base_worker passes sparse tuples straight to PyExecutor._validate_embedding_bias, which
@@ -1552,21 +1538,6 @@ def _cleanup_failed_request_resources(req_proto: pb.request_pb2.Request) -> None
                 continue
             released_exports.add(index)
         release_external_tensor_handle(tensor_handle)
-
-
-def _worker_vocab_size(worker: object) -> int | None:
-    engine = getattr(worker, "engine", None)
-    model = getattr(getattr(engine, "model_engine", None), "model", None)
-    for size in (
-        getattr(engine, "_num_embeddings", None),
-        getattr(model, "embedding_bias_vocab_size", None),
-        getattr(worker, "vocab_size", None),
-        getattr(engine, "vocab_size", None),
-        getattr(model, "vocab_size", None),
-    ):
-        if size is not None:
-            return size
-    return None
 
 
 def _decode_and_reconstruct_or_error(
