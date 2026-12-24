@@ -43,6 +43,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
 )
 from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
 from tensorrt_llm._torch.visual_gen.attention.backends.utils import create_attention
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig
 
 from ._worker_pool import run_distributed
@@ -1026,9 +1027,44 @@ def _logic_attn2d_deco_1x2(rank: int, world_size: int) -> None:
             k[:, rows].contiguous(),
             v[:, rows].contiguous(),
             batch_size=batch,
+            token_tags=Modality.VISUAL,
         )
         assert prep_calls >= 1, f"Rank {rank}: DeCo prepare did not run"
-        whole = inner.forward(q, k, v)[:, rows]
+        whole = inner.forward(q, k, v, token_tags=Modality.VISUAL)[:, rows]
+
+        # 1-D modality tags (per-shard or full mesh) follow row (Q) and col (K/V) gathers.
+        full_tags = (torch.arange(seq_full, device=device, dtype=torch.int32) < 64).int()
+        seen_tags: list[tuple[object, object]] = []
+        orig_lse = inner.forward_with_lse
+
+        def recording_lse(*args, **kwargs):
+            seen_tags.append((kwargs.get("token_tags"), kwargs.get("kv_token_tags")))
+            return orig_lse(*args, **kwargs)
+
+        inner.forward_with_lse = recording_lse
+        try:
+            tagged_out = attn(
+                q[:, rows].contiguous(),
+                k[:, rows].contiguous(),
+                v[:, rows].contiguous(),
+                batch_size=batch,
+                token_tags=full_tags[rows].contiguous(),
+            )
+            full_tag_out = attn(
+                q[:, rows].contiguous(),
+                k[:, rows].contiguous(),
+                v[:, rows].contiguous(),
+                batch_size=batch,
+                token_tags=full_tags,
+            )
+        finally:
+            inner.forward_with_lse = orig_lse
+
+        assert len(seen_tags) == 2
+        for q_t, kv_t in seen_tags:
+            assert torch.equal(q_t, full_tags)
+            assert torch.equal(kv_t, full_tags[rows])
+        assert torch.equal(tagged_out, full_tag_out)
     finally:
         deco.deco_attention.prepare = orig_prepare
         deco.MIN_SEQ_LEN, deco.MIN_CROSS_SEQ_LEN = saved
@@ -1039,6 +1075,10 @@ def _logic_attn2d_deco_1x2(rank: int, world_size: int) -> None:
     error = float((output.float() - ref).norm() / ref.norm())
     whole_error = float((whole.float() - ref).norm() / ref.norm())
     assert error < 1.5 * whole_error, f"Rank {rank}: error {error}, one call {whole_error}"
+    tagged_error = float((tagged_out.float() - ref).norm() / ref.norm())
+    assert tagged_error < 1.5 * whole_error, (
+        f"Rank {rank}: tagged error {tagged_error}, one call {whole_error}"
+    )
 
 
 class TestAttn2DAttentionDeCo:

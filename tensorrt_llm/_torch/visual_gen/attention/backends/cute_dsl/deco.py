@@ -15,7 +15,7 @@
 """DeCo-Attention for VisualGen diffusion attention.
 
 The CuTe DSL kernels take BF16 Q in [B, SQ, H, 128] layout and K/V in [B, SK, Hkv, 128]
-layout. Cross-attention can take token_tags [SQ] for Q and kv_token_tags [SK] for K.
+layout. Each call must pass ``token_tags``. Cross-attention must also pass ``kv_token_tags``.
 Explicit cross-attention layers send key padding masks to VANILLA to preserve holes.
 Other calls read the mask as one valid prefix per sample. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
@@ -29,9 +29,9 @@ Attention2D rejects key_padding_mask on all calls, so remote K/V blocks never re
 rank-local padding mask.
 
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
-and those of all valid text/audio rows by the remaining weight. A single valid group gets
-full weight. Untagged inputs use uniform sampling. Warm up each kernel configuration before
-CUDA graph capture.
+and those of all other valid rows pooled together by the remaining weight. A single valid
+group gets full weight. Scalar ``Modality`` tags represent one modality and sample uniformly.
+Warm up each kernel configuration before CUDA graph capture.
 """
 
 import math
@@ -40,6 +40,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import _deco_eligibility
+from tensorrt_llm._torch.visual_gen.utils import kernel_tags
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
@@ -187,6 +188,14 @@ class DeCoAttention(AttentionBackend):
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return the output and, with with_lse, the LSE of forward_with_lse."""
+        token_tags, kv_token_tags = kernel_tags(
+            kwargs.get("token_tags"),
+            kwargs.get("kv_token_tags"),
+            q.shape[1],
+            k.shape[1],
+            q.device,
+            cross_attention=self.is_cross_attention,
+        )
         key_padding_mask = kwargs.get("key_padding_mask")
         if key_padding_mask is not None and key_padding_mask.shape != k.shape[:2]:
             raise ValueError(
@@ -198,7 +207,6 @@ class DeCoAttention(AttentionBackend):
             attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
             reason = self._fallback_reason(q, k, v, attention_mask, key_padding_mask)
             if reason is None:
-                token_tags, kv_token_tags = kwargs.get("token_tags"), kwargs.get("kv_token_tags")
                 return self._launch(q, k, v, key_padding_mask, token_tags, kv_token_tags, with_lse)
             if not self._noted_unquantized:
                 self._note_unquantized(reason)
@@ -207,9 +215,7 @@ class DeCoAttention(AttentionBackend):
             deco_attention.capture_graph(q.device)
         return self._delegate(q, k, v, with_lse, **kwargs)
 
-    def _shares_qk_sequence(
-        self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: torch.Tensor | None
-    ) -> bool:
+    def _shares_qk_sequence(self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: object) -> bool:
         """Only rows of the same sequence share modality tags and padding."""
         return not self.is_cross_attention and q.shape[1] == k.shape[1] and kv_token_tags is None
 

@@ -144,6 +144,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager as KVCacheMa
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 from tensorrt_llm.sampling_params import SamplingParams
 
+from ...host_completion import host_completion_event, host_completion_policy, synchronize_stream
 from ..config_utils import (
     get_layer_attention_window,
     kv_cache_head_widths,
@@ -2866,6 +2867,14 @@ def resolve_fork_join_attn(
     )
 
 
+@dataclass(slots=True)
+class _BlockOffsetPatch:
+    staging: torch.Tensor
+    image: np.ndarray
+    event: torch.cuda.Event
+    pending: bool = False
+
+
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
@@ -3136,7 +3145,7 @@ class KVCacheManagerV2(BaseResourceManager):
     patch_unchanged_draft_block_offsets: bool = False
     BLOCK_OFFSET_PATCH_MAX = 64
     BLOCK_OFFSET_PATCH_SLOTS = 8
-    _block_offset_patch_ring: Optional[list] = None
+    _block_offset_patch_ring: Optional[list[_BlockOffsetPatch | None]] = None
     _block_offset_images: Optional[dict] = None
     block_offset_patches: int = 0
     # On the class for instances built without running __init__.
@@ -4189,10 +4198,11 @@ class KVCacheManagerV2(BaseResourceManager):
             )
 
         candidate: Optional[KVCacheManagerPy] = None
+        event_manager = self.event_manager
         event_sink = (
-            self.event_manager.event_sink
-            if isinstance(self.event_manager, StreamingKVCacheEventManager)
-            else self.event_manager
+            event_manager.event_sink
+            if isinstance(event_manager, StreamingKVCacheEventManager)
+            else event_manager
         )
         # All pipeline stages must enter the same collective. Only some stages
         # may have independent draft layers to validate.
@@ -4365,7 +4375,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # See `wait_allocation_fences`.
         self._allocation_stream: torch.cuda.Stream | None = None
         self._on_allocation_stream: set[int] = set()
-        self._allocation_ready: dict[int, torch.cuda.Event] = {}
+        # Each adopted request's ready events, by the kind of wait made on them.
+        self._allocation_ready: dict[int, dict[str, torch.cuda.Event]] = {}
         self._request_stats_enabled_ids: set[int] = set()
 
         # Lazily built map of layer-group id -> sliding window size, restricted
@@ -4575,8 +4586,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # above has passed. Constructing the manager is side-effect free, so a failure
         # anywhere earlier -- including the rank-coordinated aborts, where this rank
         # raises because a peer failed -- leaves nothing bound to clean up.
-        if isinstance(self.event_manager, StreamingKVCacheEventManager):
-            self.event_manager.start()
+        if isinstance(event_manager, StreamingKVCacheEventManager):
+            event_manager.start()
             logger.info("Streaming KV event fast path reuses V2 radix block hashes")
 
     def _measure_disagg_completion_capacity(self) -> None:
@@ -7776,7 +7787,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         return self.impl.get_page_index_upper_bound(0, Role.KEY)
 
-    def wait_allocation_fences(self, request_ids: Iterable[int]) -> None:
+    def wait_allocation_fences(
+        self, request_ids: Iterable[int], *, wait_kind: Literal["result", "background"] = "result"
+    ) -> None:
         """Block until the pages given to these requests are free of earlier GPU work.
 
         For writers no CUDA stream orders, such as the NIC. Caches the connector
@@ -7786,6 +7799,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Args:
             request_ids: Requests whose pages are about to be written.
+            wait_kind: The host-completion kind of the wait: "result" on the
+                executor's synchronous loads, "background" on a connector's
+                load thread.
         """
         if self._fresh_page_fill is not None:
             # The diagnostic fill writes fresh pages on the stream, after the
@@ -7796,9 +7812,9 @@ class KVCacheManagerV2(BaseResourceManager):
         for request_id in request_ids:
             ready = self._allocation_ready.get(request_id)
             if ready is not None:
-                events.append(ready)
+                events.append(ready[wait_kind])
             elif request_id in self.kv_cache_map:
-                self._stream.synchronize()
+                synchronize_stream(self._stream, wait_kind)
                 return
         for ready in events:
             ready.synchronize()
@@ -7836,8 +7852,19 @@ class KVCacheManagerV2(BaseResourceManager):
         ]
         if not adopted:
             return
-        ready = torch.cuda.Event()
-        ready.record(self._allocation_stream)
+        # Loads wait for this point (wait_allocation_fences) while the allocation stream may still
+        # wait on a forward in flight: the executor's own loads in a result wait, as the fallback's
+        # stream wait is, and a connector's load thread in a background wait. Each waiting thread
+        # sleeps or spins on the event as it decides, so one event serves both unless the mode
+        # blocks the two kinds differently; then the background waits get their own event, recorded
+        # at the same point.
+        result = host_completion_event("result")
+        result.record(self._allocation_stream)
+        background = result
+        if host_completion_policy()["background"] != host_completion_policy()["result"]:
+            background = host_completion_event("background")
+            background.record(self._allocation_stream)
+        ready = {"result": result, "background": background}
         for request_id in adopted:
             self._on_allocation_stream.discard(request_id)
             self._allocation_ready[request_id] = ready
@@ -10800,7 +10827,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # RDMA cannot observe cache-stream ordering. Capture readiness here so
         # receive publication waits for admission's copies and recycled-slot
         # dependencies without waiting for later execution-stream work.
-        ready = torch.cuda.Event()
+        ready = host_completion_event("result")
         ready.record(self._stream)
         self._disagg_receive_ready[req.py_request_id] = ready
         return True
@@ -13543,6 +13570,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
         kv_cache.discard_pending_stats()
+        if isinstance(self._deferred_closes, tuple):
+            self._deferred_closes = deque()
         self._deferred_closes.append((request_id, kv_cache))
         return True
 
@@ -15196,25 +15225,25 @@ class KVCacheManagerV2(BaseResourceManager):
         if ring is None:
             ring = self._block_offset_patch_ring = [None] * self.BLOCK_OFFSET_PATCH_SLOTS
         entry = ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS]
-        if entry is None or entry[0].shape != (pools, rows, 2, width):
+        if entry is None or entry.staging.shape != (pools, rows, 2, width):
             staging = torch.empty(
                 (pools, rows, 2, width), dtype=torch.int32, pin_memory=prefer_pinned()
             )
-            entry = [staging, staging.numpy(), torch.cuda.Event(), False]
+            entry = _BlockOffsetPatch(staging, staging.numpy(), host_completion_event("fence"))
             ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS] = entry
-        elif entry[3]:
-            entry[2].synchronize()
-        np.copyto(entry[1], image)
+        elif entry.pending:
+            entry.event.synchronize()
+        np.copyto(entry.image, image)
         stream = self._stream
         if stream == torch.cuda.current_stream():
             for p in range(pools):
-                dst_tensor[p, :rows].copy_(entry[0][p], non_blocking=True)
+                dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
         else:
             with torch.cuda.stream(stream):
                 for p in range(pools):
-                    dst_tensor[p, :rows].copy_(entry[0][p], non_blocking=True)
-        entry[2].record(stream)
-        entry[3] = True
+                    dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
+        entry.event.record(stream)
+        entry.pending = True
         return True
 
     # Trailing blocks of a request that a decode step can change at an unchanged block count: a step appends at

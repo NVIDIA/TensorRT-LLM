@@ -118,15 +118,16 @@ class AttentionBackend(ABC):
           Backends whose ``support_valid_seq_len()`` is true attend the keys of that prefix
           only and return zeros in the rows after it; TRTLLM does so on calls that also
           pass ``discard_padded_queries=True``.
-        * ``token_tags``: an integer tensor ``[S]``, one layout for the batch, with the
-          modality of every row of a packed multimodal sequence: 0 video or image,
-          positive text or audio, negative a row that holds a token in no sample. A row
-          that ``key_padding_mask`` or ``valid_seq_len`` excludes is padding whatever its
-          tag. Advisory: a backend that samples tokens by modality reads it.
-        * ``kv_token_tags``: an integer tensor ``[S_kv]`` for keys in the same format.
-          Packed self-attention shares ``token_tags`` and padding across Q and K.
-          In cross-attention or with ``kv_token_tags``, ``token_tags`` labels only Q
-          and ``key_padding_mask`` marks only keys. DeCo samples each untagged side uniformly.
+        * ``token_tags``: a ``Modality`` for a single-modality sequence (sampled uniformly,
+          whatever its value) or a 1-D integer tensor ``[S]`` (for example from
+          ``modality_tags``; 0 visual, positive non-visual rows pooled together, negative
+          padding). It tags the Q rows, and the K/V rows in self-attention. Under Ulysses,
+          the tags describe the rows after the all-to-all. Under Ring and Attention2D, 1-D
+          tensor tags describe the local shard or the full CP sequence. DeCo-Attention
+          requires it.
+        * ``kv_token_tags``: a ``Modality`` or 1-D integer tensor ``[S_kv]`` tagging the K/V
+          rows in cross-attention. With it, ``key_padding_mask`` marks only keys, even at
+          equal Q and K lengths. DeCo-Attention cross-attention requires it.
         * ``kv``: a ``ForwardPlan`` from a ``RolloutKVCacheInterface``; only backends
           whose ``support_kv_cache()`` is true accept it. ``k``/``v`` are then this
           call's new tokens, staged into the cache and attended together with what the

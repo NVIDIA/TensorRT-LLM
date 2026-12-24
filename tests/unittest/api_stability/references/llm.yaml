@@ -290,6 +290,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      engram_config:
+        annotation: Optional[tensorrt_llm.llmapi.llm_args.EngramRuntimeConfig]
+        default: null
+        status: prototype
       gen_prompt_tail_tokens:
         annotation: Optional[int]
         default: null

@@ -456,6 +456,10 @@ class AsyncQueue:
     def empty(self) -> bool:
         return not self._q
 
+    def qsize(self) -> int:
+        """Return the number of items available at this instant."""
+        return len(self._q)
+
     def put(self, item) -> None:
         self._q.append(item)
         self._event.set()
@@ -468,6 +472,9 @@ class AsyncQueue:
     # Avoid firing the event in this case.
     def put_nowait(self, item) -> None:
         self._q.append(item)
+
+    def put_front_nowait(self, item: object) -> None:
+        self._q.appendleft(item)
 
     def notify(self) -> None:
         if self._q:
@@ -526,9 +533,7 @@ class _SyncQueue:
         self._aq = queue
         self._loop = loop or asyncio.get_event_loop()
 
-    def put(self, item) -> None:
-        self._aq.put_nowait(item)
-
+    def _notify(self) -> None:
         if not self._loop.is_running():
             raise AsyncQueue.EventLoopShutdownError()
         try:
@@ -538,9 +543,22 @@ class _SyncQueue:
                 raise AsyncQueue.EventLoopShutdownError() from error
             raise
 
+    def put(self, item) -> None:
+        self._aq.put_nowait(item)
+        self._notify()
+
     def put_nowait(self, item) -> None:
         """ Put item without notify the event. """
         self._aq.put_nowait(item)
+
+    def put_front(self, item: object) -> None:
+        """Enqueue ``item`` at the head of the queue and notify the loop."""
+        self._aq.put_front_nowait(item)
+        self._notify()
+
+    def put_front_nowait(self, item: object) -> None:
+        """Enqueue ``item`` at the head of the queue without notifying the loop."""
+        self._aq.put_front_nowait(item)
 
     # Notify many queues in one callback, to cut down context switch overhead.
     @staticmethod
@@ -596,6 +614,34 @@ class _SyncQueue:
                     time.sleep(min(0.01, remaining))
                 else:
                     time.sleep(0.01)
+
+
+def put_queue_front(queue: object,
+                    item: object,
+                    *,
+                    notify: bool = True) -> None:
+    """Enqueue ``item`` ahead of unread entries in a ``_SyncQueue`` or ``queue.Queue``.
+
+    The consumer pops from the left without a lock, so the backlog is never cleared:
+    ``appendleft`` keeps the deque non-empty for a consumer that already saw it non-empty.
+    When ``notify`` is False on a ``_SyncQueue``, the caller is responsible for batch-notifying
+    its event loop via :meth:`_SyncQueue.notify_many`.
+    """
+    if isinstance(queue, _SyncQueue):
+        if notify:
+            queue.put_front(item)
+        else:
+            queue.put_front_nowait(item)
+        return
+    if isinstance(queue, Queue):
+        with queue.not_empty:
+            queue.queue.appendleft(item)
+            queue.unfinished_tasks += 1
+            queue.not_empty.notify()
+        return
+    put = getattr(queue, "put", None)
+    if callable(put):
+        put(item)
 
 
 def get_numa_aware_cpu_affinity(device_id):

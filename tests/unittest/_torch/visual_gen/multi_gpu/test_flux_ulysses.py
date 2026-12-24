@@ -20,6 +20,7 @@ from typing import Callable
 import pytest
 import torch
 import torch.distributed as dist
+from test_common.visual_gen import record_token_tags
 
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
@@ -138,6 +139,11 @@ def _stabilize_model_weights(model):
                 p.data.uniform_(-0.01, 0.01)
 
 
+def _rank_major_tags(txt_seq: int, img_seq: int, world_size: int) -> list:
+    """Tags after the all-to-all: the [text | image] shards of each rank in rank order."""
+    return ([1] * (txt_seq // world_size) + [0] * (img_seq // world_size)) * world_size
+
+
 # =============================================================================
 # FLUX.1 test logic functions (module-level for pickling)
 # =============================================================================
@@ -174,7 +180,8 @@ def _logic_flux1_ulysses_forward(rank, world_size):
     img_ids = torch.randn(img_seq, 3, device=device)
     txt_ids = torch.randn(txt_seq, 3, device=device)
 
-    with torch.no_grad():
+    tags = []
+    with torch.no_grad(), record_token_tags(tags):
         output = model(
             hidden_states=hidden_states,
             encoder_hidden_states=encoder_hidden_states,
@@ -183,6 +190,8 @@ def _logic_flux1_ulysses_forward(rank, world_size):
             img_ids=img_ids,
             txt_ids=txt_ids,
         )
+    expected = _rank_major_tags(txt_seq, img_seq, world_size)
+    assert tags and all(t == expected for t in tags)
 
     sample = output["sample"]
     # Output should have full image sequence (gathered)
@@ -294,7 +303,8 @@ def _logic_flux2_ulysses_forward(rank, world_size):
     img_ids = torch.randn(img_seq, 4, device=device)
     txt_ids = torch.randn(txt_seq, 4, device=device)
 
-    with torch.no_grad():
+    tags = []
+    with torch.no_grad(), record_token_tags(tags):
         output = model(
             hidden_states=hidden_states,
             encoder_hidden_states=encoder_hidden_states,
@@ -302,6 +312,8 @@ def _logic_flux2_ulysses_forward(rank, world_size):
             img_ids=img_ids,
             txt_ids=txt_ids,
         )
+    expected = _rank_major_tags(txt_seq, img_seq, world_size)
+    assert tags and all(t == expected for t in tags)
 
     sample = output["sample"]
     # Output should have full image sequence (gathered), out_channels=128

@@ -299,8 +299,8 @@ step does not affect another.
 
 ## Op
 
-**Code.** Subclasses of `OpWrapper`. They usually live in `ops/` of a family or
-a ModelCore, and in `catalog/`.
+**Code.** Subclasses of `OpWrapper` in a family's or ModelCore's `ops/`,
+in `catalog/`, or in `eplb/`.
 
 **Purpose.** Ops and kernels serve performance: they are the code that `forward`
 runs, and the code that gets replaced, fused and tuned. An op states the
@@ -388,9 +388,11 @@ that uses the code and the test need only be written once.
   ModelCores use it. Code used by one ModelCore goes in its directory. Code
   used by several ModelCores in a family goes in the family directory, where
   those ModelCores import it.
-- Put an op in `catalog/` if several families use the op and it calls a shared
+- Put an op in `catalog/` if several families call it directly and it calls a shared
   TensorRT-LLM kernel. Take care with additions: every family shares
   `catalog/`, so a change there affects every model.
+- Keep ops used only by EPLB in `eplb/`. For example, `EplbLayer.call`
+  interacts with the balancer and passes its handle to the stateless `EplbRoute` op.
 - The author or the agent decides whether to change an existing kernel or op in
   place or make a dedicated copy. If several families need the same
   model-specific kernel, each keeps its own copy because families cannot import

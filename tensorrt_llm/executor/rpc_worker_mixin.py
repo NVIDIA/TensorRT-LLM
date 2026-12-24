@@ -18,7 +18,7 @@ import os
 import time
 from queue import Empty, Queue
 from threading import Event
-from typing import AsyncGenerator, Optional
+from typing import TYPE_CHECKING, AsyncGenerator, Optional
 
 from .._utils import nvtx_range_debug
 from ..llmapi.utils import logger_debug
@@ -27,8 +27,13 @@ from .request import GenerationRequest
 from .rpc import RPCServer
 from .utils import ErrorResponse, RequestError, RequestRejectedError
 
+if TYPE_CHECKING:
+    from .base_worker import BaseWorker as _WorkerBase
+else:
+    _WorkerBase = object
 
-class RpcWorkerMixin:
+
+class RpcWorkerMixin(_WorkerBase):
     """Mixin for workers that serve RPC requests.
 
     Provides:

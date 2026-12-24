@@ -151,16 +151,17 @@ struct RowInput
 //! Owned egress row popped from SessionOutbox; pass accountedBytes to ackBytes() once acknowledged.
 struct EgressRow
 {
-    FrameRow frame{};                      //!< 64B header (and inline tokens when numTokens <= 8).
-    std::vector<int32_t> overflowTokens{}; //!< All tokens when frame.numTokens > 8; empty otherwise.
-    std::vector<uint8_t> rowExtra{};       //!< Optional serialized trtllm.engine.v1.RowExtra bytes.
-    uint64_t accountedBytes = 0U;          //!< Byte charge held in pendingBytes until ackBytes().
-    uint32_t decodingIter = 0U;            //!< Request decoding iteration count.
-    uint32_t cachedTokens = 0U;            //!< Prompt tokens served from prefix cache.
-    std::unique_ptr<RowSidecar> sidecar{}; //!< Optional out-of-line logprobs/metrics sidecar (null when absent).
+    FrameRow frame{};                            //!< 64B header (and inline tokens when numTokens <= 8).
+    std::vector<uint8_t> rowExtra{};             //!< Optional serialized trtllm.engine.v1.RowExtra bytes.
+    uint64_t accountedBytes = 0U;                //!< Byte charge held in pendingBytes until ackBytes().
+    std::unique_ptr<int32_t[]> overflowTokens{}; //!< Heap token array of length frame.numTokens when > 8.
+    std::unique_ptr<RowSidecar> sidecar{};       //!< Optional out-of-line logprobs/metrics sidecar (null when absent).
+    uint32_t decodingIter = 0U;                  //!< Request decoding iteration count.
+    uint32_t cachedTokens = 0U;                  //!< Prompt tokens served from prefix cache.
 };
 
-static_assert(std::is_nothrow_default_constructible_v<EgressRow> && std::is_nothrow_move_constructible_v<EgressRow>
+static_assert(sizeof(EgressRow) == 2U * kCacheLineBytes && alignof(EgressRow) == kCacheLineBytes
+    && std::is_nothrow_default_constructible_v<EgressRow> && std::is_nothrow_move_constructible_v<EgressRow>
     && std::is_nothrow_move_assignable_v<EgressRow>);
 
 //! Point-in-time snapshot of SessionOutbox byte accounting, queue depth, and close state.

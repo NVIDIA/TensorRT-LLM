@@ -21,9 +21,9 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import fields, is_dataclass
+from typing import cast
 
 from google.protobuf.message import DecodeError
-from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
@@ -111,7 +111,7 @@ _PROXY_CONSUMED_SEQ: dict[int | tuple[object, int], int] = {}
 # Outstanding request-side SHM locations keyed by (state_key, handle). Entries are added once a
 # request carrying SHM tensors is sent and removed when any response for that handle arrives
 # (proving the worker read the frame and unlinked its SHM), or unlinked on engine death / reset.
-_PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[ProtoMessage]]] = {}
+_PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[pb.common_pb2.ShmLocation]]] = {}
 # Deduplication keys (exc_type_name, code_field) for auto-mode pickle fallback warnings.
 _AUTO_FALLBACK_LOGGED: set[tuple[str, str]] = set()
 
@@ -398,9 +398,9 @@ def _pop_pending_shm_locked(
     frontend_id: int | None = None,
     *,
     session_key: object = None,
-) -> list[ProtoMessage]:
+) -> list[pb.common_pb2.ShmLocation]:
     """Remove and return tracked request SHM locations matching the given scope."""
-    stale_locs: list[ProtoMessage] = []
+    stale_locs: list[pb.common_pb2.ShmLocation] = []
     if session_key is not None:
         if frontend_id is None:
             stale_keys = [
@@ -434,7 +434,7 @@ def _pop_pending_shm_locked(
 def _track_pending_shm(
     state_key: int | tuple[object, int],
     handle: int,
-    shm_locs: Sequence[ProtoMessage],
+    shm_locs: Sequence[pb.common_pb2.ShmLocation],
 ) -> None:
     if not shm_locs:
         return
@@ -1566,6 +1566,8 @@ def finalize_step_responses(
                     lp_res = LogProbsResult(prompt=prompt_entries)
                 base_s = 0.0
                 if isinstance(res.request_perf_metrics, dict):
+                    # Only the full result carries mutable timing data.
+                    res = cast(ZmqStepResult, res)
                     timing_dict = res.request_perf_metrics
                     base_s = float(timing_dict.get("host_accept_ns", 0)) * 1e-9
                     want_perf = return_perf_metrics_default or (
@@ -1613,6 +1615,7 @@ def finalize_step_responses(
                         else:
                             res.request_perf_metrics = None
                 if isinstance(res.time_breakdown_metrics, dict):
+                    res = cast(ZmqStepResult, res)
                     res.time_breakdown_metrics = _build_native_time_breakdown(
                         res.time_breakdown_metrics, base_s=base_s
                     )
