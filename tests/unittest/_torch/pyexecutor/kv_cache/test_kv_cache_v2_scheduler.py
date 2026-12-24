@@ -1339,6 +1339,25 @@ class TestInflightPrefixWait:
         assert ids(out.context_requests) == [0, 2]
         assert mgr.request_prefix_snapshot.call_args.args[0] is owner
 
+    def test_wait_for_active_prefix_does_not_reserve_a_slot_or_tokens(self):
+        sched = _make_srpt_scheduler(
+            budget=1024, mgr=self.make_manager(), max_batch_size=2, starvation_iterations=1
+        )
+        owner = self.make_request(0)
+        waiter = self.make_request(1)
+        for _ in range(2):
+            out = sched.schedule_request([owner, waiter], set())
+            assert ids(out.context_requests) == [0]
+            self.run_chunk(owner, owner.context_chunk_size)
+
+        # Both requests now exceed the wait limit. Only the owner needs a share.
+        other = self.make_request(2, shared=False)
+        out = sched.schedule_request([owner, waiter, other], set())
+        assert {r.py_request_id: r.context_chunk_size for r in out.context_requests} == {
+            0: 256,
+            2: 768,
+        }
+
     def test_request_waits_for_a_new_request_admitted_ahead_of_it(self):
         mgr = self.make_manager()
         sched = make_scheduler(mgr, max_num_tokens=100000)

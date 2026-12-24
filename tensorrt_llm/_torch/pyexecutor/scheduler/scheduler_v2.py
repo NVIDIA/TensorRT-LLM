@@ -1860,20 +1860,29 @@ class KVCacheV2Scheduler(RequestScheduler):
                 held_cap = budget.remaining_tokens - effective_cap
                 budget.hold(held_cap, 0)
                 self._adp_cap_held_tokens = held_cap
-        # Starved requests are scheduled after the others, but their first shares
-        # and request slots are held back while the others fill the budget.
-        starved_shares = self._starved_ctx_shares(starved_ctx, budget)
-        budget.hold(sum(starved_shares), len(starved_ctx))
+        # A request that waits for a prefix from an earlier pass cannot run in this pass.
+        # Keep the reservation if the owner is new. Admission can still fail for that owner.
+        uncounted_ids: set[int] = {
+            req_id for req_id, owner_id in prefix_waits.items() if owner_id is None
+        }
+        starved_candidates = starved_ctx
+        # Only lend the budget where an allocation failure cannot preempt the prefix owner.
+        if (
+            starved_ctx
+            and uncounted_ids
+            and self.kv_cache_manager.has_cache_tier_below_gpu
+            and not self.has_cp_helix
+        ):
+            starved_candidates = [
+                req for req in starved_ctx if req.py_request_id not in uncounted_ids
+            ]
+        # Reserve tokens and slots for the starved requests that can still run.
+        starved_shares = self._starved_ctx_shares(starved_candidates, budget)
+        budget.hold(sum(starved_shares), len(starved_candidates))
         held = 0
         ctx_stopped = False
         num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
         self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_pass(num_ctx_candidates)
-        # Requests already taken off eligible_left (a DEFER may visit one again). A prefix wait
-        # with no owner in this pass waits the whole pass, so it is never counted: an earlier
-        # request then sizes its share without it, whatever the order.
-        uncounted_ids: set[int] = {
-            req_id for req_id, owner_id in prefix_waits.items() if owner_id is None
-        }
         eligible_left = (
             sum(
                 self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
@@ -1896,12 +1905,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 uncounted_ids.add(req.py_request_id)
                 eligible_left -= 1
 
-        for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_ctx)):
+        for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_candidates)):
             if starved_pass:
-                if not starved_ctx:
+                if not ctx_requests:
                     break
                 held = sum(starved_shares)
-                budget.release(held, len(starved_ctx))
+                budget.release(held, len(ctx_requests))
                 if ctx_stopped:
                     break
             # A DEFER re-appends its request to the tail of this pass, so the
