@@ -72,9 +72,8 @@ from tensorrt_llm.serve.perf_metrics import (
     START_END_TIME_HEADER,
     STEP_METRICS_HEADER,
     ClientMetricsCollector,
-    adjusted_clock_from_headers,
     build_metrics_record_from_headers,
-    clock_sync_error_bound_from_headers,
+    clock_sync_from_headers,
 )
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
@@ -915,10 +914,7 @@ class OpenAIHttpClient(OpenAIClient):
                     http_clock_error_bound_s: Optional[float] = None
                     if self._request_perf_metrics:
                         destination_time = get_steady_clock_now_in_seconds()
-                        response_clock = adjusted_clock_from_headers(
-                            http_response.headers, start_time, destination_time
-                        )
-                        http_clock_error_bound_s = clock_sync_error_bound_from_headers(
+                        response_clock, http_clock_error_bound_s = clock_sync_from_headers(
                             http_response.headers, start_time, destination_time
                         )
                     content_type = http_response.headers.get("Content-Type", "")

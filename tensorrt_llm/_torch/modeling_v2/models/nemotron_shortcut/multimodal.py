@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     ShortcutInputProcessor, NemotronShortcutConfig.model_type, PLACEHOLDER_METADATA
 )
 class ShortcutMultimodalModel(MultimodalModelForCausalLM):
+    supports_multimodal_breakable_cuda_graph = True
     mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(
             ShortcutVisionFrontend, (_VISION_PREFIX, _PROJECTOR_PREFIX), ("image", "video")

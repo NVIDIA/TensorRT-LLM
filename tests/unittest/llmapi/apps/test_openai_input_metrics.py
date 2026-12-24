@@ -8,16 +8,20 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from fastapi.responses import JSONResponse
+from fastapi import Request
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
 from tensorrt_llm.bindings.executor import RequestPerfMetrics
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.metrics.perf_utils import _input_processing_observer, _time_input_processing
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve.anthropic_protocol import AnthropicCreateBatchRequest
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicCreateBatchRequest
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
-from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, ResponsesRequest
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ResponsesRequest,
+)
 from tensorrt_llm.serve.perf_metrics import RETURN_METRICS_HEADER, SERVER_TIMING_HEADER
 
 pytestmark = pytest.mark.cpu_only
@@ -170,7 +174,15 @@ async def test_total_includes_inline_preprocessing_but_not_generation(
         )
     else:
         request = ResponsesRequest(model=server.model, input="hi")
-    raw_request = server._synthetic_request(request.model_dump(exclude_none=True))
+    raw_request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/messages",
+            "headers": [],
+            "state": {"no_client_connection": True},
+        }
+    )
     raw_request.scope["headers"].append((RETURN_METRICS_HEADER.encode(), b"1"))
     writer = MagicMock()
     messages = []
@@ -237,7 +249,7 @@ async def test_background_batch_items_have_separate_input_metrics_and_jsonl(
     async def chat(request, raw_request):
         await gate.wait()
         key = str(request.max_completion_tokens)
-        item_states[key] = raw_request.scope["state"]
+        item_states[key] = raw_request.internal_state
         observer = _input_processing_observer.get()
         if collect_metrics:
             await asyncio.to_thread(observer, "processor", request.max_completion_tokens / 10, None)
@@ -246,7 +258,7 @@ async def test_background_batch_items_have_separate_input_metrics_and_jsonl(
             )
         else:
             assert observer is None
-        return JSONResponse(
+        return ChatCompletionResponse.model_validate(
             {
                 "id": key,
                 "object": "chat.completion",
@@ -263,7 +275,8 @@ async def test_background_batch_items_have_separate_input_metrics_and_jsonl(
             }
         )
 
-    server.openai_chat = chat
+    server.create_chat_completion = chat
+    batches = server.app.state.anthropic_serving_batches
     request = AnthropicCreateBatchRequest(
         requests=[
             {
@@ -280,7 +293,7 @@ async def test_background_batch_items_have_separate_input_metrics_and_jsonl(
     batch_ids = []
 
     async def app(scope, receive, send):
-        response = await server.anthropic_create_batch(request)
+        response = await batches.anthropic_create_batch(request)
         batch_ids.append(json.loads(response.body)["id"])
         await response(scope, receive, send)
 
@@ -293,7 +306,7 @@ async def test_background_batch_items_have_separate_input_metrics_and_jsonl(
     else:
         await app(scope, None, send)
     gate.set()
-    store = server._batch_store()
+    store = batches._batch_store()
     await asyncio.wait_for(store._batches[batch_ids[0]].task, timeout=5)
 
     assert store.get(batch_ids[0]).request_counts.succeeded == 2

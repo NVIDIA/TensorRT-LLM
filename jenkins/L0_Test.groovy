@@ -211,15 +211,17 @@ def BUILD_CONFIGS = [
 ]
 
 // TODO: Move common variables to an unified location
-BUILD_CORES_REQUEST = "8"
-BUILD_CORES_LIMIT = "8"
-BUILD_MEMORY_REQUEST = "48Gi"
-BUILD_MEMORY_LIMIT = "96Gi"
+// Only the NGC devel image check compiles a wheel in L0_Test.
+BUILD_POD_RESOURCES = [
+    "build":      [cpuRequest: 8, cpuLimit: 8, memoryRequest: "48Gi", memoryLimit: "96Gi"],
+    "docs":       [cpuRequest: 6, cpuLimit: 8, memoryRequest: "16Gi", memoryLimit: "32Gi"],
+    "agent-flow": [cpuRequest: 2, cpuLimit: 2, memoryRequest: "4Gi",  memoryLimit: "4Gi"],
+]
 BUILD_JOBS = "4"
 
-SLURM_CORES_REQUEST = "1"
+SLURM_CORES_REQUEST = "500m"
 SLURM_CORES_LIMIT = "1"
-SLURM_MEMORY_REQUEST = "8Gi"
+SLURM_MEMORY_REQUEST = "4Gi"
 SLURM_MEMORY_LIMIT = "12Gi"
 
 TESTER_CORES = "12"
@@ -230,7 +232,8 @@ FLASHINFER_CCACHE_DEFAULT = '${TRTLLM_FLASHINFER_CCACHE:-1}'
 TESTER_CPU_ONLY_CORES = "8"
 // CPU the scheduler reserves for a CPU-only pod; the pod uses idle node CPU up to its limit.
 TESTER_CPU_ONLY_CORES_REQUEST = "4"
-TESTER_CPU_ONLY_MEMORY = "64Gi"
+TESTER_CPU_ONLY_MEMORY_REQUEST = "32Gi"
+TESTER_CPU_ONLY_MEMORY_LIMIT = "64Gi"
 
 CCACHE_DIR = env.targetArch == AARCH64_TRIPLE ?
     "/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache_aarch64" :
@@ -4807,6 +4810,8 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
     def extraDeviceEnv = ""
     def serviceContainerConfig = ""
 
+    def jnlpCpuRequest = type == "slurm" ? "500m" : "1"
+    def jnlpMemory = type == "slurm" ? "2Gi" : "4Gi"
     def jnlpImageName = arch == "arm64" ?
         "custom_jnlp_images_arm_linux:jdk17" :
         "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
@@ -4822,12 +4827,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -4851,6 +4856,9 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
         nodeLabelPrefix = "cpu"
         break
     case "build":
+    case "docs":
+    case "agent-flow":
+        def buildResources = BUILD_POD_RESOURCES[type]
         containerConfig = """
                   - name: trt-llm
                     image: ${image}
@@ -4862,12 +4870,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: ${BUILD_CORES_REQUEST}
-                        memory: ${BUILD_MEMORY_REQUEST}
+                        cpu: ${buildResources.cpuRequest}
+                        memory: ${buildResources.memoryRequest}
                         ephemeral-storage: 200Gi
                       limits:
-                        cpu: ${BUILD_CORES_LIMIT}
-                        memory: ${BUILD_MEMORY_LIMIT}
+                        cpu: ${buildResources.cpuLimit}
+                        memory: ${buildResources.memoryLimit}
                         ephemeral-storage: 200Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -4880,12 +4888,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '2'
-                        memory: 10Gi
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -4899,12 +4907,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     resources:
                       requests:
                         cpu: ${TESTER_CPU_ONLY_CORES_REQUEST}
-                        memory: ${TESTER_CPU_ONLY_MEMORY}
-                        ephemeral-storage: 300Gi
+                        memory: ${TESTER_CPU_ONLY_MEMORY_REQUEST}
+                        ephemeral-storage: 150Gi
                       limits:
                         cpu: ${TESTER_CPU_ONLY_CORES}
-                        memory: ${TESTER_CPU_ONLY_MEMORY}
-                        ephemeral-storage: 300Gi
+                        memory: ${TESTER_CPU_ONLY_MEMORY_LIMIT}
+                        ephemeral-storage: 150Gi
                     imagePullPolicy: Always
                     volumeMounts:
                     - name: dshm
@@ -4939,6 +4947,9 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
             memorySize = "${gpuCount * 150 - serviceMemoryReserveGi}" + "Gi"
             storageSize = "${gpuCount * 150 - serviceStorageReserveGi}" + "Gi"
             cpuCount = "${gpuCount * 12 - serviceCpuReserve}"
+        } else if (type == "b100-ts2") {
+            // Four B200 PCIe pods share a node. Each pod also needs one CPU for jnlp.
+            cpuCount = "6"
         }
 
         def gpuType = KubernetesManager.selectGPU(type)
@@ -5143,12 +5154,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '${jnlpCpuRequest}'
+                        memory: ${jnlpMemory}
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: ${jnlpMemory}
                         ephemeral-storage: 25Gi
                 qosClass: Guaranteed
                 volumes:
@@ -8163,10 +8174,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         parallelJobs += parallelMultiNodesSBSAJobs
     }
 
-    // Doc build is pure CPU work (checkout + wheel install + doxygen/sphinx
-    // `make html` + upload); it never touches a GPU, so run it on the CPU
-    // "build" pod. Mirrors the CPU-only agent-flow job below.
-    docBuildSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build")
+    docBuildSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "docs")
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
             LocalTimeout.run(pipeline, 30, "CPU-Build_Docs") {
@@ -8192,12 +8200,11 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }]]}
 
     // agent-flow: pure-CPU pytest suite for the imported agent-flow sub-project.
-    // Runs on a CPU node ("build" pod type, kubernetes-cpu cloud) — it needs no
-    // GPU and no TRT-LLM wheel, only its own `pip install -e agent-flow[test]`.
+    // It needs no GPU or TRT-LLM wheel, only its own `pip install -e agent-flow[test]`.
     // CBTS narrows this to agent-flow-only changes via
     // jenkins/scripts/cbts/cbts/rules/agent_flow.py; AGENT_FLOW_STAGE in that
     // rule MUST equal the stage name below or CBTS Layer 2 will drop it.
-    agentFlowTestSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build")
+    agentFlowTestSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "agent-flow")
     // Single source of truth for the stage name: it is both the map key (which
     // cacheErrorAndUploadResult uses for the results dir it tars and feeds to
     // junit) and the name passed to runLLMAgentFlowTest (which writes

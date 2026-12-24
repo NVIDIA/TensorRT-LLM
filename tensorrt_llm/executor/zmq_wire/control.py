@@ -20,7 +20,6 @@ from enum import Enum, IntEnum
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread, current_thread
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import zmq
@@ -32,12 +31,17 @@ from ...contracts.engine.v1.bindings import (
     capabilities_pb2,
     common_pb2,
     control_pb2,
-    request_pb2,
     stats_pb2,
 )
 from ...logger import logger
 from ...version import __version__
 from ..utils import RequestError
+from ..worker_capabilities import (
+    populate_generation_capabilities,
+    populate_worker_model_metadata,
+    populate_worker_parallel_and_kv,
+    resolve_worker_vocab_size,
+)
 from ..worker_metrics import read_kv_capacity_proto, read_load_info_proto
 from .control_stats import iteration_stats_from_native, kv_event_from_native
 from .transport import (
@@ -611,214 +615,6 @@ def _read_native_kv_dropped_count(worker: object) -> int | None:
     return None
 
 
-def _local_config(directory: Path | None, name: str) -> dict:
-    if directory is None:
-        return {}
-    try:
-        data = json.loads((directory / name).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        logger.warning(f"Cannot read {name} for GetInfo: {exc}")
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _tokenizer_metadata(root: Path | None) -> dict:
-    """Resolve special tokens and count added tokens without loading remote code."""
-    metadata = _local_config(root, "tokenizer_config.json")
-    metadata.pop("vocab_size", None)
-    serialized = _local_config(root, "tokenizer.json")
-    model = serialized.get("model") or {}
-    vocab = model.get("vocab") if isinstance(model, dict) else None
-    if isinstance(vocab, list):
-        # Unigram vocabularies store token and score pairs in token ID order.
-        vocab = {row[0]: i for i, row in enumerate(vocab) if isinstance(row, list) and row}
-    if not isinstance(vocab, dict):
-        return metadata
-    for token in serialized.get("added_tokens") or ():
-        if isinstance(token, dict) and "content" in token and "id" in token:
-            vocab[token["content"]] = token["id"]
-    if vocab:
-        metadata["vocab_size"] = len(vocab)
-    for name in ("bos_token", "eos_token", "pad_token"):
-        text = metadata.get(name)
-        if isinstance(text, dict):
-            text = text.get("content")
-        if isinstance(text, str) and text in vocab:
-            metadata[f"{name}_id"] = vocab[text]
-    return metadata
-
-
-def _model_metadata(worker: BaseWorker, model: object, caps: capabilities_pb2.Capabilities) -> None:
-    """Read local token metadata even when MPI omits the tokenizer."""
-    from .tokenizer_fingerprint import compute_local_tokenizer_fingerprint
-
-    args = worker.llm_args
-    model_dir = getattr(worker, "_hf_model_dir", None) or getattr(worker, "hf_model_dir", None)
-    model_dir = model_dir or getattr(args, "model", None)
-    root = Path(model_dir) if isinstance(model_dir, (str, Path)) else None
-    source = getattr(args, "tokenizer", None)
-    tok_dir = (
-        getattr(worker, "_tokenizer_dir", None)
-        or getattr(worker, "tokenizer_dir", None)
-        or getattr(args, "tokenizer_dir", None)
-    )
-    if not tok_dir and isinstance(source, (str, Path)) and Path(source).is_dir():
-        tok_dir = source
-    tok_root = Path(tok_dir) if tok_dir else root
-    config = _local_config(root, "config.json")
-    generation = _local_config(root, "generation_config.json")
-    pretrained = getattr(getattr(model, "model_config", None), "pretrained_config", None)
-    if pretrained is None:
-        pretrained = getattr(model, "config", None)
-    if not caps.model.vocab_size:
-        caps.model.vocab_size = (
-            getattr(pretrained, "vocab_size", None) or config.get("vocab_size") or 0
-        )
-    tokenizer = getattr(worker, "_tokenizer", None) or getattr(worker, "tokenizer", None)
-    if tokenizer is None:
-        metadata = _tokenizer_metadata(tok_root)
-        tokenizer = SimpleNamespace(
-            vocab_size=metadata.get("vocab_size", 0),
-            bos_token_id=metadata.get(
-                "bos_token_id",
-                config.get("bos_token_id", getattr(pretrained, "bos_token_id", None)),
-            ),
-            eos_token_id=metadata.get(
-                "eos_token_id",
-                config.get("eos_token_id", getattr(pretrained, "eos_token_id", None)),
-            ),
-            pad_token_id=metadata.get("pad_token_id"),
-        )
-    hf = getattr(tokenizer, "tokenizer", None) or tokenizer
-    for name in ("bos_token_id", "pad_token_id"):
-        for value in (
-            generation.get(name),
-            config.get(name),
-            getattr(pretrained, name, None),
-            getattr(hf, name, None),
-        ):
-            if type(value) is int and 0 <= value < (1 << 31):
-                setattr(caps.model, name, value)
-                break
-    eos_ids = []
-    for source in (
-        config.get("eos_token_id"),
-        getattr(pretrained, "eos_token_id", None),
-        generation.get("eos_token_id"),
-        getattr(hf, "eos_token_id", None),
-    ):
-        values = source if isinstance(source, (list, tuple)) else [source]
-        eos_ids.extend(value for value in values if type(value) is int)
-    caps.model.eos_token_ids.extend(dict.fromkeys(eos_ids))
-    try:
-        fingerprint = compute_local_tokenizer_fingerprint(tokenizer, root, tokenizer_dir=tok_root)
-    except (OSError, ValueError) as exc:
-        logger.warning(f"Cannot read tokenizer fingerprint: {exc}")
-        fingerprint = compute_local_tokenizer_fingerprint(tokenizer)
-    caps.tokenizer.CopyFrom(fingerprint.to_proto())
-    engine = worker.engine
-    features = getattr(getattr(engine, "model_engine", None), "attn_runtime_features", None)
-    caps.model.chunked_prefill = bool(
-        getattr(features, "chunked_prefill", getattr(args, "enable_chunked_prefill", False))
-    )
-    caps.model.is_encoder_decoder = bool(
-        getattr(
-            engine,
-            "is_encoder_decoder",
-            getattr(pretrained, "is_encoder_decoder", config.get("is_encoder_decoder", False)),
-        )
-    )
-    caps.model.stream_interval = (
-        getattr(engine, "stream_interval", None) or getattr(args, "stream_interval", None) or 1
-    )
-
-
-def _generation_capabilities(worker: BaseWorker, caps: capabilities_pb2.Capabilities) -> None:
-    """Declare the parameter domains for the active sampler."""
-    from ...sampling_params import MAX_TOP_LOGPROBS
-
-    spec = getattr(worker.llm_args, "speculative_config", None)
-    mode = getattr(spec, "spec_dec_mode", None)
-    one_model = mode is not None and mode.use_one_engine()
-    sampling = caps.sampling
-    # PyExecutor admits a parent and all its children together in get_from_waiting_queue.
-    sampling.max_num_sequences = getattr(worker.engine, "max_num_active_requests", None) or 1
-    any_value = capabilities_pb2.PARAM_DOMAIN_KIND_ANY
-    for field in (
-        sampling.temperature,
-        sampling.top_k,
-        sampling.top_p,
-        sampling.min_p,
-        sampling.seed,
-        sampling.repetition_penalty,
-        sampling.presence_penalty,
-        sampling.frequency_penalty,
-        sampling.prompt_ignore_length,
-    ):
-        field.kind = any_value
-    sampling.seed_scope = capabilities_pb2.SEED_SCOPE_BATCH_DEPENDENT
-    sampling.logit_bias.supported = True
-    stop = caps.stop
-    # No sampler count limit applies. A protobuf message must fit in a signed 32-bit size.
-    # Each nonempty TokenSeq needs two envelope bytes, a field tag and at least one sfixed32.
-    stop.max_sequences = (2**31 - 1) // 7
-    stop.max_sequence_len = caps.model.max_seq_len
-    stop.bad_sequences = True
-    lp = caps.logprobs
-    lp.prompt.supported = not one_model
-    if lp.prompt.supported:
-        lp.prompt.max_top_k = MAX_TOP_LOGPROBS
-        lp.prompt.cached_prefix = capabilities_pb2.PROMPT_LOGPROBS_CACHED_PREFIX_BYPASS_REUSE
-    if one_model:
-        sampler = getattr(worker.engine, "sampler", None)
-        get_caps = getattr(sampler, "sampling_capabilities", None)
-        features = get_caps() if callable(get_caps) else None
-
-        sampling.max_num_sequences = 1
-        for field in (stop.min_tokens, sampling.no_repeat_ngram_size):
-            field.kind = capabilities_pb2.PARAM_DOMAIN_KIND_VALUES
-            field.values.append(0)
-        if not (features and features.min_p):
-            sampling.min_p.kind = capabilities_pb2.PARAM_DOMAIN_KIND_VALUES
-            sampling.min_p.values.append(0)
-        edits = bool(features and features.logit_edits)
-        stop.bad_sequences = sampling.logit_bias.supported = edits
-        if edits:
-            from ..._torch.speculative import logit_edits
-
-            sampling.logit_bias.max_entries = logit_edits.MAX_BIAS_TOKENS
-            stop.max_bad_sequences = logit_edits.MAX_BAD_WORDS
-            stop.max_bad_sequence_len = logit_edits.MAX_BAD_WORD_LEN
-        if not (features and features.penalties):
-            for domain, default in (
-                (sampling.repetition_penalty, 1),
-                (sampling.presence_penalty, 0),
-                (sampling.frequency_penalty, 0),
-            ):
-                domain.kind = capabilities_pb2.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY
-                domain.default_value = default
-        if features and features.raw_logprobs:
-            # PROCESSED requires temperature-only sampling without penalties or logit edits.
-            # The wire domains cannot express this combination.
-            lp.max_top_k = 0
-            lp.modes.append(request_pb2.LOGPROBS_MODE_RAW)
-        return
-    else:
-        for field in (
-            sampling.top_p_decay,
-            sampling.top_p_min,
-            sampling.top_p_reset_ids,
-            sampling.no_repeat_ngram_size,
-            stop.min_tokens,
-        ):
-            field.kind = any_value
-        lp.max_top_k = MAX_TOP_LOGPROBS
-        lp.rank = True
-    lp.modes.extend((request_pb2.LOGPROBS_MODE_RAW, request_pb2.LOGPROBS_MODE_PROCESSED))
-
-
 class ZmqControlServer:
     """Rank-zero ControlService adapter and its ROUTER socket owner."""
 
@@ -1037,17 +833,16 @@ class ZmqControlServer:
         model = getattr(getattr(self._worker.engine, "model_engine", None), "model", None)
         caps.model.max_seq_len = self._worker.max_seq_len or 0
         try:
-            _model_metadata(self._worker, model, caps)
+            populate_worker_model_metadata(self._worker, model, caps)
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             logger.warning(f"Cannot prepare local model metadata: {exc}")
-        _generation_capabilities(self._worker, caps)
+        populate_generation_capabilities(self._worker, caps)
         self._metadata = caps
 
     def _get_info(self) -> control_pb2.GetInfoResponse:
         worker = self._worker
         engine = worker.engine
         args = worker.llm_args
-        model = getattr(getattr(engine, "model_engine", None), "model", None)
         capacity = self._get_capacity()
         caps = capabilities_pb2.Capabilities()
         if self._metadata is not None:
@@ -1055,27 +850,12 @@ class ZmqControlServer:
         caps.model.engine_name = "trtllm-pytorch"
         caps.model.engine_build = __version__
         caps.model.name = str(getattr(args, "model", "") or "")
-        caps.model.vocab_size = (
-            getattr(engine, "_num_embeddings", None)
-            or getattr(model, "embedding_bias_vocab_size", None)
-            or getattr(worker, "vocab_size", 0)
-            or caps.model.vocab_size
-        )
+        caps.model.vocab_size = resolve_worker_vocab_size(worker) or caps.model.vocab_size
         caps.model.max_seq_len = worker.max_seq_len or 0
         caps.model.max_batch_size = getattr(args, "max_batch_size", 0) or 0
         caps.model.max_num_tokens = getattr(args, "max_num_tokens", 0) or 0
         caps.beam.max_beam_width = getattr(args, "max_beam_width", 1) or 1
-        caps.kv.tokens_per_block = capacity.tokens_per_block
-        caps.kv.total_blocks = capacity.max_blocks
-        caps.kv.host_blocks = capacity.host_blocks
-        mapping = getattr(worker, "mapping", None)
-        parallel = getattr(args, "parallel_config", None)
-        adp_enabled = bool(
-            getattr(mapping, "enable_attention_dp", False)
-            or getattr(parallel, "enable_attention_dp", False)
-            or getattr(engine, "enable_attention_dp", False)
-        )
-        tp_size = getattr(mapping, "tp_size", None) or getattr(parallel, "tp_size", 0) or 0
+        tp_size, adp_enabled = populate_worker_parallel_and_kv(worker, caps, capacity=capacity)
         kv_cache_manager = getattr(engine, "kv_cache_manager", None)
         streaming_events = capacity.kv_events_enabled or getattr(
             kv_cache_manager, "streaming_kv_events_enabled", False
@@ -1093,19 +873,6 @@ class ZmqControlServer:
             caps.kv.events.mode = capabilities_pb2.KV_EVENTS_MODE_PULL
         caps.metrics.iteration_stats = bool(getattr(engine, "enable_iter_perf_stats", False))
         caps.metrics.iteration_stats_max = self._stats.maxlen or 0
-        caps.parallel.tp = tp_size
-        caps.parallel.pp = getattr(mapping, "pp_size", None) or getattr(parallel, "pp_size", 0) or 0
-        caps.parallel.cp = getattr(mapping, "cp_size", None) or getattr(parallel, "cp_size", 0) or 0
-        caps.parallel.ep = (
-            getattr(mapping, "moe_ep_size", None)
-            or getattr(parallel, "moe_ep_size", None)
-            or getattr(parallel, "moe_expert_parallel_size", 0)
-            or 0
-        )
-        caps.parallel.attention_dp_enabled = bool(
-            getattr(mapping, "enable_attention_dp", False)
-            or getattr(parallel, "enable_attention_dp", False)
-        )
         caps.admin.profile = True
         caps.admin.sleep_wakeup = bool(getattr(args, "sleep_config", None))
         return control_pb2.GetInfoResponse(

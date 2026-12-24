@@ -85,6 +85,7 @@ from .utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
     is_power_of_2,
+    wait_for_tmem_alloc,
 )
 
 
@@ -845,7 +846,7 @@ class PersistentDenseGemmKernel:
 
         # Specialized MMA warp
         if warp_idx == self.mma_warp_id:
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
 
@@ -943,7 +944,7 @@ class PersistentDenseGemmKernel:
         if warp_idx < self.mma_warp_id:
             tmem.allocate(self.num_tmem_alloc_cols)
 
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
 
@@ -2219,3 +2220,8 @@ class PersistentDenseGemmKernel:
             max_active_clusters,
             stream,
         )
+
+
+PersistentDenseGemmKernel.kernel.set_name_prefix(
+    PersistentDenseGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

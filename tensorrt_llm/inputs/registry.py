@@ -281,6 +281,10 @@ class BaseMultimodalInputProcessor(ABC):
     # Whether the subclass takes `prompt_token_cache_config` in `__init__`.
     supports_prompt_token_cache: ClassVar[bool] = False
 
+    # Whether the subclass accepts `vision_gpu_normalize` when no registered
+    # model class exists.
+    supports_vision_gpu_normalize: ClassVar[bool] = False
+
     # Whether the processor never needs a GPU, so attached serving frontends
     # (num_serve_frontends > 1) start with no visible GPU.
     runs_without_gpu: ClassVar[bool] = False
@@ -1521,11 +1525,11 @@ def create_input_processor(
             config)
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
-                supports_gpu_norm = (getattr(
-                    model_cls, "supports_vision_gpu_normalize",
-                    False) if model_cls is not None else getattr(
-                        input_processor_cls, "supports_vision_gpu_normalize",
-                        False))
+                supports_gpu_norm = getattr(
+                    model_cls or input_processor_cls,
+                    "supports_vision_gpu_normalize",
+                    False,
+                )
                 kwargs["vision_gpu_normalize"] = (kwargs["vision_gpu_normalize"]
                                                   and supports_gpu_norm)
             if getattr(input_processor_cls, "supports_tokenization_cache",
