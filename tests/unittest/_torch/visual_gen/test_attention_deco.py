@@ -597,6 +597,7 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
         qk_smoothing=True,
         k_mean=expected_k_mean,
         valid_seq_lens=lengths,
+        key_tags=tags,
     )
     assert torch.equal(actual, expected)
     assert not expected[:, valid:].any()
@@ -3594,3 +3595,51 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
             <= 2
         )
         torch.testing.assert_close(c_act[b_i], c_exp, rtol=2e-4, atol=2e-4)
+
+
+def test_deco_sm120_prep_cross_compile(
+    require_deco_kernels, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cross-compile SM120 NVFP4-PV and FP8-PV prep chains so non-SM120 CI catches trace errors."""
+    import inspect
+
+    import cutlass.cute as cute
+    from cutlass import Float32, Int32, Int64
+    from cutlass.cute.runtime import make_ptr
+
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import (
+        target as deco_target,
+    )
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.constants import (
+        Lens,
+    )
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.sm120.fp8pv.prep import (
+        _host as fp8_host,
+    )
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.sm120.nvfp4pv.prep import (
+        _host as nvfp4_host,
+    )
+
+    require_deco_kernels()
+    monkeypatch.setattr(deco_target, "has_redux_f32", lambda: False)
+    ptr = make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4)
+    for host in (nvfp4_host, fp8_host):
+        args = [
+            p.annotation(0)
+            for p in inspect.signature(host).parameters.values()
+            if p.annotation in (Int64, Int32, Float32)
+        ]
+        for fused, lens in ((True, None), (False, Lens(seq=ptr))):
+            cute.compile(
+                host,
+                *args,
+                lens,
+                cute.runtime.make_fake_stream(),
+                fused,
+                (32, 32),
+                False,
+                False,
+                True,
+                1,
+                options="--gpu-arch sm_120a",
+            )

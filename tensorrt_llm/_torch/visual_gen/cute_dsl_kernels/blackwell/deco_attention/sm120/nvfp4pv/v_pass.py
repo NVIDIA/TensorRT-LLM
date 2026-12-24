@@ -259,7 +259,7 @@ def basis_kernel(
     """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. head_groups: the Q heads
     per head of k and v (chain.make_host). lens: None, or the valid lengths (constants.Lens)."""
     lens_p = lens.keys if cutlass.const_expr(lens is not None) else None
-    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, lens_p is not None)
+    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, lens_p)
     basis_cta(
         q_p,
         k_p,
@@ -336,7 +336,7 @@ def v_kernel(
     grp = lane & 7
     cc = (lane >> 3) + 4 * warp
     rstride = Int64(VP)
-    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, lens_p is not None)
+    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, lens_p)
     item_lo = (cta * nitems) // ncta
     item_hi = ((cta + 1) * nitems) // ncta
     for item in cutlass.range(item_lo, item_hi, unroll=1):

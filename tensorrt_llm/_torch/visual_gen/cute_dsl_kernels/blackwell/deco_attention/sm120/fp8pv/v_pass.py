@@ -230,7 +230,7 @@ def basis_kernel(
     head_groups: the Q heads per head of k and v (chain.make_host). lens: None, or the valid lengths
     (constants.Lens). perm_p: global address of the key permutation."""
     lens_p = lens.keys if cutlass.const_expr(lens is not None) else None
-    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, lens_p is not None)
+    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, lens_p)
     basis_cta(
         q_p,
         k_p,
@@ -301,7 +301,7 @@ def v_kernel(
     cc = (lane >> 3) + 4 * warp
     SP16 = TK * 8
     rstride = Int64(VP)
-    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, lens_p is not None)
+    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, lens_p)
     item_lo = (cta * nitems) // ncta
     item_hi = ((cta + 1) * nitems) // ncta
     for item in cutlass.range(item_lo, item_hi, unroll=1):

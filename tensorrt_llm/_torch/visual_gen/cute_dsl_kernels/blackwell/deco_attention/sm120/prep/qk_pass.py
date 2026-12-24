@@ -244,23 +244,38 @@ def _item_coords(item, T, TK, BH, H):
     return side * BH + bh, tile, side, bh, bb, bh - bb * H
 
 
-def _row_addrs(qk, pitches, head_groups, side, bb, hh, rg, seqs, t, perm_p, per_batch):
+@cute.jit
+def _row_addrs(
+    qk,
+    pitches,
+    head_groups: cutlass.Constexpr,
+    side: Int32,
+    bb: Int32,
+    hh: Int32,
+    rg: Int32,
+    seqs,
+    t: Int32,
+    perm_p: Int64,
+    per_batch: cutlass.Constexpr,
+):
     """Return the global addresses of rows rg and rg + 8 of the side's tensor (K gathered through perm)."""
     head = of_side(Int32, (hh, hh // head_groups), side)
     S = of_side(Int32, seqs, side)
     pitch = of_side(Int64, pitches, side)
     base_ptr = of_side(Int64, qk, side)
+    addr_a = Int64(0)
+    addr_b = Int64(0)
     if side == 0:
-        a = tok_addr(base_ptr, bb, rg, head, S, pitch) + t * 8
-        return a, a + pitch * 8
-    SK = seqs[1]
-    pbase = perm_p + (Int64(bb) * Int64(SK) if cutlass.const_expr(per_batch) else Int64(0)) * 4
-    tok_a = load_invariant(Int32, pbase + Int64(cutlass.min(rg, SK - 1)) * 4)
-    tok_b = load_invariant(Int32, pbase + Int64(cutlass.min(rg + 8, SK - 1)) * 4)
-    return (
-        tok_addr(base_ptr, bb, tok_a, head, SK, pitch) + t * 8,
-        tok_addr(base_ptr, bb, tok_b, head, SK, pitch) + t * 8,
-    )
+        addr_a = tok_addr(base_ptr, bb, rg, head, S, pitch) + t * 8
+        addr_b = addr_a + pitch * 8
+    else:
+        SK = seqs[1]
+        pbase = perm_p + (Int64(bb) * Int64(SK) if cutlass.const_expr(per_batch) else Int64(0)) * 4
+        tok_a = load_invariant(Int32, pbase + Int64(cutlass.min(rg, SK - 1)) * 4)
+        tok_b = load_invariant(Int32, pbase + Int64(cutlass.min(rg + 8, SK - 1)) * 4)
+        addr_a = tok_addr(base_ptr, bb, tok_a, head, SK, pitch) + t * 8
+        addr_b = tok_addr(base_ptr, bb, tok_b, head, SK, pitch) + t * 8
+    return addr_a, addr_b
 
 
 def _side_len(lens, b, side, seqs):
@@ -436,7 +451,7 @@ def qk_kernel(
     held = Int32(0)
     nlen = Int32(0)
 
-    per_batch = lens is not None and (lens.seq is not None or lens.kv is not None)
+    per_batch = cutlass.const_expr(lens is not None and lens.keys is not None)
     if item_lo < item_hi:
         _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, TK, BH, H)
         rg0 = tile0 * 128 + warp * 16 + g

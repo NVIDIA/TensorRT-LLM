@@ -1505,13 +1505,13 @@ class VRows(NamedTuple):
     head_groups: object
     TK: object
     perm: object = None
-    per_batch: bool = False
+    perm_stride: object = None
 
     def tile(self, bb, hv, tt):
         """Return the VTile of key tile tt of batch element bb and K/V head hv."""
         if self.perm is None:
             return VTile(bb, hv, None, None)
-        b_off = Int64(bb) * Int64(self.SK) if self.per_batch else Int64(0)
+        b_off = Int64(0) if self.perm_stride is None else Int64(bb) * Int64(self.perm_stride)
         perm = self.perm + (b_off + Int64(tt) * 128) * 4
         return VTile(bb, hv, perm, cutlass.min(self.SK - tt * 128, 128) - 1)
 
@@ -1530,9 +1530,10 @@ class VRows(NamedTuple):
         return lambda kk: self.addr(t, self.row(t, 16 * grp + kk, k0 + kk), cc)
 
 
-def v_rows(v_p, SK, VP, H, head_groups, TK, perm=None, per_batch=False):
-    """Return the VRows of a V reader. perm is the global address of the key permutation."""
-    return VRows(v_p, SK, VP, H, head_groups, TK, perm, per_batch)
+def v_rows(v_p, SK, VP, H, head_groups, TK, perm=None, lens_p=None):
+    """Return the VRows of a V reader. perm is the global address of the key permutation ([B, SK] when lens_p is
+    given, [1, SK] otherwise)."""
+    return VRows(v_p, SK, VP, H, head_groups, TK, perm, None if lens_p is None else SK)
 
 
 @cute.jit
