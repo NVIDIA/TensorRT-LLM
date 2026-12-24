@@ -4312,38 +4312,57 @@
             {
               "if": {
                 "properties": {
-                  "queue_order": {
-                    "pattern": "^(?:[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+                  "type": {
+                    "pattern": "^[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?:[cC][oO][nN][vV][eE][rR][sS][aA][tT][iI][oO][nN]|[kK][vV]_[cC][aA][cC][hH][eE]_[aA][wW][aA][rR][eE]|[lL][oO][aA][dD]_[bB][aA][lL][aA][nN][cC][iI][nN][gG]|[rR][oO][uU][nN][dD]_[rR][oO][bB][iI][nN])[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$(?![\\s\\S])",
                     "type": "string"
                   }
-                },
-                "required": [
-                  "queue_order"
-                ]
+                }
               },
               "then": {
-                "allOf": [
-                  {
-                    "properties": {
-                      "max_requests_per_server": {
-                        "type": "integer"
-                      }
-                    },
-                    "required": [
-                      "max_requests_per_server"
-                    ]
+                "if": {
+                  "properties": {
+                    "queue_order": {
+                      "pattern": "^(?:[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+                      "type": "string"
+                    }
                   },
-                  {
-                    "properties": {
-                      "max_queue_wait_s": {
-                        "type": "number"
-                      }
-                    },
-                    "required": [
-                      "max_queue_wait_s"
+                  "required": [
+                    "queue_order"
+                  ]
+                },
+                "properties": {
+                  "queue_order": {
+                    "pattern": "^(?:[pP][rR][iI][oO][rR][iI][tT][yY]|[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
-                ]
+                },
+                "then": {
+                  "allOf": [
+                    {
+                      "properties": {
+                        "max_requests_per_server": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "max_requests_per_server"
+                      ]
+                    },
+                    {
+                      "properties": {
+                        "max_queue_wait_s": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "max_queue_wait_s"
+                      ]
+                    }
+                  ]
+                }
               }
             },
             {
@@ -4411,12 +4430,7 @@
               ]
             },
             "queue_order": {
-              "description": "Pooled generation dispatch: the order waiting requests get a seat in, in any case. 'priority' (the default): highest request priority first. 'shortest_previous_turn': shortest seat time of the conversation's previous request first, a request without one at its arrival position (needs max_requests_per_server and max_queue_wait_s).",
-              "pattern": "^(?:[pP][rR][iI][oO][rR][iI][tT][yY]|[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
-              "type": [
-                "string",
-                "null"
-              ]
+              "description": "Pooled generation dispatch (built-in routers): the order waiting requests get a seat in, in any case. 'priority' (the default): highest request priority first. 'shortest_previous_turn': shortest seat time of the conversation's previous request first, a request without one at its arrival position (needs max_requests_per_server and max_queue_wait_s)."
             },
             "type": {
               "default": "round_robin",
@@ -12977,11 +12991,21 @@
           "generation_servers": {
             "properties": {
               "router": {
-                "properties": {
-                  "queue_order": {
-                    "not": {
-                      "pattern": "^(?:[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+                "if": {
+                  "properties": {
+                    "type": {
+                      "pattern": "^[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?:[cC][oO][nN][vV][eE][rR][sS][aA][tT][iI][oO][nN]|[kK][vV]_[cC][aA][cC][hH][eE]_[aA][wW][aA][rR][eE]|[lL][oO][aA][dD]_[bB][aA][lL][aA][nN][cC][iI][nN][gG]|[rR][oO][uU][nN][dD]_[rR][oO][bB][iI][nN])[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$(?![\\s\\S])",
                       "type": "string"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "queue_order": {
+                      "not": {
+                        "pattern": "^(?:[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+                        "type": "string"
+                      }
                     }
                   }
                 }

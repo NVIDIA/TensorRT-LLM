@@ -103,49 +103,68 @@ _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progre
 _COMPLETED_RESPONSES_STATUSES = frozenset(("completed", "incomplete"))
 
 
-class _ResponsesTerminalScan:
-    """The whole terminal event a Responses stream has carried, if any.
+class _TurnEndScan:
+    """How a stream's turn ended, for a router that sizes turns.
 
-    `kind` is "completed", "incomplete" or "failed" once a whole `response.<kind>` event has passed: its frame,
-    starting at a frame boundary, and the blank line that closes it. A partial frame or an event name inside a
-    payload does not count.
+    `status` is "error" once an in-band error event starts (a chat or completions worker sends one
+    before [DONE]). For a Responses stream it is the status in the payload of its terminal event
+    once that whole event has passed: a cancelled response also ends in `response.completed`. Only
+    frames that start at a frame boundary count.
     """
 
     # JSON payloads escape newlines, so these match only at a frame boundary.
-    _STARTS = {
-        kind: f"\n\nevent: response.{kind}\n".encode()
-        for kind in ("completed", "incomplete", "failed")
-    }
+    _ERROR_START = b'\n\ndata: {"error": '
+    _STARTS = (
+        _ERROR_START,
+        *(
+            f"\n\nevent: response.{kind}\n".encode()
+            for kind in ("completed", "incomplete", "failed")
+        ),
+    )
     _END = b"\n\n"
-    _START_TAIL = max(len(start) for start in _STARTS.values()) - 1
+    _START_TAIL = max(len(start) for start in _STARTS) - 1
 
     def __init__(self) -> None:
         # The stream start counts as a frame boundary.
         self._tail = b"\n\n"
-        self._frame_kind: Optional[str] = None
-        self.kind: Optional[str] = None
+        # The terminal event once it has started, from its event line's newline on.
+        self._frame: Optional[bytes] = None
+        self.status: Optional[str] = None
 
     def feed(self, chunk: bytes) -> None:
-        if self.kind is not None:
+        if self.status is not None:
             return
-        text = self._tail + chunk
-        end_from = 0
-        if self._frame_kind is None:
-            found = [
-                (at, kind, start)
-                for kind, start in self._STARTS.items()
-                if (at := text.find(start)) >= 0
-            ]
+        if self._frame is None:
+            text = self._tail + chunk
+            found = [(at, start) for start in self._STARTS if (at := text.find(start)) >= 0]
             if not found:
                 self._tail = text[-self._START_TAIL :]
                 return
-            at, self._frame_kind, start = min(found)
+            at, start = min(found)
+            if start == self._ERROR_START:
+                self.status = "error"
+                return
             # The event line's newline can open the closing blank line.
-            end_from = at + len(start) - 1
-        if text.find(self._END, end_from) >= 0:
-            self.kind = self._frame_kind
-        # Inside the frame only a delimiter split across chunks needs the tail.
-        self._tail = text[-1:]
+            self._frame = text[at + len(start) - 1 :]
+        else:
+            self._frame += chunk
+        end = self._frame.find(self._END)
+        if end >= 0:
+            self.status = _terminal_status(self._frame[:end])
+
+
+def _terminal_status(frame: bytes) -> str:
+    """The response status in a Responses terminal event's data, or "" if it has none."""
+    data = b"".join(
+        line[len(b"data: ") :] for line in frame.split(b"\n") if line.startswith(b"data: ")
+    )
+    try:
+        event = json.loads(data)
+    except ValueError:
+        return ""
+    response = event.get("response") if isinstance(event, dict) else None
+    status = response.get("status") if isinstance(response, dict) else None
+    return status if isinstance(status, str) else ""
 
 
 def _has_responses_output_event(chunk: bytes) -> bool:
@@ -726,25 +745,22 @@ class OpenAIHttpClient(OpenAIClient):
                     request, success=success, req_id=req_id, turn_completed=turn_completed
                 )
 
-    def _sizes_turns(self, request: UCompletionRequest) -> bool:
-        """Whether the router sizes this request's turn from a turn_completed of its own."""
-        return (
-            isinstance(request, ResponsesRequest)
-            and getattr(self._router, "sizes_turns", False) is True
-        )
+    def _sizes_turns(self) -> bool:
+        """Whether the router sizes turns from a turn_completed of their own."""
+        return getattr(self._router, "sizes_turns", False) is True
 
-    def _turn_completed(
-        self, request: UCompletionRequest, responses_status: Optional[str]
-    ) -> Optional[bool]:
-        """Whether a Responses turn completed, for a router that sizes turns; else None.
+    def _turn_completed(self, request: UCompletionRequest, status: Optional[str]) -> Optional[bool]:
+        """Whether the turn completed, for a router that sizes turns; else None.
 
-        A Responses turn completes with status completed or incomplete (a token limit). A failed
-        one, or one without a terminal status, does not. Other requests take None: their turn
-        completes when the request succeeds.
+        A Responses turn completes with status completed or incomplete (a token limit). Another
+        request's turn does not complete after an in-band error; otherwise None leaves it to
+        the request's success.
         """
-        if not self._sizes_turns(request):
+        if not self._sizes_turns():
             return None
-        return responses_status in _COMPLETED_RESPONSES_STATUSES
+        if isinstance(request, ResponsesRequest):
+            return status in _COMPLETED_RESPONSES_STATUSES
+        return False if status == "error" else None
 
     def _reservation_renewal_interval_s(self) -> Optional[float]:
         interval = getattr(self._router, "reservation_renewal_interval_s", None)
@@ -883,9 +899,8 @@ class OpenAIHttpClient(OpenAIClient):
         # arrived; the stream start counts as a line start.
         tail = b"\n"
         tail_len = len(_SSE_DONE_TAIL)
-        # A Responses stream ends with its terminal event, not [DONE]. Only a router that sizes
-        # turns reads it.
-        responses_scan = _ResponsesTerminalScan() if self._sizes_turns(request) else None
+        # Only a router that sizes turns reads how the turn ended.
+        turn_scan = _TurnEndScan() if self._sizes_turns() else None
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
@@ -896,18 +911,18 @@ class OpenAIHttpClient(OpenAIClient):
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
                 async for chunk in response_generator:
-                    tail = chunk if len(chunk) >= tail_len else (tail + chunk)[-tail_len:]
-                    if responses_scan is not None:
-                        responses_scan.feed(chunk)
+                    # A stream that has carried a whole [DONE] succeeded, even if the consumer
+                    # closes it there or the worker sends more.
+                    if not success:
+                        tail = chunk if len(chunk) >= tail_len else (tail + chunk)[-tail_len:]
+                        success = tail.endswith(_SSE_DONE_TAIL)
+                    if turn_scan is not None:
+                        turn_scan.feed(chunk)
                     yield chunk
             success = True
         finally:
-            # A consumer may close the stream as soon as it reads [DONE], the last event a
-            # worker sends.
-            if not success and tail.endswith(_SSE_DONE_TAIL):
-                success = True
             turn_completed = self._turn_completed(
-                request, None if responses_scan is None else responses_scan.kind
+                request, None if turn_scan is None else turn_scan.status
             )
             try:
                 await self._stop_reservation_renewal(renew_task)

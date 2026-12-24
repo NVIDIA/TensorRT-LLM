@@ -318,8 +318,13 @@ def allocate_gpus(
 
 
 # Router options of pooled generation dispatch; a context router rejects them.
+# A custom router plugin owns its queue_order, so its context router keeps it.
 GEN_ONLY_ROUTER_KEYS = ("max_requests_per_server", "max_queue_wait_s",
                         "queue_order")
+# tensorrt_llm.llmapi.disagg_utils.BUILTIN_ROUTER_TYPES; the router default is
+# round_robin.
+BUILTIN_ROUTER_TYPES = ("round_robin", "load_balancing", "kv_cache_aware",
+                        "conversation")
 
 
 def convert_allocations_to_server_config(
@@ -349,8 +354,12 @@ def convert_allocations_to_server_config(
         if router_config:
             server_config_entry['router'] = router_config.copy()
             if server_type == "CTX":
+                router_type = router_config.get("type", "round_robin")
+                builtin = (isinstance(router_type, str) and
+                           router_type.strip().lower() in BUILTIN_ROUTER_TYPES)
                 for key in GEN_ONLY_ROUTER_KEYS:
-                    server_config_entry['router'].pop(key, None)
+                    if builtin or key != "queue_order":
+                        server_config_entry['router'].pop(key, None)
         if (server_type == "CTX" and ctx_cache_transceiver_config
                 and 'kv_transfer_timeout_ms' in ctx_cache_transceiver_config):
             server_config_entry['cache_transceiver_config'] = {

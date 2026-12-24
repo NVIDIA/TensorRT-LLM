@@ -1098,3 +1098,15 @@ def test_example_server_config_keeps_pooled_router_keys_off_the_context_router(
     assert config["generation_servers"]["router"] == router
     assert config["context_servers"]["router"] == {"type": "load_balancing"}
     assert set(example_submit_module.GEN_ONLY_ROUTER_KEYS) == set(router) - {"type"}
+    assert set(example_submit_module.BUILTIN_ROUTER_TYPES) == {
+        "round_robin",
+        "load_balancing",
+        "kv_cache_aware",
+        "conversation",
+    }
+    # A custom router plugin owns its queue_order.
+    plugin = {"type": "my_pkg.mod:MyRouter", "queue_order": "fifo"}
+    config = example_submit_module.convert_allocations_to_server_config(
+        allocations, router_config=plugin
+    )
+    assert config["context_servers"]["router"] == plugin

@@ -21,7 +21,7 @@ import struct
 import zlib
 from contextlib import aclosing
 from io import BytesIO
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import aiohttp
@@ -121,8 +121,12 @@ async def test_worker_clock_calibration_uses_global_clock():
 _RESPONSES_DELTA = b"event: response.output_text.delta\ndata: {}\n\n"
 
 
-def _responses_event(kind: str) -> bytes:
-    return f'event: response.{kind}\ndata: {{"type": "response.{kind}"}}\n\n'.encode()
+def _responses_event(kind: str, status: Optional[str] = None) -> bytes:
+    """A Responses terminal event; its payload carries the response status, `kind` unless given."""
+    status = kind if status is None else status
+    return (
+        f'event: response.{kind}\ndata: {{"type": "response.{kind}", "response": {{"status": "{status}"}}}}\n\n'
+    ).encode()
 
 
 class _SeatClock:
@@ -173,7 +177,8 @@ class _FinishCase(NamedTuple):
     """One cell of the finish matrix: a response format, its outcome and how the consumer reads it.
 
     `success` is the finish flag every router gets, as on main: the stream ended, a whole [DONE] passed, or the
-    JSON reply was read. `turn_completed` is what a router that sizes turns also gets for a Responses turn.
+    JSON reply was read. `turn_completed` is what a router that sizes turns also gets: whether a Responses turn
+    completed, or False for a turn with an in-band error. None leaves sizing to `success`.
     """
 
     fmt: str
@@ -181,7 +186,7 @@ class _FinishCase(NamedTuple):
     read: str
     chunks: tuple
     success: bool
-    turn_completed: bool
+    turn_completed: Optional[bool]
 
     @property
     def id(self) -> str:
@@ -190,43 +195,70 @@ class _FinishCase(NamedTuple):
 
 _CHAT_DELTA = b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
 _DONE = b"data: [DONE]\n\n"
+_CHAT_ERROR = b'data: {"error": {"message": "worker failed", "type": "server_error"}}\n\n'
 
 
 def _chat_end(reason: str) -> bytes:
     return f'data: {{"choices": [{{"finish_reason": "{reason}"}}]}}\n\n'.encode() + _DONE
 
 
+def _split_in_marker(end: bytes) -> int:
+    """An offset inside the terminal marker ([DONE], or the Responses event name) of `end`."""
+    return (end.rfind(b"[DONE]") if b"[DONE]" in end else end.index(b"response.")) + 3
+
+
 def _finish_cases() -> list:
     """The expected finish of every response format, outcome and way of reading it."""
     cases = []
+    responses_ends = {
+        kind: _responses_event(kind) for kind in ("completed", "incomplete", "failed")
+    }
+    # A worker wraps a cancelled response in response.completed.
+    responses_ends["cancelled"] = _responses_event("completed", "cancelled")
     sse_ends = {
         "chat_sse": {"completed": _chat_end("stop"), "incomplete": _chat_end("length")},
         "completions_sse": {"completed": _chat_end("stop"), "incomplete": _chat_end("length")},
-        "responses_sse": {
-            kind: _responses_event(kind) for kind in ("completed", "incomplete", "failed")
-        },
+        "responses_sse": responses_ends,
     }
     for fmt, ends in sse_ends.items():
         responses = fmt == "responses_sse"
         delta = _RESPONSES_DELTA if responses else _CHAT_DELTA
         for outcome, end in ends.items():
+            turn_completed = outcome in ("completed", "incomplete") if responses else None
             for read in ("close_at_end", "read_to_eof", "split"):
-                chunks = (delta, end) if read != "split" else (delta, end[:9], end[9:])
+                split = _split_in_marker(end)
+                chunks = (delta, end) if read != "split" else (delta, end[:split], end[split:])
                 # A Responses stream has no [DONE]: closed at its terminal event, it did not end.
                 success = read == "read_to_eof" or not responses
-                cases.append(_FinishCase(fmt, outcome, read, chunks, success, outcome != "failed"))
-        cases.append(_FinishCase(fmt, "error", "read_to_eof", (delta,), False, False))
-        cases.append(_FinishCase(fmt, "disconnect", "close_at_end", (delta,), False, False))
-    for fmt, outcomes in (
-        ("chat_json", ("completed", "error")),
-        ("responses_json", ("completed", "incomplete", "failed", "error")),
-    ):
-        for outcome in outcomes:
+                cases.append(_FinishCase(fmt, outcome, read, chunks, success, turn_completed))
+        failed_turn = False if responses else None
+        cases.append(_FinishCase(fmt, "error", "read_to_eof", (delta,), False, failed_turn))
+        cases.append(_FinishCase(fmt, "disconnect", "close_at_end", (delta,), False, failed_turn))
+        if not responses:
+            # A worker that fails mid-stream sends an error event, then [DONE] twice. Closed one byte past the
+            # first [DONE], the stream still succeeded.
+            in_band = (delta, _CHAT_ERROR, _DONE)
             cases.append(
                 _FinishCase(
-                    fmt, outcome, "json", (), outcome != "error", outcome not in ("failed", "error")
+                    fmt, "in_band_error", "close_at_end", (*in_band, _DONE[:1]), True, False
                 )
             )
+            cases.append(
+                _FinishCase(fmt, "in_band_error", "read_to_eof", (*in_band, _DONE), True, False)
+            )
+    cases.append(_FinishCase("chat_json", "completed", "json", (), True, None))
+    cases.append(_FinishCase("chat_json", "error", "json", (), False, None))
+    for outcome in ("completed", "incomplete", "failed", "cancelled", "error"):
+        cases.append(
+            _FinishCase(
+                "responses_json",
+                outcome,
+                "json",
+                (),
+                outcome != "error",
+                outcome in ("completed", "incomplete"),
+            )
+        )
     return cases
 
 
@@ -673,9 +705,9 @@ class TestOpenAIHttpClient:
     ):
         """Each response format, outcome and way of reading the reply gives the router main's success.
 
-        A router that sizes turns also gets whether a Responses turn completed, and sizes the conversation
-        from it: earlier turns of 10 s (a) and 5 s (b), then this 2 s turn of a, so the next seat goes to a
-        only if this turn sized it. Any other router gets no turn_completed.
+        A router that sizes turns also gets whether the turn completed, and sizes the conversation from it
+        (from success when it gets none): earlier turns of 10 s (a) and 5 s (b), then this 2 s turn of a,
+        so the next seat goes to a only if this turn sized it. Any other router gets no turn_completed.
         """
         import tensorrt_llm.serve.openai_client as openai_client_mod
 
@@ -741,7 +773,7 @@ class TestOpenAIHttpClient:
                     await response_generator.__anext__()
                 await response_generator.aclose()
 
-        turn_completed = case.turn_completed if sizes_turns and responses else None
+        turn_completed = case.turn_completed if sizes_turns else None
         extra = {} if turn_completed is None else {"turn_completed": turn_completed}
         mock_router.finish_request.assert_called_once_with(
             request, mock_session, success=case.success, **extra

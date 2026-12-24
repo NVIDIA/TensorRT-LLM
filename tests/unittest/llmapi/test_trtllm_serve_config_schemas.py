@@ -3393,6 +3393,20 @@ def test_pooled_router_keys_match_runtime(
     assert validator.is_valid({section: {"router": router}}) == valid
 
 
+@pytest.mark.parametrize("section", ["context_servers", "generation_servers"])
+def test_a_router_plugin_keeps_its_queue_options(schemas: dict[str, dict], section: str) -> None:
+    """A custom router plugin gets queue_order and a null option as written, and the schema accepts them."""
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    router = {"type": "my_pkg.mod:MyRouter", "queue_order": "fifo", "max_queue_wait_s": None}
+    config = extract_disagg_cfg(**{section: {"router": copy.deepcopy(router)}})
+    role = config.ctx_router_config if section == "context_servers" else config.gen_router_config
+    assert role.args == {"queue_order": "fifo", "max_queue_wait_s": None}
+    assert Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).is_valid(
+        {section: {"router": router}}
+    )
+
+
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
     from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
     from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg

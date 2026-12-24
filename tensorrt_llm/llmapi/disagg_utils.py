@@ -312,10 +312,9 @@ class DisaggServerConfig():
     def __post_init__(self) -> None:
         # A config built in code gets the pooled dispatch checks of a parsed one.
         if self.ctx_router_config is not None or self.gen_router_config is not None:
-            _check_pooled_router_args(
-                self.ctx_router_config.args if self.ctx_router_config else {},
-                self.gen_router_config.args if self.gen_router_config else {},
-                self.output_length_prediction is not None)
+            _check_pooled_router_args(self.ctx_router_config,
+                                      self.gen_router_config,
+                                      self.output_length_prediction is not None)
 
 
 class MetadataServerConfig(StrictBaseModel):
@@ -533,7 +532,7 @@ def extract_disagg_cfg(
     gen_router_config = extract_router_config(generation_servers)
     ctx_router_config.server_role = ServerRole.CONTEXT
     gen_router_config.server_role = ServerRole.GENERATION
-    _check_pooled_router_args(ctx_router_config.args, gen_router_config.args,
+    _check_pooled_router_args(ctx_router_config, gen_router_config,
                               output_length_prediction is not None)
     if gen_router_config.args.get("max_requests_per_server") is not None:
         # The pooled generation router fails a request that waits for a seat past
@@ -715,13 +714,24 @@ BUILTIN_ROUTER_TYPES: frozenset[str] = frozenset(
     {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
 
 
-def _check_pooled_router_args(ctx_args: dict, gen_args: dict,
+def _is_builtin_router(router_config: Optional[RouterConfig]) -> bool:
+    router_type = router_config.type if router_config is not None else None
+    return isinstance(
+        router_type,
+        str) and router_type.strip().lower() in BUILTIN_ROUTER_TYPES
+
+
+def _check_pooled_router_args(ctx_router_config: Optional[RouterConfig],
+                              gen_router_config: Optional[RouterConfig],
                               predicts_output_length: bool) -> None:
     """Validate the pooled generation dispatch options of both routers.
 
-    Drops a null option, which means unset, and a ``queue_order`` that is the
-    default order. Lowercases any other ``queue_order``. Routers that take no
-    such option then accept the arguments.
+    For a router of any type, ``max_queue_wait_s`` is a generation router
+    option that needs ``max_requests_per_server``. The other rules apply to
+    built-in routers only, as a custom router plugin owns its arguments: a
+    null option is unset, and a ``queue_order`` that is the default order is
+    dropped, any other one lowercased, so built-in routers that take no such
+    option accept them.
     """
     # Imported here: seat_pool pulls in the executor request types.
     from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
@@ -729,35 +739,39 @@ def _check_pooled_router_args(ctx_args: dict, gen_args: dict,
                                               POOLED_DISPATCH_OPTIONS,
                                               QUEUE_ORDERS, is_positive_number)
 
-    # The options that need max_requests_per_server.
-    seat_options = POOLED_DISPATCH_OPTIONS[1:]
-    for args in (ctx_args, gen_args):
-        for pooled_key in seat_options:
-            if pooled_key in args and args[pooled_key] is None:
-                del args[pooled_key]
-    for role, args in (("context_servers", ctx_args), ("generation_servers",
-                                                       gen_args)):
-        order = args.get("queue_order")
-        if order is None:
-            continue
-        if not isinstance(order, str) or order.lower() not in QUEUE_ORDERS:
-            raise ValueError(f"{role}.router.queue_order={order!r} must be one "
-                             f"of {', '.join(QUEUE_ORDERS)}")
-        if order.lower() == ORDER_PRIORITY:
-            del args["queue_order"]
-        else:
-            args["queue_order"] = order.lower()
-    for pooled_key in seat_options:
-        if ctx_args.get(pooled_key) is not None:
-            raise ValueError(
-                f"context_servers.router.{pooled_key} is a generation router "
-                "option (pooled generation dispatch); remove it, or set it on "
-                "generation_servers.router together with max_requests_per_server"
-            )
-        if (gen_args.get(pooled_key) is not None
-                and gen_args.get("max_requests_per_server") is None):
-            raise ValueError(f"generation_servers.router.{pooled_key} needs "
-                             "max_requests_per_server")
+    for role, config in (("context_servers", ctx_router_config),
+                         ("generation_servers", gen_router_config)):
+        args = config.args if config is not None else {}
+        builtin = _is_builtin_router(config)
+        if builtin:
+            for pooled_key in POOLED_DISPATCH_OPTIONS[1:]:
+                if pooled_key in args and args[pooled_key] is None:
+                    del args[pooled_key]
+            order = args.get("queue_order")
+            if order is not None and (not isinstance(order, str)
+                                      or order.lower() not in QUEUE_ORDERS):
+                raise ValueError(f"{role}.router.queue_order={order!r} must "
+                                 f"be one of {', '.join(QUEUE_ORDERS)}")
+            if order is not None and order.lower() == ORDER_PRIORITY:
+                del args["queue_order"]
+            elif order is not None:
+                args["queue_order"] = order.lower()
+        for pooled_key in (POOLED_DISPATCH_OPTIONS[1:] if builtin else
+                           ("max_queue_wait_s", )):
+            if args.get(pooled_key) is None:
+                continue
+            if role == "context_servers":
+                raise ValueError(
+                    f"context_servers.router.{pooled_key} is a generation "
+                    "router option (pooled generation dispatch); remove it, or "
+                    "set it on generation_servers.router together with "
+                    "max_requests_per_server")
+            if args.get("max_requests_per_server") is None:
+                raise ValueError(f"generation_servers.router.{pooled_key} "
+                                 "needs max_requests_per_server")
+    gen_args = gen_router_config.args if gen_router_config is not None else {}
+    if not _is_builtin_router(gen_router_config):
+        return
     max_queue_wait_s = gen_args.get("max_queue_wait_s")
     if max_queue_wait_s is not None and not is_positive_number(
             max_queue_wait_s):
