@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import math
 import os
 import platform
@@ -160,6 +161,60 @@ def warmup_named_allreduce_topologies(model: nn.Module) -> None:
     with monitor_startup.region(monitor_names.REGION_TORCH_DISTRIBUTED_NCCL):
         for group_name in sorted(mappings):
             _warmup_named_allreduce_topology(mappings[group_name], group_name)
+
+
+@functools.lru_cache(maxsize=None)
+def _local_devices_support_nvlink(local_devices: Tuple[int, ...]) -> bool:
+    """Return whether every pair of local CUDA devices has NVLink P2P access.
+
+    Falls back to True when CUDA or NVML cannot answer so callers keep
+    existing workspace behavior in restricted environments.
+    """
+    if len(local_devices) <= 1 or not torch.cuda.is_available():
+        return True
+    try:
+        import pynvml
+    except ImportError:
+        return True
+    try:
+        MnnvlMemory._ensure_nvml_initialized()
+        handles = [
+            MnnvlMemory._nvml_device_handle(dev_id) for dev_id in local_devices
+        ]
+        for i in range(len(handles)):
+            for j in range(i + 1, len(handles)):
+                status = pynvml.nvmlDeviceGetP2PStatus(
+                    handles[i],
+                    handles[j],
+                    pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+                )
+                if status not in (pynvml.NVML_P2P_STATUS_OK,
+                                  pynvml.NVML_P2P_STATUS_UNKNOWN):
+                    logger.info_once(
+                        "Skipping custom AllReduce IPC workspace: TP devices "
+                        f"{list(local_devices)} do not have full NVLink P2P "
+                        f"(NVML status={status}); AllReduce uses NCCL.",
+                        key=("allreduce_no_nvlink_workspace", local_devices),
+                    )
+                    return False
+    except (pynvml.NVMLError, RuntimeError, OSError, ValueError,
+            AssertionError):
+        return True
+    return True
+
+
+def _tp_group_supports_nvlink(mapping: Mapping) -> bool:
+    """Return whether intra-node NVLink P2P is available across mapping.tp_group."""
+    if mapping.tp_size <= 1:
+        return False
+    if any(
+            mapping.get_node_rank(rank) != mapping.node_rank
+            for rank in mapping.tp_group):
+        return False
+    local_devices = tuple(
+        sorted({mapping.get_local_rank(rank)
+                for rank in mapping.tp_group}))
+    return _local_devices_support_nvlink(local_devices)
 
 
 def get_allreduce_workspace(mapping: Mapping) -> torch.LongTensor:
@@ -1504,9 +1559,10 @@ class AllReduce(nn.Module):
             if self.strategy != AllReduceStrategy.UB:
                 if self.strategy == AllReduceStrategy.LOWPRECISION:
                     allocate_low_presicion_allreduce_workspace(self.mapping)
-                if self.strategy not in (AllReduceStrategy.UB,
-                                         AllReduceStrategy.NCCL,
-                                         AllReduceStrategy.NCCL_SYMMETRIC):
+                if (self.strategy
+                        not in (AllReduceStrategy.UB, AllReduceStrategy.NCCL,
+                                AllReduceStrategy.NCCL_SYMMETRIC)
+                        and _tp_group_supports_nvlink(self.mapping)):
                     self.workspace = get_allreduce_workspace(self.mapping)
 
             # Initialize MNNVL if using AUTO or MNNVL strategy

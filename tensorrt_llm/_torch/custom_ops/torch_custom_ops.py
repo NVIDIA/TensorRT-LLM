@@ -3234,6 +3234,9 @@ class AllReduceRunner(TunableRunner):
             )
         if self.exclude_nccl_symmetric:
             valid_strategies = [AllReduceStrategy.NCCL.value]
+        # Custom ONESHOT/TWOSHOT kernels require an allocated IPC workspace.
+        if len(inputs) > 5 and inputs[5] is None:
+            return valid_strategies
         # Fallback in allreduceOp is set to NCCL_SYMMETRIC as default
         # So we need to check if the workspace size is too large to avoid hanging.
         workspace_size = inputs[0].numel() * inputs[0].element_size()
