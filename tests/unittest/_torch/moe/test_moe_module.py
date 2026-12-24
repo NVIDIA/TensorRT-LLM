@@ -1123,7 +1123,8 @@ def _dedup_worker_entry(*args: object) -> None:
         return ids, torch.ones_like(ids, dtype=torch.float32)
 
     with (
-        patch(__name__ + "._create_model_config", configure),
+        # MPI workers deserialize these functions by value without importing the test module.
+        patch.dict(globals(), {"_create_model_config": configure}),
         patch.object(DeepSeekV3MoeRoutingMethod, "apply", routes),
         patch.object(mega, "_default_megamoe_tactic_for_key", select),
         patch.object(mega, "_MEGAMOE_LAUNCHED_TACTICS", {}),
