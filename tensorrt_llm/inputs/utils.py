@@ -10,8 +10,8 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import (Any, Callable, Collection, Coroutine, Dict, Iterable, List,
-                    NamedTuple, Optional, Tuple, TypedDict, Union)
-from urllib.parse import urlparse
+                    NamedTuple, NoReturn, Optional, Tuple, TypedDict, Union)
+from urllib.parse import ParseResult, urlparse
 
 import numpy as np
 import soundfile
@@ -48,10 +48,12 @@ from tensorrt_llm.inputs.registry import (INPUT_PROCESSOR_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.inputs.tensor_payload import \
     async_load_base64_tensor as async_load_base64_tensor
+from tensorrt_llm.inputs.tensor_payload import base64_encoded_len
 from tensorrt_llm.inputs.tensor_payload import \
     load_base64_tensor as load_base64_tensor
 from tensorrt_llm.inputs.tensor_payload import \
     load_base64_tensor_sized as load_base64_tensor_sized
+from tensorrt_llm.inputs.tensor_payload import max_base64_line_breaks
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
 from tensorrt_llm.metrics.perf_utils import _time_input_processing
 from tensorrt_llm.tokenizer import TokenizerBase, TransformersTokenizer
@@ -62,7 +64,7 @@ from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
 logger = logging.get_logger(__name__)
 
 
-def load_base64_image(parsed_url: str) -> Image.Image:
+def load_base64_image(parsed_url: ParseResult) -> Image.Image:
     data_spec, data = parsed_url.path.split(",", 1)
     media_type, data_type = data_spec.split(";", 1)
 
@@ -389,6 +391,16 @@ def close_pending_loads(items: Iterable[Any]) -> None:
             item.close()
 
 
+def _raise_embedding_limit(max_bytes: int, setting: Optional[str],
+                           min_part_bytes: int) -> NoReturn:
+    """Refuse a request whose embeddings parts exceed ``max_bytes``."""
+    source = f" set by {setting}" if setting else ""
+    floor = (f"; each part counts as at least {min_part_bytes} bytes"
+             if min_part_bytes else "")
+    raise ValueError(f"Embedding payloads in this request exceed the "
+                     f"{max_bytes}-byte limit{source}{floor}.")
+
+
 class MultimodalDataTracker:
     """Tracks and manages multimodal data for both sync and async processing."""
 
@@ -419,6 +431,8 @@ class MultimodalDataTracker:
         self._placeholder_order: list[dict[str, Union[str, int]]] = []
         # Base64 characters charged for the request's embeddings parts so far.
         self._embedding_payload_chars = 0
+        # Decoded bytes of the request's embeddings parts so far.
+        self._embedding_decoded_bytes = 0
         # Embeddings parts of this request that may decode at once, so one
         # request cannot queue thousands of jobs on the shared media pool.
         self.embedding_decode_slots = asyncio.Semaphore(8)
@@ -445,6 +459,11 @@ class MultimodalDataTracker:
             **request.get("video", {}), "select_video_frames": selector
         }
         return request
+
+    @property
+    def multimodal_server_config(self) -> MultimodalServerConfig:
+        """The server's multimodal config: decode options and embeddings limit."""
+        return self._multimodal_server_config
 
     @property
     def request_media_io_kwargs(self) -> Optional[Dict[str, Dict[str, Any]]]:
@@ -534,23 +553,40 @@ class MultimodalDataTracker:
                                  min_part_bytes: int = 0) -> None:
         """Charge a base64 embeddings payload against the request's byte limit.
 
-        Each payload counts as at least `min_part_bytes` decoded bytes, so the
-        limit also bounds how many parts a request carries. Raises
-        `ValueError` once the request's payloads together could decode to more
-        than `max_bytes`, before any of them is decoded. `setting` names where
-        the limit is configured, for the error message.
+        This is a preliminary estimate before decoding; `charge_decoded_embedding`
+        then charges each decoded archive. Each payload counts as at
+        least `min_part_bytes` decoded bytes, so the limit also bounds how many
+        parts a request carries. Raises `ValueError` once the request's
+        payloads together, less the most line breaks they could hold, exceed
+        `max_bytes` in base64. `setting` names where the limit is configured,
+        for the error message.
         """
         if not self._charge_embeddings:
             return
-        self._embedding_payload_chars += max(num_chars, min_part_bytes * 4 // 3)
-        max_chars = 4 * ((max_bytes + 2) // 3)
-        if self._embedding_payload_chars > max_chars:
-            source = f" set by {setting}" if setting else ""
-            floor = (f"; each part counts as at least {min_part_bytes} bytes"
-                     if min_part_bytes else "")
-            raise ValueError(
-                f"Embedding payloads in this request exceed the {max_bytes}-"
-                f"byte limit{source}{floor}.")
+        # A part's line breaks are not charged, but it never counts below
+        # the minimum.
+        self._embedding_payload_chars += max(
+            num_chars - max_base64_line_breaks(num_chars),
+            min_part_bytes * 4 // 3)
+        if self._embedding_payload_chars > base64_encoded_len(max_bytes):
+            _raise_embedding_limit(max_bytes, setting, min_part_bytes)
+
+    def charge_decoded_embedding(self,
+                                 num_bytes: int,
+                                 max_bytes: int,
+                                 *,
+                                 setting: Optional[str] = None,
+                                 min_part_bytes: int = 0) -> None:
+        """Charge a decoded embeddings archive against the request's byte limit.
+
+        The archive counts as at least `min_part_bytes`. Raises `ValueError`
+        once the request's decoded embeddings together exceed `max_bytes`.
+        """
+        if not self._charge_embeddings:
+            return
+        self._embedding_decoded_bytes += max(num_bytes, min_part_bytes)
+        if self._embedding_decoded_bytes > max_bytes:
+            _raise_embedding_limit(max_bytes, setting, min_part_bytes)
 
     def add_data(self,
                  media_type: str,

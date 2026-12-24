@@ -63,7 +63,7 @@ if torch.cuda.device_count() >= _WORLD:
     from _torch.moe.test_moe_module import moe_multi_gpu_executor  # noqa: F401
 
 if torch.cuda.device_count() >= _WORLD_SIZE:
-    from mpi4py.futures import MPIPoolExecutor
+    from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 
 if torch.cuda.device_count() >= min(_WORLD_SIZE, _WORLD):
     from mpi4py import MPI
@@ -108,6 +108,7 @@ def _run_quantized_combine() -> None:
         mapping=mapping,
         quant_config=quant_config,
         moe_backend="MEGAMOE_CUTEDSL",
+        use_low_precision_moe_combine=True,
         max_num_tokens=max_rung,
         moe_max_num_tokens=max_rung,
     )
@@ -116,7 +117,7 @@ def _run_quantized_combine() -> None:
         torch.inference_mode(),
         pytest.MonkeyPatch.context() as env,
     ):
-        env.setenv("MEGAMOE_COMBINE_FORMAT", "16e2m1xbf16")
+        env.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
         torch.manual_seed(1701)
         quantizer = NVFP4QuantizeUtil(
             num_experts=_NUM_EXPERTS,
@@ -177,7 +178,7 @@ def test_megamoe_quantized_combine_tactics_bitwise() -> None:
         return
     if mpi_world_size() > 1:
         pytest.skip(f"Requires MPI world size {_WORLD_SIZE} or a single process")
-    with MPIPoolExecutor(
+    with create_mpi_pool_executor(
         max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
     ) as executor:
         results = [executor.submit(_run_quantized_combine) for _ in range(_WORLD_SIZE)]

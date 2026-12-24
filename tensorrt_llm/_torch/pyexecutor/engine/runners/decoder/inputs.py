@@ -23,6 +23,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.distributed import Distributed, allgather
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
 from tensorrt_llm._torch.metadata import KVCacheParams
@@ -36,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
+    DSparkCUDAGraphRunner,
     get_mrope_dummy_seq_slot,
 )
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
@@ -608,11 +610,12 @@ class DecoderInputPreparer:
             )
             from tensorrt_llm.version import __version__ as trtllm_version
 
+            dspark_config: DSparkDecodingConfig = spec_config
             self._dspark_sps_cost_table = load_runtime_sps_cost_table(
                 table_path,
                 graph_batch_sizes=self._config.cuda_graph_batch_sizes,
-                max_draft_len=int(spec_config.max_draft_len),
-                minimum_predicted_gain=float(spec_config.confidence_min_predicted_gain),
+                max_draft_len=int(dspark_config.max_draft_len),
+                minimum_predicted_gain=float(dspark_config.confidence_min_predicted_gain),
                 live_setup=CostTableSetup(
                     gpu=torch.cuda.get_device_name(self._buffers.input_ids_cuda.device),
                     world_size=int(self.mapping.world_size),
@@ -1142,6 +1145,9 @@ class DecoderInputPreparer:
             stage_rng = False
             if self.runtime_hooks.pack_spec_rng_uploads:
                 stage_rng = True
+            numa_local_pinned_buffers = False
+            if self.runtime_hooks.numa_local_pinned_buffers:
+                numa_local_pinned_buffers = True
             graph_widths = ()
             if self._config.steady_decode_prepare and spec_config.draft_len_schedule:
                 mapping = cuda_graph_runner.dynamic_draft_len_mapping or {}
@@ -1166,6 +1172,7 @@ class DecoderInputPreparer:
                 ),
                 steady_decode_prepare=self._config.steady_decode_prepare,
                 stage_rng=stage_rng,
+                numa_local_pinned_buffers=numa_local_pinned_buffers,
             )
 
     @property
@@ -2952,6 +2959,7 @@ class DecoderInputPreparer:
             # Graph padding normally reuses an existing input buffer. An idle
             # rank has no real row to initialize that buffer on its first step.
             input_ids = [1] * len(position_ids)
+            host.lists.unwritten_input_id_rows.clear()
         num_tokens = len(input_ids)
         num_draft_tokens = len(draft_tokens)
         total_num_tokens = len(position_ids)
@@ -2978,13 +2986,26 @@ class DecoderInputPreparer:
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
-            input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(self._buffers.input_ids_cuda[:num_tokens], input_ids)
+            input_ids_t = torch.tensor(
+                input_ids,
+                dtype=torch.int,
+                pin_memory=prefer_pinned() and not device_copy.merges_now(CopySite.INPUT_IDS),
+            )
+            device_copy.copy(
+                CopySite.INPUT_IDS, self._buffers.input_ids_cuda[:num_tokens], input_ids_t
+            )
 
         if num_draft_tokens > 0 and not staged:
-            draft_tokens = torch.tensor(draft_tokens, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(
-                self._buffers.draft_tokens_cuda[: len(draft_tokens)], draft_tokens
+            draft_tokens_t = torch.tensor(
+                draft_tokens,
+                dtype=torch.int,
+                pin_memory=prefer_pinned()
+                and not device_copy.merges_now(CopySite.INPUT_DRAFT_TOKENS),
+            )
+            device_copy.copy(
+                CopySite.INPUT_DRAFT_TOKENS,
+                self._buffers.draft_tokens_cuda[: len(draft_tokens_t)],
+                draft_tokens_t,
             )
         step_fold = (
             self.runtime_hooks.spec_step_fold
@@ -3860,7 +3881,7 @@ class DecoderInputPreparer:
         the latest record.
         """
         if self._prepare_inputs_event is None:
-            self._prepare_inputs_event = torch.cuda.Event()
+            self._prepare_inputs_event = host_completion_event("fence")
         self._prepare_inputs_event.record(current_cuda_stream())
 
     def wait_for_input_copy(self) -> None:
@@ -4314,7 +4335,7 @@ class DecoderInputPreparer:
         the remaining low/high rows without publishing output or KV ownership
         for a real request.
         """
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         # Cleared on entry so every early return leaves no stale value: a
         # bucket carried over from a previous step would key into the wrong
         # graph. The padded row count follows the same rule.
@@ -4526,7 +4547,7 @@ class DecoderInputPreparer:
             select_windows_device,
         )
 
-        runner = self.cuda_graph_runner
+        runner: DSparkCUDAGraphRunner = self.cuda_graph_runner
         budget = self._dspark_device_budget
         self._dspark_device_budget = None
         if budget is None or runner.agreed_ragged_bucket is None:

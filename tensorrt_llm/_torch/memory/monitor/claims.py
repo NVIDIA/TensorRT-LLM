@@ -45,6 +45,7 @@ __all__ = [
     "claim_attention_metadata",
     "claim_buffer_pool",
     "claim_module_memory",
+    "claim_sampler_runtime",
     "claimed_modules",
     "claimed_runtime_storage_spans",
     "claimed_runtime_storages",
@@ -132,6 +133,97 @@ _ATTENTION_WORKSPACE_LIST_ATTRS = (
 )
 
 
+_PLAN_STATE_TENSOR_ATTRS = (
+    "route_workspace",
+    "row_route_offsets",
+    "dummy_kv_valid_bits",
+    "sage_scales",
+)
+_SHARED_PREFIX_FA4_TENSOR_ATTRS = (
+    "q",
+    "out",
+    "lse",
+    "block_tables",
+    "seq_lens",
+    "cum_q",
+    "cum_kv",
+    "table",
+    "tail_lens",
+    "perm",
+    "shared",
+    "empty",
+)
+
+
+def _collect_nested_tensors(
+    obj: object,
+    found: list[_StorageSpan],
+    label: str,
+    device_index: int | None,
+    *,
+    max_depth: int = 3,
+) -> None:
+    """Collect CUDA tensors from shallow dict/list/tuple workspace and plan containers."""
+    if isinstance(obj, torch.Tensor):
+        _append_storage_span(found, obj, label, device_index=device_index)
+        return
+    if max_depth <= 0:
+        return
+    if isinstance(obj, dict):
+        for val in list(obj.values()):
+            _collect_nested_tensors(val, found, label, device_index, max_depth=max_depth - 1)
+    elif isinstance(obj, (list, tuple)):
+        for val in list(obj):
+            _collect_nested_tensors(val, found, label, device_index, max_depth=max_depth - 1)
+    else:
+        # PrimTS sparse MLA / DSA plans retain a wrapper whose workspace_buffer may
+        # still point to an older CUDA allocation after the shared workspace grows,
+        # and DSA plans also carry a graph-stable `lengths` device tensor.
+        wrapper = getattr(obj, "wrapper", None)
+        if wrapper is not None:
+            wrapper_ws = getattr(wrapper, "workspace_buffer", None)
+            if isinstance(wrapper_ws, torch.Tensor):
+                _append_storage_span(found, wrapper_ws, label, device_index=device_index)
+        lengths = getattr(obj, "lengths", None)
+        if isinstance(lengths, torch.Tensor):
+            _append_storage_span(found, lengths, label, device_index=device_index)
+        # Block-sparse PrimTS wrappers expose tensor workspaces via plan_state / captured_plan_states.
+        plan_state = getattr(obj, "plan_state", None)
+        if plan_state is not None:
+            for attr in _PLAN_STATE_TENSOR_ATTRS:
+                val = getattr(plan_state, attr, None)
+                if isinstance(val, torch.Tensor):
+                    _append_storage_span(found, val, label, device_index=device_index)
+        captured_states = getattr(obj, "captured_plan_states", None)
+        if isinstance(captured_states, dict):
+            for state in list(captured_states.values()):
+                for attr in _PLAN_STATE_TENSOR_ATTRS:
+                    val = getattr(state, attr, None)
+                    if isinstance(val, torch.Tensor):
+                        _append_storage_span(found, val, label, device_index=device_index)
+        # Shared-prefix FA4 (_SamplingState) holds fixed-address step buffers under buffers.{prefix,tail}.
+        step_buffers = getattr(obj, "buffers", None)
+        if step_buffers is not None:
+            for attr in ("perm", "shared", "empty"):
+                val = getattr(step_buffers, attr, None)
+                if isinstance(val, torch.Tensor):
+                    _append_storage_span(found, val, label, device_index=device_index)
+            for sub_attr in ("prefix", "tail"):
+                sub = getattr(step_buffers, sub_attr, None)
+                if sub is None:
+                    continue
+                for attr in _SHARED_PREFIX_FA4_TENSOR_ATTRS:
+                    val = getattr(sub, attr, None)
+                    if isinstance(val, torch.Tensor):
+                        _append_storage_span(found, val, label, device_index=device_index)
+                for nested_attr in ("split_workspace", "split_tables"):
+                    nested = getattr(sub, nested_attr, None)
+                    if nested is not None:
+                        _collect_nested_tensors(
+                            nested, found, label, device_index, max_depth=max_depth - 1
+                        )
+
+
 def _collect_attention_workspace_pointers(
     metadata: object,
     found: list[_StorageSpan],
@@ -148,7 +240,7 @@ def _collect_attention_workspace_pointers(
             for item in list(items):
                 if isinstance(item, torch.Tensor):
                     _append_storage_span(found, item, label, device_index=device_index)
-    # CSA2 retains per-tile and per-family native scratch workspaces on metadata.
+    # CSA2 retains per-tile, per-family, PrimTS arena, indexer, and scratch buffers on metadata.
     tiles = getattr(metadata, "_csa2_query_tiles", None)
     if isinstance(tiles, dict):
         for tile in list(tiles.values()):
@@ -156,11 +248,42 @@ def _collect_attention_workspace_pointers(
                 val = getattr(tile, attr, None)
                 if isinstance(val, torch.Tensor):
                     _append_storage_span(found, val, label, device_index=device_index)
-    family_workspaces = getattr(metadata, "_csa2_family_workspaces", None)
-    if isinstance(family_workspaces, dict):
-        for val in list(family_workspaces.values()):
-            if isinstance(val, torch.Tensor):
+    for dict_attr in (
+        "_csa2_family_workspaces",
+        "_csa2_prims_ts_arenas",
+        "_csa2_indexer_workspaces",
+    ):
+        container = getattr(metadata, dict_attr, None)
+        if isinstance(container, dict):
+            _collect_nested_tensors(container, found, label, device_index)
+    # CSA2TrtllmMetadata._bind_swa_pages also caches views of kv_cache_block_offsets
+    # in _csa2_buffers; claim only the buffers CSA2 allocates, which own their storage.
+    scratch = getattr(metadata, "_csa2_buffers", None)
+    if isinstance(scratch, dict):
+        for val in list(scratch.values()):
+            if (
+                isinstance(val, torch.Tensor)
+                and val.storage_offset() == 0
+                and val.untyped_storage().nbytes() == val.numel() * val.element_size()
+            ):
                 _append_storage_span(found, val, label, device_index=device_index)
+    # FMHA plan caches (PrimTS sparse MLA / DSA / CSA2 / block-sparse / shared-prefix).
+    plan_caches = getattr(metadata, "fmha_plan_caches", None)
+    if isinstance(plan_caches, dict):
+        _collect_nested_tensors(plan_caches, found, label, device_index)
+    # beam_shared_prefix._float_workspace keeps one float workspace per KV cache manager;
+    # look up only this claimed metadata's manager to avoid cross-executor leakage and
+    # concurrent WeakKeyDictionary iteration races.
+    beam_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix")
+    beam_workspaces = getattr(beam_mod, "_float_workspace", None) if beam_mod is not None else None
+    manager = getattr(metadata, "kv_cache_manager", None)
+    if beam_workspaces is not None and manager is not None:
+        try:
+            workspace = beam_workspaces.get(manager)
+        except TypeError:
+            workspace = None
+        if isinstance(workspace, torch.Tensor):
+            _append_storage_span(found, workspace, label, device_index=device_index)
 
 
 def _collect_attention_cross_buffer_pointers(
@@ -241,6 +364,40 @@ def _collect_process_backend_workspaces(
                 if isinstance(val, torch.Tensor):
                     _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
 
+    gqa_split_mod = sys.modules.get(
+        "tensorrt_llm._torch.attention.backends.fmha.gqa_split_kv_decode"
+    )
+    gqa_split_bufs = getattr(gqa_split_mod, "_BUFFERS", None) if gqa_split_mod is not None else None
+    if isinstance(gqa_split_bufs, dict):
+        _collect_nested_tensors(gqa_split_bufs, found, ATTENTION_WORKSPACE, device_index)
+
+    gqa_rep_mod = sys.modules.get(
+        "tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica_fused"
+    )
+    gqa_rep_states = getattr(gqa_rep_mod, "_STATES", None) if gqa_rep_mod is not None else None
+    if isinstance(gqa_rep_states, dict):
+        for state in list(gqa_rep_states.values()):
+            for attr in ("workspace", "counters"):
+                val = getattr(state, attr, None)
+                if isinstance(val, torch.Tensor):
+                    _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
+
+    gqa_partial_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica")
+    gqa_partials = (
+        getattr(gqa_partial_mod, "_PUSHED_PARTIAL_PLACEHOLDERS", None)
+        if gqa_partial_mod is not None
+        else None
+    )
+    if isinstance(gqa_partials, dict):
+        _collect_nested_tensors(gqa_partials, found, ATTENTION_WORKSPACE, device_index)
+
+    mp_mod = sys.modules.get(
+        "tensorrt_llm._torch.attention.backends.sparse.mixed_precision_high_rows"
+    )
+    mp_claims = getattr(mp_mod, "_overlay_claims", None) if mp_mod is not None else None
+    if isinstance(mp_claims, dict):
+        _collect_nested_tensors(mp_claims, found, ATTENTION_WORKSPACE, device_index)
+
 
 def _prune_dead_owners_locked() -> None:
     """Drop dead weak references from ``_claimed_owners`` and reset the prune watermark."""
@@ -278,6 +435,60 @@ def forget_claims_of(token: object) -> None:
         stale = [key for key, (owner_token, _) in _claimed_owners.items() if owner_token is token]
         for key in stale:
             del _claimed_owners[key]
+
+
+def _collect_sampler_runtime_pointers(
+    sampler: object,
+    found: list[_StorageSpan],
+    label: str,
+    device_index: int | None,
+) -> None:
+    """Collect lazy serving-time CUDA tensors owned by ``TorchSampler``."""
+    penalty_handler = getattr(sampler, "_penalty_handler", None)
+    penalty_store = getattr(penalty_handler, "store", None) if penalty_handler is not None else None
+    if penalty_store is not None:
+        for attr in (
+            "counts_cuda",
+            "presence_prefix_cuda",
+            "request_offsets_cuda",
+            "request_num_steps_cuda",
+            "request_num_beams_cuda",
+        ):
+            val = getattr(penalty_store, attr, None)
+            if isinstance(val, torch.Tensor):
+                _append_storage_span(found, val, label, device_index=device_index)
+
+    bias_cache = getattr(sampler, "_embedding_bias_cache", None)
+    if bias_cache is not None:
+        slot_allocations = getattr(bias_cache, "_slot_allocations", None)
+        if isinstance(slot_allocations, dict):
+            seen_ids: set[int] = set()
+            for alloc in list(slot_allocations.values()):
+                tensor = getattr(alloc, "tensor", None)
+                if isinstance(tensor, torch.Tensor) and id(tensor) not in seen_ids:
+                    seen_ids.add(id(tensor))
+                    _append_storage_span(found, tensor, label, device_index=device_index)
+        batch_meta = getattr(bias_cache, "_cached_batch_meta", None)
+        if isinstance(batch_meta, torch.Tensor):
+            _append_storage_span(found, batch_meta, label, device_index=device_index)
+
+
+def claim_sampler_runtime(sampler: object) -> bool:
+    """Attribute lazily-allocated CUDA tensors owned by ``sampler`` to ``"sampler"``.
+
+    Covers serving-time lazy allocations created after startup tag freezing
+    (``PenaltyStore`` occurrence workspaces and ``EmbeddingBiasCache`` packed
+    bias buffers).
+
+    Args:
+        sampler: Sampler instance whose lazy CUDA tensors should be attributed
+            to ``Category.SAMPLER`` when a memory report is built.
+
+    Returns:
+        ``True`` if ``sampler`` was weakly registered, ``False`` if it cannot be
+        weakly referenced or belongs to an unmonitored executor.
+    """
+    return _claim_owner(sampler, _collect_sampler_runtime_pointers, "sampler")
 
 
 def claim_buffer_pool(pool: Buffers) -> bool:

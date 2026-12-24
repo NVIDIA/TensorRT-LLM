@@ -46,6 +46,8 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+from tensorrt_llm.executor.whisper_suppress import attach_whisper_suppress_tokens
+from tensorrt_llm.executor.worker_capabilities import resolve_worker_vocab_size
 from tensorrt_llm.logger import logger
 
 from ..ipc import RawServeEngineFrame
@@ -412,6 +414,14 @@ def dump_wire_stats_if_configured() -> None:
         logger.warning("Failed to write serve_engine ZMQ wire stats to %s: %s", target, exc)
 
 
+class BoundedSendTimeoutError(RuntimeError):
+    """The result lane did not accept a frame before the deadline."""
+
+
+class FrontendPermissionError(StrictProtoWireError):
+    """The frontend requested an operation that only the owner can perform."""
+
+
 def send_raw_proto(
     queue_obj: object,
     channel_tag: int | ChannelTag,
@@ -421,6 +431,7 @@ def send_raw_proto(
     strict: bool | None = None,
     request_sender: object = None,
     on_drop: Callable[[], None] | None = None,
+    timeout_ms: int | None = None,
 ) -> int:
     """Sign ``msg`` into a serve_engine.v1 frame and send it on a ZeroMqQueue / FusedIpcQueue.
 
@@ -464,6 +475,9 @@ def send_raw_proto(
             accepted = request_sender.send(frame)
         if accepted is False:
             return 0
+    elif timeout_ms is not None:
+        if not zmq_q.send_raw_noblock(raw, timeout_ms=timeout_ms):
+            raise BoundedSendTimeoutError(f"Result lane {sub_tag} timed out after {timeout_ms} ms")
     else:
         zmq_q.send_raw(raw)
     delivered_flag = getattr(_SEND_DELIVERED, "flag", None)
@@ -480,7 +494,7 @@ def send_raw_proto(
 
 
 def send_shutdown_sentinel(
-    queue_obj: object, sub_tag: int = 0, *, strict: bool | None = None
+    queue_obj: object, sub_tag: int = 0, *, strict: bool | None = None, timeout_ms: int = 500
 ) -> bool:
     """Send a SHUTDOWN_SENTINEL frame, or a pickled None in auto mode without an HMAC key.
 
@@ -501,8 +515,8 @@ def send_shutdown_sentinel(
         return True if res is None else bool(res)
     raw = pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, sub_tag, b"", hmac_key)
     # Like the pickled sentinel, never block indefinitely on a peer that has already gone away,
-    # while allowing a bounded 500ms budget for lazy connect handshakes and transient HWM pressure.
-    if zmq_q.send_raw_noblock(raw, timeout_ms=500):
+    # while allowing a bounded budget for lazy connect handshakes and transient HWM pressure.
+    if zmq_q.send_raw_noblock(raw, timeout_ms=timeout_ms):
         _bump_stat("proto_frames_sent")
         return True
     return False
@@ -721,6 +735,7 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         sp.n = orig_n
         sp.best_of = orig_best_of
     sp._decoder_output_token_prefix = tuple(s.get("decoder_output_token_prefix", ()))
+    sp._begin_suppress_token_ids = tuple(st.get("begin_suppress_token_ids", ()))
     # The contract carries stop and bad words as token sequences only. The rank-0 worker reads
     # them through _get_stop_words / _get_bad_words, which return _stop_word_ids / _bad_word_ids
     # only while ``stop`` / ``bad`` is set, so one non-empty placeholder string per sequence is
@@ -770,6 +785,12 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     from tensorrt_llm.scheduling_params import SchedulingParams
 
     sp = _build_native_sampling_params(dreq)
+    attach_whisper_suppress_tokens(
+        sp,
+        dreq.stop.get("suppress_token_ids", ()),
+        sp._begin_suppress_token_ids,
+        vocab_size=resolve_worker_vocab_size(worker),
+    )
 
     # Reconstruct sparse logit_bias as the native EmbeddingBias tuple of (token_id, bias) pairs.
     # base_worker passes sparse tuples straight to PyExecutor._validate_embedding_bias, which
@@ -1420,12 +1441,18 @@ def worker_decode_raw_frame(
     from tensorrt_llm.executor.request import CancellingRequest
 
     tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
+    config = getattr(worker, "supervised_config", None)
+    if tag == ChannelTag.SHUTDOWN_SENTINEL:
+        if config is not None:
+            raise FrontendPermissionError("Frontend shutdown is forbidden")
+        _bump_stat("proto_frames_recv")
+        return [None]
+    if config is not None and tag != ChannelTag.CLIENT_MESSAGE:
+        raise FrontendPermissionError(f"Forbidden frontend request tag {tag!r}")
     if tag == ChannelTag.CONTROL_REQUEST:
         _bump_stat("control_frames_recv")
         return [decode_profile_control_payload(sub_tag, payload)]
     _bump_stat("proto_frames_recv")
-    if tag == ChannelTag.SHUTDOWN_SENTINEL:
-        return [None]
     if tag != ChannelTag.CLIENT_MESSAGE:
         raise StrictProtoWireError(f"Worker expected CLIENT_MESSAGE frame, got {tag!r}")
 
@@ -1447,6 +1474,8 @@ def worker_decode_raw_frame(
             for req in requests
         ]
     if kind == "cancel_batch":
+        if config is not None and cmsg.cancel_batch.all:
+            raise FrontendPermissionError("Frontend cancel-all is forbidden")
         cb = decode_cancel_batch(cmsg.cancel_batch)
         handles: list[int] = []
         seen_handles: set[int] = set()
@@ -2075,6 +2104,9 @@ def worker_publish_responses(
     HMAC key raises.
     """
     global _WORKER_ITER_COUNTER
+    config = getattr(worker, "supervised_config", None)
+    if config is not None:
+        mode = "strict"
     if mode == "off":
         return False
     strict = mode == "strict"
@@ -2939,7 +2971,12 @@ def worker_publish_responses(
         try:
             target_q = lanes[fid] if lanes is not None else worker.result_queue
             sent = send_raw_proto(
-                target_q, ChannelTag.SERVER_MESSAGE, fid, smsg_bytes, strict=strict
+                target_q,
+                ChannelTag.SERVER_MESSAGE,
+                fid,
+                smsg_bytes,
+                strict=strict,
+                **({"timeout_ms": config.bounded_send_timeout_ms} if config is not None else {}),
             )
         except BaseException:
             lane_delivered = sent != 0 or delivered_flag[0]

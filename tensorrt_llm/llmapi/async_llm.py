@@ -3,10 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Sequence
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from .llm import LLM
 from .llm_args import ExecutorMemoryType, RayPlacementConfig, RuntimeMemoryStatus
+
+if TYPE_CHECKING:
+    from .engine_client.ray_executor import RayExecutor
 
 
 class AsyncLLM(LLM):
@@ -15,6 +18,8 @@ class AsyncLLM(LLM):
     AsyncLLM uses the Ray orchestrator. Weight-update methods remain available
     for compatibility with existing reinforcement-learning integrations.
     """
+
+    _executor: "RayExecutor"
 
     def __init__(
         self,

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -29,6 +29,7 @@ from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMod
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization import DynamicLinearWeightLoader
+from tensorrt_llm._torch.visual_gen.utils import Modality, modality_tags
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
@@ -459,7 +460,14 @@ class GlmImageAttention(Attention):
             mix_attn_mask[:, :text_seq_length] = text_attn_mask.bool().to(query.device)
             attention_mask = mix_attn_mask
 
-        hidden_states = self._attn_impl(query, key, value, key_padding_mask=attention_mask)
+        token_tags = modality_tags(
+            (Modality.TEXT, text_seq_length),
+            (Modality.VISUAL, image_seq_length),
+            device=query.device,
+        )
+        hidden_states = self._attn_impl(
+            query, key, value, key_padding_mask=attention_mask, token_tags=token_tags
+        )
 
         hidden_states = hidden_states.to(query.dtype)
 
@@ -566,6 +574,14 @@ class GlmImageTransformerBlock(torch.nn.Module):
         return hidden_states, encoder_hidden_states
 
 
+if TYPE_CHECKING:
+
+    class _GlmImageConfig(Protocol):
+        patch_size: int
+        in_channels: int
+        num_train_timesteps: int
+
+
 class GlmImageTransformer2DModel(BaseDiffusionModel):
     def __init__(self, model_config: DiffusionModelConfig) -> None:
         super().__init__(model_config)
@@ -601,7 +617,7 @@ class GlmImageTransformer2DModel(BaseDiffusionModel):
         pooled_projection_dim = 2 * 2 * condition_dim
         inner_dim = num_attention_heads * attention_head_dim
 
-        self.config = type(
+        self.config: "_GlmImageConfig" = type(
             "Config",
             (),
             {
