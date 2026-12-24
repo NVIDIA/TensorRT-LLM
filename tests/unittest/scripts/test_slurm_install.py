@@ -796,7 +796,9 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     openers = _enclosing_blocks(body_lines, netrc_writes[0])
     assert 'stage("Initialize Test") {' in openers
     within_stage = openers[: openers.index('stage("Initialize Test") {')]
-    assert [opener for opener in within_stage if opener.startswith("if")] == []
+    assert [opener for opener in within_stage if opener.startswith("if")] == [
+        "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
+    ]
     assert (
         'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
         in body
@@ -907,7 +909,7 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     assert not [line for line in stage_lines[uploads[1] :] if "jobFiles +=" in line]
     assert _enclosing_blocks(stage_lines, uploads[0])[:2] == [
         "try {",
-        "if (cluster.fatBuilderArgs != null) {",
+        "if (useFatBuilder) {",
     ]
 
     entries = _upload_entries(stage)
@@ -978,7 +980,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         'if (!(fatEarlySubmit.result in ["submitted", "own"])) {'
     )
     assert _enclosing_blocks(stage_lines, fat_netrc_writes[1])[0] == (
-        'if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {'
+        'if (useFatBuilder && fatEarlySubmit.result in ["waiting", "failed"]) {'
     )
 
     # The local copies exist only for the upload.
@@ -1920,3 +1922,55 @@ def test_slurm_env_setup_overrides_single_node_ib_ucx(
         assert vals["UCX_TLS"] == "all"
         assert vals["UCX_NET_DEVICES"] == net_devices
         assert vals["UCX_IB_TRAFFIC_CLASS"] == "41"
+
+
+@pytest.mark.parametrize(
+    "initial_ld_mode",
+    ["unset", "prefix-collision", "trailing-colon"],
+)
+def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
+    tmp_path: Path, initial_ld_mode: str
+) -> None:
+    site_dir = tmp_path / "site"
+    libs_dir = site_dir / "tensorrt_llm" / "libs"
+    ucx_dir = libs_dir / "ucx"
+    ucx_dir.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    expected_extra: str | None = None
+    if initial_ld_mode == "prefix-collision":
+        expected_extra = str(libs_dir / "ucx-extra")
+        env["LD_LIBRARY_PATH"] = expected_extra
+    elif initial_ld_mode == "trailing-colon":
+        expected_extra = str(tmp_path / "existing")
+        env["LD_LIBRARY_PATH"] = f"{expected_extra}:"
+    env["PATH"] = os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath)))
+    env["UCX_TLS"] = "tcp"
+    env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
+    proc = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
+            "&& slurm_setup_runtime_env >/dev/null "
+            '&& printf "LD_LIBRARY_PATH=%s\\nUCX_TLS=%s\\n" "$LD_LIBRARY_PATH" "${UCX_TLS:-}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    values = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+    parts = values["LD_LIBRARY_PATH"].split(":")
+    assert "" not in parts
+    assert parts.count(str(ucx_dir)) == 1
+    assert parts.count(str(libs_dir)) == 1
+    assert parts[0] == str(ucx_dir)
+    if expected_extra is not None:
+        assert expected_extra in parts
+    assert values["UCX_TLS"] == ""

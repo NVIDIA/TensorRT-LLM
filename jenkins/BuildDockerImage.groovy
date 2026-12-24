@@ -134,6 +134,7 @@ def globalVars = [
     (BOLT_PROFILE_BRANCH): "",
     // Release scripts repository as [url: ..., commit: ...], resolved by L0_MergeRequest.
     (TRTLLM_RELEASE_REPO): null,
+    "LLM_DOCKER_IMAGE": null,
 ]
 
 @Field
@@ -1165,6 +1166,9 @@ pipeline {
                             'enableFailFast': false,
                             'globalVars': globalVarsJson,
                         ]
+                        if (globalVars["LLM_DOCKER_IMAGE"]) {
+                            parameters['dockerImage'] = globalVars["LLM_DOCKER_IMAGE"]
+                        }
 
                         echo "Trigger BuildDockerImageSanityTest job, params: ${parameters}"
 
