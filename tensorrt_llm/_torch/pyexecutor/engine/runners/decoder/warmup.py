@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts_mla_warmup import PrimsTSDenseMlaWarmup
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
@@ -599,8 +599,6 @@ class DecoderWarmup:
         )
 
         log_mem_snapshot("warmup/before_warmup")
-        with self._warmup_timer.phase("fmha_module_prewarm"):
-            self._prewarm_fmha_libraries(kv_cache_manager)
         # Compile the DSv4 indexer-Q CuTe DSL kernels before the first
         # collective-bearing forward, so their JIT cost is not charged against the
         # MoE all-to-all completion-flag deadline.
@@ -905,50 +903,6 @@ class DecoderWarmup:
                     f"skipping bucket. {type(e).__name__}: {e}"
                 )
         torch.cuda.synchronize()
-
-    def _prewarm_fmha_libraries(self, kv_cache_manager: KVCacheManager | KVCacheManagerV2) -> None:
-        """Build eligible FMHA modules before the first warmup forward.
-
-        flashinfer builds the module on first use, and MPI workers keep a
-        flashinfer workspace per process by default, so every rank builds its
-        own copy. Under pipeline parallelism the first warmup forward reaches
-        the ranks one after another, so builds left to that forward run in turn
-        and startup grows with the pipeline depth. Building here lets the ranks
-        build at the same time. Without pipeline parallelism there is nothing
-        to overlap. Library-specific hooks decide static layer eligibility.
-        """
-        if self.mapping.pp_size == 1:
-            return
-        from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPrewarmConfig
-
-        config = FmhaPrewarmConfig(
-            dtype=self._config.dtype,
-            kv_cache_dtype=kv_cache_manager.dtype,
-            tokens_per_block=kv_cache_manager.tokens_per_block,
-            extra_tokens_per_block=frozenset(
-                getattr(kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
-            ),
-            context=not self.mapping.has_cp_helix()
-            and not is_decode_only(self.sparse_attention_config),
-            generation=not is_context_only_kv_cache(kv_cache_manager),
-            helix=self.mapping.has_cp_helix(),
-        )
-        attempted: set[type[Fmha]] = set()
-        for module in self.model.modules():
-            # Locality follows retained projection weights, including models
-            # that do not set _weights_removed. Attention backends are plain
-            # attributes, so inspect them without assuming a wrapper or name
-            # (Attention.attn, MLA.mqa/mha, cross or custom attention).
-            if not any(True for _ in module.parameters()):
-                continue
-            for backend in vars(module).values():
-                if isinstance(backend, TrtllmAttention):
-                    backend.prewarm_fmha(config, attempted)
-
-        # Eligibility and build success may differ across TP peers. Every peer
-        # meets here before a forward can start a collective's timeout clock.
-        if self.mapping.tp_size > 1 and self.dist is not None:
-            self.dist.tp_allgather(1)
 
     def _prewarm_cute_dsl_indexer_q(self) -> None:
         """Pre-compile the DSv4 indexer-Q CuTe DSL kernels, then barrier.
@@ -2062,15 +2016,10 @@ class DecoderWarmup:
     def _prewarm_csa2_sparse_indexer(
         self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
     ) -> None:
-        """Compile the DeepGEMM sparse MQA-logits kernels of the CSA2 candidate
-        consumers before the first collective-bearing forward.
+        """Prepare the CSA2 scorer and selectors before collective-bearing forwards.
 
-        Like `_warmup_dg_paged_mqa_logits_metadata` for DSA, this moves
-        deep_gemm's JIT (nvcc/ptxas, several seconds per kernel) out of the
-        warm-up forwards, where it would count against the MoE all-to-all
-        completion deadline. The kernels are specialized on the candidate
-        geometry only, so one compile per kernel covers every layer and batch.
-        Best-effort: a failure here only defers the compile to the first use.
+        DeepGEMM can compile on first use. The optional fused prefill runner
+        stays disabled for this cache if any TP rank cannot prepare it.
         """
         from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
             CSA2CacheManager,
@@ -2081,10 +2030,18 @@ class DecoderWarmup:
 
         from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
             CSA2Indexer,
+            full_prefill_enabled,
+            prewarm_full_prefill_topk,
             prewarm_prefill_topk,
             prewarm_sparse_candidate_kernels,
         )
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+            FULL_PREFILL_MIN_ROWS,
+        )
         from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode, CSA2Params
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.throwaway_topk import (
+            THROWAWAY_TOPK_ENV,
+        )
 
         config = self.model.model_config.pretrained_config
         layout = kv_cache_manager.layout
@@ -2125,9 +2082,33 @@ class DecoderWarmup:
                 widths = []
             if widths:
                 logger.info(f"CSA2 prefill Top-K prewarm compiled widths {widths}")
+            # The fixed workspace reserve already includes the serving runner.
+            serving = self._warmup_timer.purpose != "memory_profiling"
+            enabled = serving and full_prefill_enabled(self.model.model_config)
+            eligible = enabled and self._config.max_num_tokens >= FULL_PREFILL_MIN_ROWS
+            runner = kv_cache_manager.throwaway_topk if eligible else None
+            if eligible and runner is None:
+                runner = prewarm_full_prefill_topk(
+                    kv_cache_manager, self.model.model_config, self.mapping
+                )
         torch.cuda.synchronize()
         if self.mapping.tp_size > 1 and self.dist is not None:
-            self.dist.tp_allgather(1)
+            # All TP ranks must plan the same groups, even when one workspace did not fit.
+            if not all(self.dist.tp_allgather(runner is not None)):
+                if runner is not None:
+                    logger.info(
+                        "A TP peer could not prepare CSA2 fused prefill. Using packed Top-K."
+                    )
+                runner = None
+        kv_cache_manager.throwaway_topk = runner
+        if runner is not None:
+            logger.info(f"CSA2 fused prefill Top-K ready for {runner.num_keys} compressed keys.")
+        elif enabled and os.environ.get(THROWAWAY_TOPK_ENV) == "1":
+            logger.warning_once(
+                "CSA2 fused prefill requires SM103, MXFP4, 32 heads, ratio 2, Top-K 512, "
+                "a large enough local prefix and workspace on all TP ranks.",
+                key="csa2_prefill_unavailable",
+            )
         if compiled:
             logger.info("CSA2 sparse indexer prewarm complete")
 

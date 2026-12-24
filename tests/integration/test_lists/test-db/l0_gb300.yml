@@ -56,7 +56,7 @@ l0_gb300:
   # (single GPU).
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_spec_gpu.py
   - unittest/disaggregated/test_mistral_large4_kv_transfer.py
-  - unittest/_torch/moe/test_nvshmem_ibgda_device_enum.py
+  - unittest/_torch/moe/communication/test_nvshmem_ibgda_device_enum.py
   # ------------- PyTorch tests ---------------
   # EPLB host-accessible memory takes the GPU NUMA path on Grace Blackwell; checks its memory-monitor records.
   - unittest/_torch/memory/test_memory_monitor_native.py::test_eplb_host_accessible_memory_is_recorded
@@ -99,6 +99,9 @@ l0_gb300:
   - unittest/_torch/kernels/parallel/test_fp8_block_scale_low_m_gemm.py::test_prequantized_matches_bf16_kernel
   - unittest/_torch/kernels/parallel/test_locality_domain_utils.py::TestLocalityDomainInitialization::test_initialize_allocators_concurrent_across_devices
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_deco_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_unpadded_ignore_steps_cuda
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_padded_ignore_steps_cuda
   - unittest/_torch/moe/test_moe_sorted_routing.py
   # Qwen3.5 decode kernels: low-M warp-MMA GEMM, TRTLLM-gen NVFP4 MoE decode / route fronts, draft experts,
   # GDN fused target verify.
@@ -165,6 +168,8 @@ l0_gb300:
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world2-row-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_ep2_engram_p2p_and_adp_v256
+  # Check SM103 posted flags even when the container cannot export fabric handles.
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_engram_posted_flags[world2-ipc]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded-mxfp4]
   # SM103 mHC / quantizer multi-GPU CUDAGuard regression (device-1 tensors while device 0 is active).
@@ -181,6 +186,20 @@ l0_gb300:
   - unittest/_torch/attention/sparse/dsa/test_dsa_indexer.py::test_indexer_projection_is_batch_invariant
   # DeepSeek-V4-Flash LongBench v2 offload parity with block reuse on TP2/EP2 workers.
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV4Flash::test_kv_cache_offload_block_reuse TIMEOUT (30)
+  # qwen4_exp target, pre-merge: tep4 with three drafts and IndexShare, gsm8k and then
+  # 3k-6k-token pass keys with their acceptance-length floor. The other layouts and KV dtypes
+  # run post-merge (l0_gb300_multi_gpus).
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_mtp3_gsm8k_and_long_context
+  # qwen4_exp family, pre-merge: 4-rank Lamport MoE round-trip, rs-inject, pack-gather, and
+  # tep4 finalize/tp-sum unit checks on a 4-GPU GB300 host. The single-host 8-GPU `w8` cells in
+  # these four files require 8 peer-connected SM103 GPUs on one host and are explicitly
+  # uncovered in CI (CI provisions only 4-GPU GB300/B300 hosts; 2-node DEP8 accuracy jobs cover
+  # multi-node execution instead of single-host 8-GPU IPC).
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_round_trip.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_rs_inject.py::test_rs_inject_matches_reduce_scatter_then_inject_norm
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_pack_gather.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_tep_finalize_allreduce.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_tep_tp_sum_lamport.py
   # Qwen3.5 TP decode: KV-replica FP8 decode (TP2 / TP4), the MNNVL all-reduce + RMSNorm kernels and the LL TP
   # exchanges (sampling, RoPE gather, group merge) at group sizes 2 and 4.
   - unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py

@@ -840,6 +840,41 @@ def test_sampler_args_require_the_resolved_pool():
     assert "max_batch_size" not in params
 
 
+@pytest.mark.parametrize(
+    "pp_size, rank, share_beam_state, is_sampling_rank",
+    [(1, 0, False, True), (2, 0, True, False), (2, 1, True, True)],
+)
+def test_instantiate_sampler_shares_beam_state_for_pp(
+    pp_size: int, rank: int, share_beam_state: bool, is_sampling_rank: bool
+) -> None:
+    engine = SimpleNamespace(
+        max_seq_len=16,
+        spec_config=None,
+        model=SimpleNamespace(model_config=SimpleNamespace(is_generation=True)),
+    )
+    llm_args = SimpleNamespace(
+        sampler_force_async_worker=False,
+        disable_overlap_scheduler=False,
+        enable_speculative_beam_history_d2h=False,
+        load_format=util_module.LoadFormat.AUTO,
+    )
+    mapping = Mapping(world_size=pp_size, rank=rank, tp_size=1, pp_size=pp_size)
+    with patch.object(util_module.TorchSampler, "__init__", return_value=None) as initialize:
+        sampler = util_module.instantiate_sampler(
+            engine,
+            llm_args,
+            mapping,
+            max_batch_size=1,
+            max_beam_width=2,
+            speculative_config=None,
+            max_num_sequences=pp_size,
+        )
+    sampler_args = initialize.call_args.args[0]
+    assert sampler_args.share_beam_search_state is share_beam_state
+    assert sampler_args.is_sampling_rank is is_sampling_rank
+    assert sampler.fail_nonfinite_logits is True
+
+
 @pytest.mark.parametrize("slot_factor", [1, 2])
 def test_sampler_uses_executor_slot_pool_capacity(slot_factor):
     max_batch_size = 8
@@ -852,6 +887,7 @@ def test_sampler_uses_executor_slot_pool_capacity(slot_factor):
         enable_async_worker=False,
         enable_speculative_beam_history_d2h=False,
         max_num_sequences=max_num_sequences,
+        share_beam_search_state=False,
     )
     assert args.max_num_sequences == max_num_sequences
 
@@ -1128,6 +1164,86 @@ def test_kv_estimation_reserves_the_headroom_penalty_workspace(enable_overlap_he
     assert creator._get_penalty_workspace_reserve(Mock()) == 0
 
 
+def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypatch):
+    """TorchSampler.__init__ allocates BeamSearchStore.cba only when is_sampling_rank=True."""
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.sampler import sampler as sampler_mod
+    from tensorrt_llm._torch.pyexecutor.sampler.beam_search import BeamSearchStore
+
+    orig_empty = torch.empty
+    orig_create = BeamSearchStore.create
+    orig_penalty = sampler_mod.PenaltyHandler
+
+    class _CpuFinishHandler:
+        def __init__(self, *, max_num_sequences, max_beam_width, max_tokens, max_seq_len):
+            self.store = SimpleNamespace(
+                finish_reasons_cuda=orig_empty(
+                    (max_tokens, max_num_sequences, max_beam_width), dtype=torch.int32
+                )
+            )
+
+    class _CpuSeedManager:
+        def __init__(self, **_kw):
+            pass
+
+    def _cpu_empty(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return orig_empty(*args, **kwargs)
+
+    def _cpu_int_tensor(shape, device="cuda"):
+        return orig_empty(shape, device="cpu", dtype=torch.int32)
+
+    def _cpu_beam_create(
+        *, cache_indirection_shape, max_num_sequences, max_beam_width, device="cuda"
+    ):
+        return orig_create(
+            cache_indirection_shape=cache_indirection_shape,
+            max_num_sequences=max_num_sequences,
+            max_beam_width=max_beam_width,
+            device="cpu",
+        )
+
+    monkeypatch.setattr(sampler_mod, "IS_FLASHINFER_AVAILABLE", True)
+    monkeypatch.setattr(sampler_mod.torch, "empty", _cpu_empty)
+    monkeypatch.setattr(sampler_mod, "int_tensor", _cpu_int_tensor)
+    monkeypatch.setattr(BeamSearchStore, "create", staticmethod(_cpu_beam_create))
+    monkeypatch.setattr(sampler_mod, "TopPDecayHandler", lambda n: SimpleNamespace())
+    monkeypatch.setattr(
+        sampler_mod, "SlotSamplingParams", lambda n, device="cuda": SimpleNamespace()
+    )
+    monkeypatch.setattr(sampler_mod, "FinishReasonsHandler", _CpuFinishHandler)
+    monkeypatch.setattr(
+        sampler_mod, "PenaltyHandler", lambda **kw: orig_penalty(**{**kw, "device": "cpu"})
+    )
+    monkeypatch.setattr(sampler_mod, "_SeedManager", _CpuSeedManager)
+    monkeypatch.setattr(
+        sampler_mod.TorchSampler,
+        "_async_worker_init",
+        lambda self, enable_async_worker: setattr(self, "_enable_async_worker", False),
+    )
+
+    for is_sampling_rank in (True, False):
+        sampler = sampler_mod.TorchSampler(
+            sampler_mod.TorchSampler.Args(
+                max_seq_len=16,
+                max_draft_len=0,
+                max_num_sequences=2,
+                max_beam_width=4,
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=True,
+                is_sampling_rank=is_sampling_rank,
+            )
+        )
+        assert sampler._is_sampling_rank is is_sampling_rank
+        assert sampler.store.beam_search_store is not None
+        if is_sampling_rank:
+            assert sampler.store.beam_search_store.cba is not None
+            assert sampler.store.beam_search_store.cba.cba_tokens.shape == (2, 4, 16)
+        else:
+            assert sampler.store.beam_search_store.cba is None
+
+
 def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
     previous = SeqSlotManager(4)
     previous.prepare_resources(_batch(_fake_req(CUDA_GRAPH_DUMMY_REQUEST_ID)))
@@ -1185,9 +1301,10 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
         (False, "context", False, False, True),
     ],
 )
+@pytest.mark.parametrize("threshold, limit", [(None, None), (0, 0), (24_576, 24)])
 def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
-    monkeypatch, is_disagg, role, enable_adp, expected_probe, native_admission
-):
+    monkeypatch, is_disagg, role, enable_adp, expected_probe, native_admission, threshold, limit
+) -> None:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
     from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, ContextChunkCapConfig
@@ -1227,7 +1344,11 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         capacity_scheduler_policy=util_module.CapacitySchedulerPolicy.MAX_UTILIZATION,
         waiting_queue_policy=util_module.WaitingQueuePolicy.FCFS,
         context_chunk_cap=cap,
+        context_demote_uncached_tokens=threshold,
+        context_demote_max_iters=limit,
     )
+    monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "4096")
+    monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "3")
     mapping = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=enable_adp)
     llm_args = SimpleNamespace(
         extra_resource_managers={},
@@ -1248,5 +1369,70 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         cache_transceiver_config=CacheTransceiverConfig(backend="NIXL") if is_disagg else None,
     )
     assert captured["context_chunk_cap"] == cap
+    assert captured["context_demote_uncached_tokens"] == threshold
+    assert captured["context_demote_max_iters"] == limit
     assert captured["context_demotion_probe"] is expected_probe
     assert captured["native_generation_admission"] is native_admission
+
+
+@pytest.mark.parametrize(
+    "connector_config",
+    [
+        None,
+        {"connector": "mooncake-store"},
+        {"connector": "mooncake-store", "admission_query": {}},
+        {"connector": "mooncake-store", "admission_query": {"max_uncharged_parks": 2}},
+    ],
+    ids=["no_connector", "unset", "booking_only", "parks"],
+)
+def test_v2_scheduler_wiring_admission_query(monkeypatch, connector_config):
+    """kv_connector_config.admission_query reaches the V2 scheduler through the resource factory."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import KvCacheConnectorAdmissionConfig, KvCacheConnectorConfig
+
+    captured = {}
+
+    class _FakeScheduler:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    kv_mgr = object.__new__(KVCacheManagerV2)
+    kv_mgr.enable_block_reuse = False
+    kv_mgr.enable_joint_kv_cache_reuse = False
+    monkeypatch.setattr(util_module, "set_low_latency_dispatch", lambda enabled: None)
+    monkeypatch.setattr(util_module, "KVCacheV2Scheduler", _FakeScheduler)
+    monkeypatch.setattr(util_module, "create_kv_cache_transceiver", Mock(return_value=None))
+    engine = SimpleNamespace(
+        mm_encoder_item_scheduling_enabled=False,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
+            )
+        ),
+    )
+    llm_args = SimpleNamespace(
+        extra_resource_managers={},
+        env_overrides={},
+        cache_transceiver_config=None,
+        # The real config class, so a renamed field fails here.
+        kv_connector_config=(
+            None if connector_config is None else KvCacheConnectorConfig(**connector_config)
+        ),
+    )
+    util_module.create_py_executor_resources(
+        dist=SimpleNamespace(),
+        resources={ResourceManagerType.KV_CACHE_MANAGER: kv_mgr},
+        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
+        llm_args=llm_args,
+        ctx_chunk_config=(None, 64),
+        model_engine=engine,
+        max_batch_size=2,
+        max_num_tokens=128,
+        max_num_sequences=4,
+        scheduler_config=SchedulerConfig(use_python_scheduler=True),
+        cache_transceiver_config=None,
+    )
+
+    admission = None if connector_config is None else connector_config.get("admission_query")
+    expected = None if admission is None else KvCacheConnectorAdmissionConfig(**admission)
+    assert captured["connector_admission"] == expected

@@ -47,6 +47,8 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
     Attention, Engram, and DSpark remain in the text model.
     """
 
+    model_specific_llm_args = DeepseekV41ForCausalLM.model_specific_llm_args
+
     # The vision encoder calls SDPA directly.
     supported_encoder_attention_backends = {"vision": frozenset()}
 

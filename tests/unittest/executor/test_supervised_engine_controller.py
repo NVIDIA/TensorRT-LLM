@@ -2853,33 +2853,50 @@ def test_supervised_thinking_continuation_rollback_concurrent_death_wakes_once(t
 
     res_q: Queue = Queue()
     result = SimpleNamespace(request_id="req-1", queue=res_q, abort=Mock())
+    death_notified = threading.Event()
+    death_thread_holder: list[threading.Thread] = []
+
+    class _SignalOnPutQueue(Queue):
+        def put(self, item, *args, **kwargs):
+            super().put(item, *args, **kwargs)
+            death_notified.set()
+
+    res_q = _SignalOnPutQueue()
+    result.queue = res_q
 
     class _ConcurrentDeathDict(dict):
-        """Triggers concurrent dead-marker publication right inside rollback pop()."""
+        """Triggers concurrent dead-marker publication from another thread right inside rollback pop()."""
 
         def pop(self, key, *args):
             if key == 2:
-                proxy._check_supervised_engine_dead_marker()
+                t = threading.Thread(target=proxy._check_supervised_engine_dead_marker, daemon=True)
+                death_thread_holder.append(t)
+                t.start()
+                assert death_notified.wait(timeout=5)
             return super().pop(key, *args)
 
     proxy._results = _ConcurrentDeathDict({1: result})
 
     continuation = SimpleNamespace(set_id=lambda _id: None)
-    thinking = SimpleNamespace(
-        active_id=1,
+    thinking_budget = SimpleNamespace(
         consume=lambda _res: (None, False, continuation),
+        submitted=True,
+        aborted=False,
+        sequence_index=0,
     )
-    proxy._thinking_requests = {"req-1": thinking}
+    proxy._thinking_requests = {"req-1": {1: thinking_budget}}
     proxy._get_next_client_id = lambda: 2
     proxy._send_request = Mock(side_effect=EngineDeadError(RuntimeError("worker died")))
     fake_response = SimpleNamespace(client_id=1)
     proxy.result_queue = SimpleNamespace(get=Mock(return_value=fake_response))
 
     assert proxy.dispatch_result_task() is True
+    assert len(death_thread_holder) == 1
+    death_thread_holder[0].join(timeout=5)
+    assert not death_thread_holder[0].is_alive()
     assert proxy._engine_dead is True
-    assert proxy._results.get(1) is result
-    assert 2 not in proxy._results
-    assert thinking.active_id == 1
+    assert proxy._results == {}
+    assert "req-1" not in proxy._thinking_requests
 
     woke = res_q.get(timeout=1)
     assert isinstance(woke, EngineDeadError)
@@ -2935,8 +2952,13 @@ def test_supervised_thinking_budget_cancel_saturation_fails_request_deterministi
     res_q: Queue = _DeathDuringPutQueue()
     result = SimpleNamespace(request_id="req-cancel-sat", queue=res_q)
     proxy._results = {7: result}
-    thinking = SimpleNamespace(active_id=7, consume=lambda _res: (None, True, None))
-    proxy._thinking_requests = {"req-cancel-sat": thinking}
+    thinking_budget = SimpleNamespace(
+        consume=lambda _res: (None, True, None),
+        submitted=True,
+        aborted=False,
+        sequence_index=0,
+    )
+    proxy._thinking_requests = {"req-cancel-sat": {7: thinking_budget}}
     proxy._send_request = Mock(return_value=False)
     proxy.result_queue = SimpleNamespace(get=Mock(return_value=SimpleNamespace(client_id=7)))
 
@@ -3008,8 +3030,8 @@ def test_supervised_thinking_budget_cancel_saturation_fails_request_deterministi
     proxy._engine_dead = False
     proxy._fatal_error = None
     proxy._request_sender = SimpleNamespace(_closed=False)
-    active_thinking = SimpleNamespace(active_id=13, aborted=False)
-    proxy._thinking_requests = {13: active_thinking}
+    active_thinking = SimpleNamespace(submitted=True, aborted=False)
+    proxy._thinking_requests = {13: {13: active_thinking}}
     proxy._send_request = Mock(return_value=False)
     with pytest.raises(RuntimeError, match="saturated"):
         proxy.abort_request(13)
@@ -4330,12 +4352,70 @@ def test_mpi_comm_abandon_unblocks_interpreter_exit_with_wedged_rank0_worker(own
     import subprocess
     import sys
 
+    from tensorrt_llm.executor import mpi_session as mpi_session_mod
+
+    mpi_session_path = str(Path(mpi_session_mod.__file__).resolve())
+    executor_dir = str(Path(mpi_session_path).parent)
+    pkg_root = str(Path(executor_dir).parent)
+
     script = f"""
 import atexit
+import importlib.util
+import logging
 import sys
 import threading
+import types
 from types import SimpleNamespace
-from tensorrt_llm.executor.mpi_session import MpiCommSession, _Rank0Dispatcher
+
+# Load the real mpi_session.py without importing torch/tensorrt/mpi4py so the
+# subprocess tests interpreter shutdown deterministically instead of racing
+# heavy package imports against the subprocess timeout.
+def _pkg(name, path):
+    m = types.ModuleType(name)
+    m.__path__ = [path]
+    sys.modules[name] = m
+    return m
+
+_pkg("tensorrt_llm", {pkg_root!r})
+_pkg("tensorrt_llm.executor", {executor_dir!r})
+_pkg("tensorrt_llm.bindings", {pkg_root!r})
+_pkg("tensorrt_llm.llmapi", {pkg_root!r})
+
+bootstrap = types.ModuleType("tensorrt_llm._bootstrap")
+bootstrap._UNIFIED_CACHE_ENV_VARS = ()
+bootstrap._clear_inherited_flashinfer_ccache = lambda *a, **k: None
+sys.modules["tensorrt_llm._bootstrap"] = bootstrap
+
+build_info = types.ModuleType("tensorrt_llm.bindings.BuildInfo")
+build_info.ENABLE_MULTI_DEVICE = False
+sys.modules["tensorrt_llm.bindings.BuildInfo"] = build_info
+
+logger_mod = types.ModuleType("tensorrt_llm.logger")
+logger_mod.logger = logging.getLogger("test_mpi_session_exit")
+sys.modules["tensorrt_llm.logger"] = logger_mod
+
+utils_mod = types.ModuleType("tensorrt_llm._utils")
+utils_mod.global_mpi_rank = lambda: 0
+utils_mod.mpi_rank = lambda: 0
+sys.modules["tensorrt_llm._utils"] = utils_mod
+
+llmapi_utils = types.ModuleType("tensorrt_llm.llmapi.utils")
+llmapi_utils.logger_debug = lambda *a, **k: None
+llmapi_utils.print_colored = lambda *a, **k: None
+sys.modules["tensorrt_llm.llmapi.utils"] = llmapi_utils
+
+if importlib.util.find_spec("zmq") is None:
+    sys.modules["zmq"] = types.ModuleType("zmq")
+
+spec = importlib.util.spec_from_file_location(
+    "tensorrt_llm.executor.mpi_session", {mpi_session_path!r}
+)
+assert spec is not None and spec.loader is not None
+mpi_session = importlib.util.module_from_spec(spec)
+sys.modules["tensorrt_llm.executor.mpi_session"] = mpi_session
+spec.loader.exec_module(mpi_session)
+MpiCommSession = mpi_session.MpiCommSession
+_Rank0Dispatcher = mpi_session._Rank0Dispatcher
 
 started = threading.Event()
 mgr_started = threading.Event()
@@ -4398,7 +4478,7 @@ else:
     assert not getattr(dispatcher.executor, "_shutdown", False), "shared dispatcher must stay open"
 """
     proc = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-B", "-c", script],
         capture_output=True,
         text=True,
         timeout=15,

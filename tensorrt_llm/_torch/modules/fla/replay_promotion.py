@@ -43,7 +43,7 @@ def _promote_conv_and_advance_replay_kernel(
     dst_s_layer,
     dst_s_block,
     POSITION_SOURCE_IS_TOKEN_COUNT: tl.constexpr,
-    REPLAY_STEP_WIDTH: tl.constexpr,
+    STEP_WIDTH: tl.constexpr,
     REPLAY_HISTORY_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -70,7 +70,7 @@ def _promote_conv_and_advance_replay_kernel(
         cache_buf_idx_ptr = replay_cache_buf_idx_ptr + replay_slot * replay_cache_buf_idx_stride
         pnat = tl.load(pnat_ptr)
         cache_buf_idx = tl.load(cache_buf_idx_ptr)
-        wrote_checkpoint = pnat + REPLAY_STEP_WIDTH > REPLAY_HISTORY_SIZE
+        wrote_checkpoint = pnat + STEP_WIDTH > REPLAY_HISTORY_SIZE
         next_pnat = tl.where(wrote_checkpoint, num_accepted_tokens, pnat + num_accepted_tokens)
         next_cache_buf_idx = tl.where(wrote_checkpoint, 1 - cache_buf_idx, cache_buf_idx)
         tl.store(pnat_ptr, next_pnat, mask=~is_dummy_request)
@@ -97,7 +97,7 @@ def promote_conv_and_advance_replay_triton(
     replay_pnat: torch.Tensor,
     replay_cache_buf_idx: torch.Tensor,
     dummy_request_mask: torch.Tensor,
-    replay_step_width: int,
+    step_width: int,
     replay_history_size: int,
     replay_indices: torch.Tensor | None = None,
     position_source_is_token_count: bool = False,
@@ -119,7 +119,7 @@ def promote_conv_and_advance_replay_triton(
         replay_pnat, replay_cache_buf_idx: Replay bookkeeping, one int32 per
             replay slot at any element stride.
         dummy_request_mask: ``[num_gens]`` bool; dummy rows keep their bookkeeping.
-        replay_step_width, replay_history_size: The replay geometry.
+        step_width, replay_history_size: The replay geometry.
         replay_indices: ``[num_gens]`` replay slots of the rows; ``None`` means
             ``dst_state_indices``.
         position_source_is_token_count: Whether ``accepted_position_source``
@@ -129,8 +129,8 @@ def promote_conv_and_advance_replay_triton(
     num_gens = src_state_indices.shape[0]
     if num_gens == 0:
         return
-    assert replay_step_width > 0
-    assert replay_history_size >= replay_step_width
+    assert step_width > 0
+    assert replay_history_size >= step_width
     assert replay_pnat.dtype == torch.int32
     assert replay_cache_buf_idx.dtype == torch.int32
     assert dummy_request_mask.dtype == torch.bool
@@ -164,7 +164,7 @@ def promote_conv_and_advance_replay_triton(
         dst.stride(0),
         dst.stride(1),
         POSITION_SOURCE_IS_TOKEN_COUNT=position_source_is_token_count,
-        REPLAY_STEP_WIDTH=replay_step_width,
+        STEP_WIDTH=step_width,
         REPLAY_HISTORY_SIZE=replay_history_size,
         BLOCK=BLOCK,
     )

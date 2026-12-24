@@ -258,7 +258,7 @@ index b148d83..8b025cb 100644
  except ImportError:
      pass
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
-index 54398bb..3b30ca4 100644
+index 54398bb..5c7d6d2 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
 +++ b/inference/msa_v1/attention/decode/q8kv4/csrc/api/decode_attention_api.cpp
 @@ -16,11 +16,23 @@
@@ -454,39 +454,29 @@ index 54398bb..3b30ca4 100644
    std::vector<int32_t> qo_offsets(batch_len + 1);
    qo_offsets[0] = 0;
    for (int i = 0; i < batch_len; ++i)
-@@ -472,18 +530,50 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+@@ -472,18 +530,40 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
    int64_t lse_total = 0;
    bool use_stream_k = false;
  
 -  if (split_mode == "streamk") {
-+  // DecodeBuildOptions.low_row_fold (two CTAs per SM): a legacy split plan whose items, cut into
-+  // their segments, all fit one wave of the two-CTA grid runs on the stream-K schedule instead:
-+  // each segment runs on a CTA of its own and the last arriving one folds the item in the kernel,
-+  // so no reduction launch runs.
-+  //   N (2..4, the two-CTA merge slots): at most N equal KV segments of the item's valid pages.
-+  //   legacy (low_row_fold_legacy, compiled as -1): the plan's own split count, cut where the
-+  //             legacy split cuts (bit for bit its partials and merge).
-+  int low_row_fold = 0;
-+  bool low_row_fold_legacy = false;
-+  if (MSA_Q8KV4_HOST_LOW_ROW_FOLD != 0) {
-+    bool const legacy_cut = MSA_Q8KV4_HOST_LOW_ROW_FOLD < 0;
-+    int const max_pieces = legacy_cut ? num_kv_splits
-+                                      : std::min(MSA_Q8KV4_HOST_LOW_ROW_FOLD, kStreamKMergeMaxSlotsTwoCta);
++  // DecodeBuildOptions.low_row_fold_legacy: a legacy plan of 2 or 4 KV splits can merge its splits
++  // in the kernel. This happens when all segments of its items fit one wave of the two-CTA grid.
++  // Each segment then runs on its own CTA, and the last to arrive merges the item. No reduction
++  // launch runs, and the cuts are those of the legacy split.
++  bool low_row_fold = false;
++  if (MSA_Q8KV4_HOST_LOW_ROW_FOLD_LEGACY != 0) {
 +    int const plan_kv_iters = kv_block_num * page_size / kv_tile_size;
-+    if (max_pieces >= 2 && max_pieces <= kStreamKMergeMaxSlotsTwoCta &&
-+        MSA_Q8KV4_HOST_CTAS_PER_SM == 2 && split_mode == "legacy" && num_kv_splits > 1 &&
-+        (!legacy_cut || plan_kv_iters % max_pieces == 0)) {
++    if (num_kv_splits >= 2 && num_kv_splits <= kStreamKMergeMaxSlotsTwoCta &&
++        MSA_Q8KV4_HOST_CTAS_PER_SM == 2 && split_mode == "legacy" &&
++        plan_kv_iters % num_kv_splits == 0) {
 +      int64_t items = 0;
 +      for (int32_t packed_q_len : qo_lens)
 +        items += static_cast<int64_t>((packed_q_len + plan_qo_tile_size - 1) / plan_qo_tile_size) *
 +                 num_qo_heads;
-+      if (items * (legacy_cut ? max_pieces : 2) <= num_ctas) {
-+        low_row_fold = max_pieces;
-+        low_row_fold_legacy = legacy_cut;
-+      }
++      low_row_fold = items * num_kv_splits <= num_ctas;
 +    }
 +  }
-+  if (split_mode == "streamk" || low_row_fold > 0) {
++  if (split_mode == "streamk" || low_row_fold) {
      // The kernel clamps every segment to the pages a request actually has; a segment past the
      // end runs empty and publishes a zero partial with -inf LSEs, so the fold needs no validity
      // test.
@@ -494,10 +484,10 @@ index 54398bb..3b30ca4 100644
      StreamKSchedule schedule =
 -        build_stream_k_schedule(qo_lens, kv_lens, num_qo_heads, num_ctas, kv_iters, pack_factor,
 -                                page_size, kv_block_num, kv_tile_size);
-+        low_row_fold > 0
++        low_row_fold
 +            ? build_stream_k_schedule(qo_lens, kv_lens, num_qo_heads, num_ctas, kv_iters,
 +                                      pack_factor, page_size, kv_block_num, kv_tile_size,
-+                                      low_row_fold, low_row_fold_legacy)
++                                      num_kv_splits, /*split_bounds=*/true)
 +            : build_stream_k_schedule(qo_lens, kv_lens, num_qo_heads, num_ctas, kv_iters,
 +                                      pack_factor, page_size, kv_block_num, kv_tile_size);
      // A whole-wave-only schedule has nothing to merge; the direct grid is cheaper.
@@ -505,11 +495,11 @@ index 54398bb..3b30ca4 100644
      if (use_stream_k) {
 -      TORCH_CHECK(schedule.max_splits <= kStreamKMergeMaxSlots,
 +      TORCH_CHECK(schedule.max_splits <=
-+                      (low_row_fold > 0 ? kStreamKMergeMaxSlotsTwoCta : kStreamKMergeMaxSlots),
++                      (low_row_fold ? kStreamKMergeMaxSlotsTwoCta : kStreamKMergeMaxSlots),
                    "stream-K schedule cut an item into ", schedule.max_splits,
                    " segments; the in-kernel merge stages at most ", kStreamKMergeMaxSlots);
        num_kv_splits = schedule.max_splits;
-@@ -510,7 +600,67 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+@@ -510,7 +590,55 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
      // Otherwise the caller's split choice stands and the legacy plan below is used.
    }
  
@@ -522,41 +512,29 @@ index 54398bb..3b30ca4 100644
 +  // order, so they trail each lane. Every item runs once, whole: per-item arithmetic and the
 +  // output are those of the stock schedule.
 +  bool balance_static = false;
-+  char const *balance_decline = nullptr;  // reason string for the per-plan log
-+  // DecodeBuildOptions.balance_one_wave: a batch of at most one item per SM also takes the static
-+  // schedule, on a grid of one CTA per item (item i on CTA i, one per SM as on the direct grid),
-+  // instead of the direct grid's path.
-+  bool const balance_one_wave = MSA_Q8KV4_HOST_BALANCE_ONE_WAVE != 0;
-+  int schedule_ctas = num_ctas;  // CTAs of the static schedule (its grid)
-+  if (MSA_Q8KV4_HOST_BALANCE_STATIC != 0) {
-+    int const per_sm_env = MSA_Q8KV4_HOST_CTAS_PER_SM;
-+    int64_t total_items = 0;  // (batch, q token, KV head) items; a grid of at most one item per SM keeps the stock launch
++  if (MSA_Q8KV4_HOST_BALANCE_STATIC != 0 && !use_stream_k && num_kv_splits == 1 &&
++      MSA_Q8KV4_HOST_CTAS_PER_SM == 2) {
++    int64_t total_items = 0;  // (batch, q token, KV head) items
 +    for (int32_t packed_q_len : qo_lens) {
 +      total_items += static_cast<int64_t>((packed_q_len + plan_qo_tile_size - 1) / plan_qo_tile_size) * num_qo_heads;
 +    }
-+    if (use_stream_k) balance_decline = "stream-K plan";
-+    else if (num_kv_splits != 1) balance_decline = "kv splits != 1";
-+    else if (per_sm_env != 2) balance_decline = "CTAS_PER_SM != 2";
-+    else if (total_items <= num_ctas / 2 && !balance_one_wave) balance_decline = "items <= 152 (<= one per SM)";
-+    balance_static = balance_decline == nullptr;
-+    if (balance_static && total_items <= num_ctas / 2) {
-+      schedule_ctas = static_cast<int>(std::max<int64_t>(total_items, 1));
-+    }
++    // A grid of at most one item per SM keeps the stock launch.
++    balance_static = total_items > num_ctas / 2;
 +  }
 +  if (balance_static) {
-+    std::vector<std::vector<uint64_t>> per_cta(schedule_ctas);
++    std::vector<std::vector<uint64_t>> per_cta(num_ctas);
 +    int64_t item = 0;
 +    for (int batch = 0; batch < static_cast<int>(qo_lens.size()); ++batch) {
 +      int const q_tiles = (qo_lens[batch] + plan_qo_tile_size - 1) / plan_qo_tile_size;
 +      for (int q_tile = 0; q_tile < q_tiles; ++q_tile) {
 +        for (int head = 0; head < num_qo_heads; ++head, ++item) {
-+          per_cta[item % schedule_ctas].push_back(pack_work_info_host(q_tile, head, batch));
++          per_cta[item % num_ctas].push_back(pack_work_info_host(q_tile, head, batch));
 +        }
 +      }
 +    }
-+    std::vector<int64_t> range_vec(schedule_ctas), info_vec;
++    std::vector<int64_t> range_vec(num_ctas), info_vec;
 +    int offset = 0;
-+    for (int cta = 0; cta < schedule_ctas; ++cta) {
++    for (int cta = 0; cta < num_ctas; ++cta) {
 +      int const begin = offset;
 +      for (uint64_t packed : per_cta[cta]) {
 +        info_vec.push_back(static_cast<int64_t>(packed));
@@ -578,7 +556,7 @@ index 54398bb..3b30ca4 100644
      // ---- Fixed split or no-split plan ----
      packed_work_range = allocate_plan_buffer(num_ctas, device, torch::kInt64);
      int64_t query_tiles = 0;
-@@ -546,6 +696,12 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
+@@ -546,6 +674,12 @@ PlanInfo _make_decode_plan_impl(at::Tensor qo_segment_lens, at::Tensor kv_segmen
                nkv_per_row, ws_lse, lse_total, pack_factor, stream_int, device);
    }
    info.stream_k = use_stream_k;
@@ -591,7 +569,7 @@ index 54398bb..3b30ca4 100644
  
    info.packed_work_range = packed_work_range;
    info.packed_work_info = packed_work_info;
-@@ -612,20 +768,31 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+@@ -612,20 +746,31 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
    // reduction launch is skipped.
    bool const in_kernel_merge = plan.stream_k;
    bool const output_mxfp8 = out_scale.numel() != 0;
@@ -628,7 +606,7 @@ index 54398bb..3b30ca4 100644
          tensor_or_null(plan.qo_offset),
          run_num_kv_splits,
          in_kernel_split_kv ? tvm::ffi::Tensor(nullptr) : tensor_or_null(plan.kv_tile_begin_indices),
-@@ -638,7 +805,8 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+@@ -638,7 +783,8 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
          torch_to_tvm(topk_indices), torch_to_tvm(k_scale), torch_to_tvm(v_scale),
          (int64_t)pack_factor, (int64_t)plan.q_tokens_per_batch, plan.qo_len_uniform,
          use_uniform_full_page_kv_len, tensor_or_null(plan.kv_split_count),
@@ -638,7 +616,7 @@ index 54398bb..3b30ca4 100644
    };
  
    int fmha_fwd_runtime_topk = static_cast<int>(topk_indices.size(2));
-@@ -668,7 +836,7 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+@@ -668,7 +814,7 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
    if (fmha_fwd_sparse_candidate) {
      auto variant_fn =
          mgr.get_fmha_fwd_sparse_variant(fmha_fwd_runtime_topk, use_split_kv, device, pack_factor,
@@ -647,7 +625,7 @@ index 54398bb..3b30ca4 100644
      call_fmha_variant(variant_fn, fmha_fwd_run_kv_splits, fmha_fwd_in_kernel_split,
                        fmha_fwd_uniform_full_pages);
    } else {
-@@ -682,7 +850,23 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
+@@ -682,7 +828,23 @@ at::Tensor _run_decode_impl(at::Tensor q, at::Tensor k, at::Tensor v, PlanInfo &
    }
  
    // Split-KV reduction (separate launch); the balanced schedule merges in the kernel.
@@ -1796,7 +1774,7 @@ index 275acb8..18438c5 100644
                                   ? static_cast<int *>(maybe_merge_counter.value().data_ptr())
                                   : nullptr;
 diff --git a/inference/msa_v1/attention/decode/q8kv4/interface.py b/inference/msa_v1/attention/decode/q8kv4/interface.py
-index 2be9c67..93457c4 100644
+index 2be9c67..95dc8e5 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/interface.py
 +++ b/inference/msa_v1/attention/decode/q8kv4/interface.py
 @@ -10,11 +10,12 @@ from dataclasses import dataclass
@@ -1814,36 +1792,12 @@ index 2be9c67..93457c4 100644
  
  __all__ = ["BatchDecodeWithPagedKVCacheWrapper"]
  
-@@ -111,9 +112,35 @@ def _select_num_kv_splits(
+@@ -111,9 +112,11 @@ def _select_num_kv_splits(
      return selected
  
  
 -def _jit_compile_cpp_backend():
 -    """JIT-compile the C++ backend using torch.utils.cpp_extension.load()."""
-+def _select_low_row_splits(
-+    batch_size: int,
-+    q_len_per_req: int,
-+    sm_count: int,
-+    num_kv_heads: int,
-+    selected: int,
-+    options: DecodeBuildOptions,
-+) -> int:
-+    """DecodeBuildOptions.low_row_split (two resident CTAs per SM): two KV splits where the
-+    one-CTA-per-SM rule above keeps every item whole but the doubled grid still fits one wave of the
-+    two-CTA kernel (sm_count < items x 2 <= 2 x sm_count, e.g. 3-4 requests of 8 query tokens and 4
-+    KV heads). The kernel is latency-bound on its 16-page chain, so a grid of one item per CTA runs
-+    as one under-filled round of whole items; two half-length segments per item, two CTAs per SM,
-+    shorten that round. Other grids keep the stock choice."""
-+    if selected != 1 or not options.low_row_split:
-+        return selected
-+    if options.ctas_per_sm != 2:
-+        return selected
-+    logical_ctas = batch_size * q_len_per_req * num_kv_heads
-+    if logical_ctas * 2 <= sm_count or logical_ctas * 2 > 2 * sm_count:
-+        return selected
-+    return 2
-+
-+
 +def _jit_compile_cpp_backend(options: DecodeBuildOptions):
 +    """JIT-compile the C++ backend for ``options`` using torch.utils.cpp_extension.load()."""
      import tvm_ffi
@@ -1852,7 +1806,7 @@ index 2be9c67..93457c4 100644
      from torch.utils.cpp_extension import load
  
      pkg_dir = os.path.dirname(os.path.abspath(__file__))
-@@ -126,9 +153,20 @@ def _jit_compile_cpp_backend():
+@@ -126,9 +129,19 @@ def _jit_compile_cpp_backend():
      ]
      extra_include.append(str(cuda_home() / "include"))
  
@@ -1861,8 +1815,7 @@ index 2be9c67..93457c4 100644
 +        f"-DMSA_Q8KV4_OPTIONS_TAG={options.tag}",
 +        f"-DMSA_Q8KV4_HOST_CTAS_PER_SM={options.ctas_per_sm}",
 +        f"-DMSA_Q8KV4_HOST_BALANCE_STATIC={int(options.balance_static)}",
-+        f"-DMSA_Q8KV4_HOST_BALANCE_ONE_WAVE={int(options.balance_one_wave)}",
-+        f"-DMSA_Q8KV4_HOST_LOW_ROW_FOLD={-1 if options.low_row_fold_legacy else options.low_row_fold}",
++        f"-DMSA_Q8KV4_HOST_LOW_ROW_FOLD_LEGACY={int(options.low_row_fold_legacy)}",
 +        "-DMSA_Q8KV4_HOST_MXFP8_EARLY_DEPENDENT_LAUNCH="
 +        f"{int(options.mxfp8_early_dependent_launch)}",
 +    ]
@@ -1874,7 +1827,7 @@ index 2be9c67..93457c4 100644
          sources=[
              os.path.join(csrc_dir, "api", "decode_attention_api.cpp"),
              os.path.join(csrc_dir, "api", "decode_attention_binding.cpp"),
-@@ -139,7 +177,7 @@ def _jit_compile_cpp_backend():
+@@ -139,7 +152,7 @@ def _jit_compile_cpp_backend():
              "-ltvm_ffi",
              f"-Wl,-rpath,{os.path.join(tvm_ffi_dir, 'lib')}",
          ],
@@ -1883,7 +1836,7 @@ index 2be9c67..93457c4 100644
          verbose=True,
      )
      logger.info(
-@@ -149,14 +187,13 @@ def _jit_compile_cpp_backend():
+@@ -149,14 +162,13 @@ def _jit_compile_cpp_backend():
      return cpp
  
  
@@ -1903,7 +1856,7 @@ index 2be9c67..93457c4 100644
  
  
  def _make_backend_plan(
-@@ -169,6 +206,7 @@ def _make_backend_plan(
+@@ -169,6 +181,7 @@ def _make_backend_plan(
      usable_sm_count: int,
      device: int,
      split_mode: str = "streamk",
@@ -1911,7 +1864,7 @@ index 2be9c67..93457c4 100644
  ):
      """Create the opaque C++ plan for the only supported decode domain."""
      batch_size, q_len_per_req = _normalize_decode_shape(batch_size, q_len_per_req)
-@@ -176,7 +214,7 @@ def _make_backend_plan(
+@@ -176,7 +189,7 @@ def _make_backend_plan(
          (batch_size,), q_len_per_req, dtype=torch.int32, device="cpu"
      )
      kv_segment_lens = torch.full_like(qo_segment_lens, _TOPK * _PAGE_SIZE)
@@ -1920,7 +1873,7 @@ index 2be9c67..93457c4 100644
          qo_segment_lens,
          kv_segment_lens,
          num_q_heads,
-@@ -200,6 +238,7 @@ def _prepare_decode_plan(
+@@ -200,6 +213,7 @@ def _prepare_decode_plan(
      num_kv_splits: int | None = None,
      usable_sm_count: int | None = None,
      output_mode: str = "bf16",
@@ -1928,21 +1881,7 @@ index 2be9c67..93457c4 100644
  ):
      """Prepare the opaque reusable schedule used by the public wrapper."""
      batch_size, q_len_per_req = _normalize_decode_shape(batch_size, q_len_per_req)
-@@ -214,15 +253,30 @@ def _prepare_decode_plan(
-         else min(int(usable_sm_count), physical_sm_count)
-     )
-     selected_splits = (
--        _select_num_kv_splits(batch_size, q_len_per_req, sm_count, num_kv_heads)
-+        _select_low_row_splits(
-+            batch_size,
-+            q_len_per_req,
-+            sm_count,
-+            num_kv_heads,
-+            _select_num_kv_splits(batch_size, q_len_per_req, sm_count, num_kv_heads),
-+            options,
-+        )
-         if num_kv_splits is None
-         else int(num_kv_splits)
+@@ -220,9 +234,17 @@ def _prepare_decode_plan(
      )
      if selected_splits not in (1, 2, 4, 8):
          raise ValueError("num_kv_splits must be one of 1, 2, 4, or 8")
@@ -1961,7 +1900,7 @@ index 2be9c67..93457c4 100644
      return _make_backend_plan(
          batch_size,
          q_len_per_req,
-@@ -233,29 +287,30 @@ def _prepare_decode_plan(
+@@ -233,29 +255,30 @@ def _prepare_decode_plan(
          device=device_idx,
          split_mode=(
              "streamk"
@@ -1998,7 +1937,7 @@ index 2be9c67..93457c4 100644
  
  
  def _run_backend(
-@@ -272,8 +327,9 @@ def _run_backend(
+@@ -272,8 +295,9 @@ def _run_backend(
      out: torch.Tensor,
      out_scale: torch.Tensor,
      sm_scale: float,
@@ -2009,7 +1948,7 @@ index 2be9c67..93457c4 100644
          q,
          k,
          v,
-@@ -306,9 +362,17 @@ class _PlanState:
+@@ -306,9 +330,17 @@ class _PlanState:
  
  
  class BatchDecodeWithPagedKVCacheWrapper:
@@ -2029,7 +1968,7 @@ index 2be9c67..93457c4 100644
          self._plan_state: _PlanState | None = None
  
      def plan(
-@@ -335,8 +399,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
+@@ -335,8 +367,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
              _check_same_device(topk_indices, tensor, name=name)
              if tensor.dtype != torch.int32:
                  raise TypeError(f"{name} must be torch.int32")
@@ -2041,7 +1980,7 @@ index 2be9c67..93457c4 100644
          if output_mode not in ("bf16", "mxfp8"):
              raise ValueError("output_mode must be 'bf16' or 'mxfp8'")
          if page_table.ndim != 2 or page_table.shape[0] <= 0:
-@@ -380,6 +445,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
+@@ -380,6 +413,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
              num_kv_splits=num_kv_splits,
              usable_sm_count=usable_sm_count,
              output_mode=output_mode,
@@ -2049,7 +1988,7 @@ index 2be9c67..93457c4 100644
          )
          num_tokens = batch_size * q_len_per_req
          self._plan_state = _PlanState(
-@@ -511,5 +577,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
+@@ -511,5 +545,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
              out=out_tensor,
              out_scale=scale_tensor,
              sm_scale=state.sm_scale,
@@ -2057,7 +1996,7 @@ index 2be9c67..93457c4 100644
          )
          return (result, scale_tensor) if state.output_mode == "mxfp8" else result
 diff --git a/inference/msa_v1/attention/decode/q8kv4/jit.py b/inference/msa_v1/attention/decode/q8kv4/jit.py
-index a533d9e..c386216 100644
+index a533d9e..2f575c4 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/jit.py
 +++ b/inference/msa_v1/attention/decode/q8kv4/jit.py
 @@ -6,21 +6,23 @@ import fcntl
@@ -2103,7 +2042,7 @@ index a533d9e..c386216 100644
  _QMUL4_DEQUANT = "qmul4"
  _FP16_DEQUANT = "fp16_fallback"
  _QMUL4_PROBE_SOURCE = r"""
-@@ -49,12 +57,99 @@ __global__ void qmul4_probe(uint32_t* output) {
+@@ -49,12 +57,91 @@ __global__ void qmul4_probe(uint32_t* output) {
    output[0] = result;
  }
  """.lstrip()
@@ -2127,18 +2066,15 @@ index a533d9e..c386216 100644
 +    """Build and schedule options of the Q8KV4 sparse decode. The defaults are the upstream build.
 +
 +    ctas_per_sm: resident CTAs per SM the kernel is built and planned for (1 or 2). Two CTAs use
-+        the legacy split schedule (one merge slot) and a 4-stage raw KV ring.
-+    balance_static: with two CTAs per SM, a legacy no-split plan runs a static round-robin item
-+        schedule (item i on CTA i % CTAs) instead of the persistent one; outputs unchanged.
-+    balance_one_wave: with balance_static, a batch of at most one item per SM also takes the static
-+        schedule, on a grid of one CTA per item.
-+    low_row_fold: with two CTAs per SM, a legacy split plan whose items, cut into segments, all fit
-+        one wave runs on the stream-K schedule and merges in the kernel (no reduction launch), cut
-+        into at most this many (2 to 4) equal segments; 0: off.
-+    low_row_fold_legacy: as low_row_fold, cut where the plan's own legacy split cuts (bit for bit
-+        its partials and merge); takes precedence over low_row_fold.
-+    low_row_split: with two CTAs per SM, two KV splits where the one-CTA-per-SM rule keeps every
-+        item whole but the doubled grid still fits one wave of the two-CTA kernel.
++        the legacy split schedule, four merge slots and a 4-stage raw KV ring.
++    balance_static: with two CTAs per SM, a legacy no-split plan of more than one item per SM runs
++        a static round-robin item schedule (item i on CTA i % CTAs), not the persistent one. The
++        outputs do not change.
++    low_row_fold_legacy: with two CTAs per SM, a legacy plan of 2 or 4 KV splits can merge its
++        splits in the kernel. This happens when all segments of its items fit one wave of the
++        two-CTA grid. The plan then runs on the stream-K schedule, and no reduction launch runs.
++        The cuts are those of the legacy split, so the partials and the merge are the same bit for
++        bit.
 +    v_scale_layout: the V block-scale byte order (V_SCALE_LAYOUTS).
 +    v_scale_direct: with quad4 V scales and QMUL4, the V transform reads its scale words from the
 +        raw stage instead of a scratch copy behind a warpgroup barrier.
@@ -2156,10 +2092,7 @@ index a533d9e..c386216 100644
 +
 +    ctas_per_sm: int = 1
 +    balance_static: bool = False
-+    balance_one_wave: bool = False
-+    low_row_fold: int = 0
 +    low_row_fold_legacy: bool = False
-+    low_row_split: bool = False
 +    v_scale_layout: str = _DEFAULT_V_SCALE_LAYOUT
 +    v_scale_direct: bool = False
 +    v_qmul_padded: bool = False
@@ -2172,8 +2105,6 @@ index a533d9e..c386216 100644
 +        # The values become compiler flags and the cache tag, so their types are exact (a bool is not an int here).
 +        if type(self.ctas_per_sm) is not int or self.ctas_per_sm not in (1, 2):
 +            raise ValueError("ctas_per_sm must be the int 1 or 2")
-+        if type(self.low_row_fold) is not int or self.low_row_fold not in (0, 2, 3, 4):
-+            raise ValueError("low_row_fold must be the int 0 or 2 to 4")
 +        if type(self.v_scale_layout) is not str or self.v_scale_layout not in V_SCALE_LAYOUTS:
 +            raise ValueError(f"v_scale_layout must be one of {V_SCALE_LAYOUTS}")
 +        for field in fields(self):
@@ -2204,7 +2135,7 @@ index a533d9e..c386216 100644
  
  
  @contextmanager
-@@ -128,13 +223,7 @@ def _source_digest() -> str:
+@@ -128,13 +215,7 @@ def _source_digest() -> str:
  
  
  def _cache_root() -> Path:
@@ -2219,7 +2150,7 @@ index a533d9e..c386216 100644
  
  
  @cache
-@@ -152,7 +241,35 @@ def _supports_qmul4(arch: str) -> bool:
+@@ -152,7 +233,35 @@ def _supports_qmul4(arch: str) -> bool:
          return _probe_qmul4(nvcc, arch, probe_dir)
  
  
@@ -2256,7 +2187,7 @@ index a533d9e..c386216 100644
      result_path = probe_dir / "qmul4.result"
      if result_path.is_file():
          return result_path.read_text(encoding="utf-8").strip() == "supported"
-@@ -160,7 +277,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
+@@ -160,7 +269,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
      probe_dir.mkdir(parents=True, exist_ok=True)
      source_path = probe_dir / "qmul4_probe.cu"
      object_path = probe_dir / f"qmul4_probe.{os.getpid()}.o"
@@ -2265,7 +2196,7 @@ index a533d9e..c386216 100644
      result = subprocess.run(
          [
              str(nvcc),
-@@ -178,7 +295,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
+@@ -178,7 +287,7 @@ def _probe_qmul4(nvcc: Path, arch: str, probe_dir: Path) -> bool:
      supported = result.returncode == 0
      if supported:
          object_path.unlink(missing_ok=True)
@@ -2274,7 +2205,7 @@ index a533d9e..c386216 100644
          logger.info(
              "Selected NVCC does not accept QMUL4 for SM%s; using FP16 dequant fallback",
              arch,
-@@ -199,7 +316,19 @@ def _cache_dir(component: str, arch: str, dequant_mode: str) -> Path:
+@@ -199,7 +308,19 @@ def _cache_dir(component: str, arch: str, dequant_mode: str) -> Path:
      return _cache_root() / f"{component}_{dequant_mode}_{arch}_{_source_digest()}"
  
  
@@ -2295,7 +2226,7 @@ index a533d9e..c386216 100644
      include_dirs = [
          _SM100_INCLUDE,
          _SM100_INCLUDE / "common",
-@@ -233,7 +362,27 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
+@@ -233,7 +354,27 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
          "-use_fast_math",
          "-DNDEBUG",
          f"-DMINIMAX_MSA_Q8KV4_HAS_QMUL4={int(dequant_mode == _QMUL4_DEQUANT)}",
@@ -2324,7 +2255,7 @@ index a533d9e..c386216 100644
          "-Xptxas",
          "-O3",
          "-Xcompiler",
-@@ -244,7 +393,7 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
+@@ -244,7 +385,7 @@ def _nvcc_flags(cache_dir: Path, dequant_mode: str, arch: str) -> str:
  
  def _run_ninja(cache_dir: Path, label: str) -> None:
      started_at = time.time()
@@ -2333,7 +2264,7 @@ index a533d9e..c386216 100644
          ["ninja", "-j1"],
          cwd=cache_dir,
          capture_output=True,
-@@ -266,6 +415,7 @@ def _write_ninja(
+@@ -266,6 +407,7 @@ def _write_ninja(
      sources: list[Path],
      dequant_mode: str,
      arch: str,
@@ -2341,7 +2272,7 @@ index a533d9e..c386216 100644
  ) -> None:
      nvcc = _cuda_home() / "bin/nvcc"
      objects = [cache_dir / f"source_{index}.o" for index in range(len(sources))]
-@@ -276,7 +426,7 @@ def _write_ninja(
+@@ -276,7 +418,7 @@ def _write_ninja(
      content = f"""ninja_required_version = 1.5
  
  nvcc = {nvcc}
@@ -2350,7 +2281,7 @@ index a533d9e..c386216 100644
  
  rule nvcc_compile
    command = $nvcc $nvcc_flags -MMD -MF $out.d -c $in -o $out
-@@ -304,20 +454,24 @@ class JitSpec:
+@@ -304,20 +446,24 @@ class JitSpec:
      target_arch: str
      gqa_ratio: int = 16
      output_mode: str = "bf16"
@@ -2381,7 +2312,7 @@ index a533d9e..c386216 100644
          with _build_lock(cache_dir):
              return self._build_and_load_locked(cache_dir)
  
-@@ -354,6 +508,7 @@ class JitSpec:
+@@ -354,6 +500,7 @@ class JitSpec:
              [inst_cu, run_cu],
              self.dequant_mode,
              self.target_arch,
@@ -2389,7 +2320,7 @@ index a533d9e..c386216 100644
          )
          _run_ninja(cache_dir, f"{self.variant_name} JIT module")
  
-@@ -376,6 +531,7 @@ def gen_jit_spec(
+@@ -376,6 +523,7 @@ def gen_jit_spec(
      gqa_ratio: int = 16,
      device=None,
      output_mode: str = "bf16",
@@ -2397,7 +2328,7 @@ index a533d9e..c386216 100644
  ) -> JitSpec:
      if int(topk) != 16:
          raise ValueError(f"Q8KV4 decode attention requires TopK 16, got {topk}")
-@@ -391,6 +547,7 @@ def gen_jit_spec(
+@@ -391,6 +539,7 @@ def gen_jit_spec(
          arch,
          gqa_ratio,
          output_mode,
@@ -2405,7 +2336,7 @@ index a533d9e..c386216 100644
      )
  
  
-@@ -409,11 +566,13 @@ class _VariantManager:
+@@ -409,11 +558,13 @@ class _VariantManager:
  
      def get(
          self, *, topk: int, split_kv: bool, gqa_ratio: int = 16,
@@ -2421,7 +2352,7 @@ index a533d9e..c386216 100644
          )
          cached = self._loaded.get(spec.uri)
          if cached is not None:
-@@ -438,18 +597,22 @@ def get_fmha_fwd_variant(
+@@ -438,18 +589,22 @@ def get_fmha_fwd_variant(
      gqa_ratio: int = 16,
      device=None,
      output_mode: str = "bf16",
@@ -2447,7 +2378,7 @@ index a533d9e..c386216 100644
      with _build_lock(cache_dir):
          so_path = cache_dir / f"{component}.so"
          _write_ninja(
-@@ -458,6 +621,7 @@ def _build_fixed_module(component: str, source: Path, label: str, arch: str):
+@@ -458,6 +613,7 @@ def _build_fixed_module(component: str, source: Path, label: str, arch: str):
              [source],
              dequant_mode,
              arch,
@@ -2455,7 +2386,7 @@ index a533d9e..c386216 100644
          )
          _run_ninja(cache_dir, label)
          return tvm_ffi.load_module(str(so_path))
-@@ -467,38 +631,42 @@ _plan_modules = {}
+@@ -467,38 +623,42 @@ _plan_modules = {}
  _plan_lock = threading.Lock()
  
  
@@ -2510,7 +2441,7 @@ index a533d9e..c386216 100644
  
  
  def _clear_loaded_extensions() -> None:
-@@ -508,6 +676,8 @@ def _clear_loaded_extensions() -> None:
+@@ -508,6 +668,8 @@ def _clear_loaded_extensions() -> None:
  
  
  __all__ = [

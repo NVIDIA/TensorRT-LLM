@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from transformers import (AutoProcessor, AutoTokenizer, PretrainedConfig,
-                          PreTrainedModel)
+                          PreTrainedModel, PreTrainedTokenizerBase)
 from transformers.image_utils import is_scaled_image as _is_scaled_image
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
@@ -440,7 +440,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: PretrainedConfig,
-                 tokenizer: AutoTokenizer,
+                 tokenizer: Optional[PreTrainedTokenizerBase],
                  trust_remote_code: bool = True,
                  enable_tokenization_cache: bool = False,
                  **kwargs):
@@ -451,8 +451,10 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                          trust_remote_code=trust_remote_code,
                          **kwargs)
         self._dtype = self._config.torch_dtype
-        self._tokenizer = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code)
+        self._tokenizer: PreTrainedTokenizerBase = (
+            tokenizer
+            if tokenizer is not None else AutoTokenizer.from_pretrained(
+                model_path, trust_remote_code=trust_remote_code))
         # The text-only path tokenizes with special tokens and the cache
         # without, so their ids match only for a tokenizer that adds none.
         self._init_tokenization_cache(
@@ -478,7 +480,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -2819,7 +2821,8 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
 
         # NOTE: Setting disable_fuse_rope to True to do mrope fusion in the model engine by pre-computing rotary_cos_sin in the model engine
         disable_fuse_rope = kwargs.get('disable_fuse_rope', False)
-        model_config.pretrained_config.disable_fuse_rope = disable_fuse_rope
+        setattr(model_config.pretrained_config, "disable_fuse_rope",
+                disable_fuse_rope)
         # Checkpoints set tie_word_embeddings only at the top level, but the LM
         # is built from text_config, which lacks it in transformers>=5.
         text_config = getattr(model_config.pretrained_config, 'text_config',

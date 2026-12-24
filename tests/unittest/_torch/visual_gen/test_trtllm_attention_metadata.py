@@ -193,6 +193,58 @@ def test_trtllm_attention_layers_share_metadata_and_its_plan_cache(monkeypatch):
     assert set(state) == {"metadata_cache"}
 
 
+@pytest.mark.cpu_only
+def test_trtllm_attention_metadata_cache_is_lru_bounded_and_preserves_captured_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        visual_trtllm, "BaseTrtllmAttentionMetadata", _FakeBaseTrtllmAttentionMetadata
+    )
+    monkeypatch.setattr(visual_trtllm.TrtllmAttentionMetadata, "_MAX_METADATA_CACHE_ENTRIES", 2)
+    capturing = [False]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+
+    state = create_attention_metadata_state()
+    metadata = visual_trtllm.TrtllmAttentionMetadata(
+        device=torch.device("cpu"), attention_metadata_state=state
+    )
+
+    # Verify eager LRU hit refreshes recency (distinguishing LRU from FIFO):
+    # cap=2: prepare 64, 96, hit 64, prepare 128 -> 64 stays resident, 96 evicted.
+    eager_meta_64 = metadata.prepare(1, 64)
+    metadata.prepare(1, 96)
+    assert metadata.prepare(1, 64) is eager_meta_64
+    metadata.prepare(1, 128)
+    cache = state["metadata_cache"]
+    assert len(cache) == 2
+    assert (1, (64,)) in cache and cache[(1, (64,))]["metadata"] is eager_meta_64
+    assert (1, (128,)) in cache and (1, (96,)) not in cache
+
+    # Mark seq_len=64, 128, and a new 160 as captured: pinned keys do not consume
+    # unpinned capacity, so all three captured keys remain resident.
+    capturing[0] = True
+    captured_64 = metadata.prepare(1, 64)
+    captured_128 = metadata.prepare(1, 128)
+    captured_160 = metadata.prepare(1, 160)
+    capturing[0] = False
+
+    assert len(cache) == 3
+    assert cache[(1, (64,))]["metadata"] is captured_64
+    assert cache[(1, (128,))]["metadata"] is captured_128
+    assert cache[(1, (160,))]["metadata"] is captured_160
+
+    # Eager insertions still retain up to _MAX_METADATA_CACHE_ENTRIES (2) unpinned
+    # entries alongside the 3 pinned entries, evicting the oldest unpinned entry.
+    metadata.prepare(1, 192)
+    metadata.prepare(1, 224)
+    metadata.prepare(1, 256)
+    assert len(cache) == 5
+    assert (1, (64,)) in cache and (1, (128,)) in cache and (1, (160,)) in cache
+    assert (1, (192,)) not in cache
+    assert (1, (224,)) in cache and (1, (256,)) in cache
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_graph_metadata_plans_its_own_wrappers():
     metadata = visual_trtllm.TrtllmAttentionMetadata(
