@@ -22,6 +22,7 @@ import pytest
 from tensorrt_llm._torch.attention.backends.interface import RopeParams
 from tensorrt_llm._torch.models.checkpoints.mistral import config_loader
 from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import adapt_config_dict
+from tensorrt_llm.functional import RopeEmbeddingUtils
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, TorchLlmArgs
 
 pytestmark = pytest.mark.cpu_only
@@ -150,11 +151,25 @@ def test_mistral_yarn_apply_scale_false_disables_rope_table_gain():
         )
     )
 
-    _, cos_sin = rope_params.create_rope_const_params()
-    position_zero = cos_sin[0, : 2 * rope_params.dim]
+    # Build the table on CPU. create_rope_const_params() moves it to CUDA.
+    _, cos_sin = RopeEmbeddingUtils.create_sinusoidal_positions_yarn(
+        rope_params.max_positions,
+        rope_params.dim,
+        rope_params.theta,
+        rope_params.scale,
+        rope_params.original_max_positions,
+        rope_params.beta_fast,
+        rope_params.beta_slow,
+        rope_params.mscale,
+        rope_params.mscale_all_dim,
+        rope_params.duplicate_data,
+    )
+    # No qk_rope_head_dim is set, so data is not duplicated. Each position
+    # holds dim values: dim // 2 interleaved (cos, sin) pairs.
+    position_zero = cos_sin.reshape(rope_params.max_positions, -1)[0]
 
-    assert position_zero[0::2].tolist() == pytest.approx([1.0] * rope_params.dim)
-    assert position_zero[1::2].tolist() == pytest.approx([0.0] * rope_params.dim)
+    assert position_zero[0::2].tolist() == pytest.approx([1.0] * (rope_params.dim // 2))
+    assert position_zero[1::2].tolist() == pytest.approx([0.0] * (rope_params.dim // 2))
 
 
 def test_mistral_large4_rejects_yarn_magnitude_scaling():
