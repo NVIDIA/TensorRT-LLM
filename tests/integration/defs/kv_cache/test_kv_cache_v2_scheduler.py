@@ -170,6 +170,33 @@ def _assert_outputs_match(outputs_a, outputs_b, label_a="A", label_b="B"):
         )
 
 
+def _generate_at_scheduler_boundary(llm, prompts, sampling_params, **generate_kwargs):
+    """Submit prompts at a PyExecutor scheduler boundary in single-process mode.
+
+    When running single-process, submitting prompts sequentially via
+    ``llm.generate()`` races with the background executor loop and can split
+    the initial batch differently between V1 and V2 runs. Holding the scheduler
+    with ``control_action()`` until every comparison prompt is queued gives
+    both cache managers the same pending prompts on their first fetch while
+    preserving all production scheduling and exact output assertions.
+    """
+    engine = getattr(getattr(llm, "_executor", None), "engine", None)
+    control_action = getattr(engine, "control_action", None)
+    if len(prompts) <= 1 or not callable(control_action):
+        return llm.generate(prompts, sampling_params=sampling_params, **generate_kwargs)
+    with control_action():
+        futures = [
+            llm.generate_async(
+                prompt,
+                sampling_params=sampling_params,
+                streaming=False,
+                **generate_kwargs,
+            )
+            for prompt in prompts
+        ]
+    return [future.result() for future in futures]
+
+
 def _run_v1_v2_compare(
     model_path,
     prompts,
@@ -211,7 +238,10 @@ def _run_v1_v2_compare(
             )
             _assert_all_completed(warmup_outputs, expected_count=1)
             assert warmup_outputs[0].cached_tokens == 0
-        return llm.generate(prompts, sampling_params=sampling_params), warmup_outputs
+        return (
+            _generate_at_scheduler_boundary(llm, prompts, sampling_params),
+            warmup_outputs,
+        )
 
     outputs_v1 = None
     warmup_v1 = None
@@ -601,9 +631,10 @@ class TestKVCacheV2LoRA:
                 lora_config=self.LORA_CONFIG,
                 **llm_kwargs,
             ) as llm:
-                outputs_v1 = llm.generate(
+                outputs_v1 = _generate_at_scheduler_boundary(
+                    llm,
                     prompts,
-                    sampling_params=sampling_params,
+                    sampling_params,
                     lora_request=lora_request,
                 )
             gc.collect()
@@ -617,9 +648,10 @@ class TestKVCacheV2LoRA:
                 lora_config=self.LORA_CONFIG,
                 **llm_kwargs,
             ) as llm:
-                outputs_v2 = llm.generate(
+                outputs_v2 = _generate_at_scheduler_boundary(
+                    llm,
                     prompts,
-                    sampling_params=sampling_params,
+                    sampling_params,
                     lora_request=lora_request,
                 )
             return outputs_v1, outputs_v2
@@ -659,14 +691,16 @@ class TestKVCacheV2LoRA:
                 enable_autotuner=False,
                 **extra_llm_kwargs,
             ) as llm:
-                out_lora = llm.generate(
+                out_lora = _generate_at_scheduler_boundary(
+                    llm,
                     SHORT_PROMPTS[:2],
-                    sampling_params=sampling_params,
+                    sampling_params,
                     lora_request=lora_request,
                 )
-                out_base = llm.generate(
+                out_base = _generate_at_scheduler_boundary(
+                    llm,
                     SHORT_PROMPTS[2:4],
-                    sampling_params=sampling_params,
+                    sampling_params,
                 )
             return out_lora, out_base
 

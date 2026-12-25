@@ -659,7 +659,14 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         num_local: int,
         tile: int,
         a_stride: int,
+        fill_padding: bool = True,
     ) -> None:
+        """Configure the fused router, tables, and quantization launch.
+
+        Args:
+            fill_padding: Write -1 into active-tile padding. False leaves it unwritten
+                and is only for tables consumed by the decode ENGINE.
+        """
         super().__init__(
             num_rows=num_rows,
             k_extent=k_extent,
@@ -690,6 +697,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.num_local = num_local
         self.tile = tile
         self.a_stride = a_stride
+        self.fill_padding = fill_padding
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -1127,6 +1135,12 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                         tab_ptr + Int64(self.off_ctl + cta_i) * Int64(4),
                         cutlass.min((cta_i + 1) * Int32(tile), offs * Int32(tile) + cnt[j]),
                     )
+            if const_expr(self.fill_padding):
+                if nct[j] > Int32(0):
+                    for p in cutlass.range(
+                        offs * Int32(tile) + cnt[j], (offs + nct[j]) * Int32(tile)
+                    ):
+                        _st_b32(tab_ptr + Int64(self.off_p2t + p) * Int64(4), Int32(-1))
             offs = offs + nct[j]
         if lane == 31:
             _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), incl)
@@ -1162,3 +1176,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         cute.arch.sync_threads()
         if const_expr(self.use_pdl):
             _gdc_launch()
+
+
+MoeDecodeFrontKernel.kernel.set_name_prefix(
+    MoeDecodeFrontKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

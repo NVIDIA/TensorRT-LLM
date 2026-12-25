@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Stage, YAMLIndex, parse_stages_from_groovy, write_filtered_test_db
+from cbts.blocks import Stage, YAMLIndex, parse_stages, write_filtered_test_db
 from cbts.rules._helpers import strip_noop_diff_lines
 from cbts.rules.base import PRInputs, RuleResult
 from cbts.rules.tests_def import (
@@ -879,6 +879,25 @@ def test_shared_test_module_selects_b200_tp1_importer(
     assert (shared in rendered) is register_shared_module
 
 
+def test_visual_gen_pool_keeps_distributed_and_cudnn_consumers(tmp_path: Path) -> None:
+    vg = "unittest/_torch/visual_gen"
+    components = f"{vg}/modeling_v2/models/minimax_h3/components"
+    h3 = f"{components}/test_distributed_transformer_and_vae.py"
+    consumers = {
+        f"{vg}/multi_gpu/test_ring_attention.py",
+        f'{h3} -k "test_h3_ulysses_and_parallel_vae"',
+        f"{h3}::test_h3_partial_vae_groups",
+    }
+    entries = consumers | {f"{components}/test_unrelated.py"}
+    wino = f"{vg}/test_wino_vae_kernels.py"
+    rule = _make_cohort_rule(tmp_path, {"l0_dgx_b200": entries, "l0_b200": {wino}})
+
+    result = rule.apply(PRInputs(changed_files=[f"tests/{vg}/multi_gpu/_worker_pool.py"], diffs={}))
+
+    assert result is not None
+    assert _selected_entries(result) == {("l0_dgx_b200", 0): consumers, ("l0_b200", 0): {wino}}
+
+
 def _m3_target(tp_size: int, sm: int = 107) -> str:
     return f"{_COHORT_M3}/minimax_m3_nvfp4__sm_{sm}__tp{tp_size}"
 
@@ -1131,7 +1150,9 @@ def modeling_v2_cohort_real_rule() -> CbtsTestsDefRule:
     repo_root = Path(__file__).resolve().parents[4]
     return CbtsTestsDefRule(
         YAMLIndex.load(repo_root / "tests/integration/test_lists/test-db"),
-        parse_stages_from_groovy(repo_root / "jenkins/L0_Test.groovy", include_post_merge=True),
+        parse_stages(
+            repo_root / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+        ),
         repo_root,
     )
 

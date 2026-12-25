@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -36,6 +36,8 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySiteEnum, Direction
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
@@ -143,7 +145,12 @@ def _run_mqa_logits(
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
+    from ..deepseek_v4.cache_manager import DeepseekV4CacheManager
+    from .backend import _PageIndexProvider
+    from .cache_manager import DSACacheManager, DSACacheManagerV2
     from .metadata import DSAtrtllmAttentionMetadata
+
+    _IndexerCache = DSACacheManager | DSACacheManagerV2 | DeepseekV4CacheManager
 
 # Optional import: fast-hadamard-transform causes CI build issues (requires wheel+torch pre-installed)
 try:
@@ -271,7 +278,7 @@ def _compute_slot_mappings(
     tokens_per_block: int,
     quant_block_size: int,
     data_bytes_per_token: Optional[int] = None,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute flat byte indices for FP8/FP4 data and scales from global token positions.
 
     Shared by Indexer.prepare() (CPU) and on_update_kv_lens() (GPU) to avoid
@@ -373,9 +380,8 @@ def transform_local_topk_and_prepare_pool_view(
     assert topk_indices.dtype == torch.int32
 
     attn_metadata._ensure_pool_view_cached(local_layer_idx=layer_idx)
-    page_index_scale, layer_offset = (
-        attn_metadata.kv_cache_manager.get_primary_pool_page_index_params(layer_idx)
-    )
+    manager: "_PageIndexProvider" = attn_metadata.kv_cache_manager
+    page_index_scale, layer_offset = manager.get_primary_pool_page_index_params(layer_idx)
 
     if is_generation:
         block_table = attn_metadata._cached_block_table_gen
@@ -817,6 +823,15 @@ def _tf32_matmul_enabled():
         yield
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+class DSACopySite(CopySiteEnum):
+    """Named H2D copy sites for native DSA draft replay metadata uploads."""
+
+    DRAFT_INDEXER_BLOCK_OFFSETS = ("dsa.draft_indexer_block_offsets", Direction.H2D)
+    DRAFT_EXPANDED_BLOCK_TABLE = ("dsa.draft_expanded_block_table", Direction.H2D)
+    DRAFT_SLOT_MAPPING_FP8 = ("dsa.draft_slot_mapping_fp8", Direction.H2D)
+    DRAFT_SLOT_MAPPING_SCALE = ("dsa.draft_slot_mapping_scale", Direction.H2D)
 
 
 @dataclass
@@ -1318,13 +1333,13 @@ class Indexer(nn.Module):
         tokens_per_block = indexer_params.tokens_per_block
         head_dim = indexer_params.head_dim
         new_kv_tokens = indexer_params.new_kv_tokens
-        total_new_kv_tokens = new_kv_tokens.sum().item()
         data_bytes_per_token = indexer_params.data_bytes_per_token
 
         # Compute global positions for all kv tokens in the batch (fully vectorized)
         req_indices = torch.repeat_interleave(
             torch.arange(batch_size, dtype=torch.int64, device="cpu"), new_kv_tokens
         )
+        total_new_kv_tokens = req_indices.numel()
         # Vectorized token_offsets: arange(total) - cumulative start per request
         cu_new_kv = torch.zeros(batch_size + 1, dtype=torch.int64, device="cpu")
         cu_new_kv[1:] = new_kv_tokens.to(torch.int64).cumsum(0)
@@ -1363,13 +1378,9 @@ class Indexer(nn.Module):
             host_gen_slot_rows = getattr(metadata, "helix_host_gen_slot_rows", None)
             if callable(host_gen_slot_rows):
                 gen_rows = host_gen_slot_rows(indexer_params)
+        snapshot_draft = bool(getattr(metadata, "_snapshot_draft_host_copies", False))
         if gen_rows is None:
-            metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
-                metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
-            )
-            metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
-                metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
-            )
+            uploads = (slice(None, total_new_kv_tokens),)
         else:
             row_cap = metadata.host_slot_mapping_fp8.shape[0]
             g_start, g_stop, g_step = gen_rows.indices(row_cap)
@@ -1377,7 +1388,21 @@ class Indexer(nn.Module):
                 uploads = (slice(0, max(total_new_kv_tokens, g_stop)),)
             else:
                 uploads = (slice(0, total_new_kv_tokens), slice(g_start, g_stop, g_step))
-            for rows in uploads:
+        for rows in uploads:
+            if snapshot_draft:
+                device_copy.copy(
+                    DSACopySite.DRAFT_SLOT_MAPPING_FP8,
+                    metadata.slot_mapping_fp8[rows],
+                    metadata.host_slot_mapping_fp8[rows],
+                    snapshot=device_copy.snapshot_host,
+                )
+                device_copy.copy(
+                    DSACopySite.DRAFT_SLOT_MAPPING_SCALE,
+                    metadata.slot_mapping_scale[rows],
+                    metadata.host_slot_mapping_scale[rows],
+                    snapshot=device_copy.snapshot_host,
+                )
+            else:
                 metadata.slot_mapping_fp8[rows].copy_(
                     metadata.host_slot_mapping_fp8[rows], non_blocking=True
                 )
@@ -1670,7 +1695,8 @@ class Indexer(nn.Module):
         if metadata.kv_cache_manager is None or metadata.slot_mapping_fp8 is None:
             return
 
-        k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+        manager: _IndexerCache = metadata.kv_cache_manager
+        k_cache = manager.get_indexer_k_cache_buffers(self.layer_idx)
 
         num_tokens = k_fp8.shape[0]
 
@@ -1712,7 +1738,8 @@ class Indexer(nn.Module):
             "_gather_k_cache_for_chunk requires extended slot mappings (only available with cached tokens)"
         )
 
-        k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+        manager: _IndexerCache = metadata.kv_cache_manager
+        k_cache = manager.get_indexer_k_cache_buffers(self.layer_idx)
 
         head_dim = self.head_dim // 2 if self.use_fp4 else self.head_dim
         scale_size = 4  # float32 = 4 bytes
@@ -2087,6 +2114,7 @@ class Indexer(nn.Module):
         q_scale: Optional[torch.Tensor] = None,
         is_generation: Optional[bool] = None,
         decode_topk_start_event: Optional[torch.cuda.Event] = None,
+        gvr_remap: Optional[dict] = None,
     ) -> torch.Tensor:
         """Run the indexer TopK kernel for one phase or the full batch.
 
@@ -2103,12 +2131,9 @@ class Indexer(nn.Module):
         # 128 (FP8 path) or 32 (MXFP4 path); both round-trip to the same
         # 4-byte scale word per token at index_head_dim=128, so the slot
         # mapping arithmetic is unchanged in either mode.
-        assert metadata.kv_cache_manager is None or metadata.kv_cache_manager.quant_block_size in (
-            32,
-            128,
-        ), (
-            "Unexpected quant_block_size "
-            f"{metadata.kv_cache_manager.quant_block_size if metadata.kv_cache_manager else 'N/A'}"
+        manager: _IndexerCache | None = metadata.kv_cache_manager
+        assert manager is None or manager.quant_block_size in (32, 128), (
+            f"Unexpected quant_block_size {manager.quant_block_size}"
         )
         num_contexts = metadata.num_contexts
         num_generations = metadata.num_generations
@@ -2154,7 +2179,8 @@ class Indexer(nn.Module):
                 # Chunks planned for this rank's share of the queries only are
                 # never split again; their top-k rows are gathered after the loop.
                 batch_q_split = metadata.indexer_prefill_q_split
-                k_cache_4d = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+                prefill_manager: _IndexerCache = metadata.kv_cache_manager
+                k_cache_4d = prefill_manager.get_indexer_k_cache_buffers(self.layer_idx)
                 # FP4 packs two codes per byte so the gathered row holds half
                 # as many bytes as in the FP8 path. The scale (4 bytes) is the
                 # same in both modes because FP4 packs four UE8M0 exponents
@@ -2392,7 +2418,8 @@ class Indexer(nn.Module):
             # Get k cache and call fp8_paged_mqa_logits / fp8_fp4_paged_mqa_logits
             # with prepared decode metadata.
             # [num_blocks, tokens_per_block, 1, head_dim + scale_size]
-            k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+            decode_manager: _IndexerCache = metadata.kv_cache_manager
+            k_cache = decode_manager.get_indexer_k_cache_buffers(self.layer_idx)
             indexer_max_seq_len = metadata.get_indexer_max_seq_len()
 
             if self.use_cute_dsl_paged_mqa_logits and not metadata.is_ragged_verify:
@@ -2553,14 +2580,31 @@ class Indexer(nn.Module):
             scan_lengths = metadata.gen_indexer_kv_lens_cuda_runtime
             assert scan_lengths is not None
 
-            gvr_ext_kwargs = (
-                {
+            gvr_ext_kwargs: Optional[dict[str, Any]] = None
+            if gvr_prior_indices is not None:
+                gvr_ext_kwargs = {
                     "gvr_prior_indices": gvr_prior_indices[:num_generations],
                     "gvr_row_order": metadata.kv_lens_row_reorder,
                 }
-                if gvr_prior_indices is not None
-                else None
-            )
+            else:
+                ext: dict[str, Any] = {}
+                if (
+                    gvr_remap is not None
+                    and is_generation is True
+                    and not metadata.is_ragged_verify
+                    and not (self.mtp_index_share and metadata.in_mtp_draft_loop)
+                ):
+                    ext["gvr_remap"] = gvr_remap
+                gvr_workspace = getattr(metadata, "gvr_workspace", None)
+                if (
+                    gvr_workspace is not None
+                    and self._use_self_sampling_topk
+                    and not metadata.is_ragged_verify
+                ):
+                    ext["gvr_workspace"] = gvr_workspace
+                    ext["gvr_adaptive_split"] = True
+                if ext:
+                    gvr_ext_kwargs = ext
             assert metadata.radix_aux_indices is not None
             assert metadata.radix_aux_logits is not None
             if decode_topk_start_event is not None:
@@ -2829,12 +2873,15 @@ class Indexer(nn.Module):
         hidden_states: torch.Tensor,
         indexer_intermediates: List[torch.Tensor],
         is_generation: Optional[bool] = None,
+        gvr_remap: Optional[dict] = None,
     ) -> torch.Tensor:
         """Run sparse prediction from graph-captured indexer projections.
 
         Projected inputs cover the full batch. Phase-specific prediction slices
         Q-side inputs here while retaining the full-batch K inputs needed by
-        context prediction.
+        context prediction. For eligible decode rows, ``gvr_remap`` supplies
+        the request IDs and page table for KV-pool conversion. Its ``done``
+        flag tells the backend whether it still needs to convert local indices.
         """
         if is_generation is None:
             phase_start = 0
@@ -2851,6 +2898,7 @@ class Indexer(nn.Module):
         weights_phase = weights[phase_start:phase_end]
         q_scale_phase = q_scale[phase_start:phase_end] if q_scale is not None else None
 
+        remap_kwargs = {"gvr_remap": gvr_remap} if gvr_remap is not None else {}
         return self.sparse_attn_indexer(
             metadata,
             hidden_states,
@@ -2860,6 +2908,7 @@ class Indexer(nn.Module):
             weights_phase,
             q_scale=q_scale_phase,
             is_generation=is_generation,
+            **remap_kwargs,
         )
 
     @torch.inference_mode()

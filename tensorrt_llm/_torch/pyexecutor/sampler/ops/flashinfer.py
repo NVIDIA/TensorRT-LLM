@@ -24,6 +24,11 @@ required under CUDA graph capture. Explicit ``seed``/``offset`` take precedence.
 
 Every op is ``@_compiler_disable``d to keep one clean Dynamo graph break per op
 instead of a per-call break from tracing flashinfer's lazy JIT bootstrap.
+
+Dtype contract: FlashInfer sampling kernels operate on ``float32`` logits /
+probabilities (except ``top_k_mask_logits_op``, which preserves
+``float32``/``float16``/``bfloat16``); ``softmax_op`` and
+``compute_probs_from_logits_op`` always return ``float32`` probabilities.
 """
 
 import threading

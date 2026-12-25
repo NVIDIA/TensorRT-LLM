@@ -36,11 +36,11 @@ import pytest
 import torch
 import torch.distributed as dist
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 
 import tensorrt_llm
 from tensorrt_llm._torch.distributed import allgather
 from tensorrt_llm._torch.distributed.symm_mem_allgather import SymmetricMemoryAllGather
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -264,7 +264,7 @@ def test_allgather_correctness(world_size, dtype, strategy):
             f"capability={torch.cuda.get_device_capability(0)})"
         )
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
+    with create_mpi_pool_executor(max_workers=world_size) as ex:
         results = ex.map(
             run_single_rank,
             *zip(*[(world_size, run_allgather_op, _TEST_SHAPES, dtype, strategy)] * world_size),
@@ -291,7 +291,7 @@ def test_allgather_cuda_graph(world_size, dtype, strategy):
             f"capability={torch.cuda.get_device_capability(0)})"
         )
 
-    with MPIPoolExecutor(max_workers=world_size) as ex:
+    with create_mpi_pool_executor(max_workers=world_size) as ex:
         results = ex.map(
             run_single_rank,
             *zip(*[(world_size, run_allgather_cuda_graph, dtype, strategy)] * world_size),

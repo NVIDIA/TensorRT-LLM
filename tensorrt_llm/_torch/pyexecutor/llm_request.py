@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 import tensorrt_llm.bindings
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
@@ -83,6 +84,8 @@ if TYPE_CHECKING:
     from ..disaggregation.orchestration.cancellation import ReceiveCancellation
     from ..speculative.interface import OneModelSamplingParams
     from ..tensor_lru_cache import TensorLRUCache
+    from .kv_cache.kv_cache_manager_v2 import (ConnectorAdmissionOffer,
+                                               _MmRunMetadata)
 
 
 @dataclass(slots=True)
@@ -417,6 +420,20 @@ class PyResult:
         self._encoder_output: Optional[torch.Tensor] = None
         self.diff = PyResult.Diff()
 
+    def can_pack_stream_update(self) -> bool:
+        """Keep tensors, exported handles and log probabilities on the normal delivery path."""
+        return (self._streaming and self._context_logits is None
+                and self._generation_logits is None and self._log_probs is None
+                and self._first_gen_log_probs is None
+                and self.context_prompt_logprob_rows is None
+                and self.context_prompt_last_logprobs is None
+                and self._mm_embeddings is None
+                and self._mrope_position_ids is None
+                and self._mrope_position_deltas is None
+                and self._additional_context_outputs is None
+                and self._additional_generation_outputs is None
+                and self._encoder_output is None)
+
     def snapshot(self, *, beam_width: int) -> "PyResult":
         """Freeze output containers while sharing append-only tensor storage.
 
@@ -634,7 +651,8 @@ class PyResult:
                 assert stored is not None
                 if not reusable and context_logits.is_cuda and not stored.is_cuda:
                     # Later chunks on the same stream finish after earlier copies.
-                    self._context_logits_copy_event = torch.cuda.Event()
+                    self._context_logits_copy_event = host_completion_event(
+                        "result")
                     self._context_logits_copy_event.record()
                 context_logits = stored[:, 0]
             self.diff.context_logits_list.append(context_logits)
@@ -882,6 +900,9 @@ def release_undelivered_response(response: Any) -> None:
 
     Handles both native responses and responses decoded from the ZMQ wire.
     """
+    has_error = getattr(response, "has_error", None)
+    if callable(has_error) and has_error():
+        return
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
         release_exported_handles(result)
@@ -898,6 +919,9 @@ def release_undelivered_response(response: Any) -> None:
 class LlmResult:
     """LlmResult wraps `bindings.executor.Result` but detour some features to Python implementation"""
     if TYPE_CHECKING:
+        ctx_computed_tokens: int
+        ctx_first_begin: int
+        ctx_num_chunks: int
         generation_logits: torch.Tensor | None
 
     py_result_properties = frozenset(
@@ -1021,9 +1045,25 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     but detour some features to Python implementation"""
 
     if TYPE_CHECKING:
+        _disagg_diagnostics_kv_deferral_count: int
+        _disagg_diagnostics_kv_rollback_counts: dict[str, int]
+        _scan_serial: int
+        paged_kv_block_ids: list[int]
+        py_connector_delivered: bool
+        py_connector_load_async: bool
+        py_connector_prefix_end: int | None
+        py_connector_prefix_start: int | None
+        py_ctx_computed_tokens: int
+        py_ctx_first_begin: int
+        py_ctx_num_chunks: int
         py_first_gen_tokens: list[int]
         py_helix_prompt_tail: list[int]
+        py_kv_cache_xfer_bytes: int
         py_kv_reuse_poisoned: bool
+        py_kv_transfer_verified: bool
+        py_midchunk_pass_point: int | None
+        py_midchunk_snapshot_alignment: int | None
+        py_mm_run_metadata: _MmRunMetadata | None
         py_mrope_delta_cache_slot: int | None
         py_mrope_position_delta: torch.Tensor | None
         py_verify_len: int | None
@@ -1290,6 +1330,13 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Survives allocation resets so a failed external read cannot keep
         # restarting the request while the store still advertises its keys.
         self.py_connector_load_failed: bool = False
+
+        # The connector's answer for this allocation when the scheduler asked
+        # at admission (kv_connector_config.admission_query), so
+        # prepare_resources uses it instead of asking again. Cleared when read
+        # and when the allocation is released.
+        self.py_connector_admission_offer: Optional[
+            "ConnectorAdmissionOffer"] = None
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained

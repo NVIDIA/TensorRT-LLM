@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import asyncio
 import inspect
 import os
@@ -9,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import zmq
 
-from ...llmapi.utils import logger_debug
+from ...llmapi.utils import logger_debug, logger_debug_enabled
 from ...logger import logger
 from ..ipc import ZeroMqQueue
 from .rpc_common import (RPCCancelled, RPCError, RPCRequest, RPCResponse,
@@ -236,7 +239,9 @@ class RPCServer:
                     timeout=2)
                 req.routing_id = routing_id
                 drained_count += 1
-                logger_debug(f"[server] Draining request after shutdown: {req}")
+                if logger_debug_enabled():
+                    logger_debug(
+                        f"[server] Draining request after shutdown: {req}")
 
                 # Send cancellation response
                 await self._send_error_response(
@@ -347,8 +352,9 @@ class RPCServer:
                     self._client_socket.get_async_noblock(return_identity=True),
                     timeout=2)
                 req.routing_id = routing_id
-                logger_debug(f"[server] Worker got request: {req}",
-                             color="green")
+                if logger_debug_enabled():
+                    logger_debug(f"[server] Worker got request: {req}",
+                                 color="green")
             except asyncio.TimeoutError:
                 continue
             except asyncio.CancelledError:
@@ -365,9 +371,10 @@ class RPCServer:
             # they should not be counted
             if req.method_name not in ["_rpc_shutdown", "shutdown"]:
                 self._num_pending_requests += 1
-                logger_debug(
-                    f"[server] Worker received request {req}, pending: {self._num_pending_requests}"
-                )
+                if logger_debug_enabled():
+                    logger_debug(
+                        f"[server] Worker received request {req}, pending: {self._num_pending_requests}"
+                    )
 
             # Check if we should cancel due to shutdown
             if await self._handle_shutdown_request(req):
@@ -410,13 +417,15 @@ class RPCServer:
 
                 # Send response if needed
                 if req.need_response and response is not None:
-                    logger_debug(
-                        f"[server] RPC Server sending response for request {req}, pending: {self._num_pending_requests}"
-                    )
-                    if await self._send_response(req, response):
+                    if logger_debug_enabled():
                         logger_debug(
-                            f"[server] RPC Server sent response for request {req}"
+                            f"[server] RPC Server sending response for request {req}, pending: {self._num_pending_requests}"
                         )
+                    if await self._send_response(req, response):
+                        if logger_debug_enabled():
+                            logger_debug(
+                                f"[server] RPC Server sent response for request {req}"
+                            )
                         # Worker cleanup and server exit use a two-phase
                         # handshake. Wake RpcWorker.main_task only after the
                         # successful commit response is on the wire; otherwise
@@ -564,9 +573,10 @@ class RPCServer:
                             raise RPCCancelled(
                                 "Server is shutting down, streaming cancelled")
 
-                        logger_debug(
-                            f"[server] RPC Server got data and ready to send result {result}"
-                        )
+                        if logger_debug_enabled():
+                            logger_debug(
+                                f"[server] RPC Server got data and ready to send result {result}"
+                            )
                         response = RPCResponse(req.request_id,
                                                result=result,
                                                error=None,
@@ -594,9 +604,10 @@ class RPCServer:
                         raise RPCCancelled(
                             "Server is shutting down, streaming cancelled")
 
-                    logger_debug(
-                        f"[server] RPC Server got data and ready to send result {result}"
-                    )
+                    if logger_debug_enabled():
+                        logger_debug(
+                            f"[server] RPC Server got data and ready to send result {result}"
+                        )
                     response = RPCResponse(req.request_id,
                                            result=result,
                                            error=None,

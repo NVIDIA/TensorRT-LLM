@@ -85,7 +85,6 @@ STAGE_PROBES: tuple[StageProbe, ...] = (
     StageProbe("indexer", "handle.state.target:_indexer"),
     StageProbe("attention", "handle.state.target:_linear_fp8"),
     StageProbe("attention", f"{_MODELING}:ssmax_scaling_fused_q"),
-    StageProbe("attention", f"{_MODELING}:ssmax_scaling"),
     StageProbe("attention", f"{_MODELING}:convert_req_index_to_global"),
     StageProbe("attention", f"{_MODELING}:bmm_out"),
     StageProbe("attention", "handle.state.target:_latent"),
