@@ -1144,6 +1144,7 @@ class BaseLLM:
                      sampling_params,
                      disaggregated_params,
                      prompt_embeds,
+                     _postproc_params,
                  )
                 if prompt_embeds is not None:
                     prompt_embeds = _place_prompt_embeds(
@@ -1211,16 +1212,8 @@ class BaseLLM:
                                   sampling_params,
                                   is_gen_only=is_gen_only)
             if _postproc_params:
-                postproc_args = _postproc_params.postproc_args
-                postproc_args.num_prompt_tokens = len(prompt_token_ids)
-                # A text processor can snapshot the IDs before left truncation.
-                # Keep prompt logprobs aligned without changing the echoed text.
-                scored_ids = getattr(postproc_args, "prompt_token_ids", None)
-                if (sampling_params.truncate_prompt_tokens is not None
-                        and encoder_input_token_ids is None
-                        and scored_ids is not None
-                        and len(scored_ids) > len(prompt_token_ids)):
-                    scored_ids[:] = prompt_token_ids
+                _postproc_params.postproc_args.num_prompt_tokens = len(
+                    prompt_token_ids)
         except BaseException:
             _release_unsubmitted_exports(multimodal_params,
                                          disaggregated_params)
@@ -1326,6 +1319,7 @@ class BaseLLM:
         sampling_params: SamplingParams,
         disaggregated_params: Optional[DisaggregatedParams] = None,
         prompt_embeds: Optional[PromptEmbeds] = None,
+        postproc_params: Optional[PostprocParams] = None,
     ) -> Tuple[List[int], Optional[str], Optional[MultimodalParams],
                Optional[List[int]]]:
         """Preprocess raw prompts into token IDs and multimodal params.
@@ -1453,6 +1447,9 @@ class BaseLLM:
             if (limit is not None and len(prompt_token_ids) > limit
                     and prompt_embeds is None and disaggregated_params is None
                     and not self._is_encoder_decoder_model()):
+                if postproc_params and postproc_params.postproc_args:
+                    postproc_params.postproc_args.num_truncated_prompt_tokens = (
+                        len(prompt_token_ids) - limit)
                 prompt_token_ids = prompt_token_ids[-limit:]
             multimodal_data = {}
             # NOTE: when running in `generation_only` for disagg, this is the code path we expect to hit.

@@ -976,32 +976,45 @@ def create_completion_logprobs(token_ids: List[int],
 
 
 def create_echo_prompt_logprobs(
-        prompt_token_ids: List[int], tokenizer: TransformersTokenizer,
-        prompt_logprobs: List[float] | TokenLogprobs) -> CompletionLogProbs:
-    """Logprobs of an echoed prompt, one entry per prompt token.
+        prompt_token_ids: List[int],
+        tokenizer: TransformersTokenizer,
+        prompt_logprobs: List[float] | TokenLogprobs,
+        *,
+        num_truncated_tokens: int = 0) -> CompletionLogProbs:
+    """Keep one entry per echoed token, including any left-truncated prefix.
 
-    The first prompt token has no context, so its logprob is None, as in the
-    OpenAI completions API. Entry ``t`` of ``prompt_logprobs`` scores prompt
-    token ``t + 1``; an entry past the prompt scores the first generated token,
-    which the generated logprobs report.
+    The model never saw the prefix and the first retained token has no
+    context. Their scores are None. The first score belongs to the second
+    retained token. Generated logprobs cover the first generated token.
     """
     if not prompt_token_ids:
         raise ValueError("prompt_token_ids must be non-empty")
-    first_token = tokenizer.decode(prompt_token_ids[0])
-    scored_ids = prompt_token_ids[1:]
+    if not 0 <= num_truncated_tokens < len(prompt_token_ids):
+        raise ValueError("truncation must leave at least one prompt token")
+    unscored = num_truncated_tokens + 1
+    scored_ids = prompt_token_ids[unscored:]
     if len(prompt_logprobs) < len(scored_ids):
         raise ValueError(
             f"prompt_logprobs length ({len(prompt_logprobs)}) is shorter than "
             f"scored prompt tokens ({len(scored_ids)})")
+    tokens = []
+    offsets = []
+    offset = 0
+    for i in range(unscored):
+        token = tokenizer.decode(prompt_token_ids[i])
+        tokens.append(token)
+        offsets.append(offset)
+        offset += len(token)
     scored = create_completion_logprobs(scored_ids,
                                         tokenizer,
                                         prompt_logprobs[:len(scored_ids)],
-                                        initial_offset=len(first_token))
-    top_logprobs = ([None] + scored.top_logprobs if prompt_logprobs
+                                        initial_offset=offset)
+    top_logprobs = ([None] * unscored + scored.top_logprobs if prompt_logprobs
                     and isinstance(prompt_logprobs[0], dict) else [])
-    return CompletionLogProbs(text_offset=[0] + scored.text_offset,
-                              token_logprobs=[None] + scored.token_logprobs,
-                              tokens=[first_token] + scored.tokens,
+    return CompletionLogProbs(text_offset=offsets + scored.text_offset,
+                              token_logprobs=[None] * unscored +
+                              scored.token_logprobs,
+                              tokens=tokens + scored.tokens,
                               top_logprobs=top_logprobs)
 
 
@@ -1022,8 +1035,11 @@ def _echo_prompt_logprobs(
          for other in outputs if other.prompt_logprobs), None)
     if not prompt_logprobs:
         return None
-    return create_echo_prompt_logprobs(args.prompt_token_ids, args.tokenizer,
-                                       prompt_logprobs)
+    return create_echo_prompt_logprobs(
+        args.prompt_token_ids,
+        args.tokenizer,
+        prompt_logprobs,
+        num_truncated_tokens=args.num_truncated_prompt_tokens)
 
 
 def _token_text_length(logprobs: CompletionLogProbs) -> int:

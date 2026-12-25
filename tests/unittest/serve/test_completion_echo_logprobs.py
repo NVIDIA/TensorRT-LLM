@@ -72,14 +72,15 @@ class _Tokenizer:
         return "".join(_TEXT[t] for t in ids)
 
 
-def _args(stream=False, n=1):
+def _args(stream=False, n=1, truncated=0):
     request = CompletionRequest(
         model="m", prompt="The sky is", echo=True, logprobs=1, max_tokens=2, stream=stream, n=n
     )
     args = CompletionPostprocArgs.from_request(request)
     args.prompt = request.prompt
     args.prompt_token_ids = PROMPT_TOKEN_IDS
-    args.num_prompt_tokens = len(PROMPT_TOKEN_IDS)
+    args.num_prompt_tokens = len(PROMPT_TOKEN_IDS) - truncated
+    args.num_truncated_prompt_tokens = truncated
     args.tokenizer = _Tokenizer()
     return args
 
@@ -95,7 +96,7 @@ def _stream_logprobs(args, **output_fields):
         index=0,
         finish_reason=None,
         stop_reason=None,
-        prompt_logprobs=PROMPT_LOGPROBS,
+        prompt_logprobs=PROMPT_LOGPROBS[args.num_truncated_prompt_tokens :],
         **output_fields,
     )
     (event,) = completion_stream_post_processor(_rsp(output), args)
@@ -186,32 +187,44 @@ def test_echo_with_logprobs_requests_prompt_logprobs_only_on_pytorch_backend(
     assert params.prompt_logprobs == expected_prompt_logprobs
 
 
-def test_response_reports_prompt_then_generated_logprobs():
+@pytest.mark.parametrize("truncated", [0, 2])
+def test_response_reports_prompt_then_generated_logprobs(truncated):
     output = SimpleNamespace(
         index=0,
         text=" blue",
         token_ids=[20],
         logprobs=GENERATED_LOGPROBS,
-        prompt_logprobs=PROMPT_LOGPROBS,
+        prompt_logprobs=PROMPT_LOGPROBS[truncated:],
         length=1,
         disaggregated_params=None,
         stop_reason=None,
         finish_reason="length",
     )
-    choice = completion_response_post_processor(_rsp(output), _args()).choices[0]
+    response = completion_response_post_processor(_rsp(output), _args(truncated=truncated))
+    assert response.usage.prompt_tokens == len(PROMPT_TOKEN_IDS) - truncated
+    choice = response.choices[0]
 
     assert choice.text == "The sky is blue"
     assert choice.logprobs.tokens == ["<s>", "The", " sky", " is", " blue"]
-    assert choice.logprobs.token_logprobs == [None, -2.0, -3.0, -0.5, -0.25]
-    assert choice.logprobs.top_logprobs[:3] == [None, {"The": -2.0}, {" cloud": -1.0, " sky": -3.0}]
+    if truncated:
+        assert choice.logprobs.token_logprobs == [None, None, None, -0.5, -0.25]
+        assert choice.logprobs.top_logprobs == [None, None, None, {" is": -0.5}, {" blue": -0.25}]
+    else:
+        assert choice.logprobs.token_logprobs == [None, -2.0, -3.0, -0.5, -0.25]
+        assert choice.logprobs.top_logprobs[:3] == [
+            None,
+            {"The": -2.0},
+            {" cloud": -1.0, " sky": -3.0},
+        ]
     assert choice.logprobs.text_offset == [0, 3, 6, 10, 13]
     # lm-eval sends context + continuation with max_tokens=1 and sums the continuation's entries.
     context_length = 3
     assert sum(choice.logprobs.token_logprobs[context_length:-1]) == -0.5
 
 
-def test_stream_reports_prompt_logprobs_in_the_first_chunk_only():
-    args = _args(stream=True)
+@pytest.mark.parametrize("truncated", [0, 2])
+def test_stream_reports_prompt_logprobs_in_the_first_chunk_only(truncated):
+    args = _args(stream=True, truncated=truncated)
     first = _stream_logprobs(
         args,
         text_diff=" blue",
@@ -230,7 +243,8 @@ def test_stream_reports_prompt_logprobs_in_the_first_chunk_only():
     )
 
     assert first["tokens"] == ["<s>", "The", " sky", " is", " blue"]
-    assert first["token_logprobs"] == [None, -2.0, -3.0, -0.5, -0.25]
+    expected = [None, None, None] if truncated else [None, -2.0, -3.0]
+    assert first["token_logprobs"] == expected + [-0.5, -0.25]
     assert first["text_offset"] == [0, 3, 6, 10, 13]
     assert second["tokens"] == [" green"]
     assert second["text_offset"] == [18]
@@ -475,6 +489,9 @@ def test_echo_prompt_logprobs_rejects_empty_prompt_and_short_logprobs():
 
     with pytest.raises(ValueError, match="shorter than scored prompt tokens"):
         create_echo_prompt_logprobs([1, 10, 11], _Tokenizer(), [-2.0])
+
+    with pytest.raises(ValueError, match="at least one"):
+        create_echo_prompt_logprobs([10], _Tokenizer(), [], num_truncated_tokens=1)
 
 
 # threadleak is off for this test: serve_env creates a TestClient portal thread

@@ -77,7 +77,9 @@ def test_truncate_token_ids_aligns_text_prompt_logprobs() -> None:
             llm, {"prompt_token_ids": ids}, _postproc_params=PostprocParams(postproc_args=args)
         )
     assert args.prompt == "a b c d"
-    assert args.prompt_token_ids == llm._executor.generate_async.call_args.args[0] == [30, 40]
+    assert args.prompt_token_ids == [10, 20, 30, 40]
+    assert llm._executor.generate_async.call_args.args[0] == [30, 40]
+    assert args.num_truncated_prompt_tokens == 2
     assert args.num_prompt_tokens == 2
 
 
