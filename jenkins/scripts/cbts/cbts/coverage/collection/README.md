@@ -349,9 +349,16 @@ export JOB_WORKSPACE=/tmp/cbts_smoke STAGE_NAME=smoke
 export PYTHONPATH="${CBTS_DIR}/cbts_injectors:${CBTS_DIR}:${PYTHONPATH:-}"
 export CBTS_COVERAGE_CONFIG="${JOB_WORKSPACE}/.coveragerc"
 export CBTS_STAGE="${STAGE_NAME}" CBTS_PROCESS_ROLE=outer_pytest
+CBTS_PROBE_DIR="${CBTS_NATIVE_DIR:-/tmp/cbts_native_$(id -u)}"
+if [[ -f "${CBTS_PROBE_DIR}/libcbts_cuda_hook.so" ]]; then
+    export LD_PRELOAD="${CBTS_PROBE_DIR}/libcbts_cuda_hook.so${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+if [[ -f "${CBTS_PROBE_DIR}/_cbts_torch_dispatch.so" ]]; then
+    export CBTS_TORCH_DISPATCH_SO="${CBTS_PROBE_DIR}/_cbts_torch_dispatch.so"
+fi
 cd tests/integration/defs
 pytest -p cbts_plugin -vs "accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16"
-cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.*.sqlite'
+cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.*.sqlite' --native-build-graph /path/to/cbts_native_build_graph_x86_64.json.gz --out-sqlite cbts_touchmap.sqlite
 ```
 
 

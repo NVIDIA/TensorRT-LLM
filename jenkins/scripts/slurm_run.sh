@@ -102,6 +102,33 @@ else
     sleep 30
 fi
 
+# Non-CBTS stages have an empty rcfile. Resolve the image's preload entries on the worker.
+if [ -s "${coverageConfigFile:-}" ]; then
+    _cbts_expected_commit="${gitlabCommit:-}"
+    if [ -z "$_cbts_expected_commit" ] && [ -e "$llmSrcNode/.git" ]; then
+        _cbts_expected_commit=$(git -C "$llmSrcNode" rev-parse HEAD 2>/dev/null || true)
+    fi
+    export CBTS_EXPECTED_COMMIT="$_cbts_expected_commit"
+    export CBTS_STAGE="${stageName:-}"
+    export CBTS_NATIVE_COLLECTION_FLAG="${CBTS_NATIVE_COLLECTION_FLAG:-0}"
+    _cbts_clean_preload=""
+    for _p in $(printf '%s' "${LD_PRELOAD:-}" | tr ':' ' '); do
+        [ "$(basename "$_p")" = "libcbts_cuda_hook.so" ] || _cbts_clean_preload="${_cbts_clean_preload:+$_cbts_clean_preload:}$_p"
+    done
+    export LD_PRELOAD="$_cbts_clean_preload"
+    export CBTS_TORCH_DISPATCH_SO=""
+    while IFS= read -r entry; do
+        case "$entry" in
+            LD_PRELOAD=*|CBTS_TORCH_DISPATCH_SO=*) export "$entry" ;;
+        esac
+    done < <(
+        CBTS_STAGE="${stageName:-}" \
+        CBTS_EXPECTED_COMMIT="$_cbts_expected_commit" \
+        PYTHONPATH="$llmSrcNode/jenkins/scripts/cbts${PYTHONPATH:+:$PYTHONPATH}" \
+            python3 -m cbts.coverage.collection.native_runtime "$llmSrcNode" || true
+    )
+fi
+
 # Library path + UCX/PMIx fixups shared with the disagg cache-transceiver
 # precheck (slurm_precheck_run.sh) -- keeping them in one place guarantees the
 # precheck observes the same network environment as the real test steps.
@@ -231,6 +258,14 @@ if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
     _drain_start_ms=$(_run_phase_now_ms)
     python3 "$llmSrcNode/tests/test_common/s3_output.py" \
         --drain-spool "$jobWorkspace" || true
+    if [ -s "${coverageConfigFile:-}" ]; then
+        (
+            cd "$jobWorkspace" && \
+            PYTHONPATH="$llmSrcNode/jenkins/scripts/cbts${PYTHONPATH:+:$PYTHONPATH}" \
+            python3 -m cbts.command coverage collection pystart-report \
+                --glob '.cbtscov.*.sqlite'
+        ) || true
+    fi
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"post_pytest_drain\",\"start_ms\":${_drain_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"pytest_exit_code\":${pytest_exit_code}}}"
 fi
 

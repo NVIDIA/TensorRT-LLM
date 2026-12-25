@@ -698,8 +698,9 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                             def cbtsLocalDir = "${stageName}/cbts${postTag}"
                             def cbtsArchive = "cbts_coverage_${stageName}.tar.gz"
                             sh "mkdir -p ${cbtsLocalDir}"
-                            def archiveScript = "cd '${remoteWs}' && { sleep 2; " +
-                                "if tar czf '${cbtsArchive}' .cbtscov.${stageName}*.sqlite; then " +
+                            def archiveScript = "cd '${remoteWs}' && { sleep 2; shopt -s nullglob; " +
+                                "cbtsFiles=(.cbtscov.*.sqlite .cbtsnative.*.spool .cbtsroster.*.pending); " +
+                                "if (( \${#cbtsFiles[@]} )) && tar czf '${cbtsArchive}' \"\${cbtsFiles[@]}\"; then " +
                                 "tar tzf '${cbtsArchive}' >/dev/null; else rm -f '${cbtsArchive}'; exit 1; fi; }"
                             def archiveScriptB64 = archiveScript.bytes.encodeBase64().toString()
                             def archiveStatus = Utils.exec(
@@ -716,7 +717,7 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                                     "${cbtsLocalDir}/${cbtsArchive}", stageName)
                                 if (gotArchive) {
                                     // Aggregation flattens directories; tag retry filenames too.
-                                    def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|'" : ""
+                                    def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|' --transform 's|[.]spool\$|${postTag}.spool|' --transform 's|[.]pending\$|${postTag}.pending|'" : ""
                                     sh "tar xzf ${cbtsLocalDir}/${cbtsArchive} ${coverageTransformOpt} -C ${cbtsLocalDir}/ && rm -f ${cbtsLocalDir}/${cbtsArchive}"
                                 } else {
                                     echo "CBTS: coverage archive transfer failed for ${stageName}."
@@ -2051,8 +2052,11 @@ def getPytestBaseCommandLine(
     if (cbtsMode) {
         def cbtsDir = "${llmSrc}/jenkins/scripts/cbts"
         def cbtsInjectorsDir = "${cbtsDir}/cbts_injectors"
+        def cbtsNativeSw = (globalVars["cbts_native_coverage_collection"]?.toString() == "true") ? "1" : "0"
         extraInternalEnv += " PYTHONPATH=${cbtsInjectorsDir}:${cbtsDir}:\${PYTHONPATH:-}"
         extraInternalEnv += " CBTS_COVERAGE_CONFIG=${coverageConfigFile}"
+        extraInternalEnv += " CBTS_NATIVE_COLLECTION_FLAG=${cbtsNativeSw}"
+        extraInternalEnv += " CBTS_NATIVE_SPOOL_DIR=${outputPath}"
         // Names the stage the coverage is attributed to, and tells sitecustomize.py what this
         // process is. sitecustomize.py consumes the role, so the pool workers and servers this
         // pytest spawns start unlabelled and are treated as product processes.
@@ -2701,7 +2705,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         cat ./.coveragerc
                     """
                 } else {
-                    sh "touch ./.coveragerc"
+                    sh ": > ./.coveragerc"
                 }
                 jobFiles += [[local: "${llmPath}/.coveragerc", remote: coverageConfigFile, mode: "644"]]
 
@@ -2966,8 +2970,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     ${infraDryRun ? "export infraDryRun=true" : ""}
                     ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
                     export resourcePathNode=$resourcePathNode
-                    export pytestCommand="$pytestCommand"
+                    export pytestCommand="${escapeShellDoubleQuoted(pytestCommand)}"
                     export coverageConfigFile="$coverageConfigFile"
+                    export CBTS_EXTERNAL_WHEEL="${skipInstallWheel}"
+                    export CBTS_NATIVE_COLLECTION_FLAG="${(globalVars['cbts_native_coverage_collection']?.toString() == 'true') ? '1' : '0'}"
                     export useRunTests=$useRunTests
                     export testListPathNode="$testListPathNode"
                     export testSplits="$splits"
@@ -4260,6 +4266,7 @@ def globalVars = [
     // Pre-declared so updateMapWithJson() populates it from the parent.
     (POST_MERGE_BUILD_NUMBER): null,
     "TRTLLM_RELEASE_REPO": null,
+    "cbts_native_coverage_collection": false,
 ]
 
 class GlobalState {
@@ -6464,12 +6471,12 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         def TRTLLM_WHL_PATH = sh(returnStdout: true, script: "pip3 show tensorrt_llm | grep Location | cut -d ' ' -f 2").replaceAll("\\s","")
         sh "echo ${TRTLLM_WHL_PATH}"
         def coverageConfigFile = "${llmSrc}/${stageName}/.coveragerc"
-        sh "mkdir -p ${llmSrc}/${stageName} && touch ${coverageConfigFile}"
+        sh "mkdir -p ${llmSrc}/${stageName} && : > ${coverageConfigFile}"
         // CBTS stages render coveragerc.template; all other stages leave the rcfile empty (no coverage). Keep in sync with the SLURM branch.
         if (isCbtsStage(stageName)) {
             // K8s runner knows TRTLLM_WHL_PATH here, so all placeholders are substituted at controller time (no worker-side sed).
             sh """
-                mkdir -p ${WORKSPACE}/${stageName}
+                mkdir -p '${WORKSPACE}/${stageName}'
                 cp ${llmSrc}/jenkins/scripts/cbts/cbts/coverage/collection/coveragerc.template ${coverageConfigFile}
                 sed -i \\
                     -e 's|@TRTLLM_WHEEL_PATH@|${TRTLLM_WHL_PATH}|g' \\
@@ -6520,6 +6527,37 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
         containerLD_LIBRARY_PATH = containerLD_LIBRARY_PATH.replaceAll(':+$', '')
         def testEnvironment = ["LD_LIBRARY_PATH=${containerLD_LIBRARY_PATH}"]
+        if (isCbtsStage(stageName)) {
+            def cbtsNativeSw = (globalVars["cbts_native_coverage_collection"]?.toString() == "true") ? "1" : "0"
+            testEnvironment += [
+                "CBTS_EXPECTED_COMMIT=${env.gitlabCommit ?: ""}",
+                "CBTS_EXTERNAL_WHEEL=${skipInstallWheel}",
+                "CBTS_NATIVE_COLLECTION_FLAG=${cbtsNativeSw}",
+                "CBTS_STAGE=${stageName}",
+            ]
+            // Resolve probes inside the image so its existing preload entries are preserved;
+            // pre-seed clean defaults so a failed/empty helper never inherits stale CBTS probes.
+            def nativeEnv = sh(returnStdout: true, script: """
+                _cbts_clean_preload=""
+                for _p in \$(printf '%s' "\${LD_PRELOAD:-}" | tr ':' ' '); do
+                    [ "\$(basename "\$_p")" = "libcbts_cuda_hook.so" ] || _cbts_clean_preload="\${_cbts_clean_preload:+\$_cbts_clean_preload:}\$_p"
+                done
+                _cbts_out=\$(
+                    CBTS_STAGE='${stageName}' CBTS_NATIVE_COLLECTION_FLAG='${cbtsNativeSw}' \\
+                    CBTS_EXPECTED_COMMIT='${env.gitlabCommit ?: ""}' CBTS_EXTERNAL_WHEEL='${skipInstallWheel}' \\
+                    PYTHONPATH='${llmSrc}/jenkins/scripts/cbts'"\${PYTHONPATH:+:\$PYTHONPATH}" \\
+                        python3 -m cbts.coverage.collection.native_runtime '${llmSrc}' || true
+                )
+                if printf '%s\\n' "\$_cbts_out" | grep -q '^LD_PRELOAD='; then
+                    printf '%s\\n' "\$_cbts_out"
+                else
+                    printf 'LD_PRELOAD=%s\\nCBTS_TORCH_DISPATCH_SO=\\n' "\$_cbts_clean_preload"
+                fi
+            """)
+            testEnvironment += nativeEnv.readLines().findAll {
+                it.startsWith("LD_PRELOAD=") || it.startsWith("CBTS_TORCH_DISPATCH_SO=")
+            }
+        }
         if (infraDryRun) {
             testEnvironment += ["stageName=${stageName}"]
         }
@@ -6610,7 +6648,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                     cd ${WORKSPACE}/${stageName} && \
                     PYTHONPATH=${llmSrc}/jenkins/scripts/cbts \
                     python3 -m cbts.command coverage collection pystart-report \
-                        --glob '.cbtscov.${stageName}*' || true
+                        --glob '.cbtscov.*.sqlite' || true
                 """
             }
         }
