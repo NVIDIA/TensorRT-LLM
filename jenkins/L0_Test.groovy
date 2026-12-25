@@ -4036,6 +4036,93 @@ String getTestReuseStagePattern(String stageName) {
     return "${stageNamePrefix}-[0-9]+(_of_[0-9]+)?(-cbts)?"
 }
 
+// Folder where every run of a commit records the shard count of each stage it launches. One file
+// per build, named <build number>.json, maps a stage name to its shard count. A stage that
+// reuse_stage_list names was passed in an earlier run, and the run's file says with how many shards.
+String stageLayoutFolder() {
+    return "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/stage-layouts/${env.gitlabCommit}"
+}
+
+// Maps each launched stage of a sharded family to its shard count in this run. The count comes from
+// the resolved family specs, and from the final shard count for a stage that CBTS narrowed.
+// Stages that belong to no family, such as the build and the docs stages, are not in the map.
+def resolveStageSplitCounts(List specs, Collection launchedStages) {
+    def counts = [:]
+    specs.each { spec ->
+        int splits = spec.splits as int
+        for (int k = 1; k <= splits; k++) {
+            counts[stageKeyForSplit(spec.name, k, splits)] = splits
+        }
+    }
+    cbtsStageConfigs.each { stageName, config ->
+        counts[stageName] = config[3] as int
+    }
+    return launchedStages.findAll { counts.containsKey(it) }.collectEntries { [(it): counts[it]] }
+}
+
+// Tells whether stageName may be skipped because an earlier run passed it. A stage of a sharded
+// family holds different tests when its shard count changes, so the earlier pass counts only when
+// every earlier run that launched the stage used the current shard count.
+// currentCounts is the result of resolveStageSplitCounts. recordedCounts maps a stage name to the
+// shard counts of the earlier runs, and is null when they could not be read.
+boolean stageLayoutAllowsReuse(String stageName, Map currentCounts, Map recordedCounts) {
+    def current = currentCounts[stageName]
+    if (current == null) {
+        return true
+    }
+    def recorded = recordedCounts == null ? null : recordedCounts[stageName]
+    return recorded != null && !recorded.isEmpty() && recorded.every { (it as int) == (current as int) }
+}
+
+// Reads the stage layouts that the earlier runs of this commit recorded, as a map from a stage name
+// to the list of its shard counts. Returns null when they cannot be read, so that no stage is
+// skipped by name.
+def loadRecordedStageLayouts(pipeline) {
+    try {
+        def folder = stageLayoutFolder()
+        def localDir = "${pipeline.pwd(tmp: true)}/stage-layouts"
+        pipeline.sh "mkdir -p '${localDir}'"
+        def names = fetchBuildArtifact(pipeline, folder, "", "list").readLines().collect { it.trim() }
+            .findAll { it ==~ /\d+\.json/ }
+        def recorded = [:]
+        names.each { name ->
+            def local = "${localDir}/${name}"
+            fetchBuildArtifact(pipeline, "${folder}/${name}", local)
+            pipeline.readJSON(file: local, returnPojo: true).each { stageName, count ->
+                if (!recorded.containsKey(stageName)) {
+                    recorded[stageName] = []
+                }
+                recorded[stageName] << (count as int)
+            }
+        }
+        return recorded
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Could not read the recorded stage layouts (${e.message}); " +
+            "no stage is skipped by name, and passed tests are still reused one by one.")
+        return null
+    }
+}
+
+// Records the shard counts of the stages that this run launches, for the retries of the commit.
+def recordStageLayout(pipeline, Map counts) {
+    if (counts.isEmpty()) {
+        return
+    }
+    try {
+        def local = "${pipeline.pwd(tmp: true)}/stage-layout-${BUILD_NUMBER}.json"
+        pipeline.writeFile(file: local, text: groovy.json.JsonOutput.toJson(counts))
+        trtllm_utils.uploadArtifacts(local,
+            "${trtllm_utils.llmArtifactsRepoPath('aws', stageLayoutFolder())}/${BUILD_NUMBER}.json", "aws")
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Could not record the stage layout (${e.message}); a retry will not reuse " +
+            "the stages of this run by name.")
+    }
+}
+
 def failMaintenanceStage(String stageName, String reason) {
     GlobalState.maintenanceSkips.add(stageName)
     echo "Skip - Resource maintenance is in progress. No test agent was launched."
@@ -8213,12 +8300,26 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Built here, where the config tuple's opts (3rd element) is still visible, and
     // keyed by stage name so the K8s/SLURM group subsets can look each branch up.
     stageInfraScope = [:]
+
+    // A stage that an earlier run passed is skipped by name only when it ran with the shard count
+    // of this run. Read the earlier layouts before this run records its own.
+    def stageLayoutCounts = resolveStageSplitCounts(allTestConfigs, parallelJobsFiltered.keySet())
+    def recordedStageLayouts = testFilter[REUSE_STAGE_LIST] ? loadRecordedStageLayouts(pipeline) : null
+    if (!testFilter[(INFRA_DRY_RUN)]) {
+        recordStageLayout(pipeline, stageLayoutCounts)
+    }
     parallelJobsFiltered = parallelJobsFiltered.collectEntries { key, values ->
         def stageOpts = (values instanceof List && values.size() >= 3 && values[2] instanceof Map) ? values[2] : [:]
         stageInfraScope[key] = stageOpts.slurmDispatcher ? InfraFailure.SLURM : InfraFailure.K8S
         [key, {
         stage(key) {
-            if (key in testFilter[REUSE_STAGE_LIST]) {
+            def reuseByName = key in testFilter[REUSE_STAGE_LIST]
+            if (reuseByName && !stageLayoutAllowsReuse(key, stageLayoutCounts, recordedStageLayouts)) {
+                echo "Stage ${key} passed in an earlier run, but not with its current shard layout. " +
+                    "It runs again, and its passed tests are reused one by one."
+                reuseByName = false
+            }
+            if (reuseByName) {
                 stage("Skip - Reused") {
                     echo "Skip - Passed in the previous pipelines."
                 }
