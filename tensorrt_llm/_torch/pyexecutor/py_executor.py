@@ -11103,7 +11103,8 @@ class PyExecutor:
         io_gate = self._r0_io_gate
         if defer_kv_close:
             self.kv_cache_manager.enable_deferred_close(True)
-        # The events' optional per-iteration call (ExecutorEvents).
+        # The events' optional per-iteration call (ExecutorEvents). It may run
+        # collectives; its exception arms the rank-crash watchdog like any other.
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
                         if self._executor_events is not None else None)
         multistep = self._multistep

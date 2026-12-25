@@ -14,7 +14,8 @@ declared at this rank's share. Every share is computed once, in `dims`, from the
 
 * **Routed experts** use EP. Each rank reads the expert IDs in
   `[expert_offset, expert_offset + local_experts)` from the checkpoint.
-  Static replicas add a second window for the left neighbor's experts.
+  Replicas add slots for the left neighbor's experts: static replicas hold its whole window,
+  online replicas fewer slots that start with the window's last experts.
   Each window includes the up and down projections, their scales and the expert output norm scales.
   Each expert runs on one rank because its output needs normalization before the route sum.
 
@@ -39,6 +40,8 @@ from typing import TYPE_CHECKING, Callable, cast
 
 import torch
 import torch.nn as nn
+
+from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
 from .ops.moe.ergo_mxfp4_experts import kernel_scales, kernel_weights
 
@@ -165,7 +168,8 @@ def _expert_window(d: SimpleNamespace) -> slice | _ExpertWindows:
     owner = slice(d.expert_offset, d.expert_offset + d.local_experts)
     if d.replica_offset is None:
         return owner
-    return _ExpertWindows(owner, slice(d.replica_offset, d.replica_offset + d.local_experts))
+    end = d.replica_offset + d.local_experts
+    return _ExpertWindows(owner, slice(end - (d.local_slots - d.local_experts), end))
 
 
 class ErgoMxfp4Weights:
@@ -338,7 +342,12 @@ class ErgoMxfp4Weights:
         if replicate_kv:
             assert heads_q * 2 * cfg.num_key_value_heads == cfg.num_attention_heads
         local_experts = cfg.num_experts // m.moe_ep_size
-        replicated = getattr(core.model_config, "moe_load_balancer", None) is not None
+        # Routing admits standard EPLB only, whose extra slots replicate the left neighbor's experts.
+        balancer = core.model_config.moe_load_balancer
+        replicas, online = 0, False
+        if isinstance(balancer, MoeLoadBalancerConfig):
+            replicas = balancer.num_slots // m.moe_ep_size - local_experts
+            online = balancer.layer_updates_per_iter > 0
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             num_dense=cfg.num_dense_blocks,
@@ -356,10 +365,12 @@ class ErgoMxfp4Weights:
             num_experts=cfg.num_experts,
             top_k=cfg.num_experts_per_tok,
             local_experts=local_experts,
-            local_slots=2 * local_experts if replicated else local_experts,
+            local_slots=local_experts + replicas,
             replica_offset=((m.moe_ep_rank - 1) % m.moe_ep_size) * local_experts
-            if replicated
+            if replicas
             else None,
+            # The decode target moves the replicas while serving.
+            online_replicas=online,
             expert_offset=m.moe_ep_rank * local_experts,
             inter=cfg.moe_intermediate_size,
             shared_local=cfg.shared_intermediate_size // shared_tp,

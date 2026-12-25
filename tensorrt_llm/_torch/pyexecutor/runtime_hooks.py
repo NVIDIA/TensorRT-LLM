@@ -459,7 +459,9 @@ class ExecutorEvents(Protocol):
     """Points in the executor's life a model may act at.
 
     An implementation may also provide ``on_iteration(iteration)``. The overlap executor loop
-    calls it before scheduling each iteration. The hook is for host bookkeeping and must not raise.
+    calls it before scheduling each iteration. The hook may run collectives that every rank
+    reaches at the same iteration. An exception from it ends serving: the event loop arms the
+    rank-crash watchdog, which releases the peers waiting in such a collective.
     """
 
     def after_warmup(self) -> None:

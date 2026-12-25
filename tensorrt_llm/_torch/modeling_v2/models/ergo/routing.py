@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 
-from tensorrt_llm._utils import get_hf_rope_theta, normalize_disagg_role
+from tensorrt_llm._utils import get_hf_rope_theta, mpi_disabled, normalize_disagg_role
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
@@ -733,7 +733,20 @@ def route(
         )
         if not met
     ]
-    refusal = placement_refusal(model_config, llm_args, layout)
+    # The paged TP8 generation worker balances online replicas in captured PDL steps and moves
+    # them in the overlap loop over MPI; a move can change the rounding of a repeated batch.
+    online_worker = (
+        paged
+        and layout == _TEP8
+        and normalize_disagg_role(raw_role) == "generation"
+        and llm_args.cuda_graph_config is not None
+        and _worker_env(llm_args, "TRTLLM_ENABLE_PDL") in (None, "1")
+        and not llm_args.disable_overlap_scheduler
+        and not mpi_disabled()
+        and _worker_env(llm_args, "FORCE_DETERMINISTIC") != "1"
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+    refusal = placement_refusal(model_config, llm_args, layout, online_worker)
     if refusal is not None:
         unmet.append(refusal)
     if unmet:

@@ -146,6 +146,14 @@ class ErgoCollectiveExperts(OpWrapper):
             spec=dict(tokens=28, replicas=True),
         ),
         Cell(why="TP8 whole-row join at capacity", spec=dict(tokens=90, replicas=True)),
+        Cell(
+            why="TP8 online replicas hold 16 of the left neighbor's experts",
+            spec=dict(tokens=36, replicas=True, online=True),
+        ),
+        Cell(
+            why="TP8 whole-row join over online replica slots",
+            spec=dict(tokens=90, replicas=True, online=True),
+        ),
     )
 
     def __call__(
@@ -231,8 +239,8 @@ class ErgoCollectiveExperts(OpWrapper):
             assert shared_stream.device == dev
         e = experts.local_experts
         local = 256 // plan.ranks
-        assert e == plan.local_experts and e in (local, 2 * local)
-        assert plan.local_offset == (0 if e == 2 * local else plan.rank * e)
+        assert e == plan.local_experts and local <= e <= 2 * local
+        assert plan.local_offset == (0 if e > local else plan.rank * e)
         data, scales = xq
         _operand(shared, (t, h), torch.bfloat16, dev)
         _operand(shared_norm, (h,), torch.float32, dev)

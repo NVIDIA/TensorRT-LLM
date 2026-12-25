@@ -14,6 +14,7 @@ CI sets RANK, WORLD_SIZE and LOCAL_RANK directly for each child.
 
 import os
 import sys
+from dataclasses import replace
 from datetime import timedelta
 from itertools import product
 from pathlib import Path
@@ -23,6 +24,7 @@ import torch.distributed as dist
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.collective_residual_plan import (
+    MAX_JOIN_TOKENS,
     CollectiveResidualPlan,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.routed_experts import DecodeExpertPlan
@@ -54,6 +56,8 @@ HIDDEN = 8192
 EPS = 1.0e-12
 # Each CTA cycles through three regions. The fourth call must reuse the first.
 TRIALS = range(4)
+# Online replica slot `k` of a TP8 rank holds expert `ONLINE[k]` of its left neighbor's window.
+ONLINE = (6, 1, 7, 0, 4, 3, 5, 2, 31, 24, 29, 26, 27, 30, 25, 28)
 
 
 def _weights_and_stream(t: int, seed: int) -> tuple[torch.Tensor, ...]:
@@ -123,20 +127,40 @@ def _expert_shards(count: int, rank: int) -> tuple[ExpertShard, ExpertShard]:
     ), ExpertShard(up, s1, down, s2, norm)
 
 
-def check_experts(plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool) -> None:
+def _online_shards(rank: int) -> tuple[ExpertShard, ExpertShard, torch.Tensor]:
+    """A TP8 rank's experts and byte copies of its left neighbor's `ONLINE` experts in the
+    kernel layout, its own experts alone in the checkpoint layout, and the replica table."""
+    own, owner_checkpoint = _expert_shards(32, rank)
+    left, _ = _expert_shards(32, (rank - 1) % 8)
+    picked = torch.tensor(ONLINE, device="cuda")
+    packed = ExpertShard(*(torch.cat([a, b[picked]]) for a, b in zip(own, left)))
+    table = torch.full((256,), -1, dtype=torch.int32, device="cuda")
+    for owner in range(8):
+        table[owner * 32 + picked] = 32 + torch.arange(len(ONLINE), device="cuda").int()
+    return packed, owner_checkpoint, table
+
+
+def check_experts(
+    plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool, online: bool = False
+) -> None:
+    """Online replicas are checked against the owners' layer without replicas."""
     import flashinfer
 
     n = plan.local_experts
-    packed, checkpoint = _expert_shards(n, plan.rank)
-    balanced = replicas and plan.whole_rows is not None
+    table = None
+    if online:
+        packed, checkpoint, table = _online_shards(plan.rank)
+    else:
+        packed, checkpoint = _expert_shards(n, plan.rank)
+    balanced = plan.max_tokens > MAX_JOIN_TOKENS
     expert_plan = DecodeExpertPlan.build(
         plan.device, n, enable_pdl=enable_pdl, balanced_rows=plan.max_tokens if balanced else None
     )
     for cell, trial in product(ergo_collective_experts.CELLS, TRIALS):
-        if cell.spec["replicas"] != replicas:
+        if cell.spec["replicas"] != replicas or cell.spec.get("online", False) != online:
             continue
         t = cell.spec["tokens"]
-        if t > plan.max_tokens or (balanced and t <= 36):
+        if t > plan.max_tokens or (balanced and t <= MAX_JOIN_TOKENS):
             continue
         x = torch.ones(t, HIDDEN, device="cuda", dtype=torch.bfloat16)
         x[1::2, 0] = 2
@@ -147,8 +171,11 @@ def check_experts(plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool
             + torch.arange(t, device="cuda")[:, None] % 2
         ).int()
         ids[trial % 3 :: 3] = torch.arange(8, device="cuda", dtype=torch.int32)
+        experts = ids
         if replicas:
-            ids = replica_slots_reference(ids, plan.rank, plan.ranks, first_fit=balanced)
+            ids = replica_slots_reference(
+                experts, plan.rank, plan.ranks, first_fit=balanced, table=table
+            )
         weights = (
             ((torch.arange(8, device="cuda", dtype=torch.float32) + 1) / 32)
             .expand(t, -1)
@@ -171,6 +198,9 @@ def check_experts(plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool
         ergo_collective_experts.is_valid(*args, packed, *tail, **kw)
         out = ergo_collective_experts(*args, packed, *tail, **kw)
         assert not expert_plan.counters.any(), (cell.why, trial, plan.rank)
+        if online:
+            owners = replace(plan, local_offset=plan.rank * 32, local_experts=32)
+            args = (owners, expert_plan, xq, experts, weights)
         ref = ergo_collective_experts.reference(*args, checkpoint, *tail, **kw)
         _compare(out, ref, moe=True)
 
@@ -228,20 +258,20 @@ def check_rank(rank: int) -> None:
             0 if replicas else rank * local,
             2 * local if replicas else local,
             enable_pdl=enable_pdl,
-            whole_rows=not replicas and ranks == 8,
+            whole_rows=replicas and ranks == 8,
         )
-        if not replicas:
+        if replicas and ranks == 8:
             sms = torch.cuda.get_device_properties(plan.device).multi_processor_count
-            if ranks == 8 and enable_pdl and sms == 152:
+            if enable_pdl and sms == 152:
                 assert plan.whole_rows is not None, (
                     f"Missing TP8 whole-row plan with PDL={enable_pdl} and {sms} SMs"
                 )
-            if plan.whole_rows is not None:
-                wide = plan.for_balanced_slots()
-                check_projection(wide)
-                check_experts(wide, True, enable_pdl)
-            else:
-                check_projection(plan)
+        if plan.whole_rows is not None:
+            wide = plan.for_balanced_slots()
+            check_projection(wide)
+            check_experts(wide, True, enable_pdl)
+        elif not replicas:
+            check_projection(plan)
         check_experts(plan, replicas, enable_pdl)
         torch.cuda.synchronize()
         dist.barrier()
@@ -261,6 +291,22 @@ def check_rank(rank: int) -> None:
         )
         check_projection(plan)
         check_experts(plan, False, enable_pdl)
+        torch.cuda.synchronize()
+        dist.barrier()
+        # The generation target's online replicas: 16 slots of the left neighbor's experts.
+        plan = CollectiveResidualPlan.build(
+            mapping,
+            EPS,
+            0,
+            local + len(ONLINE),
+            enable_pdl=enable_pdl,
+            whole_rows=True,
+            short_pdl=True,
+            fold_all=True,
+        )
+        check_experts(plan, True, enable_pdl, online=True)
+        if plan.whole_rows is not None:
+            check_experts(plan.for_balanced_slots(), True, enable_pdl, online=True)
         torch.cuda.synchronize()
         dist.barrier()
 

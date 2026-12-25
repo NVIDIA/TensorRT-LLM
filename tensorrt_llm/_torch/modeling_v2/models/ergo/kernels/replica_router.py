@@ -6,6 +6,11 @@ Each token warp picks experts in descending score order, with the lower ID
 breaking ties. A final warp balances routes between adjacent owners while
 the token warps compute their normalized weights. Two shared arrays hold
 expert counts and local slots. A slot of 255 denotes a remote route.
+
+Dynamic plans read a per-layer replica table instead of the fixed ring: entry `e` is
+the slot of expert `e` on its owner's clockwise neighbor, or -1 when only the owner
+holds it. Only replicated experts move. They also add each expert's tiles and the
+peak rank load before and after balancing to a per-layer statistics row.
 """
 
 from __future__ import annotations
@@ -29,6 +34,10 @@ SENTINEL = 255
 LOG2E = 1.4426950408889634
 #: shared memory: counts [256] int32, slot table [256] int32
 SMEM_BYTES = 2048
+#: Statistics row of a dynamic plan: tiles per expert, then peak rank tiles before and after
+#: balancing, total tiles and steps.
+STATS_PEAK_BEFORE, STATS_PEAK_AFTER, STATS_TILES, STATS_STEPS = range(EXPERTS, EXPERTS + 4)
+STATS_WORDS = EXPERTS + 4
 
 
 def _asm(ret, args, text, cons, side, loc, ip):
@@ -165,6 +174,19 @@ def red_add_shared(addr, v, *, loc=None, ip=None) -> None:
         [_i(addr, loc, ip), _i(v, loc, ip)],
         "red.shared.add.u32 [$0], $1;",
         "r,r,~{memory}",
+        True,
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def red_add_global(addr, v, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_l(addr, loc, ip), _i(v, loc, ip)],
+        "red.relaxed.gpu.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
         True,
         loc,
         ip,
@@ -490,9 +512,14 @@ def _sum_top8(p: Float32) -> Float32:
     return add_rn(total, shfl_xor_f32(total, 2))
 
 
-def _ring_flow(pr: list[Int32], um: Int32, lane: Int32, ro: Int32) -> tuple[Int32, Int32]:
-    """Return the tile budget that owner ro can hand off and the peak load before moving."""
+def _ring_flow(
+    pr: list[Int32], um: Int32, lane: Int32, ro: Int32, mv: list[Int32] | None = None
+) -> tuple[Int32, Int32]:
+    """Return the tile budget that owner ro can hand off and the peak load before moving; no
+    owner hands off more than its movable tiles `mv` (all of `pr` by default)."""
     R = len(pr)
+    if mv is None:
+        mv = pr
     LGR = R.bit_length() - 1
     zero = Int32(0)
     tot = pr[0]
@@ -519,9 +546,9 @@ def _ring_flow(pr: list[Int32], um: Int32, lane: Int32, ro: Int32) -> tuple[Int3
         sm = [sm[k] + sm[(k - wnd) % R] for k in range(R)]
         wnd *= 2
     fl = [max_i32(bm[k], zero) for k in range(R)]
-    bad = lt_i32(pr[0], fl[0])
+    bad = lt_i32(mv[0], fl[0])
     for k in range(1, R):
-        bad = bad | lt_i32(pr[k], fl[k])
+        bad = bad | lt_i32(mv[k], fl[k])
     idx = sel_i32(bad, Int32(NCAND), cg)
     for dd in range(3):
         idx = min_i32(idx, shfl_xor_i32(idx, 1 << dd))
@@ -538,11 +565,12 @@ def _ring_flow(pr: list[Int32], um: Int32, lane: Int32, ro: Int32) -> tuple[Int3
 class _ReplicaRouter:
     """One CTA with interleaved token warps and one placement warp."""
 
-    def __init__(self, ranks: int, tpw: int, warps: int, pdl: bool):
+    def __init__(self, ranks: int, tpw: int, warps: int, pdl: bool, dynamic: bool = False):
         assert ranks in (8, 16) and EXPERTS % ranks == 0
         assert tpw in (1, 2)
         self.ranks, self.tpw, self.pdl = ranks, tpw, pdl
         self.warps = warps
+        self.dynamic = dynamic
         self.le = EXPERTS // ranks  # experts a rank (16 at TEP16)
         self.lpr = self.le // 8  # lanes a rank in the placement warp (2 at TEP16, 4 at TEP8)
 
@@ -554,13 +582,17 @@ class _ReplicaRouter:
         ids: Int64,
         wts: Int64,
         idsx: Int64,
+        table: Int64,
+        stats: Int64,
         scale: Float32,
         num_tokens: Int32,
         rank: Int32,
         nt_log2: Int32,
         stream: cuda.CUstream,
     ) -> None:
-        self.kernel(logits, bias, ids, wts, idsx, scale, num_tokens, rank, nt_log2).launch(
+        self.kernel(
+            logits, bias, ids, wts, idsx, table, stats, scale, num_tokens, rank, nt_log2
+        ).launch(
             grid=[1, 1, 1],
             block=[(self.warps + 1) * 32, 1, 1],
             smem=SMEM_BYTES + 128,
@@ -576,6 +608,8 @@ class _ReplicaRouter:
         ids: Int64,
         wts: Int64,
         idsx: Int64,
+        table: Int64,
+        stats: Int64,
         scale: Float32,
         num_tokens: Int32,
         rank: Int32,
@@ -606,6 +640,12 @@ class _ReplicaRouter:
         b0, b1, b2, b3 = ld_g_nc_v4b32(bias + Int64(32) * Int64(lane))
         b4, b5, b6, b7 = ld_g_nc_v4b32(bias + Int64(32) * Int64(lane) + 16)
         bw = [b0, b1, b2, b3, b4, b5, b6, b7]
+        # The replica slots of this lane's eight experts (host updates precede the graph replay).
+        rs = []
+        if const_expr(self.dynamic):
+            t0, t1, t2, t3 = ld_g_cg_v4b32(table + Int64(32) * Int64(lane))
+            t4, t5, t6, t7 = ld_g_cg_v4b32(table + Int64(32) * Int64(lane) + 16)
+            rs = [t0, t1, t2, t3, t4, t5, t6, t7]
         bar_sync(1, nthr)
         if const_expr(self.pdl):
             griddep_wait()
@@ -682,10 +722,16 @@ class _ReplicaRouter:
                 cv = ld_s_s32(cnt + 4 * (8 * lane + c))
                 # (counts + n_tile - 1) // n_tile, n_tile = 2 ** nt_log2, counts >= 0
                 u.append(shr_s32(cv + shl_s32(Int32(1), nt_log2) - 1, nt_log2))
+            # Tiles an owner may hand to its clockwise neighbor: those of replicated experts.
+            mv = u
+            if const_expr(self.dynamic):
+                mv = [sel_i32(lt_i32(rs[c], zero), zero, u[c]) for c in range(8)]
             ploc = u[0]
+            mloc = mv[0]
             umx = u[0]
             for c in cutlass.range_constexpr(1, 8):
                 ploc = ploc + u[c]
+                mloc = mloc + mv[c]
                 umx = max_i32(umx, u[c])
             pg = ploc + shfl_xor_i32(ploc, 1)  # P of rank lane // LPR
             if const_expr(LPR == 4):
@@ -693,27 +739,57 @@ class _ReplicaRouter:
             pr = []
             for k in cutlass.range_constexpr(R):
                 pr.append(shfl_idx_i32(pg, k * LPR))  # P of rank k
+            mg = pg
+            mr = pr
+            if const_expr(self.dynamic):
+                mg = mloc + shfl_xor_i32(mloc, 1)
+                if const_expr(LPR == 4):
+                    mg = mg + shfl_xor_i32(mg, 2)
+                mr = [shfl_idx_i32(mg, k * LPR) for k in range(R)]
             um = umx
             for dd in cutlass.range_constexpr(5):
                 um = max_i32(um, shfl_xor_i32(um, 16 >> dd))
             ro = lane // LPR
-            outr, _ = _ring_flow(pr, um, lane, ro)
+            outr, peak = _ring_flow(pr, um, lane, ro, mr)
             hpos = lane % LPR
             ex = zero
             for dl in cutlass.range_constexpr(1, LPR):
-                vv = shfl_idx_i32(ploc, max_i32(lane - dl, zero))
+                vv = shfl_idx_i32(mloc, max_i32(lane - dl, zero))
                 ex = ex + sel_i32(lt_i32(Int32(dl - 1), hpos), vv, zero)
             left = (rank + (R - 1)) % R
             acc = ex
+            out = zero
             for c in cutlass.range_constexpr(8):
-                acc = acc + u[c]
-                suffix = pg - acc + u[c]
-                moved = lt_i32(zero, u[c]) & (1 - lt_i32(outr, suffix))
+                acc = acc + mv[c]
+                suffix = mg - acc + mv[c]
+                moved = lt_i32(zero, mv[c]) & (1 - lt_i32(outr, suffix))
                 e = 8 * lane + c
                 own = eq_i32(ro, rank) & (1 - moved)
                 rep = moved & eq_i32(ro, left)
-                sl = sel_i32(own, e - LE * rank, sel_i32(rep, LE + e - LE * left, Int32(-1)))
+                replica = LE + e - LE * left
+                if const_expr(self.dynamic):
+                    replica = rs[c]
+                    out = out + moved * u[c]
+                    if lt_i32(zero, u[c]) != zero:
+                        red_add_global(stats + Int64(4) * Int64(e), u[c])
+                sl = sel_i32(own, e - LE * rank, sel_i32(rep, replica, Int32(-1)))
                 st_s_s32(slot_s + 4 * e, sl)
+            if const_expr(self.dynamic):
+                # Peak rank tiles after the handoff: each rank keeps P - out and gains its left neighbor's out.
+                out = out + shfl_xor_i32(out, 1)
+                if const_expr(LPR == 4):
+                    out = out + shfl_xor_i32(out, 2)
+                after = pg - out + shfl_idx_i32(out, ((ro + (R - 1)) % R) * LPR)
+                total = pr[0]
+                for k in cutlass.range_constexpr(1, R):
+                    total = total + pr[k]
+                for dd in cutlass.range_constexpr(5):
+                    after = max_i32(after, shfl_xor_i32(after, 16 >> dd))
+                if lane == zero:
+                    red_add_global(stats + Int64(4 * STATS_PEAK_BEFORE), peak)
+                    red_add_global(stats + Int64(4 * STATS_PEAK_AFTER), after)
+                    red_add_global(stats + Int64(4 * STATS_TILES), total)
+                    red_add_global(stats + Int64(4 * STATS_STEPS), Int32(1))
         bar_sync(1, nthr)
 
         # each route's slot on this rank (SENTINEL: another rank's)
@@ -732,11 +808,33 @@ _ReplicaRouter.kernel.set_name_prefix(
 )
 
 
-def _compile(ranks: int, tpw: int, warps: int, pdl: bool) -> Callable:
-    kernel = _ReplicaRouter(ranks, tpw, warps, pdl)
+def _compile(ranks: int, tpw: int, warps: int, pdl: bool, dynamic: bool) -> Callable:
+    kernel = _ReplicaRouter(ranks, tpw, warps, pdl, dynamic)
     z = Int64(0)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(kernel, z, z, z, z, z, Float32(1.0), Int32(1), Int32(0), Int32(3), stream)
+    return cute.compile(
+        kernel, z, z, z, z, z, z, z, Float32(1.0), Int32(1), Int32(0), Int32(3), stream
+    )
+
+
+def _check_table(table: torch.Tensor | None, stats: torch.Tensor | None, dynamic: bool) -> None:
+    if not dynamic:
+        if table is not None or stats is not None:
+            raise ValueError("A fixed-ring plan takes no replica table")
+        return
+    if (
+        table is None
+        or stats is None
+        or table.shape != (EXPERTS,)
+        or stats.shape != (STATS_WORDS,)
+        or table.dtype != torch.int32
+        or stats.dtype != torch.int32
+        or not table.is_contiguous()
+        or not stats.is_contiguous()
+        or table.data_ptr() % 16
+        or stats.data_ptr() % 4
+    ):
+        raise ValueError("A dynamic plan needs a 16-byte aligned int32 table and statistics row")
 
 
 @dataclass(frozen=True)
@@ -747,9 +845,12 @@ class ReplicaRouterPlan:
     single: Callable
     verify: Callable
     pair: Callable
+    dynamic: bool = False
 
     @classmethod
-    def build(cls, device: torch.device, ranks: int, pdl: bool) -> "ReplicaRouterPlan":
+    def build(
+        cls, device: torch.device, ranks: int, pdl: bool, dynamic: bool = False
+    ) -> "ReplicaRouterPlan":
         with torch.cuda.device(device):
             if ranks not in (8, 16) or torch.cuda.get_device_capability() != (10, 3):
                 raise ValueError("Replica router requires SM103 and EP8 or EP16")
@@ -757,14 +858,22 @@ class ReplicaRouterPlan:
                 raise RuntimeError("Prepare replica routing before CUDA graph capture")
             return cls(
                 ranks,
-                _compile(ranks, 1, 1, pdl),
-                _compile(ranks, 1, 9, pdl),
-                _compile(ranks, 2, 18, pdl),
+                _compile(ranks, 1, 1, pdl, dynamic),
+                _compile(ranks, 1, 9, pdl, dynamic),
+                _compile(ranks, 2, 18, pdl, dynamic),
+                dynamic,
             )
 
     def run(
-        self, logits: torch.Tensor, bias: torch.Tensor, scale: float, rank: int
+        self,
+        logits: torch.Tensor,
+        bias: torch.Tensor,
+        scale: float,
+        rank: int,
+        table: torch.Tensor | None = None,
+        stats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        _check_table(table, stats, self.dynamic)
         tokens = logits.shape[0]
         # The common one-token and nine-token launches need no inactive token warps.
         # A fixed two-row program covers the remaining verification batches up to 36 rows.
@@ -779,6 +888,8 @@ class ReplicaRouterPlan:
             Int64(ids.data_ptr()),
             Int64(weights.data_ptr()),
             Int64(slots.data_ptr()),
+            Int64(table.data_ptr() if table is not None else 0),
+            Int64(stats.data_ptr() if stats is not None else 0),
             Float32(scale),
             Int32(tokens),
             Int32(rank),
@@ -806,29 +917,59 @@ def _load_id(addr, *, loc=None, ip=None) -> Int32:
 class _BalancedSlots:
     """One CTA per verification batch. Every rank computes the same eight transfer masks."""
 
+    def __init__(self, dynamic: bool = False):
+        self.dynamic = dynamic
+        # Histogram and owner totals, maxima and masks; dynamic plans add movable totals and the table.
+        self.words = EXPERTS + 24 + (8 + EXPERTS if dynamic else 0)
+
     @cute.jit
     def __call__(
-        self, ids: Int64, out: Int64, routes: Int32, rank: Int32, tile: Int32, stream: cuda.CUstream
+        self,
+        ids: Int64,
+        out: Int64,
+        table: Int64,
+        stats: Int64,
+        routes: Int32,
+        rank: Int32,
+        tile: Int32,
+        stream: cuda.CUstream,
     ) -> None:
-        self.kernel(ids, out, routes, rank, tile).launch(
-            grid=(1, 1, 1), block=(768, 1, 1), smem=SMEM_BYTES, stream=stream, use_pdl=True
+        self.kernel(ids, out, table, stats, routes, rank, tile).launch(
+            grid=(1, 1, 1),
+            block=(768, 1, 1),
+            smem=max(SMEM_BYTES, 4 * self.words + 128),
+            stream=stream,
+            use_pdl=True,
         )
 
     @cute.kernel
-    def kernel(self, ids: Int64, out: Int64, routes: Int32, rank: Int32, tile: Int32) -> None:
+    def kernel(
+        self,
+        ids: Int64,
+        out: Int64,
+        table: Int64,
+        stats: Int64,
+        routes: Int32,
+        rank: Int32,
+        tile: Int32,
+    ) -> None:
         t, _, _ = cute.arch.thread_idx()
         tid = Int32(t)
         lane, warp = tid % 32, tid // 32
         zero = Int32(0)
         smem = SmemAllocator()
         # 256 histogram entries, followed by each owner's total, maximum and mask.
-        buf = smem.allocate(4 * (EXPERTS + 24), 128)
+        buf = smem.allocate(4 * self.words, 128)
         counts = Int32(buf.toint())
         totals = counts + 4 * EXPERTS
         peaks = totals + 32
         masks = peaks + 32
+        mtotals = masks + 32
+        tab = mtotals + 32
         if tid < EXPERTS:
             st_s_s32(counts + 4 * tid, zero)
+            if const_expr(self.dynamic):
+                st_s_s32(tab + 4 * tid, _load_id(table + Int64(tid) * 4))
         griddep_wait()
         griddep_launch()
         cute.arch.sync_threads()
@@ -844,20 +985,32 @@ class _BalancedSlots:
             units = (ld_s_s32(counts + 4 * tid) + tile - 1) // tile
             st_s_s32(counts + 4 * tid, units)
             total, peak = units, units
+            movable = units
+            if const_expr(self.dynamic):
+                movable = sel_i32(lt_i32(ld_s_s32(tab + 4 * tid), zero), zero, units)
+                if lt_i32(zero, units) != zero:
+                    red_add_global(stats + Int64(4) * Int64(tid), units)
             for k in cutlass.range_constexpr(5):
                 total = total + shfl_xor_i32(total, 1 << k)
                 peak = max_i32(peak, shfl_xor_i32(peak, 1 << k))
+                if const_expr(self.dynamic):
+                    movable = movable + shfl_xor_i32(movable, 1 << k)
             if lane == 0:
                 st_s_s32(totals + 4 * warp, total)
                 st_s_s32(peaks + 4 * warp, peak)
+                if const_expr(self.dynamic):
+                    st_s_s32(mtotals + 4 * warp, movable)
         cute.arch.sync_threads()
 
         if warp == 0:
             loads = [ld_s_s32(totals + 4 * r) for r in range(8)]
+            movable_loads = loads
+            if const_expr(self.dynamic):
+                movable_loads = [ld_s_s32(mtotals + 4 * r) for r in range(8)]
             largest = zero
             for r in cutlass.range_constexpr(8):
                 largest = max_i32(largest, ld_s_s32(peaks + 4 * r))
-            budget, old_peak = _ring_flow(loads, largest, lane, lane)
+            budget, old_peak = _ring_flow(loads, largest, lane, lane, movable_loads)
             mask, moved = zero, zero
             if lane < 8:
                 # First fit in descending local ID order. Skip an expert that does not fit.
@@ -865,6 +1018,8 @@ class _BalancedSlots:
                     j = 31 - i
                     cost = ld_s_s32(counts + 4 * (32 * lane + j))
                     take = lt_i32(zero, cost) & (1 - lt_i32(budget, cost))
+                    if const_expr(self.dynamic):
+                        take = take & (1 - lt_i32(ld_s_s32(tab + 4 * (32 * lane + j)), zero))
                     bit = Int32(-2147483648) if i == 0 else Int32(1 << j)
                     mask = mask | sel_i32(take, bit, zero)
                     budget = budget - take * cost
@@ -875,9 +1030,21 @@ class _BalancedSlots:
                 new_peak = ld_s_s32(totals + 4 * lane) - moved + incoming
             for k in cutlass.range_constexpr(5):
                 new_peak = max_i32(new_peak, shfl_xor_i32(new_peak, 1 << k))
+            improved = lt_i32(new_peak, old_peak)
             if lane < 8:
                 # All lanes discard their transfers if the realized peak did not improve.
-                st_s_s32(masks + 4 * lane, sel_i32(lt_i32(new_peak, old_peak), mask, zero))
+                st_s_s32(masks + 4 * lane, sel_i32(improved, mask, zero))
+            if const_expr(self.dynamic):
+                if lane == 0:
+                    total = loads[0]
+                    for r in cutlass.range_constexpr(1, 8):
+                        total = total + loads[r]
+                    red_add_global(stats + Int64(4 * STATS_PEAK_BEFORE), old_peak)
+                    red_add_global(
+                        stats + Int64(4 * STATS_PEAK_AFTER), sel_i32(improved, new_peak, old_peak)
+                    )
+                    red_add_global(stats + Int64(4 * STATS_TILES), total)
+                    red_add_global(stats + Int64(4 * STATS_STEPS), Int32(1))
         cute.arch.sync_threads()
 
         if tid < routes:
@@ -886,7 +1053,10 @@ class _BalancedSlots:
                 owner, local = expert // 32, expert % 32
                 transfer = shr_s32(ld_s_s32(masks + 4 * owner), local) & 1
                 if (owner + transfer) % 8 == rank:
-                    slot = local + transfer * 32
+                    if const_expr(self.dynamic):
+                        slot = sel_i32(transfer, ld_s_s32(tab + 4 * expert), local)
+                    else:
+                        slot = local + transfer * 32
             st_g_s32(out + Int64(tid) * 4, slot)
 
 
@@ -900,25 +1070,38 @@ class BalancedSlotPlan:
     """Compile once per paged TP8 decoder before graph capture."""
 
     launch: Callable
+    dynamic: bool = False
 
     @classmethod
-    def build(cls, device: torch.device) -> "BalancedSlotPlan":
+    def build(cls, device: torch.device, dynamic: bool = False) -> "BalancedSlotPlan":
         with torch.cuda.device(device):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            z = Int64(0)
             return cls(
                 cute.compile(
-                    _BalancedSlots(), Int64(0), Int64(0), Int32(1), Int32(0), Int32(16), stream
-                )
+                    _BalancedSlots(dynamic), z, z, z, z, Int32(1), Int32(0), Int32(16), stream
+                ),
+                dynamic,
             )
 
-    def run(self, ids: torch.Tensor, rank: int) -> torch.Tensor:
+    def run(
+        self,
+        ids: torch.Tensor,
+        rank: int,
+        table: torch.Tensor | None = None,
+        stats: torch.Tensor | None = None,
+        tile: int = 16,
+    ) -> torch.Tensor:
+        _check_table(table, stats, self.dynamic)
         slots = torch.empty_like(ids)
         self.launch(
             Int64(ids.data_ptr()),
             Int64(slots.data_ptr()),
+            Int64(table.data_ptr() if table is not None else 0),
+            Int64(stats.data_ptr() if stats is not None else 0),
             Int32(ids.numel()),
             Int32(rank),
-            Int32(16),
+            Int32(tile),
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
         return slots

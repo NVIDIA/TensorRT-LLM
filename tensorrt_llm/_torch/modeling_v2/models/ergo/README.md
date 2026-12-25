@@ -40,7 +40,7 @@ ergo/
 ├── context_plan.py            # prefill batches and global attention head distribution
 ├── paged_attention.py         # E4M3 global pages and BF16 attention
 ├── prefill_attention.py       # attention bindings for breakable prefill
-├── placement.py               # static expert assignments
+├── placement.py               # expert replica assignments
 ├── comm_timeout.py            # communication timeouts for warmup and serving
 ├── speculative/               # ErgoDSparkWorker, draft projections, sampling and verification
 ├── kernels/                   # kernels and launch plans
@@ -342,10 +342,11 @@ With `TRTLLM_ENABLE_PDL=1`, the following paths can run during captured
 verification. Batch sizes count requests per rank after graph padding.
 
 * **TP8.** One kernel can compute the router logits and the shared
-  expert's up projection. It serves 1–10 requests without static replicas
-  and 5–10 requests with them. Static replicas can balance expert tiles
-  for 5–10 requests. For 2–4 requests, SM103 kernels project QKV and the
-  attention output.
+  expert's up projection. It serves 1–10 requests without replicas,
+  2–10 requests with online replicas and 5–10 requests with static replicas.
+  Static replicas can balance expert tiles for 5–10 requests, and online
+  replicas for 2–10 requests. For 2–4 requests, SM103 kernels project QKV
+  and the attention output.
 * **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
   each rank can send MXFP8 rows directly to the expert owners.
   Paired shared experts support up to 16 requests when the exchange
@@ -510,6 +511,43 @@ With `FORCE_DETERMINISTIC=1`, repeat the same batch for
 reproducibility. Changing the batch can change kernel selection, replica
 routing and BF16 rounding. Greedy output can therefore change with the other
 requests in the batch.
+
+### Online expert replicas on TP8 generation workers
+
+Online replicas copy fewer experts than static replicas and follow the live traffic.
+Use the following configuration on a paged TP8/EP8 generation worker. The worker
+must capture CUDA graphs, enable PDL, keep the overlap scheduler and run under MPI.
+Deterministic mode (`FORCE_DETERMINISTIC=1` or deterministic PyTorch algorithms) declines
+online replicas, because a rebalance can change the rounding of a repeated batch.
+
+```yaml
+moe_config:
+  load_balancer:
+    num_slots: 384
+    layer_updates_per_iter: 1
+```
+
+Each rank holds `num_slots / 8 - 32` replica slots, an even count below 32, for
+experts of its left neighbor's window. With 384 slots, each rank holds 16 replicas,
+about 34 GiB of additional weights. Any positive `layer_updates_per_iter` selects online
+replicas. The ModelCore moves them on its own schedule, and the engine creates no load
+balancer for them.
+
+The slots first hold the last experts of the left neighbor's window. If you specify
+`initial_global_assignments`, all 63 layers must match this order. The decode balancers
+count the route tiles of each expert on every rank. Every 64 executor iterations, the
+ranks add these counts to a decayed history. Every 256 iterations, the ranks replace a
+replica with an expert of the same window that the history shows at least 25% busier.
+All ranks compare a digest of the plan before they move weights. The owner copies an
+expert through a 512 MiB multicast buffer, and its right neighbor reads it into the slot.
+The copies pause the executor between steps, usually for a few milliseconds.
+
+The balancers move only replicated experts, so routing does not change, and each copy
+computes the same rows as its owner. A route on another rank can change the BF16 rounding
+of the partial sums, as with static replicas. Steps of one request use the replica router.
+Steps of two to four requests route from the joint shared and router projection, then
+assign replicas by counting eight-row tiles. Steps of five to ten requests count 16-row
+tiles, as with static replicas.
 
 ### Global target KV storage for aggregate DSpark
 

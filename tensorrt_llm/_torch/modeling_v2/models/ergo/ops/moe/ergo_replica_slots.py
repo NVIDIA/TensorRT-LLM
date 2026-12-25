@@ -18,14 +18,27 @@ BALANCED_ROWS = range(5 * QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
 
 
 def replica_slots_reference(
-    ids: torch.Tensor, rank: int, ranks: int, *, first_fit: bool = False
+    ids: torch.Tensor,
+    rank: int,
+    ranks: int,
+    *,
+    first_fit: bool = False,
+    table: torch.Tensor | None = None,
+    tile: int | None = None,
+    stats: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute flows from the excess over every contiguous ring segment ending at each owner."""
+    """Compute flows from the excess over every ring segment ending at each owner; a `table`
+    lets only its replicated experts move, and `stats` adds the step's tiles and peak loads."""
     counts = torch.bincount(ids.flatten().cpu().long(), minlength=256).tolist()
-    tile = 16 if first_fit else 8
+    if tile is None:
+        tile = 16 if first_fit else 8
     tiles = [(n + tile - 1) // tile for n in counts]
     local = 256 // ranks
+    replica = [e % local + local for e in range(256)] if table is None else table.cpu().tolist()
+    movable = [r >= 0 for r in replica]
+    movable_tiles = [t if m else 0 for t, m in zip(tiles, movable)]
     load = [sum(tiles[local * r : local * (r + 1)]) for r in range(ranks)]
+    spare = [sum(movable_tiles[local * r : local * (r + 1)]) for r in range(ranks)]
     low = max((sum(load) + ranks - 1) // ranks, max(tiles))
     high = max(load)
     for i in range(8):
@@ -37,12 +50,14 @@ def replica_slots_reference(
             )
             for r in range(ranks)
         ]
-        if all(f <= n for f, n in zip(flow, load)):
+        if all(f <= n for f, n in zip(flow, spare)):
             break
     moved = [False] * 256
     after = load.copy()
     for owner, room in enumerate(flow):
         for e in reversed(range(local * owner, local * (owner + 1))):
+            if not movable[e]:
+                continue
             if tiles[e] > room:
                 if first_fit:
                     continue
@@ -54,8 +69,24 @@ def replica_slots_reference(
                 after[(owner + 1) % ranks] += tiles[e]
     if first_fit and max(after) >= high:
         moved = [False] * 256
+        after = load
+    if stats is not None:
+        from ...kernels.replica_router import (
+            STATS_PEAK_AFTER,
+            STATS_PEAK_BEFORE,
+            STATS_STEPS,
+            STATS_TILES,
+        )
+
+        row = stats.cpu()
+        row[:256] += torch.tensor(tiles, dtype=row.dtype)
+        row[STATS_PEAK_BEFORE] += high
+        row[STATS_PEAK_AFTER] += max(after)
+        row[STATS_TILES] += sum(load)
+        row[STATS_STEPS] += 1
+        stats.copy_(row)
     slots = [
-        e % local + local * move if (e // local + move) % ranks == rank else 255
+        (replica[e] if move else e % local) if (e // local + move) % ranks == rank else 255
         for e, move in enumerate(moved)
     ]
     return torch.tensor(slots, dtype=torch.int32, device=ids.device)[ids.long()]
@@ -77,10 +108,19 @@ class ErgoReplicaRouter(OpWrapper):
             spec=dict(tokens=25, ranks=16, rank=4, pdl=True),
         ),
         Cell(why="full paired verification", spec=dict(tokens=36, ranks=8, rank=0, pdl=False)),
+        Cell(
+            why="online replicas of half of each window",
+            spec=dict(tokens=9, ranks=8, rank=1, pdl=True, replicas=16),
+        ),
+        Cell(
+            why="online replicas with four paired verification blocks",
+            spec=dict(tokens=36, ranks=8, rank=7, pdl=True, replicas=16),
+        ),
     )
     note = """Scores and weights use FP32. Ties prefer the lower ID. Assignment is integer
     arithmetic over top-8 route counts. Compare slots exactly and check weights against
-    the high precision router, with the same rounding limit as the unfused path."""
+    the high precision router, with the same rounding limit as the unfused path.
+    A dynamic plan's statistics row is compared exactly with the reference's."""
 
     def __call__(
         self,
@@ -89,8 +129,10 @@ class ErgoReplicaRouter(OpWrapper):
         scale: float,
         rank: int,
         plan: "ReplicaRouterPlan",
+        table: torch.Tensor | None = None,
+        stats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return plan.run(logits, bias, scale, rank)
+        return plan.run(logits, bias, scale, rank, table, stats)
 
     def is_valid(
         self,
@@ -99,6 +141,8 @@ class ErgoReplicaRouter(OpWrapper):
         scale: float,
         rank: int,
         plan: "ReplicaRouterPlan",
+        table: torch.Tensor | None = None,
+        stats: torch.Tensor | None = None,
     ) -> None:
         assert logits.is_cuda and logits.device == bias.device
         assert logits.dtype == bias.dtype == torch.float32
@@ -107,6 +151,7 @@ class ErgoReplicaRouter(OpWrapper):
         assert logits.is_contiguous() and bias.is_contiguous()
         assert logits.data_ptr() % 16 == bias.data_ptr() % 16 == 0
         assert plan.ranks in (8, 16) and 0 <= rank < plan.ranks
+        assert (table is not None) == plan.dynamic == (stats is not None)
 
     def reference(
         self,
@@ -115,11 +160,14 @@ class ErgoReplicaRouter(OpWrapper):
         scale: float,
         rank: int,
         plan: "ReplicaRouterPlan",
+        table: torch.Tensor | None = None,
+        stats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from .ergo_router import ergo_router
 
         ids, weights = ergo_router.reference(logits, bias, 8, scale)
-        return replica_slots_reference(ids, rank, plan.ranks), weights
+        slots = replica_slots_reference(ids, rank, plan.ranks, table=table, stats=stats)
+        return slots, weights
 
 
 ergo_replica_router = ErgoReplicaRouter()
@@ -138,18 +186,58 @@ class ErgoBalancedSlots(OpWrapper):
         Cell(why="a large expert does not fit the budget", spec=dict(tokens=63)),
         Cell(why="discard moves that would leave the peak unchanged", spec=dict(tokens=72)),
         Cell(why="full verification batch", spec=dict(tokens=90)),
+        Cell(why="online replicas at capacity", spec=dict(tokens=90, replicas=16)),
+        Cell(
+            why="online replicas of two blocks on eight-row tiles",
+            spec=dict(tokens=18, replicas=16),
+        ),
+        Cell(
+            why="online replicas of four blocks on eight-row tiles",
+            spec=dict(tokens=36, replicas=8),
+        ),
     )
 
-    def __call__(self, ids: torch.Tensor, rank: int, plan: "BalancedSlotPlan") -> torch.Tensor:
-        return plan.run(ids, rank)
+    def __call__(
+        self,
+        ids: torch.Tensor,
+        rank: int,
+        plan: "BalancedSlotPlan",
+        table: torch.Tensor | None = None,
+        stats: torch.Tensor | None = None,
+        tile: int = 16,
+    ) -> torch.Tensor:
+        return plan.run(ids, rank, table, stats, tile)
 
-    def is_valid(self, ids: torch.Tensor, rank: int, plan: "BalancedSlotPlan") -> None:
+    def is_valid(
+        self,
+        ids: torch.Tensor,
+        rank: int,
+        plan: "BalancedSlotPlan",
+        table: torch.Tensor | None = None,
+        stats: torch.Tensor | None = None,
+        tile: int = 16,
+    ) -> None:
         assert ids.is_cuda and ids.dtype == torch.int32 and ids.is_contiguous()
-        assert ids.ndim == 2 and ids.shape[0] in BALANCED_ROWS and ids.shape[1] == 8
+        assert ids.ndim == 2 and ids.shape[1] == 8
         assert 0 <= rank < 8
+        assert (table is not None) == plan.dynamic == (stats is not None)
+        if plan.dynamic:
+            assert tile in (8, 16) and 0 < ids.shape[0] <= BALANCED_ROWS[-1]
+        else:
+            assert tile == 16 and ids.shape[0] in BALANCED_ROWS
 
-    def reference(self, ids: torch.Tensor, rank: int, plan: "BalancedSlotPlan") -> torch.Tensor:
-        return replica_slots_reference(ids, rank, 8, first_fit=True)
+    def reference(
+        self,
+        ids: torch.Tensor,
+        rank: int,
+        plan: "BalancedSlotPlan",
+        table: torch.Tensor | None = None,
+        stats: torch.Tensor | None = None,
+        tile: int = 16,
+    ) -> torch.Tensor:
+        return replica_slots_reference(
+            ids, rank, 8, first_fit=True, table=table, tile=tile, stats=stats
+        )
 
 
 ergo_balanced_slots = ErgoBalancedSlots()

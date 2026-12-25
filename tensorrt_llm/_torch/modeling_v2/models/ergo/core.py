@@ -163,6 +163,7 @@ if TYPE_CHECKING:
     from .kernels.small_projection import SharedProjectionPlan
     from .ops.moe.context_experts import ContextExperts, DecodeExperts
     from .ops.moe.expert_placement import ExpertPlacement
+    from .ops.moe.online_replicas import OnlineReplicas
     from .ops.residual.ergo_gated_residual import VerifyResidualPlan
     from .paged_attention import PagedGlobalAttention as AggregateGlobalAttention
 
@@ -568,11 +569,12 @@ class ErgoDecoder(DecoderModel):
 
         self.dims = _weights.MODEL_WEIGHTS.dims(self, self._shared_group)
         self.w = _weights.MODEL_WEIGHTS.declare(self.dims)
-        if model_config.moe_load_balancer is not None:
+        # The engine balances static replicas only; the decode target moves online ones itself.
+        if model_config.moe_load_balancer is not None and not self.dims.online_replicas:
             from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbSlots
 
             slots = EplbSlots.from_assignments(
-                replica_assignments(m.moe_ep_size),
+                replica_assignments(m.moe_ep_size, self.dims.local_experts),
                 self.dims.num_experts,
                 m.moe_ep_size,
                 m.moe_ep_rank,
@@ -629,6 +631,11 @@ class ErgoDecoder(DecoderModel):
         if decode._collective is not None:
             self.add_module("_row_exchange", decode._collective.whole_rows)
         self._prefill, self._decode = prefill, decode
+
+    @property
+    def online_replicas(self) -> OnlineReplicas | None:
+        """The online expert replicas that the decode target moves between steps, or None."""
+        return None if self._decode is None else self._decode._replicas
 
     def _build_targets(self, tp_sum: Callable) -> tuple[LayerTarget, LayerTarget]:
         layers = _layer_views(self.w, self.dims, self.is_local)
@@ -746,6 +753,8 @@ class LayerTarget:
     _pdl_short_joins = False
     # Captured Q/K norms launch with programmatic dependent launch.
     _pdl_qk_norm = False
+    # The decode target moves online expert replicas between steps.
+    _online_replicas = False
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
@@ -768,6 +777,8 @@ class LayerTarget:
         self._enable_pdl = get_env_enable_pdl()
         cfg = core.checkpoint
         d = core.dims
+        if decode and d.online_replicas and not self._online_replicas:
+            raise ValueError("Online expert replicas run only on the paged TP8 generation target")
         w = core.w
         device = w["final_norm"].device
         mapping = core.model_config.mapping
@@ -794,6 +805,9 @@ class LayerTarget:
         self._dp_verify_experts: Callable[..., torch.Tensor] | None = None
         self._replica_plan = None
         self._balance_plan: tuple[BalancedSlotPlan, DecodeExpertPlan] | None = None
+        # Online replicas: their per-layer tables, and the balancer of joint-routed short steps.
+        self._replicas: OnlineReplicas | None = None
+        self._short_balance: BalancedSlotPlan | None = None
         self._router_plan = None
         self._router_logits: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor] = (
             ergo_router_logits
@@ -843,7 +857,7 @@ class LayerTarget:
                     fold_all=self._fold_short_joins,
                     whole_rows=self._use_row_join
                     and d.replica_offset is not None
-                    and d.local_slots == 64
+                    and d.local_slots > d.local_experts
                     and core.model_config.use_cuda_graph
                     and not mpi_disabled()
                     and mpi_comm().Get_size() == mapping.tp_size
@@ -912,7 +926,13 @@ class LayerTarget:
         self._replica_plan = DecodeExpertPlan.build(
             device, self.core.dims.local_slots, enable_pdl=self._enable_pdl
         )
-        self._router_plan = ReplicaRouterPlan.build(device, self._expert_ranks, self._enable_pdl)
+        self._router_plan = ReplicaRouterPlan.build(
+            device, self._expert_ranks, self._enable_pdl, self.core.dims.online_replicas
+        )
+
+    def _replica_rows(self, layer: int) -> tuple[torch.Tensor, ...]:
+        """The replica table and statistics row the balancers read under online replicas."""
+        return () if self._replicas is None else self._replicas.rows(layer)
 
     def _bind_expert_step(
         self, rows: int, spec_metadata: DFlashSpecMetadata | None
@@ -1446,6 +1466,7 @@ class LayerTarget:
                         cfg.moe_routed_scaling_factor,
                         self._expert_rank,
                         self._router_plan,
+                        *self._replica_rows(layer),
                     )
                     expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
                     offset, local = 0, d.local_slots
@@ -1461,8 +1482,21 @@ class LayerTarget:
                 main.wait_stream(router_stream)
         if self._balance_plan is not None and captured and route_rows in self._balance_rows:
             assignment, plan = self._balance_plan
-            ids = ergo_balanced_slots(ids, self._expert_rank, assignment)
+            ids = ergo_balanced_slots(
+                ids, self._expert_rank, assignment, *self._replica_rows(layer)
+            )
             expert, ones = L.slots, self._slot_ones
+            offset, local = 0, d.local_slots
+        elif (
+            routes is not None
+            and self._short_balance is not None
+            and 0 < route_rows <= MAX_REPLICA_ROWS
+        ):
+            # Joint-routed short steps hand replicated experts over on the replica plan's 8-row tiles.
+            ids = ergo_balanced_slots(
+                ids, self._expert_rank, self._short_balance, *self._replica_rows(layer), tile=8
+            )
+            expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
             offset, local = 0, d.local_slots
         if expert is None:
             raise ValueError("A routed layer requires expert weights on every rank")

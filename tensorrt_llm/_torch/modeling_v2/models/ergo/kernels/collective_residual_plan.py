@@ -195,7 +195,7 @@ class CollectiveResidualPlan:
             comm, local_experts == local_count and offset == rank * local_count
         )
         replicas = _mnnvl_workspace_all_succeeded(
-            comm, local_experts == 2 * local_count and offset == 0
+            comm, local_count < local_experts <= 2 * local_count and offset == 0
         )
         valid = (
             ranks == mapping.world_size == mapping.moe_ep_size
@@ -385,15 +385,12 @@ class CollectiveResidualPlan:
         return result
 
     def for_balanced_slots(self) -> "CollectiveResidualPlan":
-        """Routes use local slot IDs once the rank owns both expert windows."""
+        """The whole-row form of a plan over this rank's window and replica slots."""
         if self.whole_rows is None:
             raise ValueError("Balanced verification requires a TP8 whole-row workspace")
-        return replace(
-            self,
-            local_experts=512 // self.ranks,
-            local_offset=0,
-            max_tokens=self.whole_rows.arena.max_tokens,
-        )
+        if self.local_offset or self.local_experts <= 256 // self.ranks:
+            raise ValueError("Balanced verification routes to local replica slots")
+        return replace(self, max_tokens=self.whole_rows.arena.max_tokens)
 
     def _route(self, kind: int, tokens: int) -> bool:
         if not 0 < tokens <= MAX_JOIN_TOKENS:

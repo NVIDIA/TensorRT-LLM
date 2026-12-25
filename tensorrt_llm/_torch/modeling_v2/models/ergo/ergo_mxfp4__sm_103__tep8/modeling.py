@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -70,10 +71,12 @@ class PrefillTarget(PagedTarget):
 
 
 class DecodeTarget(PagedTarget):
-    """Combine the shared expert's projection with routing; short replica steps overlap it instead."""
+    """Route from the joint shared and router projection. Steps that use the replica router
+    overlap the shared expert on a side stream instead."""
 
     _decode = True
     _use_row_join = True
+    _online_replicas = True
     _fold_short_joins = True
     _pdl_short_joins = True
     _pdl_qk_norm = True
@@ -96,6 +99,8 @@ class DecodeTarget(PagedTarget):
         super().prepare_communication()
         if self._collective is not None:
             self._prepare_projections(self.core, self._layers)
+        elif self.core.dims.online_replicas:
+            raise ValueError("Online expert replicas require the TEP8 collective joins")
 
     def _prepare_projections(self, core: ErgoDecoder, layers: list[LayerWeights]) -> None:
         """Choose the same router accumulation order and expert assignment on all ranks."""
@@ -104,29 +109,39 @@ class DecodeTarget(PagedTarget):
         config = core.model_config
         mapping = config.mapping
         comm = MnnvlMemory.get_comm(mapping)
+        d = core.dims
+        device = core.w["final_norm"].device
         ready = False
         try:
-            device = core.w["final_norm"].device
             self._shared_stream = torch.cuda.Stream(device=device)
             # Build the slot router under the same all-rank vote as the wide projections.
-            if (
-                self._collective is not None
-                and self._collective.local_experts > core.dims.local_experts
-            ):
+            if self._collective is not None and self._collective.local_experts > d.local_experts:
                 self._prepare_short_replicas(device)
+            if d.online_replicas and self._replica_plan is None:
+                raise ValueError("Online expert replicas require the TEP8 replica router")
             capacity = config.max_batch_size
             graph_pdl = self._enable_pdl and config.use_cuda_graph
             if (
                 graph_pdl
                 and core.window == 512
-                and (core.dims.heads_q, core.dims.heads_kv, core.checkpoint.head_dim) == (8, 1, 128)
+                and (d.heads_q, d.heads_kv, core.checkpoint.head_dim) == (8, 1, 128)
             ):
                 plan = SlidingAttention(device, self._enable_pdl, heads_per_kv=8)
                 self._sliding = dict.fromkeys(range(1, 11), plan)
             # Compile verification steps up to ten requests and the worker's batch capacity.
             last = QUERY_ROWS * (10 if capacity is None else min(10, capacity))
-            # Without short replicas, steps below five requests also route from the joint projection.
-            first = QUERY_ROWS if self._replica_plan is None else self._balance_rows[0]
+            if self._replica_plan is None:
+                # Without short replicas, steps below five requests also route jointly.
+                first = QUERY_ROWS
+            elif d.online_replicas:
+                # Two to four requests route jointly, then hand replicated experts over. One
+                # request keeps the replica router: a balancer would save it no expert wave.
+                first = 2 * QUERY_ROWS
+                from ..kernels.replica_router import BalancedSlotPlan
+
+                self._short_balance = BalancedSlotPlan.build(device, dynamic=True)
+            else:
+                first = self._balance_rows[0]
             route_rows = range(first, last + 1, QUERY_ROWS)
             # Steps of two to four requests also project QKV and the attention output.
             attention_rows = range(2 * QUERY_ROWS, min(4 * QUERY_ROWS, last) + 1, QUERY_ROWS)
@@ -137,16 +152,16 @@ class DecodeTarget(PagedTarget):
                     device, layers, route_rows, attention_rows
                 )
             if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
-                d = core.dims
                 if (
                     d.replica_offset is not None
                     and comm.Get_size() == mapping.moe_ep_size == 8
                     and comm.Get_rank() == mapping.moe_ep_rank == mapping.tp_rank
                     and d.expert_offset == 32 * mapping.moe_ep_rank
                     and d.replica_offset == 32 * ((mapping.moe_ep_rank - 1) % 8)
-                    and d.local_slots == 64
+                    and 32 < d.local_slots <= 64
                     and all(
-                        layer.slots is not None and all(t.shape[0] == 64 for t in layer.slots)
+                        layer.slots is not None
+                        and all(t.shape[0] == d.local_slots for t in layer.slots)
                         for layer in layers
                         if layer.router is not None
                     )
@@ -155,7 +170,8 @@ class DecodeTarget(PagedTarget):
                     from ..kernels.routed_experts import DecodeExpertPlan
 
                     self._balance_plan = (
-                        BalancedSlotPlan.build(device),
+                        # Online replicas reuse the dynamic plan of the short steps.
+                        self._short_balance or BalancedSlotPlan.build(device),
                         DecodeExpertPlan.build(
                             device,
                             d.local_slots,
@@ -175,6 +191,13 @@ class DecodeTarget(PagedTarget):
             self._shared_projection = None
         if not all(balance for _, _, balance in votes):
             self._balance_plan = None
+        if d.online_replicas:
+            from ..ops.moe.online_replicas import OnlineReplicas
+
+            # All ranks allocate the replicas' staging buffer together, after the vote.
+            self._replicas = OnlineReplicas(
+                layers, mapping, d.local_slots - d.local_experts, device
+            )
 
     def _project(
         self, x: torch.Tensor, weight: torch.Tensor, name: str, captured: bool, pdl: bool
@@ -249,6 +272,10 @@ class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
         super().post_load_weights()
         from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
 
+        replicas = self.model.online_replicas
+        if replicas is not None:
+            # The executor loop moves the online replicas between steps.
+            self.runtime_hooks = replace(self.runtime_hooks, executor_events=replicas)
         mapping = self.model.model_config.mapping
         if mapping.tp_size != 8 or mapping.world_size != 8 or mapping.enable_attention_dp:
             return
