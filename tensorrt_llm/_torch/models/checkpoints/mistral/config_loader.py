@@ -243,6 +243,7 @@ def _remap_mistral_yarn_args(config: dict) -> dict:
     }
     if not apply_scale:
         config["rope_scaling"]["attention_factor"] = 1.0
+        config["rope_scaling"]["mscale"] = 0
 
     for old_name, new_name in yarn_config_map.items():
         if old_name in yarn_config:

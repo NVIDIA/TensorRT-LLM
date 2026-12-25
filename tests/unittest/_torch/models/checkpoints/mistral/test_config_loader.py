@@ -15,9 +15,11 @@
 
 import importlib.metadata
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from tensorrt_llm._torch.attention.backends.interface import RopeParams
 from tensorrt_llm._torch.models.checkpoints.mistral import config_loader
 from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import adapt_config_dict
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, TorchLlmArgs
@@ -101,26 +103,58 @@ def test_mistral_large3_vision_config_preserves_max_position_embeddings():
     assert adapted.text_config.rope_scaling["rope_type"] == "yarn"
     assert adapted.text_config.rope_scaling["mscale_all_dim"] == 0
     assert adapted.text_config.rope_scaling["attention_factor"] == 1.0
+    assert adapted.text_config.rope_scaling["mscale"] == 0
     assert "apply_yarn_scaling" not in adapted.text_config.rope_scaling
 
 
 @pytest.mark.parametrize(
-    "yarn,mscale_all_dim,has_attention_factor",
+    "yarn,mscale_all_dim,has_no_magnitude_scaling",
     [
         ({"apply_scale": False, "factor": 8.0}, 0, True),
         ({"apply_scale": True, "factor": 8.0}, 1, False),
         ({"factor": 8.0}, 1, False),
     ],
 )
-def test_remap_mistral_yarn_args_apply_scale(yarn, mscale_all_dim, has_attention_factor):
+def test_remap_mistral_yarn_args_apply_scale(yarn, mscale_all_dim, has_no_magnitude_scaling):
     config = config_loader._remap_mistral_yarn_args({"yarn": dict(yarn)})
 
     rope_scaling = config["rope_scaling"]
     assert rope_scaling["mscale_all_dim"] == mscale_all_dim
-    assert ("attention_factor" in rope_scaling) is has_attention_factor
-    if has_attention_factor:
+    assert ("attention_factor" in rope_scaling) is has_no_magnitude_scaling
+    assert ("mscale" in rope_scaling) is has_no_magnitude_scaling
+    if has_no_magnitude_scaling:
         assert rope_scaling["attention_factor"] == 1.0
+        assert rope_scaling["mscale"] == 0
     assert "apply_yarn_scaling" not in rope_scaling
+
+
+def test_mistral_yarn_apply_scale_false_disables_rope_table_gain():
+    config = config_loader._remap_mistral_yarn_args(
+        {
+            "yarn": {
+                "apply_scale": False,
+                "factor": 8.0,
+                "original_max_position_embeddings": 8192,
+            }
+        }
+    )
+    rope_params = RopeParams.from_config(
+        SimpleNamespace(
+            hidden_size=8,
+            num_attention_heads=1,
+            head_dim=8,
+            max_position_embeddings=2,
+            model_type="mistral",
+            rope_scaling=config["rope_scaling"],
+            rope_theta=10000.0,
+        )
+    )
+
+    _, cos_sin = rope_params.create_rope_const_params()
+    position_zero = cos_sin[0, : 2 * rope_params.dim]
+
+    assert position_zero[0::2].tolist() == pytest.approx([1.0] * rope_params.dim)
+    assert position_zero[1::2].tolist() == pytest.approx([0.0] * rope_params.dim)
 
 
 def test_mistral_large4_rejects_yarn_magnitude_scaling():
