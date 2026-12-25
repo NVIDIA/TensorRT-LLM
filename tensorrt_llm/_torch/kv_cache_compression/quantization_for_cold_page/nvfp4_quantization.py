@@ -399,7 +399,8 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
 
         for layer_id, hot_buffers in lifecycle.layers.items():
             layout = codec_state.layer_layouts[int(layer_id)]
-            expected_roles = {buffer.role for buffer in layout.buffers}
+            buffers: tuple[_Nvfp4BufferLayout, ...] = layout.buffers
+            expected_roles = {buffer.role for buffer in buffers}
             if set(hot_buffers) != expected_roles:
                 raise ValueError(f"Cold-page layer {layer_id} roles do not match its KVCM layout")
             element_bytes = 1 if codec_state.runtime_type == 2 else 2
@@ -409,7 +410,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
 
             # Cold layer: [NVFP4 data per compressed buffer][scales then copied bytes
             # per compressed buffer][buffers copied whole][16-byte padding].
-            compressed = [buffer for buffer in layout.buffers if buffer.scales is not None]
+            compressed = [buffer for buffer in buffers if buffer.scales is not None]
             packed_bytes = {
                 buffer.role: rows
                 * (buffer.quantized_range_elements + buffer.rope_residual_elements)
@@ -428,7 +429,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
             scale_cursor = layer_start + sum(packed_bytes.values())
             cursor = scale_cursor + sum(scale_and_lossless_bytes.values())
 
-            for buffer in layout.buffers:
+            for buffer in buffers:
                 is_compressed = buffer.scales is not None
                 hot = hot_buffers[buffer.role]
                 raw_base = int(hot.raw_base)
@@ -482,7 +483,9 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                         buffer.quantized_range_start if is_compressed else 0,
                     ]
                 )
-                buffer_scales = buffer.scales if is_compressed else _Nvfp4Scales(1.0, 1.0)
+                buffer_scales = (
+                    buffer.scales if buffer.scales is not None else _Nvfp4Scales(1.0, 1.0)
+                )
                 scale_rows.append(
                     [
                         buffer_scales.nvfp4_orig_quant,

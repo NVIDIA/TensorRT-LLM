@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: flashinfer-quantization
+description: MXFP8 quantize PTX of FlashInfer (quantization_cute_dsl_utils.py), copied into a header of a Modeling V2 model
+# The version is the FlashInfer release with the content that the copy derives from.
+# The name is not flashinfer: the scan reports no version for the files of the FlashInfer package.
+# With that name, the attribution step would keep only the record with the version of this entry.
+version: 0.7.3
+# tensorrt-llm.yml maps the Modeling V2 source directories. A match on the file name has priority.
+basename_matches:
+- mcAllreduceUtils.cuh

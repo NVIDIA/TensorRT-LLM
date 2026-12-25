@@ -2122,11 +2122,15 @@ class SpecMetadata:
         # same table to map logits rows back to their slot, so they enable it too.
         if (self.use_rejection_sampling or self.enable_penalty
                 or self.watermark_ready) and self.batch_slot_ids is not None:
-            step_inputs.copy_metadata_(
+            device_copy.copy(
+                CopySite.SPEC_BATCH_SLOT_IDS,
                 self.batch_slot_ids[:len(per_request_slot_ids)],
-                torch.tensor(per_request_slot_ids,
-                             dtype=torch.long,
-                             pin_memory=prefer_pinned()),
+                torch.tensor(
+                    per_request_slot_ids,
+                    dtype=torch.long,
+                    pin_memory=prefer_pinned() and
+                    not device_copy.merges_now(CopySite.SPEC_BATCH_SLOT_IDS),
+                ),
             )
 
         # Penalties are independent of the greedy/advanced split -- they rewrite the
@@ -2708,6 +2712,9 @@ class SpecWorkerBase(nn.Module, ABC):
 
     def snapshot_managed_draft_history(self) -> None:
         """Runtime hook after each non-warmup forward for such a worker; a no-op by default."""
+
+    def release_ctx_buffers(self) -> None:
+        """Release worker-owned context cache arenas on terminal executor teardown; a no-op by default."""
 
     def _commit_accepted_base_state(self,
                                     acceptance: SpeculativeAcceptance) -> None:

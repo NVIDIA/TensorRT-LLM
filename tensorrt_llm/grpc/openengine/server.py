@@ -15,6 +15,8 @@ import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import click
@@ -39,8 +41,9 @@ from tensorrt_llm.serve._frontend_processes import (
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 
 from ._health import OpenEngineHealthServicer
+from ._reload_connection import publish_reload_connection
 from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc
-from .capabilities import remote_engine_capabilities
+from .capabilities import remote_engine_capabilities, resolve_kv_transfer_backend
 from .control import OpenEngineControlServicer
 from .coordinator import CoordinationError, Coordinator, FrontendClient
 from .encoder_nixl import NixlEncoderCache
@@ -86,22 +89,14 @@ def _is_loopback(host: str) -> bool:
 
 
 def _kv_transfer_backend(llm: Any) -> str:
-    """Name of the KV cache transfer backend, or "" when disaggregation is off.
+    """Name of the KV cache transfer backend, or ``""`` when disaggregation is off.
 
-    Remote frontends serve aggregated requests only. For local engines,
-    presence is decided by the config object. Its `backend` field is
-    Optional and defaults to None, and leaving it unset is the documented way to
-    take the default transceiver. Keying on it would make a correctly configured
-    disagg worker advertise kv_connector.enabled=False, so a router doing
-    capability discovery would never send it a remote prefill.
+    For remote ``trtllm.engine.v1`` frontends, this reflects the live
+    ``Capabilities.disagg.transfer_backend`` when disaggregated phases are
+    advertised (and ``""`` for non-disagg remote engines). For local engines,
+    presence is decided by ``cache_transceiver_config``.
     """
-    if remote_engine_capabilities(llm) is not None:
-        return ""
-    cache_config = getattr(getattr(llm, "args", None), "cache_transceiver_config", None)
-    if cache_config is None:
-        return ""
-    backend = getattr(cache_config, "backend", None)
-    return str(backend) if backend else "DEFAULT"
+    return resolve_kv_transfer_backend(llm)
 
 
 class OpenEngineServer:
@@ -135,10 +130,6 @@ class OpenEngineServer:
                 raise ValueError(
                     "Remote OpenEngine does not support "
                     "kv_cache_config.kv_events_config.enable_kv_cache_events with publisher=zmq"
-                )
-            if getattr(llm.args, "_enable_routing_load", False):
-                raise ValueError(
-                    "Remote OpenEngine does not support --openengine-enable-load-metrics"
                 )
         if max_media_preparations is None:
             max_media_preparations = int(
@@ -231,6 +222,17 @@ class OpenEngineServer:
                 raise KvEventsUnavailableError(
                     "KV events are configured but the loaded engine has no streaming publisher; "
                     "set kv_cache_config.use_kv_cache_manager_v2: true and use a supported model"
+                )
+        if (
+            remote_engine_capabilities(self._llm) is not None
+            and self._control._load_reporting_enabled
+        ):
+            load_snapshot = await asyncio.to_thread(self._llm._executor.get_kv_cache_load)
+            if not load_snapshot:
+                logger.warning(
+                    "Remote engine returned an empty KV-cache load snapshot at startup; "
+                    "Control.GetLoad (and Control.GetServerInfo for DP-targeting engines) "
+                    "will answer UNAVAILABLE until the engine reports KV cache totals."
                 )
         if self._metrics is not None:
             await self._metrics.start()
@@ -429,6 +431,7 @@ def launch_server(
         startup_cancelled = threading.Event()
         server = llm = coordinator = frontend = monitor = None
         directory = None
+        reload_connection = ExitStack()
         metrics_directory = metrics = None
         children = []
         failure = None
@@ -594,6 +597,20 @@ def launch_server(
             )
             _disable_gc_if_requested()
             await server.start()
+            connection_dir = os.environ.get("TLLM_EXPERIMENTAL_OPENENGINE_RELOAD_CONNECTION_DIR")
+            if connection_dir and not mode.is_attached_frontend:
+                if (
+                    not host
+                    or not _is_loopback(host)
+                    or not os.environ.get("TLLM_FORWARD_HOT_RELOAD_ADAPTER")
+                ):
+                    raise ValueError(
+                        "OpenEngine reload connection requires loopback serving "
+                        "and an explicit hot-reload adapter"
+                    )
+                reload_connection.enter_context(
+                    publish_reload_connection(llm, Path(connection_dir))
+                )
             serving = True
             if any(child.poll() is not None for child in children):
                 raise RuntimeError("An OpenEngine frontend exited during startup")
@@ -629,26 +646,29 @@ def launch_server(
                         await coordinator.close()
                 finally:
                     try:
-                        if llm is not None:
-                            await asyncio.to_thread(llm.shutdown)
-                            if (
-                                collect_encoder_ipc
-                                and server._needs_encoder_ipc_collection()
-                                and torch.cuda.is_initialized()
-                            ):
-                                preserve_failure = (
-                                    failure is not None or sys.exc_info()[0] is not None
-                                )
-                                try:
-                                    await asyncio.to_thread(torch.cuda.ipc_collect)
-                                except Exception as error:
-                                    if not preserve_failure:
-                                        raise
-                                    logger.error(f"Encoder CUDA IPC cleanup failed: {error}")
-                                else:
-                                    logger.info(
-                                        "Encoder CUDA IPC collection completed after LLM shutdown"
+                        try:
+                            reload_connection.close()
+                        finally:
+                            if llm is not None:
+                                await asyncio.to_thread(llm.shutdown)
+                                if (
+                                    collect_encoder_ipc
+                                    and server._needs_encoder_ipc_collection()
+                                    and torch.cuda.is_initialized()
+                                ):
+                                    preserve_failure = (
+                                        failure is not None or sys.exc_info()[0] is not None
                                     )
+                                    try:
+                                        await asyncio.to_thread(torch.cuda.ipc_collect)
+                                    except Exception as error:
+                                        if not preserve_failure:
+                                            raise
+                                        logger.error(f"Encoder CUDA IPC cleanup failed: {error}")
+                                    else:
+                                        logger.info(
+                                            "Encoder CUDA IPC collection completed after LLM shutdown"
+                                        )
                     finally:
                         if metrics is not None:
                             await metrics.wait_for_collection()

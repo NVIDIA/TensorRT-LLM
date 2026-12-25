@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import math
 from types import SimpleNamespace
-from typing import Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 import pytest
 import torch
@@ -678,3 +679,78 @@ def chi_square(counts: torch.Tensor,
         return stat, 1.0
     crit = dof * (1 - 2 / (9 * dof) + z * math.sqrt(2 / (9 * dof)))**3
     return stat, crit
+
+
+class CollectiveChecks:
+    """Record rank-local assertion failures until after collective cleanup.
+
+    Raising inside a lockstep GPU-exchange loop strands peer ranks inside the
+    next collective or barrier. Record checks during the loop, run the normal
+    barrier and close calls, then call ``raise_if_failed()``.
+    """
+
+    def __init__(self, rank: int) -> None:
+        self._rank = rank
+        self._failures: List[str] = []
+
+    def require(self, cond: object, detail: object = "") -> bool:
+        ok = bool(cond)
+        if not ok:
+            self._failures.append(f"rank {self._rank}: {detail}")
+        return ok
+
+    def assert_close(self, *args, **kwargs) -> bool:
+        try:
+            torch.testing.assert_close(*args, **kwargs)
+            return True
+        except AssertionError as exc:
+            self._failures.append(f"rank {self._rank}: {exc}")
+            return False
+
+    def raises(self,
+               exc_type,
+               match: Optional[str],
+               fn: Callable[[], object],
+               detail: object = "") -> bool:
+        try:
+            with pytest.raises(exc_type, match=match):
+                fn()
+            return True
+        except (AssertionError, pytest.fail.Exception) as exc:
+            msg = f"{detail}: {exc}" if detail else str(exc)
+            self._failures.append(f"rank {self._rank}: {msg}")
+            return False
+
+    def raise_if_failed(self) -> None:
+        if self._failures:
+            raise AssertionError("; ".join(self._failures))
+
+
+@contextlib.contextmanager
+def collective_checks(
+    rank: int,
+    *,
+    barrier: Optional[Callable[[], object]] = None,
+    close: Optional[Callable[[], object]] = None,
+    sync_cuda: bool = True,
+) -> Iterator[CollectiveChecks]:
+    """Yield a ``CollectiveChecks`` and run collective cleanup before raising.
+
+    On a normal exit from the ``with`` block, synchronize CUDA when requested,
+    run ``barrier`` and ``close``, then raise any recorded check failures. An
+    unexpected exception raised inside the ``with`` block or in
+    ``torch.cuda.synchronize()`` propagates immediately without running
+    ``barrier``. Peer ranks then wait in their next exchange, MPI collective,
+    or the epilogue ``barrier`` until ``pytest-timeout`` fires. Under a
+    module-scoped worker pool, that timeout can land on a later test in the
+    module. Each suite's worker wrapper prints the traceback, not this helper.
+    """
+    checks = CollectiveChecks(rank)
+    yield checks
+    if sync_cuda:
+        torch.cuda.synchronize()
+    if barrier is not None:
+        barrier()
+    if close is not None:
+        close()
+    checks.raise_if_failed()

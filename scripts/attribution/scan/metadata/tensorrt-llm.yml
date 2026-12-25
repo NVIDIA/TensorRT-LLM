@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: tensorrt-llm
+description: TensorRT-LLM native sources of the Modeling V2 models and of the VisualGen Modeling V2 catalog
+# The scan ignores the files of this name. The build step prints no message for them.
+# A header in these directories that comes from a different project must have an entry of its own.
+# A file name or a deeper directory in the pattern file of that project has priority over this entry.
+# tests/unittest/_torch/modeling_v2/test_modeling_v2_native_attribution.py is the only check of these headers.
+# See "Code from a different project in a first-party directory" in README.md for the limits of that check.
+directory_matches:
+- tensorrt_llm/_torch/modeling_v2/models
+- tensorrt_llm/_torch/visual_gen/modeling_v2

@@ -35,6 +35,7 @@ def pytest_configure(config):
         os.environ["RAY_raylet_start_wait_time_s"] = "120"
 
 
+os.environ.setdefault("RAY_enable_open_telemetry", "0")
 run_ray_flag = "--run-ray" in sys.argv
 if run_ray_flag:
     os.environ["TLLM_DISABLE_MPI"] = "1"
@@ -252,6 +253,7 @@ def wait_for_gpus() -> Callable[..., bool]:
 @pytest.fixture(scope="module")
 def ray_cluster() -> Generator[int, None, None]:
     """Start a local Ray cluster once per test module and shut it down on teardown."""
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
     import ray
 
     os.environ.setdefault("RAY_raylet_start_wait_time_s", "120")

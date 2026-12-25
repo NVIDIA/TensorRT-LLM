@@ -176,6 +176,8 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     monkeypatch.setattr(_lamport, "ensure_process_group", lambda rank, world: None)
     monkeypatch.setattr(dist, "all_gather_object", gather_on_one_host)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    cap = [(10, 7)]
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: cap[0])
     monkeypatch.setattr(symm_mem, "empty", fake_empty)
     monkeypatch.setattr(symm_mem, "rendezvous", lambda tensor, group: _FakeHandle(tensor))
     monkeypatch.setattr(
@@ -185,12 +187,24 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         torch, "tensor", lambda data, dtype, device: torch.as_tensor(data, dtype=dtype)
     )
     monkeypatch.setattr(dist, "all_reduce", lambda tensor, op, group: None)
-    monkeypatch.setattr(_lamport._ar, "compile_pure_for_rank", lambda *a, **kw: "pure")
-    monkeypatch.setattr(_lamport._ar, "compile_fused_for_rank", lambda *a, **kw: "fused")
-    monkeypatch.setattr(_lamport._ar, "compile_fused_out_quant_for_rank", lambda *a, **kw: "quant")
-    monkeypatch.setattr(_lamport._ar, "compile_fused_twoshot_for_rank", lambda *a, **kw: "twoshot")
+    recorded: dict[str, dict] = {}
 
-    ws = _lamport.build_workspace(hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8)
+    def _rec(name: str):
+        def _fn(*_a, **kw):
+            key = f"{name}_add2" if kw.get("add_second_input") else name
+            recorded[key] = dict(kw)
+            return key
+
+        return _fn
+
+    monkeypatch.setattr(_lamport._ar, "compile_pure_for_rank", _rec("pure"))
+    monkeypatch.setattr(_lamport._ar, "compile_fused_for_rank", _rec("fused"))
+    monkeypatch.setattr(_lamport._ar, "compile_fused_out_quant_for_rank", _rec("quant"))
+    monkeypatch.setattr(_lamport._ar, "compile_fused_twoshot_for_rank", _rec("twoshot"))
+
+    ws = _lamport.build_workspace(
+        hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8, add_second_input=True
+    )
     assert allocations == [
         ((3, 2, 8192), torch.int32),
         ((3, 8, 32768 * 8), torch.bfloat16),
@@ -198,6 +212,18 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert tuple(ws.flags.shape) == (3, 2, 8192)
     assert ws.flags.numel() * ws.flags.element_size() == 192 * 1024
     assert all(tuple(pf.shape) == (3, 2, 8192) for pf in ws.peer_flags)
+    for key in ("pure", "fused", "fused_add2", "quant", "twoshot"):
+        assert "parallel_poll_peers" not in recorded[key]
+
+    cap[0] = (10, 3)
+    recorded.clear()
+    _lamport.build_workspace(
+        hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8, add_second_input=True
+    )
+    assert "parallel_poll_peers" not in recorded["pure"]
+    assert "parallel_poll_peers" not in recorded["twoshot"]
+    for key in ("fused", "fused_add2", "quant"):
+        assert recorded[key]["parallel_poll_peers"] is False
 
     allocations.clear()
     ws_odd = _lamport.build_workspace(hidden=8, eps=1e-5, max_rows=10, rank=0, world=4)

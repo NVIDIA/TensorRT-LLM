@@ -60,7 +60,7 @@ def _prepare_gdn_replay_work_items_kernel(
     num_decodes,
     stride_pnat,
     stride_cache_buf_idx,
-    replay_step_width: tl.constexpr,
+    step_width: tl.constexpr,
     replay_history_size: tl.constexpr,
     work_item_width: tl.constexpr,
     position_field: tl.constexpr,
@@ -79,7 +79,7 @@ def _prepare_gdn_replay_work_items_kernel(
     active_buffer = tl.load(
         cache_buf_idx + replay_slots * stride_cache_buf_idx, mask=active, other=0
     )
-    writes = active & (pnat + replay_step_width > replay_history_size)
+    writes = active & (pnat + step_width > replay_history_size)
     writes_i32 = writes.to(tl.int32)
     inclusive_write_offsets = tl.cumsum(writes_i32, axis=0)
     write_offsets = inclusive_write_offsets - writes_i32
@@ -101,7 +101,7 @@ def _build_replay_work_items_triton(
     cache_buf_idx,
     work_items,
     n_writes,
-    replay_step_width,
+    step_width,
     replay_history_size,
     replay_indices=None,
 ):
@@ -130,7 +130,7 @@ def _build_replay_work_items_triton(
         num_decodes,
         prev_num_accepted_tokens.stride(0),
         cache_buf_idx.stride(0),
-        replay_step_width=replay_step_width,
+        step_width=step_width,
         replay_history_size=replay_history_size,
         work_item_width=REPLAY_WORK_ITEM_WIDTH,
         position_field=REPLAY_WORK_POSITION_IN_DECODE_BATCH,
@@ -150,7 +150,7 @@ def _build_replay_work_items_torch(
     cache_buf_idx,
     work_items,
     n_writes,
-    replay_step_width,
+    step_width,
     replay_history_size,
     replay_indices=None,
 ):
@@ -165,7 +165,7 @@ def _build_replay_work_items_torch(
     pnat = prev_num_accepted_tokens[replay_slot_idx].to(torch.int32)
     active_cache_buf_idx = cache_buf_idx[replay_slot_idx].to(torch.int32)
 
-    writes = pnat + replay_step_width > replay_history_size
+    writes = pnat + step_width > replay_history_size
     writes_i32 = writes.to(torch.int32)
     write_offsets = torch.cumsum(writes_i32, dim=0) - writes_i32
     batch_n_writes = torch.sum(writes_i32, dim=0, keepdim=True).to(torch.int32)
@@ -194,6 +194,8 @@ def build_replay_work_items(
     replay_indices: torch.Tensor,
     work_items: torch.Tensor,
     n_writes: torch.Tensor,
+    *,
+    step_width: int | None = None,
 ) -> None:
     """Order the decode rows of a verify step write-first for the replay kernels.
 
@@ -208,6 +210,7 @@ def build_replay_work_items(
         replay_indices: ``[num_decodes]`` int32 replay slots of the same rows.
         work_items: ``[>= num_decodes, REPLAY_WORK_ITEM_WIDTH]`` int32 output.
         n_writes: ``[1]`` int32 output: the rows that write a checkpoint.
+        step_width: Current verification width; defaults to allocated capacity.
     """
     # The kernel reads the accepted counts and active buffers through their
     # strides: a manager that keeps them in its KV cache pool hands out
@@ -222,7 +225,7 @@ def build_replay_work_items(
         replay_metadata.cache_buf_idx,
         work_items,
         n_writes,
-        replay_metadata.replay_step_width,
+        replay_metadata.replay_step_width if step_width is None else step_width,
         replay_metadata.replay_history_size,
         replay_indices,
     )
@@ -295,8 +298,7 @@ def snapshot_gdn_mtp_replay_work_items(
 class ReplaySlotIndices:
     """A static device buffer of the batch's replay slots.
 
-    A cache manager whose replay buffers have slots of their own
-    (``replay_layer_group_id``) hands them out through
+    A cache manager with separate replay slots hands them out through
     ``get_replay_state_indices``; they are copied into one buffer, so CUDA
     graphs keep reading the same address. Otherwise the replay buffers share
     the recurrent-state slots.
@@ -313,7 +315,11 @@ class ReplaySlotIndices:
         self, kv_cache_manager, batch_request_ids, state_indices: torch.Tensor
     ) -> torch.Tensor:
         """The batch's replay slots: the static buffer, filled, or ``state_indices``."""
-        if getattr(kv_cache_manager, "replay_layer_group_id", None) is None:
+        # Live 2FP4 histories have independent rows without a V2 layer group.
+        uses_replay_slots = getattr(kv_cache_manager, "uses_replay_slots", None)
+        if uses_replay_slots is None:
+            uses_replay_slots = getattr(kv_cache_manager, "replay_layer_group_id", None) is not None
+        if not uses_replay_slots:
             return state_indices
         batch_size = len(batch_request_ids)
         indices = kv_cache_manager.get_replay_state_indices(batch_request_ids)

@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: libstdc++
+description: Tuple implementation of GNU libstdc++ (GCC 4.5), copied into a header of the XQA kernel sources
+# The version is the first release of GCC 4.5. The header names the libstdc++ 4.5 source of the copy.
+# The system resolvers give the libstdc++ files of the compiler the name gcc, not this name.
+version: 4.5.0
+# The header is in cpp/kernels/xqa and in a Modeling V2 target, with the same content.
+# A match on the file name has priority over the entries for the two locations.
+# The wheel build compiles only the copy of the Modeling V2 target, so the scan reads only that copy.
+# The build puts the text of the cpp/kernels/xqa copy into the generated file xqa_sources.h.
+# The scan gives that file the name tensorrt-llm and ignores it.
+# Thus the wheel has the libstdc++ section only while the build compiles that Modeling V2 target.
+basename_matches:
+- mha_stdheaders.cuh

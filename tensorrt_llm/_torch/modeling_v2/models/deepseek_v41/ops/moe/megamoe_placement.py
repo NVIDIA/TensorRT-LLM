@@ -47,7 +47,7 @@ SLOT_NAMES = {
 def megamoe_placement_controller():
     """The engine's warmup placement controller of the model being built, or None (no load balancer in this build, or
     one without `warmup_placement`)."""
-    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import get_moe_load_balancer
+    from tensorrt_llm._torch.moe.core.eplb import get_moe_load_balancer
 
     balancer = get_moe_load_balancer()
     return getattr(balancer, "warmup_placement", None) if balancer is not None else None

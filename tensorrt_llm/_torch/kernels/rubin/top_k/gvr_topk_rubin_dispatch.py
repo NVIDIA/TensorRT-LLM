@@ -282,9 +282,7 @@ _REGIONS: tuple[tuple[int, int, int, int, int, _Tuning], ...] = (
         163839,
         2,
         32,
-        _Tuning(
-            family="main", block=1024, min_blocks=1, unroll=2, parts=40, options=(("amin_num", 2),)
-        ),
+        _Tuning(family="main", block=1024, min_blocks=1, unroll=2, parts=40),
     ),
     (
         2048,

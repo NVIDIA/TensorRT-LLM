@@ -50,7 +50,7 @@ try:
     _fi_wide_vec_compiled = _fi_gdn_decode_mod._compiled_kernels_wide_vec
     _fi_get_bf16_mtp_config = _fi_gdn_decode_mod._get_bf16_mtp_config
     _fi_dtype_key = _fi_gdn_decode_mod._dtype_key
-    _fi_use_packed_fma = _fi_gdn_decode_mod._USE_PACKED_FMA
+    _fi_use_packed_fma = getattr(_fi_gdn_decode_mod, "_USE_PACKED_FMA")
     import cuda.bindings.driver as _cuda_driver
 except (ImportError, RuntimeError, AttributeError):
     _fi_mtp_compiled = _fi_wide_vec_compiled = None
