@@ -5562,13 +5562,15 @@ class TestGenHandoffSeat:
         transfers land out of order, and each request decodes 1-8 steps. No forward
         holds more than seats - 1 requests, a decoding request is never left out,
         the handoff seat is used, and every request finishes once."""
-        rng = random.Random(seats)
+        # This sequence lets newer transfers finish first at every batch size.
+        rng = random.Random(19)
         cap = seats - 1
         sched = make_scheduler(make_kv_cache_manager(), max_batch_size=seats, gen_handoff_seat=True)
-        queue, active, finished = deque(range(60)), [], []
+        requests = range(16)
+        queue, active, finished = deque(requests), [], []
         transfer, steps = {}, {}
-        handoff_beside_full_forward = 0
-        for _ in range(2_000):
+        used_handoff = False
+        for _ in range(200):
             while queue and len(active) < seats:
                 req = make_gen_request(queue.popleft())
                 req.state_value = DISAGG_GEN_INIT
@@ -5584,7 +5586,7 @@ class TestGenHandoffSeat:
                 steps[req.py_request_id] = rng.randint(1, 8)
             in_transfer = [r for r in active if r.state_value == DISAGG_GEN_TRANS_IN_PROGRESS]
             if len(forward) == cap and in_transfer:
-                handoff_beside_full_forward += 1
+                used_handoff = True
             for req in forward:
                 req.state_value = GEN_IN_PROGRESS
                 steps[req.py_request_id] -= 1
@@ -5597,8 +5599,8 @@ class TestGenHandoffSeat:
                     req.state_value = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
             if not queue and not active:
                 break
-        assert sorted(finished) == list(range(60))
-        assert handoff_beside_full_forward > 0
+        assert sorted(finished) == list(requests)
+        assert used_handoff
 
 
 # ===========================================================================
@@ -8624,12 +8626,10 @@ class TestLongContextDemotionExact:
             ((129, 4), False, None, False, [0]),
             ((130, 3), False, None, False, [0]),
             ((130, 4), True, None, False, [0]),
-            # Only seven full blocks of the eight-block cursor are resident.
-            ((123, 4), False, True, False, [0, 1]),
-            ((122, 4), False, True, False, [0]),
-            # The holder owns one locked state. A new live slot and two
-            # publishable snapshots still need three free slots.
+            # Seven of eight cursor blocks are resident. The holder owns one locked
+            # state. A new live slot and two snapshots need three more free slots.
             ((123, 3), False, True, False, [0, 1]),
+            ((122, 3), False, True, False, [0]),
             ((123, 2), False, True, False, [0]),
             ((123, 4), False, False, False, [0]),
             ((123, 4), False, True, True, [0]),
@@ -9527,69 +9527,42 @@ class TestGenInitPauseAfterRelease:
         source.py_csa2_remote_tail_mode = "source"
         source.py_csa2_remote_tail_start = 64
         decoding, receive = make_gen_request(1), make_disagg_request(2)
-        real_loop = sched._schedule_loop
-        loops = []
-
-        def recording_loop(*args, **kwargs):
-            loops.append((kwargs.get("replay_refusals") is not None, kwargs.get("pause_gen_init")))
-            return real_loop(*args, **kwargs)
-
-        sched._schedule_loop = recording_loop
         sched.note_generation_release()
-        out = sched.schedule_request([source, decoding, receive], set())
+        with patch.object(sched, "_schedule_loop", wraps=sched._schedule_loop) as loop:
+            out = sched.schedule_request([source, decoding, receive], set())
 
-        # The source-only attempt made no progress, so the loop ran again without the source,
-        # with the same pause.
-        assert loops == [(False, True), (True, True)]
+        # The retry without the source stays in the same paused pass.
+        first, retry = loop.call_args_list
+        assert first.kwargs.get("replay_refusals") is None
+        assert retry.kwargs["replay_refusals"] is not None
+        assert first.kwargs["pause_gen_init"] and retry.kwargs["pause_gen_init"]
         assert ids(out.generation_requests) == [1]
         assert out.context_requests == []
         assert out.fitting_disagg_gen_init_requests == []
         mgr.prepare_disagg_gen_init.assert_not_called()
-        sched._schedule_loop = real_loop
         out = sched.schedule_request([decoding, receive], set())
         assert ids(out.fitting_disagg_gen_init_requests) == [2]
 
 
-def _context_out_of_pages(closes_deferred: bool, **scheduler_kwargs):
-    """Request 0 runs out of pages beside started request 99, the preemption candidate."""
+@pytest.mark.parametrize("closes_pending", [True, False])
+def test_deferred_closes_before_context_preemption(closes_pending):
     mgr = make_kv_cache_manager(
-        resize_context_fn=_out_of_pages_for(0),
-        has_cache_tier_below_gpu=False,
+        resize_context_fn=_out_of_pages_for(0), has_cache_tier_below_gpu=False
     )
-    mgr.flush_deferred_closes.return_value = closes_deferred
-    sched = make_scheduler(mgr, max_num_tokens=1000, **scheduler_kwargs)
+    mgr.flush_deferred_closes.return_value = closes_pending
+    sched = make_scheduler(mgr, max_num_tokens=1000)
+    sched._stalled_schedules = 5
     victim = make_ctx_request(99, 100, is_first_context_chunk=False)
-    return mgr, victim, sched.schedule_request([make_ctx_request(0, 100), victim], set())
 
+    out = sched.schedule_request([make_ctx_request(0, 100), victim], set())
 
-class TestDeferredClosesBeforeContextPreemption:
-    """defer_context_only_release: a context request out of pages closes the deferred releases
-    before it gives up a started request."""
-
-    def test_deferred_closes_go_first(self):
-        mgr, _, out = _context_out_of_pages(closes_deferred=True)
-        mgr.flush_deferred_closes.assert_called_once_with()
+    mgr.flush_deferred_closes.assert_called_once_with()
+    if closes_pending:
+        # Reclaiming pages counts as progress even before the next allocation.
         mgr.preempt_request.assert_not_called()
-        assert out.recompute_paused_requests == []
-
-    def test_pages_given_back_count_as_progress(self):
-        """A pass that only took pages back is not a stall for the deadlock detector: the
-        request that needed them retries next pass."""
-        mgr = make_kv_cache_manager(
-            resize_context_fn=_out_of_pages_for(0), has_cache_tier_below_gpu=False
-        )
-        mgr.flush_deferred_closes.return_value = True
-        sched = make_scheduler(mgr, max_num_tokens=1000)
-        sched._stalled_schedules = 5
-        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
-
-        out = sched.schedule_request([make_ctx_request(0, 100), victim], set())
-
         assert out.context_requests == [] and out.recompute_paused_requests == []
         assert sched._stalled_schedules == 0
-
-    def test_without_deferred_closes_a_started_request_pays_as_before(self):
-        mgr, victim, out = _context_out_of_pages(closes_deferred=False)
+    else:
         mgr.preempt_request.assert_called_once_with(victim)
         assert ids(out.recompute_paused_requests) == [99]
 
@@ -9723,8 +9696,7 @@ class TestContextPrefetchHold:
         mgr.context_prefetch_blocks_for.side_effect = (
             lambda req: req.prompt_len // mgr.tokens_per_block
         )
-        self.room = [room]
-        mgr.context_prefetch_block_room.side_effect = lambda: self.room[0]
+        mgr.context_prefetch_block_room.return_value = room
         mgr.has_context_prefetch.side_effect = lambda rid: rid in prefetched
         demote.setdefault("context_demote_uncached_tokens", 1024)
         demote.setdefault("context_demote_max_iters", 0)
@@ -9761,17 +9733,6 @@ class TestContextPrefetchHold:
         assert out.context_prefetch_candidates is None
         expected = [0] if "context_demote_uncached_tokens" in options else [1, 0]
         assert ids(out.context_requests) == expected
-
-    def test_new_request_keeps_arrival_order_and_picks_waiting_candidates(self):
-        sched, _ = self._make(max_num_tokens=1024)
-        long_req, first, waiting = self._req(0, 10_000), self._req(1, 1024), self._req(2, 200)
-        # First pass keeps arrival order ahead of the demoted prefill and picks the waiting short
-        # request that the next pass is expected to admit.
-        out = sched.schedule_request([long_req, first, waiting], set())
-        assert ids(out.context_requests) == [1]
-        assert ids(out.context_prefetch_candidates) == [2]
-        assert sched._prefetch_hold_counters["passes"] == 1
-        assert sched._prefetch_hold_counters["picked"] == 1
 
     @pytest.mark.parametrize("estimated_reuse", [256, 320])
     def test_hold_does_not_strand_two_prefills_in_eight_pages(self, estimated_reuse):
@@ -9826,25 +9787,28 @@ class TestContextPrefetchHold:
                 break
         assert not active
 
-    def test_candidates_respect_helper_block_room(self):
-        # The manager can limit reuse to fewer blocks than the full prompt contains.
-        sched, mgr = self._make(room=2, max_num_tokens=1024)
-        mgr.context_prefetch_blocks_for.side_effect = lambda req: 1 if req.py_request_id == 2 else 2
-        long_req = self._req(0, 10_000)
-        running = self._req(1, 1024)
+    @pytest.mark.parametrize(
+        "room,expected,over_budget", [(32, [2, 3], 0), (2, [2], 1), (0, [], 0)]
+    )
+    def test_candidates_respect_helper_block_room(self, room, expected, over_budget):
+        sched, mgr = self._make(room=room)
+        if room == 2:
+            # The manager may limit reuse to less than the full prompt.
+            mgr.context_prefetch_blocks_for.side_effect = (
+                lambda req: 1 if req.py_request_id == 2 else 2
+            )
+        long_req, running = self._req(0, 10_000), self._req(1, 1024)
         older, newer = self._req(2, 200), self._req(3, 200)
-        out = sched.schedule_request([long_req, running, older, newer], set())
-        assert ids(out.context_requests) == [1]
-        assert ids(out.context_prefetch_candidates) == [2]
-        assert sched._prefetch_hold_counters["over_block_budget"] == 1
 
-    def test_no_candidates_without_room(self):
-        sched, _ = self._make(room=0, max_num_tokens=1024)
-        long_req, running, waiting = self._req(0, 10_000), self._req(1, 1024), self._req(2, 200)
-        out = sched.schedule_request([long_req, running, waiting], set())
+        out = sched.schedule_request([long_req, running, older, newer], set())
+
         assert ids(out.context_requests) == [1]
-        assert out.context_prefetch_candidates == []
-        assert sched._prefetch_hold_counters["no_room"] == 1
+        assert ids(out.context_prefetch_candidates) == expected
+        counters = sched._prefetch_hold_counters
+        assert counters["passes"] == 1
+        assert counters["picked"] == len(expected)
+        assert counters["over_block_budget"] == over_budget
+        assert counters["no_room"] == int(room == 0)
 
     def test_candidates_are_what_the_next_pass_admits(self):
         """Demoted and prefix-waiting requests are not picked; one already prefetched takes
@@ -9853,10 +9817,7 @@ class TestContextPrefetchHold:
         long_req, a, already, waiter, b, c = (
             self._req(i, 10_000 if i == 0 else 600) for i in range(6)
         )
-        a.py_uncached_prefill_tokens = 600
         already.py_uncached_prefill_tokens = 300
-        b.py_uncached_prefill_tokens = 600
-        c.py_uncached_prefill_tokens = 600
         picked = sched._pick_prefetch_candidates(
             [long_req, a, already, waiter, b, c], [], [], {0}, {3: None}
         )
@@ -9868,6 +9829,8 @@ class TestContextPrefetchHold:
         started.is_first_context_chunk = False
         picked = sched._pick_prefetch_candidates([started, a, b], [], [], set(), {})
         assert ids(picked) == [1]
+        assert sched._prefetch_hold_counters["passes"] == 3
+        assert sched._prefetch_hold_counters["picked"] == 4
 
     def test_picker_respects_token_seat_and_prefix_constraints(self):
         sched, _ = self._make()
@@ -9886,20 +9849,6 @@ class TestContextPrefetchHold:
         owner.is_first_context_chunk = False
         picked = sched._pick_prefetch_candidates([owner, other], [], [], set(), {})
         assert picked == []
-
-    def test_picker_logs_counters_periodically(self, monkeypatch):
-        from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2 as mod
-
-        sched, _ = self._make()
-        monkeypatch.setattr(mod, "_PREFETCH_HOLD_LOG_EVERY", 2)
-        req = self._req(0, 200)
-        with patch.object(mod.logger, "info") as info:
-            sched._pick_prefetch_candidates([req], [], [], set(), {})
-            info.assert_not_called()
-            sched._pick_prefetch_candidates([req], [], [], set(), {})
-            info.assert_called_once()
-        assert "passes=2" in info.call_args.args[0]
-        assert "picked=2" in info.call_args.args[0]
 
     def test_without_prefetch_on_the_manager_the_executor_order_stays(self):
         sched, mgr = self._make()

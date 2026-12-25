@@ -66,47 +66,33 @@ class _Clock:
 # ---------------------------------------------------------------------------
 
 
-def test_nothing_runs_outside_a_window() -> None:
+def test_helper_runs_releases_before_prefetches_in_allowed_windows() -> None:
     helper = _helper()
     ran = []
-    for kind in (RELEASE, PREFETCH):
-        helper.submit(kind, lambda kind=kind: ran.append(kind))
+    helper.submit(PREFETCH, lambda: ran.append("prefetch"))
+    helper.submit(RELEASE, lambda: ran.append("release"))
 
-    assert helper.run_one() is False
-    helper.begin_wait()
-    helper.end_wait()
+    assert not helper.run_one()
     helper.begin_forward(may_capture=True)
-    assert helper.run_one() is False
+    assert not helper.run_one()
     helper.end_forward()
     assert ran == []
 
-
-def test_the_wait_window_runs_releases_only() -> None:
-    helper = _helper()
-    ran = []
-    helper.submit(PREFETCH, lambda: ran.append("prefetch"))
-    helper.submit(RELEASE, lambda: ran.append("release"))
-
     helper.begin_wait()
-    while helper.run_one():
-        pass
-
+    assert helper.run_one()
+    assert not helper.run_one()
+    helper.end_wait()
     assert ran == ["release"]
     assert helper.num_pending(PREFETCH) == 1
 
-
-def test_a_forward_without_capture_runs_every_kind_in_priority_order() -> None:
-    helper = _helper()
-    ran = []
-    helper.submit(PREFETCH, lambda: ran.append("prefetch"))
-    helper.submit(RELEASE, lambda: ran.append("release"))
-
+    helper.submit(RELEASE, lambda: ran.append("next release"))
+    assert not helper.run_one()
     helper.begin_forward(may_capture=False)
     while helper.run_one():
         pass
-
-    assert ran == ["release", "prefetch"]
-    assert helper.num_run == [1, 1]
+    helper.end_forward()
+    assert ran == ["release", "next release", "prefetch"]
+    assert helper.num_run == [2, 1]
 
 
 def test_prefetches_start_only_early_in_a_forward(monkeypatch) -> None:
@@ -286,7 +272,9 @@ def test_deferred_closes_run_on_the_helper_in_a_wait() -> None:
     assert manager.flush_deferred_closes() is False
 
 
-def test_a_flush_reports_the_close_the_helper_was_running() -> None:
+@pytest.fixture
+def close_after_window():
+    """Keep a release in flight across the end of its wait window."""
     manager, caches = _manager([7])
     manager.enable_deferred_close(True)
     helper = manager.enable_host_helper(None, releases=True)
@@ -294,7 +282,7 @@ def test_a_flush_reports_the_close_the_helper_was_running() -> None:
 
     def close():
         started.set()
-        release.wait(_TIMEOUT_S)
+        assert release.wait(_TIMEOUT_S)
 
     caches[7].close.side_effect = close
     try:
@@ -302,48 +290,33 @@ def test_a_flush_reports_the_close_the_helper_was_running() -> None:
         helper.begin_wait()
         assert started.wait(_TIMEOUT_S)
         helper.end_wait()
-        # A popped close still has pages to give back. Retry the allocation
-        # before stripping another request's preallocated credit.
-        assert not manager._deferred_closes
-        manager._disagg_prealloc_credit = {9: 3}
-        with _release_when_waiting(helper, release):
-            assert manager._retry_after_reclaiming_disagg_prealloc(lambda: True)
-        assert manager._disagg_prealloc_credit == {9: 3}
-        assert manager.flush_deferred_closes() is False
+        yield manager, helper, release
     finally:
-        manager.stop_host_helper()
-
-
-def test_a_flush_reports_a_close_that_ended_after_its_window_before_the_flush() -> None:
-    """A close the helper started in a wait and finished after the executor left the wait (here,
-    before the flush even begins) may have given its pages back after the executor's allocation
-    failed: the next flush reports it, once."""
-    manager, caches = _manager([7])
-    manager.enable_deferred_close(True)
-    helper = manager.enable_host_helper(None, releases=True)
-    started, release = threading.Event(), threading.Event()
-
-    def close():
-        started.set()
-        release.wait(_TIMEOUT_S)
-
-    caches[7].close.side_effect = close
-    try:
-        manager.free_resources(_finished(7, generation_only=True))
-        helper.begin_wait()
-        assert started.wait(_TIMEOUT_S)
-        helper.end_wait()
         release.set()
-        # Completion, not time: drain waits for the running item to return in full (both of
-        # its counts included) and reports nothing itself.
-        helper.drain(RELEASE, lambda: None)
-        assert manager._num_helper_closes == 1
-        assert manager._num_late_helper_closes == 1
-
-        assert manager.flush_deferred_closes() is True
-        assert manager.flush_deferred_closes() is False
-    finally:
         manager.stop_host_helper()
+
+
+def test_a_flush_reports_the_close_the_helper_was_running(close_after_window) -> None:
+    manager, helper, release = close_after_window
+    # A popped close can still free pages. Retry before taking another request's credit.
+    assert not manager._deferred_closes
+    manager._disagg_prealloc_credit = {9: 3}
+    with _release_when_waiting(helper, release):
+        assert manager._retry_after_reclaiming_disagg_prealloc(lambda: True)
+    assert manager._disagg_prealloc_credit == {9: 3}
+    assert manager.flush_deferred_closes() is False
+
+
+def test_a_flush_reports_a_close_that_ended_after_its_window_before_the_flush(
+    close_after_window,
+) -> None:
+    manager, helper, release = close_after_window
+    release.set()
+    helper.drain(RELEASE, lambda: None)  # Finish the close before the first flush.
+    assert manager._num_helper_closes == 1
+    assert manager._num_late_helper_closes == 1
+    assert manager.flush_deferred_closes() is True
+    assert manager.flush_deferred_closes() is False
 
 
 def test_a_flush_closes_what_the_helper_has_not_started() -> None:
@@ -487,8 +460,8 @@ def test_committed_prompt_depth() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _prefetch_manager(limit, cls=KVCacheManagerV2, *, releases=False):
-    manager, _ = _manager(cls=cls)
+def _prefetch_manager(limit, cls=KVCacheManagerV2, *, releases=False, request_ids=()):
+    manager, _ = _manager(request_ids, cls=cls)
     # req.tokens represents the evidence after excluding the final prompt token.
     manager._reuse_token_source = lambda req: range(len(req.tokens) + 1)
     manager._context_reuse_tokens = lambda req, reuse_limit=None: req.tokens
@@ -601,32 +574,27 @@ def test_a_prefetch_brings_the_prefix_to_the_gpu_tier_in_a_forward() -> None:
     assert manager._prefetch_blocks == 4
 
 
-def test_prefetched_blocks_stay_within_the_bound_until_claimed() -> None:
-    manager, helper = _prefetch_manager(limit=6)
-    first, second = _context_request(5, num_tokens=16), _context_request(6, num_tokens=16)
-
-    assert manager.offer_context_prefetch([first, second]) == 1  # 4 + 4 blocks > 6
-    manager._end_prefetch(5)  # its cache was created
-    assert manager._prefetch_blocks == 0
-    assert manager.offer_context_prefetch([second]) == 1
-
-
-def test_the_scheduler_reads_the_prefetch_room_and_state() -> None:
-    """What scheduler_config.context_prefetch_hold reads: the block limit, remaining room, and
-    already-prefetched request membership."""
+def test_prefetch_room_tracks_reservations_until_claimed() -> None:
     manager, _ = _manager()
     assert manager.context_prefetch_block_limit == 0 and manager.context_prefetch_block_room() == 0
-    manager, _ = _prefetch_manager(limit=10)
-    assert (
-        manager.context_prefetch_block_limit == 10 and manager.context_prefetch_block_room() == 10
-    )
-    manager.offer_context_prefetch([_context_request(5, num_tokens=16)])  # 4 blocks
-    assert manager.context_prefetch_block_room() == 6
+
+    manager, _ = _prefetch_manager(limit=6)
+    first, second = _context_request(5), _context_request(6)
+    assert manager.context_prefetch_block_limit == manager.context_prefetch_block_room() == 6
+    assert manager.offer_context_prefetch([first, second]) == 1  # 4 + 4 blocks > 6
+    assert manager.context_prefetch_block_room() == 2
     assert manager.has_context_prefetch(5) and not manager.has_context_prefetch(6)
+
+    manager._end_prefetch(5)
+    assert manager._prefetch_blocks == 0
+    assert manager.context_prefetch_block_room() == 6
+    assert manager.offer_context_prefetch([second]) == 1
+
+    manager._end_prefetch(6)
     manager._can_evict = False
     assert manager.context_prefetch_block_limit == 0 and manager.context_prefetch_block_room() == 0
-    assert manager.offer_context_prefetch([_context_request(6)]) == 0
-    assert not manager.has_context_prefetch(6)
+    assert manager.offer_context_prefetch([_context_request(7)]) == 0
+    assert not manager.has_context_prefetch(7)
 
 
 @pytest.mark.parametrize("transport", [RemoteTransport.NIXL, RemoteTransport.FABRIC])
@@ -863,18 +831,10 @@ def test_a_reuse_reset_withdraws_queued_prefetches_first() -> None:
 
 
 def test_stopping_the_helper_finishes_after_a_failing_release() -> None:
-    manager, caches = _manager([7, 8])
-    manager._reuse_token_source = lambda req: range(len(req.tokens) + 1)
-    manager._context_reuse_tokens = lambda req, reuse_limit=None: req.tokens
-    manager.context_reuse_claim_limit = lambda req: None
-    manager.reuse_match_backoff = 0
-    manager.impl.num_locality_domains = 1
-    manager.kv_cache_manager_py_config = None
-    manager._derive_reuse_salt = lambda salt: None
-    manager._can_evict = True
+    manager, helper = _prefetch_manager(limit=8, releases=True, request_ids=(7, 8))
+    caches = manager.kv_cache_map.copy()
     manager.enable_deferred_close(True)
-    helper = manager.enable_host_helper(None, releases=True, prefetch_blocks=8, start_thread=False)
-    manager.offer_context_prefetch([_context_request(5, num_tokens=16)])
+    assert manager.offer_context_prefetch([_context_request(5)]) == 1
     caches[7].close.side_effect = RuntimeError("release failed")
     manager.free_resources(_finished(7, generation_only=True))
     manager.free_resources(_finished(8, generation_only=True))
@@ -937,43 +897,32 @@ def test_validate_and_release_memory_drain_deferred_closes_and_prefetches() -> N
         manager.validate_sleep_config = Mock()
         manager._sleep_restore_mode = None
         manager._fresh_pages_filled = set()
-        manager.conversation_manager = None
         manager.event_manager = None
-        manager.kv_cache_map = {}
-
         deferred_cache = Mock()
-        manager._deferred_closes = deque([deferred_cache])
-        manager.offer_context_prefetch([_context_request(5, num_tokens=16)])
+        manager._deferred_closes.append(deferred_cache)
+        assert manager.offer_context_prefetch([_context_request(5)]) == 1
 
-        seen: list[tuple[int, dict, int, int]] = []
-
-        def record(*_args, **_kwargs):
-            seen.append(
-                (
-                    len(manager._deferred_closes),
-                    dict(manager._prefetches),
-                    deferred_cache.close.call_count,
-                    helper.num_pending(PREFETCH),
-                )
-            )
+        def check_drained(*_args, **_kwargs):
+            assert not manager._deferred_closes
+            deferred_cache.close.assert_called_once_with()
+            assert not manager._prefetches
+            assert helper.num_pending(PREFETCH) == 0
 
         if method == "validate_memory_release":
-            manager.impl.validate_memory_release.side_effect = record
+            native = manager.impl.validate_memory_release
+            native.side_effect = check_drained
             manager.validate_memory_release(RestoreMode.NONE)
         else:
-            manager.impl.release_gpu_memory.side_effect = record
+            native = manager.impl.release_gpu_memory
+            native.side_effect = check_drained
             manager.release_memory(RestoreMode.NONE)
-
-        assert seen == [(0, {}, 1, 0)], method
+        native.assert_called_once()
 
 
 @pytest.mark.parametrize("action", ["hot_reload", "drain", "retry", "cancel_then_retry"])
 def test_wait_for_running_prefetch_without_release_thread(action: str) -> None:
     """A capacity retry waits only for the live read. Bulk operations drain all work."""
-    import threading
-
     manager, helper = _prefetch_manager(limit=8)
-    manager._helper_releases = False
 
     started = threading.Event()
     release = threading.Event()
