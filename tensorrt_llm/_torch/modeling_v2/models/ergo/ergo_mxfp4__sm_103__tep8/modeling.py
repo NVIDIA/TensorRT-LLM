@@ -128,7 +128,7 @@ class DecodeTarget(PagedTarget):
             # Without short replicas, steps below five requests also route from the joint projection.
             first = QUERY_ROWS if self._replica_plan is None else self._balance_rows[0]
             route_rows = range(first, last + 1, QUERY_ROWS)
-            # Steps of two to four requests also project the attention output with the plan.
+            # Steps of two to four requests also project QKV and the attention output.
             attention_rows = range(2 * QUERY_ROWS, min(4 * QUERY_ROWS, last) + 1, QUERY_ROWS)
             if graph_pdl and (route_rows or attention_rows):
                 from ..kernels.small_projection import SharedProjectionPlan

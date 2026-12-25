@@ -1181,7 +1181,7 @@ class LayerTarget:
                     attn_out = projected(x, attn_out, i)
                 else:
                     qkv = ergo_qk_norm(
-                        ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
+                        self._project(x, L.qkv, "qkv", captured, pdl),
                         self._qk_weight[i],
                         eps,
                         d.heads_q,

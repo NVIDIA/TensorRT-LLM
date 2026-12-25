@@ -34,6 +34,8 @@ SHARED = 1024
 EXPERTS = 256
 SPLITS = 11
 JOINT_TILES = (SHARED + EXPERTS) // TILE_M
+# A TP8 rank's QKV rows: eight query heads, one key head and one value head.
+QKV_WIDTH = 1280
 
 
 class ErgoSmallProjectionKernel:
@@ -42,13 +44,20 @@ class ErgoSmallProjectionKernel:
     Output projections use a single CTA per tile. The shared up and router projections
     share a cooperative grid with eleven K partitions per tile. The final four warps
     reduce those partitions in a fixed order. Only the shared output rounds to BF16.
+    With `qkv`, the same partitioned grid projects onto the 1280 QKV rows in BF16.
     """
 
-    def __init__(self, enable_pdl: bool, rows: int = ROWS, input_width: int = INPUT_WIDTH) -> None:
+    def __init__(
+        self, enable_pdl: bool, rows: int = ROWS, input_width: int = INPUT_WIDTH, qkv: bool = False
+    ) -> None:
         self.enable_pdl = enable_pdl
         self.rows = rows
         self.k = input_width
         self.joint = self.k == OUTPUT_WIDTH
+        assert not qkv or self.joint
+        # Output channels written in BF16; the router channels after them are FP32 logits.
+        self.bf16_width = QKV_WIDTH if qkv else SHARED
+        self.qkv = qkv
         self.split = SPLITS if self.joint else 1
         self.tiles = JOINT_TILES if self.joint else OUTPUT_WIDTH // TILE_M
         self.tile_n = (rows + 15) // 16 * 16
@@ -84,7 +93,10 @@ class ErgoSmallProjectionKernel:
         stream: cuda.CUstream,
     ) -> None:
         x_map = self._tensor_map(x, self.rows, self.tile_n)
-        if const_expr(self.joint):
+        if const_expr(self.qkv):
+            weight_map = self._tensor_map(weight, QKV_WIDTH, TILE_M)
+            router_map = weight_map
+        elif const_expr(self.joint):
             weight_map = self._tensor_map(weight, SHARED, TILE_M)
             router_map = self._tensor_map(router, EXPERTS, TILE_M)
         else:
@@ -152,7 +164,7 @@ class ErgoSmallProjectionKernel:
         if warp == Int32(0):
             tw = weight_map.get_ptr().toint()
             weight_row = first_channel
-            if const_expr(self.joint):
+            if const_expr(self.joint and not self.qkv):
                 is_router = first_channel >= Int32(SHARED)
                 tw = cutlass.select_(is_router, router_map.get_ptr().toint(), tw)
                 weight_row = cutlass.select_(
@@ -308,8 +320,8 @@ class ErgoSmallProjectionKernel:
             if v < end:
                 row = v // Int32(TILE_M // 4)
                 col = tile * Int32(TILE_M) + (v % Int32(TILE_M // 4)) * Int32(4)
-                if tile < Int32(SHARED // TILE_M):
-                    dst = out + Int64(2) * Int64(row * Int32(SHARED) + col)
+                if tile < Int32(self.bf16_width // TILE_M):
+                    dst = out + Int64(2) * Int64(row * Int32(self.bf16_width) + col)
                     ptx.st_g_v2b32(
                         dst, ptx.pack_bf16x2(acc[0], acc[1]), ptx.pack_bf16x2(acc[2], acc[3])
                     )

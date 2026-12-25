@@ -17,6 +17,7 @@ from .small_projection_kernel import (
     INPUT_WIDTH,
     JOINT_TILES,
     OUTPUT_WIDTH,
+    QKV_WIDTH,
     ROWS,
     SHARED,
     SPLITS,
@@ -25,10 +26,10 @@ from .small_projection_kernel import (
 )
 
 
-def _compile(rows: int, width: int, enable_pdl: bool):
+def _compile(rows: int, width: int, enable_pdl: bool, qkv: bool = False):
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     return cute.compile(
-        ErgoSmallProjectionKernel(enable_pdl, rows, width), *([Int64(0)] * 7), stream
+        ErgoSmallProjectionKernel(enable_pdl, rows, width, qkv), *([Int64(0)] * 7), stream
     )
 
 
@@ -93,7 +94,7 @@ class SmallProjectionPlan:
 
 
 class SharedProjectionPlan:
-    """Prepare the TEP8 shared expert, router and attention output for the decoder's main stream.
+    """Prepare the TEP8 shared expert, router, QKV and attention output for the main stream.
 
     The plan owns one workspace for serialized steps. Each grid resets its own counters
     before a later projection or graph replay can use them.
@@ -110,7 +111,7 @@ class SharedProjectionPlan:
         """Prepare the local workspace only for supported devices and matrix layouts.
 
         Steps of `route_rows` rows route from the joint projection. Steps of `attention_rows`
-        rows also project the attention output.
+        rows also project QKV and the attention output.
         """
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
@@ -138,6 +139,7 @@ class SharedProjectionPlan:
         self.attention_rows = attention_rows
         rows = sorted({*route_rows, *attention_rows})
         self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in route_rows}
+        self._qkv = {n: _compile(n, OUTPUT_WIDTH, True, qkv=True) for n in attention_rows}
         self._down = {n: _compile(n, SHARED, True) for n in rows}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
@@ -193,6 +195,27 @@ class SharedProjectionPlan:
             counters=self.counters,
         )
         return up, logits
+
+    def qkv(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+        """Project normalized rows onto a TP8 rank's [8192, 1280] column-major QKV weight."""
+        launch = self._qkv.get(x.shape[0])
+        if (
+            launch is None
+            or x.shape[1] != OUTPUT_WIDTH
+            or weight.shape != (OUTPUT_WIDTH, QKV_WIDTH)
+            or x.dtype != torch.bfloat16
+            or weight.dtype != x.dtype
+            or x.device != self.counters.device
+            or weight.device != x.device
+            or not x.is_contiguous()
+            or weight.stride() != (1, OUTPUT_WIDTH)
+            or x.data_ptr() % 128
+            or weight.data_ptr() % 128
+        ):
+            return None
+        out = x.new_empty((x.shape[0], QKV_WIDTH))
+        _run(launch, x, weight, out, workspace=self._workspace, counters=self.counters)
+        return out
 
     def down(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
         """Use one CTA per 128 output channels for up to ten verification blocks."""

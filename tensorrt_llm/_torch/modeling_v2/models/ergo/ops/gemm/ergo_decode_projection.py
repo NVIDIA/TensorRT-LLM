@@ -92,8 +92,8 @@ class ErgoDecodeProjection(OpWrapper):
 
     The activation is row-major [T, K]. The weight is a column-major view [K, N].
     The attention output and shared expert down projections use the same kernel.
-    A TEP8 plan serves the shared expert on its routed steps and the attention output on its
-    attention steps.
+    A TEP8 plan serves the shared expert on its routed steps, and QKV and the attention output
+    on its attention steps. QKV uses the joint kernel's BF16 mode.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -117,6 +117,14 @@ class ErgoDecodeProjection(OpWrapper):
         Cell(
             why="TEP8 attention output for two verification blocks",
             spec=dict(projection="o", k=1024, n=8192, tokens=18, tep8=True),
+        ),
+        Cell(
+            why="TEP8 QKV with eleven K partitions for two verification blocks",
+            spec=dict(projection="qkv", k=8192, n=1280, tokens=18, tep8=True),
+        ),
+        Cell(
+            why="TEP8 QKV with eleven K partitions for four verification blocks",
+            spec=dict(projection="qkv", k=8192, n=1280, tokens=36, tep8=True),
         ),
     )
 
@@ -148,12 +156,15 @@ class ErgoDecodeProjection(OpWrapper):
                 return plan.shared_up(x, weight)
         elif plan is not None and captured and enable_pdl:
             rows = x.shape[0]
+            out = None
             if (projection == "shared_down" and rows in plan.route_rows) or (
                 projection == "o" and rows in plan.attention_rows
             ):
                 out = plan.down(x, weight)
-                if out is not None:
-                    return out
+            elif projection == "qkv" and rows in plan.attention_rows:
+                out = plan.qkv(x, weight)
+            if out is not None:
+                return out
         return ergo_mm(x, weight, SMALL_ROWS, captured, enable_pdl)
 
     def reference(
