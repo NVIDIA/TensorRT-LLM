@@ -1466,11 +1466,12 @@ class ProcManager:
         if self._engine is not None:
             eng = self._engine
             if not eng.exited and not eng.shutdown_sent:
-                eng.shutdown_sent = True
                 if not eng.channel.closed:
-                    if not eng.channel.send_raw(
+                    if eng.channel.send_raw(
                         msg_engine_shutdown(self.spec.engine_shutdown_timeout_ms)
                     ):
+                        eng.shutdown_sent = True
+                    else:
                         self._unregister_channel(eng.channel)
             eng_deadline = time.monotonic() + (self.spec.engine_shutdown_timeout_ms / 1000.0) + 1.0
             while time.monotonic() < eng_deadline:
@@ -1499,14 +1500,33 @@ class ProcManager:
                 self._teardown_error = True
 
             # If EngineController reported verified local MPI worker (pid, start_time)
-            # pairs and any survived in a separate process group after abnormal exit,
-            # terminate only PIDs whose Linux start_time still matches (no PID-reuse risk).
+            # pairs and any survived in a separate process group, wait until
+            # eng_deadline on a clean requested shutdown (returncode == 0) before
+            # escalating; on abnormal exits or post-deadline survivors, terminate
+            # only PIDs whose Linux start_time still matches (no PID-reuse risk).
             if self._engine_worker_identities:
                 remaining_workers = [
                     (pid, st)
                     for pid, st in self._engine_worker_identities
                     if _check_verified_worker_state(pid, st) != _WORKER_DEAD
                 ]
+                clean_requested_shutdown = (
+                    eng.shutdown_sent
+                    and eng.exited
+                    and eng.returncode == 0
+                    and not eng.escalated_kill
+                )
+                if remaining_workers and clean_requested_shutdown:
+                    while remaining_workers:
+                        remaining = eng_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(0.05, remaining))
+                        remaining_workers = [
+                            (pid, st)
+                            for pid, st in remaining_workers
+                            if _check_verified_worker_state(pid, st) != _WORKER_DEAD
+                        ]
                 if remaining_workers:
                     sigterm_sent: set[tuple[int, int]] = set()
                     for pid, st in remaining_workers:
@@ -1559,15 +1579,18 @@ class ProcManager:
         eng = self._engine
         if eng is None:
             return True
+        if self._engine_worker_identities:
+            if not all(
+                _check_verified_worker_state(pid, st) == _WORKER_DEAD
+                for pid, st in self._engine_worker_identities
+            ):
+                return False
+            if self._engine_worker_identities_complete:
+                return True
         if eng.shutdown_sent and eng.exited and eng.returncode == 0:
             return True
         if _dead_marker_confirms_leader_dead(self._dead_marker_path):
             return True
-        if self._engine_worker_identities_complete and self._engine_worker_identities:
-            return all(
-                _check_verified_worker_state(pid, st) == _WORKER_DEAD
-                for pid, st in self._engine_worker_identities
-            )
         return False
 
     def _cleanup_resources(self) -> None:

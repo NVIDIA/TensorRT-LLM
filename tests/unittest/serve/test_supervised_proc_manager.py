@@ -3400,3 +3400,276 @@ def test_check_verified_worker_state_zombie_leader_task_scan(tmp_path: Path) -> 
             ):
                 pm_retry._shutdown_all(drain_timeout_ms=50)
             assert retry_sigs == [(424242, expected_sig)]
+
+
+@pytest.mark.cpu_only
+def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path: Path) -> None:
+    """Clean requested EngineController exit (rc=0) polls MPI workers until eng_deadline."""
+    import contextlib
+
+    from tensorrt_llm.serve._supervised import proc_manager as pm_mod
+    from tensorrt_llm.serve._supervised.proc_manager import ProcManager, SupervisorSpec
+    from tensorrt_llm.serve._supervised.protocol import ControlChannel
+
+    def _make_pm(
+        instance_id: str, *, eng_shutdown_ms: int, kill_grace_s: float = 0.2
+    ) -> ProcManager:
+        spec = SupervisorSpec(
+            instance_id=instance_id,
+            mode="local_mpi",
+            frontend_kind="python",
+            frontend_cmd=[sys.executable, "-c", "pass"],
+            num_frontends=1,
+            host="127.0.0.1",
+            port=0,
+            engine_shutdown_timeout_ms=eng_shutdown_ms,
+            kill_grace_s=kill_grace_s,
+        )
+        return ProcManager(spec)
+
+    def _reap(proc: subprocess.Popen[bytes]) -> None:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5.0)
+
+    def _attach_engine(
+        stack: contextlib.ExitStack,
+        pm: ProcManager,
+        *,
+        returncode: int,
+        already_exited: bool,
+    ) -> None:
+        p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        if already_exited:
+            c_sock.close()
+            eng_proc = subprocess.Popen(
+                [sys.executable, "-c", f"import sys; sys.exit({returncode})"],
+                start_new_session=True,
+            )
+            stack.callback(_reap, eng_proc)
+            eng_proc.wait(timeout=5.0)
+        else:
+            # Stay alive until msg_engine_shutdown arrives on the control socket, then exit.
+            eng_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (f"import os, sys; os.read({c_sock.fileno()}, 4096); sys.exit({returncode})"),
+                ],
+                pass_fds=(c_sock.fileno(),),
+                start_new_session=True,
+            )
+            c_sock.close()
+            stack.callback(_reap, eng_proc)
+        ch = ControlChannel(p_sock)
+        stack.callback(ch.close)
+        pm._engine = pm_mod._EngineSlot(
+            proc=eng_proc,
+            pgid=eng_proc.pid,
+            channel=ch,
+            ready=True,
+            exited=already_exited,
+            returncode=returncode if already_exited else None,
+            shutdown_sent=False,
+        )
+        pm._engine_worker_identities = [(515151, 999)]
+        pm._engine_worker_identities_complete = True
+
+    with contextlib.ExitStack() as stack:
+        # 1. Clean requested shutdown (rc=0): worker exits within eng_deadline -> no SIGTERM, rc=0.
+        pm_clean = _make_pm("clean-worker-drain", eng_shutdown_ms=5000)
+        stack.callback(pm_clean._selector.close)
+        _attach_engine(stack, pm_clean, returncode=0, already_exited=False)
+        states_clean = iter(["alive", "alive", "dead"])
+        kills_clean: list[tuple[int, int]] = []
+        with (
+            mock.patch.object(
+                pm_mod,
+                "_check_verified_worker_state",
+                side_effect=lambda _pid, _st: next(states_clean, "dead"),
+            ),
+            mock.patch("os.kill", side_effect=lambda pid, sig: kills_clean.append((pid, sig))),
+        ):
+            pm_clean._shutdown_all(drain_timeout_ms=50)
+            assert pm_clean._teardown_error is False
+            assert kills_clean == []
+            assert pm_clean._workers_confirmed_dead() is True
+
+        # 2. Clean requested shutdown (rc=0) with worker surviving past eng_deadline -> SIGTERM + error.
+        pm_timeout = _make_pm("clean-worker-timeout", eng_shutdown_ms=0, kill_grace_s=0.1)
+        stack.callback(pm_timeout._selector.close)
+        _attach_engine(stack, pm_timeout, returncode=0, already_exited=False)
+        kills_timeout: list[tuple[int, int]] = []
+        worker_killed = False
+
+        def _timeout_state(_pid: int, _st: int) -> str:
+            return "dead" if worker_killed else "alive"
+
+        def _timeout_kill(pid: int, sig: int) -> None:
+            nonlocal worker_killed
+            kills_timeout.append((pid, sig))
+            if pid == 515151 and sig == signal.SIGTERM:
+                worker_killed = True
+
+        with (
+            mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_timeout_state),
+            mock.patch("os.kill", side_effect=_timeout_kill),
+        ):
+            pm_timeout._shutdown_all(drain_timeout_ms=50)
+        assert pm_timeout._teardown_error is True
+        assert kills_timeout == [(515151, signal.SIGTERM)]
+
+        # 3. Abnormal exit (already crashed with rc=1, shutdown_sent=False) -> immediate escalation
+        #    without waiting for a 60s eng_deadline.
+        pm_crash = _make_pm("abnormal-worker-immediate", eng_shutdown_ms=60_000, kill_grace_s=0.1)
+        stack.callback(pm_crash._selector.close)
+        _attach_engine(stack, pm_crash, returncode=1, already_exited=True)
+        kills_crash: list[tuple[int, int]] = []
+        crash_killed = False
+
+        def _crash_state(_pid: int, _st: int) -> str:
+            return "dead" if crash_killed else "alive"
+
+        def _crash_kill(pid: int, sig: int) -> None:
+            nonlocal crash_killed
+            kills_crash.append((pid, sig))
+            if pid == 515151 and sig == signal.SIGTERM:
+                crash_killed = True
+
+        t0 = time.monotonic()
+        with (
+            mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_crash_state),
+            mock.patch("os.kill", side_effect=_crash_kill),
+        ):
+            pm_crash._shutdown_all(drain_timeout_ms=50)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 5.0
+        assert pm_crash._teardown_error is True
+        assert kills_crash == [(515151, signal.SIGTERM)]
+
+        # 4. Deterministic simulated-clock coverage for deadline clamping, control-channel
+        #    send failure, non-zero exit after requested shutdown, already-exited rc=0,
+        #    and incomplete worker identities with unknown -> dead transitions.
+        class _FakeClock:
+            def __init__(self) -> None:
+                self.now = 0.0
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, secs: float) -> None:
+                self.now += secs
+
+        def _run_sim(
+            *,
+            rc: int = 0,
+            already_exited: bool = False,
+            channel_closed: bool = False,
+            send_ok: bool = True,
+            complete: bool = True,
+            eng_shutdown_ms: int = 1,
+            worker_states: dict[int, object],
+        ) -> tuple[ProcManager, list[tuple[int, float, int]], float]:
+            clock = _FakeClock()
+            pm = _make_pm("sim-worker", eng_shutdown_ms=eng_shutdown_ms, kill_grace_s=0.1)
+            stack.callback(pm._selector.close)
+            channel = mock.Mock(closed=channel_closed)
+            channel.send_raw.return_value = send_ok
+            channel.fileno.return_value = 99
+            proc = mock.Mock()
+            proc.poll.side_effect = [None, rc] if not already_exited else [rc]
+            pm._engine = pm_mod._EngineSlot(
+                proc=proc,
+                pgid=12345,
+                channel=channel,
+                ready=True,
+                exited=already_exited,
+                returncode=rc if already_exited else None,
+                shutdown_sent=False,
+            )
+            pm._engine_worker_identities = [(pid, 10) for pid in worker_states]
+            pm._engine_worker_identities_complete = complete
+            sigs: list[tuple[int, float, int]] = []
+
+            def _state(pid: int, _st: int) -> str:
+                if any(s_pid == pid for s_pid, _, _ in sigs):
+                    return "dead"
+                fn = worker_states[pid]
+                return fn(clock.now)  # type: ignore[operator]
+
+            with (
+                mock.patch.object(pm_mod, "time", clock),
+                mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+                mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_state),
+                mock.patch.object(
+                    pm_mod.os,
+                    "kill",
+                    side_effect=lambda p, s: sigs.append((p, round(clock.now, 6), int(s))),
+                ),
+            ):
+                pm._shutdown_all(drain_timeout_ms=0)
+            return pm, sigs, round(clock.now, 6)
+
+        # 4a. Exact eng_deadline clamping (no 50ms overshoot past 1.001s).
+        pm_dl, sigs_dl, _ = _run_sim(eng_shutdown_ms=1, worker_states={601: lambda _t: "alive"})
+        assert pm_dl._teardown_error is True
+        assert sigs_dl == [(601, 1.001, int(signal.SIGTERM))]
+
+        # 4b. Control-channel send failure must NOT mark shutdown_sent=True and must
+        #     neither wait nor allow SHM sweep when worker identities are incomplete.
+        pm_send_fail, sigs_sf, elapsed_sf = _run_sim(
+            send_ok=False,
+            complete=False,
+            eng_shutdown_ms=60_000,
+            worker_states={602: lambda _t: "dead"},
+        )
+        assert pm_send_fail._engine is not None and pm_send_fail._engine.shutdown_sent is False
+        assert sigs_sf == []
+        assert elapsed_sf == 0.0
+        assert pm_send_fail._workers_confirmed_dead() is False
+
+        pm_closed, sigs_cl, elapsed_cl = _run_sim(
+            channel_closed=True,
+            complete=False,
+            eng_shutdown_ms=60_000,
+            worker_states={603: lambda _t: "alive"},
+        )
+        assert pm_closed._engine is not None and pm_closed._engine.shutdown_sent is False
+        assert sigs_cl == [(603, 0.0, int(signal.SIGTERM))]
+        assert elapsed_cl == 0.0
+        assert pm_closed._workers_confirmed_dead() is False
+
+        # 4c. Non-zero exit AFTER requested shutdown -> immediate escalation without waiting.
+        pm_rc1, sigs_rc1, elapsed_rc1 = _run_sim(
+            rc=1,
+            eng_shutdown_ms=60_000,
+            worker_states={604: lambda _t: "alive"},
+        )
+        assert pm_rc1._teardown_error is True
+        assert sigs_rc1 == [(604, 0.0, int(signal.SIGTERM))]
+        assert elapsed_rc1 == 0.0
+
+        # 4d. Already exited with rc=0 before shutdown requested -> immediate escalation.
+        pm_pre0, sigs_pre0, elapsed_pre0 = _run_sim(
+            rc=0,
+            already_exited=True,
+            eng_shutdown_ms=60_000,
+            worker_states={605: lambda _t: "alive"},
+        )
+        assert pm_pre0._teardown_error is True
+        assert sigs_pre0 == [(605, 0.0, int(signal.SIGTERM))]
+        assert elapsed_pre0 == 0.0
+
+        # 4e. Incomplete worker list with unknown -> dead & alive -> dead transitions within deadline.
+        pm_mix, sigs_mix, elapsed_mix = _run_sim(
+            complete=False,
+            eng_shutdown_ms=5000,
+            worker_states={
+                606: lambda t: "unknown" if t < 0.25 else "dead",
+                607: lambda t: "alive" if t < 0.15 else "dead",
+            },
+        )
+        assert pm_mix._teardown_error is False
+        assert sigs_mix == []
+        assert 0.25 <= elapsed_mix <= 0.35
+        assert pm_mix._workers_confirmed_dead() is True
