@@ -42,6 +42,23 @@ def _card_identity(item: pytest.Item, marker: pytest.Mark) -> tuple[str, int, st
     return Path(rel_path).stem, 1, rel_path
 
 
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None):
+    if os.environ.get(_REPORT_ENV) and (marker := item.get_closest_marker("function_guard")):
+        # Send identity before fixture setup, including across the xdist report channel.
+        report = pytest.TestReport(
+            nodeid=item.nodeid,
+            location=item.location,
+            keywords={},
+            outcome="passed",
+            longrepr=None,
+            when="perf_guard_start",
+            perf_guard_identity=_card_identity(item, marker),
+        )
+        item.config.hook.pytest_runtest_logreport(report=report)
+    yield
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
     outcome = yield

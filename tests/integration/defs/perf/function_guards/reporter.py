@@ -69,7 +69,7 @@ class _DailyGuardReporter:
                 "test": rel_path,
                 "status": "incomplete",
                 "duration": 0.0,
-                "error": "Test call did not complete.",
+                "error": "Test execution did not complete.",
             },
         )
         entry["duration"] = float(entry["duration"]) + float(getattr(report, "duration", 0.0))
@@ -77,17 +77,24 @@ class _DailyGuardReporter:
             if report.failed:
                 entry["status"] = "failed"
                 entry["error"] = str(report.longrepr)[-400:]
-            elif report.skipped and entry["status"] in ("incomplete", "passed"):
+            elif report.skipped and entry["status"] in ("incomplete", "pending_teardown", "passed"):
                 entry["status"] = "skipped"
             elif report.passed and entry["status"] == "incomplete":
-                entry["status"] = "passed"
-                entry["error"] = None
+                entry["status"] = "pending_teardown"
+                entry["error"] = "Test teardown did not complete."
         else:
             if report.failed:
                 entry["status"] = "error"
                 entry["error"] = str(report.longrepr)[-400:]
-            elif report.skipped and entry["status"] in ("incomplete", "passed"):
+            elif report.skipped and entry["status"] in ("incomplete", "pending_teardown", "passed"):
                 entry["status"] = "skipped"
+            elif (
+                report.when == "teardown"
+                and report.passed
+                and entry["status"] == "pending_teardown"
+            ):
+                entry["status"] = "passed"
+                entry["error"] = None
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         grouped: dict[tuple[str, int, str], dict[str, object]] = {}
