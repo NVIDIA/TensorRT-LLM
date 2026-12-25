@@ -5,6 +5,7 @@
 import pytest
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import CtxSrptAging
 
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep4ctx import (  # noqa: E501
@@ -22,6 +23,4 @@ def test_the_context_worker_declares_its_engine_features():
     assert runtime_hooks.kv_estimation_without_host_tier
     assert runtime_hooks.kv_gpu_phys_piece_max_mib == 512
     # The aging threshold takes effect only with the aging itself on.
-    assert runtime_hooks.ctx_srpt_aging
-    assert runtime_hooks.ctx_srpt_max_wait_passes == 128
-    assert runtime_hooks.ctx_srpt_aging_from_progress
+    assert runtime_hooks.ctx_srpt_aging == CtxSrptAging(max_wait_passes=128, from_progress=True)

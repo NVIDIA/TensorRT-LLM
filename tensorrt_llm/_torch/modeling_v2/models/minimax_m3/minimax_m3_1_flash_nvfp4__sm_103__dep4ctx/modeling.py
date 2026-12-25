@@ -44,7 +44,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
     with_multi_stream,
 )
-from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import CtxSrptAging, RuntimeHooks
 from tensorrt_llm._torch.utils import EventType, is_torch_compiling
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
@@ -701,16 +701,14 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx(MiniMaxM3VLForConditionalGenera
 
     # Besides the MSA classes: in-flight KV sends count as live work and are reaped before the transfer timeout check;
     # the KV cache estimation probes are built without a host tier; the GPU tier is mapped in pieces of up to 512 MiB;
-    # shortest-uncached-first ordering ages a waiting context request after 128 scheduling passes without progress, and
-    # the aged requests go first, longest wait first.
+    # shortest-uncached-first ordering ages a waiting context request after 128 scheduling passes without progress (or
+    # 512 since its arrival), and aging starts one prefill at a time, the started aged ones first.
     runtime_hooks = RuntimeHooks(
         **_msa_ctx.runtime_hooks_fields(),
         kv_send_reap=True,
         kv_estimation_without_host_tier=True,
         kv_gpu_phys_piece_max_mib=512,
-        ctx_srpt_aging=True,
-        ctx_srpt_max_wait_passes=128,
-        ctx_srpt_aging_from_progress=True,
+        ctx_srpt_aging=CtxSrptAging(max_wait_passes=128, from_progress=True),
     )
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
