@@ -247,6 +247,14 @@ def check_rank(rank: int) -> None:
         dist.barrier()
         if ranks == 16 and replicas and enable_pdl:
             check_pair_exchange(plan)
+    if ranks == 8:
+        # The TP8 generation target folds the expert routes into every short join.
+        plan = CollectiveResidualPlan.build(
+            mapping, EPS, rank * local, local, enable_pdl=enable_pdl, fold_all=True
+        )
+        check_experts(plan, False, enable_pdl)
+        torch.cuda.synchronize()
+        dist.barrier()
 
 
 def main() -> None:

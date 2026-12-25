@@ -740,6 +740,8 @@ class LayerTarget:
     _use_prefill_experts = False
     _verify_residual: VerifyResidualPlan | None = None
     _use_row_join = False
+    # Short MoE joins fold the expert route reduction at every token count they serve.
+    _fold_short_joins = False
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
@@ -833,6 +835,7 @@ class LayerTarget:
                     offset,
                     local,
                     enable_pdl=self._enable_pdl,
+                    fold_all=self._fold_short_joins,
                     whole_rows=self._use_row_join
                     and d.replica_offset is not None
                     and d.local_slots == 64

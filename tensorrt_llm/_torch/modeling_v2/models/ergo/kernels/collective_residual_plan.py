@@ -6,7 +6,7 @@ from collections.abc import Callable
 from collections.abc import Mapping as ReadOnlyMapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -155,7 +155,6 @@ class _WholeRows(torch.nn.Module):
 class CollectiveResidualPlan:
     """One rank's model-owned multicast arena. Its callers must order all uses on the GPU."""
 
-    fold_limit: ClassVar[int] = _FOLD_LIMIT
     rank: int
     ranks: int
     eps: float
@@ -170,6 +169,8 @@ class CollectiveResidualPlan:
     launchers: ReadOnlyMapping[tuple[int, bool, bool, bool], Callable]
     whole_rows: _WholeRows | None = None
     max_tokens: int = MAX_JOIN_TOKENS
+    # Short MoE joins up to this many tokens normalize and sum the expert routes themselves.
+    fold_limit: int = _FOLD_LIMIT
 
     @classmethod
     def build(
@@ -181,6 +182,7 @@ class CollectiveResidualPlan:
         *,
         enable_pdl: bool = False,
         whole_rows: bool = False,
+        fold_all: bool = False,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
         if comm is None:
@@ -334,6 +336,7 @@ class CollectiveResidualPlan:
                     MappingProxyType(addresses),
                     MappingProxyType(launchers),
                     row_plan,
+                    fold_limit=MAX_JOIN_TOKENS if fold_all else _FOLD_LIMIT,
                 )
             except (
                 DSLBaseError,
@@ -364,7 +367,13 @@ class CollectiveResidualPlan:
                     f"Using short joins after TP8 whole-row setup failed on a rank ({failure or 'peer failure'})"
                 )
                 return cls.build(
-                    mapping, eps, offset, local_experts, enable_pdl=enable_pdl, comm=comm
+                    mapping,
+                    eps,
+                    offset,
+                    local_experts,
+                    enable_pdl=enable_pdl,
+                    fold_all=fold_all,
+                    comm=comm,
                 )
             raise RuntimeError(
                 "collective residual preparation failed on at least one rank"
@@ -427,10 +436,10 @@ class CollectiveResidualPlan:
         fold: _Fold | None = None,
     ) -> tuple[torch.Tensor, ...]:
         if (fold is None) != (routed is not None) or (fold is not None) != (
-            0 < residual.shape[0] <= _FOLD_LIMIT
+            0 < residual.shape[0] <= self.fold_limit
         ):
             raise ValueError(
-                "MoE join needs expert rows up to 27 tokens and a routed partial above that"
+                "MoE join needs expert rows up to its fold limit and a routed partial above that"
             )
         return self._launch(
             KIND_MOE,
