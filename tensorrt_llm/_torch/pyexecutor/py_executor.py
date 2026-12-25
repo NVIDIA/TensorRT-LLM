@@ -15636,12 +15636,20 @@ class PyExecutor:
                         req.py_needs_onehot_draft_probs = False
             req.py_draft_tokens = [] if ctx_draft_tokens is None else ctx_draft_tokens
             # This server wrote no draft distribution for the drafts received
-            # from the context server; rejection sampling verifies them against
-            # the one-hot row, which is exact for any fixed draft token.
+            # from the context server. Rejection sampling verifies a fixed draft
+            # token against the point mass at it, which is exact: received drafts
+            # get these rows here, placeholders the one-hot row at token 0.
             spec_config = getattr(self.model_engine, "spec_config", None)
             if (self.enable_spec_decode and spec_config is not None
                     and spec_config.use_rejection_sampling):
-                req.py_needs_onehot_draft_probs = True
+                metadata = self.model_engine.spec_metadata
+                slot = req.py_seq_slot
+                point_masses = False
+                if (any(req.py_draft_tokens) and slot is not None
+                        and metadata is not None):
+                    point_masses = metadata.write_point_mass_draft_probs(
+                        slot, req.py_draft_tokens)
+                req.py_needs_onehot_draft_probs = not point_masses
             beam_width = req.py_beam_width
             if not self._update_sampler_state_for_disagg_gen_request(
                     req, beam_width, first_gen_tokens):

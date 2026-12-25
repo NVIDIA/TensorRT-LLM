@@ -42,6 +42,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.interface import (
     FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+    SpecMetadata,
     SpeculativeDecodingMode,
 )
 from tensorrt_llm.bindings import LlmRequestState
@@ -821,19 +822,31 @@ def test_receive_tail_sets_the_first_draft_tokens(
     temperature: float,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep received IDs and use natural acceptance even for a full handoff."""
+    """Keep received IDs and use natural acceptance even for a full handoff.
+
+    Under rejection sampling, received drafts are verified against point masses
+    at their own tokens; placeholders keep the one-hot rows at token 0.
+    """
     monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2")
     h = CoordinatorHarness()
     events = []
     executor = _executor_over(h.coordinator, events)
     executor.enable_spec_decode = True
+    metadata = SpecMetadata(
+        max_num_requests=2, max_draft_len=3, max_total_draft_tokens=3, spec_dec_mode=mode
+    )
+    metadata.vocab_size = 8
+    metadata.draft_probs = torch.full((3, 3, 8), 0.5)
+    metadata.dummy_slot_row = 2
     executor.model_engine = SimpleNamespace(
         spec_config=SimpleNamespace(use_rejection_sampling=rejection, spec_dec_mode=mode),
+        spec_metadata=metadata,
         max_total_draft_tokens=3,
     )
     request = _GenRequest(
         1,
         events=events,
+        py_seq_slot=1,
         context_phase_params=SimpleNamespace(first_gen_tokens=[41], draft_tokens=ctx_drafts),
         # Read under rejection sampling to tell a greedy request from a sampled one.
         sampling_config=SimpleNamespace(
@@ -844,10 +857,19 @@ def test_receive_tail_sets_the_first_draft_tokens(
 
     executor._prepare_disagg_gen_transmission_complete(_batch(request))
 
+    point_masses = rejection and any(expected)
     assert request.py_draft_tokens == expected
     assert request.py_real_draft_len == 0
     assert request.py_received_draft_len == len(ctx_drafts or [])
-    assert getattr(request, "py_needs_onehot_draft_probs", False) is rejection
+    assert getattr(request, "py_needs_onehot_draft_probs", False) is (
+        rejection and not point_masses
+    )
+    proposals = (
+        torch.nn.functional.one_hot(torch.tensor(expected), 8).float()
+        if point_masses
+        else torch.full((3, 8), 0.5)
+    )
+    torch.testing.assert_close(metadata.draft_probs[1], proposals, rtol=0, atol=0)
     assert request.new_tokens == [(41, 0)]
 
 

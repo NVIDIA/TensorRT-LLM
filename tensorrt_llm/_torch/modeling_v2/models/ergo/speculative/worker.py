@@ -77,6 +77,8 @@ class ErgoDSparkWorker(DSparkWorker):
     _ancestral_sampler: "FilteredMarkovSampler | None" = None
     block_mlp: Callable | None = None
     _sharded: "ShardedSampling | None" = None
+    # A context worker drafts the first block of each context-only request (enable_context_blocks).
+    _context_blocks: bool = False
 
     def _draft_block_forward(
         self, draft_model: nn.Module, attn_metadata: TrtllmAttentionMetadata, **block_inputs
@@ -651,6 +653,11 @@ class ErgoDSparkWorker(DSparkWorker):
         self._prefill_ready.synchronize()
         return [pages * self._ctx_page_size for pages in self._prefill_host[:num_contexts].tolist()]
 
+    def enable_context_blocks(self) -> None:
+        """Draft each context-only request's first block on its last prompt chunk (load time)."""
+        self.supports_context_draft = True
+        self._context_blocks = True
+
     def _finish_draft_proposals(
         self,
         draft_model: nn.Module,
@@ -660,6 +667,23 @@ class ErgoDSparkWorker(DSparkWorker):
         accepted_tokens: torch.Tensor,
         gen_draft_tokens: torch.Tensor,
     ) -> torch.Tensor | None:
+        if self._context_blocks:
+            contexts = attn_metadata.num_contexts
+            if contexts == 0 or attn_metadata.num_seqs != contexts:
+                return None
+            from .ergo_context_draft import draft_context_blocks
+
+            with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
+                blocks = draft_context_blocks(
+                    self, draft_model, attn_metadata, spec_metadata, accepted_tokens
+                )
+            if blocks is not None:
+                # Rows without a block keep their placeholder proposals; the base
+                # worker writes those only when no block is returned.
+                self.write_context_onehot_draft_probs(
+                    spec_metadata, contexts, 0, spec_metadata.runtime_draft_len
+                )
+            return blocks
         if attn_metadata.num_contexts != 1 or attn_metadata.num_seqs != 1:
             return None
         pending = spec_metadata.context_draft

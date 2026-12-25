@@ -169,6 +169,9 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
         # The SM103 paged attention path accepts 32-token pages with a 512-token window.
         if self.model.window == 512:
             self.runtime_hooks = replace(self.runtime_hooks, block_aligned_context_chunks=True)
+        # Each context-only request sends a drafted first block for the generation worker to verify.
+        if self.spec_worker is not None:
+            self.spec_worker.enable_context_blocks()
 
     @classmethod
     def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:

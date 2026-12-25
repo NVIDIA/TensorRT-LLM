@@ -1851,6 +1851,31 @@ class SpecMetadata:
         self.draft_probs[slots, :draft_len, :onehot_vocab] = 0.0
         self.draft_probs[slots, :draft_len, 0] = 1.0
 
+    def write_point_mass_draft_probs(self, slot: int,
+                                     tokens: List[int]) -> bool:
+        """Write the point mass at each of ``tokens`` into the proposal rows of
+        ``slot``; rejection sampling of fixed draft tokens against them is exact.
+
+        Returns False, and writes nothing, if the rows do not hold the tokens:
+        a drafter with a vocabulary of its own indexes them by draft ids.
+        """
+        probs = self.draft_probs
+        if (probs is None or self.draft_vocab_size not in (0, self.vocab_size)
+                or not 0 <= slot < self.dummy_slot_row
+                or not 0 < len(tokens) <= probs.shape[1]
+                or not 0 <= min(tokens) <= max(tokens) < probs.shape[2]):
+            return False
+        index = torch.tensor(tokens,
+                             dtype=torch.long,
+                             pin_memory=prefer_pinned()).to(probs.device,
+                                                            non_blocking=True)
+        # A forward allocated the buffer, so it is an inference tensor.
+        with torch.inference_mode():
+            rows = probs[slot, :len(tokens)]
+            rows.zero_()
+            rows.scatter_(1, index.view(-1, 1), 1.0)
+        return True
+
     def write_real_draft_rows(self, real_draft_rows: List[bool],
                               draft_prob_lens: List[int]) -> None:
         """Write which generation rows verify drafts the drafter made.

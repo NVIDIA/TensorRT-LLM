@@ -407,6 +407,12 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   the DFlash block-sampler fallback still sample independently on each rank.
 * On TP16, each rank samples its own draft block. The ranks do not exchange
   these samples.
+* On DP8 context workers, the drafter proposes the first block of each
+  context-only request after its last prompt chunk. It starts from the sampled
+  first token and picks each draft token greedily through the Markov head. The
+  block goes to the generation worker with the first token. The first
+  generation step verifies the block against point masses at its tokens, so
+  rejection sampling stays exact.
 * On mixed-KV TP8 and DP16 generation workers, set `advanced_sampling_mode: full`
   and `enable_penalty: true` under `speculative_config` for batched verification.
   The verifier can read proposal slots directly for up to 12 requests per

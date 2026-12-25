@@ -24,6 +24,8 @@ from tensorrt_llm._torch.speculative.dflash import (
     dflash_allocated_ctx_limit,
     dflash_rebased_ctx_view,
 )
+from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends import AttentionMetadata
@@ -197,3 +199,88 @@ def draft_first_block(
         return None
     # This worker serves one request at a time. Only sampled blocks need stored probabilities.
     return tokens.to(torch.int32)
+
+
+def draft_context_blocks(
+    worker: ErgoDSparkWorker,
+    draft_model: torch.nn.Module,
+    attn_metadata: AttentionMetadata,
+    spec_metadata: DFlashSpecMetadata,
+    accepted_tokens: torch.Tensor,
+) -> torch.Tensor | None:
+    """Return int32 [contexts, 8] first blocks of a context-only step, or None for placeholders.
+
+    A context-only request whose chunk ends its prompt gets the block a generation step would
+    draft next: the sampled token, then mask tokens, greedily through the Markov chain. Other
+    rows keep zero placeholders. The attention-DP drafter runs no collective.
+    """
+    handoff = spec_metadata.context_only_last_chunk_ids
+    ids = spec_metadata.request_ids
+    mask = worker._resolved_mask_token_id
+    if (
+        not handoff
+        or ids is None
+        or mask is None
+        or spec_metadata.runtime_draft_len != _BLOCK
+        or worker.guided_decoder is not None
+        or worker._vocab_parallel is not None
+        or worker._d2t is not None
+        or not worker._ctx_paged
+        or worker._ctx_block_tables is None
+        or worker._ctx_block_counts is None
+        or worker._batch_to_slot_buffer is None
+        or worker._compute_block_size != _BLOCK
+        or not worker._draft_slots_are_identity(draft_model, _BLOCK, _BLOCK)
+    ):
+        return None
+    contexts = attn_metadata.num_contexts
+    rows = [i for i in range(contexts) if ids[i] in handoff and _has_block_space(worker, ids[i])]
+    if not rows:
+        return None
+
+    device = accepted_tokens.device
+    index = torch.tensor(rows, dtype=torch.long, pin_memory=prefer_pinned()).to(
+        device, non_blocking=True
+    )
+    # The block table uses the batch row. The context length and base use the worker slot.
+    slots = worker._batch_to_slot_buffer.tensor[index].long()
+    length = worker._ctx_len[slots]
+    page = worker._ctx_page_size
+    limit = dflash_allocated_ctx_limit(worker._ctx_block_counts[index], page, _BLOCK)
+    worker._check_block_within_allocation(length, limit, _BLOCK)
+    table, read_length = dflash_rebased_ctx_view(
+        worker._ctx_block_tables[index], worker._ctx_base_pages[slots], length, page
+    )
+    worker._ctx_block_tables_read[index] = table
+    anchor = accepted_tokens[index, 0].long()
+    trained = worker._trained_mask_embedding(draft_model, mask)
+    noise = worker._draft_block_embedding(draft_model, anchor, mask, _BLOCK, trained)
+    hidden = worker._draft_block_forward(
+        draft_model,
+        attn_metadata,
+        noise_embedding=noise,
+        query_positions=length[:, None] + torch.arange(_BLOCK, device=device),
+        num_ctx_per_req=read_length,
+        ctx_k_cache=worker._ctx_k_buf,
+        ctx_v_cache=worker._ctx_v_buf,
+        ctx_cache_batch_idx=index,
+        ctx_kv_cache=worker._ctx_kv_buf,
+        ctx_page_table=worker._ctx_block_tables_read,
+        block_placement=None,
+    )
+    logits = draft_model.logits_processor(hidden, draft_model.draft_lm_head, attn_metadata, True)
+    logits = draft_model.apply_draft_logit_transform(logits)
+    # The Markov chain conditions each position on the argmax of the position before it.
+    logits = worker._refine_block_logits(
+        draft_model,
+        logits.reshape(len(rows), _BLOCK, -1),
+        {"first_prev_tokens": anchor},
+        spec_metadata,
+    )
+    blocks = torch.zeros((contexts, _BLOCK), dtype=torch.int32, device=device)
+    blocks.index_copy_(0, index, logits.argmax(dim=-1).to(torch.int32))
+    logger.info_once(
+        "Ergo context worker: drafting the first block of context-only requests",
+        key="ergo_context_blocks",
+    )
+    return blocks

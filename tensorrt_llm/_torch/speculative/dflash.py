@@ -727,6 +727,10 @@ class DFlashSpecMetadata(SpecMetadata):
     batch_indices_cuda: Optional[torch.Tensor] = None
     spec_resource_manager: Optional[BaseResourceManager] = None
     context_draft: ContextDraft | None = field(default=None, init=False, repr=False)
+    # Host: IDs of this step's context-only requests whose chunk ends their prompt.
+    context_only_last_chunk_ids: frozenset[int] = field(
+        default_factory=frozenset, init=False, repr=False
+    )
 
     # Hidden state capture fields
     layers_to_capture: Optional[List[int]] = None
@@ -3464,6 +3468,15 @@ class DFlashWorker(SpecWorkerBase):
         """
         return None
 
+    @staticmethod
+    def _trained_mask_embedding(draft_model, mask_token_id: int) -> Optional[torch.Tensor]:
+        """The drafter's own trained mask row, if it kept one for the mask id in use."""
+        return (
+            getattr(draft_model, "mask_token_embedding", None)
+            if mask_token_id == getattr(draft_model, "mask_token_id", None)
+            else None
+        )
+
     def _draft_block_embedding(
         self,
         draft_model,
@@ -3721,12 +3734,7 @@ class DFlashWorker(SpecWorkerBase):
             spec_metadata.hidden_size if spec_metadata.hidden_size > 0 else hidden_states.shape[-1]
         )
         lilicorr_anchor = None
-        # The drafter's own trained mask row, if it kept one for the mask id in use.
-        trained_mask_embedding = (
-            getattr(draft_model, "mask_token_embedding", None)
-            if mask_token_id == getattr(draft_model, "mask_token_id", None)
-            else None
-        )
+        trained_mask_embedding = self._trained_mask_embedding(draft_model, mask_token_id)
 
         if num_gens > 0 and self._fused_gen_prepare_applies(spec_metadata):
             return self._prepare_paged_latent_gen_inputs(
