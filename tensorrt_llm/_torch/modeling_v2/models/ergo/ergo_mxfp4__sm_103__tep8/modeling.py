@@ -74,6 +74,7 @@ class DecodeTarget(PagedTarget):
     _decode = True
     _use_row_join = True
     _fold_short_joins = True
+    _pdl_short_joins = True
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
     _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
     _balance_rows = BALANCED_ROWS

@@ -234,6 +234,7 @@ class ErgoCollectiveResidualKernel:
         ranks: int,
         enable_pdl: bool = False,
         whole_rows: bool = False,
+        short_pdl: bool = False,
     ) -> None:
         assert ranks in (CTAS, 2 * CTAS)
         assert not whole_rows or (ranks == 8 and enable_pdl and two_shot and not fold)
@@ -251,7 +252,7 @@ class ErgoCollectiveResidualKernel:
         self.scatter_bytes = scatter_bytes
         self.local_offset = local_offset
         self.local_experts = local_experts
-        self.use_pdl = enable_pdl and (whole_rows or (ranks == 16 and two_shot))
+        self.use_pdl = enable_pdl and (whole_rows or (ranks == 16 and two_shot) or short_pdl)
         self.sink_words = THREADS if self.use_pdl else 0
 
     def smem_bytes(self) -> int:
@@ -362,6 +363,17 @@ class ErgoCollectiveResidualKernel:
                 stream=stream,
                 use_pdl=self.use_pdl,
             )
+
+    @cute.jit
+    def _release_inputs(self, fl, tidx, msg, res) -> None:
+        """Consume each input before a dependent grid can reuse its storage."""
+        sink = [res[i] ^ res[i + 4] ^ msg[i] for i in range(4)]
+        if const_expr(self.kind == KIND_MOE):
+            sink = [sink[i] ^ msg[4 + i] for i in range(4)]
+        addr = _smem_addr(fl.iterator) + Int32(32) + Int32(4) * tidx
+        _m._sink4(addr, sink[0], sink[1], sink[2], sink[3])
+        cute.arch.sync_threads()
+        griddepcontrol_launch_dependents()
 
     @cute.jit
     def creduce(
@@ -755,6 +767,8 @@ class ErgoCollectiveResidualKernel:
                     words[4 * row + 2],
                     words[4 * row + 3],
                 )
+            if const_expr(self.use_pdl):
+                self._release_inputs(fl, tidx, msg, (r0, r1, r2, r3, r4, r5, r6, r7))
             if tidx == Int32(0):
                 _st_s32(ctl + Int64(bid) * Int64(STATE_STRIDE), (n + Int32(1)) % Int32(3))
             clr = Int64(pq) * Int64(REGION) + Int64(bid) * Int64(blk) + Int64(tidx) * Int64(16)
@@ -796,14 +810,7 @@ class ErgoCollectiveResidualKernel:
                     words[4 * row + 3],
                 )
             if const_expr(self.use_pdl):
-                # Consume each input before a dependent grid can reuse its storage.
-                sink = [r0 ^ r4 ^ msg[0], r1 ^ r5 ^ msg[1], r2 ^ r6 ^ msg[2], r3 ^ r7 ^ msg[3]]
-                if const_expr(self.kind == KIND_MOE):
-                    sink = [sink[i] ^ msg[4 + i] for i in range(4)]
-                addr = _smem_addr(fl.iterator) + Int32(32) + Int32(4) * tidx
-                _m._sink4(addr, sink[0], sink[1], sink[2], sink[3])
-                cute.arch.sync_threads()
-                griddepcontrol_launch_dependents()
+                self._release_inputs(fl, tidx, msg, (r0, r1, r2, r3, r4, r5, r6, r7))
             if tidx == Int32(0):
                 _st_s32(ctl + Int64(bid) * Int64(STATE_STRIDE), (n + Int32(1)) % Int32(3))
             bclr = (
