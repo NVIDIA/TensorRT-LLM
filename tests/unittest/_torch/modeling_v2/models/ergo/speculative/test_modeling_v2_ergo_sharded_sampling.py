@@ -234,13 +234,20 @@ def test_sharded_chain_matches_replicated(batch):
     )
     previous = torch.randint(0, VOCAB, (batch,), generator=gen, device=device)
     for step in range(3):
-        # Draft: the replicated sampler and every rank's shard.
+        # Draft: the replicated sampler and every rank's shard. Odd steps make the first position
+        # before the draft, as the worker's side stream does.
         draft = torch.randn((batch, 8, VOCAB), generator=gen, device=device) * 3
         expected = sampler.sample(draft.clone(), previous, w1, w2, reference, filters)
         drawn = _on_ranks(
             streams,
             lambda r: plans[r]
-            .draft(draft[..., r * SHARD : (r + 1) * SHARD].clone(), previous, metas[r], temps)
+            .draft(
+                draft[..., r * SHARD : (r + 1) * SHARD].clone(),
+                previous,
+                metas[r],
+                temps,
+                first=plans[r].first_position(previous) if step % 2 else None,
+            )
             .clone(),
         )
         for r in range(RANKS):

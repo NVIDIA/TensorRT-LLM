@@ -426,14 +426,27 @@ class ShardedSampling:
         _place[(batch,)](tokens, emitted, count, accepted, VOCAB, num_warps=1)
         return accepted, count.clone()
 
+    def first_position(self, previous: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The first draft position's anchors and Markov bias on this rank's columns, from the
+        previous tokens alone."""
+        rows = previous.shape[0]
+        if not 1 <= rows <= self.max_rows:
+            raise ValueError("Unexpected sharded draft layout")
+        anchor, bias = self.anchor[0, :rows], self.bias[0, :rows]
+        _gather_anchor[(rows,)](previous, self.w1, anchor, VOCAB, WIDTH, num_warps=1)
+        torch.mm(anchor, self.w2_shard.t(), out=bias)
+        return anchor, bias
+
     def draft(
         self,
         logits: torch.Tensor,
         previous: torch.Tensor,
         metadata: SpecMetadata,
         temperatures: torch.Tensor,
+        first: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Draw eight Markov positions from this rank's draft columns; int32 tokens [batch, 8]."""
+        """Draw eight Markov positions from this rank's draft columns; int32 tokens [batch, 8].
+        ``first`` is ``first_position(previous)`` when the caller made it already."""
         rows = logits.shape[0]
         if not 1 <= rows <= self.max_rows or logits.shape[1:] != (DEPTH, SHARD):
             raise ValueError("Unexpected sharded draft layout")
@@ -450,15 +463,17 @@ class ShardedSampling:
         offsets = draft_rng_offsets(
             metadata.request_offsets, 0, rows, DEPTH, metadata.rng_draft_slot(0), _RNG_SLOT_SPAN
         )
-        anchor = self.anchor[0, :rows]
-        _gather_anchor[(rows,)](previous, self.w1, anchor, VOCAB, WIDTH, num_warps=1)
+        if first is None or first[1].shape[0] != rows:
+            first = self.first_position(previous)
         i64, i32 = cutlass.Int64, cutlass.Int32
         stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
         capacity = metadata.dummy_slot_row if rows > 1 else out.size(0)
         for step in range(DEPTH):
-            anchor = self.anchor[step % 2, :rows]
-            bias = self.bias[step % 2, :rows]
-            torch.mm(anchor, self.w2_shard.t(), out=bias)
+            if step:
+                bias = self.bias[step % 2, :rows]
+                torch.mm(self.anchor[step % 2, :rows], self.w2_shard.t(), out=bias)
+            else:
+                bias = first[1]
             self._markov(
                 i64(logits.data_ptr()),
                 i64(bias.data_ptr()),

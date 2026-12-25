@@ -291,7 +291,7 @@ class ErgoDSparkWorker(DSparkWorker):
                 "The draft block table was decoded beside the sharded verification",
                 key="ergo_sharded_draft_table",
             )
-        return super().prepare_1st_drafter_inputs(
+        inputs = super().prepare_1st_drafter_inputs(
             input_ids,
             position_ids,
             hidden_states,
@@ -302,6 +302,22 @@ class ErgoDSparkWorker(DSparkWorker):
             draft_model,
             total_target_tokens,
         )
+        if self._overlap is not None and spec_metadata.sharded_target_logits:
+            self._fork_sharded_first(spec_metadata, inputs["first_prev_tokens"])
+        return inputs
+
+    def _fork_sharded_first(
+        self, spec_metadata: DFlashSpecMetadata, previous: torch.Tensor
+    ) -> None:
+        """Make the first draft position's anchors and Markov bias on this rank's columns on the
+        side stream, beside the drafter layers."""
+        overlap, sharded = self._overlap, self._sharded
+        assert overlap is not None and sharded is not None
+        with _side_fork(overlap.stream):
+            anchor, bias = sharded.first_position(previous)
+            done = torch.cuda.Event()
+            done.record(overlap.stream)
+        spec_metadata.markov_first_ahead = SideStreamResult(previous, (anchor, bias), done)
 
     def _draws_markov_block(
         self, draft_model: nn.Module, spec_metadata: SpecMetadata, batch_size: int, num_gens: int
@@ -349,10 +365,18 @@ class ErgoDSparkWorker(DSparkWorker):
         if ahead.source is not previous:
             return None
         assert anchor is not None and bias is not None
-        logger.info_once(
-            "The first Markov draft position was projected beside the draft logits exchange",
-            key="ergo_markov_first",
-        )
+        overlap = self._overlap
+        assert overlap is not None
+        if overlap.processor is None:
+            logger.info_once(
+                "The first Markov draft position was computed beside the drafter layers",
+                key="ergo_sharded_markov_first",
+            )
+        else:
+            logger.info_once(
+                "The first Markov draft position was projected beside the draft logits exchange",
+                key="ergo_markov_first",
+            )
         return anchor, bias
 
     def _draft_block_forward(
@@ -793,7 +817,7 @@ class ErgoDSparkWorker(DSparkWorker):
             assert sharded is not None
             temperatures = self._draft_sampling_params(spec_metadata, 0, batch_size)[0]
             proposals = sharded.draft(
-                gen_logits, inputs["first_prev_tokens"], spec_metadata, temperatures
+                gen_logits, inputs["first_prev_tokens"], spec_metadata, temperatures, first=first
             )
             spec_metadata.draft_probs_last_dim = sharded.vocab
             return proposals, sharded.vocab
