@@ -853,13 +853,15 @@ def _compiled(
         num_candidates, add_mode, cluster, hidden, mxfp8, snapshots_after_wait
     )
     addr = Int64(1 << 20)
+    # A placeholder stream: each call gives its own. The CuTe DSL puts the compile values in the
+    # function name, so the current stream would change the CuTe DSL file cache key between processes.
     return cute.compile(
         kernel,
         *([addr] * 11),
         Int32(1),
         Float32(1e-6),
         Float32(1e-6),
-        cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        cuda.CUstream(0),
     )
 
 

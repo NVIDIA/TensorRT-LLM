@@ -66,7 +66,12 @@ def _is_i32_view(t: torch.Tensor) -> bool:
 
 def _compile(name: str, args: tuple):
     """Compile kernel ``name`` for its scalar ``args`` with TVM-FFI; a call then takes ``args`` and the CUDA stream
-    handle to launch on."""
+    handle to launch on.
+
+    Every argument is a runtime value of the kernel, so zeros stand for ``args`` in the compile. The CuTe DSL puts
+    the compile values in the name of the compiled function: real addresses and sizes would give each process a
+    new name and a new key in the CuTe DSL file cache.
+    """
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             f"spec_step_copies: the {name} kernel must run once outside CUDA-graph capture first "
@@ -77,7 +82,10 @@ def _compile(name: str, args: tuple):
     from . import spec_step_copies_kernel as kernel
 
     return cute.compile(
-        getattr(kernel, name), *args, cute.runtime.make_fake_stream(), options="--enable-tvm-ffi"
+        getattr(kernel, name),
+        *(0 for _ in args),
+        cute.runtime.make_fake_stream(),
+        options="--enable-tvm-ffi",
     )
 
 

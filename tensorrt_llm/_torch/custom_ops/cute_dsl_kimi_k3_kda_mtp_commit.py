@@ -682,6 +682,9 @@ def kda_mtp_commit(
     )
     fn = _CACHE.get(key)
     if fn is None:
+        # A placeholder stream: each call gives its own. The CuTe DSL puts the compile values in
+        # the function name, so the current stream would change the CuTe DSL file cache key between
+        # processes.
         fn = cute.compile(
             _launch,
             *args,
@@ -698,7 +701,7 @@ def kda_mtp_commit(
             sdt,
             work_item_stride,
             _sm_count(candidate_x.device) * sdt_ctas(sdt),
-            stream,
+            _drv.CUstream(0),
         )
         _CACHE[key] = fn
 
