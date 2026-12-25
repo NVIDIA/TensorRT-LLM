@@ -135,6 +135,8 @@ class CompletionOutput:
                                              init=False,
                                              repr=False)
     _text_append_only: bool = field(default=True, init=False, repr=False)
+    # Streamed text held back because it may be the start of a stop string.
+    _held_text: str = field(default="", init=False, repr=False)
     # the result of result_handler passed to postprocess workers
     _postprocess_result: Any = None
     # this sequence's own spec-decode counters; see _handle_sequence
@@ -157,6 +159,7 @@ class CompletionOutput:
         }
         state["_incremental_states"] = None
         state.pop("_text_append_only", None)
+        state.pop("_held_text", None)
         if (self._wire_prompt_len, self._wire_prompt_text) == (0, None):
             state.pop("_wire_prompt_len", None)
             state.pop("_wire_prompt_text", None)
@@ -166,6 +169,7 @@ class CompletionOutput:
         state.setdefault("_wire_prompt_len", 0)
         state.setdefault("_wire_prompt_text", None)
         state.setdefault("_text_append_only", True)
+        state.setdefault("_held_text", "")
         for name, value in state.items():
             object.__setattr__(self, name, value)
 
@@ -1262,6 +1266,43 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
         # tokenizer by this result's creator; None when unconfigured.
         self._post_processor_hook = post_processor_hook
 
+    def _stop_holdback_strings(self) -> tuple[str, ...]:
+        """Stop strings whose start the stream holds back until the text rules them out."""
+        stops = self.__dict__.get('_stop_holdback')
+        if stops is None:
+            stops = ()
+            if (self._streaming and not self.sampling_params.use_beam_search
+                    and not self.sampling_params.include_stop_str_in_output):
+                stop_opt = self.sampling_params.stop
+                candidates = ([stop_opt] if isinstance(stop_opt, str) else
+                              (stop_opt or ()))
+                stops = tuple(s for s in candidates if isinstance(s, str))
+            self.__dict__['_stop_holdback'] = stops
+        return stops
+
+    def _hold_stop_prefix(self, output: CompletionOutput) -> None:
+        """Hold back the end of the streamed text that may start a stop string.
+
+        A delta cannot take text back, so text that a later response may cut
+        stays out of the deltas. The next response puts it back. Then the stop
+        check cuts it, this method holds it again, or that response's delta
+        sends it.
+        """
+        stops = self._stop_holdback_strings()
+        if not stops or self._done or output.finish_reason is not None:
+            return
+        text = output.text
+        new_len = len(text) - output._last_text_len
+        hold = 0
+        for stop in stops:
+            for size in range(min(len(stop) - 1, new_len), hold, -1):
+                if text.endswith(stop[:size]):
+                    hold = size
+                    break
+        if hold:
+            output._held_text = text[-hold:]
+            output.text = text[:-hold]
+
     def _abort_on_local_stop(self) -> None:
         executor_ref = getattr(self, '_executor', None)
         if hasattr(self, '_executor') and (executor_ref is None
@@ -1353,6 +1394,10 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                     beam_output.stop_reason = str_stopped[output_key]
                     continue
                 beam_output._last_text_len = len(beam_output.text)
+                if beam_output._held_text:
+                    # Part of this response's delta, unless a stop string cuts it.
+                    beam_output.text += beam_output._held_text
+                    beam_output._held_text = ""
                 if (updated_indices is not None
                         and seq_idx not in updated_indices):
                     if (self._done and can_decode_incrementally
@@ -1366,6 +1411,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                 stream_interval=self.sampling_params.
                                 _stream_interval,
                                 **incremental_kwargs))
+                    self._hold_stop_prefix(beam_output)
                     continue
                 # A stop word matched by token id is trimmed from token_ids in
                 # _handle_sequence. If some of its ids came in earlier streamed
@@ -1458,6 +1504,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                             else:
                                 str_stopped[output_key] = stop_reason
                             break
+                self._hold_stop_prefix(beam_output)
 
             if (not self.sampling_params.use_beam_search and str_stopped
                     and not self._done
