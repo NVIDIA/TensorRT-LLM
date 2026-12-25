@@ -2142,9 +2142,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         demoted_ids: set[int] = set()
         demotion = None
         if self._ctx_demote_uncached_tokens and not self._adp_prefill_hold:
-            pending_ctx, demoted_ids, demotion = self._defer_long_context(
-                pending_ctx, defer_remote_tail_context, exclusive_remote_mode
-            )
+            pending_ctx, demoted_ids, demotion = self._defer_long_context(pending_ctx)
             budget.demotion = demotion
 
         def preempt_for_pages(req: LlmRequest) -> bool:
@@ -2311,7 +2309,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         }
         eligible_left = (
             sum(
-                self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
+                phase_skips is not None
+                or self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
                 for reqs in (pending_ctx, starved_ctx)
                 for req in reqs
                 if req.py_request_id not in uncounted_ids
@@ -2326,7 +2325,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             if (
                 eligible_left is not None
                 and req.py_request_id not in uncounted_ids
-                and self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
+                and (
+                    phase_skips is not None
+                    or self._may_take_ctx_chunk(
+                        req, defer_remote_tail_context, exclusive_remote_mode
+                    )
+                )
             ):
                 uncounted_ids.add(req.py_request_id)
                 eligible_left -= 1
@@ -2819,7 +2823,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
 
     def _defer_long_context(
-        self, pending_ctx: RequestList, defer_remote_tail_context=False, exclusive_remote_mode=None
+        self, pending_ctx: RequestList
     ) -> tuple[RequestList, set[int], _ContextDemotionPass]:
         """Move long requests to the tail of this iteration's context order,
         and hold requests without an estimate behind started demoted prefills.
@@ -2844,11 +2848,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             started = req.state_value == self._context_init_state_value and self._started_context(
                 req
             )
-            if (
-                started
-                and self._ctx_demote_max_iters
-                and self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
-            ):
+            if started and self._ctx_demote_max_iters:
                 demotion.holders[rid] = req
             if self._ctx_demote_before_start_only and started:
                 protected.append(req)
@@ -3494,12 +3494,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                     fresh.append(((self._uncached_tokens(req), pos), req))
             aged.sort(key=lambda item: item[:2])
             fresh.sort(key=lambda item: item[0])
+            promoted = [req for _, _, req in aged[:slots]]
+            tail = [req for _, _, req in aged[slots:]]
             if demotion and demotion.holders and aged and self.kv_cache_manager.can_evict:
-                demotion.promoted = [req for _, _, req in aged[:slots]]
+                demotion.promoted = promoted
                 # When a continuation uses the promotion, an aged starter
                 # must not lose the released pages to a replacement partial.
                 occupied = {demotion.domain(r) for r in demotion.holders.values()}
-                for _, _, req in aged[slots:]:
+                for req in tail:
                     if not req.is_first_context_chunk:
                         continue
                     domain = demotion.domain(req)
@@ -3508,11 +3510,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         demotion.priority.add(req.py_request_id)
                     else:
                         demotion.alternates.setdefault(domain, req)
-            return (
-                [req for _, _, req in aged[:slots]]
-                + [req for _, req in fresh]
-                + [req for _, _, req in aged[slots:]]
-            )
+            return promoted + [req for _, req in fresh] + tail
         keyed = sorted(
             ((self._uncached_tokens(req), pos, req) for pos, req in enumerate(pending_ctx)),
             key=lambda item: item[:2],

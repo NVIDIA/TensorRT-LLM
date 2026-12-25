@@ -40,8 +40,6 @@ import cuda.bindings.driver as drv
 import pytest
 from parameterized import parameterized_class
 
-from tensorrt_llm.runtime.kv_cache_manager_v2 import ResourceBusyError
-
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ADDED_TEST_DIR = _TEST_DIR not in sys.path
 if _ADDED_TEST_DIR:
@@ -589,7 +587,7 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
                 self.assertEqual(self.manager.get_storage_statistics(hot)[0].total, hot_slots)
                 self._reuse_and_check(prompt, stream)
                 version = self.manager.get_reuse_state_version()
-                with self.assertRaises(ResourceBusyError):
+                with self.assertRaises(base.ResourceBusyError):
                     self.manager.release_gpu_memory(discard=False)
                 self.assertTrue(self.manager.is_memory_ready())
                 self.assertEqual(self.manager.get_reuse_state_version(), version)

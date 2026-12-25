@@ -629,6 +629,13 @@ def test_nonforced_resume_protects_only_live_parallel_drafts() -> None:
         PyExecutor._configure_decode_drafts(ex, v2)
         assert ex._retained_decode_ids(out, set()) == {1}
         assert not p.paused_ids
+        # A stale pause cannot stand in for the displaced resident.
+        stale = request(3)
+        p.observe([*reqs, stale], 100.03)
+        p._pause(stale)
+        assert 1 in ex._retained_decode_ids(out, set())
+        p.observe(reqs, 100.03)
+        assert not p.paused_ids
     ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.MTP)
     ex.disagg_gen_prefetch_requests = 1
     PyExecutor._configure_decode_drafts(ex, v2)

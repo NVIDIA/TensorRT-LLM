@@ -737,8 +737,11 @@ releases and prefetch on the executor's normal path.
 For repeated prefixes with a host or disk tier, `kv_cache_config.context_prefetch_blocks`
 bounds the number of unclaimed blocks the worker can restore ahead of time.
 It needs V2, block reuse, overlap and eager context forwards. A prefix whose
-whole charge exceeds the remaining budget is skipped. Check the number of
-restored and subsequently used blocks before increasing this budget.
+whole charge exceeds the remaining budget is skipped. Each waiting request
+gets at most one speculative lookup before admission. If the GPU tier is
+full and no pages move, the budget returns to other requests. The original
+request can still restore its prefix on demand. Check how many restored
+blocks are used before increasing the budget.
 
 For remote tiers that need host staging, background GPU prefetch reads only
 from a final tier with `keep_copy_after_restore` disabled. Intermediate pages

@@ -74,6 +74,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         RemoteMemError,  # noqa: F401 - for test_remote_level
         RemoteTransferConfig,  # noqa: F401 - for test_remote_level
         RemoteTransport,  # noqa: F401 - for test_remote_level
+        ResourceBusyError,  # noqa: F401 - for test_remote_level
         ReuseScope,
         SlidingWindowSize,
         SparseCacheConfig,
@@ -139,6 +140,7 @@ else:
         RemoteMemError,  # noqa: F401 - for test_remote_level
         RemoteTransferConfig,  # noqa: F401 - for test_remote_level
         RemoteTransport,  # noqa: F401 - for test_remote_level
+        ResourceBusyError,  # noqa: F401 - for test_remote_level
         ReuseScope,
         SlidingWindowSize,
         SparseCacheConfig,

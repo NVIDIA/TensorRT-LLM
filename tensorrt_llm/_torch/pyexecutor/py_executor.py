@@ -13559,8 +13559,17 @@ class PyExecutor:
         track_missed = self._retain_displaced_drafts or (
             policy is not None and capacity is not None
             and len(self.active_requests) > capacity)
-        if not (output.kv_blocked_ids or previous or forced or track_missed):
-            return paused
+        if not (output.kv_blocked_ids or previous or forced):
+            if not track_missed:
+                return paused
+            # A policy snapshot can outlive a cancelled request. Only pauses
+            # still resident can account for a missing generation this pass.
+            missing = len(self.active_requests) - len(
+                output.generation_requests)
+            if missing == len(paused) and (not paused or sum(
+                    r.py_request_id in paused
+                    for r in self.active_requests) == missing):
+                return paused
         scheduled = {req.py_request_id for req in output.generation_requests}
         released = {
             req.py_request_id

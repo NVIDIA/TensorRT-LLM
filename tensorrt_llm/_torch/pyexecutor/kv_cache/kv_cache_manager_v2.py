@@ -284,8 +284,6 @@ class _ContextPrefetch:
     num_blocks: int
     cancelled: bool = False
     failed: bool = False
-    # A capacity miss may retry once after a cache close and settlement of its charge.
-    retry_after_close: int | None = None
     # The helper item until it has run (it holds the token list).
     item: object = None
 
@@ -2980,7 +2978,6 @@ class KVCacheManagerV2(BaseResourceManager):
     # The helper reports unused reservations. Only the executor settles charges.
     _prefetch_refunds: deque[tuple[_ContextPrefetch, int]]
     _prefetch_blocks: int = 0
-    _prefetch_closes: int = 0
     # Local layer id -> storage of the draft-owned layers a subclass appends
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
@@ -10453,13 +10450,13 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             if (
                 dense
-                and not self.is_draft
+                and (not self.is_draft or not req.is_first_context_chunk)
                 and req.context_current_position >= self.tokens_per_block
             ):
                 cache = self.kv_cache_map.get(req.py_request_id)
                 if cache is not None and cache.is_active:
-                    # A prepared hit is already locked. Charge partial tails and
-                    # all speculative padding, including the candidate's.
+                    # Count only whole blocks already locked by this manager.
+                    # A target prefix hit does not prove a draft starter owns history.
                     resident = min(req.context_current_position, cache.capacity, req.prompt_len)
                     end -= resident // self.tokens_per_block * self.tokens_per_block
             history = max(0, req.prompt_len - lookahead) if lookahead is not None else 0
@@ -10467,16 +10464,27 @@ class KVCacheManagerV2(BaseResourceManager):
         required = _introspection.compute_slots_for_batch(
             self.impl, BatchDesc(kv_caches=descs), self.tokens_per_block
         )
-        # Native descriptors count one live state per beam, including empty
-        # caches. Only a locked holder already owns it. Keep the candidate's
-        # writable copy and reserve future snapshots in publishable pools only.
-        for group, pool, shared in self._context_state_groups:
-            if shared and self.enable_block_reuse and self._can_publish_block_reuse:
-                required[pool] += sum(not req.is_dummy_request for req in requests)
-            required[pool] -= sum(
-                self.get_request_state_slot(req.py_request_id, group) is not None
-                for req in requests[:-1]
+        # Native sizing charges a working slot even for a prepared candidate.
+        # Credit only active slots in this group. Future snapshots still need room.
+        if groups := self._context_state_groups:
+            active = [
+                cache
+                for req in requests
+                if (cache := self.kv_cache_map.get(req.py_request_id)) is not None
+                and cache.is_active
+            ]
+            slots = np.empty(len(active), dtype=np.int32)
+            snapshots = (
+                sum(not req.is_dummy_request for req in requests)
+                if self.enable_block_reuse and self._can_publish_block_reuse
+                else 0
             )
+            for group, pool, shared in groups:
+                if shared:
+                    required[pool] += snapshots
+                if active:
+                    self.impl.get_ssm_block_base_indices(active, group, slots)
+                    required[pool] -= int(np.count_nonzero(slots >= 0))
         stats = self._get_storage_statistics(GPU_LEVEL)
         resume_util = float(np.float32(self.kv_cache_manager_py_config.max_util_for_resume))
         return (
@@ -13539,8 +13547,6 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.num_locality_domains > 1:
             self._locality_domain_load[kv_cache.locality_domain_id] -= 1
         kv_cache.close()
-        if self._prefetches:
-            self._prefetch_closes += 1
         self.impl.clear_stats_excluded(request_id)
         if request_id in self._early_freed_index_requests:
             self._early_freed_index_requests.discard(request_id)
@@ -13725,8 +13731,6 @@ class KVCacheManagerV2(BaseResourceManager):
     def _close_deferred(self, kv_cache: _KVCache) -> None:
         try:
             kv_cache.close()
-            if self._prefetches:
-                self._prefetch_closes += 1
         except Exception:  # noqa: BLE001 - preserve the handle and propagate the original error
             self._failed_deferred_closes.append(kv_cache)
             raise
@@ -13907,12 +13911,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def has_context_prefetch(self, request_id: int) -> bool:
         """Whether this request should be skipped when choosing prefetch candidates."""
-        previous = self._prefetches.get(request_id)
-        return previous is not None and (
-            previous.num_blocks > 0
-            or previous.retry_after_close is None
-            or previous.retry_after_close == self._prefetch_closes
-        )
+        # Even a lookup that moved no pages can change eviction order. A
+        # refund frees budget for other requests without re-probing this one.
+        return request_id in self._prefetches
 
     def _context_prefetch_locality_domain(self, req: LlmRequest) -> tuple[bool, int | None]:
         """Return ``(eligible, locality_domain_id)`` for GPU-tier prefetch of ``req``."""
@@ -14015,7 +14016,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 scope,
                 owned_tokens,
                 locality_domain_id,
-                allow_retry=request_id not in self._prefetches,
             )
             self._prefetches[request_id] = prefetch
             self._prefetch_blocks += num_blocks
@@ -14049,21 +14049,14 @@ class KVCacheManagerV2(BaseResourceManager):
         scope: ReuseScope,
         tokens: Sequence[TokenIdExt],
         locality_domain_id: int | None,
-        *,
-        allow_retry: bool,
     ) -> None:
         """Run one lookup. The executor thread settles unused reservations."""
         moved = 0
         try:
             if not prefetch.cancelled:
-                closes = self._prefetch_closes
-                moved, insufficient_slots = self.impl._prefetch_reuse_to_gpu(
+                moved, _ = self.impl._prefetch_reuse_to_gpu(
                     scope, tokens, locality_domain_id, lambda: prefetch.cancelled
                 )
-                # A zero total proves that no pool migrated a page. Partial or uncertain
-                # transfers must never resubmit the prefix, even if another pool was full.
-                if allow_retry and moved == 0 and insufficient_slots:
-                    prefetch.retry_after_close = closes
         except RemoteMemError as error:
             # A failed remote tier retires. Demand lookup will re-match or recompute.
             logger.warning(f"context prefetch of request {prefetch.request_id} failed: {error}")

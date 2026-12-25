@@ -658,13 +658,13 @@ def test_creating_the_cache_cancels_a_queued_prefetch() -> None:
     manager.impl._prefetch_reuse_to_gpu.assert_not_called()
 
 
-@pytest.mark.parametrize("remote_failure", [False, True])
-def test_no_work_refunds_once_and_full_budget_does_not_build_keys(remote_failure) -> None:
+@pytest.mark.parametrize("reason", ["miss", "full", "retired"])
+def test_no_work_refunds_once_and_full_budget_does_not_build_keys(reason) -> None:
     manager, helper = _prefetch_manager(limit=4)
-    if remote_failure:
+    if reason == "retired":
         manager.impl._prefetch_reuse_to_gpu.side_effect = RemoteMemError("retired")
     else:
-        manager.impl._prefetch_reuse_to_gpu.return_value = (0, False)
+        manager.impl._prefetch_reuse_to_gpu.return_value = (0, reason == "full")
     manager._context_reuse_tokens = Mock(wraps=manager._context_reuse_tokens)
     first, second = _context_request(5, num_tokens=16), _context_request(6, num_tokens=16)
     oversized = _context_request(7, num_tokens=32)
@@ -678,38 +678,23 @@ def test_no_work_refunds_once_and_full_budget_does_not_build_keys(remote_failure
     manager.impl.probe_reuse.assert_not_called()
     assert manager._prefetches[5].item is None
 
-    # A close cannot make an unmatched prefix eligible for retry.
+    # Neither kind of close proves room for this request's locality domain.
+    assert manager.context_prefetch_block_room() == 4
+    manager.kv_cache_map[8] = Mock()
+    manager._remove_kv_cache(8)
+    assert manager.offer_context_prefetch([first]) == 0
     manager._close_deferred(Mock())
+    assert manager.has_context_prefetch(5)
+    assert manager.offer_context_prefetch([first]) == 0
+    manager.impl._prefetch_reuse_to_gpu.assert_called_once()
     # The second request takes the budget while the first one still waits.
     assert manager.offer_context_prefetch([first, second]) == 1
     assert manager._context_reuse_tokens.call_count == 2
     assert sorted(manager._prefetches) == [5, 6]
     assert manager._prefetch_blocks == 4
-    manager._end_prefetch(5)  # the failed one leaves: nothing more is given back
+    manager._end_prefetch(5)
+    assert not manager.has_context_prefetch(5)
     assert manager._prefetch_blocks == 4
-
-
-@pytest.mark.parametrize("deferred", [False, True])
-def test_capacity_miss_retries_only_once_after_a_close(deferred) -> None:
-    manager, helper = _prefetch_manager(limit=4)
-    manager.impl._prefetch_reuse_to_gpu.return_value = (0, True)
-    req = _context_request(5, num_tokens=16)
-    helper.begin_forward(may_capture=False)
-    for attempt in range(2):
-        assert manager.offer_context_prefetch([req]) == 1
-        assert helper.run_one()
-        helper.raise_pending_error()
-        assert manager.context_prefetch_block_room() == 4
-        assert manager.has_context_prefetch(5)
-        assert manager.offer_context_prefetch([req]) == 0
-        if deferred:
-            manager._close_deferred(Mock())
-        else:
-            manager.kv_cache_map[6] = Mock()
-            manager._remove_kv_cache(6)
-        assert manager.has_context_prefetch(5) == (attempt == 1)
-    assert manager.offer_context_prefetch([req]) == 0
-    assert manager.impl._prefetch_reuse_to_gpu.call_count == 2
 
 
 @pytest.mark.parametrize("raises", [False, True])

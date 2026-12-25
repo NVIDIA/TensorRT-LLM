@@ -8526,7 +8526,11 @@ class TestLongContextDemotionExact:
         mgr._context_window_lookahead = None
         mgr._context_state_groups = ((1, 1, True),)
         mgr._can_publish_block_reuse = True
-        mgr.get_request_state_slot.return_value = 0 if active else None
+
+        def fill_slots(caches, group, out):
+            out[:] = [0 if active and c is cache else -1 for c in caches]
+
+        mgr.impl.get_ssm_block_base_indices.side_effect = fill_slots
         for req in (holder, waiting):
             req.is_dummy_request = False
         cache = mgr.kv_cache_map[holder.py_request_id]
@@ -8561,7 +8565,14 @@ class TestLongContextDemotionExact:
         ]
         mgr._context_state_groups = ((1, 1, True), (2, 2, False))
         mgr._can_publish_block_reuse = True
-        mgr.get_request_state_slot.return_value = 0
+        state_slots = {1: [0, -1], 2: [2, 0]}
+
+        def fill_slots(caches, group, out):
+            assert out.dtype == "int32" and len(out) == len(caches)
+            out[:] = state_slots[group][: len(caches)]
+
+        mgr.impl.get_ssm_block_base_indices.side_effect = fill_slots
+        mgr.kv_cache_map[0].is_active = True
         mgr._has_windowed_layer_groups = False
         mgr._sparse_kv_offload = None
         mgr._context_only_completion_end.side_effect = lambda req, length: length
@@ -8591,7 +8602,20 @@ class TestLongContextDemotionExact:
             assert not fits()
             mgr.enable_block_reuse = False
             assert fits()
-            mgr.get_request_state_slot.return_value = None
+            state_slots[1] = [-1, -1]
+            assert not fits()
+            state_slots[1] = [-1, 0]
+            assert fits()
+            mgr._get_storage_statistics.return_value[2].available = 0
+            assert fits()
+            state_slots[2][1] = -1
+            assert not fits()
+            state_slots[2][1] = 0
+            mgr.is_draft = True
+            assert not fits()
+            candidate.is_first_context_chunk = False
+            assert fits()
+            cache.capacity -= 1
             assert not fits()
 
     def test_bounded_demotion_counts_same_pass_starter_and_checks_draft_once(self):
