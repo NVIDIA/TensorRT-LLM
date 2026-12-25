@@ -442,6 +442,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.
   On one NVLink fabric, the ranks exchange these rows and vocabulary shards
   through about 230 MB of peer memory per rank instead of NCCL.
+  While the target logits move between ranks, a side stream projects the
+  captured target rows and their context K/V for the drafter.
   Leave `TRTLLM_FORCE_COMM_METHOD` unset to allow these MPI paths.
 * Set `max_draft_len` to 8, the drafter's block size. The worker refuses any other value at
   its first step.

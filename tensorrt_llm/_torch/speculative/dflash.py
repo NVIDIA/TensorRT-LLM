@@ -716,6 +716,31 @@ class ContextDraft:
 
 
 @dataclass
+class SideStreamResult:
+    """Tensors a worker made from ``source`` on a side stream during a decode step.
+
+    ``join`` makes the current stream wait for them before it reads them.
+    """
+
+    source: torch.Tensor
+    tensors: tuple[torch.Tensor | None, ...]
+    done: torch.cuda.Event | None
+
+    def join(self) -> tuple[torch.Tensor | None, ...]:
+        """Wait once on the current stream and return the tensors."""
+        if self.done is not None:
+            stream = torch.cuda.current_stream()
+            stream.wait_event(self.done)
+            if not torch.cuda.is_current_stream_capturing():
+                # Made on the side stream and read on this one.
+                for tensor in self.tensors:
+                    if tensor is not None:
+                        tensor.record_stream(stream)
+            self.done = None
+        return self.tensors
+
+
+@dataclass
 class DFlashSpecMetadata(SpecMetadata):
     """Metadata for DFlash speculative decoding.
 
@@ -727,6 +752,10 @@ class DFlashSpecMetadata(SpecMetadata):
     batch_indices_cuda: Optional[torch.Tensor] = None
     spec_resource_manager: Optional[BaseResourceManager] = None
     context_draft: ContextDraft | None = field(default=None, init=False, repr=False)
+    # This decode step's generation target rows (source) with their drafter projection and context
+    # K/V, which a worker made on a side stream before the verification; None when it made none.
+    # Its projection of enable_target_rows_projection takes them.
+    target_rows_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
     # Host: IDs of this step's context-only requests whose chunk ends their prompt.
     context_only_last_chunk_ids: frozenset[int] = field(
         default_factory=frozenset, init=False, repr=False
@@ -1019,6 +1048,13 @@ class DFlashSpecMetadata(SpecMetadata):
 # ``(draft_model, local_block, inputs) -> [num_gens, K]`` int32.
 VocabParallelDraftTokens = Callable[[nn.Module, torch.Tensor, dict], torch.Tensor]
 
+# A target's projection of a generation step's captured rows (enable_target_rows_projection):
+# ``(draft_model, rows, spec_metadata) -> (projected, context K/V or None)``, or None.
+TargetRowsProjection = Callable[
+    [nn.Module, torch.Tensor, DFlashSpecMetadata],
+    Optional[tuple[torch.Tensor, Optional[tuple[torch.Tensor, torch.Tensor]]]],
+]
+
 
 @dataclass
 class VocabParallelSelection:
@@ -1107,6 +1143,7 @@ class DFlashWorker(SpecWorkerBase):
     # replacements of stock steps (None keeps the stock lines). Class-level so
     # workers built without __init__ take the stock lines.
     _lean_glue = False
+    _target_rows_projection = None
     _fused_ctx_store = None
     _fused_prefill_store = None
     _fused_block_refresh = None
@@ -2405,6 +2442,16 @@ class DFlashWorker(SpecWorkerBase):
         if hasattr(draft_model, "_dflash_lean_glue"):
             draft_model._dflash_lean_glue = bool(enabled)
 
+    def enable_target_rows_projection(self, projection: TargetRowsProjection | None) -> bool:
+        """Install a target's projection of the generation rows on the stock drafter-input path (None keeps it).
+
+        ``projection(draft_model, rows, spec_metadata)`` returns ``draft_model.project_target_hidden(rows)``,
+        which it may have made before the verification, with its ``precompute_context_kv`` K/V at the rows'
+        context positions or None; or None for rows it did not project. The fused context store then also
+        gets that K/V as ``context_kv``."""
+        self._target_rows_projection = projection
+        return projection is not None
+
     def enable_fused_ctx_store(self, store) -> bool:
         """Install a target's one-launch context K / V store (None, the default, keeps the stock path).
 
@@ -2412,7 +2459,8 @@ class DFlashWorker(SpecWorkerBase):
         tokens_per_request)`` must write exactly what precompute_context_kv + the accept mask + _store_context_kv_paged
         write, and return False (writing nothing) for a drafter or cache it does not reproduce. It is first called with
         ``cols`` None and the keywords ``capacity_counts`` (bound pool: pages per block-table row) / ``max_col`` (the
-        private arena's last column), to derive each row's column from its position as the stock clamp does."""
+        private arena's last column), to derive each row's column from its position as the stock clamp does. That
+        call also gets ``context_kv`` when a target-rows projection (enable_target_rows_projection) made the K/V."""
         self._fused_ctx_store = store
         return store is not None
 
@@ -3821,7 +3869,16 @@ class DFlashWorker(SpecWorkerBase):
                 # The K+1 target rows per gen req are the full set we need to project.
                 gen_hs = self._gen_target_rows(captured_hs, spec_metadata, gen_start, num_gens)
                 gen_hs_to_project = gen_hs.reshape(-1, gen_hs.shape[-1])
-                projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
+                ahead = None
+                if self._target_rows_projection is not None:
+                    ahead = self._target_rows_projection(
+                        draft_model, gen_hs_to_project, spec_metadata
+                    )
+                if ahead is None:
+                    projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
+                    context_kv = None
+                else:
+                    projected_to_store, context_kv = ahead
                 if getattr(draft_model, "lilicorr", None) is not None:
                     # The last accepted output is predicted by the corresponding input
                     # row; the newly committed token itself has no target row yet.
@@ -3838,6 +3895,8 @@ class DFlashWorker(SpecWorkerBase):
                 fused_stored = False
                 if self._fused_ctx_store is not None and self._ctx_paged:
                     bound = self._ctx_block_tables is not None
+                    # The K/V made with the projection go to the store with it.
+                    made_kv = {} if context_kv is None else {"context_kv": context_kv}
                     fused_stored = self._fused_ctx_store(
                         draft_model,
                         projected_to_store.to(self._ctx_kv_buf[0].dtype),
@@ -3850,6 +3909,7 @@ class DFlashWorker(SpecWorkerBase):
                         K + 1,
                         capacity_counts=self._ctx_block_counts if bound else None,
                         max_col=None if bound else self._max_ctx - 1,
+                        **made_kv,
                     )
                 if not fused_stored:
                     if gen_num_accepted_long is None:

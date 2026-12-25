@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Callable, cast
 from weakref import proxy
@@ -27,7 +28,7 @@ from torch import nn
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
+from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, SideStreamResult
 from tensorrt_llm._torch.speculative.dspark import DSparkWorker
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._utils import prefer_pinned
@@ -44,7 +45,27 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
 
     from .filtered_markov import FilteredMarkovSampler
+    from .ll_logits_ag import AttentionDPLogitsProcessor
     from .sharded_chain import ShardedSampling
+
+
+def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return (
+        a.data_ptr() == b.data_ptr()
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.dtype == b.dtype
+    )
+
+
+@dataclass(frozen=True)
+class _ExchangeOverlap:
+    """The DEP16 logits processor that issues the drafter's work beside its exchange, the side
+    stream of that work, and the offsets of a request's nine context rows."""
+
+    processor: AttentionDPLogitsProcessor
+    stream: torch.cuda.ExternalStream
+    offsets: torch.Tensor
 
 
 def _tp_leader_rows(values: torch.Tensor, mapping: Mapping) -> torch.Tensor:
@@ -79,6 +100,88 @@ class ErgoDSparkWorker(DSparkWorker):
     _sharded: "ShardedSampling | None" = None
     # A context worker drafts the first block of each context-only request (enable_context_blocks).
     _context_blocks: bool = False
+    # DEP16 (enable_early_context). Not the processor itself: this nn.Module would register it as
+    # a submodule, and reads would keep returning the class default.
+    _overlap: _ExchangeOverlap | None = None
+
+    def enable_early_context(self, processor: AttentionDPLogitsProcessor) -> None:
+        """Project a decode step's captured rows and their context K/V while ``processor`` moves the
+        target logits between ranks (load time).
+
+        Neither reads the acceptance: the store masks the rejected rows afterwards.
+        """
+        from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        self._overlap = _ExchangeOverlap(
+            processor,
+            private_stream(device.index, "ergo_early_context"),
+            # Made at load: a tensor first made inside a graph capture is filled only by that graph.
+            torch.arange(9, dtype=torch.long, device=device),
+        )
+        self.enable_target_rows_projection(self._take_target_rows)
+
+    def _fork_target_rows(
+        self,
+        attn_metadata: AttentionMetadata,
+        spec_metadata: DFlashSpecMetadata,
+        draft_model: nn.Module,
+    ) -> None:
+        """Project the captured rows of a generation step and their context K/V on the side stream."""
+        batch = attn_metadata.num_seqs
+        rows = batch * 9
+        if (
+            attn_metadata.num_contexts
+            or not self._ctx_buf_inited
+            or not self._ctx_paged
+            or self._ctx_len is None
+            or self._ctx_kv_buf is None
+            or self._batch_to_slot_buffer is None
+            or self._fused_drafter_inputs is not None
+            or spec_metadata.runtime_draft_len != 8
+            or spec_metadata.is_ragged_verify
+            or self._fused_gen_prepare_applies(spec_metadata)
+        ):
+            return
+        captured = spec_metadata.get_hidden_states(rows)
+        if captured is None or captured.shape[0] != rows:
+            return
+        overlap = self._overlap
+        assert overlap is not None
+        side = overlap.stream
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            # The positions that the store derives from the same context lengths after verification.
+            slots = self._batch_to_slot_buffer.tensor[:batch]
+            positions = (self._ctx_len[slots].unsqueeze(1) + overlap.offsets).reshape(-1)
+            projected = draft_model.project_target_hidden(captured)
+            keys = values = None
+            if projected.dtype == self._ctx_kv_buf[0].dtype:
+                keys, values = draft_model.precompute_context_kv(projected, positions)
+            done = torch.cuda.Event()
+            done.record(side)
+        spec_metadata.target_rows_ahead = SideStreamResult(
+            captured, (projected, keys, values), done
+        )
+
+    def _take_target_rows(
+        self, draft_model: nn.Module, rows: torch.Tensor, spec_metadata: DFlashSpecMetadata
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None] | None:
+        """The projection of ``rows`` and its context K/V made on the side stream, once the current
+        stream waits for them; None for other rows."""
+        ahead = spec_metadata.target_rows_ahead
+        if ahead is None or not _same_view(rows, ahead.source):
+            return None
+        spec_metadata.target_rows_ahead = None
+        projected, keys, values = ahead.join()
+        assert projected is not None
+        if keys is None or values is None:
+            return projected, None
+        logger.info_once(
+            "Draft context rows were projected beside the target logits exchange",
+            key="ergo_early_context",
+        )
+        return projected, (keys, values)
 
     def _draft_block_forward(
         self, draft_model: nn.Module, attn_metadata: TrtllmAttentionMetadata, **block_inputs
@@ -180,12 +283,27 @@ class ErgoDSparkWorker(DSparkWorker):
     def target_logits(
         self, hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
     ) -> torch.Tensor:
+        overlap = self._overlap
+        if overlap is not None:
+            # Set on every step: a projection that a failed step left is never taken or waited for.
+            spec_metadata.target_rows_ahead = None
         # Set on every step: a step whose target logits are this rank's columns also drafts on them.
         spec_metadata.sharded_target_logits = self._verifies_on_shards(attn_metadata, spec_metadata)
         if spec_metadata.sharded_target_logits:
             return lm_head.local_logits(hidden_states).float()
-        return super().target_logits(
-            hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
+        if overlap is None or logits_processor is not overlap.processor:
+            return super().target_logits(
+                hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
+            )
+        # The base call for this worker's unsharded head, with the drafter context beside the exchange.
+        return overlap.processor.forward(
+            hidden_states,
+            lm_head,
+            attn_metadata,
+            True,
+            beside_exchange=partial(
+                self._fork_target_rows, attn_metadata, spec_metadata, draft_model
+            ),
         )
 
     def sample_and_accept_draft_tokens(self, logits, attn_metadata, spec_metadata):
@@ -222,6 +340,35 @@ class ErgoDSparkWorker(DSparkWorker):
         local = draft_model.draft_lm_head.local_logits(hidden).float()
         local = draft_model.apply_draft_logit_transform(local)
         return local.reshape(num_gens, k, local.shape[-1])
+
+    def _forward_impl(
+        self,
+        input_ids,
+        position_ids,
+        hidden_states,
+        logits,
+        attn_metadata,
+        spec_metadata,
+        draft_model,
+        resource_manager=None,
+    ):
+        try:
+            return super()._forward_impl(
+                input_ids,
+                position_ids,
+                hidden_states,
+                logits,
+                attn_metadata,
+                spec_metadata,
+                draft_model,
+                resource_manager,
+            )
+        finally:
+            ahead = spec_metadata.target_rows_ahead if self._overlap is not None else None
+            if ahead is not None:
+                # No graph may end with side-stream work.
+                spec_metadata.target_rows_ahead = None
+                ahead.join()
 
     def enable_tp_sample_sync(self) -> None:
         """Share sampled blocks across ranks serving the same requests.

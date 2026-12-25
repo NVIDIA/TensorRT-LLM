@@ -125,8 +125,12 @@ def store(
     *,
     capacity_counts: torch.Tensor | None = None,
     max_col: int | None = None,
+    context_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> bool:
-    """Mask each request's nine context rows and store all five layers in the HND pools."""
+    """Mask each request's nine context rows and store all five layers in the HND pools.
+
+    ``context_kv`` is ``draft_model.precompute_context_kv(projected, positions)`` made earlier.
+    """
     dev = projected.device
     if not isinstance(pools, (tuple, list)) or len(pools) != 5 or pools[0].ndim != 5:
         return False
@@ -159,7 +163,9 @@ def store(
         or any(t.device != dev for t in (rows, positions, table, capacity_counts, accepted))
     ):
         return False
-    keys, values = draft_model.precompute_context_kv(projected, positions)
+    if context_kv is None:
+        context_kv = draft_model.precompute_context_kv(projected, positions)
+    keys, values = context_kv
     if values is None or any(
         t.shape != (batch * 9, 5, heads, 128)
         or t.stride(-1) != 1

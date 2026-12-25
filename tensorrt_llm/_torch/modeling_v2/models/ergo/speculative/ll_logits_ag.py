@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import weakref
+from collections.abc import Callable
 from math import prod
 from typing import TYPE_CHECKING
 
@@ -181,7 +182,7 @@ def bind_tp16_logits_gather(model: SpecDecOneEngineForCausalLM) -> bool:
     return True
 
 
-class _AttentionDPLogitsProcessor(LogitsProcessor):
+class AttentionDPLogitsProcessor(LogitsProcessor):
     """Project uniform DEP16 decode rows on vocabulary shards. Return every rank its full FP32 rows."""
 
     def __init__(
@@ -202,7 +203,12 @@ class _AttentionDPLogitsProcessor(LogitsProcessor):
         self._exchange = exchange
 
     def _project_shards(
-        self, hidden_states: torch.Tensor, head: LMHead, group: list[int], width: int
+        self,
+        hidden_states: torch.Tensor,
+        head: LMHead,
+        group: list[int],
+        width: int,
+        beside_exchange: Callable[[], None] | None,
     ) -> torch.Tensor:
         """Return this rank's FP32 rows over the whole vocabulary."""
         degree = len(group)
@@ -215,11 +221,15 @@ class _AttentionDPLogitsProcessor(LogitsProcessor):
                 exchange, f"head{width}_rows", hidden_states, group[0], degree
             )
             local = _matmul_with_output_dtype(gathered, weight, torch.float32)
+            if beside_exchange is not None:
+                beside_exchange()
             return ergo_shard_exchange(exchange, f"head{width}_cols", local, group[0], degree)
         rows = hidden_states.shape[0]
         local = _matmul_with_output_dtype(
             allgather(hidden_states.contiguous(), None, group), weight, torch.float32
         )
+        if beside_exchange is not None:
+            beside_exchange()
         # The projection temporaries need not survive the final transpose.
         shards = torch.ops.trtllm.alltoallv_tokens(local, [rows] * degree, group, part)
         return shards.transpose(0, 1).reshape(rows, head.out_features)
@@ -232,7 +242,10 @@ class _AttentionDPLogitsProcessor(LogitsProcessor):
         return_context_logits: bool = False,
         *,
         keep_lm_head_dtype: bool = False,
+        beside_exchange: Callable[[], None] | None = None,
     ) -> torch.Tensor:
+        """``beside_exchange`` is issued between a sharded projection and its exchange, and not
+        at all when the call does not shard."""
         head = self._head()
         n = hidden_states.shape[0]
         # The graph runner agrees on the padded batch and the draft length across all ranks.
@@ -256,7 +269,9 @@ class _AttentionDPLogitsProcessor(LogitsProcessor):
         ):
             # Larger batches send more FP32 logits. Keep those transfers on one tray.
             group = self._world if attn_metadata.num_seqs <= WORLD_REQUESTS else self._tray
-            return self._project_shards(hidden_states, head, group, n // attn_metadata.num_seqs)
+            return self._project_shards(
+                hidden_states, head, group, n // attn_metadata.num_seqs, beside_exchange
+            )
         return super().forward(
             hidden_states,
             lm_head,
@@ -266,9 +281,9 @@ class _AttentionDPLogitsProcessor(LogitsProcessor):
         )
 
 
-def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> None:
-    """Use the same processor for both DSpark projections on every rank. Their rows and shards
-    move through peer memory where every rank can set it up, else through NCCL."""
+def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> AttentionDPLogitsProcessor | None:
+    """Use the same processor for both DSpark projections on every rank and return it. Their rows
+    and shards move through peer memory where every rank can set it up, else through NCCL."""
     mapping = model.model_config.mapping
     head, draft, spec = model.lm_head, model.draft_model, model.spec_config
     processor = model.logits_processor
@@ -302,16 +317,18 @@ def bind_dep16_logits(model: SpecDecOneEngineForCausalLM) -> None:
         and head.output_dtype == torch.float32
     )
     if not all(MnnvlMemory.get_comm(mapping).allgather(enabled)):
-        return
+        return None
     assert draft is not None
     exchange = create_exchange(mapping, HEAD_CHANNELS)
     logger.info(
         "DEP16 logits shards move through "
         + ("peer memory" if exchange is not None else "NCCL all-to-all")
     )
-    model.logits_processor = draft.logits_processor = _AttentionDPLogitsProcessor(
+    bound = AttentionDPLogitsProcessor(
         head,
         mapping.rank,
         allow_context_logits_plan=processor.allow_context_logits_plan,
         exchange=exchange,
     )
+    model.logits_processor = draft.logits_processor = bound
+    return bound

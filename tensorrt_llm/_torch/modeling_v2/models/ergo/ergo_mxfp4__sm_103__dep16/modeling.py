@@ -625,7 +625,9 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
 
             self.draft_model._dflash_decode_table = decode_table
             self.spec_worker.block_mlp = prepare_draft_mlp(self.draft_model, mapping)
-            bind_dep16_logits(self)
+            processor = bind_dep16_logits(self)
+            if processor is not None:
+                self.spec_worker.enable_early_context(processor)
         if all(eligible for _, eligible in votes):
             self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
 
