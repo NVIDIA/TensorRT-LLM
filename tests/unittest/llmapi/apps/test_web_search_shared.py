@@ -368,6 +368,34 @@ def test_a_served_web_search_is_not_offered_to_the_model(monkeypatch):
     assert offered == ["exec_command"]
 
 
+@pytest.mark.parametrize(
+    "include",
+    [
+        ["web_search_call.action.sources"],
+        ["web_search_call.results"],
+        ["web_search_call.action.sources", "reasoning.encrypted_content"],
+    ],
+)
+def test_a_served_web_search_accepts_the_include_values_of_the_tool(monkeypatch, include):
+    """A client that sends the tool may also ask for its sources or results.
+
+    Both values are in OpenAI's ``ResponseIncludable``. The Vercel AI SDK adds
+    ``web_search_call.action.sources`` whenever an OpenAI web search tool is
+    present, so refusing the value would answer such a request with a 400
+    before the server could serve it.
+    """
+    monkeypatch.delenv("TRTLLM_WEB_SEARCH_UNAVAILABLE", raising=False)
+    from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+    from tensorrt_llm.serve.responses_web_search import web_search_rejection_reason
+
+    request = ResponsesRequest(
+        model="m", input="hi", tools=[{"type": "web_search"}], include=include
+    )
+
+    assert request.include == include
+    assert web_search_rejection_reason(request.tools) is None
+
+
 @pytest.mark.parametrize("value", ["reject", " REJECT ", "drop"])
 def test_reject_and_unknown_policies_reject(monkeypatch, value):
     """An explicit "reject" rejects, and so does an unknown value."""
