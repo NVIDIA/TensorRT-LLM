@@ -22,6 +22,7 @@ import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,6 +111,8 @@ elif command == "sbatch":
         }
     )
     save()
+    if plan.get("lose_reply"):
+        sys.exit("sbatch: lost reply after submission")
     print(plan["id"])
 elif command == "sacct":
     job_id = options({"-j"})["-j"]
@@ -414,11 +417,22 @@ def test_no_builder_is_submitted_without_its_netrc(tmp_path: Path, submit_only: 
         assert "=== [Prepare Container] STAGE END (no builder netrc)" in run.stdout
 
 
+@pytest.mark.parametrize("lose_reply", [False, True], ids=["acknowledged", "lost_reply"])
 def test_prepare_container_waits_for_the_builder_that_the_early_submit_started(
-    tmp_path: Path,
+    tmp_path: Path, lose_reply: bool
 ) -> None:
     stage = _Stage(tmp_path, sacct={"555": ["PENDING", "RUNNING", "COMPLETED"]}, publish=True)
-    _assert_submit_only(stage.run(submit_only=True), "submitted", "555")
+    if lose_reply:
+        data = json.loads(stage.state.read_text())
+        data["sbatch"]["lose_reply"] = True
+        stage.state.write_text(json.dumps(data))
+
+    early = stage.run(submit_only=True)
+    _assert_submit_only(
+        early, "failed" if lose_reply else "submitted", "none" if lose_reply else "555"
+    )
+    assert len(early.called("sbatch")) == 1
+    assert stage.netrc.exists()
 
     run = stage.run(submit_only=False)
 
@@ -527,6 +541,20 @@ def test_failed_lookup_after_early_submission_keeps_the_netrc(tmp_path: Path) ->
     assert stage.netrc.exists()
 
 
+@contextmanager
+def _hold_submission(owner: _Stage, *, submit_only: bool):
+    """Pause the owner's sbatch until the peer signals readiness on stdin."""
+    submit = (owner.bin_dir / "sbatch").read_text()
+    owner._executable("sbatch", "printf S >&0\nread -rt 30 ready || exit 1\n" + submit)
+    left, right = socket.socketpair()
+    # Close the peer socket before joining the worker, including on assertion failure.
+    with left, ThreadPoolExecutor(max_workers=1) as pool, right:
+        right.settimeout(30)
+        pending = pool.submit(owner.run, submit_only=submit_only, gate=left)
+        assert right.recv(1) == b"S"
+        yield right, pending
+
+
 @pytest.mark.parametrize(
     "first,second", [("agent", "agent"), ("sbatch", "sbatch"), ("sbatch", "agent")]
 )
@@ -541,10 +569,7 @@ def test_concurrent_stages_share_one_builder(tmp_path: Path, first: str, second:
     for stage in (owner, peer):
         stage._executable("sacct", "echo COMPLETED\n")
 
-    # The two stubs use a socket on stdin. Hold sbatch until the peer reaches
-    # the same lock. A lookup before that lock would already be in the peer log.
-    submit = (owner.bin_dir / "sbatch").read_text()
-    owner._executable("sbatch", "printf S >&0\nread -rt 30 ready || exit 1\n" + submit)
+    # The peer must reach the same held lock before its first queue lookup.
     peer._executable(
         "flock",
         r"""
@@ -556,18 +581,9 @@ def test_concurrent_stages_share_one_builder(tmp_path: Path, first: str, second:
         exec flock "$@"
     """,
     )
-    left, right = socket.socketpair()
-    with left, right, ThreadPoolExecutor(max_workers=1) as pool:
-        right.settimeout(30)
-        pending = pool.submit(owner.run, submit_only=first == "sbatch", gate=left)
-        try:
-            assert right.recv(1) == b"S"
-            peer_run = peer.run(
-                submit_only=second == "sbatch", fat_sqsh_path=owner.fat_sqsh, gate=right
-            )
-        finally:
-            right.close()
-        owner_run = pending.result()
+    with _hold_submission(owner, submit_only=first == "sbatch") as (gate, pending):
+        peer_run = peer.run(submit_only=second == "sbatch", fat_sqsh_path=owner.fat_sqsh, gate=gate)
+    owner_run = pending.result()
 
     assert len(owner_run.called("sbatch")) == 1 and not peer_run.called("sbatch")
     assert owner.netrc.exists() and not peer.netrc.exists()
@@ -577,6 +593,21 @@ def test_concurrent_stages_share_one_builder(tmp_path: Path, first: str, second:
             _assert_submit_only(run, result, "555")
         else:
             assert "Waiting for fat sqsh builder job 555" in run.stdout
+
+
+def test_different_images_can_submit_in_the_same_cache(tmp_path: Path) -> None:
+    owner = _Stage(tmp_path / "owner")
+    peer = _Stage(tmp_path / "peer")
+    other = owner.fat_sqsh.with_name("fat-other.sqsh")
+    # Fail immediately if both image paths use one directory-wide lock.
+    peer._executable("flock", 'PATH="${PATH#*:}" exec flock -w 0 9\n')
+    with _hold_submission(owner, submit_only=True) as (gate, pending):
+        run = peer.run(submit_only=True, fat_sqsh_path=other)
+        _assert_submit_only(run, "submitted", "555")
+        assert f"--job-name=fat_build_{other.stem}" in run.called("sbatch")[0]
+        assert not pending.done()
+        gate.sendall(b"ready\n")
+    _assert_submit_only(pending.result(), "submitted", "555")
 
 
 def test_builder_lock_released_before_polling(tmp_path: Path) -> None:
