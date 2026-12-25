@@ -103,6 +103,11 @@ def _num_input_tokens(request) -> int:
     return len(getattr(request, "input_token_ids", [])) + trimmed
 
 
+def _prompt_array(request) -> np.ndarray:
+    """The prompt as an int32 array: one memcpy, not the per-token list of ``input_token_ids``."""
+    return request.get_input_token_ids_array()
+
+
 def _item_num_input_tokens(req_item: RequestQueueItem) -> int:
     """Prompt length of a queued request, also when it travels without its prompt."""
     if req_item.num_input_tokens is not None:
@@ -1427,9 +1432,9 @@ class KVCacheAwareADPRouter(ADPRouter):
         conversation / prefix group and benefit from being routed to the
         same rank.
         """
-        if not token_ids:
+        if len(token_ids) == 0:
             return ()
-        return tuple(token_ids[:num_tokens])
+        return tuple(int(t) for t in token_ids[:num_tokens])
 
     def _match_len(self, rank: int, req_id: int) -> int:
         matches = self._all_ranks_prefix_matches
@@ -1523,7 +1528,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         # conversation see each other's load-tracker updates; longer ISL
         # first within a group.
         def _sort_key(req_item):
-            tokens = getattr(req_item.request, "input_token_ids", []) if req_item.request else []
+            tokens = _prompt_array(req_item.request) if req_item.request else ()
             return (self._prefix_fingerprint(tokens), -len(tokens))
 
         remaining_unscheduled = sorted(remaining_unscheduled, key=_sort_key)

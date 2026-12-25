@@ -30,6 +30,7 @@ import datetime
 import threading
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.benchmark_request_stages import (
@@ -1189,6 +1190,7 @@ def _make_unscheduled_request_item(req_id=None):
     # No conversation: WorkAwareADPRouter charges the whole prompt.
     req_item.request.py_conversation_params = None
     req_item.request.input_token_ids = [1, 2, 3]
+    req_item.request.get_input_token_ids_array.return_value = np.array([1, 2, 3], dtype=np.int32)
     req_item.id = req_id if req_id is not None else id(req_item)
     # RequestQueueItem.child_req_ids is Optional[list]; a bare Mock attribute
     # is truthy and not iterable.
