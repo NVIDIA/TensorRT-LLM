@@ -123,6 +123,11 @@ class Drafter(ABC):
             The draft length to use for this batch size
         """
 
+        if batch_size < 1:
+            # A step with no active requests drafts nothing, so speculation
+            # is off for it.
+            return 0
+
         # Binary search to find the smallest threshold >= batch_size
         # draft_len_schedule is already sorted by config validator
         thresholds = list(self.draft_len_schedule.keys())

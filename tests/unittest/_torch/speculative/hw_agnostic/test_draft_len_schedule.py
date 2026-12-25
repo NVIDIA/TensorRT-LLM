@@ -510,3 +510,6 @@ def test_drafter_draft_len_matches_schedule_upper_bounds(schedule):
     if schedule == {4: 4, 8: 2, 32: 1}:
         got = [Drafter.get_draft_len_for_batch_size(drafter, bs) for bs in (1, 4, 5, 8, 9, 32, 33)]
         assert got == [4, 4, 2, 2, 1, 1, 0]
+
+    # An empty batch (no active requests) keeps speculation off, as before.
+    assert Drafter.get_draft_len_for_batch_size(drafter, 0) == 0
