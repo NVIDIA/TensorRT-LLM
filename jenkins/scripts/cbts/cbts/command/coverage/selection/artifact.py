@@ -48,7 +48,7 @@ from typing import Literal, NoReturn, Optional
 
 import click
 
-from cbts.coverage.collection.compact_db import validate_database
+from cbts.coverage.collection.compact_db import database_sha1, validate_database
 
 # Merged-artifact base for the main-branch L0_PostMerge job.
 ARTIFACT_BASE = "sw-tensorrt-generic/llm-artifacts/LLM/main/L0_PostMerge"
@@ -96,6 +96,7 @@ _COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}")
 _PR_NUMBER_RE = re.compile(r"[1-9][0-9]*")
 # The line the read helper prints for --exists: "<url> <sha1>".
 _EXISTS_LINE_RE = re.compile(r"(?P<url>\S+) [0-9a-fA-F]{40}")
+_LAST_DRIFT_BY_CHECK: dict[tuple[str, str, str], list[str]] = {}
 
 
 class ArtifactError(Exception):
@@ -557,6 +558,17 @@ def _patch_apply_status(
             print("[artifact] could not check out the coverage revision", file=sys.stderr)
             return "unknown"
 
+        drift_diff = _run_git(
+            ["diff", "--no-renames", "--name-only", "-z", db_commit, pr_base_commit],
+            cwd=repo,
+        )
+        if drift_diff is None or drift_diff.returncode != 0:
+            print("[artifact] could not compute db..base drift paths", file=sys.stderr)
+            return "unknown"
+        drift_paths = [
+            raw.decode("utf-8", "surrogateescape") for raw in drift_diff.stdout.split(b"\0") if raw
+        ]
+
         squashed_pr = _run_git(
             [
                 "-c",
@@ -581,6 +593,7 @@ def _patch_apply_status(
         if applied is None:
             return "unknown"
         if applied.returncode == 0:
+            _LAST_DRIFT_BY_CHECK[(db_commit, pr_base_commit, pr_head)] = drift_paths
             return "clean"
         if relevant_paths is None:
             return "conflict"
@@ -603,6 +616,7 @@ def _patch_apply_status(
             + ", ".join(sorted(conflict_paths)),
             file=sys.stderr,
         )
+        _LAST_DRIFT_BY_CHECK[(db_commit, pr_base_commit, pr_head)] = drift_paths
         return "clean"
 
 
@@ -612,15 +626,23 @@ def _selection_accepts_pr_diff(
     pr_head: str,
     relevant_paths: Optional[list[str]] = None,
 ) -> bool:
+    _LAST_DRIFT_BY_CHECK.pop((sel["commit"], pr_base_commit, pr_head), None)
     sel["patch_apply_status"] = _patch_apply_status(
         pr_base_commit,
         pr_head,
         sel["commit"],
         relevant_paths=relevant_paths,
     )
+    cached_drift = _LAST_DRIFT_BY_CHECK.pop((sel["commit"], pr_base_commit, pr_head), None)
     if sel["patch_apply_status"] == "clean":
         sel["coverage_decline_reason"] = ""
         sel["coverage_decline_category"] = ""
+        sel["pr_head"] = pr_head
+        if relevant_paths is not None:
+            sel["checked_residual_files"] = list(relevant_paths)
+        if cached_drift is not None:
+            sel["drift_changed_files"] = cached_drift
+            sel["drift_no_renames"] = True
         return True
     sel["coverage_decline_reason"] = (
         "coverage tier declined: Tier-2 residual does not apply cleanly to "
@@ -841,8 +863,8 @@ def prepare(
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     meta = dest / META_NAME
-    meta.write_text(json.dumps(sel))
     if not compatible:
+        meta.write_text(json.dumps(sel))
         return {"path": None, "meta": str(meta)}
 
     db = dest / DB_NAME
@@ -866,11 +888,13 @@ def prepare(
             return None
         try:
             validate_database(source_db)
+            sel["coverage_db_sha1"] = database_sha1(source_db)
             source_db.replace(db)
         except (OSError, sqlite3.Error, ValueError) as e:
             print(f"[artifact] final coverage DB preparation failed: {e}", file=sys.stderr)
             return None
 
+    meta.write_text(json.dumps(sel))
     return {"path": str(db), "meta": str(meta)}
 
 
