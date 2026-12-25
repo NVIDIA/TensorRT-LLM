@@ -40,6 +40,7 @@ from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.executor.logprobs import Logprob
 
+from ...host_completion import host_completion_event, synchronize_stream
 from ..llm_request import LlmRequest, LlmRequestState
 from .logprobs import LogProbsStore
 from .ops.flashinfer import radix_topk_op, topk_module_ready
@@ -134,8 +135,8 @@ class _CBAFields:
     same tensors). Field shapes and semantics are documented here once; both
     subclasses inherit these fields.
 
-    Maintained for every beam-search request; allocated lazily by
-    ``BeamSearchStore.ensure_cba`` on the first such request.
+    Maintained for every beam-search request on the sampling rank; allocated at
+    sampler creation by ``BeamSearchStore.ensure_cba`` on the rank that samples.
 
     Fields written on every beam-search step regardless of stopping mode
     (``original_tokens``, ``prompt_lens``, ``batch_dones``) live on
@@ -203,9 +204,9 @@ class BeamSearchStore:
     """Persistent per-sampler beam-search storage.
 
     The candidate-beams-array tensors live in the optional ``cba`` member,
-    allocated by :meth:`ensure_cba` on the first beam-search request. Every
-    early_stopping mode runs on that path, so the only sampler that never
-    allocates them is one that never sees a beam-search request.
+    allocated at sampler construction by :meth:`ensure_cba` on the sampling
+    rank (and left ``None`` on non-sampling pipeline-parallel ranks, which only
+    apply cache-indirection relays).
     """
 
     cache_indirection: torch.Tensor
@@ -243,7 +244,7 @@ class BeamSearchStore:
     batch_dones: torch.Tensor
     """[max_num_sequences] bool, per-slot beam-search termination verdict."""
     cba: Optional[_CBAFields] = None
-    """CBA tensors; None until the first beam-search request."""
+    """CBA tensors; allocated on the sampling rank, None on non-sampling PP ranks."""
 
     def reset_prompt_cache_indirection(self, slots: torch.Tensor, max_prompt_len: int) -> None:
         self.cache_indirection.narrow(2, 0, max_prompt_len).index_fill_(0, slots, 0)
@@ -276,10 +277,10 @@ class BeamSearchStore:
         )
 
     def ensure_cba(self) -> _CBAFields:
-        """Allocate the CBA tensors on first use and return them.
+        """Allocate the CBA tensors if not yet present and return them.
 
-        Called when the first beam-search request is admitted, whatever its
-        early_stopping mode; idempotent afterwards.
+        Called during sampler store construction on the sampling rank;
+        idempotent afterwards.
         """
         if self.cba is None:
             shape = tuple(self.original_tokens.shape)
@@ -1401,8 +1402,8 @@ def prepare_beam_search(
     beam_search_store.original_tokens.index_fill_(0, seq_slots_long, 0)
     beam_search_store.prompt_lens.index_copy_(0, seq_slots_long, prompt_lens_cuda)
     beam_search_store.batch_dones.index_fill_(0, seq_slots_long, False)
-    # The CBA tensors only exist once a beam-search request has
-    # been admitted; nothing reads them before that, so skip the reset.
+    # Non-sampling pipeline-parallel ranks leave cba as None; skip the reset
+    # there since nothing reads CBA tensors on those ranks.
     cba = beam_search_store.cba
     if cba is not None:
         cba.cba_tokens.index_fill_(0, seq_slots_long, BEAM_SEARCH_PAD_TOKEN)
@@ -1869,8 +1870,7 @@ class BeamSearchHandler:
             predecessor_beams=store.predecessor_beams,
             beam_idx_arange=store.beam_idx_arange,
             stop_words_metadata=stop_words_metadata_cuda,
-            # None unless a beam-search request has been
-            # admitted; the CBA tensors are not allocated before that.
+            # None on non-sampling pipeline-parallel ranks, which do not allocate CBA tensors.
             cba=None
             if store.cba is None
             else CBAState(
@@ -1958,7 +1958,7 @@ class BeamSearchHandler:
         )
         paths = torch.empty_like(paths_cuda, device="cpu", pin_memory=prefer_pinned())
         paths.copy_(paths_cuda, non_blocking=True)
-        copied = torch.cuda.Event()
+        copied = host_completion_event("result")
         copied.record()
         return PendingBeamHistories(
             paths=paths,
@@ -2021,9 +2021,8 @@ class BeamSearchHandler:
             return None
         store = self._store
         assert store is not None
-        # cba_requests is non-empty here, so the tensors were allocated at
-        # admission (see BeamSearchStore.ensure_cba, called from
-        # TorchSampler.setup_sampler_step).
+        # Sampling ranks allocate the CBA tensors at store construction (see
+        # BeamSearchStore.ensure_cba, called from TorchSampler._create_store).
         cba = store.cba
         assert cba is not None, "CBA tensors must be allocated before a CBA step"
         slots = [request.py_seq_slot for request in cba_requests]
@@ -2199,7 +2198,7 @@ class BeamSearchHandler:
         )
         assert cba_group is not None
         # Copies are non-blocking; every builder below reads their host values.
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         builders = [_prepare_beam_history_cba(request, cba_group=cba_group) for request in requests]
         return [builder() if builder is not None else None for builder in builders]
 

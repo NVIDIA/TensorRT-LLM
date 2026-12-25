@@ -29,6 +29,7 @@ from tensorrt_llm.llmapi.utils import _reapply_current_thread_affinity_to_all_th
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import host_profiler_context
 
+from ..host_completion import host_completion_event
 from ..memory.monitor import providers as monitor_providers
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from .engine.model_setup import build_encoder_runner, build_mm_encoder_runner
@@ -752,7 +753,12 @@ class ScheduledEncoderExecutor:
                 request.set_first_scheduled_time()
         batch = ScheduledRequests()
         batch.context_requests_last_chunk = requests
-        staged = torch.cuda.Event()
+        # The runner records it once the staging memory is consumed: before it queues the graph
+        # replay or eager forward (EncoderRunner), or after its forward (the multimodal runner).
+        # The event completes only after all earlier work on the stream, so the next launch's wait
+        # can span a forward's tail: a result wait, which sleeps unless the waiting thread runs on
+        # cores of its own.
+        staged = host_completion_event("result")
         inputs = ScheduledInputs(
             batch=batch,
             gather_context_logits=any(request.py_return_context_logits for request in requests),
@@ -793,7 +799,7 @@ class ScheduledEncoderExecutor:
                         timing.end_time,
                     )
                 self._complete(requests, outputs)
-                done = torch.cuda.Event()
+                done = host_completion_event("background")
                 done.record()
         except Exception as error:
             self._slots.release()

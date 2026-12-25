@@ -16,6 +16,7 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
@@ -31,6 +32,7 @@ from ..params import use_self_sampling_gvr
 from .cache_manager import is_dsa_cache_manager
 from .indexer import (
     _DG_SCHEDULE_BLOCK_KV,
+    DSACopySite,
     Indexer,
     IndexerPrefillChunkMetadata,
     _atom_ctx_offsets,
@@ -191,6 +193,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     # cross-step state).
     needs_gvr_prior: bool = field(default=False, init=False)
     gvr_prior_indices: Optional[torch.Tensor] = field(default=None, init=False)
+    # Per-executor zeroed scratch for adaptive-split self-sampling GVR (>256K).
+    gvr_workspace: Optional[torch.Tensor] = field(default=None, init=False)
     # Query tokens per generation request for a uniform runtime tier. Zero
     # falls back to the static draft-token ceiling.
     runtime_tokens_per_gen_step: int = 0
@@ -345,6 +349,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             and get_sm_version() in (100, 103)
             and not self.use_self_sampling_topk
         )
+
+        if self.use_self_sampling_topk and not capture_graph and self.gvr_workspace is None:
+            from tensorrt_llm._torch.kernels.blackwell.top_k import (
+                gvr_topk_decode_self_sampling_host as ss_host,
+            )
+
+            # Graph metadata inherits this tensor by shallow copy. Other executors
+            # need separate split counters, even on the same device.
+            if self.get_indexer_max_seq_len() > ss_host._ADAPTIVE_SPLIT_MIN_N:
+                self.gvr_workspace = torch.zeros(
+                    ss_host.WS_BYTES // 4, dtype=torch.int32, device="cuda"
+                )
 
         self.create_buffers_for_mla_rope_append(capture_graph=capture_graph)
         self.create_buffers_for_indexer(capture_graph=capture_graph)
@@ -507,7 +523,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             "slot_mapping_scale": self.slot_mapping_scale,
             "block_table": self.block_table,
             "block_table_expanded": self.block_table_expanded,
-            "host_block_table_expanded": self.host_block_table_expanded,
         }
         # The cached-KV feature owns these references even when an optimized
         # path aliases them to slot_mapping_*. With the feature disabled, the
@@ -525,35 +540,54 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # CUDA graph capture, so the target and draft segments of the graph
         # bake distinct addresses (like draft_kv_cache_block_offsets) and no
         # graph-recorded copy from a transient host buffer is needed.
-        self.swap_for_draft(
-            "host_indexer_k_cache_block_offsets", self.host_draft_indexer_k_cache_block_offsets
-        )
-        self.swap_for_draft(
-            "indexer_k_cache_block_offsets", self.draft_indexer_k_cache_block_offsets
-        )
-        self.swap_for_draft("host_slot_mapping_fp8", self.host_draft_slot_mapping_fp8)
-        self.swap_for_draft("slot_mapping_fp8", self.draft_slot_mapping_fp8)
-        self.swap_for_draft("host_slot_mapping_scale", self.host_draft_slot_mapping_scale)
-        self.swap_for_draft("slot_mapping_scale", self.draft_slot_mapping_scale)
-        self.swap_for_draft("block_table", self.draft_block_table)
-        self.swap_for_draft("block_table_expanded", self.draft_block_table_expanded)
-        self.swap_for_draft("host_block_table_expanded", self.host_draft_block_table_expanded)
-        # recompute_context_kv_gather_mappings() rebinds the aliases below.
-        self.record_draft_swap("slot_mapping_fp8_fullkv")
-        self.record_draft_swap("slot_mapping_scale_fullkv")
-        self._invalidate_pool_view_cache()
+        try:
+            self.swap_for_draft(
+                "host_indexer_k_cache_block_offsets", self.host_draft_indexer_k_cache_block_offsets
+            )
+            self.swap_for_draft(
+                "indexer_k_cache_block_offsets", self.draft_indexer_k_cache_block_offsets
+            )
+            self.swap_for_draft("host_slot_mapping_fp8", self.host_draft_slot_mapping_fp8)
+            self.swap_for_draft("slot_mapping_fp8", self.draft_slot_mapping_fp8)
+            self.swap_for_draft("host_slot_mapping_scale", self.host_draft_slot_mapping_scale)
+            self.swap_for_draft("slot_mapping_scale", self.draft_slot_mapping_scale)
+            self.swap_for_draft("block_table", self.draft_block_table)
+            self.swap_for_draft("block_table_expanded", self.draft_block_table_expanded)
+            # recompute_context_kv_gather_mappings() rebinds the aliases below.
+            self.record_draft_swap("slot_mapping_fp8_fullkv")
+            self.record_draft_swap("slot_mapping_scale_fullkv")
+            self._invalidate_pool_view_cache()
 
-        # Recording a capture executes no kernels, so the draft mappings only
-        # need refreshing when the transfers actually run: eager forwards
-        # (warmup) and the pre-replay call from model_engine. The per-step
-        # advance inside the captured graph re-derives slot mappings on
-        # device from the rebound block-offset buffer.
-        # kv_cache_manager was already swapped to the draft manager above.
-        if not torch.cuda.is_current_stream_capturing():
-            self.prepare_for_indexer_k_cache()
-            self._refresh_expanded_block_table()
-            Indexer.recompute_slot_mappings(self)
-        Indexer.recompute_context_kv_gather_mappings(self)
+            # Recording a capture executes no kernels, so the draft mappings only
+            # need refreshing when the transfers actually run: eager forwards
+            # (warmup) and the pre-replay call from model_engine. The per-step
+            # advance inside the captured graph re-derives slot mappings on
+            # device from the rebound block-offset buffer.
+            # kv_cache_manager was already swapped to the draft manager above.
+            # Outside capture, snapshot the three reusable host_draft_* workspaces
+            # and the freshly built expanded_blocks tensor via
+            # device_copy.copy(..., snapshot=device_copy.snapshot_host) so
+            # overlapping iterations cannot overwrite queued H2D DMA sources.
+            indexer_params = None
+            if not torch.cuda.is_current_stream_capturing():
+                indexer_params = Indexer.build_indexer_params(self)
+                self._snapshot_draft_host_copies = True
+                try:
+                    self.prepare_for_indexer_k_cache()
+                    self._refresh_expanded_block_table()
+                    Indexer.recompute_slot_mappings(self, indexer_params=indexer_params)
+                finally:
+                    self._snapshot_draft_host_copies = False
+            Indexer.recompute_context_kv_gather_mappings(self, indexer_params=indexer_params)
+        except BaseException:
+            # The caller installs draft-manager swaps before invoking this hook
+            # and only enters its restore guard after we return. Roll back all
+            # recorded bindings and invalidate layout state on failure.
+            self.restore_draft_swaps()
+            if self.enable_flash_mla:
+                self._flash_mla_metadata_valid = False
+            self.restore_after_draft_forward(saved_state)
+            raise
 
         return saved_state
 
@@ -682,6 +716,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # The helper takes max_seq_len in KV-token space;
         # get_indexer_max_seq_len is compressed, so multiply it back as at
         # the dispatch seam.
+        adaptive_kw = {"adaptive_split": True} if self.gvr_workspace is not None else {}
         try:
             _ss_host.warmup_varlen(
                 int(top_k),
@@ -691,7 +726,26 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 num_rows_list=tuple(sorted(rows)),
                 row_stride=row_stride,
                 **det_kw,
+                **adaptive_kw,
             )
+            remap_bs = int(getattr(self.kv_cache_manager, "tokens_per_block", 0))
+            if (
+                remap_bs > 0
+                and getattr(self, "shared_topk_indices", None) is None
+                and not getattr(self, "enable_helix", False)
+                and not getattr(self.sparse_metadata_params, "enable_kv_cache_offload", False)
+            ):
+                _ss_host.warmup_varlen(
+                    int(top_k),
+                    msl_c * cr,
+                    compress_ratio=cr,
+                    next_n=int(next_n),
+                    num_rows_list=tuple(sorted(rows)),
+                    row_stride=row_stride,
+                    remap_block_size=remap_bs,
+                    **det_kw,
+                    **adaptive_kw,
+                )
         except torch.cuda.OutOfMemoryError:
             # warmup is best-effort: the dispatch works without it (engines
             # JIT lazily outside capture), so do not fail engine init
@@ -1165,10 +1219,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int32,
                 capture_graph=capture_graph,
             )
+            # Keep persistent draft host workspaces pageable; non-capture draft
+            # replay pins per-upload snapshots via device_copy.snapshot_host.
             self.host_draft_indexer_k_cache_block_offsets = torch.zeros_like(
                 self.draft_indexer_k_cache_block_offsets,
                 device="cpu",
-                pin_memory=prefer_pinned(),
             )
             self.draft_slot_mapping_fp8 = self.get_empty(
                 self.cuda_graph_buffers,
@@ -1180,7 +1235,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.host_draft_slot_mapping_fp8 = torch.zeros_like(
                 self.draft_slot_mapping_fp8,
                 device="cpu",
-                pin_memory=prefer_pinned(),
             )
             self.draft_slot_mapping_scale = self.get_empty(
                 self.cuda_graph_buffers,
@@ -1192,7 +1246,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.host_draft_slot_mapping_scale = torch.zeros_like(
                 self.draft_slot_mapping_scale,
                 device="cpu",
-                pin_memory=prefer_pinned(),
             )
         # Only when MLA chunked prefill is enabled, we need to gather the full KV for indexer's logit computation.
         # Allocate these buffers dynamically in Indexer.prepare()
@@ -1377,11 +1430,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int32,
                 capture_graph=capture_graph,
             )
-            self.host_draft_block_table_expanded = torch.zeros_like(
-                self.draft_block_table_expanded,
-                device="cpu",
-                pin_memory=prefer_pinned(),
-            )
         self.scheduler_metadata_buffer_expanded = self.get_empty(
             self.cuda_graph_buffers,
             (self.num_sms + 1, 2),
@@ -1468,12 +1516,23 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             num_contexts=self.num_contexts,
             beam_width=self.beam_width,
         )
-        page_indices = pool_indices * cache_manager.indexer_k_cache_page_scale
-        num_blocks = page_indices.shape[1]
-        self.host_indexer_k_cache_block_offsets[: self.num_seqs, :num_blocks].copy_(page_indices)
-        self.indexer_k_cache_block_offsets[: self.num_seqs].copy_(
-            self.host_indexer_k_cache_block_offsets[: self.num_seqs], non_blocking=True
+        num_blocks = pool_indices.shape[1]
+        torch.mul(
+            pool_indices,
+            cache_manager.indexer_k_cache_page_scale,
+            out=self.host_indexer_k_cache_block_offsets[: self.num_seqs, :num_blocks],
         )
+        offsets_dst = self.indexer_k_cache_block_offsets[: self.num_seqs]
+        offsets_src = self.host_indexer_k_cache_block_offsets[: self.num_seqs]
+        if getattr(self, "_snapshot_draft_host_copies", False):
+            device_copy.copy(
+                DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS,
+                offsets_dst,
+                offsets_src,
+                snapshot=device_copy.snapshot_host,
+            )
+        else:
+            offsets_dst.copy_(offsets_src, non_blocking=True)
         # Sanitize graph-padding entries that may be stale after cache
         # eviction or host-cache onboarding.
         self.indexer_k_cache_block_offsets.clamp_(min=0)
@@ -1926,12 +1985,20 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         else:
             num_tokens = self.num_generations * repeat_factor
             expanded_blocks = gen_block_tensor.repeat_interleave(repeat_factor, dim=0)
-        self.host_block_table_expanded[:num_tokens, :max_len].copy_(
-            expanded_blocks, non_blocking=True
-        )
-        self.block_table_expanded[:num_tokens].copy_(
-            self.host_block_table_expanded[:num_tokens], non_blocking=True
-        )
+        if getattr(self, "_snapshot_draft_host_copies", False):
+            device_copy.copy(
+                DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE,
+                self.block_table_expanded[:num_tokens, :max_len],
+                expanded_blocks,
+                snapshot=device_copy.snapshot_host,
+            )
+        else:
+            self.host_block_table_expanded[:num_tokens, :max_len].copy_(
+                expanded_blocks, non_blocking=True
+            )
+            self.block_table_expanded[:num_tokens].copy_(
+                self.host_block_table_expanded[:num_tokens], non_blocking=True
+            )
         self.block_table_expanded.clamp_(min=0)
 
     def prepare_for_indexer_k_cache(self):

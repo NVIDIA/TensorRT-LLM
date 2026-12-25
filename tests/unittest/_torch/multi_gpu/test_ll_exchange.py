@@ -28,6 +28,7 @@ import pytest
 import torch
 from _torch.helpers import (
     chi_square,
+    collective_checks,
     fast_gumbel_max_reference,
     gumbel_max_reference,
     late_copy,
@@ -72,15 +73,15 @@ def _key_exchange(tp):
     mapping, rank = _mapping(tp)
     ex = TPKeyExchange.create(mapping, max_rows=64)
     assert ex is not None, "no peer memory for the exchange"
-    try:
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
         # Consecutive launches of one channel with changing row counts (alternating slots).
         for step, m in enumerate((1, 64, 7, 512, 33)):
             all_keys = torch.stack([_keys(m, step, r) for r in range(tp)])
             gather = torch.empty_like(all_keys)
             max_out, _ = ex.exchange(all_keys[rank].clone(), gather_out=gather)
             torch.cuda.synchronize()
-            assert torch.equal(max_out, all_keys.max(0).values), ("max", m)
-            assert torch.equal(gather, all_keys), ("gather", m)
+            checks.require(torch.equal(max_out, all_keys.max(0).values), ("max", m))
+            checks.require(torch.equal(gather, all_keys), ("gather", m))
 
         # Greedy argmax over a vocabulary sharded by rank: ties go to the lowest global index.
         m, vocab = 16, 1000
@@ -98,7 +99,7 @@ def _key_exchange(tp):
             ref = logits.argmax(-1).to(torch.int32)
             ref[0] = 3
             ref[1] = vocab - 1
-            assert torch.equal(tokens, ref), (tokens.tolist(), ref.tolist())
+            checks.require(torch.equal(tokens, ref), (tokens.tolist(), ref.tolist()))
 
         # CUDA-graph replays with fresh inputs copied into the captured buffers.
         m = 24
@@ -114,10 +115,7 @@ def _key_exchange(tp):
             keys.copy_(all_keys[rank])
             graph.replay()
             torch.cuda.synchronize()
-            assert torch.equal(max_buf, all_keys.max(0).values), ("graph", step)
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
+            checks.require(torch.equal(max_buf, all_keys.max(0).values), ("graph", step))
 
 
 SHARD = 1000  # vocabulary columns per rank
@@ -127,7 +125,7 @@ def _argmax_logits(tp):
     mapping, rank = _mapping(tp)
     ex = TPKeyExchange.create(mapping, max_rows=64)
     assert ex is not None, "no peer memory for the exchange"
-    try:
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
         for dtype in (torch.bfloat16, torch.float32):
             for m in (1, 6, 64, 300):
                 g = torch.Generator(device="cuda").manual_seed(m)
@@ -146,19 +144,24 @@ def _argmax_logits(tp):
                 local = full[:, rank * SHARD : (rank + 1) * SHARD]
                 expected = torch.argmax(full.float(), dim=-1).to(torch.int32)
                 if m >= 6:
-                    assert expected[:5].tolist() == [3, SHARD - 1, 0, 7, tp * SHARD - 1]
+                    checks.require(
+                        expected[:5].tolist() == [3, SHARD - 1, 0, 7, tp * SHARD - 1],
+                        ("special_rows", dtype, m),
+                    )
                 for split in (None, 1, 3, 32):
                     keys = torch.empty(m, dtype=torch.int64, device="cuda")
                     tokens = ex.argmax_logits(local, rank * SHARD, max_out=keys, split=split)
                     torch.cuda.synchronize()
-                    assert torch.equal(tokens, expected), (dtype, m, split)
-                    assert torch.equal(unpack_argmax_tokens(keys), expected), (dtype, m, split)
+                    checks.require(torch.equal(tokens, expected), (dtype, m, split))
+                    checks.require(
+                        torch.equal(unpack_argmax_tokens(keys), expected), (dtype, m, split)
+                    )
                 # The row-split launch shape draws the same tokens.
                 ex.argmax_row_split = True
                 tokens = ex.argmax_logits(local, rank * SHARD)
                 ex.argmax_row_split = False
                 torch.cuda.synchronize()
-                assert torch.equal(tokens, expected), (dtype, m, "row split")
+                checks.require(torch.equal(tokens, expected), (dtype, m, "row split"))
 
         # CUDA-graph replays with fresh logits copied into the captured buffer.
         m = 24
@@ -174,10 +177,7 @@ def _argmax_logits(tp):
             local.copy_(full[:, rank * SHARD : (rank + 1) * SHARD])
             graph.replay()
             torch.cuda.synchronize()
-            assert torch.equal(tokens, torch.argmax(full, dim=-1).to(torch.int32)), step
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
+            checks.require(torch.equal(tokens, torch.argmax(full, dim=-1).to(torch.int32)), step)
 
 
 def _single_shard_sample(full, temperatures, seed):
@@ -219,7 +219,7 @@ def _gumbel_sample(tp, base_seed=0):
     full = dists.repeat_interleave(rows // groups, dim=0)
     local = full[:, rank * SHARD : (rank + 1) * SHARD]
     greedy = torch.argmax(full.float(), dim=-1).to(torch.int32)
-    try:
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
         # Each row draws its own noise: the rows of a group are independent samples of its logits.
         counts = torch.zeros((groups - 1, vocab), dtype=torch.int64, device="cuda")
         seed = torch.zeros(1, dtype=torch.int64, device="cuda")
@@ -234,18 +234,22 @@ def _gumbel_sample(tp, base_seed=0):
                 greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
                 split=3 if step % 2 else None,
             )
-            assert torch.equal(tokens, _single_shard_sample(full, temps, seed)), step
-            for group in range(groups - 1):
-                counts[group] += torch.bincount(
-                    tokens.view(groups, -1)[group].long(), minlength=vocab
-                )
+            checks.require(torch.equal(tokens, _single_shard_sample(full, temps, seed)), step)
+            if tokens.numel() and int(tokens.min()) >= 0 and int(tokens.max()) < vocab:
+                for group in range(groups - 1):
+                    counts[group] += torch.bincount(
+                        tokens.view(groups, -1)[group].long(), minlength=vocab
+                    )
         gathered = MPI.COMM_WORLD.allgather(tokens.cpu())
-        assert all(torch.equal(t, gathered[0]) for t in gathered)
-        assert torch.equal(tokens.view(groups, -1)[-1], greedy.view(groups, -1)[-1])
+        checks.require(all(torch.equal(t, gathered[0]) for t in gathered), "gumbel_allgather")
+        checks.require(
+            torch.equal(tokens.view(groups, -1)[-1], greedy.view(groups, -1)[-1]),
+            "gumbel_greedy_group",
+        )
         for group in range(groups - 1):
             probs = torch.softmax(dists[group].float() / group_temps[group], dim=-1)
             stat, crit = chi_square(counts[group].cpu(), probs.cpu())
-            assert stat < crit, (float(group_temps[group]), stat, crit)
+            checks.require(stat < crit, (float(group_temps[group]), stat, crit))
 
         # Through the spec worker: every temperature-only batch advances its device seed.
         class _Worker(SpecWorkerBase):
@@ -264,14 +268,16 @@ def _gumbel_sample(tp, base_seed=0):
         )
         for step in (1, 2):
             tokens = worker._sample_tokens_for_batch(local, md, 0, rows)
-            assert int(worker._gumbel_seed) == step
-            assert torch.equal(tokens, _single_shard_sample(full, temps, worker._gumbel_seed))
+            checks.require(int(worker._gumbel_seed) == step, ("worker_seed", step))
+            checks.require(
+                torch.equal(tokens, _single_shard_sample(full, temps, worker._gumbel_seed)),
+                ("worker_sample", step),
+            )
         md.is_all_greedy_sample = True
-        assert torch.equal(worker._sample_tokens_for_batch(local, md, 0, rows), greedy)
-        torch.cuda.synchronize()
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
+        checks.require(
+            torch.equal(worker._sample_tokens_for_batch(local, md, 0, rows), greedy),
+            "worker_greedy",
+        )
 
 
 def _fast_gumbel_sample(tp):
@@ -284,7 +290,7 @@ def _fast_gumbel_sample(tp):
     group_temps = torch.tensor([0.6, 1.0, 1.5, 0.5 * GREEDY_TEMPERATURE_THRESHOLD], device="cuda")
     g = torch.Generator(device="cuda").manual_seed(3)
     dists = (torch.randn((groups, vocab), generator=g, device="cuda") * 3).to(torch.bfloat16)
-    try:
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
         counts = torch.zeros((groups - 1, vocab), dtype=torch.int64, device="cuda")
         seed = torch.zeros(1, dtype=torch.int64, device="cuda")
         for step, m in enumerate([rows] * 32 + [1, 7, 33]):
@@ -300,24 +306,26 @@ def _fast_gumbel_sample(tp):
                 greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
             )
             expected = fast_gumbel_max_reference(full, temps, seed, GREEDY_TEMPERATURE_THRESHOLD)
-            assert torch.equal(tokens, expected), step
+            checks.require(torch.equal(tokens, expected), step)
             gathered = MPI.COMM_WORLD.allgather(tokens.cpu())
-            assert all(torch.equal(t, gathered[0]) for t in gathered)
+            checks.require(
+                all(torch.equal(t, gathered[0]) for t in gathered), ("fast_gumbel_allgather", step)
+            )
             if m == rows:
-                for group in range(groups - 1):
-                    counts[group] += torch.bincount(
-                        tokens.view(groups, -1)[group].long(), minlength=vocab
-                    )
+                if tokens.numel() and int(tokens.min()) >= 0 and int(tokens.max()) < vocab:
+                    for group in range(groups - 1):
+                        counts[group] += torch.bincount(
+                            tokens.view(groups, -1)[group].long(), minlength=vocab
+                        )
                 greedy = torch.argmax(full.float(), dim=-1).to(torch.int32)
-                assert torch.equal(tokens.view(groups, -1)[-1], greedy.view(groups, -1)[-1])
+                checks.require(
+                    torch.equal(tokens.view(groups, -1)[-1], greedy.view(groups, -1)[-1]),
+                    ("fast_gumbel_greedy", step),
+                )
         for group in range(groups - 1):
             probs = torch.softmax(dists[group].float() / group_temps[group], dim=-1)
             stat, crit = chi_square(counts[group].cpu(), probs.cpu())
-            assert stat < crit, (float(group_temps[group]), stat, crit)
-        torch.cuda.synchronize()
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
+            checks.require(stat < crit, (float(group_temps[group]), stat, crit))
 
 
 def _sample_accept(tp):
@@ -381,14 +389,16 @@ def _sample_accept(tp):
             real_draft_rows=real_rows,
         )
 
-    def check(a, b, nc, what):
-        (acc_a, n_a), (acc_b, n_b) = a, b
-        assert torch.equal(n_a, n_b), what
-        assert torch.equal(acc_a[:nc, 0], acc_b[:nc, 0]) and torch.equal(acc_a[nc:], acc_b[nc:]), (
-            what
-        )
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
 
-    try:
+        def check(a, b, nc, what):
+            (acc_a, n_a), (acc_b, n_b) = a, b
+            checks.require(torch.equal(n_a, n_b), (what, "counts"))
+            checks.require(
+                torch.equal(acc_a[:nc, 0], acc_b[:nc, 0]) and torch.equal(acc_a[nc:], acc_b[nc:]),
+                (what, "accepted"),
+            )
+
         for force_kind in ("natural", "base", "draw"):
             counters = [torch.zeros(1, dtype=torch.int64, device="cuda") for _ in range(2)]
 
@@ -413,10 +423,13 @@ def _sample_accept(tp):
                 if real is not None:
                     ref[1][nc] = 1
                 got = fused(logits, temps, draft, nc, b, seeds[1], force_of(1), real)
-                assert got is not None
                 torch.cuda.synchronize()
-                check(ref, got, nc, (force_kind, step))
-                assert torch.equal(seeds[0], seeds[1]) and torch.equal(counters[0], counters[1])
+                if checks.require(got is not None, (force_kind, step, "got is None")):
+                    check(ref, got, nc, (force_kind, step))
+                checks.require(
+                    torch.equal(seeds[0], seeds[1]) and torch.equal(counters[0], counters[1]),
+                    (force_kind, step, "state"),
+                )
             # CUDA graph: one captured fused call replayed on new logits; the stock launches give the reference.
             logits, temps, draft = inputs(0, 5, 9)
             fused(logits, temps, draft, 0, 5, seeds[1], force_of(1))  # compile outside the capture
@@ -433,8 +446,12 @@ def _sample_accept(tp):
                 graph.replay()
                 ref = stock(logits, temps, draft, 0, 5, seeds[0], force_of(0))
                 torch.cuda.synchronize()
-                check(ref, got, 0, (force_kind, "replay", replay))
-                assert torch.equal(seeds[0], seeds[1]) and torch.equal(counters[0], counters[1])
+                if checks.require(got is not None, (force_kind, "replay", replay, "got is None")):
+                    check(ref, got, 0, (force_kind, "replay", replay))
+                checks.require(
+                    torch.equal(seeds[0], seeds[1]) and torch.equal(counters[0], counters[1]),
+                    (force_kind, "replay", replay, "state"),
+                )
             del graph
 
         # The split (programs per row) follows the row count: launches at other splits reuse the compiled kernel
@@ -452,13 +469,14 @@ def _sample_accept(tp):
                 ref = stock(logits, temps, draft, 0, 5, seeds[0], None)
                 got = fused(logits, temps, draft, 0, 5, seeds[1], None)
                 torch.cuda.synchronize()
-                check(ref, got, 0, ("split", split))
+                if checks.require(got is not None, ("split", split, "got is None")):
+                    check(ref, got, 0, ("split", split))
         finally:
             ll_exchange._fast_gumbel_split = real_split
-        assert triton_num_compiled(fused_accept._sample_accept_kernel) == compiled
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
+        checks.require(
+            triton_num_compiled(fused_accept._sample_accept_kernel) == compiled,
+            "triton_num_compiled",
+        )
 
 
 def _group_allgather(tp):
@@ -466,7 +484,7 @@ def _group_allgather(tp):
     group_size = 2
     ex = TPGroupExchange.create(mapping, group_size, max_bytes=64 * 4 * 256 * 2, max_merge_rows=64)
     assert ex is not None, "no peer memory for the exchange"
-    try:
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
         members = range(rank // group_size * group_size, (rank // group_size + 1) * group_size)
         for step, rows in enumerate((1, 9, 64, 3)):
 
@@ -477,7 +495,9 @@ def _group_allgather(tp):
             out = ex.allgather(x_of(rank))
             torch.cuda.synchronize()
             ref = torch.cat([x_of(r).reshape(rows, -1) for r in members], dim=-1)
-            assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), ("allgather", rows)
+            checks.require(
+                torch.equal(out.view(torch.int16), ref.view(torch.int16)), ("allgather", rows)
+            )
         # An epoch is a plain counter whose parity picks the slot half: exchanges across its int32 wrap (-1 -> 0 -> 1)
         # deliver like any other. Every rank's previous launch has finished before any rank moves its epochs.
         MPI.COMM_WORLD.barrier()
@@ -493,27 +513,36 @@ def _group_allgather(tp):
         for launch in range(2):
             out = ex.allgather(x)
             torch.cuda.synchronize()
-            assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), (
-                "allgather across the wrap",
-                launch,
+            checks.require(
+                torch.equal(out.view(torch.int16), ref.view(torch.int16)),
+                ("allgather across the wrap", launch),
             )
-        assert (ex._state[0, :blocks] == 1).all(), ex._state[0, :blocks]
+        checks.require((ex._state[0, :blocks] == 1).all(), ex._state[0, :blocks])
         # Refused before any launch: an integer payload (its all-ones words would arrive rewritten), a pushed
         # merge of two partials per row (its producer pushes one), and an in-kernel gather on an exchange created
         # without its head dim.
         for dtype in (torch.int32, torch.float64):
-            with pytest.raises(ValueError, match="floating-point"):
-                ex.allgather(torch.zeros(4, 256, dtype=dtype, device="cuda"))
+            checks.raises(
+                ValueError,
+                "floating-point",
+                lambda dt=dtype: ex.allgather(torch.zeros(4, 256, dtype=dt, device="cuda")),
+                ("reject_dtype", dtype),
+            )
         o = torch.zeros(group_size, 2, 4, 4, 256, dtype=torch.bfloat16, device="cuda")
         lse = torch.zeros(group_size, 2, 4, 4, device="cuda")
         out = torch.empty(4, 4, 256, dtype=torch.bfloat16, device="cuda")
-        with pytest.raises(ValueError, match="one partial"):
-            ex.alltoall_merge(o, lse, out, pushed=True)
-        with pytest.raises(ValueError, match="head dim"):
-            ex.rope_gather_args(2, 4, 256)
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
+        checks.raises(
+            ValueError,
+            "one partial",
+            lambda: ex.alltoall_merge(o, lse, out, pushed=True),
+            "reject_two_partials",
+        )
+        checks.raises(
+            ValueError,
+            "head dim",
+            lambda: ex.rope_gather_args(2, 4, 256),
+            "reject_missing_head_dim",
+        )
 
 
 def _rope_gather(tp):
@@ -578,22 +607,23 @@ def _rope_gather(tp):
             for _ in range(2)
         ]
 
-    def check(got, ref, pool_got, pool_ref, what):
-        torch.cuda.synchronize()
-        # (qkv, gate, q8, scales, gathered q); the kernels write scales [0:5] only
-        got, ref = list(got), list(ref)
-        got[3], ref[3] = got[3][:5], ref[3][:5]
-        for i, (x, y) in enumerate(zip(got, ref)):
-            assert x.shape == y.shape and torch.equal(x.view(torch.uint8), y.view(torch.uint8)), (
-                what,
-                i,
-            )
-        assert torch.equal(pool_got.view(torch.uint8), pool_ref.view(torch.uint8)), (
-            what,
-            "kv pool",
-        )
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
 
-    try:
+        def check(got, ref, pool_got, pool_ref, what):
+            torch.cuda.synchronize()
+            # (qkv, gate, q8, scales, gathered q); the kernels write scales [0:5] only
+            got, ref = list(got), list(ref)
+            got[3], ref[3] = got[3][:5], ref[3][:5]
+            for i, (x, y) in enumerate(zip(got, ref)):
+                checks.require(
+                    x.shape == y.shape and torch.equal(x.view(torch.uint8), y.view(torch.uint8)),
+                    (what, i),
+                )
+            checks.require(
+                torch.equal(pool_got.view(torch.uint8), pool_ref.view(torch.uint8)),
+                (what, "kv pool"),
+            )
+
         for step, (q_len, b) in enumerate(((7, 3), (1, 5), (7, 8), (7, 3), (1, 1))):
             inputs = call_inputs(q_len, b, step)
             pool_g, pool_p = pools(b)
@@ -622,9 +652,9 @@ def _rope_gather(tp):
             # an eager gather call between replays shares the epochs
             eager = run(True, q_len, b, qkv, positions, seq, tables, pools(b)[0])
             torch.cuda.synchronize()
-            assert torch.equal(eager[4].view(torch.uint8), ref[4].view(torch.uint8)), (
-                "eager",
-                replay,
+            checks.require(
+                torch.equal(eager[4].view(torch.uint8), ref[4].view(torch.uint8)),
+                ("eager", replay),
             )
         del graph
 
@@ -643,9 +673,6 @@ def _rope_gather(tp):
         late_copy(positions, late, 2_000_000)
         got = run(True, q_len, b, qkv, late, seq, tables, pool_g)
         check(got, ref, pool_g, pool_p, ("pdl predecessor writes the positions",))
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
 
 
 def _receive_words(ex):
@@ -780,44 +807,52 @@ def _group_merge(tp):
         pool = new_pool(rope)
         return [gathered, out, out8, pool, *rope_call(rope, pool, gather=True)]
 
-    def check(got, step, what):
-        """``got`` (run's outputs from this member's inputs of ``step``) against the references."""
-        members = [inputs(step, m) for m in range(tp)]
-        x, merge, rope = members[rank]
-        o, lse, valid, gate, extra_o, extra_lse = merge
-        gathered, out, out8, pool, *rope_got = got
-        torch.cuda.synchronize()
-        ref = torch.cat([mx.reshape(mx.shape[0], -1) for mx, _, _ in members], dim=-1)
-        assert torch.equal(gathered.view(torch.int16), ref.view(torch.int16)), (what, "allgather")
-        o_all = [mm[0] for _, mm, _ in members]
-        lse_all = [mm[1] for _, mm, _ in members]
-        ref = _merge_reference(o_all, lse_all, rank, valid=valid, gate=gate)
-        torch.testing.assert_close(out.float(), ref.float(), atol=1e-2, rtol=1e-2, msg=str(what))
-        ref8 = _merge_reference(o_all, lse_all, rank, extra_o=extra_o, extra_lse=extra_lse)
-        ref8 = (ref8.float() * (1.0 / out_scale)).to(torch.float8_e4m3fn).float()
-        # within one E4M3 step of the BF16 reference's quant
-        step8 = ref8.abs() * 0.125 + 2**-9
-        assert bool(((out8.float() - ref8).abs() <= step8).all()), (what, "fp8")
-        pool_ref = new_pool(rope)
-        rope_ref = rope_call(rope, pool_ref, gather=False)
-        q8_all = [rope_call(mr, new_pool(mr), gather=False)[2] for _, _, mr in members]
-        rope_ref.append(torch.cat([q.reshape(q.shape[0], -1) for q in q8_all], dim=-1))
-        # the kernels write scales [0:5] only
-        rope_got[3], rope_ref[3] = rope_got[3][:5], rope_ref[3][:5]
-        for i, (a, b) in enumerate(zip(rope_got, rope_ref)):
-            assert a.shape == b.shape and torch.equal(a.view(torch.uint8), b.view(torch.uint8)), (
-                what,
-                "rope",
-                i,
-            )
-        assert torch.equal(pool.view(torch.uint8), pool_ref.view(torch.uint8)), (what, "kv pool")
-        # Every member has read its words of this step before any member starts the next one.
-        MPI.COMM_WORLD.barrier()
-        assert bool((_receive_words(ex) == LAMPORT_EMPTY).all()), (what, "Lamport words left")
-        MPI.COMM_WORLD.barrier()
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, close=ex.close) as checks:
 
-    try:
-        assert bool((_receive_words(ex) == LAMPORT_EMPTY).all()), "Lamport buffers start empty"
+        def check(got, step, what):
+            """``got`` (run's outputs from this member's inputs of ``step``) against the references."""
+            members = [inputs(step, m) for m in range(tp)]
+            x, merge, rope = members[rank]
+            o, lse, valid, gate, extra_o, extra_lse = merge
+            gathered, out, out8, pool, *rope_got = got
+            torch.cuda.synchronize()
+            ref = torch.cat([mx.reshape(mx.shape[0], -1) for mx, _, _ in members], dim=-1)
+            checks.require(
+                torch.equal(gathered.view(torch.int16), ref.view(torch.int16)), (what, "allgather")
+            )
+            o_all = [mm[0] for _, mm, _ in members]
+            lse_all = [mm[1] for _, mm, _ in members]
+            ref = _merge_reference(o_all, lse_all, rank, valid=valid, gate=gate)
+            checks.assert_close(out.float(), ref.float(), atol=1e-2, rtol=1e-2, msg=str(what))
+            ref8 = _merge_reference(o_all, lse_all, rank, extra_o=extra_o, extra_lse=extra_lse)
+            ref8 = (ref8.float() * (1.0 / out_scale)).to(torch.float8_e4m3fn).float()
+            # within one E4M3 step of the BF16 reference's quant
+            step8 = ref8.abs() * 0.125 + 2**-9
+            checks.require(bool(((out8.float() - ref8).abs() <= step8).all()), (what, "fp8"))
+            pool_ref = new_pool(rope)
+            rope_ref = rope_call(rope, pool_ref, gather=False)
+            q8_all = [rope_call(mr, new_pool(mr), gather=False)[2] for _, _, mr in members]
+            rope_ref.append(torch.cat([q.reshape(q.shape[0], -1) for q in q8_all], dim=-1))
+            # the kernels write scales [0:5] only
+            rope_got[3], rope_ref[3] = rope_got[3][:5], rope_ref[3][:5]
+            for i, (a, b) in enumerate(zip(rope_got, rope_ref)):
+                checks.require(
+                    a.shape == b.shape and torch.equal(a.view(torch.uint8), b.view(torch.uint8)),
+                    (what, "rope", i),
+                )
+            checks.require(
+                torch.equal(pool.view(torch.uint8), pool_ref.view(torch.uint8)), (what, "kv pool")
+            )
+            # Every member has read its words of this step before any member starts the next one.
+            MPI.COMM_WORLD.barrier()
+            checks.require(
+                bool((_receive_words(ex) == LAMPORT_EMPTY).all()), (what, "Lamport words left")
+            )
+            MPI.COMM_WORLD.barrier()
+
+        checks.require(
+            bool((_receive_words(ex) == LAMPORT_EMPTY).all()), "Lamport buffers start empty"
+        )
         for step in range(6):
             check(run(*inputs(step, rank)), step, ("eager", step))
         # CUDA graph: one captured step replayed on new inputs of the same shapes (step 1 + 30 k).
@@ -837,9 +872,6 @@ def _group_merge(tp):
             graph.replay()
             check(got, step, ("replay", replay))
         del graph
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
 
 
 def _peer_fill_failure(tp):
@@ -880,24 +912,29 @@ def _create_agreement(tp):
     def failing_init(self, *args, **kwargs):
         raise RuntimeError("simulated setup failure on rank 1")
 
-    try:
-        ll_exchange._EXCHANGES.pop(key, None)
-        if rank == 1:
-            TPKeyExchange.__init__ = failing_init
-        ex = ll_exchange.create_tp_key_exchange(mapping, 64)
-        TPKeyExchange.__init__ = init
-        outcomes = MPI.COMM_WORLD.allgather(ex is not None)
-        assert outcomes == [False] * tp, outcomes
+    with collective_checks(rank, barrier=MPI.COMM_WORLD.barrier, sync_cuda=False) as checks:
+        try:
+            ll_exchange._EXCHANGES.pop(key, None)
+            if rank == 1:
+                TPKeyExchange.__init__ = failing_init
+            ex = ll_exchange.create_tp_key_exchange(mapping, 64)
+            TPKeyExchange.__init__ = init
+            outcomes = MPI.COMM_WORLD.allgather(ex is not None)
+            checks.require(outcomes == [False] * tp, outcomes)
+            MPI.COMM_WORLD.barrier()
+            if ex is not None:
+                ex.close()
 
-        ll_exchange._EXCHANGES.pop(key, None)
-        ex = ll_exchange.create_tp_key_exchange(mapping, 64)
-        outcomes = MPI.COMM_WORLD.allgather(ex is not None)
-        assert outcomes == [True] * tp, outcomes
-        ex.close()
-    finally:
-        TPKeyExchange.__init__ = init
-        ll_exchange._EXCHANGES.pop(key, None)
-        MPI.COMM_WORLD.barrier()
+            ll_exchange._EXCHANGES.pop(key, None)
+            ex = ll_exchange.create_tp_key_exchange(mapping, 64)
+            outcomes = MPI.COMM_WORLD.allgather(ex is not None)
+            checks.require(outcomes == [True] * tp, outcomes)
+            MPI.COMM_WORLD.barrier()
+            if ex is not None:
+                ex.close()
+        finally:
+            TPKeyExchange.__init__ = init
+            ll_exchange._EXCHANGES.pop(key, None)
 
 
 def _worker(fn, tp):
@@ -906,6 +943,7 @@ def _worker(fn, tp):
             fn(tp)
     except Exception:
         traceback.print_exc()
+        sys.stderr.flush()
         raise
     return True
 

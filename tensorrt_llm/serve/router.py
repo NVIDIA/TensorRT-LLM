@@ -25,6 +25,7 @@ from abc import ABC, abstractmethod
 from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable,
                     List, Optional)
 
@@ -32,7 +33,8 @@ import aiohttp
 import msgpack
 from blake3 import blake3
 
-from tensorrt_llm.llmapi.disagg_utils import (MetadataServerConfig,
+from tensorrt_llm.llmapi.disagg_utils import (BUILTIN_ROUTER_TYPES,
+                                              MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
@@ -51,7 +53,10 @@ from tensorrt_llm.serve.router_utils import (  # noqa: F401
     KV_CACHE_HASH_ALGO_V2_SHA256_64, KV_CACHE_HASH_ALGOS, BlockHash,
     BlockHashMixin, OpenAIRequest, block_key_hasher, get_request_num_tokens,
     hash_v1_block_key, responses_request_text, truncate_sha256_hash_to_int64)
-from tensorrt_llm.serve.seat_pool import (NoGenerationSeatError, SeatPool,
+from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
+                                          ORDER_SHORTEST_PREVIOUS_TURN,
+                                          SHORTEST_TURN_CAP_FRACTION,
+                                          NoGenerationSeatError, SeatPool,
                                           Waiter, priority_or_default)
 
 _MSGPACK_HEADERS = {"Content-Type": "application/msgpack"}
@@ -388,6 +393,9 @@ class Router(ABC):
     # then runs its select outside the reservation lock that its finish takes, waits for it longer
     # (POOLED_SELECT_TIMEOUT_S), and fails its waiters (fail_waiters) when it stops.
     pooled: bool = False
+    # True for a router that sizes conversations from their turns. Only such a router takes
+    # turn_completed in finish_request and finish_request_by_id.
+    sizes_turns: bool = False
 
     def __init__(
             self,
@@ -418,6 +426,7 @@ class Router(ABC):
         self._server_preparation_func = server_preparation_func
         self._prepared_ready_servers: set[str] = set()
         self._server_reg_tokens: dict[str, int] = {}
+        self._active_prepares: dict[tuple[str, int], int] = {}
         self._next_server_reg_token: int = 0
 
     async def close(self):
@@ -510,31 +519,52 @@ class Router(ABC):
             raise RuntimeError(
                 f"Failed to fetch server info for server {server}") from e
 
+    def _accept_server_info(self, server: str, server_info: dict) -> None:
+        """Validate ``/server_info`` before marking ``server`` prepared and ready."""
+        del server, server_info
+
     async def _prepare_server(self, server: str):
         if server in self._prepared_ready_servers:
             return
         token = self._server_reg_tokens.get(server)
         if token is None:
             # Overlapping prepares of one registration share its token;
-            # only the removal paths drop it.
+            # removal paths or the last failing prepare for a server not in
+            # self._servers drop it.
             self._next_server_reg_token += 1
             token = self._next_server_reg_token
             self._server_reg_tokens[server] = token
+        prep_key = (server, token)
+        self._active_prepares[prep_key] = self._active_prepares.get(
+            prep_key, 0) + 1
         try:
-            if self._server_preparation_func:
-                await self._server_preparation_func(server)
-            server_info = await self._fetch_server_info(
-                server, self._health_check_timeout)
+            try:
+                if self._server_preparation_func:
+                    await self._server_preparation_func(server)
+                server_info = await self._fetch_server_info(
+                    server, self._health_check_timeout)
+            except RuntimeError as e:
+                # swallow the error, if the server becomes ready or is added later, it will be prepared again
+                logger.warning(f"Error preparing server {server}: {e}")
+                return
             if (self._server_reg_tokens.get(server) != token
                     or server in self._prepared_ready_servers):
                 return
+            self._accept_server_info(server, server_info)
             self._server_info[server] = server_info
             logger.info(
                 f"server is ready with info: {self._server_info[server]}")
             self._prepared_ready_servers.add(server)
-        except RuntimeError as e:
-            # swallow the error, if the server becomes ready or is added later, it will be prepared again
-            logger.warning(f"Error preparing server {server}: {e}")
+        finally:
+            remaining = self._active_prepares.get(prep_key, 1) - 1
+            if remaining <= 0:
+                self._active_prepares.pop(prep_key, None)
+                if (server not in self._prepared_ready_servers
+                        and server not in self._servers
+                        and self._server_reg_tokens.get(server) == token):
+                    self._server_reg_tokens.pop(server, None)
+            else:
+                self._active_prepares[prep_key] = remaining
 
     async def refresh_server_infos(self) -> None:
         """Refresh cached ``/server_info`` snapshots for already-prepared servers.
@@ -603,6 +633,13 @@ class Router(ABC):
     def _unstage_server(self, server: str) -> None:
         pass
 
+    def _unstage_if_idle(self, server: str) -> None:
+        token = self._server_reg_tokens.get(server)
+        if (server not in self._servers
+                and server not in self._prepared_ready_servers and
+            (token is None or (server, token) not in self._active_prepares)):
+            self._unstage_server(server)
+
     async def add_server(self, server: str) -> bool:
         if server in self._servers:
             logger.warning(f"Server {server} already exists")
@@ -611,13 +648,16 @@ class Router(ABC):
             self._stage_server(server)
         try:
             await self._prepare_server(server)
+        except asyncio.CancelledError:
+            self._unstage_if_idle(server)
+            raise
         except Exception:
             async with self._lock:
-                self._unstage_server(server)
+                self._unstage_if_idle(server)
             raise
         if server not in self._prepared_ready_servers:
             async with self._lock:
-                self._unstage_server(server)
+                self._unstage_if_idle(server)
             logger.warning(
                 f"Server {server} was not added because preparation failed")
             return False
@@ -1103,8 +1143,10 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     round-robin among ties); otherwise it waits in one queue (:class:`SeatPool`), and
     each finished request gives its seat to the first waiter in order: the highest
     request priority first, ties in arrival order, and with ``max_queue_wait_s`` the
-    requests that waited that long first. In disaggregated serving the coordinator owns
-    the queue; its ``select`` waits for the seat outside the reservation lock.
+    requests that waited that long first. With queue_order shortest_previous_turn, the
+    waiters that are not aged go by their conversation's previous seat time instead (see
+    :mod:`seat_pool`). In disaggregated serving the coordinator owns the queue; its
+    ``select`` waits for the seat outside the reservation lock.
 
     A request whose context phase has finished (``disaggregated_params.orig_elapsed_s``
     set) ages from its arrival at the orchestrator. With ``kv_transfer_timeout_ms`` every
@@ -1134,6 +1176,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                  max_requests_per_server: int = 1,
                  max_queue_wait_s: Optional[float] = None,
                  kv_transfer_timeout_ms: Optional[float] = None,
+                 queue_order: Optional[str] = None,
                  **kwargs: Any) -> None:
         if server_role != ServerRole.GENERATION:
             raise ValueError(
@@ -1161,7 +1204,11 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             max_requests_per_server,
             max_queue_wait_s,
             kv_transfer_timeout_s=(None if kv_transfer_timeout_ms is None else
-                                   kv_transfer_timeout_ms / 1000.0))
+                                   kv_transfer_timeout_ms / 1000.0),
+            order=ORDER_PRIORITY if queue_order is None else queue_order)
+        self._by_previous_turn = (
+            self._pool.order == ORDER_SHORTEST_PREVIOUS_TURN)
+        self._warned_unsized_key = False
         # The server state each granted seat was taken from, by request id.
         self._seat_state: dict[int, ServerState] = {}
         # Removed servers that still have seated requests, by server.
@@ -1182,13 +1229,24 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     def _warn_if_cap_exceeds_kv_timeout(
             self, kv_transfer_timeout_ms: Optional[float]) -> None:
         max_queue_wait_s = self._pool.max_wait_s
-        if (max_queue_wait_s is not None and kv_transfer_timeout_ms is not None
-                and max_queue_wait_s * 1000.0 > kv_transfer_timeout_ms):
+        if max_queue_wait_s is None or kv_transfer_timeout_ms is None:
+            return
+        if max_queue_wait_s * 1000.0 > kv_transfer_timeout_ms:
             logger.warning(
                 f"max_queue_wait_s ({max_queue_wait_s} s) exceeds the context "
                 f"servers' kv_transfer_timeout_ms ({kv_transfer_timeout_ms} "
                 f"ms): a request fails at that timeout before the cap can "
                 f"move it ahead")
+        elif self._by_previous_turn and max_queue_wait_s * 1000.0 > (
+                SHORTEST_TURN_CAP_FRACTION * kv_transfer_timeout_ms):
+            logger.warning(
+                f"max_queue_wait_s ({max_queue_wait_s} s) is more than "
+                f"{SHORTEST_TURN_CAP_FRACTION:.0%} of the context servers' "
+                f"kv_transfer_timeout_ms ({kv_transfer_timeout_ms} ms): with "
+                f"queue_order shortest_previous_turn, a conversation whose "
+                f"previous turn was long waits the cap and then for a seat to "
+                f"free, and can fail at that timeout first; keep the cap at "
+                f"or below {SHORTEST_TURN_CAP_FRACTION:.0%} of it")
 
     def set_context_router(self, context_router: Router) -> None:
         """Bound the seat wait by the KV transfer timeout the context servers report."""
@@ -1286,13 +1344,33 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         params = getattr(request, "disaggregated_params", None)
         return getattr(params, "orig_elapsed_s", None)
 
+    def _conversation_id(self, request: OpenAIRequest) -> Optional[str]:
+        """The request's routing id with shortest_previous_turn, else None.
+
+        An id the server generated for one request (a sub-agent call with only its
+        parent's header) names no conversation.
+        """
+        params = getattr(request, "conversation_params", None)
+        if not self._by_previous_turn or params is None:
+            return None
+        if (getattr(params, "generated_for_one_request", False)
+                and getattr(params, "subagent_affinity_id", None) is None):
+            return None
+        return get_request_routing_id(request)
+
     def routing_key(self, request: OpenAIRequest) -> dict:
-        """The parent's key plus the priority and, past the context phase, ``orig_elapsed_s``."""
+        """The parent's key plus the priority and, past the context phase, ``orig_elapsed_s``.
+
+        With shortest_previous_turn, also conversation_id (see _conversation_id).
+        """
         key = super().routing_key(request)
         key["priority"] = priority_or_default(self._request_priority(request))
         orig_elapsed_s = self._orig_elapsed_s(request)
         if orig_elapsed_s is not None:
             key["orig_elapsed_s"] = orig_elapsed_s
+        if self._by_previous_turn:
+            # Present even when None: the coordinator checks that the worker sizes requests.
+            key["conversation_id"] = self._conversation_id(request)
         return key
 
     def _on_servers_updated(self, old_servers: list[str],
@@ -1371,7 +1449,8 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                        priority: Optional[float],
                        exclude_server: Optional[str],
                        orig_elapsed_s: Optional[float] = None,
-                       by_id: bool = False) -> str:
+                       by_id: bool = False,
+                       conversation_id: Optional[str] = None) -> str:
         """Wait for a seat and return its server.
 
         A repeated call for a request that holds a seat returns that seat; one for a
@@ -1395,7 +1474,8 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 self._refresh_kv_timeout()
                 waiter = self._pool.add(
                     rid, priority, exclude_server,
-                    asyncio.get_running_loop().create_future(), orig_elapsed_s)
+                    asyncio.get_running_loop().create_future(), orig_elapsed_s,
+                    conversation_id)
             waiter.holders += 1
             await self._dispatch_locked()
             waiter.arriving = False
@@ -1415,12 +1495,19 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                     if (waiter.future.done() and not waiter.future.cancelled()
                             and waiter.future.exception() is None):
                         # Placed, but nobody will use the seat: give it back.
-                        await self._release_locked(rid)
+                        await self._release_locked(rid, success=False)
                     elif self._pool.remove(rid) is not None:
                         waiter.future.cancel()
             raise
 
-    async def _release_locked(self, rid: int) -> None:
+    @property
+    def sizes_turns(self) -> bool:
+        return self._by_previous_turn
+
+    async def _release_locked(self,
+                              rid: int,
+                              success: bool = True,
+                              turn_completed: Optional[bool] = None) -> None:
         server = self._req_routing_table.pop(rid, None)
         if server is None:
             # Finished before its placement: drop it from the queue.
@@ -1430,6 +1517,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                     ValueError(
                         "generation request finished while waiting for a seat"))
             return
+        self._pool.record_finish(rid, success, turn_completed)
         # Release on the state the seat was taken from, even if its server has
         # left (and maybe rejoined) since.
         state = self._seat_state.pop(rid, None)
@@ -1446,20 +1534,23 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
         self._validate_servers_available()
-        server = await self._acquire(id(request),
-                                     self._request_priority(request),
-                                     exclude_server,
-                                     self._orig_elapsed_s(request))
+        server = await self._acquire(
+            id(request),
+            self._request_priority(request),
+            exclude_server,
+            self._orig_elapsed_s(request),
+            conversation_id=self._conversation_id(request))
         return server, {"server_info": self._server_info.get(server, {})}
 
     async def finish_request(self,
                              request: OpenAIRequest,
                              session: Optional[aiohttp.ClientSession] = None,
                              success: bool = True,
-                             req_id: Optional[int] = None) -> None:
-        del session, success, req_id
+                             req_id: Optional[int] = None,
+                             turn_completed: Optional[bool] = None) -> None:
+        del session, req_id
         async with self._lock:
-            await self._release_locked(id(request))
+            await self._release_locked(id(request), success, turn_completed)
 
     async def get_next_server_by_key(
             self,
@@ -1472,24 +1563,36 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 "request ID")
         self._validate_servers_available()
         routing_key = routing_key or {}
-        server = await self._acquire(req_id,
-                                     routing_key.get("priority"),
-                                     exclude_server,
-                                     routing_key.get("orig_elapsed_s"),
-                                     by_id=True)
+        if (self._by_previous_turn and "conversation_id" not in routing_key
+                and not self._warned_unsized_key):
+            self._warned_unsized_key = True
+            logger.warning(
+                "queue_order is shortest_previous_turn, but a /select routing key "
+                "has no conversation_id: the worker's generation router does not "
+                "set queue_order shortest_previous_turn, so its requests keep "
+                "their arrival position; give the workers the same router config"
+            )
+        server = await self._acquire(
+            req_id,
+            routing_key.get("priority"),
+            exclude_server,
+            routing_key.get("orig_elapsed_s"),
+            by_id=True,
+            conversation_id=routing_key.get("conversation_id"))
         return server, {
             "server_info": self._server_info.get(server, {})
         }, req_id
 
-    async def finish_request_by_id(self,
-                                   req_id: Optional[int],
-                                   success: bool = True) -> None:
-        del success
+    async def finish_request_by_id(
+            self,
+            req_id: Optional[int],
+            success: bool = True,
+            turn_completed: Optional[bool] = None) -> None:
         if req_id is None:
             return
         async with self._lock:
             self._remember_finished_locked(req_id)
-            await self._release_locked(req_id)
+            await self._release_locked(req_id, success, turn_completed)
 
     def _remember_finished_locked(self, rid: int) -> None:
         now = time.monotonic()
@@ -1606,12 +1709,8 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         worker_tpb = self._server_info.get(server, {}).get("tokens_per_block")
         return worker_tpb is None or worker_tpb == self._tokens_per_block
 
-    async def _prepare_server(self, server: str):
-        await super()._prepare_server(server)
-        if server not in self._prepared_ready_servers:
-            return
-        info = self._server_info.get(server, {})
-        worker_tpb = info.get("tokens_per_block")
+    def _accept_server_info(self, server: str, server_info: dict) -> None:
+        worker_tpb = server_info.get("tokens_per_block")
         if worker_tpb is not None and getattr(self, "_tpb_auto", False):
             if worker_tpb != self._tokens_per_block:
                 logger.info(
@@ -1623,8 +1722,6 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             larger = max(worker_tpb, self._tokens_per_block)
             smaller = min(worker_tpb, self._tokens_per_block)
             if larger % smaller != 0:
-                self._prepared_ready_servers.discard(server)
-                self._server_info.pop(server, None)
                 raise RuntimeError(
                     f"tokens_per_block mismatch on {server}: "
                     f"router={self._tokens_per_block} worker={worker_tpb} are not divisible. "
@@ -1635,7 +1732,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 "KV events from worker cannot align with router block hashes; "
                 "skipping event polling and relying on routed-block tracking "
                 "for hit rate.", server, self._tokens_per_block, worker_tpb)
-        worker_algo = info.get("kv_cache_hash_algo")
+        worker_algo = server_info.get("kv_cache_hash_algo")
         known_algos = {
             KV_CACHE_HASH_ALGO_V1,
             KV_CACHE_HASH_ALGO_V2,
@@ -1647,8 +1744,6 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 f"{server} did not expose kv_cache_hash_algo in /server_info; "
                 f"router will assume {KV_CACHE_HASH_ALGO_DEFAULT}.")
         elif worker_algo not in known_algos:
-            self._prepared_ready_servers.discard(server)
-            self._server_info.pop(server, None)
             raise RuntimeError(
                 f"Unknown kv_cache_hash_algo on {server}: {worker_algo!r}. "
                 f"Router supports {sorted(known_algos)}.")
@@ -3265,6 +3360,7 @@ class CoordinatorDelegatingRouter(Router):
         self._request_timeout_s = request_timeout_s
         # A pooled router's /select waits in the coordinator for a free seat.
         self.pooled = local_router.pooled
+        self.sizes_turns = local_router.sizes_turns
         self._select_timeout_s = (POOLED_SELECT_TIMEOUT_S
                                   if self.pooled else request_timeout_s)
         # Ask /select for the output-length prediction (output_length_prediction).
@@ -3518,7 +3614,8 @@ class CoordinatorDelegatingRouter(Router):
                              request: OpenAIRequest,
                              session: Optional[aiohttp.ClientSession] = None,
                              success: bool = True,
-                             req_id: Optional[int] = None):
+                             req_id: Optional[int] = None,
+                             turn_completed: Optional[bool] = None):
         # /finish only releases coordinator bookkeeping, so enqueue it off the
         # request path. A fixed worker pool bounds tasks and connections during a
         # coordinator outage; overflow relies on coordinator-side expiration.
@@ -3526,7 +3623,7 @@ class CoordinatorDelegatingRouter(Router):
         req_id = self._request_id(request, req_id)
         self._ensure_finish_workers()
         try:
-            self._finish_queue.put_nowait((req_id, success))
+            self._finish_queue.put_nowait((req_id, success, turn_completed))
         except asyncio.QueueFull:
             # Non-pooled only (the pooled queue is unbounded).
             self._dropped_finishes += 1
@@ -3601,9 +3698,8 @@ class CoordinatorDelegatingRouter(Router):
                     for _ in batch:
                         self._finish_queue.task_done()
             else:
-                req_id, success = first
                 try:
-                    await self._finish_async(req_id, success)
+                    await self._finish_async(*first)
                 finally:
                     self._finish_queue.task_done()
 
@@ -3616,14 +3712,18 @@ class CoordinatorDelegatingRouter(Router):
             body = raw_body.decode(errors="replace")
         return body.get("error", body) if isinstance(body, dict) else body
 
-    async def _finish_batch_async(self, batch: list[tuple[int, bool]]) -> None:
-        """POST a batched ``/finish`` payload with retries and single-item fallback."""
+    async def _finish_batch_async(self, batch: list[tuple]) -> None:
+        """POST a batched ``/finish`` payload with retries and single-item fallback.
+
+        Each item is `(req_id, success)` or `(req_id, success, turn_completed)`. Only a router that is
+        not pooled batches, so no batched item has a turn_completed.
+        """
         _t0 = time.monotonic()
         try:
             payload = msgpack.packb(
                 {
                     "role": self._role,
-                    "items": [[rid, ok] for rid, ok in batch],
+                    "items": [[item[0], item[1]] for item in batch],
                 },
                 use_bin_type=True,
             )
@@ -3656,8 +3756,8 @@ class CoordinatorDelegatingRouter(Router):
                             f"coordinator /finish batch returned {resp.status}: {error}"
                         )
                 if fallback_single:
-                    for rid, ok in batch:
-                        await self._finish_async(rid, ok)
+                    for item in batch:
+                        await self._finish_async(*item)
                     return
                 self._finish_batch_lat.record(time.monotonic() - _t0)
                 return
@@ -3675,7 +3775,10 @@ class CoordinatorDelegatingRouter(Router):
                     f"{attempt} failed: {e}; retrying")
                 await asyncio.sleep(delay)
 
-    async def _finish_async(self, req_id: int, success: bool):
+    async def _finish_async(self,
+                            req_id: int,
+                            success: bool,
+                            turn_completed: Optional[bool] = None):
         """POST /finish with retries.
 
         A non-pooled finish only corrects a soft load counter and gives up after
@@ -3694,9 +3797,16 @@ class CoordinatorDelegatingRouter(Router):
                         f"{self._coordinator_url}/finish",
                         data=msgpack.packb(
                             {
-                                "role": self._role,
-                                "req_id": req_id,
-                                "success": success
+                                "role":
+                                self._role,
+                                "req_id":
+                                req_id,
+                                "success":
+                                success,
+                                # Only a router that sizes turns sends it.
+                                **({} if turn_completed is None else {
+                                       "turn_completed": turn_completed
+                                   }),
                             },
                             use_bin_type=True),
                         headers=_MSGPACK_HEADERS,
@@ -3755,8 +3865,16 @@ class CoordinatorDelegatingRouter(Router):
         await self._local.close()
 
 
-_BUILTIN_ROUTER_NAMES = frozenset(
-    {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
+_BUILTIN_ROUTERS: MappingProxyType[str, type[Router]] = MappingProxyType({
+    "round_robin":
+    RoundRobinRouter,
+    "load_balancing":
+    LoadBalancingRouter,
+    "kv_cache_aware":
+    KvCacheAwareRouter,
+    "conversation":
+    ConversationRouter,
+})
 _CUSTOM_ROUTERS_LOCK = threading.RLock()
 _CUSTOM_ROUTERS: dict[str, type[Router]] = {}
 
@@ -3771,7 +3889,25 @@ def _validate_custom_router_cls(router_cls: object, name: str) -> type[Router]:
         raise ValueError(
             f"Custom router {name!r} must be a concrete subclass of Router, "
             f"got {router_cls!r}")
+    if router_cls.__module__ == __name__:
+        raise ValueError(
+            f"Built-in router class {router_cls.__name__!r} cannot be "
+            "registered or loaded as a custom router; use one of "
+            f"{sorted(BUILTIN_ROUTER_TYPES)} instead (use 'load_balancing' "
+            "with max_requests_per_server for pooled routing)")
     return router_cls
+
+
+def _accepts_kwarg(router_cls: type[Router], name: str) -> bool:
+    try:
+        params = inspect.signature(router_cls.__init__).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD or (
+        p.name == name and p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )) for p in params)
 
 
 def register_router(
@@ -3792,7 +3928,7 @@ def register_router(
     if ":" in normalized:
         raise ValueError(f"Custom router name {name!r} must not contain ':' "
                          "(reserved for module:Class plugin specs)")
-    if normalized in _BUILTIN_ROUTER_NAMES:
+    if normalized in BUILTIN_ROUTER_TYPES:
         raise ValueError(f"Cannot override built-in router type {normalized!r}")
 
     def _register(cls: type[Router]) -> type[Router]:
@@ -3836,6 +3972,12 @@ def _load_router_plugin(spec: str) -> type[Router]:
         raise ValueError(
             f"Invalid custom router plugin spec {spec!r}; expected "
             "'package.module:ClassName'")
+    if module_path == __name__:
+        raise ValueError(
+            f"Built-in router module {module_path!r} cannot be loaded as a "
+            f"custom router plugin; use one of {sorted(BUILTIN_ROUTER_TYPES)} "
+            "instead (use 'load_balancing' with max_requests_per_server for "
+            "pooled routing)")
     try:
         module = importlib.import_module(module_path)
     except Exception as exc:
@@ -3867,7 +4009,8 @@ def create_router(
         metadata_server_cfg: Optional metadata server configuration.
         metadata_server: Optional initialized metadata server mapping.
         server_preparation_func: Optional async preparation hook per server.
-        disagg_node_id: Disaggregated orchestrator node index.
+        disagg_node_id: Disaggregated orchestrator node index; forwarded when
+            the router constructor accepts ``disagg_node_id`` or ``**kwargs``.
 
     Returns:
         Router: An instance of the requested router type.
@@ -3875,26 +4018,20 @@ def create_router(
     Raises:
         ValueError: If an unsupported or invalid router type/configuration is provided.
     """
-    router_map: dict[str, type[Router]] = {
-        "round_robin": RoundRobinRouter,
-        "load_balancing": LoadBalancingRouter,
-        "kv_cache_aware": KvCacheAwareRouter,
-        "conversation": ConversationRouter,
-    }
     router_type = router_config.type if router_config else "round_robin"
     if not isinstance(router_type, str) or not router_type.strip():
         raise ValueError(f"Unsupported router type: {router_type!r}")
     router_type_stripped = router_type.strip()
     router_key = router_type_stripped.lower()
     with _CUSTOM_ROUTERS_LOCK:
-        router_class = router_map.get(router_key) or _CUSTOM_ROUTERS.get(
+        router_class = _BUILTIN_ROUTERS.get(router_key) or _CUSTOM_ROUTERS.get(
             router_key)
         custom_names = sorted(_CUSTOM_ROUTERS.keys())
     if router_class is None and ":" in router_type_stripped:
         router_class = _load_router_plugin(router_type_stripped)
 
     if router_class is None:
-        supported = list(router_map.keys()) + custom_names
+        supported = list(_BUILTIN_ROUTERS.keys()) + custom_names
         raise ValueError(
             f"Unsupported router type: {router_type}. "
             f"Supported types are: {supported} (or 'module.path:ClassName')")
@@ -3902,8 +4039,7 @@ def create_router(
     if "args" in extra_args:
         raise ValueError("Place router options directly under router, "
                          "without a nested args mapping")
-    if not (isinstance(router_class, type)
-            and issubclass(router_class, ConversationRouter)):
+    if not issubclass(router_class, ConversationRouter):
         for key in ("active_kv_ttl_s", "active_kv_inflight_weight"):
             if key in extra_args:
                 raise ValueError(f"{key} requires the conversation router, "
@@ -3913,7 +4049,12 @@ def create_router(
             raise ValueError("max_requests_per_server needs the load_balancing "
                              f"router, not {router_type}")
         router_class = PooledLoadBalancingRouter
-    extra_args["disagg_node_id"] = disagg_node_id
+    if _accepts_kwarg(router_class, "disagg_node_id"):
+        extra_args["disagg_node_id"] = disagg_node_id
+    elif disagg_node_id != 0 and issubclass(router_class, ConversationRouter):
+        logger.warning(
+            "Custom ConversationRouter %s does not accept disagg_node_id; "
+            "ignoring disagg_node_id=%d", router_class.__name__, disagg_node_id)
 
     return router_class(router_config.server_role if router_config else None,
                         servers,
