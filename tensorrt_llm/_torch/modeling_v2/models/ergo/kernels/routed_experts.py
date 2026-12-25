@@ -58,6 +58,8 @@ _QUEUE = 8
 _QUEUE_READERS = 2 + _EPI_WARPS
 # Launches of at most this many units per CTA keep the fixed assignment: claiming does not pay there.
 _STATIC_ROUNDS = 3
+# K blocks per pipeline slot of the short launcher: each slot costs one barrier round trip per warp.
+_SHORT_GROUP = 2
 
 
 # ---------------------------------------------------------------------- inline PTX
@@ -444,6 +446,7 @@ class ErgoRoutedExpertsKernel:
         dynamic: after its first unit, each CTA claims the next unit from a global counter, so CTAs that
             finish early take the remaining work instead of a fixed share of it. Launches of at most
             ``_STATIC_ROUNDS`` units per CTA keep the fixed assignment.
+        group: K blocks per pipeline slot; the warps wait, signal and fence once per slot.
     """
 
     def __init__(
@@ -459,8 +462,10 @@ class ErgoRoutedExpertsKernel:
         enable_pdl: bool,
         early_tma: bool = False,
         dynamic: bool = False,
+        group: int = 1,
     ) -> None:
         assert n_tile in SUPPORTED_N_TILES, n_tile
+        assert group in (1, 2) and hidden % (KBLK * group) == 0 and inter % (KBLK * group) == 0
         assert 2 <= local_experts <= 64 and local_experts % 2 == 0, local_experts
         assert (
             hidden % MMA_M == 0 and inter % MMA_M == 0 and hidden % KBLK == 0 and inter % KBLK == 0
@@ -489,7 +494,9 @@ class ErgoRoutedExpertsKernel:
         self.epi_bytes = self.epi_n * MMA_M * 2
         cap = smem_capacity or utils.get_smem_capacity_in_bytes("sm_100")
         reserve = 4096 + self.epi_bytes + self.route["bytes"]
-        self.num_stages = max(2, min(max_stages, (cap - reserve) // stage))
+        self.num_stages = max(2, min(max_stages, (cap - reserve) // stage)) // group * group
+        assert self.num_stages >= 2 * group
+        self.group = group
         # one CTA per SM at any stage count: the launch asks for more than half the SM's shared memory
         self.smem_floor = cap // 2 + 1024
         cols = 2 * n_tile + 32
@@ -980,7 +987,8 @@ class ErgoRoutedExpertsKernel:
     def _produce_weights(self, st, tiled_mma, tma_a1, mA1, tma_sfa1, mSFA1, tma_a2, mA2, tma_sfa2, mSFA2,
                          a_layout, sfa_layout, cl, rbase: Int32, nt: Int32, bid: Int32, nctas: Int32,
                          queue: Int64):  # fmt: skip
-        S = self.num_stages
+        G = self.group
+        P = self.num_stages // G
         full, empty = st.full.data_ptr(), st.empty.data_ptr()
         tAsA1, tAgA1, tAsSFA1, tAgSFA1 = self._a_partition(
             st, tiled_mma, tma_a1, mA1, tma_sfa1, mSFA1, a_layout, sfa_layout, cl
@@ -997,28 +1005,30 @@ class ErgoRoutedExpertsKernel:
             fc2, c, mi = self._unit(u, n1)
             e, _rows, _row0 = self._tile(rbase, c)
             if fc2:
-                for kk in cutlass.range(0, self.kt2, 1, unroll=1):
-                    s = g % S
-                    if g >= S:
-                        cute.arch.mbarrier_wait(empty + s, ((g // S) & 1) ^ 1)
+                for kk in cutlass.range(0, self.kt2 // G, 1, unroll=1):
+                    p = g % P
+                    if g >= P:
+                        cute.arch.mbarrier_wait(empty + p, ((g // P) & 1) ^ 1)
                     with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(full + s, self.tx_bytes)
-                    cute.copy(tma_a2, tAgA2[(None, mi, kk, e)], tAsA2[(None, s)], tma_bar_ptr=full + s,
-                              cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
-                    cute.copy(tma_sfa2, tAgSFA2[(None, mi, kk, e)], tAsSFA2[(None, s)], tma_bar_ptr=full + s,
-                              cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
+                        cute.arch.mbarrier_arrive_and_expect_tx(full + p, self.tx_bytes * G)
+                    for gi in cutlass.range_constexpr(G):
+                        cute.copy(tma_a2, tAgA2[(None, mi, kk * G + gi, e)], tAsA2[(None, p * G + gi)],
+                                  tma_bar_ptr=full + p, cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
+                        cute.copy(tma_sfa2, tAgSFA2[(None, mi, kk * G + gi, e)], tAsSFA2[(None, p * G + gi)],
+                                  tma_bar_ptr=full + p, cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
                     g += 1
             else:
-                for kk in cutlass.range(0, self.kt1, 1, unroll=1):
-                    s = g % S
-                    if g >= S:
-                        cute.arch.mbarrier_wait(empty + s, ((g // S) & 1) ^ 1)
+                for kk in cutlass.range(0, self.kt1 // G, 1, unroll=1):
+                    p = g % P
+                    if g >= P:
+                        cute.arch.mbarrier_wait(empty + p, ((g // P) & 1) ^ 1)
                     with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(full + s, self.tx_bytes)
-                    cute.copy(tma_a1, tAgA1[(None, mi, kk, e)], tAsA1[(None, s)], tma_bar_ptr=full + s,
-                              cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
-                    cute.copy(tma_sfa1, tAgSFA1[(None, mi, kk, e)], tAsSFA1[(None, s)], tma_bar_ptr=full + s,
-                              cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
+                        cute.arch.mbarrier_arrive_and_expect_tx(full + p, self.tx_bytes * G)
+                    for gi in cutlass.range_constexpr(G):
+                        cute.copy(tma_a1, tAgA1[(None, mi, kk * G + gi, e)], tAsA1[(None, p * G + gi)],
+                                  tma_bar_ptr=full + p, cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
+                        cute.copy(tma_sfa1, tAgSFA1[(None, mi, kk * G + gi, e)], tAsSFA1[(None, p * G + gi)],
+                                  tma_bar_ptr=full + p, cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
                     g += 1
             w += 1
             u = self._claim(st, w, u, nctas, end, queue)
@@ -1033,7 +1043,8 @@ class ErgoRoutedExpertsKernel:
         The warp skips invalid rows. FC1 reads token rows from ``x``.
         FC2 waits for all FC1 units of the tile before it reads route rows from ``h``.
         Each lane signals the full barrier when its copies finish."""
-        S = self.num_stages
+        G = self.group
+        P = self.num_stages // G
         n_tile = self.n_tile
         cpl = n_tile * (KBLK // 16) // 32  # 16-byte chunks per lane and stage
         full, empty = st.full.data_ptr(), st.empty.data_ptr()
@@ -1086,27 +1097,30 @@ class ErgoRoutedExpertsKernel:
                             _trap()
                         v = _ld_acquire_b32(done1_addr + Int64(c) * 4)
                     ready = c
-            for kk in cutlass.range(0, kt, 1, unroll=1):
-                s = g % S
-                if g >= S:
-                    cute.arch.mbarrier_wait(empty + s, ((g // S) & 1) ^ 1)
-                b_stage = sb_base + s * self.b_stage_bytes
-                for i in cutlass.range_constexpr(cpl):
-                    if ok[i]:
-                        idx = lane + 32 * i
-                        n = idx // 8
-                        ch = idx % 8
-                        dst = b_stage + (n // 8) * 1024 + (n % 8) * 128 + ((ch ^ (n % 8)) * 16)
-                        _cp_async_16(dst, src[i] + Int64(kk * KBLK))
-                if sf_ok:
-                    # the row's word of the scale atom: (n % 32) * 16 + (n // 32) * 4, n = lane < 32
-                    dst = sfb_base + s * SF_STAGE_BYTES + lane * 16
-                    if fc2:
-                        _cp_async_16(dst, sf_src + Int64(kk) * (n_tile * 16))
-                    else:
-                        _cp_async_4(dst, sf_src + Int64(kk * (KBLK // SF_VEC)))
-                # the stage's full barrier gets one arrival per lane once that lane's copies landed
-                cute.arch.cp_async_mbarrier_arrive_noinc(full + s)
+            for kk in cutlass.range(0, kt // G, 1, unroll=1):
+                p = g % P
+                if g >= P:
+                    cute.arch.mbarrier_wait(empty + p, ((g // P) & 1) ^ 1)
+                for gi in cutlass.range_constexpr(G):
+                    s = p * G + gi
+                    k = kk * G + gi
+                    b_stage = sb_base + s * self.b_stage_bytes
+                    for i in cutlass.range_constexpr(cpl):
+                        if ok[i]:
+                            idx = lane + 32 * i
+                            n = idx // 8
+                            ch = idx % 8
+                            dst = b_stage + (n // 8) * 1024 + (n % 8) * 128 + ((ch ^ (n % 8)) * 16)
+                            _cp_async_16(dst, src[i] + Int64(k * KBLK))
+                    if sf_ok:
+                        # the row's word of the scale atom: (n % 32) * 16 + (n // 32) * 4, n = lane < 32
+                        dst = sfb_base + s * SF_STAGE_BYTES + lane * 16
+                        if fc2:
+                            _cp_async_16(dst, sf_src + Int64(k) * (n_tile * 16))
+                        else:
+                            _cp_async_4(dst, sf_src + Int64(k * (KBLK // SF_VEC)))
+                # the slot's full barrier gets one arrival per lane once that lane's copies landed
+                cute.arch.cp_async_mbarrier_arrive_noinc(full + p)
                 g += 1
             w += 1
             u = self._take(st, w, u, nctas, end)
@@ -1115,7 +1129,8 @@ class ErgoRoutedExpertsKernel:
     @cute.jit
     def _mma(self, st, tiled_mma, a_layout, b_layout, sfa_layout, sfb_layout, nt: Int32, bid: Int32,
              nctas: Int32):  # fmt: skip
-        S = self.num_stages
+        G = self.group
+        P = self.num_stages // G
         full, empty = st.full.data_ptr(), st.empty.data_ptr()
         acc_full, acc_empty = st.acc_full.data_ptr(), st.acc_empty.data_ptr()
         cute.arch.mbarrier_wait(st.tmem_ready, 0)
@@ -1163,21 +1178,23 @@ class ErgoRoutedExpertsKernel:
             _tmem_fence_after()  # Finish the epilogue's reads before reusing the accumulator.
             tAcc = tAcc_base[(None, None, None, a)]
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-            for _kk in cutlass.range(0, kt, 1, unroll=1):
-                s = g % S
-                cute.arch.mbarrier_wait(full + s, (g // S) & 1)
+            for _kk in cutlass.range(0, kt // G, 1, unroll=1):
+                p = g % P
+                cute.arch.mbarrier_wait(full + p, (g // P) & 1)
                 # the token rows came through cp.async (generic proxy): order them before the MMA reads
                 cute.arch.fence_proxy("async.shared", space="cta")
-                cute.copy(s2t_sfa, tCsSFA[(None, None, None, None, s)], tCtSFA_s2t)
-                cute.copy(s2t_sfb, tCsSFB[(None, None, None, None, s)], tCtSFB_s2t)
-                for kp in cutlass.range_constexpr(nkp):
-                    tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
-                    tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
-                    cute.gemm(tiled_mma, tAcc[(None, 0, 0)], tCrA[(None, 0, kp, s)], tCrB[(None, 0, kp, s)],
-                              tAcc[(None, 0, 0)])  # fmt: skip
-                    tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                for gi in cutlass.range_constexpr(G):
+                    s = p * G + gi
+                    cute.copy(s2t_sfa, tCsSFA[(None, None, None, None, s)], tCtSFA_s2t)
+                    cute.copy(s2t_sfb, tCsSFB[(None, None, None, None, s)], tCtSFB_s2t)
+                    for kp in cutlass.range_constexpr(nkp):
+                        tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                        tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                        cute.gemm(tiled_mma, tAcc[(None, 0, 0)], tCrA[(None, 0, kp, s)], tCrB[(None, 0, kp, s)],
+                                  tAcc[(None, 0, 0)])  # fmt: skip
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                 with cute.arch.elect_one():
-                    tcgen05.commit(empty + s)
+                    tcgen05.commit(empty + p)
                 g += 1
             with cute.arch.elect_one():
                 tcgen05.commit(acc_full + a)
@@ -1365,12 +1382,19 @@ def _compile_routed_experts(
     *,
     early_tma: bool = False,
     dynamic: bool = False,
+    group: int = 1,
 ) -> Callable:
     """Compile the launcher for one load-time shape bucket."""
     from cutlass.cute.runtime import make_fake_stream
 
     kernel = ErgoRoutedExpertsKernel(
-        n_tile, local_experts, max_rows, enable_pdl=enable_pdl, early_tma=early_tma, dynamic=dynamic
+        n_tile,
+        local_experts,
+        max_rows,
+        enable_pdl=enable_pdl,
+        early_tma=early_tma,
+        dynamic=dynamic,
+        group=group,
     )
     a = Int64(1 << 20)
     return cute.compile(
@@ -1452,7 +1476,12 @@ class DecodeExpertPlan:
                 prefill,
                 max_rows,
                 _compile_routed_experts(
-                    _SMALL_TILE, local_experts, short_rows, enable_pdl, dynamic=True
+                    _SMALL_TILE,
+                    local_experts,
+                    short_rows,
+                    enable_pdl,
+                    dynamic=True,
+                    group=_SHORT_GROUP,
                 )
                 if short_rows
                 else None,
