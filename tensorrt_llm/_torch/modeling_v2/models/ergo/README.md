@@ -69,11 +69,12 @@ Each GB300 tray contains four GPUs. Attention TP across trays requires one NVLin
 | `default` | One GB300 tray or four GPUs on one B300 node | TP4 or DP4 | 16 / 2 or 64 / 8 | 64 |
 | `default` | One eight-GPU B300 node | TP8 or DP8 | 8 / 1 or 64 / 8 | 32 |
 | `tep8` | Two GB300 trays | TP8 | 8 / 1 | 32 |
-| `tep16` | Four GB300 trays, aggregate DSpark with mixed KV | TP16 | 4 / 1 replicated per rank pair | 16 |
+| `tep16` | Four GB300 trays, aggregate DSpark or a single-request generation worker with mixed KV | TP16 | 4 / 1 replicated per rank pair | 16 |
 | `dep8` | Two GB300 trays | DP8 | 64 / 8 | 32 |
 | `dep16` | Four GB300 trays | DP16 | 64 / 8 | 16 |
 
 The `tep8` ModelCore serves aggregate deployments and the mixed-KV TP8 generation worker.
+The `tep16` ModelCore serves aggregate DSpark and the single-request mixed-KV TP16 generation worker.
 The `dep8` and `dep16` ModelCores serve aggregate deployments and the mixed-KV
 context and generation workers, respectively. The TP4 context worker uses `default`.
 
@@ -156,8 +157,12 @@ and fixed native V2 pools with 32-token pages. Use standalone DSpark with
 | --- | --- | --- | --- | --- | --- |
 | Context | TP4 | 4 | 1 | Breakable | 64 |
 | Generation | TP8 | 8 | 2 | Disabled | 128 |
+| Generation | TP16 | 16 | 4 | Disabled | 1 |
 | Context | DP8 | 8 | 2 | Disabled | 32 |
 | Generation | DP16 | 16 | 4 | Disabled | 16 |
+
+The TP16 generation worker runs the [single-request TP16](#single-request-tp16) decode paths.
+Ranks `2r` and `2r + 1` each receive KV head `r` of the target and drafter layers.
 
 **Separate TP4 and TP8 workers.** Start one MPI job per worker, with
 four ranks per GB300 tray. The combined `trtllm-serve disaggregated_mpi_worker`
@@ -630,8 +635,8 @@ At TP16, each rank loads its own copy of the complete KV head. Ranks `2r` and
 
 ### Single-request TP16
 
-These paths use the four-tray aggregate DSpark layout above with attention TP16,
-EP16 and `max_batch_size: 1`. A single active request in a larger batch does
+These paths use the four-tray aggregate DSpark layout above, or the TP16 generation worker,
+with attention TP16, EP16 and `max_batch_size: 1`. A single active request in a larger batch does
 not select them.
 
 * **Prefill.** The router uses dot products for one or two rows and cuBLAS from

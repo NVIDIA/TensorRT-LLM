@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Ergo aggregate TEP16 prefill and DSpark verification on four GB300 trays."""
+"""Ergo TEP16 aggregate DSpark and single-request generation worker on four GB300 trays."""
 
 from __future__ import annotations
 
@@ -17,8 +17,11 @@ from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 from ..core import (
     ErgoDecoder,
+    ErgoModel,
     LayerWeights,
     MixedGlobalModel,
+    PagedModel,
+    StagedDecoder,
     StagedDecodeTarget,
     StagedPrefillTarget,
 )
@@ -161,11 +164,12 @@ class DecodeTarget(StagedDecodeTarget):
         return attend
 
 
-class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
-    """Four-tray DSpark with a sharded vocabulary projection and a replicated KV head."""
+class _SingleRequestDraft(ErgoModel):
+    """Bind the single-request TP16 drafter, verifier and logits gather."""
 
-    step_targets = (PrefillTarget, DecodeTarget)
     _tp16_draft = False
+    # A generation worker has no other path for the drafter's paged context and block writes.
+    _requires_ergo_draft = False
 
     def _build_dspark(self, model_config: ModelConfig, spec_config: DSparkDecodingConfig) -> None:
         super()._build_dspark(model_config, spec_config)
@@ -181,7 +185,14 @@ class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
             self.runtime_hooks = replace(
                 self.runtime_hooks, skip_verify_row_gather=True, limit_per_layer_block_offsets=True
             )
-            self.spec_worker.enable_ergo_draft(self.draft_model)
+            if (
+                not self.spec_worker.enable_ergo_draft(self.draft_model)
+                and self._requires_ergo_draft
+            ):
+                raise ValueError(
+                    "The TP16 generation worker requires the Ergo DSpark drafter: five BF16 "
+                    "Qwen3 layers of width 8192 with TRTLLM attention"
+                )
             if spec_config.enable_penalty:
                 self.spec_worker.enable_fused_logit_edits()
             if (
@@ -209,3 +220,22 @@ class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
         comm = TpMnnvlMemory.get_comm(self.model.model_config.mapping)
         if all(comm.allgather(self._can_bind_ancestral_sampler())):
             self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
+
+
+class ModelingV2ErgoMixedGlobalKV(_SingleRequestDraft, MixedGlobalModel):
+    """Four-tray DSpark with a sharded vocabulary projection and a replicated KV head."""
+
+    step_targets = (PrefillTarget, DecodeTarget)
+
+
+class ModelingV2ErgoMxfp4Sm103Paged(_SingleRequestDraft, PagedModel):
+    """Single-request TP16 generation worker over transferred E4M3 global and BF16 window KV."""
+
+    step_targets = (PrefillTarget, DecodeTarget)
+    _requires_ergo_draft = True
+
+    @classmethod
+    def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:
+        return StagedDecoder(
+            model_config, step_targets=cls.step_targets, mixed_global=True, generation_only=True
+        )

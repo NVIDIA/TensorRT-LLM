@@ -27,6 +27,7 @@ _SMS = frozenset({(10, 3)})
 _Layout = tuple[int, int, bool, int, int]
 _TEP4 = (4, 1, False, 1, 4)
 _TEP8 = (8, 2, False, 1, 8)
+_TEP16 = (16, 4, False, 1, 16)
 _DEP8 = (8, 2, True, 1, 8)
 _DEP16 = (16, 4, True, 1, 16)
 _LAYOUTS = frozenset(
@@ -175,7 +176,7 @@ def _validate_paged_worker(
         )
     graph = args.prefill_cuda_graph_backend.value
     prefill = role == "context" and layout == _TEP4 and graph == "breakable"
-    decode = role == "generation" and layout == _TEP8 and graph == "disabled"
+    decode = role == "generation" and layout in (_TEP8, _TEP16) and graph == "disabled"
     if mapping.enable_attention_dp:
         # Each DP rank holds all heads. Only the prefill worker may admit mixed
         # context requests. Neither worker captures a breakable prefill graph.
@@ -197,13 +198,17 @@ def _validate_paged_worker(
         or not (prefill or decode)
     ):
         raise NoTarget(
-            "Paged Ergo requires a TP4 breakable context worker or a two-tray TP8 generation worker"
+            "Paged Ergo requires a TP4 breakable context worker or a two-tray TP8 or "
+            "four-tray TP16 generation worker"
         )
 
     # The loader resolves the model once for defaults before it sets the serving limits.
     if config.max_batch_size is not None:
         tp = 1 if mapping.enable_attention_dp else mapping.attn_tp_size
-        kv_heads = cfg.num_key_value_heads // tp
+        # A TP16 rank holds one KV head, replicated on its neighbor.
+        kv_heads = max(1, cfg.num_key_value_heads // tp)
+        if layout == _TEP16 and config.max_batch_size != 1:
+            raise NoTarget("Paged TP16 generation requires max_batch_size 1")
         if mapping.enable_attention_dp:
             # The context rank can stage 32 histories and partitions generation into
             # independent request groups. Decode uses up to 128 request/head pairs.
@@ -446,8 +451,8 @@ def route(
             "first_dense_intermediate_size",
         )
     )
-    # Only the four-tray aggregate serves one complete KV head per pair of ranks.
-    replicate_kv = mixed_global and attn_tp == 16 and split[0] == 64 and split[1] == 8
+    # Four-tray mixed KV serves one complete KV head per pair of ranks.
+    replicate_kv = (mixed_global or paged) and attn_tp == 16 and split[0] == 64 and split[1] == 8
     splits_evenly = all(
         isinstance(size, int) and (size % attn_tp == 0 or (index == 1 and replicate_kv))
         for index, size in enumerate(split)
@@ -503,11 +508,11 @@ def route(
     # Mixed KV views bind a fixed page extent for each layer. Pool growth would invalidate it.
     if (mixed_global or paged) and llm_args.kv_cache_config.enable_kv_pool_rebalance:
         raise NoTarget("Ergo global FP8 KV requires fixed pool sizes")
-    tep16 = replicate_kv and layout == (16, 4, False, 1, 16)
+    tep16 = replicate_kv and layout == _TEP16
     breakable = (
         prefill_graph == "breakable"
         and dspark
-        and (layout == _TEP8 or (mixed_global and layout == _TEP4) or tep16)
+        and (layout == _TEP8 or (mixed_global and (layout == _TEP4 or tep16)))
     )
     every = checkpoint.get("global_attention_every_n_layers")
     window = checkpoint.get("local_attention_window")
@@ -758,6 +763,13 @@ def route(
         _validate_paged_worker(model_config, llm_args, layout, raw_role)
 
     if tep16:
+        if paged:
+            from .ergo_mxfp4__sm_103__tep16.modeling import (
+                ModelingV2ErgoMxfp4Sm103Paged as Tep16Generation,
+            )
+
+            model_config.extra_attrs["ergo_chunked_prefill"] = llm_args.enable_chunked_prefill
+            return Tep16Generation
         from .ergo_mxfp4__sm_103__tep16.modeling import ModelingV2ErgoMixedGlobalKV as Tep16GlobalKV
 
         return Tep16GlobalKV
