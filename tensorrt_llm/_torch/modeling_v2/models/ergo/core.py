@@ -162,6 +162,7 @@ if TYPE_CHECKING:
     from .kernels.routed_experts import DecodeExpertPlan
     from .kernels.small_projection import SharedProjectionPlan
     from .ops.moe.context_experts import ContextExperts, DecodeExperts
+    from .ops.moe.decode_placement import DecodePlacement
     from .ops.moe.expert_placement import ExpertPlacement
     from .ops.moe.online_replicas import OnlineReplicas
     from .ops.residual.ergo_gated_residual import VerifyResidualPlan
@@ -264,11 +265,12 @@ class LayerWeights(NamedTuple):
 
 
 class ExpertStep(NamedTuple):
-    """The residual writes quantized inputs directly to the selected expert workspace."""
+    """The residual writes quantized inputs directly to the selected expert workspace.
+    `forward` takes a layer's weights, `x`, `h`, the next norm and the layer's index."""
 
     inputs: tuple[torch.Tensor, torch.Tensor]
     forward: Callable[
-        [LayerWeights, torch.Tensor, torch.Tensor, torch.Tensor],
+        [LayerWeights, torch.Tensor, torch.Tensor, torch.Tensor, int],
         tuple[torch.Tensor, torch.Tensor],
     ]
 
@@ -608,6 +610,7 @@ class ErgoDecoder(DecoderModel):
         self._decode: "LayerTarget | None" = None
         self._decode_experts: DecodeExperts | None = None
         self._expert_placement: ExpertPlacement | None = None
+        self._decode_placement: DecodePlacement | None = None
 
     def _declare_global_storage(self) -> None:
         cfg = self.checkpoint
@@ -636,6 +639,11 @@ class ErgoDecoder(DecoderModel):
     def online_replicas(self) -> OnlineReplicas | None:
         """The online expert replicas that the decode target moves between steps, or None."""
         return None if self._decode is None else self._decode._replicas
+
+    @property
+    def decode_placement(self) -> DecodePlacement | None:
+        """The placement that moves routed experts between steps, or None."""
+        return self._decode_placement
 
     def _build_targets(self, tp_sum: Callable) -> tuple[LayerTarget, LayerTarget]:
         layers = _layer_views(self.w, self.dims, self.is_local)
@@ -1332,7 +1340,7 @@ class LayerTarget:
                         )
                     del up, f
                 elif expert_step is not None:
-                    h, x = expert_step.forward(L, x, h, next_norm)
+                    h, x = expert_step.forward(L, x, h, next_norm, i)
                 else:
                     prefetch = None
                     if projections is not None and i + 1 < len(self._layers):
@@ -1494,12 +1502,15 @@ class LayerTarget:
                     offset, local = 0, d.local_slots
                 else:
                     # Only an exchange of local rows can tell this rank's padding requests apart.
+                    # Gathered rows are every rank's: they are placed and not counted.
+                    placement = core._decode_placement
                     ids, weights = ergo_router(
                         logits,
                         L.router_bias,
                         d.top_k,
                         cfg.moe_routed_scaling_factor,
                         padding=padding if exchange and context_chunks is None else None,
+                        placement=None if placement is None else placement.rows(layer, exchange),
                     )
                     if core._expert_placement is not None:
                         ids = core._expert_placement.route(layer, ids, context_plan is not None)

@@ -382,6 +382,19 @@ With 512 MiB alignment the allocation and pointer tables use about 514 MiB.
 The exchange for other graph sizes remains available. A rank group that
 cannot use the cooperative kernel keeps the standard exchange.
 
+With the cooperative kernel and the overlap scheduler, DP16 generation
+workers move experts between ranks to follow the routed load. The router
+writes the slot that holds each chosen expert and counts the routes of
+the local rows. Every 64 executor iterations, each rank adds its counts to
+a decayed history. Every 256 iterations, the ranks sum their histories and
+swap up to eight experts per layer between the busiest rank and less busy
+ranks. All ranks compare a digest of the plan before they move the swapped
+weights through the expert workspace. The moves pause the executor between
+steps and use no additional memory. Cooperative steps compute the same
+results bit for bit. Steps of up to five requests can round differently,
+because each owner rank sums the BF16 partial results of other routes.
+Routing declines DP16 deployments that set `moe_config.load_balancer`.
+
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 1–10 requests per rank and DP16 for 2–9. Other batch sizes keep the
 regular attention path.

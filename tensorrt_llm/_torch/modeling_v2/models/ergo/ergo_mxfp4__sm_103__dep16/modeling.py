@@ -37,6 +37,7 @@ from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
 from ..ops.comm.ergo_pair_exchange import ergo_pair_exchange
 from ..ops.moe.context_experts import DecodeExperts
+from ..ops.moe.decode_placement import DecodePlacement
 from ..ops.moe.ergo_mxfp4_experts import DEP16_MAX_VERIFY_BATCH, ergo_mxfp4_experts
 from ..ops.moe.ergo_router import DOT_ROWS, ergo_router
 from ..ops.residual.ergo_gated_residual import VerifyResidualPlan, ergo_feed_forward_join
@@ -216,6 +217,7 @@ class DecodeTarget(StagedDecodeTarget):
         x: torch.Tensor,
         h: torch.Tensor,
         next_norm: torch.Tensor,
+        layer_index: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the paired shared expert beside the router; below `_serial_min_rows` its projections
         also overlap the expert kernel, which skips the id -1 `padding` gives padding requests."""
@@ -258,6 +260,7 @@ class DecodeTarget(StagedDecodeTarget):
 
         cfg, d = core.checkpoint, core.dims
         logits = self._router_logits(x, layer.router, DOT_ROWS)
+        placement = core._decode_placement
         ids, weights = ergo_router(
             logits,
             layer.router_bias,
@@ -265,6 +268,7 @@ class DecodeTarget(StagedDecodeTarget):
             cfg.moe_routed_scaling_factor,
             routes=(plan.ids[:rows], plan.weights[:rows]),
             padding=padding,
+            placement=None if placement is None else placement.rows(layer_index),
         )
         # The pair exchange waits for the partner, so it must not run beside the cooperative grid.
         if serial:
@@ -590,6 +594,23 @@ class _GenerationAdmission:
         return result
 
 
+class GenerationDecoder(StagedDecoder):
+    """Both step targets route to the slots of a placement that follows the expert load."""
+
+    def prepare_targets(self) -> None:
+        super().prepare_targets()
+        # The overlap loop moves the experts; every rank has the workspace or none has.
+        if (
+            self._decode_experts is not None
+            and self._decode is not None
+            and self.model_config.extra_attrs.get("ergo_overlap_scheduler") is True
+        ):
+            self._decode_placement = DecodePlacement(
+                self._decode_experts,
+                {i: L.owner for i, L in enumerate(self._decode._layers) if L.owner is not None},
+            )
+
+
 class ModelingV2ErgoPagedAttentionDP(PagedModel):
     """Reserve global KV staging at load for the longest context the worker admits."""
 
@@ -605,6 +626,10 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
         super().post_load_weights()
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
+        placement = self.model.decode_placement
+        if placement is not None:
+            # The executor loop moves the routed experts between steps.
+            self.runtime_hooks = replace(self.runtime_hooks, executor_events=placement)
         mapping = self.model.model_config.mapping
         # All ranks must enter the same setup collectives, including ranks with no live requests.
         ready = (
@@ -632,8 +657,8 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
             self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
 
     @classmethod
-    def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:
-        return StagedDecoder(
+    def _build_decoder(cls, model_config: ModelConfig) -> GenerationDecoder:
+        return GenerationDecoder(
             model_config,
             step_targets=cls.step_targets,
             mixed_global=True,

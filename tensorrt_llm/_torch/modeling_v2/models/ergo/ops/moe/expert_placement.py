@@ -31,24 +31,28 @@ _MIN_GAIN = 0.03
 _DECAY = 0.5
 
 
-def _plan_swaps(load: np.ndarray, expert_at: np.ndarray, min_gain: float) -> None:
-    """Greedily swap slots of `expert_at` (slot -> expert) to lower the busiest rank's summed `load`."""
-    rank_of = np.arange(_EXPERTS) // _PER_RANK
-    for _ in range(_MAX_SWAPS):
+def plan_swaps(
+    load: np.ndarray, expert_at: np.ndarray, min_gain: float, ranks: int, max_swaps: int
+) -> None:
+    """Greedily swap slots of `expert_at` (slot -> expert, `ranks` equal windows) to lower the
+    busiest rank's summed `load`, at most `max_swaps` times."""
+    per_rank = len(expert_at) // ranks
+    rank_of = np.arange(len(expert_at)) // per_rank
+    for _ in range(max_swaps):
         slot_load = load[expert_at]
-        per = np.bincount(rank_of, weights=slot_load, minlength=_RANKS)
+        per = np.bincount(rank_of, weights=slot_load, minlength=ranks)
         hi = int(np.argmax(per))
         best = None
         for lo in np.argsort(per, kind="stable"):
             if lo == hi or per[hi] - per[lo] <= min_gain:
                 continue
-            a = slot_load[hi * _PER_RANK : (hi + 1) * _PER_RANK]
-            b = slot_load[lo * _PER_RANK : (lo + 1) * _PER_RANK]
+            a = slot_load[hi * per_rank : (hi + 1) * per_rank]
+            b = slot_load[lo * per_rank : (lo + 1) * per_rank]
             moved = a[:, None] - b[None, :]
             peak = np.maximum(per[hi] - moved, per[lo] + moved)
             i, j = np.unravel_index(int(np.argmin(peak)), peak.shape)
             if peak[i, j] < per[hi] - min_gain:
-                best = (hi * _PER_RANK + int(i), int(lo) * _PER_RANK + int(j))
+                best = (hi * per_rank + int(i), int(lo) * per_rank + int(j))
                 break
         if best is None:
             return
@@ -107,7 +111,7 @@ class ExpertPlacement:
         self._history = _DECAY * self._history + counts
         before = self._expert_at.copy()
         for load, expert_at in zip(self._history, self._expert_at):
-            _plan_swaps(load, expert_at, _MIN_GAIN * load.sum() / _RANKS)
+            plan_swaps(load, expert_at, _MIN_GAIN * load.sum() / _RANKS, _RANKS, _MAX_SWAPS)
         self._move(before)
 
     def _move(self, before: np.ndarray) -> None:

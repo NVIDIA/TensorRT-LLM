@@ -111,18 +111,34 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
             torch.empty(tokens, top_k, dtype=torch.int64, device="cuda"),
             torch.empty(tokens, top_k, dtype=torch.float32, device="cuda"),
         )
-    ids, weights = op(logits, bias, top_k, scale, routes=routes, padding=padding)
-    ref_ids, ref_weights = op.reference(logits, bias, top_k, scale, routes=routes, padding=padding)
+    placement = counts = None
+    if spec.get("placement"):
+        # A permutation of the experts over the slots, and counts of earlier steps.
+        g = torch.Generator(device="cuda").manual_seed(_seed(cell.why) + 1)
+        slot_of = torch.randperm(experts, generator=g, device="cuda").int()
+        if spec.get("count"):
+            counts = torch.randint(0, 1000, (experts,), generator=g, device="cuda").int()
+        placement = (slot_of, counts)
+    before = None if counts is None else counts.clone()
+    kwargs = dict(routes=routes, padding=padding, placement=placement)
+    ids, weights = op(logits, bias, top_k, scale, **kwargs)
+    ref_ids, ref_weights = op.reference(logits, bias, top_k, scale, **kwargs)
 
     assert ids.shape == (tokens, top_k)
     assert ids.dtype == (torch.int32 if routes is None else torch.int64)
     assert weights.shape == (tokens, top_k) and weights.dtype == torch.float32
+    real = tokens - 9 * spec.get("padding", 0)
+    if placement is not None and counts is not None:
+        # fp32 and fp64 can route a near tie apart, so compare with the kernel's own routes.
+        experts_of = placement[0].argsort()[ids[:real].long()].flatten()
+        assert torch.equal(counts - before, torch.bincount(experts_of, minlength=experts).int())
     if padding is not None:
-        real = tokens - 9 * spec["padding"]
         assert torch.equal(ids[real:], ref_ids[real:]) and (ids[real:] == -1).all()
         assert (weights[real:] == 0).all() and torch.equal(weights[real:], ref_weights[real:])
         # Real rows route as without padding.
         plain_ids, plain_weights = op(logits[:real], bias, top_k, scale)
+        if placement is not None:
+            plain_ids = placement[0][plain_ids.long()]
         assert torch.equal(ids[:real].int(), plain_ids)
         assert torch.equal(weights[:real], plain_weights)
         logits, ids, weights = logits[:real], ids[:real], weights[:real]
