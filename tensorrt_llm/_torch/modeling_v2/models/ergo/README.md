@@ -445,7 +445,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   vocabulary projection and 17 MB for the draft MLP. Without peer memory, they
   use NCCL, and the draft MLP splits only for 1–10, 14 or 16 requests.
   While the target logits move between ranks, a side stream projects the
-  captured target rows and their context K/V for the drafter.
+  captured target rows and their context K/V for the drafter. While the
+  draft logits move, it computes the Markov bias of the first draft position.
   Leave `TRTLLM_FORCE_COMM_METHOD` unset to allow these MPI paths.
 * Set `max_draft_len` to 8, the drafter's block size. The worker refuses any other value at
   its first step.

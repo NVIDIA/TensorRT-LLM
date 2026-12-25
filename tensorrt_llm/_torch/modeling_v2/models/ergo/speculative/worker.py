@@ -184,6 +184,58 @@ class ErgoDSparkWorker(DSparkWorker):
         )
         return projected, (keys, values)
 
+    def _draws_markov_block(
+        self, draft_model: nn.Module, spec_metadata: SpecMetadata, batch_size: int, num_gens: int
+    ) -> bool:
+        """Whether this step draws its draft block with the filtered Markov sampler."""
+        sampler = self._ancestral_sampler
+        return bool(
+            sampler is not None
+            and not self._ancestral_override_enabled
+            and num_gens == batch_size
+            and 1 <= batch_size <= sampler.max_rows
+            and spec_metadata.advanced_sampling_mode.is_fused
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+            and self._samples_block_ancestrally(draft_model, spec_metadata)
+        )
+
+    def _fork_markov_first(
+        self, spec_metadata: DFlashSpecMetadata, previous: torch.Tensor, draft_model: nn.Module
+    ) -> None:
+        """Make the first draft position's anchors and Markov bias on the side stream."""
+        from .filtered_markov import first_bias
+
+        overlap = self._overlap
+        assert overlap is not None
+        side = overlap.stream
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            anchor, bias = first_bias(previous, draft_model.markov_w1, draft_model.markov_w2)
+            done = torch.cuda.Event()
+            done.record(side)
+        spec_metadata.markov_first_ahead = SideStreamResult(previous, (anchor, bias), done)
+
+    def _take_markov_first(
+        self, spec_metadata: DFlashSpecMetadata, previous: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The first Markov position made from ``previous`` on the side stream, once the current
+        stream waits for it; None without one."""
+        ahead = spec_metadata.markov_first_ahead
+        if ahead is None:
+            return None
+        spec_metadata.markov_first_ahead = None
+        anchor, bias = ahead.join()
+        if ahead.source is not previous:
+            return None
+        assert anchor is not None and bias is not None
+        logger.info_once(
+            "The first Markov draft position was projected beside the draft logits exchange",
+            key="ergo_markov_first",
+        )
+        return anchor, bias
+
     def _draft_block_forward(
         self, draft_model: nn.Module, attn_metadata: TrtllmAttentionMetadata, **block_inputs
     ) -> torch.Tensor:
@@ -283,8 +335,8 @@ class ErgoDSparkWorker(DSparkWorker):
     ) -> torch.Tensor:
         overlap = self._overlap
         if overlap is not None:
-            # Set on every step: a projection that a failed step left is never taken or waited for.
-            spec_metadata.target_rows_ahead = None
+            # Set on every step: side-stream work that a failed step left is never taken or waited for.
+            spec_metadata.target_rows_ahead = spec_metadata.markov_first_ahead = None
         # Set on every step: a step whose target logits are this rank's columns also drafts on them.
         spec_metadata.sharded_target_logits = self._verifies_on_shards(attn_metadata, spec_metadata)
         if spec_metadata.sharded_target_logits:
@@ -330,14 +382,35 @@ class ErgoDSparkWorker(DSparkWorker):
     def _try_fused_draft_head_and_refine(
         self, draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
     ):
-        if not spec_metadata.sharded_target_logits:
+        if spec_metadata.sharded_target_logits:
+            # This rank's columns without the Markov bias, which the sharded drafter adds.
+            local = draft_model.draft_lm_head.local_logits(hidden).float()
+            local = draft_model.apply_draft_logit_transform(local)
+            return local.reshape(num_gens, k, local.shape[-1])
+        overlap = self._overlap
+        if (
+            overlap is None
+            or draft_model.logits_processor is not overlap.processor
+            or not self._draws_markov_block(
+                draft_model, spec_metadata, attn_metadata.num_seqs, num_gens
+            )
+        ):
             return super()._try_fused_draft_head_and_refine(
                 draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
             )
-        # This rank's columns without the Markov bias, which the sharded drafter adds.
-        local = draft_model.draft_lm_head.local_logits(hidden).float()
-        local = draft_model.apply_draft_logit_transform(local)
-        return local.reshape(num_gens, k, local.shape[-1])
+        # The stock draft head, with the first Markov position beside its exchange. The logits stay
+        # without the Markov bias, which the filtered Markov sampler adds.
+        logits = overlap.processor.forward(
+            hidden,
+            draft_model.draft_lm_head,
+            attn_metadata,
+            True,
+            beside_exchange=partial(
+                self._fork_markov_first, spec_metadata, inputs["first_prev_tokens"], draft_model
+            ),
+        )
+        logits = draft_model.apply_draft_logit_transform(logits)
+        return logits.reshape(num_gens, k, logits.shape[-1])
 
     def _forward_impl(
         self,
@@ -362,11 +435,13 @@ class ErgoDSparkWorker(DSparkWorker):
                 resource_manager,
             )
         finally:
-            ahead = spec_metadata.target_rows_ahead if self._overlap is not None else None
-            if ahead is not None:
+            if self._overlap is not None:
+                pending = (spec_metadata.target_rows_ahead, spec_metadata.markov_first_ahead)
+                spec_metadata.target_rows_ahead = spec_metadata.markov_first_ahead = None
                 # No graph may end with side-stream work.
-                spec_metadata.target_rows_ahead = None
-                ahead.join()
+                for ahead in pending:
+                    if ahead is not None:
+                        ahead.join()
 
     def enable_tp_sample_sync(self) -> None:
         """Share sampled blocks across ranks serving the same requests.
@@ -572,6 +647,9 @@ class ErgoDSparkWorker(DSparkWorker):
         batch_size: int,
         logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
+        first = None
+        if self._overlap is not None:
+            first = self._take_markov_first(spec_metadata, inputs["first_prev_tokens"])
         if spec_metadata.sharded_target_logits:
             sharded = self._sharded
             assert sharded is not None
@@ -583,17 +661,10 @@ class ErgoDSparkWorker(DSparkWorker):
             return proposals, sharded.vocab
         sampler = self._ancestral_sampler
         proposals = None
-        if (
-            sampler is not None
-            and not self._ancestral_override_enabled
-            and num_contexts == 0
-            and 1 <= batch_size <= sampler.max_rows
-            and spec_metadata.advanced_sampling_mode.is_fused
-            and not spec_metadata.is_ragged_verify
-            and not spec_metadata.is_spec_dec_tree
-            and not spec_metadata.is_spec_dec_dynamic_tree
-            and self._samples_block_ancestrally(draft_model, spec_metadata)
+        if self._draws_markov_block(
+            draft_model, spec_metadata, batch_size, batch_size - num_contexts
         ):
+            assert sampler is not None
             gen_logits = self.maybe_gather_sharded_draft_logits(gen_logits, spec_metadata)
             proposals = sampler.sample(
                 gen_logits,
@@ -602,6 +673,7 @@ class ErgoDSparkWorker(DSparkWorker):
                 draft_model.markov_w2,
                 spec_metadata,
                 self._draft_sampling_params(spec_metadata, 0, batch_size),
+                first=first,
             )
         if proposals is None:
             proposals, vocab = super()._sample_block_draft_tokens(

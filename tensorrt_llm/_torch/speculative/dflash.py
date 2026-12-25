@@ -756,6 +756,9 @@ class DFlashSpecMetadata(SpecMetadata):
     # K/V, which a worker made on a side stream before the verification; None when it made none.
     # Its projection of enable_target_rows_projection takes them.
     target_rows_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
+    # The first draft position's Markov anchors and bias, made from its previous tokens (source) on
+    # a side stream during the draft logits exchange; None when none were made.
+    markov_first_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
     # Host: IDs of this step's context-only requests whose chunk ends their prompt.
     context_only_last_chunk_ids: frozenset[int] = field(
         default_factory=frozenset, init=False, repr=False
