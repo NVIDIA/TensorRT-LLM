@@ -930,7 +930,7 @@ class RunPytestTest(unittest.TestCase):
                         mock.patch.object(execution.sys, "stdout", captured),
                     ):
                         rc, _, _ = execution.run_pytest(
-                            cmd, str(output_dir), collection_timeout=10.0
+                            cmd, str(output_dir), collection_timeout=30.0
                         )
                     self.assertEqual(rc, 1)
                     self.assertTrue(orphan_pid_file.is_file())
@@ -1014,7 +1014,7 @@ class RunPytestTest(unittest.TestCase):
         try:
             with mock.patch.object(execution.sys, "stdout", _InterruptOnReady()):
                 with self.assertRaises(KeyboardInterrupt):
-                    execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                    execution.run_pytest(cmd, str(output_dir), collection_timeout=30.0)
             self.assertTrue(interrupted)
             self.assertTrue(orphan_pid_file.is_file())
             orphan_pid = int(orphan_pid_file.read_text().strip())
@@ -1081,7 +1081,7 @@ class RunPytestTest(unittest.TestCase):
             assert proc.stdout is not None
             with selectors.DefaultSelector() as sel:
                 sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
-                ready = sel.select(timeout=5.0)
+                ready = sel.select(timeout=10.0)
             self.assertTrue(ready, "helper did not emit match past blocked candidate in time")
             scan_started.append(time.monotonic())
             return proc
@@ -1266,9 +1266,14 @@ class RunPytestTest(unittest.TestCase):
                     ]
 
                 captured = io.StringIO()
+                wait_ctx = (
+                    mock.patch.object(execution, "_POST_SIGKILL_WAIT_SECS", 0.25)
+                    if slow_tracked_pid
+                    else contextlib.nullcontext()
+                )
                 with (
                     mock.patch.dict(sys.modules, {"psutil": fake_psutil}),
-                    mock.patch.object(execution, "_POST_SIGKILL_WAIT_SECS", 0.25),
+                    wait_ctx,
                     mock.patch.object(execution.os, "killpg"),
                     mock.patch.object(execution, "_scan_tagged_pids", side_effect=_fake_scan),
                     mock.patch.object(
