@@ -24,6 +24,7 @@ the stop word completes (a Thai digit such as ``"๒"``). CPU-only; no engine
 needed.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +34,7 @@ from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm.bindings import executor as tllm
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import emit, suppress
 from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
@@ -54,6 +56,8 @@ VOCAB = {
     "</": 9,
     "answer": 10,
     ">": 11,
+    "\n\n": 12,
+    "User": 13,
 }
 THAI_DIGIT_TWO = [1, 2, 4]
 # "ข้อ ๑ ข้อ ๒"
@@ -61,6 +65,8 @@ THAI_GENERATED = [5, 6, 1, 2, 3, 6, 5, 6, *THAI_DIGIT_TWO]
 ANSWER_CLOSE = [9, 10, 11]
 # "<answer>42</answer>"
 ANSWER_GENERATED = [7, 8, *ANSWER_CLOSE]
+# "\n\nUser"
+USER_TURN = [12, 13]
 
 
 @pytest.fixture(scope="module")
@@ -112,8 +118,20 @@ def _sampling_params(stop, stop_ids, **kwargs):
 
 def _run(tokenizer, sampling_params, chunks, finish_reason, streaming=True):
     """Feed one response per chunk; the last one finishes the request with finish_reason."""
+    output, deltas = _run_deltas(tokenizer, sampling_params, chunks, finish_reason, streaming)
+    return output, "".join(deltas)
+
+
+def _run_deltas(
+    tokenizer, sampling_params, chunks, finish_reason, streaming=True, post_processor_hook=None
+):
+    """Like _run, but returns the text_diff of each response."""
     result = DetokenizedGenerationResultBase(
-        0, sampling_params, tokenizer=tokenizer, streaming=streaming
+        0,
+        sampling_params,
+        tokenizer=tokenizer,
+        streaming=streaming,
+        post_processor_hook=post_processor_hook,
     )
     deltas = []
     for index, chunk in enumerate(chunks):
@@ -124,17 +142,16 @@ def _run(tokenizer, sampling_params, chunks, finish_reason, streaming=True):
             )
         )
         deltas.append(result.outputs[0].text_diff)
-    return result.outputs[0], "".join(deltas)
+    return result.outputs[0], deltas
 
 
 def _chunked(token_ids, size):
     return [token_ids[i : i + size] for i in range(0, len(token_ids), size)]
 
 
-# The last field is the joined text_diff values. For "</answer>" they still end in
-# "</answer": earlier responses already streamed the decoded stop-word prefix, and
-# deltas cannot take text back (#21318). Change it here once streaming holds back a
-# possible stop-word prefix.
+# The last field is the joined text_diff values. Deltas cannot take text back, so
+# streaming holds back text that may start a stop string: "</answer" and "\n\n"
+# never reach them, with either detokenization backend.
 CASES = [
     pytest.param("๒", THAI_DIGIT_TWO, THAI_GENERATED, "ข้อ ๑ ข้อ ", "ข้อ ๑ ข้อ ", id="thai_digit"),
     pytest.param(
@@ -142,9 +159,10 @@ CASES = [
         ANSWER_CLOSE,
         ANSWER_GENERATED,
         "<answer>42",
-        "<answer>42</answer",
+        "<answer>42",
         id="answer_tag",
     ),
+    pytest.param("\n\nUser", USER_TURN, [5, *USER_TURN], "ข้อ", "ข้อ", id="whitespace_led"),
 ]
 
 
@@ -204,6 +222,123 @@ def test_include_stop_str_in_output_keeps_stop_word(tokenizer):
     )
     assert output.token_ids == THAI_GENERATED
     assert output.text == joined == "ข้อ ๑ ข้อ ๒"
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+@pytest.mark.parametrize(
+    "stop",
+    [
+        pytest.param(["</answer>"], id="one_stop"),
+        # "answer" rules out "</a>"; "</answer>" still holds back "</answer".
+        pytest.param(["</a>", "</answer>"], id="shared_start"),
+        # "answer" may start "answer:", but "</answer" may start "</answer>": the longer wins.
+        pytest.param(["</answer>", "answer:"], id="overlap"),
+    ],
+)
+def test_text_check_stop_strings_stay_out_of_deltas(tokenizer, stop, chunk_size):
+    """The sampler matches no stop string here; the text check finds "</answer>"."""
+    sampling_params = _sampling_params(stop, [])
+    sampling_params._stop_word_ids = [[] for _ in stop]
+    output, joined = _run(
+        tokenizer, sampling_params, _chunked(ANSWER_GENERATED, chunk_size), tllm.FinishReason.LENGTH
+    )
+    assert output.text == joined == "<answer>42"
+    assert output.finish_reason == "stop"
+    assert output.stop_reason == "</answer>"
+
+
+def test_held_text_is_released_when_ruled_out_or_at_the_end(tokenizer):
+    """A possible stop-string start goes out once the next text rules it out, or at the end."""
+    output, deltas = _run_deltas(
+        tokenizer,
+        _sampling_params("</answer>", ANSWER_CLOSE),
+        [[7], [9], [8], [9]],
+        tllm.FinishReason.LENGTH,
+    )
+    assert deltas == ["<answer>", "", "</42", "</"]
+    assert output.text == "<answer></42</"
+    assert output.finish_reason == "length"
+
+
+def test_include_stop_str_in_output_streams_without_holding(tokenizer):
+    _, deltas = _run_deltas(
+        tokenizer,
+        _sampling_params("</answer>", ANSWER_CLOSE, include_stop_str_in_output=True),
+        _chunked(ANSWER_GENERATED, 1),
+        tllm.FinishReason.STOP_WORDS,
+    )
+    assert deltas == ["<answer>", "42", "</", "answer", ">"]
+
+
+def test_sibling_responses_keep_holding_a_possible_stop_string(tokenizer):
+    """With n > 1, a response for one candidate does not release text another one holds."""
+    sampling_params = _sampling_params(
+        "</answer>", ANSWER_CLOSE, n=2, best_of=2, temperature=0.8, top_p=0.9
+    )
+    result = DetokenizedGenerationResultBase(
+        0, sampling_params, tokenizer=tokenizer, streaming=True
+    )
+    steps = [
+        (0, [7], None),
+        (0, [9], None),
+        (1, [5], None),
+        (0, [10], None),
+        (1, [6], None),
+        (0, [11], tllm.FinishReason.STOP_WORDS),
+        (1, [8], tllm.FinishReason.LENGTH),
+    ]
+    first, second = result._outputs
+    first_deltas = []
+    for step, (sequence_index, chunk, finish_reason) in enumerate(steps):
+        result._handle_response(
+            _response(
+                chunk,
+                step == len(steps) - 1,
+                finish_reason or tllm.FinishReason.NOT_FINISHED,
+                sequence_index=sequence_index,
+            )
+        )
+        first_deltas.append(first.text_diff)
+
+    assert first.text == "".join(first_deltas) == "<answer>"
+    assert first.finish_reason == "stop"
+    assert second.text == "ข้อ 42"
+
+
+@pytest.mark.parametrize("endpoint", ["completions", "chat"])
+def test_stream_post_processors_do_not_send_the_stop_string_start(tokenizer, endpoint):
+    """The OpenAI-compatible stream chunks carry the same text as the non-streamed response."""
+    from tensorrt_llm.serve.postprocess_handlers import (
+        ChatPostprocArgs,
+        CompletionPostprocArgs,
+        chat_stream_post_processor,
+        completion_stream_post_processor,
+    )
+
+    if endpoint == "completions":
+        post_processor = completion_stream_post_processor
+        args = CompletionPostprocArgs(model="test-model", num_prompt_tokens=1)
+    else:
+        post_processor = chat_stream_post_processor
+        args = ChatPostprocArgs(role="assistant", model="test-model", num_prompt_tokens=1)
+    result = DetokenizedGenerationResultBase(
+        0, _sampling_params("</answer>", ANSWER_CLOSE), tokenizer=tokenizer, streaming=True
+    )
+    streamed = ""
+    for index, token_id in enumerate(ANSWER_GENERATED):
+        is_final = index == len(ANSWER_GENERATED) - 1
+        finish_reason = tllm.FinishReason.STOP_WORDS if is_final else tllm.FinishReason.NOT_FINISHED
+        result._handle_response(_response([token_id], is_final, finish_reason))
+        for chunk in post_processor(result, args):
+            for line in chunk.splitlines():
+                if not line.startswith("data: ") or line.endswith("[DONE]"):
+                    continue
+                for choice in json.loads(line[len("data: ") :])["choices"]:
+                    if endpoint == "completions":
+                        streamed += choice["text"]
+                    else:
+                        streamed += choice["delta"].get("content") or ""
+    assert streamed == "<answer>42"
 
 
 def test_byte_level_streaming_holds_whitespace_for_whitespace_prefixed_stop_string():
@@ -372,3 +507,66 @@ def test_chat_eos_only_omits_the_terminal_token(
     output, text = _run(tokenizer, params, chunks, finish, streaming=streaming)
     assert output.token_ids == chunks[0] + chunks[1]
     assert output.text == text == body + expected_suffix
+
+
+class _RecordingHook:
+    """A post-processor hook that records each text_diff it judges."""
+
+    def __init__(self, verdict):
+        self.verdict = verdict
+        self.seen = []
+
+    def __call__(self, chunk):
+        self.seen.append(chunk.text_diff)
+        return self.verdict(chunk.text_diff)
+
+
+@pytest.mark.parametrize(
+    "withhold",
+    [
+        pytest.param(lambda text: suppress(), id="suppress"),
+        pytest.param(lambda text: emit(""), id="emit_empty"),
+    ],
+)
+def test_hook_verdict_covers_the_text_held_back_from_its_chunk(tokenizer, withhold):
+    """A chunk the hook withholds does not leave its possible stop-string start for later."""
+    hook = _RecordingHook(lambda text: withhold(text) if "<answer>" in text else emit(text))
+    output, deltas = _run_deltas(
+        tokenizer,
+        _sampling_params("</answer>", ANSWER_CLOSE),
+        [[7, 9], [8]],
+        tllm.FinishReason.LENGTH,
+        post_processor_hook=hook,
+    )
+    assert deltas == ["", "42"]
+    assert output.text == "42"
+    assert hook.seen == ["<answer></", "42"]
+
+
+@pytest.mark.parametrize(
+    "chunks,seen,deltas,text",
+    [
+        # "42" rules out "</answer>": the held "</" goes out, judged with its own chunk.
+        pytest.param(
+            [[7, 9], [8]],
+            ["<answer></", "42"],
+            ["<ANSWER>", "</42"],
+            "<ANSWER></42",
+            id="ruled_out",
+        ),
+        # The text check still finds the stop string across the rewritten text.
+        pytest.param(
+            [[7, 9], [10, 11]], ["<answer></", ""], ["<ANSWER>", ""], "<ANSWER>", id="stop"
+        ),
+    ],
+)
+def test_hook_judges_each_chunk_whole_and_once(tokenizer, chunks, seen, deltas, text):
+    hook = _RecordingHook(lambda text: emit(text.upper()))
+    sampling_params = _sampling_params("</answer>", [])
+    sampling_params._stop_word_ids = [[]]
+    output, got = _run_deltas(
+        tokenizer, sampling_params, chunks, tllm.FinishReason.LENGTH, post_processor_hook=hook
+    )
+    assert hook.seen == seen
+    assert got == deltas
+    assert output.text == text
