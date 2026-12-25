@@ -222,7 +222,9 @@ class _MoeStandIns:
         monkeypatch.setattr(modeling, "ergo_relu2", lambda x: _as(_SHARED, x))
         # The router's logits, ids and weights are the rows themselves.
         monkeypatch.setattr(modeling, "ergo_router_logits", lambda x, weight, dot_rows: x)
-        monkeypatch.setattr(modeling, "ergo_router", lambda logits, *args: (logits.long(), logits))
+        monkeypatch.setattr(
+            modeling, "ergo_router", lambda logits, *args, **kwargs: (logits.long(), logits)
+        )
         monkeypatch.setattr(modeling, "ergo_mxfp4_experts", self._experts)
         monkeypatch.setattr(modeling, "allgather", self._allgather)
         monkeypatch.setattr(modeling, "reducescatter", self._reducescatter)

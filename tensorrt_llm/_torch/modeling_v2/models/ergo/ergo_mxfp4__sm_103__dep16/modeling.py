@@ -180,7 +180,10 @@ class DecodeTarget(StagedDecodeTarget):
         return layout, native_ops.decode_experts
 
     def _bind_expert_step(
-        self, rows: int, spec_metadata: DFlashSpecMetadata | None
+        self,
+        rows: int,
+        spec_metadata: DFlashSpecMetadata | None,
+        padding: tuple[torch.Tensor, int] | None,
     ) -> ExpertStep | None:
         plan = self.core._decode_experts
         if plan is None or rows not in plan.verify_rows or spec_metadata is None:
@@ -198,18 +201,22 @@ class DecodeTarget(StagedDecodeTarget):
         ):
             return None
         inputs = plan.inputs(rows)
-        return ExpertStep(inputs, functools.partial(self._paired_feed_forward, plan, inputs))
+        return ExpertStep(
+            inputs, functools.partial(self._paired_feed_forward, plan, inputs, padding)
+        )
 
     def _paired_feed_forward(
         self,
         plan: DecodeExperts,
         inputs: tuple[torch.Tensor, torch.Tensor],
+        padding: tuple[torch.Tensor, int] | None,
         layer: LayerWeights,
         x: torch.Tensor,
         h: torch.Tensor,
         next_norm: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run the paired shared expert beside the router; finish it before the expert launch."""
+        """Run the paired shared expert beside the router; finish it before the expert launch.
+        The cooperative kernel skips the id -1 that `padding` gives the padding requests' rows."""
         core, side = self.core, self._shared_stream
         assert side is not None and layer.owner is not None
         assert layer.shared_up is not None and layer.shared_down is not None
@@ -262,6 +269,7 @@ class DecodeTarget(StagedDecodeTarget):
             d.top_k,
             cfg.moe_routed_scaling_factor,
             routes=(plan.ids[:rows], plan.weights[:rows]),
+            padding=padding,
         )
         # The pair exchange waits for the partner, so it must not run beside the cooperative grid.
         main.wait_stream(side)

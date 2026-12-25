@@ -88,6 +88,31 @@ def _router_kernel(
     tl.store(weights_ptr + row * TOP_K + expert, weights, expert < TOP_K)
 
 
+@triton.jit(do_not_specialize=["dummy"])
+def _padded_router_kernel(
+    logits_ptr,
+    bias_ptr,
+    ids_ptr,
+    weights_ptr,
+    scale,
+    slots_ptr,  # [T / ROWS] int64: each request's sampler slot
+    dummy,  # the slot of CUDA-graph padding requests
+    EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """`_router_kernel` for real requests; a padding request's rows get id -1 and weight 0."""
+    row = tl.program_id(0)
+    if tl.load(slots_ptr + row // ROWS) == dummy:
+        expert = tl.arange(0, EXPERTS)
+        tl.store(ids_ptr + row * TOP_K + expert, tl.full([EXPERTS], -1, tl.int32), expert < TOP_K)
+        tl.store(
+            weights_ptr + row * TOP_K + expert, tl.zeros([EXPERTS], tl.float32), expert < TOP_K
+        )
+    else:
+        _router_kernel(logits_ptr, bias_ptr, ids_ptr, weights_ptr, scale, EXPERTS, TOP_K)
+
+
 @triton.jit
 def _router_logits_kernel(
     x_ptr,  # [T, HIDDEN] activation dtype
@@ -114,7 +139,9 @@ class ErgoRouter(OpWrapper):
     """`logits` `[T, E]` fp32, `router_bias` `[E]` fp32 ->
     `(ids [T, top_k], weights [T, top_k] fp32)`.
 
-    The default ID type is int32. A native exchange provides disjoint int64 and FP32 destinations."""
+    The default ID type is int32. A native exchange provides disjoint int64 and FP32 destinations.
+    `padding` `(slots, dummy)` gives each of the `T / len(slots)` rows of a request whose slot is
+    `dummy` the ids -1 and weights 0, which every expert exchange sends nowhere."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -126,6 +153,16 @@ class ErgoRouter(OpWrapper):
         Cell(
             why="one decode token",
             spec=dict(tokens=1, experts=256, top_k=8, scale=2.8284271247461903),
+        ),
+        Cell(
+            why="a DEP16 verification step with two padding requests in six",
+            spec=dict(tokens=54, experts=256, top_k=8, scale=2.8284271247461903, padding=2),
+        ),
+        Cell(
+            why="the fused DEP16 step: five padding requests in sixteen, into native route slots",
+            spec=dict(
+                tokens=144, experts=256, top_k=8, scale=2.8284271247461903, padding=5, routes=True
+            ),
         ),
     )
 
@@ -145,6 +182,7 @@ class ErgoRouter(OpWrapper):
         routed_scaling_factor: float,
         *,
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
+        padding: tuple[torch.Tensor, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens, experts = logits.shape
         if routes is None:
@@ -152,6 +190,22 @@ class ErgoRouter(OpWrapper):
             weights = torch.empty((tokens, top_k), dtype=torch.float32, device=logits.device)
         else:
             ids, weights = routes
+        if padding is not None:
+            slots, dummy = padding
+            _padded_router_kernel[(tokens,)](
+                logits,
+                router_bias,
+                ids,
+                weights,
+                routed_scaling_factor,
+                slots,
+                dummy,
+                EXPERTS=experts,
+                TOP_K=top_k,
+                ROWS=tokens // slots.shape[0],
+                num_warps=_ROUTER_WARPS,
+            )
+            return ids, weights
         _router_kernel[(tokens,)](
             logits,
             router_bias,
@@ -172,6 +226,7 @@ class ErgoRouter(OpWrapper):
         routed_scaling_factor: float,
         *,
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
+        padding: tuple[torch.Tensor, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The same arithmetic in fp64, plain torch. A stable sort keeps exactly equal scores
         in id order, so a tie goes to the lower id as in the kernel."""
@@ -180,6 +235,11 @@ class ErgoRouter(OpWrapper):
         ids = ranked[:, :top_k]
         selected = torch.nn.functional.logsigmoid(logits.double().gather(1, ids))
         weights = torch.softmax(selected, dim=-1) * routed_scaling_factor
+        if padding is not None:
+            slots, dummy = padding
+            pad = (slots == dummy).repeat_interleave(logits.shape[0] // slots.shape[0])
+            ids = ids.masked_fill(pad[:, None], -1)
+            weights = weights.masked_fill(pad[:, None], 0.0)
         if routes is not None:
             return ids.contiguous(), weights.float()
         return ids.to(torch.int32), weights.float()
@@ -192,6 +252,7 @@ class ErgoRouter(OpWrapper):
         routed_scaling_factor: float,
         *,
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
+        padding: tuple[torch.Tensor, int] | None = None,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.dim() == 2, (
             "logits are fp32 [T, E]: bf16 logits lose the differences the top-k decides on"
@@ -218,6 +279,13 @@ class ErgoRouter(OpWrapper):
                     dst.data_ptr() + dst.nbytes <= src.data_ptr()
                     or src.data_ptr() + src.nbytes <= dst.data_ptr()
                 )
+        if padding is not None:
+            slots, dummy = padding
+            assert slots.dtype == torch.int64 and slots.ndim == 1 and slots.is_contiguous()
+            assert slots.device == logits.device and isinstance(dummy, int)
+            assert 0 < slots.shape[0] and logits.shape[0] % slots.shape[0] == 0, (
+                "every request contributes the same number of rows"
+            )
 
 
 #: The largest step the dot-product kernel is certified at: its largest cell below. A

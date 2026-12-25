@@ -98,11 +98,35 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     spec = cell.spec
     tokens, experts, top_k, scale = spec["tokens"], spec["experts"], spec["top_k"], spec["scale"]
     logits, bias = _inputs(tokens, experts, _seed(cell.why))
-    ids, weights = op(logits, bias, top_k, scale)
-    ref_ids, ref_weights = op.reference(logits, bias, top_k, scale)
+    padding = routes = None
+    if spec.get("padding"):
+        # The last requests carry the padding slot; the real ones keep their own.
+        requests, dummy = tokens // 9, 64
+        slots = torch.arange(requests, dtype=torch.int64, device="cuda")
+        slots[requests - spec["padding"] :] = dummy
+        padding = (slots, dummy)
+    if spec.get("routes"):
+        # The native exchange's int64 ID and FP32 weight slots.
+        routes = (
+            torch.empty(tokens, top_k, dtype=torch.int64, device="cuda"),
+            torch.empty(tokens, top_k, dtype=torch.float32, device="cuda"),
+        )
+    ids, weights = op(logits, bias, top_k, scale, routes=routes, padding=padding)
+    ref_ids, ref_weights = op.reference(logits, bias, top_k, scale, routes=routes, padding=padding)
 
-    assert ids.shape == (tokens, top_k) and ids.dtype == torch.int32
+    assert ids.shape == (tokens, top_k)
+    assert ids.dtype == (torch.int32 if routes is None else torch.int64)
     assert weights.shape == (tokens, top_k) and weights.dtype == torch.float32
+    if padding is not None:
+        real = tokens - 9 * spec["padding"]
+        assert torch.equal(ids[real:], ref_ids[real:]) and (ids[real:] == -1).all()
+        assert (weights[real:] == 0).all() and torch.equal(weights[real:], ref_weights[real:])
+        # Real rows route as without padding.
+        plain_ids, plain_weights = op(logits[:real], bias, top_k, scale)
+        assert torch.equal(ids[:real].int(), plain_ids)
+        assert torch.equal(weights[:real], plain_weights)
+        logits, ids, weights = logits[:real], ids[:real], weights[:real]
+        ref_ids, ref_weights = ref_ids[:real], ref_weights[:real]
     # The selection is a set; order the two by expert id before comparing.
     order, ref_order = ids.long().sort(-1), ref_ids.long().sort(-1)
     assert (order.values[:, 1:] != order.values[:, :-1]).all(), "an expert was chosen twice"

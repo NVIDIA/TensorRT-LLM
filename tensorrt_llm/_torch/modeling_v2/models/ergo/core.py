@@ -729,6 +729,19 @@ def _rows_per_generation(
     return rows
 
 
+def _padding_slots(
+    spec_metadata: DFlashSpecMetadata | None, requests: int
+) -> tuple[torch.Tensor, int] | None:
+    """The step's per-request sampler slots and the slot of CUDA-graph padding requests. The
+    engine publishes `dummy_slot_row` only with a slot table that it rewrites every step."""
+    if spec_metadata is None or spec_metadata.is_ragged_verify:
+        return None
+    slots, dummy = spec_metadata.batch_slot_ids, spec_metadata.dummy_slot_row
+    if slots is None or dummy <= 0 or slots.numel() < requests:
+        return None
+    return slots[:requests], dummy
+
+
 def _static_experts(feature: MoeLoadBalancer) -> bool:
     return feature.mode == "static" and feature.moe_ep_size in (8, 16)
 
@@ -935,9 +948,13 @@ class LayerTarget:
         return () if self._replicas is None else self._replicas.rows(layer)
 
     def _bind_expert_step(
-        self, rows: int, spec_metadata: DFlashSpecMetadata | None
+        self,
+        rows: int,
+        spec_metadata: DFlashSpecMetadata | None,
+        padding: tuple[torch.Tensor, int] | None,
     ) -> ExpertStep | None:
-        """Optionally bind a verification schedule for a uniform batch across all ranks."""
+        """Optionally bind a verification schedule for a uniform batch across all ranks.
+        `padding` (`_padding_slots`) keeps padding requests' rows out of the expert exchange."""
         return None
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
@@ -1156,9 +1173,11 @@ class LayerTarget:
         )
         expert_opts = attn_opts
         expert_step = None
+        # An exchange of local rows routes the rows of CUDA-graph padding requests to no expert.
+        padding = _padding_slots(spec_metadata, attn_metadata.num_seqs) if uniform_verify else None
         if uniform_verify and expert_join_sms and pdl:
             if dp_sizes is None:
-                expert_step = self._bind_expert_step(num_tokens, spec_metadata)
+                expert_step = self._bind_expert_step(num_tokens, spec_metadata, padding)
             if expert_step is not None:
                 expert_output = expert_step.inputs
             elif self._verify_residual is not None:
@@ -1335,6 +1354,7 @@ class LayerTarget:
                         context_chunks,
                         context_plan,
                         layer=i,
+                        padding=padding,
                     )
                 # The drafter conditions on the residual stream after this layer, before any norm.
                 if spec_metadata is not None and spec_metadata.is_layer_capture(i):
@@ -1361,10 +1381,12 @@ class LayerTarget:
         context_plan: ContextExperts | None = None,
         *,
         layer: int,
+        padding: tuple[torch.Tensor, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
         the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
-        `captured` is whether the step runs for a CUDA graph. `layer` is the index of `L`."""
+        `captured` is whether the step runs for a CUDA graph. `layer` is the index of `L`.
+        `padding` (`_padding_slots`) keeps padding requests' rows out of an expert exchange."""
         core = self.core
         cfg = core.checkpoint
         d = core.dims
@@ -1471,8 +1493,13 @@ class LayerTarget:
                     expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
                     offset, local = 0, d.local_slots
                 else:
+                    # Only an exchange of local rows can tell this rank's padding requests apart.
                     ids, weights = ergo_router(
-                        logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor
+                        logits,
+                        L.router_bias,
+                        d.top_k,
+                        cfg.moe_routed_scaling_factor,
+                        padding=padding if exchange and context_chunks is None else None,
                     )
                     if core._expert_placement is not None:
                         ids = core._expert_placement.route(layer, ids, context_plan is not None)

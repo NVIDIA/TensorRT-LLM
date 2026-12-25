@@ -355,6 +355,7 @@ verification. Batch sizes count requests per rank after graph padding.
   and applies rotary positions on local layers.
   The owners return BF16 partial sums for an FP32 reduction.
   Local routing can change the order of nearly tied experts.
+  It sends the rows of CUDA-graph padding requests to no expert.
   Other batches use the gathered path. The residual kernel can prepare the
   MXFP8 inputs from seven requests, or six with paired shared experts.
   For 6–10 requests with paired shared experts, the kernel can use a
