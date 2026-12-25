@@ -463,18 +463,21 @@ def _with_column_stride(logits, stride):
     ignores the stride then selects incorrect columns.
     """
     num_rows, num_columns = logits.shape
-    storage = torch.full((num_rows, num_columns * stride), 2.0, device="cuda")
+    storage = torch.full(
+        (num_rows, num_columns * stride), 2.0, dtype=logits.dtype, device=logits.device
+    )
     storage[:, ::stride] = logits
     return storage[:, ::stride]
 
 
-# One row always uses the maximum number of blocks. The first case has
-# no more than index_topk columns in each block. The second case has more.
+# The op splits the one row into 2 blocks of 2048 columns in the first case, which
+# is not more than index_topk, and into 4 blocks of 2048 columns in the second.
 @pytest.mark.parametrize("index_topk, num_tokens", [(2048, 4096), (512, 8192)])
 def test_indexer_topk_decode_column_stride(index_topk, num_tokens):
     """Verify that a row split across blocks supports logits with stride(1) != 1."""
     logits, seq_lens, row_starts, row_ends = _build_decode_inputs(1, 1, index_topk, num_tokens, 1)
     radix_aux_indices, radix_aux_logits = _build_radix_aux_buffers(1, index_topk)
+    radix_aux_indices.fill_(-7)
     indices = torch.empty((1, index_topk), dtype=torch.int32, device="cuda")
 
     torch.ops.trtllm.indexer_topk_decode(
@@ -487,6 +490,8 @@ def test_indexer_topk_decode_column_stride(index_topk, num_tokens):
         radix_aux_logits=radix_aux_logits,
     )
 
+    # The second block wrote its candidates, so the row was split.
+    assert bool((radix_aux_indices[0, 1] != -7).all())
     assert indices.min() >= 0 and indices.max() < num_tokens
     expected = logits.topk(index_topk, dim=-1).indices
     assert compare_top_k_results(logits, indices, expected, row_starts, row_ends, index_topk)

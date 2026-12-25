@@ -312,11 +312,6 @@ class IndexerTopkDecode(OpWrapper):
             f"indices must be exactly {index_topk} columns wide (the kernel writes it "
             f"flat at a row stride of index_topk); got shape {tuple(indices.shape)}"
         )
-        # Only the column stride of 1 is driven. On the split path another stride
-        # selects a wrong set, with indices past the row's end.
-        assert logits.stride(1) == 1, (
-            f"logits rows must be unit-stride in the column dimension; got {logits.stride()}"
-        )
         # A causal end past the logits width reads beyond the row. The lengths are
         # device data that a captured call reads only at replay, and reading them
         # here would sync inside the capture, so the check needs an eager call.

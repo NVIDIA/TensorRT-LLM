@@ -123,15 +123,6 @@ def test_guard_refuses_a_causal_end_past_the_row() -> None:
             _call(logits, long_lens, indices, next_n, k, aux_idx, aux_val)
 
 
-def test_guard_refuses_a_column_strided_view() -> None:
-    logits, seq_lens, indices, next_n, k, aux_idx, aux_val = _ok()
-    strided = torch.empty(128, 2, dtype=torch.float32, device="cuda").t()
-    strided.copy_(logits)
-    with pytest.raises(AssertionError, match="unit-stride"):
-        with validating(op):
-            _call(strided, seq_lens, indices, next_n, k, aux_idx, aux_val)
-
-
 def test_guard_refuses_top_k_past_the_launch_ceiling() -> None:
     logits, seq_lens, _, next_n, _, aux_idx, aux_val = _ok()
     k = 8189
