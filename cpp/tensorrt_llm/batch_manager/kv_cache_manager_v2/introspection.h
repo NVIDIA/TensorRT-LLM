@@ -206,6 +206,10 @@ public:
     static TypedVec<PoolGroupIndex, SlotCount> computeSlotsForBatch(KvCacheManager& manager, BatchDesc const& batch,
         int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse);
 
+    //! Allocation-free native hot-tier minimum physical GPU bytes for `config`.
+    [[nodiscard]] static size_t hotTierMinQuotaBytes(
+        KVCacheManagerConfig const& config, size_t granularity = 0, int numLocalityDomains = 1);
+
     // White-box test hooks: mutate auto-tuner state so accuracy tests can force a
     // pool rebalance. Reach KvCacheManager's private members via friendship.
     static void setNumSampledKvCaches(KvCacheManager& manager, int value);

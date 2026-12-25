@@ -34,6 +34,7 @@
 #include <optional>
 #include <queue>
 #include <ranges>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -246,6 +247,7 @@ public:
     void release(Slot slot);
 
     void expand(SlotCount newNumSlots);
+    void reserveOverflowForShrink(SlotCount newNumSlots);
     void prepareForShrink(SlotCount newNumSlots);
     void abortShrink() noexcept;
     void prepareFinishShrink();
@@ -283,26 +285,22 @@ private:
     class RecycledSlotRing
     {
     public:
+        static_assert(std::is_nothrow_move_constructible_v<Slot> && std::is_nothrow_move_assignable_v<Slot>);
+
         void reserve(size_t newCapacity)
         {
-            if (newCapacity <= mBuf.size())
+            if (newCapacity <= mBuf.capacity())
             {
                 return;
             }
-            std::vector<Slot> next(newCapacity);
-            for (size_t i = 0; i < mSize; ++i)
-            {
-                next[i] = std::move(mBuf[(mHead + i) % mBuf.size()]);
-            }
-            mBuf.swap(next);
-            mHead = 0;
+            reallocate(newCapacity);
         }
 
         void shrinkToBound(size_t maxNeeded) noexcept
         {
             size_t const target
                 = (maxNeeded == 0 && mSize == 0) ? size_t{0} : std::max(size_t{16}, std::max(mSize, maxNeeded));
-            if (mBuf.size() <= target)
+            if (mBuf.capacity() <= target)
             {
                 return;
             }
@@ -314,13 +312,7 @@ private:
             }
             try
             {
-                std::vector<Slot> next(target);
-                for (size_t i = 0; i < mSize; ++i)
-                {
-                    next[i] = std::move(mBuf[(mHead + i) % mBuf.size()]);
-                }
-                mBuf.swap(next);
-                mHead = 0;
+                reallocate(target);
             }
             catch (std::bad_alloc const&)
             {
@@ -334,7 +326,7 @@ private:
 
         [[nodiscard]] size_t capacity() const noexcept
         {
-            return mBuf.size();
+            return mBuf.capacity();
         }
 
         [[nodiscard]] bool empty() const noexcept
@@ -344,13 +336,23 @@ private:
 
         [[nodiscard]] Slot& operator[](size_t index) noexcept
         {
-            return mBuf[(mHead + index) % mBuf.size()];
+            return mBuf[(mHead + index) % mBuf.capacity()];
         }
 
         void push_back_noexcept(Slot&& slot) noexcept
         {
-            assert(mSize < mBuf.size());
-            mBuf[(mHead + mSize) % mBuf.size()] = std::move(slot);
+            size_t const cap = mBuf.capacity();
+            assert(mSize < cap);
+            size_t const idx = (mHead + mSize) % cap;
+            assert(idx <= mBuf.size());
+            if (idx == mBuf.size())
+            {
+                mBuf.emplace_back(std::move(slot));
+            }
+            else
+            {
+                mBuf[idx] = std::move(slot);
+            }
             ++mSize;
         }
 
@@ -358,12 +360,25 @@ private:
         {
             assert(mSize > 0);
             Slot out = std::move(mBuf[mHead]);
-            mHead = (mHead + 1) % mBuf.size();
+            mHead = (mHead + 1) % mBuf.capacity();
             --mSize;
             return out;
         }
 
     private:
+        void reallocate(size_t newCapacity)
+        {
+            std::vector<Slot> next;
+            next.reserve(newCapacity);
+            size_t const oldCap = mBuf.capacity();
+            for (size_t i = 0; i < mSize; ++i)
+            {
+                next.emplace_back(std::move(mBuf[(mHead + i) % oldCap]));
+            }
+            mBuf.swap(next);
+            mHead = 0;
+        }
+
         std::vector<Slot> mBuf;
         size_t mHead = 0;
         size_t mSize = 0;

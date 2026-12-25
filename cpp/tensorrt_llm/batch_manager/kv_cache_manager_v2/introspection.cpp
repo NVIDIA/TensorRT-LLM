@@ -914,4 +914,10 @@ std::optional<HostMemPlacement> KvCacheIntrospection::probeHostMemPlacement(size
     return placement;
 }
 
+size_t KvCacheIntrospection::hotTierMinQuotaBytes(
+    KVCacheManagerConfig const& config, size_t granularity, int numLocalityDomains)
+{
+    return StorageManager::hotTierMinQuotaBytes(config, granularity, numLocalityDomains);
+}
+
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

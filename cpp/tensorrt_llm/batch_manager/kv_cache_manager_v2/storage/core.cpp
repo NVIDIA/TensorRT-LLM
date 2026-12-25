@@ -39,6 +39,13 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+namespace
+{
+// Pre-construct at TU initialization so throwing under host OOM never allocates a message string.
+HostOOMError const kRecycledRingOomError{"SlotAllocator: failed to grow recycled slot ring"};
+static_assert(std::is_nothrow_copy_constructible_v<HostOOMError>);
+} // namespace
+
 size_t tierAllocationGranularity(CacheTier tier, size_t quota)
 {
     switch (tier)
@@ -171,7 +178,7 @@ void SlotAllocator::ensureRecycledCapacityForIssued(SlotCount targetIssued)
     }
     catch (std::bad_alloc const&)
     {
-        throw HostOOMError("SlotAllocator: failed to grow recycled slot ring");
+        throw kRecycledRingOomError;
     }
 }
 
@@ -287,6 +294,14 @@ void SlotAllocator::expand(SlotCount newNumSlots)
     TLLM_CHECK_DEBUG(check());
 }
 
+void SlotAllocator::reserveOverflowForShrink(SlotCount newNumSlots)
+{
+    if (mNumActiveSlots > newNumSlots)
+    {
+        mOverflowSlots.reserve(slotCountToSizeT(mNumActiveSlots - newNumSlots));
+    }
+}
+
 void SlotAllocator::prepareForShrink(SlotCount newNumSlots)
 {
     TLLM_CHECK_DEBUG(check());
@@ -303,7 +318,7 @@ void SlotAllocator::prepareForShrink(SlotCount newNumSlots)
     // Pre-reserve overflow storage solely for already-issued overflow IDs before mutating any state;
     // mRecycledSlots already covers mNumActiveSlots from pre-issue growth, so shrink release() and
     // abortShrink() never allocate.
-    mOverflowSlots.reserve(slotCountToSizeT(mNumActiveSlots - newNumSlots));
+    reserveOverflowForShrink(newNumSlots);
     TLLM_CHECK_DEBUG(mRecycledSlots.capacity() >= slotCountToSizeT(mNumActiveSlots));
     size_t const oldSize = mRecycledSlots.size();
     SlotCount const oldNumReady = mNumReadyRecycledSlots;
@@ -341,7 +356,7 @@ void SlotAllocator::abortShrink() noexcept
     }
     mOverflowSlots.clear();
     mTargetCapacity = mCapacity;
-    TLLM_CHECK_DEBUG(check());
+    KVCM2_CHECK_FATAL_DEBUG(check());
 }
 
 void SlotAllocator::prepareFinishShrink()
@@ -366,12 +381,14 @@ void SlotAllocator::prepareFinishShrink()
         }
         TLLM_CHECK_WITH_INFO(ids.size() == mOverflowSlots.size(), "Duplicate slot IDs in overflow slots");
     }
-    // Synchronize overflow events before committing capacity so a CUDA failure can still roll back cleanly.
+    // Synchronize overflow events and scrub remaining recycled events before committing capacity so
+    // any CuError still rolls back cleanly via abortShrink().
     // Slots often share an event; synchronize() closes it, so later slots return immediately.
     for (auto& s : mOverflowSlots)
     {
         s.readyEvent.synchronize();
     }
+    scrubEvents();
 }
 
 void SlotAllocator::commitShrinkNoexcept() noexcept
@@ -383,7 +400,7 @@ void SlotAllocator::commitShrinkNoexcept() noexcept
     std::vector<Slot>().swap(mOverflowSlots);
     mCapacity = mTargetCapacity;
     mNumActiveSlots = std::min(mNumActiveSlots, mCapacity);
-    assert(check());
+    KVCM2_CHECK_FATAL_DEBUG(check());
 }
 
 void SlotAllocator::compactRecycledStorage() noexcept
@@ -395,8 +412,8 @@ bool SlotAllocator::finishShrink()
 {
     prepareFinishShrink();
     commitShrinkNoexcept();
+    KVCM2_REJECT_IF_POISONED();
     compactRecycledStorage();
-    scrubEvents();
     return true;
 }
 
@@ -928,7 +945,9 @@ void PoolGroupBase::destroy()
         {
             allocator->synchronize();
             allocator->prepareForShrink(0);
+            auto shrinkGuard = FuncGuard([&]() { allocator->abortShrink(); });
             allocator->finishShrink();
+            shrinkGuard.cancel();
         }
     }
     for (auto& p : mPools)

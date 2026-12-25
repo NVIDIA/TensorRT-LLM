@@ -3150,6 +3150,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     mIntrospection.def("gpu_physical_bytes", &kv::KvCacheIntrospection::gpuPhysicalBytes, nb::arg("manager"),
         nb::call_guard<nb::gil_scoped_release>(),
         "Total physical GPU VMM bytes currently owned by `manager`'s allocator (mapped + cached).");
+    mIntrospection.def("hot_tier_min_quota_bytes", &kv::KvCacheIntrospection::hotTierMinQuotaBytes, nb::arg("config"),
+        nb::arg("granularity") = size_t{0}, nb::arg("num_domains") = 1, nb::call_guard<nb::gil_scoped_release>(),
+        "Minimum physical GPU bytes required by `config`'s hot tier across effective locality domains, "
+        "computed without allocating pools or calling CUDA.");
     mIntrospection.def(
         "disk_copy_counters",
         [](kv::KvCacheManager& manager)

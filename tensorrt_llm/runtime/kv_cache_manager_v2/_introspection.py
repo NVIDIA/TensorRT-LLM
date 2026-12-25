@@ -410,6 +410,11 @@ def gpu_physical_bytes(manager: Any) -> int:
     return int(_cpp().gpu_physical_bytes(manager))
 
 
+def hot_tier_min_quota_bytes(config: Any, granularity: int = 0, num_domains: int = 1) -> int:
+    """Return minimum physical GPU bytes required by ``config``'s hot tier (allocation-free)."""
+    return int(_cpp().hot_tier_min_quota_bytes(config, int(granularity), int(num_domains)))
+
+
 def disk_copy_counters(manager: Any) -> dict[str, int]:
     """Return the retained disk copy and write-through counters of the storage manager."""
     return dict(_cpp().disk_copy_counters(manager))

@@ -257,6 +257,226 @@ bool hasFinalContent(Page const& page) noexcept
     return committed.block != nullptr && committed.numTokensInBlock >= committed.block->tokensPerBlock();
 }
 
+TypedVec<LifeCycleId, Rational> computeSlotUtilFracMax(
+    TypedVec<PoolGroupIndex, SlotDesc> const& slotDescList, LifeCycleId numLifeCycles)
+{
+    // A scratch slot serves one layer at a time. Reserve the largest layer share
+    // across the coalesced pools of each lifecycle, retaining exact fractions.
+    TypedVec<LifeCycleId, Rational> slotUtilFracMax(numLifeCycles, Rational{0, 1});
+    for (auto const& slotDesc : slotDescList)
+    {
+        for (auto const& variant : slotDesc.variants)
+        {
+            for (auto const& buffers : variant.coalescedBuffers)
+            {
+                std::unordered_map<LayerId, int> counts;
+                for (auto const& buffer : buffers.bufferIds)
+                {
+                    ++counts[buffer.layerId];
+                }
+                for (auto const& [layer, count] : counts)
+                {
+                    Rational const fraction{count, buffers.numBuffers()};
+                    auto& maximum = slotUtilFracMax[variant.lifeCycleId];
+                    if (fraction > maximum)
+                    {
+                        maximum = fraction;
+                    }
+                }
+            }
+        }
+    }
+    return slotUtilFracMax;
+}
+
+std::pair<TypedVec<PoolGroupIndex, TypedVec<PoolIndex, size_t>>, TypedVec<PoolGroupIndex, std::vector<PoolIndex>>>
+collectHotSlotSizes(TypedVec<PoolGroupIndex, SlotDesc> const& hotSlotDescList)
+{
+    TypedVec<PoolGroupIndex, TypedVec<PoolIndex, size_t>> slotSizeLists;
+    TypedVec<PoolGroupIndex, std::vector<PoolIndex>> sparsePools;
+    slotSizeLists.reserve(hotSlotDescList.size());
+    sparsePools.reserve(hotSlotDescList.size());
+    for (auto const& sd : hotSlotDescList)
+    {
+        auto const all = sd.slotSizeList();
+        std::vector<PoolIndex> sparse;
+        size_t dense = 0;
+        for (PoolIndex p{0}; p < all.size(); ++p)
+        {
+            if (sd.isSparse(p))
+            {
+                sparse.push_back(p);
+            }
+            else
+            {
+                ++dense;
+            }
+        }
+        // Only the GPU tier needs this: sparsity exists at the hot level alone, so a cold
+        // level's groups size entirely from their own quota.
+        TLLM_CHECK_WITH_INFO(dense > 0,
+            "A pool group must hold at least one non-sparse pool; a wholly sparse group has no device "
+            "bytes from which to size its slots");
+        slotSizeLists.push_back(all);
+        sparsePools.push_back(std::move(sparse));
+    }
+    return {std::move(slotSizeLists), std::move(sparsePools)};
+}
+
+TypedVec<LifeCycleId, SlotCount> computeSlotsForBatchImpl(LifeCycleRegistry const& lifeCycles,
+    TypedVec<LifeCycleId, Rational> const& slotUtilFracMax, BatchDesc const& batch, int tokensPerBlock,
+    std::optional<SwaScratchReuseConfig> const& swaScratchReuse)
+{
+    TypedVec<LifeCycleId, SlotCount> numSlots(lifeCycles.size(), 0);
+    int const sysBlocks = batch.systemPromptLength / tokensPerBlock;
+
+    for (auto const& [lcIdx, lc] : lifeCycles)
+    {
+        if (lifeCycles.isSsm(lcIdx))
+        {
+            size_t ssmBlocks = 0;
+            for (auto const& kv : batch.kvCaches)
+            {
+                ssmBlocks += static_cast<size_t>(std::max(1, kv.beamWidth));
+            }
+            numSlots[lcIdx] += slotCountValueFromSize(ssmBlocks);
+            continue;
+        }
+        HalfOpenRange<BlockOrdinal> const sysRange{0, sysBlocks};
+        HalfOpenRange<BlockOrdinal> staleIntersection = sysRange;
+        for (auto const& kv : batch.kvCaches)
+        {
+            auto stale = getStaleRange(lc, kv.historyLength, tokensPerBlock);
+            staleIntersection = intersect(staleIntersection, stale);
+        }
+        numSlots[lcIdx] += sysBlocks - staleIntersection.length();
+
+        for (auto const& kv : batch.kvCaches)
+        {
+            int const totalBlocks = divUp(kv.capacity, tokensPerBlock);
+            auto const stale = getStaleRange(lc, kv.historyLength, tokensPerBlock);
+            int const nonStale = totalBlocks - stale.length();
+            int const nonStaleSys = sysBlocks - intersect(stale, sysRange).length();
+            int const uniqueNonStale = std::max(0, nonStale - nonStaleSys);
+
+            int const beamWidth = std::max(1, kv.beamWidth);
+            HalfOpenRange<BlockOrdinal> const sharedRange{0, std::min(kv.promptLength / tokensPerBlock, totalBlocks)};
+            int const nonStaleShared = sharedRange.length() - intersect(stale, sharedRange).length();
+            int const uniqueShared = std::min(std::max(0, nonStaleShared - nonStaleSys), uniqueNonStale);
+            int const uniqueBeam = uniqueNonStale - uniqueShared;
+
+            if (swaScratchReuse.has_value())
+            {
+                auto const scratch = computeScratchRange(
+                    lc, kv.historyLength, kv.capacity, tokensPerBlock, swaScratchReuse->maxRewindLen);
+                int const numScratch = scratch.length();
+                int const scratchBeam = std::min(numScratch, uniqueBeam);
+                int const scratchShared = std::min(numScratch - scratchBeam, uniqueShared);
+                numSlots[lcIdx] += (uniqueShared - scratchShared) + slotUtilFracMax[lcIdx].ceilMul(scratchShared)
+                    + beamWidth * ((uniqueBeam - scratchBeam) + slotUtilFracMax[lcIdx].ceilMul(scratchBeam));
+            }
+            else
+            {
+                numSlots[lcIdx] += uniqueShared + beamWidth * uniqueBeam;
+            }
+        }
+    }
+    return numSlots;
+}
+
+TypedVec<PoolGroupIndex, SlotCount> computePoolGroupSlotsForBatchImpl(LifeCycleRegistry const& lifeCycles,
+    TypedVec<LifeCycleId, PoolGroupIndex> const& hotGrouping, PoolGroupIndex numHotPoolGroups,
+    TypedVec<LifeCycleId, Rational> const& slotUtilFracMax, BatchDesc const& batch, int tokensPerBlock,
+    std::optional<SwaScratchReuseConfig> const& swaScratchReuse)
+{
+    auto const slotsByLifeCycle
+        = computeSlotsForBatchImpl(lifeCycles, slotUtilFracMax, batch, tokensPerBlock, swaScratchReuse);
+    TypedVec<PoolGroupIndex, SlotCount> numSlots(numHotPoolGroups, 0);
+    for (LifeCycleId lifeCycle{0}; lifeCycle < slotsByLifeCycle.size(); ++lifeCycle)
+    {
+        numSlots[hotGrouping[lifeCycle]] += slotsByLifeCycle[lifeCycle];
+    }
+    return numSlots;
+}
+
+TypedVec<LifeCycleId, SlotCount> computeSlotsFromConstraintsImpl(LifeCycleRegistry const& lifeCycles,
+    TypedVec<LifeCycleId, Rational> const& slotUtilFracMax, std::vector<BatchDesc> const& constraints,
+    int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse, float maxUtilForResume)
+{
+    TLLM_CHECK_WITH_INFO(maxUtilForResume > 0.0F && maxUtilForResume <= 1.0F, "max_util_for_resume must be in (0, 1]");
+    TypedVec<LifeCycleId, SlotCount> maxSlots(lifeCycles.size(), 0);
+
+    auto swaFloorBlocks = [tokensPerBlock](AttnLifeCycle const& lc) -> int
+    {
+        int const window = *lc.windowSize;
+        return lc.numSinkBlocks + (window + tokensPerBlock - 2) / tokensPerBlock + 1;
+    };
+
+    int floorNumBlocks = 1;
+    for (auto const& [lcId, attn] : lifeCycles.attentionLifeCycles())
+    {
+        if (attn->windowSize.has_value())
+        {
+            floorNumBlocks = std::max(floorNumBlocks, swaFloorBlocks(*attn));
+        }
+    }
+    for (auto const& [lcIdx, lc] : lifeCycles)
+    {
+        auto const* attn = std::get_if<AttnLifeCycle>(&lc);
+        if (attn == nullptr)
+        {
+            maxSlots[lcIdx] = 1;
+        }
+        else if (attn->windowSize.has_value())
+        {
+            maxSlots[lcIdx] = swaFloorBlocks(*attn);
+        }
+        else
+        {
+            maxSlots[lcIdx] = floorNumBlocks;
+        }
+    }
+    for (auto const& batch : constraints)
+    {
+        auto const slots
+            = computeSlotsForBatchImpl(lifeCycles, slotUtilFracMax, batch, tokensPerBlock, swaScratchReuse);
+        for (LifeCycleId lifeCycle{0}; lifeCycle < slots.size(); ++lifeCycle)
+        {
+            auto const scaledSlots = static_cast<SlotCount>(
+                std::ceil(static_cast<double>(slots[lifeCycle]) / static_cast<double>(maxUtilForResume)));
+            maxSlots[lifeCycle] = std::max(maxSlots[lifeCycle], scaledSlots);
+        }
+    }
+    return maxSlots;
+}
+
+TypedVec<PoolGroupIndex, SlotCount> computePoolGroupMinSlotsFromConstraintsImpl(LifeCycleRegistry const& lifeCycles,
+    TypedVec<LifeCycleId, PoolGroupIndex> const& hotGrouping, PoolGroupIndex numHotPoolGroups,
+    TypedVec<LifeCycleId, Rational> const& slotUtilFracMax, std::vector<BatchDesc> const& constraints,
+    int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse, float maxUtilForResume)
+{
+    auto const lifeCycleFloors = computeSlotsFromConstraintsImpl(
+        lifeCycles, slotUtilFracMax, {}, tokensPerBlock, swaScratchReuse, maxUtilForResume);
+    TypedVec<PoolGroupIndex, SlotCount> maxSlots(numHotPoolGroups, 0);
+    for (LifeCycleId lifeCycle{0}; lifeCycle < lifeCycles.size(); ++lifeCycle)
+    {
+        maxSlots[hotGrouping[lifeCycle]] += lifeCycleFloors[lifeCycle];
+    }
+
+    for (auto const& batch : constraints)
+    {
+        auto const slots = computePoolGroupSlotsForBatchImpl(
+            lifeCycles, hotGrouping, numHotPoolGroups, slotUtilFracMax, batch, tokensPerBlock, swaScratchReuse);
+        for (PoolGroupIndex poolGroup{0}; poolGroup < slots.size(); ++poolGroup)
+        {
+            auto const scaledSlots = static_cast<SlotCount>(
+                std::ceil(static_cast<double>(slots[poolGroup]) / static_cast<double>(maxUtilForResume)));
+            maxSlots[poolGroup] = std::max(maxSlots[poolGroup], scaledSlots);
+        }
+    }
+    return maxSlots;
+}
+
 } // namespace
 
 template <typename Submit>
@@ -322,32 +542,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // their page sizes. Nothing may read a cold level before then.
     TLLM_CHECK(appendLevelSlotDescList(config.slotDescList) == kHotLevel);
 
-    // A scratch slot serves one layer at a time. Reserve the largest layer share
-    // across the coalesced pools of each lifecycle, retaining exact fractions.
-    mSlotUtilFracMax.resize(lifeCycles.size(), Rational{0, 1});
-    for (auto const& slotDesc : config.slotDescList)
-    {
-        for (auto const& variant : slotDesc.variants)
-        {
-            for (auto const& buffers : variant.coalescedBuffers)
-            {
-                std::unordered_map<LayerId, int> counts;
-                for (auto const& buffer : buffers.bufferIds)
-                {
-                    ++counts[buffer.layerId];
-                }
-                for (auto const& [layer, count] : counts)
-                {
-                    Rational const fraction{count, buffers.numBuffers()};
-                    auto& maximum = mSlotUtilFracMax[variant.lifeCycleId];
-                    if (fraction > maximum)
-                    {
-                        maximum = fraction;
-                    }
-                }
-            }
-        }
-    }
+    mSlotUtilFracMax = computeSlotUtilFracMax(config.slotDescList, lifeCycles.size());
 
     auto const& hotLifeCycleGrouping = lifeCycleGrouping(kHotLevel);
     auto const& hotSlotDescList = slotDescList(kHotLevel);
@@ -367,34 +562,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     // Every pool's size, and which of them are sparse. One array of sizes, so the two budgets
     // cannot disagree about what a pool costs; the selector only says who pays.
-    TypedVec<PoolGroupIndex, TypedVec<PoolIndex, size_t>> slotSizeLists;
-    TypedVec<PoolGroupIndex, std::vector<PoolIndex>> sparsePools;
-    slotSizeLists.reserve(hotSlotDescList.size());
-    sparsePools.reserve(hotSlotDescList.size());
-    for (auto const& sd : hotSlotDescList)
-    {
-        auto const all = sd.slotSizeList();
-        std::vector<PoolIndex> sparse;
-        size_t dense = 0;
-        for (PoolIndex p{0}; p < all.size(); ++p)
-        {
-            if (sd.isSparse(p))
-            {
-                sparse.push_back(p);
-            }
-            else
-            {
-                ++dense;
-            }
-        }
-        // Only the GPU tier needs this: sparsity exists at the hot level alone, so a cold
-        // level's groups size entirely from their own quota.
-        TLLM_CHECK_WITH_INFO(dense > 0,
-            "A pool group must hold at least one non-sparse pool; a wholly sparse group has no device "
-            "bytes from which to size its slots");
-        slotSizeLists.push_back(all);
-        sparsePools.push_back(std::move(sparse));
-    }
+    auto [slotSizeLists, sparsePools] = collectHotSlotSizes(hotSlotDescList);
 
     auto const& gpuTierConfig = std::get<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]);
     size_t const gpuQuota = cacheTierQuota(config.cacheTiers[kHotLevel]);
@@ -1446,7 +1614,7 @@ SlotCount StorageManager::allocatableSlots(CacheLevel level, PoolGroupBase const
 std::vector<Slot> StorageManager::allocatePreferring(
     CacheLevel level, PoolGroupBase& pg, SlotCount numSlots, LocalityDomainId domain)
 {
-    if (!localityDomainHint(level))
+    if (!localityDomainHint(level) || pg.numFreeSlots(domain) >= numSlots)
     {
         return pg.allocateMultiple(numSlots, domain);
     }
@@ -5369,7 +5537,9 @@ void StorageManager::releaseMemory(bool discard)
                 auto& pg = poolGroup(level, pgIdx);
                 auto& allocator = pg.slotAllocator();
                 allocator.prepareForShrink(0);
+                auto shrinkGuard = FuncGuard([&]() { allocator.abortShrink(); });
                 TLLM_CHECK(allocator.finishShrink());
+                shrinkGuard.cancel();
                 pg.resizePools(0);
             }
         }
@@ -5464,16 +5634,22 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     // numActiveSlots() is a monotone high-water mark of issued ids.
     if (allocator.numActiveSlots() <= newNumSlots)
     {
-        auto shrinkGuard = FuncGuard(
-            [&]()
+        allocator.prepareForShrink(newNumSlots);
+        auto abortShrinkGuard = FuncGuard([&]() noexcept { allocator.abortShrink(); });
+        allocator.prepareFinishShrink();
+        abortShrinkGuard.cancel();
+        auto finishShrinkGuard = FuncGuard(
+            [&]() noexcept
             {
                 Poison::set("StorageManager::shrinkPoolGroup",
                     "exception left SlotAllocator and pool backing inconsistent during shrink");
             });
-        allocator.prepareForShrink(newNumSlots);
-        allocator.finishShrink();
+        allocator.commitShrinkNoexcept();
+        KVCM2_REJECT_IF_POISONED();
         pg.resizePools(newNumSlots, localityDomainId);
-        shrinkGuard.cancel();
+        KVCM2_REJECT_IF_POISONED();
+        finishShrinkGuard.cancel();
+        allocator.compactRecycledStorage();
         return;
     }
 
@@ -5571,7 +5747,9 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
                 "exception left SlotAllocator and pool backing inconsistent during shrink");
         });
     allocator.commitShrinkNoexcept();
+    KVCM2_REJECT_IF_POISONED();
     pg.resizePools(newNumSlots, localityDomainId);
+    KVCM2_REJECT_IF_POISONED();
     finishShrinkGuard.cancel();
     allocator.compactRecycledStorage();
 }
@@ -5634,17 +5812,22 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         {
             return currentSlots;
         }
+        allocator.prepareForShrink(safeTarget);
+        auto abortShrinkGuard = FuncGuard([&]() noexcept { allocator.abortShrink(); });
+        allocator.prepareFinishShrink();
+        abortShrinkGuard.cancel();
         auto shrinkGuard = FuncGuard(
-            [&]()
+            [&]() noexcept
             {
                 Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
                     "exception left SlotAllocator and pool backing inconsistent during tail shrink");
             });
-        allocator.prepareForShrink(safeTarget);
-        allocator.finishShrink();
+        allocator.commitShrinkNoexcept();
+        KVCM2_REJECT_IF_POISONED();
         pg.shrinkPoolsLive(safeTarget, localityDomainId);
         KVCM2_REJECT_IF_POISONED();
         shrinkGuard.cancel();
+        allocator.compactRecycledStorage();
         return safeTarget;
     }
 
@@ -5868,10 +6051,20 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         }
     }
 
-    // Pre-allocate all temporary drop containers BEFORE mutating `allocator`, so an OOM while
-    // preparing the lists cannot leave `allocator` with a pending shrink.
+    // Pre-allocate all temporary drop containers and overflow storage BEFORE handing off evicted
+    // pages or mutating `allocator`, so an OOM here leaves pages and layout untouched.
     std::vector<SharedPtr<Page>> toDrop;
-    toDrop.reserve(droppableTailPages.size());
+    std::vector<SharedPtr<Page>> excluded;
+    try
+    {
+        allocator.reserveOverflowForShrink(newNumSlots);
+        toDrop.reserve(droppableTailPages.size());
+        excluded.reserve(droppableTailPages.size());
+    }
+    catch (std::bad_alloc const&)
+    {
+        return currentSlots;
+    }
     for (auto& [local, page] : droppableTailPages)
     {
         if (local >= newNumSlots)
@@ -5881,24 +6074,20 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     }
     droppableTailPages.clear();
 
-    std::vector<SharedPtr<Page>> excluded;
-    excluded.reserve(toDrop.size());
-
     // Hand off host pages (which may allocate or copy) before touching allocator state.
     if (!toDrop.empty() && level != kHotLevel)
     {
         _handOffEvictedPages(toDrop, level);
     }
 
-    // Prepare allocator before arming shrinkGuard: prepareForShrink() reserves mOverflowSlots
-    // before mutating allocator state, so a std::bad_alloc there leaves layout unchanged.
+    // Overflow storage was reserved above, so prepareForShrink() does not allocate here.
     allocator.prepareForShrink(newNumSlots);
 
     // From here through shrinkPoolsLive, leaving an unfinished shrink or mismatched
     // allocator/backing capacity would corrupt future allocations and accounting. Poison KVCM2 if
     // an unexpected exception escapes before both the allocator and pool backing are updated.
     auto shrinkGuard = FuncGuard(
-        [&]()
+        [&]() noexcept
         {
             Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
                 "exception left SlotAllocator and pool backing inconsistent during tail shrink");
@@ -5932,10 +6121,13 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
         excluded.clear();
     }
 
-    allocator.finishShrink();
+    allocator.prepareFinishShrink();
+    allocator.commitShrinkNoexcept();
+    KVCM2_REJECT_IF_POISONED();
     pg.shrinkPoolsLive(newNumSlots, localityDomainId);
     KVCM2_REJECT_IF_POISONED();
     shrinkGuard.cancel();
+    allocator.compactRecycledStorage();
     return newNumSlots;
 }
 
@@ -6560,78 +6752,16 @@ TypedVec<LifeCycleId, SlotCount> StorageManager::typicalSlotsForBatch(
 TypedVec<LifeCycleId, SlotCount> StorageManager::computeSlotsFromConstraints(std::vector<BatchDesc> const& constraints,
     int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse, float maxUtilForResume) const
 {
-    TLLM_CHECK_WITH_INFO(maxUtilForResume > 0.0F && maxUtilForResume <= 1.0F, "max_util_for_resume must be in (0, 1]");
-    // All returned elements are positive. Constraint-derived floors include headroom
-    // for the utilization gate checked by KvCache::resume.
-    TypedVec<LifeCycleId, SlotCount> maxSlots(numLifeCycles(), 0);
-
-    auto swaFloorBlocks = [tokensPerBlock](AttnLifeCycle const& lc) -> int
-    {
-        int window = *lc.windowSize;
-        // Handle oscillation of slot count required by SWA while the window slides.
-        return lc.numSinkBlocks + (window + tokensPerBlock - 2) / tokensPerBlock + 1;
-    };
-
-    // Full-attention lifecycles share the largest SWA floor: all attention
-    // lifecycles see the same seq_len, so this is a valid lower bound.
-    int floorNumBlocks = 1;
-    for (auto const& [lcId, attn] : mLifeCycles.attentionLifeCycles())
-    {
-        if (attn->windowSize.has_value())
-            floorNumBlocks = std::max(floorNumBlocks, swaFloorBlocks(*attn));
-    }
-    for (auto const& [lcIdx, lc] : mLifeCycles)
-    {
-        auto const* attn = std::get_if<AttnLifeCycle>(&lc);
-        if (attn == nullptr)
-        {
-            // SSM / non-attention: 1 slot floor per life cycle.
-            maxSlots[lcIdx] = 1;
-        }
-        else if (attn->windowSize.has_value())
-        {
-            maxSlots[lcIdx] = swaFloorBlocks(*attn);
-        }
-        else
-        {
-            maxSlots[lcIdx] = floorNumBlocks;
-        }
-    }
-    for (auto const& batch : constraints)
-    {
-        auto slots = computeSlotsForBatch(batch, tokensPerBlock, swaScratchReuse);
-        for (LifeCycleId lifeCycle{0}; lifeCycle < slots.size(); ++lifeCycle)
-        {
-            auto const scaledSlots = static_cast<SlotCount>(
-                std::ceil(static_cast<double>(slots[lifeCycle]) / static_cast<double>(maxUtilForResume)));
-            maxSlots[lifeCycle] = std::max(maxSlots[lifeCycle], scaledSlots);
-        }
-    }
-    return maxSlots;
+    return computeSlotsFromConstraintsImpl(
+        mLifeCycles, mSlotUtilFracMax, constraints, tokensPerBlock, swaScratchReuse, maxUtilForResume);
 }
 
 TypedVec<PoolGroupIndex, SlotCount> StorageManager::computePoolGroupMinSlotsFromConstraints(
     std::vector<BatchDesc> const& constraints, int tokensPerBlock,
     std::optional<SwaScratchReuseConfig> const& swaScratchReuse, float maxUtilForResume) const
 {
-    auto const lifeCycleFloors = computeSlotsFromConstraints({}, tokensPerBlock, swaScratchReuse, maxUtilForResume);
-    TypedVec<PoolGroupIndex, SlotCount> maxSlots(numPoolGroups(kHotLevel), 0);
-    for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
-    {
-        maxSlots[getPoolGroupIndex(kHotLevel, lifeCycle)] += lifeCycleFloors[lifeCycle];
-    }
-
-    for (auto const& batch : constraints)
-    {
-        auto const slots = computePoolGroupSlotsForBatch(batch, tokensPerBlock, swaScratchReuse);
-        for (PoolGroupIndex poolGroup{0}; poolGroup < slots.size(); ++poolGroup)
-        {
-            auto const scaledSlots = static_cast<SlotCount>(
-                std::ceil(static_cast<double>(slots[poolGroup]) / static_cast<double>(maxUtilForResume)));
-            maxSlots[poolGroup] = std::max(maxSlots[poolGroup], scaledSlots);
-        }
-    }
-    return maxSlots;
+    return computePoolGroupMinSlotsFromConstraintsImpl(mLifeCycles, lifeCycleGrouping(kHotLevel),
+        numPoolGroups(kHotLevel), mSlotUtilFracMax, constraints, tokensPerBlock, swaScratchReuse, maxUtilForResume);
 }
 
 // ---------------------------------------------------------------------------
@@ -6641,72 +6771,7 @@ TypedVec<PoolGroupIndex, SlotCount> StorageManager::computePoolGroupMinSlotsFrom
 TypedVec<LifeCycleId, SlotCount> StorageManager::computeSlotsForBatch(
     BatchDesc const& batch, int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse) const
 {
-    TypedVec<LifeCycleId, SlotCount> numSlots(numLifeCycles(), 0);
-    int sysBlocks = batch.systemPromptLength / tokensPerBlock;
-
-    for (auto const& [lcIdx, lc] : mLifeCycles)
-    {
-        if (mLifeCycles.isSsm(lcIdx))
-        {
-            // SSM: one dedicated block per request per beam, never shared.
-            // _appendBeams() gives every beam its own recurrent-state slot.
-            size_t ssmBlocks = 0;
-            for (auto const& kv : batch.kvCaches)
-            {
-                ssmBlocks += static_cast<size_t>(std::max(1, kv.beamWidth));
-            }
-            numSlots[lcIdx] += slotCountValueFromSize(ssmBlocks);
-            continue;
-        }
-        // Shared sys blocks (counted once): union of non-stale sys blocks across all requests.
-        HalfOpenRange<BlockOrdinal> sysRange{0, sysBlocks};
-        HalfOpenRange<BlockOrdinal> staleIntersection = sysRange;
-        for (auto const& kv : batch.kvCaches)
-        {
-            auto stale = getStaleRange(lc, kv.historyLength, tokensPerBlock);
-            staleIntersection = intersect(staleIntersection, stale);
-        }
-        numSlots[lcIdx] += sysBlocks - staleIntersection.length();
-
-        // Per-request unique blocks (excluding shared sys blocks already counted above).
-        for (auto const& kv : batch.kvCaches)
-        {
-            int totalBlocks = divUp(kv.capacity, tokensPerBlock);
-            auto stale = getStaleRange(lc, kv.historyLength, tokensPerBlock);
-            int nonStale = totalBlocks - stale.length();
-            int nonStaleSys = sysBlocks - intersect(stale, sysRange).length();
-            int uniqueNonStale = std::max(0, nonStale - nonStaleSys);
-
-            // Split into the prefix the beams share and the tail each beam owns.
-            // The block holding the prompt tail is itself per-beam, so the
-            // boundary floors rather than rounds up — this matches
-            // _appendBeams()'s firstGenerationBlock exactly.
-            int const beamWidth = std::max(1, kv.beamWidth);
-            HalfOpenRange<BlockOrdinal> const sharedRange{0, std::min(kv.promptLength / tokensPerBlock, totalBlocks)};
-            int const nonStaleShared = sharedRange.length() - intersect(stale, sharedRange).length();
-            int const uniqueShared = std::min(std::max(0, nonStaleShared - nonStaleSys), uniqueNonStale);
-            int const uniqueBeam = uniqueNonStale - uniqueShared;
-
-            if (swaScratchReuse.has_value())
-            {
-                auto scratch = computeScratchRange(
-                    lc, kv.historyLength, kv.capacity, tokensPerBlock, swaScratchReuse->maxRewindLen);
-                int numScratch = scratch.length();
-                // Scratch blocks are input blocks, so they sit in the per-beam
-                // tail; only a conservative remainder can reach the shared prefix.
-                int const scratchBeam = std::min(numScratch, uniqueBeam);
-                int const scratchShared = std::min(numScratch - scratchBeam, uniqueShared);
-                // Scratch blocks share coalesced slots: actual slots = ceil(numScratch * fracMax).
-                numSlots[lcIdx] += (uniqueShared - scratchShared) + mSlotUtilFracMax[lcIdx].ceilMul(scratchShared)
-                    + beamWidth * ((uniqueBeam - scratchBeam) + mSlotUtilFracMax[lcIdx].ceilMul(scratchBeam));
-            }
-            else
-            {
-                numSlots[lcIdx] += uniqueShared + beamWidth * uniqueBeam;
-            }
-        }
-    }
-    return numSlots;
+    return computeSlotsForBatchImpl(mLifeCycles, mSlotUtilFracMax, batch, tokensPerBlock, swaScratchReuse);
 }
 
 // ---------------------------------------------------------------------------
@@ -6716,13 +6781,8 @@ TypedVec<LifeCycleId, SlotCount> StorageManager::computeSlotsForBatch(
 TypedVec<PoolGroupIndex, SlotCount> StorageManager::computePoolGroupSlotsForBatch(
     BatchDesc const& batch, int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse) const
 {
-    auto const slotsByLifeCycle = computeSlotsForBatch(batch, tokensPerBlock, swaScratchReuse);
-    TypedVec<PoolGroupIndex, SlotCount> numSlots(numPoolGroups(kHotLevel), 0);
-    for (LifeCycleId lifeCycle{0}; lifeCycle < slotsByLifeCycle.size(); ++lifeCycle)
-    {
-        numSlots[getPoolGroupIndex(kHotLevel, lifeCycle)] += slotsByLifeCycle[lifeCycle];
-    }
-    return numSlots;
+    return computePoolGroupSlotsForBatchImpl(mLifeCycles, lifeCycleGrouping(kHotLevel), numPoolGroups(kHotLevel),
+        mSlotUtilFracMax, batch, tokensPerBlock, swaScratchReuse);
 }
 
 // ---------------------------------------------------------------------------
@@ -6841,6 +6901,67 @@ size_t StorageManager::minQuotaForLevel(CacheLevel level) const
     auto const& storage = *mLevels.at(level).storage;
     return minQuotaForLevel(storage.slotSizeLists(), storage.poolSizeGranularity(storage.cacheTier()),
         _minSlotsFor(level), _secondaryBudget(storage));
+}
+
+size_t StorageManager::hotTierMinQuotaBytes(
+    KVCacheManagerConfig const& config, size_t granularity, int numLocalityDomains)
+{
+    config.validate();
+    LifeCycleRegistry const lifeCycles(config);
+    StorageConfig const storageConfig = createStorageConfig(config);
+    TLLM_CHECK_WITH_INFO(!storageConfig.cacheTiers.empty()
+            && std::holds_alternative<GpuCacheTierConfig>(storageConfig.cacheTiers[kHotLevel]),
+        "First cache tier must be GPU");
+
+    auto const hotGrouping = storageConfig.lifeCycleGrouping();
+    PoolGroupIndex const numHotPoolGroups = storageConfig.slotDescList.size();
+    auto const slotUtilFracMax = computeSlotUtilFracMax(storageConfig.slotDescList, lifeCycles.size());
+    auto const [slotSizeLists, sparsePools] = collectHotSlotSizes(storageConfig.slotDescList);
+
+    auto const& gpuTierConfig = std::get<GpuCacheTierConfig>(storageConfig.cacheTiers[kHotLevel]);
+    size_t const gpuQuota = cacheTierQuota(storageConfig.cacheTiers[kHotLevel]);
+    size_t const grain = granularity > 0 ? granularity : tierAllocationGranularity(CacheTier::GPU_MEM, gpuQuota);
+
+    int effectiveDomains = gpuTierConfig.enableLocalityDomains ? std::max(1, numLocalityDomains) : 1;
+    if (effectiveDomains > 1)
+    {
+        size_t chunkBytes = 0;
+        for (auto const& slotSizeList : slotSizeLists)
+        {
+            chunkBytes += localityDomainChunkSlots(slotSizeList, grain)
+                * std::accumulate(slotSizeList.begin(), slotSizeList.end(), size_t{0});
+        }
+        size_t const maxChunkBytes = std::max(gpuQuota / static_cast<size_t>(effectiveDomains) / 16, 64 * grain);
+        if (chunkBytes > maxChunkBytes)
+        {
+            effectiveDomains = 1;
+        }
+    }
+
+    auto hotMinSlots = computePoolGroupMinSlotsFromConstraintsImpl(lifeCycles, hotGrouping, numHotPoolGroups,
+        slotUtilFracMax, config.constraints, config.tokensPerBlock, config.swaScratchReuse, config.maxUtilForResume);
+    FixedSlotCounts fixedSlots = storageConfig.fixedSlotCounts;
+    if (fixedSlots.empty())
+    {
+        fixedSlots = FixedSlotCounts(numHotPoolGroups, std::nullopt);
+    }
+    TLLM_CHECK_WITH_INFO(fixedSlots.size() == numHotPoolGroups, "Fixed slot counts must cover every pool group");
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numHotPoolGroups; ++pgIdx)
+    {
+        if (auto const fixed = fixedSlots[pgIdx])
+        {
+            hotMinSlots[pgIdx] = *fixed;
+        }
+    }
+
+    auto const hostSparsePoolQuota = storageConfig.hostSparsePoolQuota.has_value()
+        ? *storageConfig.hostSparsePoolQuota
+        : defaultHostSparsePoolQuota(storageConfig.cacheTiers);
+    size_t const perDomainMin = minQuotaForLevel(slotSizeLists, grain, hotMinSlots,
+        _secondaryBudget(sparsePools, hostMemSizeGranularity(), hostSparsePoolQuota));
+    TLLM_CHECK_WITH_INFO(perDomainMin <= std::numeric_limits<size_t>::max() / static_cast<size_t>(effectiveDomains),
+        "Hot-tier minimum quota overflow");
+    return perDomainMin * static_cast<size_t>(effectiveDomains);
 }
 
 TypedVec<PoolGroupIndex, SlotCount> StorageManager::slotCountsForLevel(
