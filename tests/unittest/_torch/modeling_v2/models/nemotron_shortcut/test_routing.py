@@ -1087,16 +1087,17 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
     )
-    config = ModelConfig(
-        pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
-        multimodal_config=MultimodalConfig(vision_gpu_normalize=True),
-    )
-    _check_encoder_features(config, target)
+    for multimodal_config in (
+        MultimodalConfig(vision_gpu_normalize=True),
+        MultimodalConfig(encoder_data_parallel_size=1),
+    ):
+        config = ModelConfig(
+            pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+            multimodal_config=multimodal_config,
+        )
+        _check_encoder_features(config, target)
+
     cases = [
-        (
-            MultimodalConfig(encoder_data_parallel_size=2),
-            "does not support encoder_data_parallel_size",
-        ),
         (
             MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"}),
             "attention backend cannot be changed",
@@ -1113,6 +1114,62 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
         )
         with pytest.raises(NoTarget, match=match):
             _check_encoder_features(config, target)
+
+
+def test_encoder_data_parallel_routing_requires_replicated_tower_mapping() -> None:
+    vision = {
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "head_dim": 4,
+        "patch_size": 2,
+        "image_size": 8,
+        "num_channels": 3,
+        "hidden_act": "silu",
+        "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+    }
+    settings = {
+        "media_config": {
+            "vision_config": vision,
+            "vision_feature_layer": -1,
+            "multimodal_projector_bias": False,
+            "projector_hidden_act": "gelu",
+            "image_token_id": 1,
+        }
+    }
+
+    def encoder_dp(size):
+        def mutate(model):
+            model.multimodal_config = MultimodalConfig(encoder_data_parallel_size=size)
+
+        return mutate
+
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        settings=settings,
+        mutate=encoder_dp(4),
+    )
+    assert cls.__name__ == "ShortcutNvfp4ForConditionalGenerationV2"
+    with pytest.raises(NoTarget, match="encoder_data_parallel_size == tensor_parallel_size"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            settings=settings,
+            mutate=encoder_dp(2),
+        )
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        settings=settings,
+        disable_mm_encoder=True,
+        mutate=encoder_dp(1),
+    )
+    assert cls.__name__ == "ShortcutNvfp4ForConditionalGenerationV2"
 
 
 @pytest.mark.parametrize(
@@ -1428,11 +1485,20 @@ def test_sm90_get_model_defaults_disables_cuda_graphs_for_tight_layouts(
         )
         assert vlm.__name__.endswith("Sm90ForConditionalGenerationV2")
         assert resolve_num_mtp_layers(text, model_cls=vlm) == 1
-        with pytest.raises(NoTarget, match="does not support encoder_data_parallel_size"):
+        _check_encoder_features(
+            ModelConfig(
+                pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+                multimodal_config=MultimodalConfig(encoder_data_parallel_size=2),
+            ),
+            vlm,
+        )
+        with pytest.raises(NoTarget, match="attention backend cannot be changed"):
             _check_encoder_features(
                 ModelConfig(
                     pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
-                    multimodal_config=MultimodalConfig(encoder_data_parallel_size=2),
+                    multimodal_config=MultimodalConfig(
+                        encoder_attention_backend={"vision": "TRTLLM"}
+                    ),
                 ),
                 vlm,
             )

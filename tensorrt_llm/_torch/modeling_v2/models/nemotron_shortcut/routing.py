@@ -497,6 +497,18 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             check_vision_config(cfg.get_media_config())
         except ValueError as error:
             raise NoTarget(str(error)) from error
+    mm_config = model_config.multimodal_config
+    if (
+        media
+        and not llm_args.disable_mm_encoder
+        and mm_config is not None
+        and mm_config.encoder_data_parallel_size is not None
+        and mm_config.encoder_data_parallel_size != mapping.tp_size
+    ):
+        raise NoTarget(
+            "Nemotron Shortcut's replicated vision tower requires "
+            "encoder_data_parallel_size == tensor_parallel_size."
+        )
     if online_eplb:
         if quant is None:
             raise NoTarget(
