@@ -44,17 +44,52 @@ finishSubmitOnly() {
     exit 0
 }
 
-# Only a builder that this stage submits reads FAT_ARTIFACTORY_NETRC, and it deletes the file
-# itself, so every way out of this script that submits no builder deletes it here.
+# A previous invocation can still own a builder. Remove the netrc only
+# after a successful lookup rules out that reader.
 removeUnusedNetrc() {
     if [ -n "${FAT_ARTIFACTORY_NETRC:-}" ]; then
         rm -f "$FAT_ARTIFACTORY_NETRC"
     fi
 }
-trap removeUnusedNetrc EXIT
 
 fatSqshPath="${FAT_SQSH_PATH}"
+BUILDER_ID=""
+STATUS=""
+actualFatBuildLogPath=""
+FAT_BUILD_JOB_NAME="fat_build_$(basename "$fatSqshPath" .sqsh)"
+
+# Use the default active queue. Filtering on PENDING,RUNNING can omit a
+# builder with a state flag such as CONFIGURING.
+lookupFatBuilders() {
+    local jobs id state command watched_id="${1:-}" owner_known=true
+    EXISTING=""
+    OWN_BUILDER_ID=""
+    jobs=$(squeue -h -n "$FAT_BUILD_JOB_NAME" -o "%i %T %o") || return 1
+    while read -r id state command; do
+        [ -n "$id" ] || continue
+        if [ -z "$EXISTING" ] || [ "$state" = RUNNING ]; then
+            EXISTING="$id"
+        fi
+        # During startup the command may be unavailable. Keep tracking a known ID.
+        if [ "$id" = "$watched_id" ] || [ "$command" = "$FAT_BUILD_SBATCH_PATH" ]; then
+            OWN_BUILDER_ID="$id"
+        elif [[ "$command" != /* ]]; then
+            # An incomplete command still identifies a job to follow, but not its owner.
+            owner_known=false
+        fi
+    done <<< "$jobs"
+    [ "$owner_known" = true ]
+}
+
+# Log file of a builder, whichever stage submitted it.
+fatBuilderLogPath() {
+    scontrol show job "$1" 2>/dev/null | grep -oP '(?<=StdOut=)\S+' || true
+}
+
 if ! mkdir -p "$(dirname "$fatSqshPath")" 2>&1; then
+    if lookupFatBuilders && [ -z "$OWN_BUILDER_ID" ]; then
+        removeUnusedNetrc
+    fi
     echo "Warning: mkdir -p $(dirname "$fatSqshPath") failed; fat sqsh will not be built on this run."
     if [ "$SUBMIT_ONLY" = "1" ]; then
         finishSubmitOnly skipped
@@ -63,8 +98,32 @@ if ! mkdir -p "$(dirname "$fatSqshPath")" 2>&1; then
     exit 0
 fi
 
-useCachedImage() {
-    [ -f "$fatSqshPath" ] || return 0
+# Serialize only the decision and sbatch, never the wait for CPU resources.
+# Both submit-only and normal runs use the same path. A failed lock permits
+# one last read for a peer, but never an unlocked submission.
+maySubmit=false
+if [ ! -f "$fatSqshPath" ]; then
+    if exec 9>"${fatSqshPath}.lock" && flock -w 60 9; then
+        maySubmit=true
+    else
+        echo "Warning: could not acquire fat sqsh submission lock (rc=$?). Checking for an existing builder."
+    fi
+fi
+
+# A cache hit can come from a peer while our earlier builder still needs its netrc.
+if ! lookupFatBuilders; then
+    echo "Warning: could not confirm fat sqsh builder ownership. Skipping submission."
+    maySubmit=false
+elif [ -z "$OWN_BUILDER_ID" ]; then
+    if [ -n "$EXISTING" ]; then
+        removeUnusedNetrc
+    else
+        trap removeUnusedNetrc EXIT
+    fi
+fi
+
+# Recheck after the lookup because a builder can publish and leave the queue.
+if [ -f "$fatSqshPath" ]; then
     echo "Fat sqsh already cached: $fatSqshPath"
     touch -c "$fatSqshPath" 2>/dev/null || true
     if [ "$SUBMIT_ONLY" = "1" ]; then
@@ -72,67 +131,12 @@ useCachedImage() {
     fi
     echo "=== [Prepare Container] STAGE END (cache hit): $(date '+%Y-%m-%d %H:%M:%S') fat_sqsh=$fatSqshPath ==="
     exit 0
-}
-useCachedImage
-
-BUILDER_ID=""
-STATUS=""
-actualFatBuildLogPath=""
-FAT_BUILD_JOB_NAME="fat_build_$(basename "$fatSqshPath" .sqsh)"
-
-runningFatBuilder() {
-    squeue -h -n "$FAT_BUILD_JOB_NAME" -t RUNNING -o "%i" 2>/dev/null | head -1 || true
-}
-
-# One snapshot identifies both the builder to follow and any builder that
-# still needs this stage's netrc after an earlier submit or frontend failover.
-lookupFatBuilders() {
-    local jobs id state command
-    EXISTING=""
-    OWN_BUILDER_ID=""
-    jobs=$(squeue -h -n "$FAT_BUILD_JOB_NAME" -t PENDING,RUNNING -o "%i %T %o") || return 1
-    while read -r id state command; do
-        [ -n "$id" ] || continue
-        if [ -z "$EXISTING" ] || [ "$state" = RUNNING ]; then
-            EXISTING="$id"
-        fi
-        if [ "$command" = "$FAT_BUILD_SBATCH_PATH" ]; then
-            OWN_BUILDER_ID="$id"
-        fi
-    done <<< "$jobs"
-}
-
-# Log file of a builder, whichever stage submitted it.
-fatBuilderLogPath() {
-    scontrol show job "$1" 2>/dev/null | grep -oP '(?<=StdOut=)\S+' || true
-}
-
-# Serialize only the decision and sbatch, never the wait for CPU resources.
-# Both submit-only and normal runs use the same path. A failed lock permits
-# one last read for a peer, but never an unlocked submission.
-lockPath="${fatSqshPath}.lock"
-maySubmit=false
-if exec 9>"$lockPath" && flock -w 60 9; then
-    maySubmit=true
-else
-    echo "Warning: could not acquire fat sqsh submission lock (rc=$?). Checking for an existing builder."
 fi
-useCachedImage
-if ! lookupFatBuilders; then
-    echo "Warning: could not query fat sqsh builders. Skipping submission."
-    maySubmit=false
-fi
-# A builder can publish and leave the queue while squeue is running.
-if [ -n "$OWN_BUILDER_ID" ]; then
-    trap - EXIT
-fi
-useCachedImage
+
 if [ -n "$EXISTING" ]; then
     exec 9>&-
     echo "Fat sqsh builder already running as job $EXISTING, will wait for it"
-    if [ -z "$OWN_BUILDER_ID" ]; then
-        removeUnusedNetrc
-    else
+    if [ -n "$OWN_BUILDER_ID" ]; then
         echo "This stage's own builder: $OWN_BUILDER_ID"
     fi
     if [ "$SUBMIT_ONLY" = "1" ]; then
@@ -161,8 +165,8 @@ else
         echo "=== [Prepare Container] STAGE END (no builder netrc): $(date '+%Y-%m-%d %H:%M:%S') ==="
         exit 0
     fi
-    # Submit the CPU builder. Best-effort: any submission failure is non-fatal;
-    # the GPU job will fall back to base sqsh + full install.
+    # An interruption after Slurm accepts the job must not revoke its credential.
+    trap - EXIT
     BUILDER_RC=0
     BUILDER_OUT=$(sbatch --parsable --job-name="$FAT_BUILD_JOB_NAME" --dependency=singleton "${FAT_BUILD_SBATCH_PATH}" 2>&1) || BUILDER_RC=$?
     exec 9>&-
@@ -172,13 +176,15 @@ else
     if [ "$BUILDER_RC" -eq 0 ] && [ -n "$BUILDER_ID" ]; then
         echo "Submitted fat sqsh builder as cpu_builder_job_id=$BUILDER_ID at $(date '+%Y-%m-%d %H:%M:%S')"
         OWN_BUILDER_ID="$BUILDER_ID"
-        trap - EXIT
         if [ "$SUBMIT_ONLY" = "1" ]; then
             finishSubmitOnly submitted "$BUILDER_ID"
         fi
         _fatLogTemplate="${FAT_BUILD_LOG_TEMPLATE}"
         actualFatBuildLogPath="${_fatLogTemplate//%j/$BUILDER_ID}"
     else
+        if [ -z "$BUILDER_ID" ] && lookupFatBuilders && [ -z "$OWN_BUILDER_ID" ]; then
+            removeUnusedNetrc
+        fi
         echo "Fat sqsh builder submission failed (rc=$BUILDER_RC): $BUILDER_OUT"
         echo "GPU job will fall back to base sqsh + full install"
         if [ "$SUBMIT_ONLY" = "1" ]; then
@@ -241,7 +247,8 @@ while true; do
         PENDING)
             REASON=$(squeue -h -j "$BUILDER_ID" -o "%r" 2>/dev/null | head -1 || true)
             if [ "$REASON" = "Dependency" ]; then
-                RUNNING_ID=$(runningFatBuilder)
+                RUNNING_ID=$(squeue -h -n "$FAT_BUILD_JOB_NAME" -o "%i %T" 2>/dev/null |
+                    awk '!id && ($2 == "RUNNING" || $2 == "CONFIGURING") {id=$1} END {print id}' || true)
                 if [ -n "$RUNNING_ID" ] && [ "$RUNNING_ID" != "$BUILDER_ID" ]; then
                     echo "Fat sqsh builder job $BUILDER_ID is queued behind running builder $RUNNING_ID; following it instead"
                     BUILDER_ID="$RUNNING_ID"
@@ -284,7 +291,8 @@ if [ -n "$OWN_BUILDER_ID" ]; then
         echo "Cancelling fat sqsh builder $OWN_BUILDER_ID, still PENDING"
         # A peer may be following this builder. Let the controller check the
         # state again and keep the netrc if the builder started in the meantime.
-        if scancel --ctld --state=PENDING "$OWN_BUILDER_ID" && lookupFatBuilders &&
+        if scancel --ctld --state=PENDING "$OWN_BUILDER_ID" &&
+            lookupFatBuilders "$OWN_BUILDER_ID" &&
             [ -z "$OWN_BUILDER_ID" ]; then
             removeUnusedNetrc
         fi
