@@ -21,7 +21,7 @@ from tensorrt_llm.inputs.multimodal import validate_multimodal_output_lengths
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import register_input_processor
 
-from .input_processor import PLACEHOLDER_METADATA, ShortcutInputProcessor
+from .input_processor import PLACEHOLDER_METADATA, ShortcutInputProcessor, load_vision_normalization
 from .vision import _PROJECTOR_PREFIX, _VISION_PREFIX, ShortcutVisionFrontend
 
 if TYPE_CHECKING:
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     ShortcutInputProcessor, NemotronShortcutConfig.model_type, PLACEHOLDER_METADATA
 )
 class ShortcutMultimodalModel(MultimodalModelForCausalLM):
+    supports_multimodal_breakable_cuda_graph = True
     mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(
             ShortcutVisionFrontend, (_VISION_PREFIX, _PROJECTOR_PREFIX), ("image", "video")
@@ -39,12 +40,15 @@ class ShortcutMultimodalModel(MultimodalModelForCausalLM):
     }
 
     def __init__(self, model_config: ModelConfig) -> None:
+        mm_config = model_config.multimodal_config
         cfg = model_config.pretrained_config
+        checkpoint_dir = getattr(cfg, "_name_or_path", None)
         if isinstance(cfg, NemotronShortcutConfig):
             text, media = cfg.text_config, cfg
         else:
             text = cfg
             media = cfg.get_media_config() if hasattr(cfg, "get_media_config") else None
+        checkpoint_dir = checkpoint_dir or getattr(text, "_name_or_path", None)
         self._image_token_ids = (
             torch.tensor([media.image_token_id], dtype=torch.int, device="cpu")
             if media is not None
@@ -57,10 +61,15 @@ class ShortcutMultimodalModel(MultimodalModelForCausalLM):
                 text_config=text, vision_config=media if is_first_pp else None
             )
         super().__init__(model_config)
-        if "vision" in self.mm_encoders and hasattr(
-            self.mm_encoders["vision"], "set_text_embedding"
-        ):
-            self.mm_encoders["vision"].set_text_embedding(self.text_embedding_layer)
+        if "vision" in self.mm_encoders:
+            vision = self.mm_encoders["vision"]
+            if hasattr(vision, "set_text_embedding"):
+                vision.set_text_embedding(self.text_embedding_layer)
+            vision._vision_gpu_normalize = bool(
+                mm_config is not None and mm_config.vision_gpu_normalize
+            )
+            if vision._vision_gpu_normalize and checkpoint_dir:
+                vision._vision_normalization = load_vision_normalization(checkpoint_dir)
 
     @classmethod
     def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:

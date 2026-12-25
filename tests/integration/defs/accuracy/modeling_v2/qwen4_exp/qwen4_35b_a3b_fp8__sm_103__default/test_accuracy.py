@@ -40,6 +40,7 @@ from .._qwen4_35b_a3b import (
     mmmu,
     passkeys,
     skip_unless_sm_103,
+    stochastic_passkey,
     video,
 )
 
@@ -93,6 +94,7 @@ class TestModelingV2Qwen435bA3bFp8Sm103Default(LlmapiAccuracyTestHarness):
             assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             gsm8k(check, llm, "fp8 tp4 mtp3", self.ACCEPTANCE_TP4)
             passkeys(check, llm, "fp8 tp4 mtp3", self.ACCEPTANCE_TP4_LONG_CONTEXT)
+            stochastic_passkey(check, llm, "fp8 tp4 mtp3")
 
     def test_tp1_high_throughput_gsm8k(self):
         """The high-throughput deployment, qwen4-35b-a3b-fp8-high-throughput.yaml, on one GPU.
@@ -120,6 +122,7 @@ class TestModelingV2Qwen435bA3bFp8Sm103Default(LlmapiAccuracyTestHarness):
                 llm,
                 "qwen4-high-throughput",
             )
+            stochastic_passkey(check, llm, "fp8 tp1 nvfp4 kv")
 
     @pytest.mark.timeout(5400)
     @pytest.mark.skip_less_device(2)

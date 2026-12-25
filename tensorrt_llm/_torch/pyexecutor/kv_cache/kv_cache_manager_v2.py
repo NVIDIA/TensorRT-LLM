@@ -45,7 +45,11 @@ import numpy as np
 import torch
 from strenum import StrEnum
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    DisaggDraftLayout,
+    MapperKind,
+    RoleLayout,
+)
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
@@ -140,6 +144,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager as KVCacheMa
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 from tensorrt_llm.sampling_params import SamplingParams
 
+from ...host_completion import host_completion_event, host_completion_policy, synchronize_stream
 from ..config_utils import (
     get_layer_attention_window,
     kv_cache_head_widths,
@@ -1821,6 +1826,29 @@ def _get_layer_spec_cache_size_components(
     )
 
 
+class ConnectorAdmissionOffer(NamedTuple):
+    """A KV connector's answer taken while the scheduler admitted the request.
+
+    `epoch` is the scheduling pass it was taken in. `prepare_resources`
+    uses the answer only within that pass, and only against the same
+    `local_end`.
+    """
+
+    # Scheduling pass the answer was taken in.
+    epoch: int
+    # The local match the connector was asked from.
+    local_end: int
+    # Tokens the connector offered past `local_end`.
+    num_tokens: int
+    # Whether the connector loads the offer asynchronously.
+    load_async: bool
+
+    @property
+    def parks(self) -> bool:
+        """Whether the runtime will park the request for an asynchronous load."""
+        return self.load_async and self.num_tokens > 0
+
+
 class _MmRunMetadata(NamedTuple):
     """CPU tensors for exact multimodal run lookup.
 
@@ -2839,6 +2867,14 @@ def resolve_fork_join_attn(
     )
 
 
+@dataclass(slots=True)
+class _BlockOffsetPatch:
+    staging: torch.Tensor
+    image: np.ndarray
+    event: torch.cuda.Event
+    pending: bool = False
+
+
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
@@ -2987,6 +3023,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # executor and sampler were sized with; generation-init requests are then
     # held to it on arrival (see `cap_to_clamped_max_seq_len`).
     _disagg_max_seq_len_clamped_after_warmup: bool = False
+    # Scheduling pass of admission-time connector answers (see
+    # `query_connector_at_admission`), on the class for the same reason: the
+    # connector prefix path reads it on instances tests build without __init__.
+    _connector_admission_epoch: int = 0
     # Read by KvCacheCreator: a subclass that overrides the context
     # commit/history protocol opts out of generic reuse-match backoff.
     _supports_reuse_match_backoff = True
@@ -3105,7 +3145,7 @@ class KVCacheManagerV2(BaseResourceManager):
     patch_unchanged_draft_block_offsets: bool = False
     BLOCK_OFFSET_PATCH_MAX = 64
     BLOCK_OFFSET_PATCH_SLOTS = 8
-    _block_offset_patch_ring: Optional[list] = None
+    _block_offset_patch_ring: Optional[list[_BlockOffsetPatch | None]] = None
     _block_offset_images: Optional[dict] = None
     block_offset_patches: int = 0
     # On the class for instances built without running __init__.
@@ -3260,6 +3300,9 @@ class KVCacheManagerV2(BaseResourceManager):
         self.kv_connector_manager = kv_connector_manager
         # The scheduler runs GUARANTEED_NO_EVICT: admit only what can complete on the GPU.
         self._guaranteed_no_evict = guaranteed_no_evict
+        # Scheduling pass of admission-time connector answers; see
+        # `query_connector_at_admission`.
+        self._connector_admission_epoch = 0
         codec_config = getattr(cold_page_codec_provider, "config", None)
         self._has_lossy_cold_page_codec = (
             getattr(codec_config, "algorithm", None) == "quantization_for_cold_page"
@@ -4155,10 +4198,11 @@ class KVCacheManagerV2(BaseResourceManager):
             )
 
         candidate: Optional[KVCacheManagerPy] = None
+        event_manager = self.event_manager
         event_sink = (
-            self.event_manager.event_sink
-            if isinstance(self.event_manager, StreamingKVCacheEventManager)
-            else self.event_manager
+            event_manager.event_sink
+            if isinstance(event_manager, StreamingKVCacheEventManager)
+            else event_manager
         )
         # All pipeline stages must enter the same collective. Only some stages
         # may have independent draft layers to validate.
@@ -4331,7 +4375,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # See `wait_allocation_fences`.
         self._allocation_stream: torch.cuda.Stream | None = None
         self._on_allocation_stream: set[int] = set()
-        self._allocation_ready: dict[int, torch.cuda.Event] = {}
+        # Each adopted request's ready events, by the kind of wait made on them.
+        self._allocation_ready: dict[int, dict[str, torch.cuda.Event]] = {}
         self._request_stats_enabled_ids: set[int] = set()
 
         # Lazily built map of layer-group id -> sliding window size, restricted
@@ -4474,9 +4519,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._commit_branch_snapshots = (
             block_reuse_config.enable_branch_snapshot and self.enable_block_reuse
         )
-        has_swa_layers = self._commit_branch_snapshots and any(
-            getattr(layer, "sliding_window_size", None) for layer in self.impl.init_config.layers
-        )
+        has_swa_layers = self._commit_branch_snapshots and self._has_windowed_layer_groups
         # A paired draft pool caps the target lookup at the common reuse depth,
         # which hides the fork, so joint reuse records no SWA branch points.
         if has_swa_layers and self.enable_joint_kv_cache_reuse and not self.is_draft:
@@ -4543,8 +4586,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # above has passed. Constructing the manager is side-effect free, so a failure
         # anywhere earlier -- including the rank-coordinated aborts, where this rank
         # raises because a peer failed -- leaves nothing bound to clean up.
-        if isinstance(self.event_manager, StreamingKVCacheEventManager):
-            self.event_manager.start()
+        if isinstance(event_manager, StreamingKVCacheEventManager):
+            event_manager.start()
             logger.info("Streaming KV event fast path reuses V2 radix block hashes")
 
     def _measure_disagg_completion_capacity(self) -> None:
@@ -7552,6 +7595,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 layer_ids[int(layer)] = (int(global_layer), int(model_layer))
         return layer_ids
 
+    def get_disagg_head_tp(self) -> tuple[int, int] | None:
+        """Return the size and rank of the request group that owns draft heads."""
+        return None
+
+    def get_disagg_draft_layout(self) -> DisaggDraftLayout | None:
+        """Describe standalone draft KV. Shared draft layers follow the target layout."""
+        return None
+
+    # Map a local draft layer and its ledger slots to physical page indices. Preserve holes.
+    get_draft_page_indices: Callable[[int, list[int]], list[int]] | None = None
+
     def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
         """Map native cache roles to disaggregation mapper kinds.
 
@@ -7733,7 +7787,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         return self.impl.get_page_index_upper_bound(0, Role.KEY)
 
-    def wait_allocation_fences(self, request_ids: Iterable[int]) -> None:
+    def wait_allocation_fences(
+        self, request_ids: Iterable[int], *, wait_kind: Literal["result", "background"] = "result"
+    ) -> None:
         """Block until the pages given to these requests are free of earlier GPU work.
 
         For writers no CUDA stream orders, such as the NIC. Caches the connector
@@ -7743,6 +7799,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Args:
             request_ids: Requests whose pages are about to be written.
+            wait_kind: The host-completion kind of the wait: "result" on the
+                executor's synchronous loads, "background" on a connector's
+                load thread.
         """
         if self._fresh_page_fill is not None:
             # The diagnostic fill writes fresh pages on the stream, after the
@@ -7753,9 +7812,9 @@ class KVCacheManagerV2(BaseResourceManager):
         for request_id in request_ids:
             ready = self._allocation_ready.get(request_id)
             if ready is not None:
-                events.append(ready)
+                events.append(ready[wait_kind])
             elif request_id in self.kv_cache_map:
-                self._stream.synchronize()
+                synchronize_stream(self._stream, wait_kind)
                 return
         for ready in events:
             ready.synchronize()
@@ -7793,8 +7852,19 @@ class KVCacheManagerV2(BaseResourceManager):
         ]
         if not adopted:
             return
-        ready = torch.cuda.Event()
-        ready.record(self._allocation_stream)
+        # Loads wait for this point (wait_allocation_fences) while the allocation stream may still
+        # wait on a forward in flight: the executor's own loads in a result wait, as the fallback's
+        # stream wait is, and a connector's load thread in a background wait. Each waiting thread
+        # sleeps or spins on the event as it decides, so one event serves both unless the mode
+        # blocks the two kinds differently; then the background waits get their own event, recorded
+        # at the same point.
+        result = host_completion_event("result")
+        result.record(self._allocation_stream)
+        background = result
+        if host_completion_policy()["background"] != host_completion_policy()["result"]:
+            background = host_completion_event("background")
+            background.record(self._allocation_stream)
+        ready = {"result": result, "background": background}
         for request_id in adopted:
             self._on_allocation_stream.discard(request_id)
             self._allocation_ready[request_id] = ready
@@ -8922,6 +8992,56 @@ class KVCacheManagerV2(BaseResourceManager):
         self._record_gen_draft_slots(request_id, draft_slots)
         return True
 
+    def reserve_generation_tokens(self, req: LlmRequest, extra_tokens: int) -> bool:
+        """Extend the ordinary allocation for follow-up steps of a single-request batch."""
+        request_id = req.py_request_id
+        cache = self.kv_cache_map.get(request_id)
+        if (
+            extra_tokens <= 0
+            or self.is_draft
+            or self._has_cp_helix
+            or self._sharing is not None
+            or self.kv_compression_manages_history
+            or self._keep_growth_block
+            or cache is None
+            or not cache.is_active
+            or not self._inflight_draft_lens.get(request_id)
+            or request_id in self._retained_generation_allocations
+        ):
+            return False
+        capacity = cache.capacity
+        try:
+            if not cache.resize(capacity + extra_tokens):
+                return False
+            self._fill_fresh_kv_pages(request_id)
+        except RuntimeError:
+            try:
+                if cache.capacity != capacity:
+                    if not cache.resize(capacity):
+                        raise RuntimeError("The cache rejected its previous capacity")
+                    self._after_shrink(request_id, cache)
+            except RuntimeError as error:
+                raise AssertionError(
+                    f"Could not restore multi-step KV capacity after reservation for request {request_id}"
+                ) from error
+            raise
+        return True
+
+    def release_generation_tokens(self, req: LlmRequest, unused_tokens: int) -> None:
+        """Reclaim unused prefix slots for one request. update_resources handles the last step."""
+        if unused_tokens == 0:
+            return
+        cache = self.kv_cache_map.get(req.py_request_id)
+        if cache is None:
+            return
+        if unused_tokens < 0 or not cache.resize(cache.capacity - unused_tokens):
+            raise RuntimeError(
+                f"Failed to release {unused_tokens} of the generation graph's KV slots "
+                f"for request {req.py_request_id}"
+            )
+
+        self._after_shrink(req.py_request_id, cache)
+
     def _undo_generation_step(self, req: LlmRequest) -> None:
         """Unwind per-step state a subclass keeps for `req`'s skipped generation step.
 
@@ -9354,13 +9474,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self.enable_swa_scratch_reuse
             or self.block_reuse_policy != BlockReusePolicy.ALL_REUSABLE
         )
-        return not (
-            swa_window_only_at_chunk_end
-            and any(
-                getattr(layer, "sliding_window_size", None)
-                for layer in self.impl.init_config.layers
-            )
-        )
+        return not (swa_window_only_at_chunk_end and self._has_windowed_layer_groups)
 
     def request_prefix_snapshot(self, owner: LlmRequest, num_tokens: int) -> bool:
         """Make the first ``num_tokens`` of ``owner``'s prompt reusable once computed.
@@ -10713,7 +10827,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # RDMA cannot observe cache-stream ordering. Capture readiness here so
         # receive publication waits for admission's copies and recycled-slot
         # dependencies without waiting for later execution-stream work.
-        ready = torch.cuda.Event()
+        ready = host_completion_event("result")
         ready.record(self._stream)
         self._disagg_receive_ready[req.py_request_id] = ready
         return True
@@ -11255,6 +11369,139 @@ class KVCacheManagerV2(BaseResourceManager):
             self.kv_connector_manager.update_state_after_alloc(req, flat, by_group)
             req.py_connector_allocation_reported = True
 
+    def begin_connector_admission_pass(self) -> None:
+        """Start a scheduling pass: admission-time answers from earlier passes go stale."""
+        self._connector_admission_epoch += 1
+
+    def connector_admission_query_enabled(self) -> bool:
+        """Whether the scheduler may ask the connector while it admits a request.
+
+        Off without an admission-capable connector (see
+        `KvCacheConnectorManager.admission_query_capable`, which is off under
+        attention DP), on a draft manager, for a capacity-only role, and for a
+        connector that reserves its prefix during admission instead.
+        """
+        return (
+            self.kv_connector_manager is not None
+            and not self.is_draft
+            and self.kv_connector_manager.admission_query_capable
+            and not self.kv_connector_manager.capacity_only
+            and not self._connector_reservations_enabled()
+        )
+
+    def query_connector_at_admission(self, req: LlmRequest) -> bool:
+        """Ask the connector while the scheduler admits `req`, and keep the answer.
+
+        Called once the scheduler has sized and allocated `req`'s chunk, with
+        the guards of `_run_kv_connector_hooks`. `_apply_connector_matched_prefix`
+        uses the answer in this pass's `prepare_resources` instead of asking
+        again. It first drops an answer from an earlier pass, so a request that
+        the executor held or dropped gets a fresh answer.
+
+        Args:
+            req: The context request being admitted.
+
+        Returns:
+            Whether the runtime will park `req` for an asynchronous load, so
+            the scheduler need not charge its chunk to the token budget.
+        """
+        req.py_connector_admission_offer = None
+        if not self.connector_admission_query_enabled():
+            return False
+        if (
+            not self._connector_may_serve(req)
+            or not req.is_first_context_chunk
+            or req.py_connector_allocation_reported
+            or not self.kv_connector_manager.should_add_sequence(req)
+        ):
+            return False
+        kv_cache = self.kv_cache_map.get(req.py_request_id)
+        if kv_cache is None:
+            return False
+        local_end = kv_cache.num_committed_tokens
+        num_tokens, load_async = self.kv_connector_manager.query_num_new_matched_tokens(
+            req, local_end
+        )
+        offer = ConnectorAdmissionOffer(
+            self._connector_admission_epoch, local_end, num_tokens, load_async
+        )
+        req.py_connector_admission_offer = offer
+        return offer.parks
+
+    @cached_property
+    def _has_windowed_layer_groups(self) -> bool:
+        """Whether any layer group has a sliding window, mixed-precision tail groups included."""
+        return any(
+            getattr(layer, "sliding_window_size", None) for layer in self.impl.init_config.layers
+        )
+
+    def cover_admission_offer(self, req: LlmRequest) -> bool:
+        """Grow the allocation to the window this pass's admission answer moves the chunk to.
+
+        An offer that reaches past the scheduled chunk shifts the window and
+        grows the allocation by the offer. Left to `prepare_resources`, that
+        grow competes with every admission after this one in the pass; when it
+        fails, `_reserve_connector_prefix` takes only the whole blocks the
+        pages already hold and the rest of the offer is recomputed. Growing
+        here books the pages before the requests behind it allocate. The offer
+        is trimmed as `_apply_connector_matched_prefix` trims it, so this grow
+        is the one `_reserve_connector_prefix` would make. Only the capacity
+        moves: the history stays at the local match until
+        `_reserve_connector_prefix` places the served prefix.
+
+        Args:
+            req: The context request just asked by `query_connector_at_admission`.
+
+        Returns:
+            False when the KV cache cannot cover the window. The scheduler
+            admits the chunk anyway; `_reserve_connector_prefix` then retries
+            the grow and otherwise takes only the whole blocks its pages hold.
+            True when there is nothing to grow (no answer from this pass, a
+            miss, a trimmed offer inside the chunk, a shift
+            `_reserve_connector_prefix` would refuse anyway, SWA scratch reuse,
+            or a sliding-window layer group) or the grow succeeded.
+        """
+        offer = req.py_connector_admission_offer
+        if offer is None or offer.epoch != self._connector_admission_epoch:
+            return True
+        if self.enable_swa_scratch_reuse:
+            # KVCacheV2Scheduler._pregrown_context_tokens reads the manager-level
+            # flag and replays any capacity grown past the cursor exactly, even
+            # for connector-servable caches whose per-cache scratch flag was
+            # cleared. A grow left on a request dropped before
+            # prepare_resources would come back as an offer+chunk-sized first
+            # chunk charged at that size, or be released and re-admitted. Leave
+            # the shift to prepare_resources, as without admission queries.
+            return True
+        if self._has_windowed_layer_groups:
+            # The history cannot move before the connector commits, so a
+            # sliding-window layer group would need a page per block of the
+            # offer here, where `_resize_for_served_prefix` later needs only the
+            # window. Leave the shift to prepare_resources.
+            return True
+        kv_cache = self.kv_cache_map.get(req.py_request_id)
+        if kv_cache is None:
+            return True
+        local_end = offer.local_end
+        offered_end = self._servable_connector_end(req, local_end, offer.num_tokens)
+        chunk_end = min(local_end + req.context_chunk_size, req.prompt_len)
+        if offered_end <= local_end or offered_end < chunk_end:
+            return True
+        end = self._shifted_chunk_end(req, offered_end)
+        if end <= offered_end:
+            return True
+        target = self._served_prefix_capacity(req, end)
+        pre_cap = kv_cache.capacity
+        if target <= pre_cap:
+            return True
+        grown = kv_cache.resize(target)
+        if not grown:
+            return False
+        if req.py_ctx_pre_resize_cap is None:
+            # As in `_resize_for_served_prefix`: a revert must undo this growth.
+            req.py_ctx_pre_resize_cap = pre_cap
+        return True
+
     def _connector_may_serve(self, req: LlmRequest) -> bool:
         """Whether the connector is allowed to serve a prefix for ``req``."""
         if self.kv_connector_manager is None or self.is_draft:
@@ -11290,6 +11537,36 @@ class KVCacheManagerV2(BaseResourceManager):
             end = end // self.tokens_per_block * self.tokens_per_block
         return max(0, end)
 
+    def _servable_connector_end(self, req: LlmRequest, local_end: int, num_tokens: int) -> int:
+        """End of the prefix a connector offer of `num_tokens` past `local_end` may serve.
+
+        Shared by `_apply_connector_matched_prefix` and `cover_admission_offer`,
+        so the pages booked at admission match the window moved at prepare time.
+
+        Args:
+            req: The context request the connector answered for.
+            local_end: Where the local match ends and the offer starts.
+            num_tokens: The tokens the connector offered past `local_end`.
+
+        Returns:
+            The trimmed end; at most `local_end` when nothing can be served.
+        """
+        if req.py_connector_load_failed:
+            # After a failed load the request computes locally, even if the
+            # connector keeps offering tokens.
+            num_tokens = 0
+        end = self._connector_safe_prefix_end(req, local_end + num_tokens)
+        # A connector-served prefix starves a hidden-state drafter like local
+        # reuse does: leave the spec recompute tail to the forward pass.
+        # Startup allows a KV connector with speculative decoding only in
+        # speculative-prefill-only mode and for DSpark on a context_only server
+        # (py_executor.py). Of these, only DSpark sets a recompute tail
+        # (context_recompute_tail), so only it can cap an offer here today.
+        limit = self.context_reuse_claim_limit(req)
+        if limit is not None:
+            end = min(end, max(limit, local_end))
+        return end
+
     def _apply_connector_matched_prefix(self, req: LlmRequest) -> bool:
         """Ask the connector for a prefix and skip the runtime past what it takes.
 
@@ -11308,31 +11585,33 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
 
         local_end = kv_cache.num_committed_tokens
-        num_tokens, load_async = self.kv_connector_manager.query_num_new_matched_tokens(
-            req, local_end
-        )
-        if req.py_connector_load_failed:
-            # After a failed load the request computes locally, even if the
-            # connector keeps offering tokens.
-            num_tokens = 0
-            if load_async:
-                logger.warning_once(
-                    "KV connector started another asynchronous load after a failed load; "
-                    "decline requests with py_connector_load_failed set to avoid delaying "
-                    "local recomputation",
-                    key="kv_connector_async_reload_after_failure",
+        offer = req.py_connector_admission_offer
+        req.py_connector_admission_offer = None
+        if offer is not None and offer.epoch == self._connector_admission_epoch:
+            # The scheduler asked while it admitted `req` in this pass, and may
+            # have booked pages for that answer. Asking again could return a
+            # different offer.
+            if offer.local_end != local_end:
+                raise RuntimeError(
+                    f"req {req.py_request_id}: admission-time connector answer was "
+                    f"taken at {offer.local_end} but the cache is now at {local_end}"
                 )
-            # A transfer an asynchronous lookup started keeps its ownership
-            # until it completes, though no prefix is used.
-        offered_end = self._connector_safe_prefix_end(req, local_end + num_tokens)
-        # A connector-served prefix starves a hidden-state drafter like local
-        # reuse does: leave the spec recompute tail to the forward pass.
-        # Defensive today: startup rejects a KV connector with speculative
-        # decoding on this manager (py_executor.py), so a tail never meets a
-        # connector offer until that guard is lifted.
-        limit = self.context_reuse_claim_limit(req)
-        if limit is not None:
-            offered_end = min(offered_end, max(limit, local_end))
+            num_tokens, load_async = offer.num_tokens, offer.load_async
+        else:
+            num_tokens, load_async = self.kv_connector_manager.query_num_new_matched_tokens(
+                req, local_end
+            )
+        if req.py_connector_load_failed and load_async:
+            # `_servable_connector_end` serves nothing after a failed load. A
+            # transfer an asynchronous lookup started keeps its ownership until
+            # it completes, though no prefix is used.
+            logger.warning_once(
+                "KV connector started another asynchronous load after a failed load; "
+                "decline requests with py_connector_load_failed set to avoid delaying "
+                "local recomputation",
+                key="kv_connector_async_reload_after_failure",
+            )
+        offered_end = self._servable_connector_end(req, local_end, num_tokens)
 
         position = local_end
         if offered_end > local_end:
@@ -11432,9 +11711,7 @@ class KVCacheManagerV2(BaseResourceManager):
         allocation, which is why that arm needs a fallback.
         """
         tokens_per_block = self.tokens_per_block
-        prompt_len = req.prompt_len
-        scheduler_chunk = req.context_chunk_size
-        chunk_end = min(local_end + scheduler_chunk, prompt_len)
+        chunk_end = min(local_end + req.context_chunk_size, req.prompt_len)
 
         candidates = []
         if offered_end < chunk_end:
@@ -11442,13 +11719,9 @@ class KVCacheManagerV2(BaseResourceManager):
         else:
             # `==` belongs here, not above: an offer that reaches the chunk end
             # exactly leaves the forward pass nothing to compute unless the
-            # window moves.
-            shifted_end = min(offered_end + scheduler_chunk, prompt_len)
-            if shifted_end < prompt_len:
-                # A non-final chunk must end on a block boundary or the next
-                # chunk fragments the cache.
-                shifted_end = (shifted_end // tokens_per_block) * tokens_per_block
-            candidates.append((offered_end, shifted_end))
+            # window moves. With an admission-time answer,
+            # `cover_admission_offer` has normally grown the pages already.
+            candidates.append((offered_end, self._shifted_chunk_end(req, offered_end)))
             # Fall back to the largest whole-block prefix the pages that already
             # exist can hold while still leaving a chunk to compute. Whole
             # blocks because that is the granularity a connector transfers in.
@@ -11461,6 +11734,23 @@ class KVCacheManagerV2(BaseResourceManager):
             if self._resize_for_served_prefix(req, kv_cache, position, end):
                 return position, end - position
         return None
+
+    def _shifted_chunk_end(self, req: LlmRequest, offered_end: int) -> int:
+        """End of the scheduled chunk once a served prefix moves its start to `offered_end`."""
+        prompt_len = req.prompt_len
+        shifted_end = min(offered_end + req.context_chunk_size, prompt_len)
+        if shifted_end < prompt_len:
+            # A non-final chunk must end on a block boundary or the next chunk
+            # fragments the cache.
+            shifted_end = (shifted_end // self.tokens_per_block) * self.tokens_per_block
+        return shifted_end
+
+    def _served_prefix_capacity(self, req: LlmRequest, end: int) -> int:
+        """The capacity covering `[0, end)` for a context chunk ending at `end`."""
+        target = end + self._kv_alloc_extra_tokens
+        if end >= req.prompt_len:
+            target += get_draft_token_length(req)
+        return target
 
     def _resize_for_served_prefix(self, req: LlmRequest, kv_cache, position: int, end: int) -> bool:
         """Cover ``[0, end)`` and set the history to ``position``, marking
@@ -11475,9 +11765,7 @@ class KVCacheManagerV2(BaseResourceManager):
         sliding-window layer group. When the capacity is unchanged the call
         cannot fail, since no new slot is requested.
         """
-        target = end + self._kv_alloc_extra_tokens
-        if end >= req.prompt_len:
-            target += get_draft_token_length(req)
+        target = self._served_prefix_capacity(req, end)
         pre_cap = kv_cache.capacity
         capacity = max(pre_cap, target)
         if not KVCacheManagerV2._resize_with_prealloc_reclaim(
@@ -13282,6 +13570,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
         kv_cache.discard_pending_stats()
+        if isinstance(self._deferred_closes, tuple):
+            self._deferred_closes = deque()
         self._deferred_closes.append((request_id, kv_cache))
         return True
 
@@ -13333,6 +13623,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self.kv_connector_manager.release_prefix_reservation(request)
         # Replay obtains fresh connector metadata for its new destination pages.
         request.py_connector_allocation_reported = False
+        # An admission-time answer belongs to the allocation being released.
+        request.py_connector_admission_offer = None
         # Same allocation, same lifetime. The pages the served position vouches
         # for are gone, so a replay recomputes from its own reuse match.
         request.py_served_prefix_end = 0
@@ -14933,25 +15225,25 @@ class KVCacheManagerV2(BaseResourceManager):
         if ring is None:
             ring = self._block_offset_patch_ring = [None] * self.BLOCK_OFFSET_PATCH_SLOTS
         entry = ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS]
-        if entry is None or entry[0].shape != (pools, rows, 2, width):
+        if entry is None or entry.staging.shape != (pools, rows, 2, width):
             staging = torch.empty(
                 (pools, rows, 2, width), dtype=torch.int32, pin_memory=prefer_pinned()
             )
-            entry = [staging, staging.numpy(), torch.cuda.Event(), False]
+            entry = _BlockOffsetPatch(staging, staging.numpy(), host_completion_event("fence"))
             ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS] = entry
-        elif entry[3]:
-            entry[2].synchronize()
-        np.copyto(entry[1], image)
+        elif entry.pending:
+            entry.event.synchronize()
+        np.copyto(entry.image, image)
         stream = self._stream
         if stream == torch.cuda.current_stream():
             for p in range(pools):
-                dst_tensor[p, :rows].copy_(entry[0][p], non_blocking=True)
+                dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
         else:
             with torch.cuda.stream(stream):
                 for p in range(pools):
-                    dst_tensor[p, :rows].copy_(entry[0][p], non_blocking=True)
-        entry[2].record(stream)
-        entry[3] = True
+                    dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
+        entry.event.record(stream)
+        entry.pending = True
         return True
 
     # Trailing blocks of a request that a decode step can change at an unchanged block count: a step appends at

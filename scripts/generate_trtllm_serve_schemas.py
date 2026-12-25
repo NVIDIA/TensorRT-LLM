@@ -368,6 +368,11 @@ def _cross_field_rules(definitions: dict) -> None:
     )
     # AttentionDpConfig.validate_attention_dp_config().
     home_wait = _is_set_to("kv_cache_routing_home_wait_rounds", {"type": "integer"})
+    work_aware_exclusive = (
+        "enable_kv_cache_aware_routing",
+        "kv_cache_routing_conversation_affinity",
+        "enable_kv_balanced_admission",
+    )
     definitions["AttentionDpConfig"].setdefault("allOf", []).extend(
         [
             when(home_wait, _is_set_to("kv_cache_routing_conversation_affinity", {"const": True})),
@@ -378,6 +383,11 @@ def _cross_field_rules(definitions: dict) -> None:
                         "kv_cache_routing_strict_conversation_affinity": {"not": {"const": True}}
                     }
                 },
+            ),
+            # enable_work_aware_routing excludes the other routing modes.
+            when(
+                _is_set_to("enable_work_aware_routing", {"const": True}),
+                {"properties": {name: {"not": {"const": True}} for name in work_aware_exclusive}},
             ),
         ]
     )
@@ -613,6 +623,13 @@ def _serve_schema() -> dict:
         {
             "if": _required_property("load_balancer", inline_adaptive),
             "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
+        }
+    )
+    # Mirror MoeWarmupPlacementConfig._validate_cost_min_batch_size(), including the default LPT planner.
+    schema["$defs"]["MoeWarmupPlacementConfig"].update(
+        {
+            "if": _is_set_to("cost_min_batch_size_per_rank", {"type": "integer"}),
+            "then": _is_set_to("planner", {"const": "cost"}),
         }
     )
     # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including

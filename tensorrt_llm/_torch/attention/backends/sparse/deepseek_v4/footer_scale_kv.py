@@ -223,7 +223,7 @@ def append_swa(
     block_table_swa = metadata.sliding_block_tables[
         local_layer_idx, DeepseekV4AttentionType.SWA.value
     ]
-    loc = deepseek_v4_local_to_global_indices(
+    loc: torch.Tensor = deepseek_v4_local_to_global_indices(
         req_id=req_id,
         block_table_swa=block_table_swa,
         swa_local_indices=positions.unsqueeze(1).contiguous(),
@@ -231,9 +231,9 @@ def append_swa(
         swa_buffer_ptr=metadata.swa_buffer_ptrs[attn.layer_idx],
         tokens_per_block=metadata.kv_cache_manager.tokens_per_block,
         token_stride=TOKEN_BYTES,
-    ).view(-1)
+    )
     swa_pool = get_pool_2d(metadata, DeepseekV4AttentionType.SWA, 1, page_size=page_size)
-    quant_scatter(swa_pool, loc, latent_rows, page_size=page_size)
+    quant_scatter(swa_pool, loc.view(-1), latent_rows, page_size=page_size)
 
 
 def apply_rope_and_append_swa(

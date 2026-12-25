@@ -93,6 +93,37 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "enable_work_aware_routing": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_work_aware_routing"
+            ]
+          },
+          "then": {
+            "properties": {
+              "enable_kv_balanced_admission": {
+                "not": {
+                  "const": true
+                }
+              },
+              "enable_kv_cache_aware_routing": {
+                "not": {
+                  "const": true
+                }
+              },
+              "kv_cache_routing_conversation_affinity": {
+                "not": {
+                  "const": true
+                }
+              }
+            }
+          }
         }
       ],
       "description": "Configuration for attention DP.",
@@ -111,14 +142,14 @@
         },
         "enable_cuda_graph_bucket_routing": {
           "default": false,
-          "description": "Place a new request without an attention_dp_rank first on the attention-DP ranks whose next captured decode CUDA graph batch size is smallest, then by token load. Requires cuda_graph_config.enable_padding. Has no effect on requests placed by enable_kv_balanced_admission, on rounds with context-only or multi-return (child) requests, with kv_cache_routing_conversation_affinity, or when enable_kv_cache_aware_routing uses the KV cache-aware router (KV cache block reuse on, no helix context parallelism).",
+          "description": "Place a new request without an attention_dp_rank first on the attention-DP ranks whose next captured decode CUDA graph batch size is smallest, then by token load. Requires cuda_graph_config.enable_padding. Has no effect on requests placed by enable_kv_balanced_admission, on rounds with context-only or multi-return (child) requests, with kv_cache_routing_conversation_affinity, or when enable_kv_cache_aware_routing uses the KV cache-aware router (KV cache block reuse on, no helix context parallelism). It also has no effect when enable_work_aware_routing builds the work-aware router.",
           "status": "prototype",
           "title": "Enable Cuda Graph Bucket Routing",
           "type": "boolean"
         },
         "enable_kv_balanced_admission": {
           "default": false,
-          "description": "Admit generation-only requests by per-rank KV load. When True and the first 32 queued requests are all generation-only requests without an attention_dp_rank, the attention DP router chooses which of them to admit and which rank takes each, keeping the largest per-rank request count and KV token count low, instead of admitting them in queue order. Request priorities are respected, and a request passed over in 64 admitting rounds is admitted next. Useful on disaggregated generation workers. Has no effect with kv_cache_routing_conversation_affinity, or with enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
+          "description": "Admit generation-only requests by per-rank KV load. When True and the first 32 queued requests are all generation-only requests without an attention_dp_rank, the attention DP router chooses which of them to admit and which rank takes each, keeping the largest per-rank request count and KV token count low, instead of admitting them in queue order. Request priorities are respected, and a request passed over in 64 admitting rounds is admitted next. Useful on disaggregated generation workers. Has no effect with kv_cache_routing_conversation_affinity, or with enable_kv_cache_aware_routing when KV cache block reuse is enabled. You cannot combine it with enable_work_aware_routing.",
           "status": "prototype",
           "title": "Enable Kv Balanced Admission",
           "type": "boolean"
@@ -135,11 +166,35 @@
           "title": "Enable Packed Sync",
           "type": "boolean"
         },
+        "enable_work_aware_routing": {
+          "default": false,
+          "description": "Route attention-DP requests by estimated uncached prefill instead of prompt length. A request's estimate is its prompt length minus the longest of its conversation's last 8 prompt lengths that does not exceed it. A request without conversation_params.conversation_id, or without such a length, counts its whole prompt. A rank's load is the prefill that its context requests have left, including requests that wait for an asynchronous connector load. Before the connector answers for a request's allocation, the request counts the smaller of its estimate and its remaining context. Afterwards, it counts its remaining context. New requests go, largest first, to the least-loaded rank with room below max_num_active_requests for each of their sequences. An n>1 request adds its estimate for each sequence. Use it on context servers whose KV cache connector saves the prompts they compute to a pool that every attention-DP rank loads from. For mooncake-store, that is role 'both' without host_tier_chain, on a disaggregated server. Without such a connector, the server logs a warning and routes by load. You cannot combine it with enable_kv_cache_aware_routing, kv_cache_routing_conversation_affinity or enable_kv_balanced_admission.",
+          "status": "prototype",
+          "title": "Enable Work Aware Routing",
+          "type": "boolean"
+        },
         "kv_cache_routing_account_for_in_transfer": {
           "default": false,
           "description": "In-transfer load accounting in KV cache-aware routing. When True, requests still streaming KV to the GEN worker (tracked by the PyExecutor AsyncTransferManager but no longer in active_requests) are folded back into the per-rank load reported via RankState. This can improve balance under heavy disagg traffic but inflates num_active_requests reported upstream, which lets the inference loop's idle-fetch wait expire even when no requests are runnable and causes empty fetch cycles. Default False preserves the prior behaviour (fetch blocks when truly idle). Only used when enable_kv_cache_aware_routing is True.",
           "title": "Kv Cache Routing Account For In Transfer",
           "type": "boolean"
+        },
+        "kv_cache_routing_cached_token_threshold": {
+          "default": 0,
+          "description": "Only used with a positive kv_cache_routing_cached_token_weight in the generic 'least_prefill' conversation router. Weight a prompt only when its total length exceeds this threshold in tokens. Zero includes all nonempty prompts.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Kv Cache Routing Cached Token Threshold",
+          "type": "integer"
+        },
+        "kv_cache_routing_cached_token_weight": {
+          "default": 0.0,
+          "description": "Fraction of cached or already processed prompt tokens to add to pending prefill work. Only used with conversation affinity and 'least_prefill' placement in the generic attention-DP router. Model-specific routers such as Kimi K3.1 ignore it. Zero disables weighting. Conversation pins and uncached estimates stay unchanged.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Kv Cache Routing Cached Token Weight",
+          "type": "number"
         },
         "kv_cache_routing_cold_start_warmup": {
           "default": false,
@@ -2889,7 +2944,7 @@
         "checkpoint_io_policy": {
           "$ref": "#/$defs/CheckpointIOPolicy",
           "default": "auto",
-          "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
+          "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' starts no background readers: it prefetches the checkpoint into the page cache when host memory allows, then maps each SafeTensors file one time. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
           "status": "prototype"
         },
         "checkpoint_loader": {
@@ -3145,7 +3200,7 @@
         },
         "enable_client_io_during_gpu_wait": {
           "default": false,
-          "description": "With the overlap scheduler, publish the iteration's responses and parse newly received requests while the executor waits on the GPU, so the response and request threads do not compete with the executor's own host work. Responses reach clients up to one iteration later, and a new request is scheduled up to one iteration later.",
+          "description": "With overlap and pipeline parallel size 1, publish responses and parse new requests during GPU waits. Either can take one extra iteration. Early first tokens bypass staging. A positive executor_runtime_config.rank0_io_gate_ms replaces the intake wait but preserves response staging.",
           "status": "prototype",
           "title": "Enable Client Io During Gpu Wait",
           "type": "boolean"
@@ -3323,6 +3378,19 @@
           "status": "prototype",
           "title": "Encoder Max Num Tokens"
         },
+        "engram_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EngramRuntimeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Runtime settings for DeepSeek-V4.1 Engram tables.",
+          "status": "prototype"
+        },
         "env_overrides": {
           "anyOf": [
             {
@@ -3337,6 +3405,19 @@
           "description": "[EXPERIMENTAL] Environment variable overrides. NOTE: import-time-cached env vars in the code won't update unless the code fetches them from os.environ on demand.",
           "status": "prototype",
           "title": "Env Overrides"
+        },
+        "executor_runtime_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExecutorRuntimeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional executor I/O scheduling and response delivery settings.",
+          "status": "prototype"
         },
         "force_dynamic_quantization": {
           "default": false,
@@ -6096,6 +6177,116 @@
       "title": "EncodeExtraInputSpec",
       "type": "object"
     },
+    "EngramFabricConfig": {
+      "additionalProperties": false,
+      "description": "Share DeepSeek-V4.1 host Engram tables across one NVLink domain.",
+      "properties": {
+        "directory": {
+          "description": "Absolute path to a private shared directory for this launch.",
+          "pattern": "^(?:/(?:\\.{0,2}[^./$\\x00]|\\.\\.\\.)[^/$\\x00]*)+/?$",
+          "title": "Directory",
+          "type": "string"
+        },
+        "discovery_timeout_s": {
+          "default": 60.0,
+          "description": "Maximum polling time per context table in seconds. Zero checks once.",
+          "maximum": 3600,
+          "minimum": 0,
+          "title": "Discovery Timeout S",
+          "type": "number"
+        },
+        "num_export_shards": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Generation shard count. Context workers use their Engram exchange size.",
+          "title": "Num Export Shards"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "gen_export",
+                "ctx_import"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Infer the direction from the server role. Set it explicitly outside serving.",
+          "title": "Role"
+        }
+      },
+      "required": [
+        "directory"
+      ],
+      "title": "EngramFabricConfig",
+      "type": "object"
+    },
+    "EngramRuntimeConfig": {
+      "additionalProperties": false,
+      "description": "Runtime settings for the Engram module.",
+      "properties": {
+        "fabric_sharing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EngramFabricConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share host Engram tables over MNNVL. Disabled by default."
+        }
+      },
+      "title": "EngramRuntimeConfig",
+      "type": "object"
+    },
+    "ExecutorRuntimeConfig": {
+      "additionalProperties": false,
+      "description": "Configure executor I/O scheduling and streaming response delivery.",
+      "properties": {
+        "packed_postproc": {
+          "default": false,
+          "description": "Forward packed stream updates from attention DP peers to MPI worker-side IPC postprocessing workers. Requires the engine protocol mode to be off and num_postprocess_workers above zero.",
+          "title": "Packed Postproc",
+          "type": "boolean"
+        },
+        "rank0_io_gate_ms": {
+          "default": 0,
+          "description": "Maximum delay in milliseconds for rank-zero MPI worker I/O during a forward or sampling launch. Requires overlap and pipeline parallel size 1. Zero disables the gate. A positive value replaces the intake wait of enable_client_io_during_gpu_wait but preserves its response staging.",
+          "maximum": 30,
+          "minimum": 0,
+          "title": "Rank0 Io Gate Ms",
+          "type": "integer"
+        },
+        "stage_responses": {
+          "default": false,
+          "description": "With overlap and pipeline parallel size 1, publish responses at the next GPU wait without changing request intake. This can add one iteration. Early first tokens bypass staging.",
+          "title": "Stage Responses",
+          "type": "boolean"
+        },
+        "stagger_stream_interval": {
+          "default": false,
+          "description": "Spread periodic stream responses across decoding iterations by request ID. Keep the first content and final emission rules.",
+          "title": "Stagger Stream Interval",
+          "type": "boolean"
+        }
+      },
+      "title": "ExecutorRuntimeConfig",
+      "type": "object"
+    },
     "GenPreemptionConfig": {
       "additionalProperties": false,
       "anyOf": [
@@ -6908,10 +7099,39 @@
       "title": "KvCacheConfig",
       "type": "object"
     },
+    "KvCacheConnectorAdmissionConfig": {
+      "additionalProperties": false,
+      "description": "Admission-time connector queries for the KVCacheManagerV2 scheduler.\n\nThe scheduler asks a connector that declares\n`KvCacheConnectorScheduler.supports_admission_query` for a first context\nchunk's prefix during admission. It asks after it sizes the chunk and\nallocates its pages, and then books the pages that a shifting offer needs.\nUnder enable_swa_scratch_reuse, or when a layer group has a sliding window,\nprepare_resources grows those pages instead. When the KV cache cannot give\nthose pages, the scheduler still admits the chunk in that iteration. If\nprepare_resources cannot grow them either, it serves only the whole blocks\nthat the chunk's pages hold.",
+      "properties": {
+        "max_uncharged_parks": {
+          "default": 0,
+          "description": "The maximum number of first context chunks per scheduling iteration that the scheduler admits without a charge to max_num_tokens. Each such chunk has at least two KV blocks, and the connector loads its prefix asynchronously. These chunks still take a batch slot and keep their pages. The cap limits the batch slots, KV pages and store reads that they use in each iteration. It has an effect only with a connector that loads asynchronously, for example mooncake-store with async_load: true. 0 charges every chunk.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Max Uncharged Parks",
+          "type": "integer"
+        }
+      },
+      "title": "KvCacheConnectorAdmissionConfig",
+      "type": "object"
+    },
     "KvCacheConnectorConfig": {
       "additionalProperties": false,
       "description": "Configuration for the KV Cache Connector.\n\nCan be configured either by specifying a named preset via ``connector``\n(e.g. ``\"lmcache\"``), or by providing explicit ``connector_module``,\n``connector_scheduler_class``, and ``connector_worker_class`` fields.\nWhen ``connector`` is set, the module/class fields are auto-populated\nfrom the preset registry and can be omitted.",
       "properties": {
+        "admission_query": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KvCacheConnectorAdmissionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ask the connector for a first context chunk's prefix while the scheduler admits it, instead of after the batch is final. None keeps final-batch queries. {} enables admission queries and page booking, with no booking under enable_swa_scratch_reuse or with a sliding-window layer group. max_uncharged_parks > 0 also admits chunks that park for an asynchronous load without a token charge. Requires KVCacheManagerV2 and disable_overlap_scheduler=True, which the server checks at startup. It also needs context chunking: enable_chunked_prefill=True, or the chunking that kv_cache_config.block_reuse_config.enable_branch_snapshot forces on a model with SWA layers. Without chunking it has no effect. The executor ignores it and logs a warning under attention DP, for a capacity-only role, for prefix-reservation connectors, and for connectors without supports_admission_query.",
+          "status": "prototype"
+        },
         "connector": {
           "anyOf": [
             {
@@ -8214,7 +8434,7 @@
         },
         "megamoe_fuse_shared_expert": {
           "default": false,
-          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; ignored otherwise.",
+          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is ignored otherwise.",
           "status": "prototype",
           "title": "Megamoe Fuse Shared Expert",
           "type": "boolean"
@@ -8235,7 +8455,7 @@
         },
         "use_low_precision_moe_combine": {
           "default": false,
-          "description": "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance.",
+          "description": "Use lossy combine for NVFP4 expert outputs on supported backends. MegaMoE CuTeDSL targets use FP4 (16e2m1xbf16) where supported. MegaMoE drafts keep BF16. Measure accuracy and throughput.",
           "title": "Use Low Precision Moe Combine",
           "type": "boolean"
         }
@@ -8416,7 +8636,33 @@
     "MoeWarmupPlacementConfig": {
       "additionalProperties": false,
       "description": "Expert placement learned online from a server's own traffic, in bounded swap rounds.\n\nThe MoE layers stay static load-balancer layers: with ``num_slots`` equal to the expert count\neach expert keeps one slot, and extra slots per rank get copies of the hottest experts (no\n``initial_global_assignments``). From ``start_step`` on, per-layer expert\ncounters run on the GPU over the live rows of real requests; at ``start_step + k *\ninterval_steps`` a round swaps slots between heavy and light ranks, at most\n``max_moved_fraction`` of a layer's slots (moved GPU to GPU, in place); after\n``max_migrations`` rounds the placement is frozen. Steps are the executor's forward steps.\nWith ``decay < 1``, a large ``max_migrations`` and ``min_pos >= 2`` the placement keeps\nfollowing the served decode traffic. Outputs equal those of any other placement except for\nthe order of sums across EP ranks.",
+      "if": {
+        "properties": {
+          "cost_min_batch_size_per_rank": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cost_min_batch_size_per_rank"
+        ]
+      },
       "properties": {
+        "cost_min_batch_size_per_rank": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 2147483647,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Requires planner='cost'. Specify a positive integer for the minimum planning batch per EP rank. This lower bound applies only to round max_migrations of the initial adaptation. Higher measured loads take precedence. None uses measured rows. An earlier deadline can freeze placement before this round. A deadline without fresh rows skips planning. The lower bound never applies during re-adaptation. Main uses one plus the draft length of rank zero's last counted forward. Other passes use their registered rows per request. Leave this field unset if draft length varies or steady load is unknown. A high minimum can increase migration work. Route counters and migration thresholds stay unchanged.",
+          "status": "prototype",
+          "title": "Cost Min Batch Size Per Rank"
+        },
         "count_every_steps": {
           "default": 1,
           "description": "Count the routes of one forward in this many (lowers the host work of a placement that keeps learning).",
@@ -8515,7 +8761,7 @@
         },
         "planner": {
           "default": "lpt",
-          "description": "Weigh each expert by its counted routes (lpt), or by its modelled MegaMoE cost (active experts and routed rows per rank; better at EP16 / EP32).",
+          "description": "LPT uses route counts. Cost estimates MegaMoE work from active experts and routed picks. On SM103, cost automatically uses a 256-row model tile from 512 planning rows per rank in each pass, even without a target.",
           "enum": [
             "lpt",
             "cost"
@@ -8545,6 +8791,16 @@
         "start_step",
         "interval_steps"
       ],
+      "then": {
+        "properties": {
+          "planner": {
+            "const": "cost"
+          }
+        },
+        "required": [
+          "planner"
+        ]
+      },
       "title": "MoeWarmupPlacementConfig",
       "type": "object"
     },
@@ -11092,6 +11348,36 @@
           "default": null,
           "description": "The context chunking policy to use"
         },
+        "context_demote_max_iters": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum scheduling iterations to demote a long prefill before restoring its arrival order. Zero sets no limit. None uses TLLM_V2_CTX_DEMOTE_MAX_ITERS (default 0).",
+          "status": "prototype",
+          "title": "Context Demote Max Iters"
+        },
+        "context_demote_uncached_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With chunked V2 prefill, demote requests whose estimated uncached token count exceeds this threshold. Estimates come from attention DP with conversation affinity or active work-aware routing, or from the prefix probe on disaggregated context workers without attention DP. Requests without estimates are not demoted but can wait behind an earlier started prefill. Zero disables demotion. None uses TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS (default 0).",
+          "status": "prototype",
+          "title": "Context Demote Uncached Tokens"
+        },
         "context_scheduling_policy": {
           "$ref": "#/$defs/ContextSchedulingPolicy",
           "default": "fcfs",
@@ -12785,7 +13071,7 @@
     "checkpoint_io_policy": {
       "$ref": "#/$defs/CheckpointIOPolicy",
       "default": "auto",
-      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
+      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' starts no background readers: it prefetches the checkpoint into the page cache when host memory allows, then maps each SafeTensors file one time. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
       "status": "prototype"
     },
     "checkpoint_loader": {
@@ -13109,7 +13395,7 @@
     },
     "enable_client_io_during_gpu_wait": {
       "default": false,
-      "description": "With the overlap scheduler, publish the iteration's responses and parse newly received requests while the executor waits on the GPU, so the response and request threads do not compete with the executor's own host work. Responses reach clients up to one iteration later, and a new request is scheduled up to one iteration later.",
+      "description": "With overlap and pipeline parallel size 1, publish responses and parse new requests during GPU waits. Either can take one extra iteration. Early first tokens bypass staging. A positive executor_runtime_config.rank0_io_gate_ms replaces the intake wait but preserves response staging.",
       "status": "prototype",
       "title": "Enable Client Io During Gpu Wait",
       "type": "boolean"
@@ -13287,6 +13573,19 @@
       "status": "prototype",
       "title": "Encoder Max Num Tokens"
     },
+    "engram_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EngramRuntimeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Runtime settings for DeepSeek-V4.1 Engram tables.",
+      "status": "prototype"
+    },
     "env_overrides": {
       "anyOf": [
         {
@@ -13301,6 +13600,19 @@
       "description": "[EXPERIMENTAL] Environment variable overrides. NOTE: import-time-cached env vars in the code won't update unless the code fetches them from os.environ on demand.",
       "status": "prototype",
       "title": "Env Overrides"
+    },
+    "executor_runtime_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ExecutorRuntimeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional executor I/O scheduling and response delivery settings.",
+      "status": "prototype"
     },
     "force_dynamic_quantization": {
       "default": false,

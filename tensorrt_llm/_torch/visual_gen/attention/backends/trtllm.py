@@ -805,7 +805,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 q = self._concat_qkv(q, k, v, batch_size, seq_len, kv_seq_len)
             k = None
             v = None
-        output = super().forward(
+        output: torch.Tensor = super().forward(
             q=q,
             k=k,
             v=v,

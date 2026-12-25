@@ -18,6 +18,7 @@ from ..._utils import nvtx_range, nvtx_range_debug, prefer_pinned
 from ...bindings.executor import GuidedDecodingParams
 from ...bindings.internal.batch_manager import LlmRequestType
 from ...logger import logger
+from ..host_completion import host_completion_event
 from ..hostfunc import drain_captured_hostfuncs, hostfunc
 from .grammar_matcher import (GrammarMatcher, LLGuidanceMatcherFactory,
                               XGrammarMatcherFactory)
@@ -481,7 +482,7 @@ class GuidedDecoder:
 
         self.stream = torch.cuda.Stream()
         self.token_event = torch.cuda.Event()
-        self.bitmask_event = torch.cuda.Event()
+        self.bitmask_event = host_completion_event("result")
 
         # The requests of a step are built one after another, and the rows of one request in order, as a row needs
         # the matcher after the previous row's token. When the rest of the step is estimated to take long enough
@@ -1247,6 +1248,29 @@ class GuidedDecoder:
         self._init_disagg_gen_requests(self.requests)
 
 
+def _disable_torch_native_cuda_overrides() -> None:
+    """Deregister PyTorch `torch._native` Python CUDA op overrides if present.
+
+    PyTorch `torch._native` registers Python routers at the `CUDA` dispatch
+    key, such as `aten::bmm`, `aten::scatter_add_`, and `aten::topk`.
+    Their fallback calls `SafeKernelFunction::call` and `cuLaunchKernel` while
+    holding the Python GIL.
+    If a CUDA host function is pending and the launch queue fills, the launch
+    thread spins while holding the GIL.
+    The callback then waits forever to acquire the GIL.
+    """
+    try:
+        from torch._native.registry import deregister_op_overrides
+    except ImportError:
+        return
+    deregister_op_overrides(disable_dispatch_keys="CUDA")
+    logger.info_once(
+        "Disabled torch._native CUDA op overrides for CapturableGuidedDecoder; "
+        "stock ATen CUDA kernels apply process-wide.",
+        key="disable_torch_native_cuda_overrides",
+    )
+
+
 class CapturableGuidedDecoder(GuidedDecoder):
     _supports_rank_split = True
 
@@ -1297,6 +1321,15 @@ class CapturableGuidedDecoder(GuidedDecoder):
         # this could cause deadlock with CUDA callback to Python code.
         # See: https://github.com/pytorch/pytorch/issues/163061
         torch.compiler.set_stance("force_eager")
+
+        # Even in eager mode, a CUDA override can hold the GIL while a launch
+        # waits for a guided callback that needs the GIL. This can deadlock
+        # any model on a single rank. Disabling these overrides affects all
+        # PyTorch callers in this process, including unconstrained requests.
+        # Deregistration destroys the router libraries, so callers must build
+        # this decoder before concurrent CUDA dispatch in the same process.
+        # We run it here instead of at import to keep non-guided workloads fast.
+        _disable_torch_native_cuda_overrides()
 
     def _drain_host_functions(self) -> None:
         """Wait until every host function enqueued by the caller has run.

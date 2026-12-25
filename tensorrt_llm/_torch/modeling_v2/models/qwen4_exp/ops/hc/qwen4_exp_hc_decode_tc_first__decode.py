@@ -25,11 +25,12 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
-from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
+from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr, wait_for_tmem_alloc
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 
@@ -397,7 +398,7 @@ class HcDecodeTcFirstKernel:
         cute.arch.cluster_arrive_relaxed()
         if tidx == 0:
             cute.arch.mbarrier_arrive_and_expect_tx(
-                storage.recv_full, self.ks * self._rows_of(kr, nreal) * self.p_stride * 4
+                storage.recv_full, (self.ks - 1) * self._rows_of(kr, nreal) * self.p_stride * 4
             )
 
         if warp_idx == self.tma_warp_id:
@@ -442,7 +443,7 @@ class HcDecodeTcFirstKernel:
             ab_producer.tail()
 
         if warp_idx == self.mma_warp_id:
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             acc_producer_state = pipeline.make_pipeline_state(
@@ -470,7 +471,7 @@ class HcDecodeTcFirstKernel:
 
         if warp_idx < self.mma_warp_id:
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             acc_consumer_state = pipeline.make_pipeline_state(
@@ -495,16 +496,19 @@ class HcDecodeTcFirstKernel:
             tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
             tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
             # 32dp32b: warp w reads TMEM lanes [32w, 32w + 32), so this thread holds accumulator
-            # row `tidx`. Rows are staged in row order in the operand ring (dead once the
-            # accumulator is complete), so each owner's rows are one contiguous block.
+            # row `tidx`. Local rows already have the correct offset in slice `kr` of sP.
+            # Stage only remote rows in the operand ring for the cross-CTA bulk copies.
             send_base = cutlass.Int32(sA.iterator.toint())
+            target_base = send_base
+            if tidx // self.rows_per == kr:
+                target_base = p_base
             acc_pipeline.consumer_wait(acc_consumer_state)
             for sub in cutlass.range_constexpr(self.bn // self.epi_cols):
                 cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                 if tidx < nreal:
                     for q in cutlass.range_constexpr(self.epi_cols // 4):
                         _sts_v4_f32(
-                            send_base + (tidx * self.p_stride + sub * self.epi_cols + 4 * q) * 4,
+                            target_base + (tidx * self.p_stride + sub * self.epi_cols + 4 * q) * 4,
                             tTR_rAcc[4 * q],
                             tTR_rAcc[4 * q + 1],
                             tTR_rAcc[4 * q + 2],
@@ -515,19 +519,19 @@ class HcDecodeTcFirstKernel:
                 acc_pipeline.consumer_release(acc_consumer_state)
             acc_consumer_state.advance()
 
-            cute.arch.barrier(
-                barrier_id=self.epilog_sync_bar_id,
-                number_of_threads=32 * len(self.epilogue_warp_id),
+            # Only the epilogue warps participate, so the barrier must be non-aligned.
+            prims.barrier_cta_sync(
+                self.epilog_sync_bar_id, thread_count=32 * len(self.epilogue_warp_id)
             )
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
             # Peers' `recv_full` are initialized (the start-up barrier; warp-aligned wait).
             cute.arch.cluster_wait()
             if tidx == 0:
-                # One bulk copy per owner (this CTA included): its rows, into its block `kr`.
+                # Bulk copies require a destination in a different CTA.
                 for o in cutlass.range_constexpr(self.ks):
                     rows_o = self._rows_of(o, nreal)
-                    if rows_o > 0:
+                    if (rows_o > 0) & (kr != o):
                         _bulk_to_peer(
                             p_base + kr * self.rows_per * self.p_stride * 4,
                             send_base + o * self.rows_per * self.p_stride * 4,
@@ -538,9 +542,8 @@ class HcDecodeTcFirstKernel:
         else:
             cute.arch.cluster_wait()
 
-        # Every K slice's partial of this CTA's rows is local once `recv_full` completes;
-        # no DSMEM access follows (a CTA may exit once its own copies have read their source).
-        cute.arch.mbarrier_wait(storage.recv_full, 0)
+        # All six warps read the local stores. recv_full tracks only peer copies.
+        cute.arch.sync_threads()
 
         # This CTA's rows [kr * rows_per, ...) of the tile's real rows, in 4-column groups,
         # all 6 warps; an element's `KS` partials summed in K-slice order (deterministic).
@@ -551,6 +554,18 @@ class HcDecodeTcFirstKernel:
         inv_hc = cutlass.Float32(1.0 / self.hc)
         low_base = mLow.iterator.toint()
         inj_base = mInj.iterator.toint()
+        # A CTA with no rows receives no copies. Otherwise acquire the peers'
+        # complete-tx releases at cluster scope before reading sP.
+        if mine > 0:
+            while not prims.mbarrier_try_wait_parity(
+                storage.recv_full,
+                0,
+                scope=prims.MBarrierScope.CLUSTER,
+                order=prims.MemOrder.RELAXED,
+            ):
+                pass
+            prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+
         for it in cutlass.range_constexpr(self.red_iters):
             g = tidx + it * self.threads_per_cta
             if g < groups:
@@ -595,6 +610,13 @@ class HcDecodeTcFirstKernel:
         lo = owner * self.rows_per
         hi = cutlass.min(lo + self.rows_per, 128)
         return cutlass.max(cutlass.min(nreal, hi) - lo, 0)
+
+
+HcDecodeTcFirstKernel.kernel.set_name_prefix(
+    HcDecodeTcFirstKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 _COMPILED: dict = {}

@@ -46,6 +46,7 @@ __all__ = [
     'QuantConfig',
     'LayerQuantConfig',
     'QuantAlgo',
+    'module_name_matches',
 ]
 
 
@@ -122,6 +123,34 @@ class SpeculativeDecodingMode(IntFlag):
             return SpeculativeDecodingMode.SAVE_HIDDEN_STATES
         else:
             assert False, "Unknown speculative_decoding_mode " + args.speculative_decoding_mode
+
+
+def module_name_matches(name: str, patterns: Sequence[str]) -> bool:
+    """Check if a module name matches one of the patterns.
+
+    ``QuantConfig.is_module_excluded_from_quantization`` gives the rules.
+
+    Args:
+        name (str): The name of the module.
+        patterns (Sequence[str]): The patterns to match against.
+
+    Returns:
+        bool: True if the name matches a pattern, False otherwise.
+    """
+    candidate = name
+    while True:
+        for pattern in patterns:
+            if pattern.startswith("re:"):
+                if re.fullmatch(pattern[3:], candidate):
+                    return True
+            elif fnmatch.fnmatchcase(candidate, pattern):
+                return True
+            elif pattern.endswith(".*") and fnmatch.fnmatchcase(
+                    candidate, pattern[:-2]):
+                return True
+        if '.' not in candidate:
+            return False
+        candidate = candidate.rsplit('.', 1)[0]
 
 
 class QuantConfig(StrictBaseModel):
@@ -247,23 +276,6 @@ class QuantConfig(StrictBaseModel):
         else:
             return None
 
-    @staticmethod
-    def _matches_exclude_patterns(name: str, patterns: Sequence[str]) -> bool:
-        candidate = name
-        while True:
-            for exclude_module in patterns:
-                if exclude_module.startswith("re:"):
-                    if re.fullmatch(exclude_module[3:], candidate):
-                        return True
-                elif fnmatch.fnmatchcase(candidate, exclude_module):
-                    return True
-                elif exclude_module.endswith(".*") and fnmatch.fnmatchcase(
-                        candidate, exclude_module[:-2]):
-                    return True
-            if '.' not in candidate:
-                return False
-            candidate = candidate.rsplit('.', 1)[0]
-
     def is_module_excluded_from_quantization(self, name: str) -> bool:
         """Check if the module is excluded from quantization.
 
@@ -289,18 +301,18 @@ class QuantConfig(StrictBaseModel):
         if self._exclusion_source is not None:
             original_name, checkpoint_patterns, initial_remapped = (
                 self._exclusion_source)
-            if checkpoint_patterns and self._matches_exclude_patterns(
+            if checkpoint_patterns and module_name_matches(
                     original_name(name), checkpoint_patterns):
                 return True
             current = self.exclude_modules or ()
             added_or_rewritten = [
                 p for p in current if p not in initial_remapped
             ]
-            return bool(added_or_rewritten) and self._matches_exclude_patterns(
+            return bool(added_or_rewritten) and module_name_matches(
                 name, added_or_rewritten)
         if not self.exclude_modules:
             return False
-        return self._matches_exclude_patterns(name, self.exclude_modules)
+        return module_name_matches(name, self.exclude_modules)
 
     # NOTE: this is kept for backward compatibility with external libraries (e.g., modelopt).
     # For new code, prefer directly using QuantConfig(**config) instead.

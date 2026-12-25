@@ -625,6 +625,7 @@ The existing subtree exemptions also remain:
 - `tests/integration/test_lists/dev/` — developer-side artifacts, no L0
   consumer.
 - `tests/integration/defs/.test_durations` — pytest-split timing cache.
+- `tests/integration/defs/test_durations/` — per-cluster timing files.
 - `tests/integration/defs/agg_unit_mem_df.csv` — worker parallelism metadata.
 - `tests/microbenchmarks/` — benchmarking scripts, no L0 stage.
 - `jenkins/scripts/cbts/` — selection infrastructure.
@@ -651,7 +652,7 @@ and `OUT_OF_SCOPE_DIRECTORY_FILENAMES` in `out_of_scope.py` list the policies.
 | `lookup_ids_into_block_filters` | waives, testlist | Resolves test IDs to block filters and misses. Waives use per-context matching. |
 | `lookup_paths_into_block_filters` | testdef | Runs `find_match_for_path` over a set of anchors; returns block_filters and miss set. |
 | `resolve_affected_stages` | all narrowing rules | Maps `block_filters` keys to stage names via `stages_by_yaml_stem`. |
-| `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the parsed Groovy stages. |
+| `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the stages parsed from `test_stage_configs.json`. |
 
 
 ModelingV2 test-side cross-directory associations are declared in the

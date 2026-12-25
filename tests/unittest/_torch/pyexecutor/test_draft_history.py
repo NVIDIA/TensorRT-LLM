@@ -90,7 +90,7 @@ def test_disaggregated_target_builds_one_kv_cache(
     monkeypatch.setattr(
         creator, "_warn_if_admitted_concurrency_outruns_graph_capture", lambda: None
     )
-    monkeypatch.setattr(creator, "_create_kv_cache_compression_manager", lambda _: None)
+    monkeypatch.setattr(creator, "_create_kv_cache_compression_manager", lambda *_: None)
     monkeypatch.setattr(creator, "_get_model_kv_cache_manager_cls", lambda *_: manager_cls)
     monkeypatch.setattr(creator, "_enable_kv_cache_stats", lambda: False)
     target = MagicMock(spec=manager_cls)

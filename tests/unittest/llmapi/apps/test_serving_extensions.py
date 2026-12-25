@@ -594,10 +594,23 @@ class TestOpenAIChatIntegration:
 
         rendered["create_chat_response"] = server._create_chat_response
 
+        from tensorrt_llm.serve.api.anthropic.api_router import anthropic_messages
+        from tensorrt_llm.serve.api.anthropic.serving import AnthropicMessagesServing
+        from tensorrt_llm.serve.exception_handling.register import (
+            OPENAI,
+            default_error_renderers,
+            install_exception_handlers,
+        )
+        from tensorrt_llm.serve.openai_server import _AggregatedChatBackend
+
         app = FastAPI()
         app.state.server = server
+        install_exception_handlers(app, renderers=default_error_renderers(), default_dialect=OPENAI)
         app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
-        app.add_api_route("/v1/messages", server.anthropic_messages, methods=["POST"])
+        app.state.anthropic_serving_messages = AnthropicMessagesServing(
+            _AggregatedChatBackend(server)
+        )
+        app.add_api_route("/v1/messages", anthropic_messages, methods=["POST"])
         return TestClient(app), events, rendered
 
     def test_extension_runs_before_prompt_rendering(self, chat_client) -> None:
@@ -1017,9 +1030,7 @@ class TestOpenAIChatIntegration:
     def test_required_rejects_conflicting_requests(self, required_chat_client, change):
         client, server, rendered = required_chat_client
         response = client.post("/v1/chat/completions", json={**self.required_body(), **change})
-        # The bare app uses FastAPI's 422 for request-schema errors.
-        expected_status = 422 if change.get("tools") == [] else 400
-        assert response.status_code == expected_status, response.text
+        assert response.status_code == 400, response.text
         assert "generation" not in rendered
 
     @pytest.mark.parametrize(
