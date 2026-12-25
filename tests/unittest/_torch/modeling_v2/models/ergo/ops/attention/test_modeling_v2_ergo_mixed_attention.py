@@ -184,7 +184,8 @@ def test_paged_attention(op, cell, device, plans, certifying):  # noqa: F811
     if op is paged_global_verify:
         out = out.flatten(1)
         args = plan, qkv, out, pages, table, lens
-        kwargs = {"width": width}
+        # TP8 generation workers launch the append with the plan's dependency mode.
+        kwargs = {"width": width, "enable_pdl": get_env_enable_pdl()}
         expected_pages = verify_kv_append.reference(qkv, pages, table, lens, width=width)
     else:
         expected_pages = pages.clone()

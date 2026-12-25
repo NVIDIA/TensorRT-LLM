@@ -43,6 +43,7 @@ class PagedGlobalVerify(OpWrapper):
         lengths: torch.Tensor,
         *,
         width: int = QUERY_ROWS,
+        enable_pdl: bool = False,
     ) -> torch.Tensor:
         rows = lengths.numel() * width
         if (
@@ -64,7 +65,7 @@ class PagedGlobalVerify(OpWrapper):
             HEAD_DIM**-0.5,
             width=width,
         )
-        verify_kv_append(qkv, pages, table, lengths, width=width)
+        verify_kv_append(qkv, pages, table, lengths, width=width, enable_pdl=enable_pdl)
         read()
         return out
 
@@ -78,6 +79,7 @@ class PagedGlobalVerify(OpWrapper):
         lengths: torch.Tensor,
         *,
         width: int = QUERY_ROWS,
+        enable_pdl: bool = False,
     ) -> torch.Tensor:
         """Append to a private pool, then compute bottom-right causal attention in FP64."""
         state = verify_kv_append.reference(qkv, pages, table, lengths, width=width)
@@ -112,6 +114,7 @@ class PagedGlobalVerify(OpWrapper):
         lengths: torch.Tensor,
         *,
         width: int = QUERY_ROWS,
+        enable_pdl: bool = False,
     ) -> None:
         verify_kv_append.is_valid(qkv, pages, table, lengths, width=width)
         assert plan.partials.dtype == torch.float32 and plan.counters.dtype == torch.int32
@@ -127,6 +130,8 @@ class GlobalVerifyStep:
     """Select only prepared FP32-partial tactics for a linear generation step."""
 
     plan: VerifyPlan
+    # The append releases the attention grid early to stage old pages during it.
+    enable_pdl: bool
 
     def __call__(
         self,
@@ -150,5 +155,12 @@ class GlobalVerifyStep:
         if lengths.numel() != batch or table.size(0) < batch:
             raise ValueError("Missing active request lengths or page table rows")
         return paged_global_verify(
-            self.plan, qkv, out, pages, table[:batch], lengths, width=rows_per_generation
+            self.plan,
+            qkv,
+            out,
+            pages,
+            table[:batch],
+            lengths,
+            width=rows_per_generation,
+            enable_pdl=self.enable_pdl,
         )

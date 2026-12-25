@@ -188,7 +188,7 @@ def prepare_worker_paths(
         return GlobalAttentionPaths(mixed.bind, mixed.bind)
 
     verify = VerifyPlan.prepare(device, max_batch, enable_pdl=enable_pdl)
-    generation = GlobalVerifyStep(verify)
+    generation = GlobalVerifyStep(verify, enable_pdl=enable_pdl)
 
     def bind_suffix(width: int, lengths: torch.Tensor) -> GenerationRead:
         def read(

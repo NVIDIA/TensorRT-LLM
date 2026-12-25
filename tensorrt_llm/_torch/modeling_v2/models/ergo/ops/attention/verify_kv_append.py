@@ -34,13 +34,14 @@ class VerifyKvAppend(OpWrapper):
         lengths: torch.Tensor,
         *,
         width: int = QUERY_ROWS,
+        enable_pdl: bool = False,
     ) -> torch.Tensor:
         if width not in (1, QUERY_ROWS) or qkv.shape != (
             lengths.numel() * width,
             (HEADS + 2) * HEAD_DIM,
         ):
             raise ValueError("Invalid TP8 generation projection or query width")
-        append_kv(qkv, pool, table, lengths, gen_q=width)
+        append_kv(qkv, pool, table, lengths, gen_q=width, enable_pdl=enable_pdl)
         return pool
 
     def reference(
@@ -51,6 +52,7 @@ class VerifyKvAppend(OpWrapper):
         lengths: torch.Tensor,
         *,
         width: int = QUERY_ROWS,
+        enable_pdl: bool = False,
     ) -> torch.Tensor:
         """Return a new pool; the table maps K and V pages independently."""
         result = pool.clone()
@@ -74,6 +76,7 @@ class VerifyKvAppend(OpWrapper):
         lengths: torch.Tensor,
         *,
         width: int = QUERY_ROWS,
+        enable_pdl: bool = False,
     ) -> None:
         """Check the rank-local fused projection and exclusive ownership of written page slots."""
         assert lengths.ndim == 1 and lengths.is_contiguous() and lengths.dtype == torch.int32
