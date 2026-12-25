@@ -16,7 +16,6 @@
 # limitations under the License.
 
 import json
-import math
 from typing import Any, Iterable, List, Optional
 
 import click
@@ -130,11 +129,8 @@ class MMLU(Evaluator):
         if dataset_path is None:
             dataset_path = self.dowload_dataset()
         self.dataset_path = dataset_path
-        if num_samples is None:
-            self.num_samples_per_subject = None
-        else:
-            self.num_samples_per_subject = math.ceil(
-                num_samples / len(self.SUBJECT_TO_SUBCATEGORIES))
+        self.num_samples = num_samples
+        self.random_seed = random_seed
         self.num_fewshot = num_fewshot
 
     def dowload_dataset(self):
@@ -183,17 +179,53 @@ class MMLU(Evaluator):
             prompt += self.format_example(train_df, i)
         return prompt
 
+    @staticmethod
+    def _allocate_quotas(available: list[int], total_budget: int) -> list[int]:
+        n = len(available)
+        quotas = [0] * n
+        remaining = min(max(0, total_budget), sum(available))
+        while remaining > 0:
+            active = [i for i in range(n) if quotas[i] < available[i]]
+            if not active:
+                break
+            share = max(1, remaining // len(active))
+            for i in active:
+                if remaining == 0:
+                    break
+                take = min(share, available[i] - quotas[i], remaining)
+                quotas[i] += take
+                remaining -= take
+        return quotas
+
+    @staticmethod
+    def _read_test_csv(path: str) -> pd.DataFrame:
+        try:
+            return pd.read_csv(path, header=None)
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame()
+
     def generate_samples(self) -> Iterable[tuple]:
-        for subject in self.SUBJECT_TO_SUBCATEGORIES.keys():
+        subjects = list(self.SUBJECT_TO_SUBCATEGORIES.keys())
+        test_dfs = [
+            self._read_test_csv(f"{self.dataset_path}/test/{subject}_test.csv")
+            for subject in subjects
+        ]
+        if self.num_samples is None:
+            quotas = [df.shape[0] for df in test_dfs]
+        else:
+            quotas = self._allocate_quotas([df.shape[0] for df in test_dfs],
+                                           self.num_samples)
+
+        rng = np.random.RandomState(self.random_seed)
+        for subject, test_df, quota in zip(subjects, test_dfs, quotas):
+            if quota <= 0:
+                continue
             dev_df = pd.read_csv(f"{self.dataset_path}/dev/{subject}_dev.csv",
                                  header=None)
             train_prompt = self.gen_prompt(dev_df, subject, self.num_fewshot)
 
-            test_df = pd.read_csv(
-                f"{self.dataset_path}/test/{subject}_test.csv", header=None)
-            if self.num_samples_per_subject is not None and self.num_samples_per_subject < test_df.shape[
-                    0]:
-                test_df = test_df.sample(self.num_samples_per_subject)
+            if quota < test_df.shape[0]:
+                test_df = test_df.sample(quota, random_state=rng)
 
             for i in range(test_df.shape[0]):
                 prompt_end = self.format_example(test_df,
