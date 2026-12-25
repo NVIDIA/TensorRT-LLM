@@ -5,6 +5,7 @@ import atexit
 import copy
 import dataclasses
 import datetime
+import functools
 import itertools
 import json
 import math
@@ -149,6 +150,7 @@ from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      RequestAdmissionState, RequestQueueItem)
 from .forward_hot_reload import (CONTROL_HANDLER,
                                  initialize_worker_reload_control)
+from .forward_progress import ForwardMarks, LayerProgress
 from .gpu_keepalive import GpuKeepalive
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
@@ -1170,6 +1172,11 @@ class _ExecutorExecutionConfig:
     defer_generation_only_release: bool = False
 
 
+class _InflightFinishError(RuntimeError):
+    """An error of the in-flight batch's finish inside the next forward; it leaves
+    the loop, as the same error outside the forward does."""
+
+
 def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     """A new list of ``requests``, those without a batch index first, stably."""
     without_batch_idx = [req for req in requests if req.py_batch_idx is None]
@@ -1254,6 +1261,16 @@ class PyExecutor:
     # Whether the overlap loop defers the KV cache close of finished
     # generation-only requests (kv_cache_config.defer_generation_only_release).
     _defer_generation_only_release = False
+    # The model's decoder-layer progress when the overlap loop runs the late
+    # context schedule (RuntimeHooks.late_context_schedule); set at construction.
+    _late_context_schedule: Optional[LayerProgress] = None
+    # Rank-uniform: the late context schedule has launched a forward.
+    _late_schedule_started = False
+    # Rank-uniform, from the last attention-DP vote on the late context schedule:
+    # every rank's scheduled batch holds only context-only and dummy requests.
+    _scheduled_context_only = False
+    # The layer marks of the forward in flight on the late context schedule.
+    _inflight_marks: Optional[ForwardMarks] = None
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -1807,6 +1824,24 @@ class PyExecutor:
         self._defer_generation_only_release = (
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
+        # The overlap loop of an attention-DP disaggregated context worker
+        # schedules late when its model reports the layers it enqueues.
+        late_context_schedule = model_hooks.late_context_schedule
+        if (late_context_schedule is not None and self._is_kv_manager_v2
+                and self.kv_cache_transceiver is not None
+                and not self.disable_overlap_scheduler
+                and self.enable_attention_dp and self.dist.world_size > 1
+                and self.dist.pp_size == 1 and self.dist.cp_size == 1):
+            self._late_context_schedule = late_context_schedule
+            if self.dist.rank == 0:
+                logger.info(
+                    "The overlap loop schedules "
+                    f"{late_context_schedule.schedule_lead_ms:g} ms before the "
+                    "context batch in flight ends and finishes that batch after "
+                    f"decoder layer {late_context_schedule.finish_layer} of the "
+                    "next forward")
+        # GPU time left after each layer mark, averaged over forwards.
+        self._mark_left_ms: Dict[int, float] = {}
         # The KV cache manager takes Mamba snapshots inside the forward and
         # finishes them on the execution stream right after it (_forward_step).
         self._finish_inforward_snapshots = (
@@ -7924,14 +7959,25 @@ class PyExecutor:
             if packed is not None:
                 self._packed_can_queue = None
                 return packed
+            # On the late context schedule, the vote also carries whether this
+            # rank's batch holds a request that is neither context-only nor a dummy.
+            late_column = []
+            if self._late_context_schedule is not None:
+                late_column.append(
+                    int(
+                        any(not request.is_context_only_request
+                            and not request.is_dummy
+                            for request in scheduled_batch.all_requests())))
             # Vote over TP x CP. The helix CP ranks of one DP rank run each
             # forward together, but their batch sizes can differ: one CP rank
             # can pad a dummy request that its peer failed to allocate. With
             # cp_size == 1 this is the TP gather.
             rows = self.dist.tp_cp_allgather_int64(
-                [scheduled_batch.batch_size] + mm_column)
+                [scheduled_batch.batch_size] + mm_column + late_column)
             if mm_column:
-                self._mm_encoder_work_possible = bool(rows[:, -1].any())
+                self._mm_encoder_work_possible = bool(rows[:, 1].any())
+            if late_column:
+                self._scheduled_context_only = not bool(rows[:, -1].any())
             batch_sizes = rows[:, 0]
             can_queue = bool(batch_sizes.all())
             # Rows are TP-major, CP-minor. The CP peers of this DP rank decide
@@ -10237,6 +10283,15 @@ class PyExecutor:
         """
         if self.dist.pp_size > 1 or self.disable_overlap_scheduler:
             return
+        self._finish_inflight_batch(scheduled_next=scheduled_next)
+
+    def _finish_inflight_batch(
+            self,
+            merge_transfer_responses: bool = False,
+            current_batch: Optional[ScheduledRequests] = None,
+            scheduled_next: Optional[ScheduledRequests] = None) -> None:
+        """Process the overlap loop's in-flight batch where every rank calls it; a rank
+        without a batch joins every gather with an empty payload."""
         batch = self.previous_batch
         if batch is not None:
             self._commit_overlap_samples(batch)
@@ -10253,11 +10308,12 @@ class PyExecutor:
                     skip_request_ids=self._failed_request_ids(batch))
             else:
                 self._enqueue_responses([])
-        self._flush_pending_transfer_responses()
+        self._flush_pending_transfer_responses(merge=merge_transfer_responses)
         if batch is not None:
             self._commit_kv_cache_stats(batch.scheduled_requests)
             self._wait_for_model_engine_input_copy()
-            self._process_previous_batch(scheduled_next=scheduled_next)
+            self._process_previous_batch(current_batch,
+                                         scheduled_next=scheduled_next)
             self.perf_manager.compute_batch_gpu_times(
                 batch.scheduled_requests.all_requests())
             self.previous_batch = None
@@ -10268,6 +10324,78 @@ class PyExecutor:
             self._enqueue_responses([])
         # The next forward runs on host tokens, like the loop's first iteration.
         self.has_previous_draft_tokens = False
+
+    @nvtx_range("_wait_for_late_schedule_point")
+    def _wait_for_late_schedule_point(self, lead_ms: float) -> None:
+        """Wait for the latest mark of the in-flight forward whose recent remaining GPU
+        time covers ``lead_ms``; without that history, for the earliest mark."""
+        marks = self._inflight_marks
+        if marks is None or not marks.events:
+            return
+        covering = [
+            offset for offset in marks.events
+            if self._mark_left_ms.get(offset, 0.0) >= lead_ms
+        ]
+        offset = min(covering) if covering else max(marks.events)
+        marks.events[offset].synchronize()
+
+    def _release_settled_context_sends(self) -> None:
+        """Free the pages of the context sends that settled during the in-flight
+        forward, so that the late schedule can allocate into them."""
+        self.disagg.reap_context_sends(0)
+        self.kv_cache_manager.flush_deferred_closes()
+
+    def _fold_inflight_marks(self) -> None:
+        """Add the GPU time left after each mark of the finished forward to the averages."""
+        marks, self._inflight_marks = self._inflight_marks, None
+        if marks is None or marks.end is None:
+            return
+        marks.end.synchronize()
+        for offset, ms in marks.remaining_ms().items():
+            old = self._mark_left_ms.get(offset, ms)
+            self._mark_left_ms[offset] = 0.8 * old + 0.2 * ms
+
+    @nvtx_range("_finish_inflight_batch_late")
+    def _finish_inflight_batch_late(
+            self, scheduled_batch: ScheduledRequests,
+            current_batch: Optional[ScheduledRequests]) -> None:
+        """Finish the in-flight batch on the late context schedule, with the scheduled
+        requests out of its response pass; ``current_batch`` is the launched batch."""
+        scheduled = scheduled_batch.all_requests()
+        pending = {id(request) for request in scheduled}
+        pending_ids = {
+            request.parent_request_id
+            if request.is_child else request.py_request_id
+            for request in scheduled
+        }
+        cancels = [i for i in self.canceled_req_ids if i in pending_ids]
+        order = list(self.active_requests)
+        self.active_requests[:] = [r for r in order if id(r) not in pending]
+        try:
+            self._finish_inflight_batch(merge_transfer_responses=True,
+                                        current_batch=current_batch)
+            self._fold_inflight_marks()
+        finally:
+            kept = {id(r) for r in self.active_requests}
+            restored = [r for r in order if id(r) in pending or id(r) in kept]
+            seen = {id(r) for r in restored}
+            restored += [r for r in self.active_requests if id(r) not in seen]
+            self.active_requests[:] = restored
+            # The response pass dropped the cancellations it could not see.
+            self.canceled_req_ids.extend(i for i in cancels
+                                         if i not in self.canceled_req_ids)
+
+    def _finish_inflight_batch_in_forward(
+            self, stream: torch.cuda.Stream,
+            scheduled_batch: ScheduledRequests) -> None:
+        """``_finish_inflight_batch_late`` from inside the scheduled batch's forward,
+        on the loop's stream and outside the forward's inference mode."""
+        try:
+            with torch.cuda.stream(stream), torch.inference_mode(False):
+                self._finish_inflight_batch_late(scheduled_batch,
+                                                 scheduled_batch)
+        except Exception as error:
+            raise _InflightFinishError(str(error)) from error
 
     def _num_inflight_kv_transfers(self) -> int:
         """Context-only requests whose KV has not been pulled yet.
@@ -10741,7 +10869,8 @@ class PyExecutor:
         underneath whatever holds them.
         """
         mgr = self.kv_cache_manager
-        if self._defer_generation_only_release:
+        if (self._defer_generation_only_release
+                or self._late_context_schedule is not None):
             # adjust() moves pages; a deferred close must not hold any.
             mgr.flush_deferred_closes()
 
@@ -11096,13 +11225,20 @@ class PyExecutor:
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         if self._executor_events is not None:
             self._executor_events.before_overlap_loop()
+        # On the late context schedule, each pass waits until the in-flight
+        # forward has about the model's schedule lead of GPU time left before it
+        # schedules, so requests that arrive meanwhile join the next batch. The
+        # next forward then finishes the in-flight batch after its first layers.
+        late = self._late_context_schedule
         # A finished generation-only request's KV cache close (a host-side page
         # release) runs after the next forward is queued instead of before the
-        # next batch's preparation.
-        defer_kv_close = self._defer_generation_only_release
+        # next batch's preparation; on the late context schedule, a finished
+        # context-only request's close too.
+        defer_kv_close = self._defer_generation_only_release or late is not None
         io_gate = self._r0_io_gate
         if defer_kv_close:
-            self.kv_cache_manager.enable_deferred_close(True)
+            self.kv_cache_manager.enable_deferred_close(
+                True, include_context_only=late is not None)
         # The events' optional per-iteration call (ExecutorEvents). It may run
         # collectives; its exception arms the rank-crash watchdog like any other.
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
@@ -11157,6 +11293,10 @@ class PyExecutor:
                     # the copy settles, but before an idle fetch can block.
                     # Keep wider-world gathers at their existing aligned flush.
                     self._flush_pending_transfer_responses()
+                late_pass = late is not None and self._late_schedule_started
+                if late_pass:
+                    self._wait_for_late_schedule_point(late.schedule_lead_ms)
+                    self._release_settled_context_sends()
                 # A receive waits for its pages' admission work, which queues
                 # behind the step in flight; it is posted after _update_requests.
                 # Preparing a receive reports it to a KV connector, which must
@@ -11211,6 +11351,8 @@ class PyExecutor:
                 # are elided when no profile window is active -- see
                 # ``_step_scope``.
 
+                if late is not None:
+                    self._scheduled_context_only = False
                 can_queue, can_queue_this_rank = self._can_queue(
                     scheduled_batch)
                 if multistep is not None:
@@ -11272,6 +11414,20 @@ class PyExecutor:
                 if not can_queue and scheduled_batch.encoder_requests:
                     self._run_encoder_step(scheduled_batch.encoder_requests)
 
+                # A batch with other requests than context-only ones on any rank
+                # leaves the in-flight batch to the processing below.
+                finish_in_forward = None
+                if late_pass and self._scheduled_context_only:
+                    if can_queue:
+                        # Every rank finishes the in-flight batch after the same
+                        # layer of the next forward. A forward that does not
+                        # reach it leaves the batch to the processing below.
+                        finish_in_forward = functools.partial(
+                            self._finish_inflight_batch_in_forward,
+                            torch.cuda.current_stream(), scheduled_batch)
+                    else:
+                        self._finish_inflight_batch_late(scheduled_batch, None)
+
                 # If the batch is not empty on this rank, but empty on other ranks,
                 # we need to delay the update of the previous batch's sample state,
                 # and let the later iteration to update it.
@@ -11280,6 +11436,7 @@ class PyExecutor:
                 scheduled_batch_stats = None
                 gpu_forward_start = gpu_forward_end = gpu_sample_end = None
                 fwd_timing = None
+                marks = None
                 finished_first = False
                 if (self._overlap_ctx_finish_first
                         and self._can_finish_context_first(
@@ -11323,9 +11480,17 @@ class PyExecutor:
                     with self.perf_manager.record_perf_events(
                             gpu_forward_start, gpu_forward_end) as fwd_timing:
                         self._stage_mark('pre_forward')
-                        with self._step_scope(scheduled_batch) as forward_scope:
-                            batch_outputs = self._forward_step(
-                                scheduled_batch, previous_tensors_device)
+                        try:
+                            if late is not None:
+                                self._late_schedule_started = True
+                                marks = late.arm(finish_in_forward)
+                            with self._step_scope(
+                                    scheduled_batch) as forward_scope:
+                                batch_outputs = self._forward_step(
+                                    scheduled_batch, previous_tensors_device)
+                        finally:
+                            if late is not None:
+                                late.disarm()
 
                     self._stage_mark('forward')
                     if self._overlap_ctx_finish_first and self.dist.world_size > 1:
@@ -11386,6 +11551,8 @@ class PyExecutor:
                     finally:
                         if not self.is_shutdown:
                             self._intake_window.clear()
+                    if late is not None:
+                        self._fold_inflight_marks()
                     # Turning off speculative decoding when Acceptance Rate is low.
                     # In overlap scheduler path, it will do an extra iter with spec decode on.
                     if self.speculation_gate is not None:
@@ -11473,6 +11640,8 @@ class PyExecutor:
                                     multistep_reservation)
 
                     assert sample_state is not None, "Sampling failed"
+                    if marks is not None:
+                        marks.finish(self.execution_stream)
                     if io_gate is not None:
                         io_gate.resume()
 
@@ -11510,6 +11679,10 @@ class PyExecutor:
                     self.perf_manager.compute_batch_gpu_times(
                         self.previous_batch.scheduled_requests.all_requests())
                 else:
+                    if finish_in_forward is not None:
+                        # The finish in the forward left the cancellations of
+                        # the scheduled requests until their state update.
+                        self._handle_canceled_requests()
                     self._enqueue_responses([])
 
                 if defer_kv_close and not self.active_requests:
@@ -11577,6 +11750,8 @@ class PyExecutor:
                         gpu_forward_events_from_perf_pool,
                         guided_batch_id=self._capturable_guided_batch_id(),
                         multistep_prefix=multistep_prefix)
+                    if late is not None:
+                        self._inflight_marks = marks
                 elif not can_queue_this_rank:
                     # If the batch is empty on this rank, we need to clear the previous batch.
                     self.previous_batch = None
@@ -16171,8 +16346,8 @@ class PyExecutor:
                             for req in scheduled_requests.all_requests())):
                 self._scheduler_progress_since_vote = True
 
-        except SegmentReplayError:
-            # The rank-crash watchdog releases peers waiting for this rank's generation.
+        except (SegmentReplayError, _InflightFinishError):
+            # The rank-crash watchdog releases peers waiting for this rank.
             raise
         except Exception as e:
             self._maybe_record_hang_diagnostic_phase("forward_error",

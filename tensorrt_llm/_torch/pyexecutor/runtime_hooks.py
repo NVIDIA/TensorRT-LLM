@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
+    from .forward_progress import LayerProgress
     from .resource_manager import KVCacheCompressionManager
     from .step_inputs import StepInputPack
 
@@ -725,6 +726,14 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - postlaunch_admission: builds admitted generation-only requests
     # after the forward launch on attention-DP disagg generation servers; admission is the executor's.
     postlaunch_admission: bool = False
+    # The model reports here each decoder layer that it enqueues. The overlap loop of an attention-DP disaggregated
+    # worker then schedules the next batch late in the forward in flight. It frees the context sends that settled
+    # meanwhile. When every rank's next batch holds only context-only requests, it finishes the batch in flight inside
+    # the next forward, after LayerProgress.finish_layer. Finished context-only requests close their KV caches after
+    # the next forward is queued. The loop needs KV cache manager V2 and no pipeline or context parallelism.
+    # MV2-EXCEPTION(modelcore): engine executor loop - late_context_schedule: the schedule point and the finish of the
+    # batch in flight are the executor's; the model only reports the layers that it enqueues.
+    late_context_schedule: Optional[LayerProgress] = field(default=None, kw_only=True)
     # Time the executor (per-request perf metrics, the iteration log's device step) with %globaltimer stamps
     # recorded on a follower stream instead of timed CUDA events, whose record waits for the stream to drain
     # (perf_metrics_manager.GpuTimestamp). Read by this model's executor at construction; kill switch
