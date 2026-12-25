@@ -300,6 +300,8 @@ VisualGen native libraries build with `cpp/cmake/modules/modeling_v2.cmake` and 
 
 Changes under `_torch/visual_gen/modeling_v2/catalog/` select the mirrored operation tests, the routed targets that import the operation directly or through helpers, and the CPU operation-contract checks. Changes to a routed family or target’s `ops/` also run the CPU contract checks. Changes to the shared `OpWrapper` base select every routed VisualGen family and its catalog consumers.
 
+The wheel attribution scan ignores the headers under `_torch/visual_gen/modeling_v2/` as TensorRT-LLM files. A change to such a header also keeps `unittest/_torch/modeling_v2/test_modeling_v2_native_attribution.py`, the only CPU check of these headers for code of a different project. `scripts/attribution/scan/metadata/README.md` ("Limits of the check") lists the headers that this check does not find. If no pre-merge CPU stage runs that check, the rule keeps the baseline fallback.
+
 VisualGen has no `condition.terms.backend` of its own; VG entries
 live in `backend: pytorch` and `backend: tensorrt` blocks. A block
 "belongs to VG" iff any of its `tests:` entries lives under a dedicated
@@ -652,7 +654,7 @@ and `OUT_OF_SCOPE_DIRECTORY_FILENAMES` in `out_of_scope.py` list the policies.
 | `lookup_ids_into_block_filters` | waives, testlist | Resolves test IDs to block filters and misses. Waives use per-context matching. |
 | `lookup_paths_into_block_filters` | testdef | Runs `find_match_for_path` over a set of anchors; returns block_filters and miss set. |
 | `resolve_affected_stages` | all narrowing rules | Maps `block_filters` keys to stage names via `stages_by_yaml_stem`. |
-| `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the parsed Groovy stages. |
+| `stages_by_yaml_stem` | all rules | Builds `{yaml_stem: [Stage, ...]}` index from the stages parsed from `test_stage_configs.json`. |
 
 
 ModelingV2 test-side cross-directory associations are declared in the

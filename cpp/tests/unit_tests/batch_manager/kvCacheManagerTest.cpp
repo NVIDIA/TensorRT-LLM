@@ -457,6 +457,8 @@ void runPartialCopyTest()
     auto memoryPoolIndex = partialCopyBlock->getMemoryPoolBlockIndex();
     auto partialCopyBlockPtr{tr::ITensor::slice(primaryPoolPtr, memoryPoolIndex, 1)};
     EXPECT_EQ(cudaMemset(partialCopyBlockPtr->data(), 0, blockSize * sizeof(T)), cudaSuccess);
+    // Order the default-stream memset before the non-blocking transfer stream reads or writes the block.
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     auto inputTokens2 = inputTokens;
     auto constexpr partiallyReusedTokens = 3;
     inputTokens2->resize(8 + partiallyReusedTokens + 1);
@@ -8185,6 +8187,7 @@ void testKVCacheManagerLinearAttention_BlockCopying(
     auto ret = cudaMemset(poolBaseAddr, 0,
         strideBlockId * numLayers / 2 * blocksInPrimaryPool); // half of the layers are linear attention
     ASSERT_EQ(ret, cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     std::vector<int> expectedValuesAfterContext(beamWidth, 0);
     for (int step = 0; step < contextPositionPerStep.size(); ++step)
     {
@@ -8219,6 +8222,7 @@ void testKVCacheManagerLinearAttention_BlockCopying(
             ret = cudaMemset(poolBaseAddr + byteOffset, expectedValuesAfterContext[beam], strideBlockId);
             ASSERT_EQ(ret, cudaSuccess);
         }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         // call the api
         llmRequest0->setContextCurrentPosition(contextPosition);
     }
@@ -8268,6 +8272,10 @@ void testKVCacheManagerLinearAttention_BlockCopying(
                 ret = cudaMemset(poolBaseAddr + byteOffset, expectedValuesAfterContext[beam], strideBlockId);
                 ASSERT_EQ(ret, cudaSuccess);
             }
+        }
+        if (genStep == 0)
+        {
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         }
     }
 }

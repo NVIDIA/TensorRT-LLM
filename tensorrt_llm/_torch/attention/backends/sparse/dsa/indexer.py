@@ -36,6 +36,8 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySiteEnum, Direction
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
@@ -823,6 +825,15 @@ def _tf32_matmul_enabled():
         torch.backends.cuda.matmul.allow_tf32 = prev
 
 
+class DSACopySite(CopySiteEnum):
+    """Named H2D copy sites for native DSA draft replay metadata uploads."""
+
+    DRAFT_INDEXER_BLOCK_OFFSETS = ("dsa.draft_indexer_block_offsets", Direction.H2D)
+    DRAFT_EXPANDED_BLOCK_TABLE = ("dsa.draft_expanded_block_table", Direction.H2D)
+    DRAFT_SLOT_MAPPING_FP8 = ("dsa.draft_slot_mapping_fp8", Direction.H2D)
+    DRAFT_SLOT_MAPPING_SCALE = ("dsa.draft_slot_mapping_scale", Direction.H2D)
+
+
 @dataclass
 class IndexerParams:
     """
@@ -1322,13 +1333,13 @@ class Indexer(nn.Module):
         tokens_per_block = indexer_params.tokens_per_block
         head_dim = indexer_params.head_dim
         new_kv_tokens = indexer_params.new_kv_tokens
-        total_new_kv_tokens = new_kv_tokens.sum().item()
         data_bytes_per_token = indexer_params.data_bytes_per_token
 
         # Compute global positions for all kv tokens in the batch (fully vectorized)
         req_indices = torch.repeat_interleave(
             torch.arange(batch_size, dtype=torch.int64, device="cpu"), new_kv_tokens
         )
+        total_new_kv_tokens = req_indices.numel()
         # Vectorized token_offsets: arange(total) - cumulative start per request
         cu_new_kv = torch.zeros(batch_size + 1, dtype=torch.int64, device="cpu")
         cu_new_kv[1:] = new_kv_tokens.to(torch.int64).cumsum(0)
@@ -1367,13 +1378,9 @@ class Indexer(nn.Module):
             host_gen_slot_rows = getattr(metadata, "helix_host_gen_slot_rows", None)
             if callable(host_gen_slot_rows):
                 gen_rows = host_gen_slot_rows(indexer_params)
+        snapshot_draft = bool(getattr(metadata, "_snapshot_draft_host_copies", False))
         if gen_rows is None:
-            metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
-                metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
-            )
-            metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
-                metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
-            )
+            uploads = (slice(None, total_new_kv_tokens),)
         else:
             row_cap = metadata.host_slot_mapping_fp8.shape[0]
             g_start, g_stop, g_step = gen_rows.indices(row_cap)
@@ -1381,7 +1388,21 @@ class Indexer(nn.Module):
                 uploads = (slice(0, max(total_new_kv_tokens, g_stop)),)
             else:
                 uploads = (slice(0, total_new_kv_tokens), slice(g_start, g_stop, g_step))
-            for rows in uploads:
+        for rows in uploads:
+            if snapshot_draft:
+                device_copy.copy(
+                    DSACopySite.DRAFT_SLOT_MAPPING_FP8,
+                    metadata.slot_mapping_fp8[rows],
+                    metadata.host_slot_mapping_fp8[rows],
+                    snapshot=device_copy.snapshot_host,
+                )
+                device_copy.copy(
+                    DSACopySite.DRAFT_SLOT_MAPPING_SCALE,
+                    metadata.slot_mapping_scale[rows],
+                    metadata.host_slot_mapping_scale[rows],
+                    snapshot=device_copy.snapshot_host,
+                )
+            else:
                 metadata.slot_mapping_fp8[rows].copy_(
                     metadata.host_slot_mapping_fp8[rows], non_blocking=True
                 )
