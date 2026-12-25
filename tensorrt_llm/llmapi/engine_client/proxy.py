@@ -6385,6 +6385,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         if self._shutdown_complete:
             return
         close_err: Optional[BaseException] = None
+        is_supervised = getattr(self, "_is_supervised", False)
+        result_closed = not is_supervised
         try:
             try:
                 self.pre_shutdown()
@@ -6393,10 +6395,10 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 logger.error(
                     f"Failed during attached frontend pre_shutdown: {exc}")
         finally:
-            if getattr(self, "_is_supervised", False):
+            if is_supervised:
                 try:
                     stopped = self._stop_dispatch_thread(drain=False)
-                    self._close_result_queue_if_ready(
+                    result_closed = self._close_result_queue_if_ready(
                         dispatcher_stopped=stopped,
                         only_if_deferred=False,
                         finish_pending=False,
@@ -6435,11 +6437,12 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             if close_err is None:
                 close_err = exc
         sender_alive = self._abandon_request_queue_if_sender_alive()
-        if (getattr(self, "_is_supervised", False) and not sender_alive
-                and not request_closed
+        if (is_supervised and not sender_alive and not request_closed
+                and not getattr(self, "_request_queue_closed", False)
                 and getattr(self, "request_queue", None) is not None):
             try:
                 self.request_queue.close()
+                self._request_queue_closed = True
                 request_closed = True
             except Exception as exc:
                 if close_err is None:
@@ -6465,17 +6468,18 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # Keep queued request SHM segments readable while rank 0 may still be
         # alive; only unlink orphaned segments when rank 0 is confirmed dead.
         if (not getattr(self, "_worker_confirmed_dead", False)
-                and getattr(self, "_is_supervised", False)):
+                and is_supervised):
             self._check_supervised_engine_dead_marker()
         worker_confirmed_dead = bool(
             getattr(self, "_worker_confirmed_dead", False)
-            or (not getattr(self, "_is_supervised", False) and
+            or (not is_supervised and
                 (getattr(self, "_engine_dead", False)
                  or getattr(self, "_fatal_error", None) is not None)
                 and not isinstance(getattr(self, "_fatal_error", None),
                                    _RequestSendTimeoutError)))
         self._reset_proxy_wire_state(unlink_pending_shm=worker_confirmed_dead)
-        if request_closed and rpc_closed and close_err is None:
+        if (request_closed and rpc_closed and result_closed
+                and close_err is None):
             self._shutdown_complete = True
         if close_err is not None:
             raise close_err

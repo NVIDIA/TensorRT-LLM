@@ -9354,3 +9354,163 @@ def test_failed_init_fallback_kill_interrupt_and_bounded_close_retry_hooks(
     assert proxy_owned_ki.shutdown_complete is True
     proxy_owned_ki._release_exit_hooks_if_clean()
     assert getattr(proxy_owned_ki, "_owned_mpi_exit_holder", None) is None
+
+
+def test_supervised_frontend_shutdown_retries_deferred_result_queue_after_exit_close_error() -> (
+    None
+):
+    import contextlib
+    import errno
+    from typing import Any, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+    ns: dict[str, Any] = {
+        "Optional": Optional,
+        "contextlib": contextlib,
+        "threading": threading,
+        "EngineDeadError": RuntimeError,
+        "_RequestSendTimeoutError": TimeoutError,
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_get_shutdown_lock",
+            "_get_admission_lock",
+            "_get_request_send_lock",
+            "_mark_shutdown_sentinel_dispatched",
+            "_close_request_lane",
+            "_close_rpc_client",
+            "_close_result_queue_if_ready",
+            "_on_dispatch_thread_exit",
+            "shutdown_complete",
+        },
+        ns,
+    )
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {"shutdown", "_shutdown_locked"},
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+
+    result_close_calls = 0
+
+    def _flaky_result_close() -> None:
+        nonlocal result_close_calls
+        result_close_calls += 1
+        if result_close_calls == 1:
+            raise OSError(errno.EIO, "deferred result queue close failed")
+
+    req_queue = SimpleNamespace(close=Mock())
+    rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    monitor = SimpleNamespace(close=Mock())
+    result_queue = SimpleNamespace(
+        close=Mock(side_effect=_flaky_result_close),
+        abandon_on_del=Mock(),
+    )
+    pre_shutdown_calls = 0
+
+    class _FrontendDouble(front_cls):
+        def __init__(self) -> None:
+            self._is_supervised = True
+            self._shutdown_complete = False
+            self._shutdown_lock = threading.RLock()
+            self._admission_lock = threading.RLock()
+            self._request_send_lock = threading.RLock()
+            self._thinking_lock = threading.Lock()
+            self.doing_shutdown = False
+            self._request_transport_closed = False
+            self._shutdown_sentinel_pending = False
+            self._request_queue_closed = False
+            self._request_sender = None
+            self._dispatcher_exited = False
+            self._result_queue_close_state = "none"
+            self._result_queue_close_deferred = False
+            self.dispatch_result_thread = None
+            self._results = {}
+            self._thinking_requests = {}
+            self._error_queue = None
+            self._worker_confirmed_dead = False
+            self.request_queue = req_queue
+            self.rpc_client = rpc_client
+            self._worker_process_monitor = monitor
+            self.result_queue = result_queue
+            self._frontend_services_closed = 0
+
+        def pre_shutdown(self) -> None:
+            nonlocal pre_shutdown_calls
+            if self.doing_shutdown:
+                return
+            self.doing_shutdown = True
+            pre_shutdown_calls += 1
+
+        def _stop_dispatch_thread(self, *, drain: bool) -> bool:
+            assert drain is False
+            return self._dispatcher_exited
+
+        def _finish_pending_requests(self) -> None:
+            pass
+
+        def _close_frontend_services(self, error: Any = None) -> None:
+            self._frontend_services_closed += 1
+
+        def _sentinel_retry_required(self) -> bool:
+            return False
+
+        def _close_request_sender(self, *, deadline_override: Any = None) -> bool:
+            return True
+
+        def _abandon_request_queue_if_sender_alive(self) -> bool:
+            return False
+
+        def _check_supervised_engine_dead_marker(self) -> None:
+            pass
+
+        def _reset_proxy_wire_state(self, *, unlink_pending_shm: bool = True) -> None:
+            pass
+
+    proxy = _FrontendDouble()
+    proxy.shutdown()
+    assert proxy.shutdown_complete is False
+    assert proxy._result_queue_close_state == "pending"
+    assert proxy._result_queue_close_deferred is True
+    assert pre_shutdown_calls == 1
+    result_queue.close.assert_not_called()
+    result_queue.abandon_on_del.assert_called_once()
+    req_queue.close.assert_called_once()
+    rpc_client.close.assert_called_once()
+    monitor.close.assert_called_once()
+
+    with pytest.raises(OSError) as exc_info:
+        proxy._on_dispatch_thread_exit()
+    assert exc_info.value.errno == errno.EIO
+    assert result_close_calls == 1
+    assert proxy._dispatcher_exited is True
+    assert proxy._result_queue_close_state == "pending"
+    assert proxy._result_queue_close_deferred is True
+    assert proxy.shutdown_complete is False
+
+    proxy.shutdown()
+    assert result_close_calls == 2
+    assert proxy._result_queue_close_state == "closed"
+    assert proxy._result_queue_close_deferred is False
+    assert proxy.shutdown_complete is True
+    assert pre_shutdown_calls == 1
+    req_queue.close.assert_called_once()
+    rpc_client.close.assert_called_once()
+    monitor.close.assert_called_once()
+
+    # Subsequent shutdown is a no-op once all lanes completed.
+    proxy.shutdown()
+    assert result_close_calls == 2
+    req_queue.close.assert_called_once()
+    rpc_client.close.assert_called_once()
+    monitor.close.assert_called_once()

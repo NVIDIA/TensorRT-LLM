@@ -4766,6 +4766,8 @@ def test_stop_workers_passes_bounded_positive_timeout_ms(session, monkeypatch):
 
 
 def test_attached_supervised_shutdown_abandons_deferred_result_queue():
+    import errno
+
     proxy: Any = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
     proxy._is_supervised = True
     proxy.doing_shutdown = False
@@ -4780,23 +4782,56 @@ def test_attached_supervised_shutdown_abandons_deferred_result_queue():
     proxy._dispatcher_exited = False
     proxy._result_queue_close_deferred = False
     proxy._request_sender = None
-    proxy.request_queue = None
-    proxy.rpc_client = None
-    proxy._worker_process_monitor = None
+    proxy._request_queue_closed = False
+    proxy.request_queue = SimpleNamespace(close=Mock())
+    proxy.rpc_client = SimpleNamespace(close=Mock(), _closed=True)
+    proxy._worker_process_monitor = SimpleNamespace(close=Mock())
     proxy._error_queue = None
     proxy._worker_confirmed_dead = False
     proxy._wait_inflight_submits = Mock()
     proxy._stop_dispatch_thread = Mock(return_value=False)
-    proxy._close_request_sender = Mock()
+    proxy._close_request_sender = Mock(return_value=True)
     proxy._abandon_request_queue_if_sender_alive = Mock(return_value=False)
     proxy._check_supervised_engine_dead_marker = Mock()
     proxy._reset_proxy_wire_state = Mock()
-    proxy.result_queue = SimpleNamespace(close=Mock(), abandon_on_del=Mock())
+    result_close_calls = 0
+
+    def _flaky_result_close():
+        nonlocal result_close_calls
+        result_close_calls += 1
+        if result_close_calls == 1:
+            raise OSError(errno.EIO, "deferred result queue close failed")
+
+    proxy.result_queue = SimpleNamespace(
+        close=Mock(side_effect=_flaky_result_close), abandon_on_del=Mock()
+    )
+    rpc_client = proxy.rpc_client
+    monitor = proxy._worker_process_monitor
 
     proxy.shutdown()
     assert proxy._result_queue_close_deferred is True
+    assert proxy.shutdown_complete is False
     proxy.result_queue.close.assert_not_called()
     proxy.result_queue.abandon_on_del.assert_called_once()
+    proxy.request_queue.close.assert_called_once()
+    rpc_client.close.assert_called_once()
+    monitor.close.assert_called_once()
+
+    with pytest.raises(OSError) as exc_info:
+        proxy._on_dispatch_thread_exit()
+    assert exc_info.value.errno == errno.EIO
+    assert result_close_calls == 1
+    assert proxy._result_queue_close_deferred is True
+    assert proxy.shutdown_complete is False
+
+    proxy.shutdown()
+    assert result_close_calls == 2
+    assert proxy._result_queue_close_state == "closed"
+    assert proxy._result_queue_close_deferred is False
+    assert proxy.shutdown_complete is True
+    proxy.request_queue.close.assert_called_once()
+    rpc_client.close.assert_called_once()
+    monitor.close.assert_called_once()
 
 
 def test_supervised_worker_exit_and_live_lanes_teardown(session, monkeypatch):
