@@ -146,10 +146,18 @@ class ErgoCollectiveExperts(OpWrapper):
             why="separate route reduction before the last two-shot exchange",
             spec=dict(tokens=28, replicas=True),
         ),
+        Cell(
+            why="TP8 whole-row join folds the expert routes of five verification blocks",
+            spec=dict(tokens=45, replicas=True),
+        ),
         Cell(why="TP8 whole-row join at capacity", spec=dict(tokens=90, replicas=True)),
         Cell(
             why="TP8 online replicas hold 16 of the left neighbor's experts",
             spec=dict(tokens=36, replicas=True, online=True),
+        ),
+        Cell(
+            why="TP8 whole-row join of five verification blocks over online replica slots",
+            spec=dict(tokens=45, replicas=True, online=True),
         ),
         Cell(
             why="TP8 whole-row join over online replica slots",

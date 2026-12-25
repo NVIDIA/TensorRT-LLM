@@ -535,6 +535,7 @@ neighbor's copy. Other steps, including prefill, use the original owners.
 The TP8 generation worker requests whole-row joins only when its eight ranks
 form the full MPI session. On 152-SM GPUs with PDL and CUDA graphs enabled,
 each verification row can use one block for the projection sum and residual update.
+After the experts, that block also normalizes, weights and sums the row's expert routes.
 This reserves about 11.6 MiB per rank for the two exchange buffers.
 
 With `FORCE_DETERMINISTIC=1`, repeat the same batch for

@@ -40,6 +40,9 @@ STATE_STRIDE = 128
 NEG0 = -2147483648
 KIND_ATTN = 0
 KIND_MOE = 1
+# `combine_routes`' program (`_COMBINE_WARPS`): thread t holds elements 8t.. and 4096 + 8t...
+_FOLD_WARPS = 16
+_FOLD_THREADS = 32 * _FOLD_WARPS
 
 _add, _mul, _fma, _div_rn, _rsqrt = _m._add, _m._mul, _m._fma, _m._div_rn, _m._rsqrt
 _lo, _hi, _pack_bf16, _sanitize, _e4m3x2 = _m._lo, _m._hi, _m._pack_bf16, _m._sanitize, _m._e4m3x2
@@ -237,7 +240,8 @@ class ErgoCollectiveResidualKernel:
         short_pdl: bool = False,
     ) -> None:
         assert ranks in (CTAS, 2 * CTAS)
-        assert not whole_rows or (ranks == 8 and enable_pdl and two_shot and not fold)
+        assert not whole_rows or (ranks == 8 and enable_pdl and two_shot)
+        assert not (whole_rows and fold) or kind == KIND_MOE
         self.whole_rows = whole_rows
         self.warps = ROW_THREADS // 32 if whole_rows else WARPS
         self.ranks = ranks
@@ -257,7 +261,8 @@ class ErgoCollectiveResidualKernel:
 
     def smem_bytes(self) -> int:
         if self.whole_rows:
-            return 4 * (self.nph * self.warps + ROW_THREADS) + 64
+            fold = 4 * (ROW_THREADS + _FOLD_WARPS + 16) + 64 if self.fold else 0
+            return 4 * (self.nph * self.warps + ROW_THREADS) + 64 + fold
 
         def up16(n: int) -> int:
             return (n + 15) // 16 * 16
@@ -320,6 +325,13 @@ class ErgoCollectiveResidualKernel:
                 timeout_ns,
                 rank,
                 num_rows,
+                rows,
+                e2p,
+                ids,
+                topw,
+                enorm,
+                rows_stride,
+                grid,
             ).launch(
                 grid=(ROW_GRID, 1, 1),
                 block=(ROW_THREADS, 1, 1),
@@ -468,8 +480,16 @@ class ErgoCollectiveResidualKernel:
         timeout_ns: Int64,
         rank: Int32,
         tokens: Int32,
+        rows: Int64,
+        e2p: Int64,
+        ids: Int64,
+        topw: Int64,
+        enorm: Int64,
+        rows_stride: Int32,
+        route_rows: Int32,
     ) -> None:
-        """One CTA per token pushes and joins. The last CTAs reduce one message row each."""
+        """One CTA per token pushes and joins; the last CTAs reduce one message row each.
+        With `fold`, a token's CTA sums its routes' normalized expert rows as its routed row."""
         nr: cutlass.Constexpr = self.nr
         w: cutlass.Constexpr = self.ranks
         tid, _, _ = cute.arch.thread_idx()
@@ -482,6 +502,12 @@ class ErgoCollectiveResidualKernel:
             Float32, cute.make_layout((self.nph * self.warps,)), byte_alignment=16
         )
         flags = smem.allocate_tensor(Int32, cute.make_layout((8 + ROW_THREADS,)), byte_alignment=16)
+        fold_s = Int32(0)
+        if const_expr(self.fold):
+            fs = smem.allocate_tensor(
+                Float32, cute.make_layout((ROW_THREADS + _FOLD_WARPS + 16,)), byte_alignment=16
+            )
+            fold_s = _smem_addr(fs.iterator)
         # Every CTA toggles, even when its row is empty. Calls of either type use the same
         # two regions. Reaching call n+2 requires every peer to have pushed in n+1, after
         # draining and clearing all its slots in n. The kernel before each call releases it only
@@ -501,10 +527,18 @@ class ErgoCollectiveResidualKernel:
         if bid < tokens:
             idx = bid // Int32(w) * Int32(w) + rank
             rowe = Int64(bid) * Int64(HIDDEN) + col
+            routed = []
+            if const_expr(self.fold):
+                routed = self._fold_routes(
+                    bid, tid, col, rows, e2p, ids, topw, enorm, rows_stride, route_rows, fold_s
+                )
             residual = ld8f(res + rowe * Int64(4))
             for row in cutlass.range_constexpr(nr):
-                src = x if const_expr(row == 0) else s
-                a, b, c, d = _ld_v4(src + rowe * Int64(2))
+                if const_expr(self.fold and row == 0):
+                    a, b, c, d = routed
+                else:
+                    src = x if const_expr(row == 0) else s
+                    a, b, c, d = _ld_v4(src + rowe * Int64(2))
                 dst = peer + offset + Int64(idx * Int32(nr) + Int32(row)) * row_bytes
                 _st_v4(dst, _sanitize(a), _sanitize(b), _sanitize(c), _sanitize(d))
             # Dependents may recycle the residual's storage after the trigger.
@@ -578,6 +612,70 @@ class ErgoCollectiveResidualKernel:
                 packed = [_sanitize(_pack_bf16(lo[i], hi[i])) for i in range(4)]
                 dst = mcast + broadcast + Int64(token * Int32(nr) + row_id) * row_bytes
                 _st_v4(dst, packed[0], packed[1], packed[2], packed[3])
+
+    @cute.jit
+    def _fold_routes(
+        self,
+        tok: Int32,
+        tid: Int32,
+        col: Int64,
+        rows: Int64,
+        e2p: Int64,
+        ids: Int64,
+        topw: Int64,
+        enorm: Int64,
+        rows_stride: Int32,
+        route_rows: Int32,
+        fold_s: Int32,
+    ) -> list[Int32]:
+        """BF16 words of this thread's 8 elements of sum_k w_k * norm_k * rmsnorm(row_k) in route
+        order. Thread t < 512 is the combine program's thread t; t + 512 holds its upper half."""
+        xch = fold_s
+        wsum = fold_s + Int32(4 * ROW_THREADS)
+        total_s = wsum + Int32(4 * _FOLD_WARPS)
+        vt = tid % Int32(_FOLD_THREADS)
+        lane = tid % Int32(32)
+        acc = cute.make_rmem_tensor((VEC,), Float32)
+        for e in cutlass.range_constexpr(VEC):
+            acc[e] = Float32(0.0)
+        for k in cutlass.range_constexpr(TOPK):
+            slot = Int64(tok) * Int64(TOPK) + Int64(k)
+            rid = _ld_s32(e2p + slot * Int64(4))
+            if (rid >= Int32(0)) & (rid < route_rows):
+                expert = _ld_s32(ids + slot * Int64(4)) - Int32(self.local_offset)
+                expert = cutlass.min(cutlass.max(expert, Int32(0)), Int32(self.local_experts - 1))
+                wk = as_f32(_ld_s32(topw + slot * Int64(4)))
+                words = _ld_v4(rows + (Int64(rid) * Int64(rows_stride) + col) * Int64(2))
+                r = unpack8(list(words))
+                nv = ld8f(enorm + (Int64(expert) * Int64(HIDDEN) + col) * Int64(4))
+                lo = _add(_fma(r[0], r[0], _mul(r[2], r[2])), _fma(r[4], r[4], _mul(r[6], r[6])))
+                hi = _add(_fma(r[1], r[1], _mul(r[3], r[3])), _fma(r[5], r[5], _mul(r[7], r[7])))
+                if tid >= Int32(_FOLD_THREADS):
+                    _st_shared_f32(xch + Int32(8) * vt, lo)
+                    _st_shared_f32(xch + Int32(8) * vt + Int32(4), hi)
+                cute.arch.sync_threads()
+                if tid < Int32(_FOLD_THREADS):
+                    lo_all = _add(lo, _ld_shared_f32(xch + Int32(8) * vt))
+                    hi_all = _add(hi, _ld_shared_f32(xch + Int32(8) * vt + Int32(4)))
+                    part = warp_sum(_add(lo_all, hi_all))
+                    if lane == Int32(0):
+                        _st_shared_f32(wsum + Int32(4) * (tid // Int32(32)), part)
+                cute.arch.sync_threads()
+                if tid < Int32(32):
+                    w0 = _ld_shared_f32(wsum + Int32(4) * (tid % Int32(_FOLD_WARPS)))
+                    w1 = _add(w0, _shfl_bfly(w0, Int32(8)))
+                    w2 = _add(w1, _shfl_bfly(w1, Int32(4)))
+                    w3 = _add(w2, _shfl_bfly(w2, Int32(2)))
+                    w4 = _add(w3, _shfl_bfly(w3, Int32(1)))
+                    if tid == Int32(0):
+                        _st_shared_f32(total_s, w4)
+                cute.arch.sync_threads()
+                rs = _rsqrt_ftz(
+                    _fma(Float32(1.0 / HIDDEN), _ld_shared_f32(total_s), Float32(self.eps))
+                )
+                for e in cutlass.range_constexpr(VEC):
+                    acc[e] = _fma(_mul(_mul(rs, r[e]), nv[e]), wk, acc[e])
+        return pack8([acc[e] for e in range(VEC)])
 
     @cute.kernel
     def kernel(
@@ -943,6 +1041,21 @@ ErgoCollectiveResidualKernel.kernel.set_name_prefix(
 ErgoCollectiveResidualKernel.row_kernel.set_name_prefix(
     ErgoCollectiveResidualKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
+
+
+@dsl_user_op
+def _rsqrt_ftz(x: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "rsqrt.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            False,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op

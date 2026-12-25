@@ -169,7 +169,7 @@ class CollectiveResidualPlan:
     launchers: ReadOnlyMapping[tuple[int, bool, bool, bool], Callable]
     whole_rows: _WholeRows | None = None
     max_tokens: int = MAX_JOIN_TOKENS
-    # Short MoE joins up to this many tokens normalize and sum the expert routes themselves.
+    # MoE joins up to this many tokens normalize and sum the expert routes themselves.
     fold_limit: int = _FOLD_LIMIT
 
     @classmethod
@@ -304,12 +304,13 @@ class CollectiveResidualPlan:
                             kernel, *signature
                         )
                 if row_arena is not None:
+                    # The attention join, and the MoE join that normalizes and sums the expert routes.
                     row_launchers = tuple(
                         cute.compile(
                             ErgoCollectiveResidualKernel(
                                 kind,
                                 True,
-                                False,
+                                kind == KIND_MOE,
                                 kind == KIND_ATTN,
                                 float(eps),
                                 _REGION,
@@ -385,12 +386,14 @@ class CollectiveResidualPlan:
         return result
 
     def for_balanced_slots(self) -> "CollectiveResidualPlan":
-        """The whole-row form of a plan over this rank's window and replica slots."""
+        """The whole-row form of a plan over this rank's window and replica slots. Its MoE
+        joins normalize and sum the expert routes themselves."""
         if self.whole_rows is None:
             raise ValueError("Balanced verification requires a TP8 whole-row workspace")
         if self.local_offset or self.local_experts <= 256 // self.ranks:
             raise ValueError("Balanced verification routes to local replica slots")
-        return replace(self, max_tokens=self.whole_rows.arena.max_tokens)
+        tokens = self.whole_rows.arena.max_tokens
+        return replace(self, max_tokens=tokens, fold_limit=tokens)
 
     def _route(self, kind: int, tokens: int) -> bool:
         if not 0 < tokens <= MAX_JOIN_TOKENS:
@@ -476,11 +479,11 @@ class CollectiveResidualPlan:
             if (
                 plan is None
                 or tokens > self.max_tokens
-                or fold is not None
+                or (fold is not None) != (kind == KIND_MOE)
                 or quant != (kind == KIND_ATTN)
             ):
                 raise ValueError(
-                    "Whole-row joins require a complete BF16 projection and routed layer"
+                    "Whole-row joins require a complete BF16 projection or the expert rows"
                 )
             if not plan.handle.is_mapped():
                 raise RuntimeError("Collective residual workspace is detached")
@@ -533,7 +536,8 @@ class CollectiveResidualPlan:
             Int32(self.rank),
             Int32(tokens if wide else (0 if rows is None else rows.shape[0])),
             Int32(HIDDEN if rows is None else rows.stride(0)),
-            Int32(tokens * CTAS),
+            # Whole-row joins take the expert row count where the cluster grid size goes.
+            Int32(rows.shape[0] if wide and rows is not None else tokens * CTAS),
             cuda.CUstream(torch.cuda.current_stream(res.device).cuda_stream),
         )
         if data is not None and scales is not None:
