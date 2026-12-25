@@ -135,7 +135,7 @@ def _open_fds_for(path) -> list[int]:
     for name in os.listdir("/proc/self/fd"):
         try:
             st = os.stat(f"/proc/self/fd/{name}")
-        except OSError:
+        except FileNotFoundError:
             continue
         if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino):
             matched.append(int(name))

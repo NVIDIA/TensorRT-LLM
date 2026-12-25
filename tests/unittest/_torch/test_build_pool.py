@@ -356,7 +356,7 @@ def _open_fd_inodes() -> set[tuple[int, int]]:
     for name in os.listdir("/proc/self/fd"):
         try:
             st = os.stat(f"/proc/self/fd/{name}")
-        except OSError:
+        except FileNotFoundError:
             continue
         inodes.add((st.st_dev, st.st_ino))
     return inodes
@@ -564,9 +564,11 @@ def test_a_worker_whose_serving_thread_does_not_start_is_not_counted(
     """A worker whose serving thread does not start ends at once and is not counted: the pass
     starts no other, its builds are left to the caller, and its pipes are closed."""
     start = threading.Thread.start
+    starts = []
 
     def no_serving_thread(thread: threading.Thread) -> None:
         if thread.name.startswith("tllm-build-pool-"):
+            starts.append(1)
             raise RuntimeError("can't start new thread")
         start(thread)
 
@@ -588,7 +590,7 @@ def test_a_worker_whose_serving_thread_does_not_start_is_not_counted(
             [_record(tmp_path / "b", 2)]
         )
     assert [result.status for result in results] == ["refused", "refused"]
-    assert pool._workers_started == 0
+    assert len(starts) == 1 and pool._workers_started == 0
     assert len(opened_pipes) >= 2
     assert opened_pipes.isdisjoint(_open_fd_inodes())
     assert len(stderr_files) == 1 and stderr_files[0].closed
