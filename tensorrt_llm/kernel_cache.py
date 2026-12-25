@@ -81,6 +81,7 @@ import sys
 import sysconfig
 import threading
 import time
+import traceback
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
@@ -1125,16 +1126,30 @@ def publish_units(
         "host": socket.gethostname(),
     }
     stored = True
-    try:
-        for unit_type, new, used in plans:
-            if not new and not used:
-                continue
-            check_pool(store, unit_type)
-            stored &= _add_units(unit_type, publisher, info, new, used, deadline)
-    except (OSError, StoreError, TimeoutError) as error:
-        log(f"not storing: {error}")
-        return False
-    log(f"stored {new_bytes} new bytes as {publisher}, {time.monotonic() - start:.1f} s")
+    for unit_type, new, used in plans:
+        if not new and not used:
+            continue
+        # On a shared file system, a store can fail while a prune removes files of the type. A type
+        # that fails is tried once more, and does not stop the other types.
+        for last in (False, True):
+            try:
+                check_pool(store, unit_type)
+                stored &= _add_units(unit_type, publisher, info, new, used, deadline)
+                break
+            except (OSError, StoreError) as error:
+                frame = traceback.extract_tb(error.__traceback__)[-1]
+                log(
+                    f"not storing {unit_type.cache.subdir} ({frame.name}, line {frame.lineno}): "
+                    f"{error}"
+                )
+                if last or isinstance(error, (StoreError, TimeoutError)):
+                    stored = False
+                    break
+    elapsed = time.monotonic() - start
+    if stored:
+        log(f"stored {new_bytes} new bytes as {publisher}, {elapsed:.1f} s")
+    else:
+        log(f"stored some types of units only, as {publisher}, {elapsed:.1f} s")
     return stored
 
 
@@ -1337,7 +1352,9 @@ def _prune_turn(unit_type: UnitType, interval: float) -> bool:
         return False
     try:
         fd = os.open(unit_type.path / f".prune-{turn}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
-    except FileExistsError:
+    except (FileExistsError, PermissionError):
+        # Another job took the turn. An NFS server can refuse the exclusive create of an existing
+        # read-only file with EACCES.
         return False
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(json.dumps({"host": socket.gethostname(), "pid": os.getpid()}))
