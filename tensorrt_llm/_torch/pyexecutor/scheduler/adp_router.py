@@ -662,6 +662,7 @@ class ADPRouter(ABC):
             active_requests_for_overlap = active_requests
             num_retiring_requests = 0
         local_state = self.create_rank_state(active_requests_for_overlap, new_requests or [])
+        # Live work that is not an active request (RuntimeHooks.kv_send_reap); only the live-work total reads it.
         local_state.num_retiring_requests = num_retiring_requests + num_inflight_kv_sends
         local_state.copy_iter_stats_from(iter_stats_payload)
         local_state.num_pending_new_requests = num_pending_new_requests

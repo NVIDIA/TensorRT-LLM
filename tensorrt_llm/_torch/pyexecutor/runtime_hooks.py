@@ -19,7 +19,7 @@ class the loader resolves and the engine holds as ``model_engine.model``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     import torch
@@ -198,6 +198,27 @@ class SparseAttentionClasses:
     warmup_scope: Optional[Callable[[Any], Any]] = None
     # Replaces the sparse indexer prewarm the decoder warmup runs (called with the runner and its KV cache manager).
     indexer_prewarm: Optional[Callable[[Any, Any], None]] = None
+
+
+@dataclass(frozen=True)
+class CtxSrptAging:
+    """Shortest-uncached-first aging a model sets in place of ``RuntimeHooks.ctx_srpt_aging=True`` (see it)."""
+
+    # The scheduling passes after which a waiting context request ages. TLLM_CTX_SRPT_MAX_WAIT_PASSES overrides it.
+    max_wait_passes: int = 600
+    # Count the wait from the request's last prefill advance instead of from its arrival (see
+    # KVCacheV2Scheduler._order_ctx_aged_from_progress).
+    from_progress: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_wait_passes, bool)
+            or not isinstance(self.max_wait_passes, int)
+            or (self.max_wait_passes < 1)
+        ):
+            raise ValueError(
+                f"CtxSrptAging.max_wait_passes must be an integer >= 1, got {self.max_wait_passes!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -452,8 +473,9 @@ class RuntimeHooks:
     dspark_ancestral_override: bool = False
     # Under attention DP the ranks agree on whether a one-model speculative step samples greedily (the group AND of
     # the all-greedy flags, before the CUDA graph key is built), as under LM-head TP, because the model's sampled
-    # draft path runs a collective across the ranks. Refused with speculative_config.max_concurrency (see
-    # check_adp_group_sampling_agreement).
+    # draft path runs a collective across the ranks: a model that splits its LM head and its draft sampling over the
+    # vocabulary inside its own ModelCore, which the engine's enable_lm_head_tp_in_adp gate does not see. Refused
+    # with speculative_config.max_concurrency (see check_adp_group_sampling_agreement).
     # MV2-EXCEPTION(modelcore): engine executor loop - adp_group_sampling_agreement: the decoder runner exchanges the
     # all-greedy flags before the graph key; the key is the engine's.
     adp_group_sampling_agreement: bool = False
@@ -552,21 +574,11 @@ class RuntimeHooks:
     ctx_only_preemption: bool = False
     # Shortest-uncached-first aging (from arrival: 600 passes or 120 s, one aged slot) and protection of started
     # context requests from first-chunk preemption. Passed to the KV cache manager V2 scheduler;
-    # TLLM_CTX_SRPT_MAX_WAIT_PASSES sets it either way (0 turns it off).
+    # TLLM_CTX_SRPT_MAX_WAIT_PASSES sets it either way (0 turns it off). A CtxSrptAging sets the threshold and
+    # whether the wait counts from arrival or from the last prefill advance.
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging: shortest-uncached-first aging and started-request
     # protection; context ordering is the scheduler's.
-    ctx_srpt_aging: bool = False
-    # With ctx_srpt_aging: the scheduling passes after which a waiting context request ages (None: 600).
-    # TLLM_CTX_SRPT_MAX_WAIT_PASSES overrides it.
-    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_max_wait_passes: the aging threshold of shortest-uncached-
-    # first ordering; context ordering is the scheduler's.
-    ctx_srpt_max_wait_passes: Optional[int] = None
-    # With ctx_srpt_aging: a waiting context request's wait restarts whenever its prefill advances, and every aged
-    # request goes ahead of the shortest-first order, longest wait first (in place of aging from arrival with one aged
-    # slot ahead). Aging then only lifts a request the shortest-first order has stopped serving.
-    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging_from_progress: when shortest-uncached-first aging
-    # restarts and how aged requests are ordered; context ordering is the scheduler's.
-    ctx_srpt_aging_from_progress: bool = False
+    ctx_srpt_aging: Union[bool, CtxSrptAging] = False
     # Replay a failed first context chunk's outcome (SKIP or preemption) while the pool's page counts are unchanged,
     # instead of a real attempt every pass (chunked prefill only). Passed to the KV cache manager V2 scheduler;
     # TRTLLM_CTX_OOP_RETRY_GATE=1 / 0 turns it on / off either way.
@@ -621,11 +633,16 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - adp_fetch_after_launch: the fetch moves after the launch; the
     # loop is the executor's.
     adp_fetch_after_launch: bool = False
-    # A disaggregated worker counts its in-flight KV sends and buffered transfer-failure responses as live work in
-    # the idle vote (see py_executor._num_inflight_kv_sends), and reaps finished sends before the transfer timeout
-    # check. Read by this model's executor at construction. Limit: with synchronous transfers on more than one rank
-    # (TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP=1), that reap does nothing, so a send that finished during a batch wait
-    # can still be counted as a context transfer timeout; KV delivery is unaffected.
+    # A disaggregated worker counts its in-flight KV sends and buffered transfer-failure responses as live work
+    # (see py_executor._num_inflight_kv_sends), and reaps finished sends before the transfer timeout check, so a send
+    # that finished while the worker waited is not charged as a timeout. The stock idle wait already wakes at the
+    # transfer poll interval while a send is in flight (PyExecutor._idle_kv_transfer_poll_timeout); this also keeps a
+    # rank whose only work is a buffered failure response from blocking before that response goes out. Under
+    # attention DP the count joins the live-work total (the idle wait, the idle stats flag and the benchmark stage
+    # advance); admission and the planners read the active-request count, which it leaves alone. Read by this model's
+    # executor at construction; not armed with synchronous transfers on more than one rank
+    # (TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP=1), where the send status check is a collective
+    # (py_executor._kv_send_reap_armed).
     # MV2-EXCEPTION(modelcore): engine executor loop - kv_send_reap: in-flight KV sends count as live work in the idle
     # vote and are reaped before the timeout check; both are the executor's.
     kv_send_reap: bool = False
@@ -641,10 +658,11 @@ class RuntimeHooks:
     # layout; the probes are built by the KV cache creator before the model serves.
     kv_estimation_without_host_tier: bool = False
     # Largest GPU physical piece, in MiB (a power of two from 2 to 512), the KV cache manager V2 maps its GPU tier in;
-    # the piece grows with the quota up to it. None keeps the native default (32 MiB). Set process-wide by the
-    # executor creator before any sizing (set_gpu_phys_piece_max_mib).
-    # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_gpu_phys_piece_max_mib: the GPU tier's mapping unit; set
-    # before any pool is sized.
+    # the piece grows with the quota up to it. None keeps the native default (32 MiB). The KV cache creator passes it
+    # to the managers it builds for this model (target, draft and the estimation probes) and to their per-request
+    # sizing; other managers in the process keep their own.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_gpu_phys_piece_max_mib: the GPU tier's mapping unit, set
+    # on this model's KV cache managers.
     kv_gpu_phys_piece_max_mib: Optional[int] = None
     # Request admission checks a prompt's token range with one unsigned maximum per token instead of two comparisons
     # (LlmRequest::checkTokenIdRange single_pass; same result). Read by this model's executor at construction.
