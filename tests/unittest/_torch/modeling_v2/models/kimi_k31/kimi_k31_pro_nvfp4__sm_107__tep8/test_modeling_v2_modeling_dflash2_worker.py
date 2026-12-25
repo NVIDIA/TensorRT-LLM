@@ -730,7 +730,8 @@ def test_sampled_verification_applies_edits_and_commits_emitted_tokens(layout, m
             SimpleNamespace(
                 py_seq_slot=0,
                 py_bad_words=[[prompt_token, proposed_token]],
-                get_tokens=lambda beam_idx: [prompt_token],
+                get_num_tokens=lambda beam_idx: 1,
+                get_tokens_range=lambda beam_idx, begin, end: [prompt_token][max(begin, 0) : end],
             )
         ]
     )

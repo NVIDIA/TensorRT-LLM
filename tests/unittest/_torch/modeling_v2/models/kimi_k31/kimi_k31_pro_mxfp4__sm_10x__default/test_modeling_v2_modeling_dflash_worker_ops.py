@@ -139,7 +139,8 @@ def test_sampled_block_verification_applies_edits_and_commits_emitted_tokens(
             SimpleNamespace(
                 py_seq_slot=slot_id,
                 py_bad_words=[[prompt_token, proposed_token]],
-                get_tokens=lambda beam_idx: [prompt_token],
+                get_num_tokens=lambda beam_idx: 1,
+                get_tokens_range=lambda beam_idx, begin, end: [prompt_token][max(begin, 0) : end],
             )
             for slot_id in range(batch_size)
         ]
