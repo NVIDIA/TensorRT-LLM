@@ -105,8 +105,12 @@ class ErgoDecodeProjection(OpWrapper):
             spec=dict(projection="shared_up", k=8192, n=512),
         ),
         Cell(
+            why="TEP8 shared expert output for one verification block",
+            spec=dict(projection="shared_down", k=1024, n=8192, tokens=9, tep8=True),
+        ),
+        Cell(
             why="TEP8 shared expert output for ten verification blocks",
-            spec=dict(projection="shared_down", k=1024, n=8192, tokens=90),
+            spec=dict(projection="shared_down", k=1024, n=8192, tokens=90, tep8=True),
         ),
     )
 

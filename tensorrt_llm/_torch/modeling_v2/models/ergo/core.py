@@ -1166,7 +1166,7 @@ class LayerTarget:
             and self._balance_plan is not None
             and num_tokens in self._balance_rows
             and self._shared_projection is not None
-            and num_tokens in self._shared_projection.rows
+            and num_tokens in self._shared_projection.route_rows
         )
         try:
             for i, L in enumerate(self._layers):
@@ -1348,7 +1348,7 @@ class LayerTarget:
         pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
         group = core._shared_group
         joint = self._shared_projection if captured and pdl else None
-        if joint is not None and num_tokens not in joint.rows:
+        if joint is not None and num_tokens not in joint.route_rows:
             joint = None
         # The fused context exchange requires full device residency on every rank.
         side = self._shared_stream if joint is None and context_plan is None else None

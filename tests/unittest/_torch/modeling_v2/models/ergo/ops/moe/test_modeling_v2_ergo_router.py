@@ -301,7 +301,7 @@ def test_prefill_router(
     bias[7] = 0.75
     plan = None
     if cell.spec.get("joint"):
-        plan = SharedProjectionPlan(x.device)
+        plan = SharedProjectionPlan(x.device, range(tokens, tokens + 1))
         # Exercise every K partition. All sums are exact multiples of 1/16.
         x[:, 511::512] = 1
         router[:, 511::512] = 1 / 16

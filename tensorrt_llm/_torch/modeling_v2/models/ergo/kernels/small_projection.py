@@ -99,13 +99,14 @@ class SharedProjectionPlan:
     before a later projection or graph replay can use them.
     """
 
-    rows = range(5 * ROWS, 10 * ROWS + 1, ROWS)
-
     @classmethod
     def build(
-        cls, device: torch.device, layers: list["LayerWeights"]
+        cls, device: torch.device, layers: list["LayerWeights"], route_rows: range
     ) -> "SharedProjectionPlan | None":
-        """Prepare the local workspace only for supported devices and matrix layouts."""
+        """Prepare the local workspace only for supported devices and matrix layouts.
+
+        Verification steps of `route_rows` rows route from the joint projection.
+        """
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
             torch.cuda.current_device(),
@@ -123,14 +124,15 @@ class SharedProjectionPlan:
         if not eligible:
             return None
         with torch.cuda.device(device):
-            return cls(device)
+            return cls(device, route_rows)
 
-    def __init__(self, device: torch.device) -> None:
-        self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in self.rows}
-        self._down = {n: _compile(n, SHARED, True) for n in self.rows}
+    def __init__(self, device: torch.device, route_rows: range) -> None:
+        self.route_rows = route_rows
+        self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in route_rows}
+        self._down = {n: _compile(n, SHARED, True) for n in route_rows}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
-            (JOINT_TILES * SPLITS, self.rows[-1], TILE_M), device=device, dtype=torch.float32
+            (JOINT_TILES * SPLITS, route_rows[-1], TILE_M), device=device, dtype=torch.float32
         )
 
     @staticmethod
@@ -153,7 +155,7 @@ class SharedProjectionPlan:
         """Check the two matrix layouts and the normalized activation."""
         return (
             x.ndim == 2
-            and x.shape[0] in self.rows
+            and x.shape[0] in self.route_rows
             and x.shape[1] == OUTPUT_WIDTH
             and x.dtype == torch.bfloat16
             and x.device == self.counters.device

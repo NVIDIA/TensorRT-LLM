@@ -39,8 +39,8 @@ def test_projection(cell, plan, certifying) -> None:  # noqa: F811
     x = torch.randn(tokens, k, device="cuda", generator=rng).bfloat16()
     weight = (0.02 * torch.randn(n, k, device="cuda", generator=rng)).bfloat16()
     pdl = get_env_enable_pdl()
-    if tokens != QUERY_ROWS:
-        plan = SharedProjectionPlan(x.device)
+    if cell.spec.get("tep8"):
+        plan = SharedProjectionPlan(x.device, range(tokens, tokens + 1))
         pdl = True
     args = (x, weight.t(), cell.spec["projection"], plan, True, pdl)
     out = ergo_decode_projection(*args)

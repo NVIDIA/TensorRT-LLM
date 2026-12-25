@@ -341,9 +341,10 @@ Both limits round up to whole 32-token pages.
 With `TRTLLM_ENABLE_PDL=1`, the following paths can run during captured
 verification. Batch sizes count requests per rank after graph padding.
 
-* **TP8.** For 5–10 requests, one kernel can compute the router logits
-  and the shared expert's up projection. Static replicas can balance
-  expert tiles in the same range.
+* **TP8.** One kernel can compute the router logits and the shared
+  expert's up projection. It serves 1–10 requests without static replicas
+  and 5–10 requests with them. Static replicas can balance expert tiles
+  for 5–10 requests.
 * **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
   each rank can send MXFP8 rows directly to the expert owners.
   Paired shared experts support up to 16 requests when the exchange

@@ -378,6 +378,7 @@ class ErgoPrefillRouter(OpWrapper):
     CELLS = (
         Cell(why="two rows use dot products", spec=dict(tokens=2, pdl=True)),
         Cell(why="three rows use the FP32-output GEMM", spec=dict(tokens=3, pdl=True)),
+        Cell(why="one TEP8 verification block", spec=dict(tokens=9, pdl=True, joint=True)),
         Cell(why="five TEP8 verification blocks", spec=dict(tokens=45, pdl=True, joint=True)),
         Cell(why="ten TEP8 verification blocks", spec=dict(tokens=90, pdl=True, joint=True)),
         Cell(why="a prefill chunk without dependent launch", spec=dict(tokens=513, pdl=False)),

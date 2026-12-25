@@ -69,7 +69,7 @@ class PrefillTarget(PagedTarget):
 
 
 class DecodeTarget(PagedTarget):
-    """Overlap the shared expert on short steps and combine its projection with routing on wider steps."""
+    """Combine the shared expert's projection with routing; short replica steps overlap it instead."""
 
     _decode = True
     _use_row_join = True
@@ -120,10 +120,16 @@ class DecodeTarget(PagedTarget):
             ):
                 plan = SlidingAttention(device, self._enable_pdl, heads_per_kv=8)
                 self._sliding = dict.fromkeys(range(1, 11), plan)
-            if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
+            # Compile verification steps up to ten requests and the worker's batch capacity.
+            last = QUERY_ROWS * (10 if capacity is None else min(10, capacity))
+            # Without short replicas, steps below five requests also route from the joint projection.
+            first = QUERY_ROWS if self._replica_plan is None else self._balance_rows[0]
+            route_rows = range(first, last + 1, QUERY_ROWS)
+            if graph_pdl and route_rows:
                 from ..kernels.small_projection import SharedProjectionPlan
 
-                self._shared_projection = SharedProjectionPlan.build(device, layers)
+                self._shared_projection = SharedProjectionPlan.build(device, layers, route_rows)
+            if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
                 d = core.dims
                 if (
                     d.replica_offset is not None
