@@ -21,7 +21,7 @@ from threading import Event
 from typing import TYPE_CHECKING, AsyncGenerator, Optional
 
 from .._utils import nvtx_range_debug
-from ..llmapi.utils import logger_debug
+from ..llmapi.utils import logger_debug, logger_debug_enabled
 from ..logger import logger
 from .request import GenerationRequest
 from .rpc import RPCServer
@@ -345,10 +345,11 @@ class RpcWorkerMixin(_WorkerBase):
         while not self.shutdown_event.is_set():
             responses = await self.fetch_responses_async()
             if responses:  # Only yield if there are actual responses
-                logger_debug(
-                    f"[worker] RpcWorker {self.rank} is yielding responses: {responses}",
-                    color="yellow",
-                )
+                if logger_debug_enabled():
+                    logger_debug(
+                        f"[worker] RpcWorker {self.rank} is yielding responses: {responses}",
+                        color="yellow",
+                    )
                 yield responses  # batching the responses to opt IPC performance
             else:
                 # Small delay to prevent busy waiting when no responses

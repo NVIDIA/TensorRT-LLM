@@ -25,6 +25,8 @@ import torch
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
+
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 pytestmark = pytest.mark.threadleak(enabled=False)
@@ -201,7 +203,7 @@ def _worker(case: dict) -> dict:
 def pool() -> Iterator[MPIPoolExecutor]:
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"needs {WORLD} GPUs")
-    executor = MPIPoolExecutor(
+    executor = create_mpi_pool_executor(
         WORLD,
         env={"TRTLLM_MOE_COMM_TIMEOUT_SEC": "120", "TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC": "300"},
     )

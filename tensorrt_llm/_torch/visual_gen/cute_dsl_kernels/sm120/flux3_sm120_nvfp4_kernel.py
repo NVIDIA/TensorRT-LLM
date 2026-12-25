@@ -651,6 +651,7 @@ class Flux3Sm120Nvfp4Kernel:
             cute.arch.setmaxregister_increase(self.mma_register_requirement)
 
             num_k_blocks = cute.size(tCrA, mode=[2])
+            assert num_k_blocks > 1, "Prefetching requires distinct current and next K fragments"
 
             # ///////////////////////////////////////////////////////////////////////////////
             # Copy Atom A/B retiling for TMA load A/B
@@ -763,6 +764,10 @@ class Flux3Sm120Nvfp4Kernel:
                         k_block_next = 0 if k_block_idx + 1 == num_k_blocks else k_block_idx + 1
 
                         if k_block_idx == num_k_blocks - 1:
+                            # Each lane must fence its shared reads before the signaling
+                            # lane releases the stage for TMA to refill.
+                            cute.arch.fence_proxy("async.shared", space="cta")
+                            cute.arch.sync_warp()
                             mainloop_pipeline.consumer_release(mainloop_consumer_state)
                             mainloop_consumer_state.advance()
 
@@ -783,30 +788,8 @@ class Flux3Sm120Nvfp4Kernel:
                                 mainloop_consumer_state, peek_ab_full_status
                             )
 
-                        # Mixed FP4 x FP8 register-side bit shift before mma.sync
-                        # to move the FP4 nibble (in low half of each byte after
-                        # b4x16_p64 ldmatrix) into the middle as mxf8f6f4 expects.
-                        if cutlass.const_expr(self.mixed_mode and self.a_dtype.width < 8):
-                            a_view = cute.recast_tensor(tCrA[None, None, k_block_idx], cutlass.Int8)
-                            for _i in cutlass.range_constexpr(cute.size(a_view)):
-                                a_view[_i] = cutlass.Int8(a_view[_i] << FP4_SHIFT_BITS)
-                        if cutlass.const_expr(self.mixed_mode and self.b_dtype.width < 8):
-                            b_view = cute.recast_tensor(tCrB[None, None, k_block_idx], cutlass.Int8)
-                            for _i in cutlass.range_constexpr(cute.size(b_view)):
-                                b_view[_i] = cutlass.Int8(b_view[_i] << FP4_SHIFT_BITS)
-                        cute.gemm(
-                            tiled_mma,
-                            accumulators,
-                            [
-                                tCrA[None, None, k_block_idx],
-                                tCrSFA[None, None, k_block_idx],
-                            ],
-                            [
-                                tCrB[None, None, k_block_idx],
-                                tCrSFB[None, None, k_block_idx],
-                            ],
-                            accumulators,
-                        )
+                        # Prefetch into the next register fragment so its shared loads
+                        # can overlap the current MMA before the next stage release.
                         cute.copy(
                             smem_tiled_copy_A,
                             tCsA_p[None, None, k_block_next],
@@ -834,6 +817,30 @@ class Flux3Sm120Nvfp4Kernel:
                                 tCrSFB_copy_view_filtered[None, None, k_block_next],
                             )
 
+                        # Mixed FP4 x FP8 register-side bit shift before mma.sync
+                        # to move the FP4 nibble (in low half of each byte after
+                        # b4x16_p64 ldmatrix) into the middle as mxf8f6f4 expects.
+                        if cutlass.const_expr(self.mixed_mode and self.a_dtype.width < 8):
+                            a_view = cute.recast_tensor(tCrA[None, None, k_block_idx], cutlass.Int8)
+                            for _i in cutlass.range_constexpr(cute.size(a_view)):
+                                a_view[_i] = cutlass.Int8(a_view[_i] << FP4_SHIFT_BITS)
+                        if cutlass.const_expr(self.mixed_mode and self.b_dtype.width < 8):
+                            b_view = cute.recast_tensor(tCrB[None, None, k_block_idx], cutlass.Int8)
+                            for _i in cutlass.range_constexpr(cute.size(b_view)):
+                                b_view[_i] = cutlass.Int8(b_view[_i] << FP4_SHIFT_BITS)
+                        cute.gemm(
+                            tiled_mma,
+                            accumulators,
+                            [
+                                tCrA[None, None, k_block_idx],
+                                tCrSFA[None, None, k_block_idx],
+                            ],
+                            [
+                                tCrB[None, None, k_block_idx],
+                                tCrSFB[None, None, k_block_idx],
+                            ],
+                            accumulators,
+                        )
                         # end of for loop
                 # end of for loop
                 # Hoist out last k_tile
@@ -842,6 +849,7 @@ class Flux3Sm120Nvfp4Kernel:
 
                     if k_block_idx == num_k_blocks - 1:
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                         mainloop_pipeline.consumer_release(mainloop_consumer_state)
                         mainloop_consumer_state.advance()
 
