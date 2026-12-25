@@ -81,20 +81,18 @@ def _decoder_layers(model):
     search of the module tree, for the reason given in `_layer_list`.
     """
     seen = []
-    pending = [(model, 0, frozenset())]
-    while pending:
-        obj, depth, ancestors = pending.pop()
+
+    def search(obj: object, depth: int, ancestors: frozenset[int]) -> object | None:
         if id(obj) in ancestors:
-            continue
+            return None
         layers = _layer_list(obj)
         if layers is not None:
             return layers
         seen.append(type(obj).__name__)
         if depth == _MAX_UNWRAP_DEPTH:
-            continue
+            return None
         ancestors = ancestors | {id(obj)}
-        # Reverse the push order so the first wrapper name is searched first.
-        for attr in reversed(_INNER_MODEL_ATTRS):
+        for attr in _INNER_MODEL_ATTRS:
             try:
                 inner = getattr(obj, attr, None)
             except NotImplementedError:
@@ -103,7 +101,14 @@ def _decoder_layers(model):
                 # The multimodal mixin allows this property to be unimplemented.
                 continue
             if inner is not None:
-                pending.append((inner, depth + 1, ancestors))
+                layers = search(inner, depth + 1, ancestors)
+                if layers is not None:
+                    return layers
+        return None
+
+    layers = search(model, 0, frozenset())
+    if layers is not None:
+        return layers
     raise NoDecoderLayers(
         "%s keeps its decoder layers under none of %s, at or below %s. Add the "
         "name here once you have read the model definition -- guessing which "

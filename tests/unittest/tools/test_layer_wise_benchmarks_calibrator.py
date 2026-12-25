@@ -327,6 +327,25 @@ def test_decoder_layers_preserves_wrapper_priority() -> None:
     assert _decoder_layers(model) is preferred
 
 
+@pytest.mark.parametrize("unused_attr", ["llm", "language_model"])
+def test_decoder_layers_does_not_read_unused_wrapper_properties(unused_attr: str) -> None:
+    accessed = []
+
+    def unavailable(self: object) -> None:
+        accessed.append(unused_attr)
+        raise NotImplementedError("Unused wrapper property was read")
+
+    wrapper_type = type("Wrapper", (_Holder,), {unused_attr: property(unavailable)})
+    layers = [_Layer()]
+    model = wrapper_type(model=_Holder(model=_Holder(layers=layers)))
+    calibrator = Calibrator()
+    calibrator.mode = Mode.MARK
+    assert calibrator.maybe_wrap_model(model) is model
+    assert layers[0].forward() is None
+    assert layers[0].calls == 1
+    assert not accessed
+
+
 def test_decoder_layers_searches_past_a_cyclic_model_branch() -> None:
     """A cycle in one wrapper branch must not hide another decoder stack."""
     layers = [_Layer()]
