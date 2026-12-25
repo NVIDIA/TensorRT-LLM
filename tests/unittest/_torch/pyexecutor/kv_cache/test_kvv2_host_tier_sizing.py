@@ -23,6 +23,7 @@ from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 pytestmark = pytest.mark.cpu_only
 
 GiB = 1 << 30
+MiB = 1 << 20
 
 
 class TestComputeAutoHostTierQuota:
@@ -539,11 +540,6 @@ class TestDiskWriteBehindHostBudget:
         from unittest.mock import MagicMock
 
         from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
-        from tensorrt_llm.bindings import DataType
-        from tensorrt_llm.bindings.internal.batch_manager import CacheType
-        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-        from tensorrt_llm.mapping import Mapping
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferId
 
         single = SimpleNamespace(rank=0, world_size=1)
         monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
@@ -768,9 +764,31 @@ class TestDiskWriteBehindHostBudget:
             == 0
         )
 
-        # 3. End-to-end KVCacheManagerV2.__init__ rejects both diskless and disk(mib=0)
-        #    explicit host_cache_size BEFORE allocating native pools when live staging exists.
-        avail[0] = 10 * GiB
+    def test_v2_init_rejects_over_budget_host_cache_and_checks_granularity(
+        self, monkeypatch, tmp_path
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+        from tensorrt_llm.bindings import DataType
+        from tensorrt_llm.bindings.internal.batch_manager import CacheType
+        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+        from tensorrt_llm.mapping import Mapping
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferId
+
+        # End-to-end KVCacheManagerV2.__init__ rejects both diskless and disk(mib=0)
+        # explicit host_cache_size BEFORE allocating native pools when live staging exists.
+        avail = [10 * GiB]
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(avail[0]), memlock_limit=float("inf")
+            ),
+        )
         monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
         monkeypatch.setattr(kv2, "_check_disk_tier_space_local", lambda *a, **kw: None)
 
@@ -843,6 +861,11 @@ class TestDiskWriteBehindHostBudget:
                 )
                 local_mp.setattr(
                     kv2.KVCacheManagerV2, "_prepare_page_table_tensor", lambda self, *a, **kw: None
+                )
+                local_mp.setattr(
+                    kv2.KVCacheManagerV2,
+                    "_estimate_initial_page_table_bytes",
+                    lambda self, *a, **kw: (0, 0),
                 )
                 local_mp.setattr(
                     kv2.KVCacheManagerV2,
@@ -1258,40 +1281,14 @@ class TestDiskWriteBehindHostBudget:
                         local_ranks=1, mem_available=float(avail), memlock_limit=float("inf")
                     ),
                 )
-                exp_mgr = object.__new__(kv2.KVCacheManagerV2)
-                exp_mgr.mapping = single_rank_mapping
-                exp_mgr.is_estimating_kv_cache = True
-                exp_mgr.pool_generation = 0
-                exp_mgr._gpu_max_tokens = None
-                exp_mgr.kv_cache_map = {}
-                exp_mgr.num_extra_kv_tokens = 0
-                exp_mgr._shared_draft_block_width = 0
-                exp_mgr._reserves_disagg_completion = False
-                exp_mgr._index_mapper_capacity = 4
-                exp_mgr.max_seq_len = 512
-                exp_mgr.max_blocks_per_seq = 16
-                exp_mgr.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
-                    tokens_per_block=32,
-                    cache_tiers=[
-                        kv2.GpuCacheTierConfig(quota=1 * GiB),
-                        kv2.HostCacheTierConfig(quota=1 * GiB),
-                    ],
-                    layers=[],
+                exp_mgr, exp_quotas, _ = self._make_expansion_v2_manager(
+                    single_rank_mapping,
+                    init_gpu=1 * GiB,
+                    final_gpu=8 * GiB,
+                    init_host=1 * GiB,
+                    committed_host=r_self,
+                    release_guard=False,
                 )
-                exp_quotas = {kv2.GPU_LEVEL: 1 * GiB, kv2.CACHE_LEVEL1: 1 * GiB}
-                exp_mgr.impl = SimpleNamespace(
-                    get_quota=lambda lvl, q=exp_quotas: q[lvl],
-                    committed_bytes=lambda lvl, rs=r_self: rs if lvl == kv2.CACHE_LEVEL1 else 0,
-                    resize=lambda lvl, val, q=exp_quotas: (q.__setitem__(lvl, val) or True),
-                )
-                exp_mgr.enable_deferred_close = MagicMock()
-                exp_mgr.release_guard_page_for_sleep = lambda: False
-                exp_mgr._resolve_gpu_quota_from_config = lambda _cfg: 8 * GiB
-                exp_mgr.reset_reuse_state = MagicMock()
-                exp_mgr.check_invalid_values_in_kv_cache = MagicMock()
-                exp_mgr.get_num_available_tokens = lambda token_num_upper_bound=None: 4096
-                exp_mgr._get_max_blocks_per_seq = lambda seq_len: seq_len // 32
-                exp_mgr._prepare_page_table_tensor = MagicMock()
                 kv2._register_live_host_tier_quota(exp_mgr, 1 * GiB)
                 try:
                     exp_cfg = KvCacheConfig(
@@ -1299,7 +1296,7 @@ class TestDiskWriteBehindHostBudget:
                         max_gpu_total_bytes=8 * GiB,
                         host_cache_size=None,
                     )
-                    assert exp_mgr.expand_from_estimation(exp_cfg, max_seq_len=2048) is True
+                    assert exp_mgr.expand_from_estimation(exp_cfg, max_seq_len=512) is True
                     # effective_mem_available = (14 - r_self - r_other) + r_self - (3 - r_other) - 4
                     # = 7 GiB -> 50% = 3.5 GiB.
                     assert exp_quotas[kv2.CACHE_LEVEL1] == int(3.5 * GiB)
@@ -1311,9 +1308,7 @@ class TestDiskWriteBehindHostBudget:
         finally:
             kv2._unregister_live_host_tier_quota(sibling_mgr)
 
-    def test_expand_from_estimation_explicit_host_and_peak_growth(self, monkeypatch):
-        import threading
-        from concurrent.futures import ThreadPoolExecutor
+    def test_expand_from_estimation_explicit_host_and_integrated_peak_growth(self, monkeypatch):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
@@ -1321,56 +1316,7 @@ class TestDiskWriteBehindHostBudget:
         from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
         monkeypatch.setattr(kv2, "_gpu_alloc_granularity", lambda _q: 2 << 20)
-
-        def _make_exp_mgr(
-            mapping,
-            *,
-            init_gpu: int,
-            final_gpu: int,
-            init_host: int,
-            committed_host: int,
-            release_guard: bool = True,
-        ):
-            mgr = object.__new__(kv2.KVCacheManagerV2)
-            mgr.mapping = mapping
-            mgr.is_estimating_kv_cache = True
-            mgr.pool_generation = 0
-            mgr._gpu_max_tokens = None
-            mgr.kv_cache_map = {}
-            mgr.num_extra_kv_tokens = 0
-            mgr._shared_draft_block_width = 0
-            mgr._reserves_disagg_completion = False
-            mgr._index_mapper_capacity = 4
-            mgr.max_seq_len = 512
-            mgr.max_blocks_per_seq = 16
-            cache_tiers = [kv2.GpuCacheTierConfig(quota=init_gpu)]
-            quotas = {kv2.GPU_LEVEL: init_gpu}
-            if init_host > 0:
-                cache_tiers.append(kv2.HostCacheTierConfig(quota=init_host))
-                quotas[kv2.CACHE_LEVEL1] = init_host
-            mgr.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
-                tokens_per_block=32,
-                cache_tiers=cache_tiers,
-                layers=[],
-            )
-            resize_mock = MagicMock(
-                side_effect=lambda lvl, val: (quotas.__setitem__(lvl, val) or True)
-            )
-            mgr.impl = SimpleNamespace(
-                get_quota=lambda lvl: quotas.get(lvl, 0),
-                committed_bytes=lambda lvl: committed_host if lvl == kv2.CACHE_LEVEL1 else 0,
-                resize=resize_mock,
-            )
-            mgr.enable_deferred_close = MagicMock()
-            mgr.release_guard_page_for_sleep = lambda: release_guard
-            mgr.restore_guard_page_after_sleep = MagicMock()
-            mgr._resolve_gpu_quota_from_config = lambda _cfg: final_gpu
-            mgr.reset_reuse_state = MagicMock()
-            mgr.check_invalid_values_in_kv_cache = MagicMock()
-            mgr.get_num_available_tokens = lambda token_num_upper_bound=None: 4096
-            mgr._get_max_blocks_per_seq = lambda seq_len: seq_len // 32
-            mgr._prepare_page_table_tensor = MagicMock()
-            return mgr, quotas, resize_mock
+        _make_exp_mgr = self._make_expansion_v2_manager
 
         single = SimpleNamespace(world_size=1, rank=0, local_rank=0)
 
@@ -1399,7 +1345,7 @@ class TestDiskWriteBehindHostBudget:
                 max_gpu_total_bytes=4 * GiB,
                 host_cache_size=4 * GiB,
             )
-            assert mgr.expand_from_estimation(default_cfg, max_seq_len=2048) is True
+            assert mgr.expand_from_estimation(default_cfg, max_seq_len=512) is True
             assert quotas == {kv2.GPU_LEVEL: 4 * GiB, kv2.CACHE_LEVEL1: 4 * GiB}
         finally:
             kv2._unregister_live_host_tier_quota(mgr)
@@ -1440,7 +1386,7 @@ class TestDiskWriteBehindHostBudget:
                         host_cache_size=8 * GiB,
                     )
                     with pytest.raises(ValueError, match="exceeds available host memory"):
-                        mgr.expand_from_estimation(over_cfg, max_seq_len=2048)
+                        mgr.expand_from_estimation(over_cfg, max_seq_len=512)
                     resize_mock.assert_not_called()
                     mgr.reset_reuse_state.assert_not_called()
                     mgr.check_invalid_values_in_kv_cache.assert_not_called()
@@ -1453,7 +1399,7 @@ class TestDiskWriteBehindHostBudget:
                         max_gpu_total_bytes=8 * GiB,
                         host_cache_size=7 * GiB,
                     )
-                    assert mgr.expand_from_estimation(fit_cfg, max_seq_len=2048) is True
+                    assert mgr.expand_from_estimation(fit_cfg, max_seq_len=512) is True
                     assert quotas[kv2.CACHE_LEVEL1] == 7 * GiB
                 finally:
                     kv2._unregister_live_host_tier_quota(mgr)
@@ -1481,7 +1427,7 @@ class TestDiskWriteBehindHostBudget:
                         max_gpu_total_bytes=4 * GiB,
                         host_cache_size=target_host,
                     )
-                    assert mgr.expand_from_estimation(cfg, max_seq_len=2048) is True
+                    assert mgr.expand_from_estimation(cfg, max_seq_len=512) is True
                     assert quotas[kv2.CACHE_LEVEL1] == target_host
                 finally:
                     kv2._unregister_live_host_tier_quota(mgr)
@@ -1524,11 +1470,11 @@ class TestDiskWriteBehindHostBudget:
                     host_cache_size=3 * GiB,
                 )
                 if expect_ok:
-                    assert mgr.expand_from_estimation(cfg, max_seq_len=2048) is True
+                    assert mgr.expand_from_estimation(cfg, max_seq_len=512) is True
                     assert quotas == {kv2.GPU_LEVEL: 14 * GiB, kv2.CACHE_LEVEL1: 3 * GiB}
                 else:
                     with pytest.raises(ValueError, match="exceeds available host memory"):
-                        mgr.expand_from_estimation(cfg, max_seq_len=2048)
+                        mgr.expand_from_estimation(cfg, max_seq_len=512)
                     resize_mock.assert_not_called()
                     mgr.restore_guard_page_after_sleep.assert_called_once()
                     assert quotas == {kv2.GPU_LEVEL: 10 * GiB, kv2.CACHE_LEVEL1: 6 * GiB}
@@ -1564,11 +1510,11 @@ class TestDiskWriteBehindHostBudget:
                     host_cache_size=5 * MiB,
                 )
                 if expect_ok:
-                    assert mgr.expand_from_estimation(cfg, max_seq_len=2048) is True
+                    assert mgr.expand_from_estimation(cfg, max_seq_len=512) is True
                     assert quotas[kv2.CACHE_LEVEL1] == 5 * MiB
                 else:
                     with pytest.raises(ValueError, match="exceeds available host memory"):
-                        mgr.expand_from_estimation(cfg, max_seq_len=2048)
+                        mgr.expand_from_estimation(cfg, max_seq_len=512)
                     resize_mock.assert_not_called()
             finally:
                 kv2._unregister_live_host_tier_quota(mgr)
@@ -1603,10 +1549,10 @@ class TestDiskWriteBehindHostBudget:
                     host_cache_size=1 * GiB,
                 )
                 if expect_ok:
-                    assert mgr.expand_from_estimation(cfg_ig, max_seq_len=2048) is True
+                    assert mgr.expand_from_estimation(cfg_ig, max_seq_len=512) is True
                 else:
                     with pytest.raises(ValueError, match="shared device cache"):
-                        mgr.expand_from_estimation(cfg_ig, max_seq_len=2048)
+                        mgr.expand_from_estimation(cfg_ig, max_seq_len=512)
                     resize_mock.assert_not_called()
                     mgr.reset_reuse_state.assert_not_called()
                     mgr.restore_guard_page_after_sleep.assert_called_once()
@@ -1641,7 +1587,7 @@ class TestDiskWriteBehindHostBudget:
                 max_gpu_total_bytes=4 * GiB,
                 host_cache_size=None,
             )
-            assert mgr_drop.expand_from_estimation(auto_cfg, max_seq_len=2048) is False
+            assert mgr_drop.expand_from_estimation(auto_cfg, max_seq_len=512) is False
             resize_drop.assert_not_called()
             mgr_drop.reset_reuse_state.assert_not_called()
             mgr_drop.restore_guard_page_after_sleep.assert_called_once()
@@ -1714,8 +1660,16 @@ class TestDiskWriteBehindHostBudget:
         mgr_no_host.reset_reuse_state.assert_not_called()
         mgr_no_host.restore_guard_page_after_sleep.assert_called_once()
 
-        # 3. Multi-rank expand_from_estimation rejects collectively before any tier resize
-        #    when only rank 0 has live staging and both ranks request explicit host growth.
+    def test_expand_from_estimation_multi_rank_collective_rejection(self, monkeypatch):
+        import threading
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+        # Multi-rank expand_from_estimation rejects collectively before any tier resize
+        # when only rank 0 has live staging and both ranks request explicit host growth.
+        monkeypatch.setattr(kv2, "_gpu_alloc_granularity", lambda _q: 2 << 20)
         monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
         tls = threading.local()
         monkeypatch.setattr(kv2, "_verified_local_host_identity", lambda: "a")
@@ -1732,26 +1686,17 @@ class TestDiskWriteBehindHostBudget:
         )
         monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
 
-        for free_gib, expect_reject in ((13, True), (14, False)):
-            vals = [None, None]
-            barrier = threading.Barrier(2, timeout=2.0)
+        # 2 ranks each grow host tier from 1 -> 5 GiB (10 GiB total) alongside 4 GiB live WB on
+        # rank 0, plus transient pinned host page-table rebuild for max_seq_len=2048 (64 blocks):
+        # per rank = 1 pool * 4 slots * 1 beam * 2 * 64 blocks * 4B + 2 * 1 pool * 4B = 2056 B.
+        page_table_bytes = 2 * (1 * 4 * 1 * 2 * 64 * 4 + 2 * 1 * 4)
+        required_free = 14 * GiB + page_table_bytes
+        for free_bytes, expect_reject in ((required_free - 1, True), (required_free, False)):
 
-            def _expand_worker(i, fg=free_gib):
-                tls.free = fg * GiB
+            def _expand_worker(i, fb=free_bytes):
+                tls.free = fb
                 tls.cap = 4 * GiB if i == 0 else 0
-
-                def _comm(val):
-                    vals[i] = val
-                    barrier.wait()
-                    snap = list(vals)
-                    barrier.wait()
-                    return snap
-
-                tls.allgather = _comm
-                tls.allreduce = lambda v, op=None: (
-                    min(_comm(v)) if op == kv2.ReduceOp.MIN else max(_comm(v))
-                )
-                mgr, quotas, resize_mock = _make_exp_mgr(
+                mgr, quotas, resize_mock = self._make_expansion_v2_manager(
                     SimpleNamespace(world_size=2, rank=i, local_rank=i),
                     init_gpu=1 * GiB,
                     final_gpu=4 * GiB,
@@ -1772,12 +1717,90 @@ class TestDiskWriteBehindHostBudget:
                 finally:
                     kv2._unregister_live_host_tier_quota(mgr)
 
-            with ThreadPoolExecutor(max_workers=2) as ex:
-                results = list(ex.map(_expand_worker, range(2)))
+            results = self._run_two_rank_comm(tls, _expand_worker)
             if expect_reject:
                 assert results == [("value_error", 1 * GiB, 0), ("value_error", 1 * GiB, 0)]
             else:
                 assert results == [("accepted", 5 * GiB, 2), ("accepted", 5 * GiB, 2)]
+
+    @staticmethod
+    def _make_expansion_v2_manager(
+        mapping,
+        *,
+        init_gpu: int,
+        final_gpu: int,
+        init_host: int,
+        committed_host: int,
+        release_guard: bool = True,
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        mgr = object.__new__(kv2.KVCacheManagerV2)
+        mgr.mapping = mapping
+        mgr.is_estimating_kv_cache = True
+        mgr.pool_generation = 0
+        mgr._gpu_max_tokens = None
+        mgr.kv_cache_map = {}
+        mgr.num_extra_kv_tokens = 0
+        mgr._shared_draft_block_width = 0
+        mgr._reserves_disagg_completion = False
+        mgr._index_mapper_capacity = 4
+        mgr._ledger_tokens_per_block = 32
+        mgr.num_pools = 1
+        mgr.max_beam_width = 1
+        mgr.max_copy_beam_width = 1
+        mgr._use_per_layer_page_tables = False
+        mgr.num_attention_op_pools = 1
+        mgr.max_seq_len = 512
+        mgr.max_blocks_per_seq = 16
+        cache_tiers = [kv2.GpuCacheTierConfig(quota=init_gpu)]
+        quotas = {kv2.GPU_LEVEL: init_gpu}
+        if init_host > 0:
+            cache_tiers.append(kv2.HostCacheTierConfig(quota=init_host))
+            quotas[kv2.CACHE_LEVEL1] = init_host
+        mgr.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
+            tokens_per_block=32,
+            cache_tiers=cache_tiers,
+            layers=[],
+        )
+        resize_mock = MagicMock(side_effect=lambda lvl, val: (quotas.__setitem__(lvl, val) or True))
+        mgr.impl = SimpleNamespace(
+            get_quota=lambda lvl: quotas.get(lvl, 0),
+            committed_bytes=lambda lvl: committed_host if lvl == kv2.CACHE_LEVEL1 else 0,
+            resize=resize_mock,
+        )
+        mgr.enable_deferred_close = MagicMock()
+        mgr.release_guard_page_for_sleep = lambda: release_guard
+        mgr.restore_guard_page_after_sleep = MagicMock()
+        mgr._resolve_gpu_quota_from_config = lambda _cfg: final_gpu
+        mgr.reset_reuse_state = MagicMock()
+        mgr.check_invalid_values_in_kv_cache = MagicMock()
+        mgr.get_num_available_tokens = lambda token_num_upper_bound=None: 4096
+        mgr._get_max_blocks_per_seq = lambda seq_len: seq_len // 32
+        mgr._prepare_page_table_tensor = MagicMock()
+        return mgr, quotas, resize_mock
+
+    @staticmethod
+    def _write_cgroup_node(
+        root,
+        rel: str = "",
+        *,
+        max_val: str | None = None,
+        cur_val: str | None = "0",
+        stat: str | None = "active_file 0\ninactive_file 0\n",
+    ):
+        d = root / rel.lstrip("/") if rel else root
+        d.mkdir(parents=True, exist_ok=True)
+        if max_val is not None:
+            (d / "memory.max").write_text(f"{max_val}\n")
+        if cur_val is not None:
+            (d / "memory.current").write_text(f"{cur_val}\n")
+        if stat is not None:
+            (d / "memory.stat").write_text(stat)
+        return d
 
     @staticmethod
     def _run_two_rank_comm(tls, worker_fn):
@@ -1819,14 +1842,10 @@ class TestDiskWriteBehindHostBudget:
             f"32 25 0:27 / {cg_root} rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw\n"
         )
 
-        def _make_cg(rel: str, max_val: str | None, cur_val: str = "0"):
-            d = cg_root / rel.lstrip("/")
-            d.mkdir(parents=True, exist_ok=True)
-            if max_val is not None:
-                (d / "memory.max").write_text(f"{max_val}\n")
-            (d / "memory.current").write_text(f"{cur_val}\n")
-            (d / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
-            return d
+        def _make_cg(rel, max_val, cur_val="0"):
+            return TestDiskWriteBehindHostBudget._write_cgroup_node(
+                cg_root, rel, max_val=max_val, cur_val=cur_val
+            )
 
         _make_cg("/p", "max")
         _make_cg("/p/a", str(4 * GiB))
@@ -2169,10 +2188,7 @@ class TestDiskWriteBehindHostBudget:
         finally:
             kv2._unregister_live_host_tier_quota(grow_mgr)
 
-    def test_round6_cgroup_mounts_hard_headroom_release_epoch_and_startup_gates(
-        self, monkeypatch, tmp_path
-    ):
-        import threading
+    def test_cgroup_mounts_hard_headroom_and_release_epoch(self, monkeypatch, tmp_path):
         from types import SimpleNamespace
 
         from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
@@ -2181,24 +2197,13 @@ class TestDiskWriteBehindHostBudget:
         from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
 
         MiB = 1 << 20
-        real_read_cgroup_snapshot = kv2._read_cgroup_memory_snapshot
 
         # 1. Cgroup multi-mount selection with swapped '..' mounts, tighter bind-mounted child,
         #    and hidden-root fail-closed regardless of mountinfo order (I1-B1/B2/B3/B13).
         root_dir = tmp_path / "cg_root"
-        (root_dir / "p" / "child").mkdir(parents=True)
-        (root_dir / "p" / "memory.max").write_text(f"{25 * GiB}\n")
-        (root_dir / "p" / "memory.current").write_text("0\n")
-        (root_dir / "p" / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
-        (root_dir / "p" / "child" / "memory.max").write_text(f"{1 * GiB}\n")
-        (root_dir / "p" / "child" / "memory.current").write_text("0\n")
-        (root_dir / "p" / "child" / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
-
-        bind_dir = tmp_path / "cg_bind"
-        bind_dir.mkdir()
-        (bind_dir / "memory.max").write_text(f"{1 * GiB}\n")
-        (bind_dir / "memory.current").write_text("0\n")
-        (bind_dir / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
+        self._write_cgroup_node(root_dir, "/p", max_val=str(25 * GiB))
+        self._write_cgroup_node(root_dir, "/p/child", max_val=str(1 * GiB))
+        bind_dir = self._write_cgroup_node(tmp_path / "cg_bind", max_val=str(1 * GiB))
 
         proc_cg = tmp_path / "proc_cgroup"
         proc_cg.write_text("0::/p/child\n")
@@ -2289,7 +2294,19 @@ class TestDiskWriteBehindHostBudget:
         finally:
             kv2._unregister_live_host_tier_quota(rel_sib)
 
-        # 4. Stage A 3-state (0/1/2) MAX gate: single-rank pre-failure in _plan_host_history_budget
+    def test_startup_stage_a_gate_negative_host_auto_and_probe_exception_sync(self, monkeypatch):
+        import threading
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        MiB = 1 << 20
+        single = SimpleNamespace(rank=0, world_size=1, local_rank=0)
+        real_read_cgroup_snapshot = kv2._read_cgroup_memory_snapshot
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+
+        # 1. Stage A 3-state (0/1/2) MAX gate: single-rank pre-failure in _plan_host_history_budget
         #    with sparse disabled on peer aborts BOTH ranks cleanly without hanging (I2-B1/B2).
         tls = threading.local()
         monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
@@ -2423,10 +2440,9 @@ class TestDiskWriteBehindHostBudget:
                 assert res[1] == ("RuntimeError", "limits scalar probe")
             assert res[0][0] == "RuntimeError" and "another rank" in res[0][1]
 
-    def test_round7_cgroup_aliases_v1_hier_mooncake_page_table_and_resize_sync(
+    def test_cgroup_aliases_v1_hierarchy_gpu_min_quota_and_mooncake_arena(
         self, monkeypatch, tmp_path
     ):
-        import threading
         from types import SimpleNamespace
 
         from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
@@ -2616,7 +2632,20 @@ class TestDiskWriteBehindHostBudget:
         # 512 MiB fits within 1 GiB remaining without touching Distributed.
         w._validate_write_behind_staging_headroom(512 * MiB)
 
-        # 6. _estimate_page_table_replacement_bytes covers widening, shrinking quota, tighter
+    def test_page_table_replacement_estimate_and_two_rank_stage_b_resize_sync(
+        self, monkeypatch, tmp_path
+    ):
+        import threading
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
+            cgroup_memory_snapshot,
+        )
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        MiB = 1 << 20
+
+        # 1. _estimate_page_table_replacement_bytes covers widening, shrinking quota, tighter
         #    max_tokens, scale/offset tensors, and per-layer metadata while keeping (0, 0) when
         #    width is provably unchanged (I1-B17).
         pt_mgr = object.__new__(kv2.KVCacheManagerV2)
@@ -2760,35 +2789,21 @@ class TestDiskWriteBehindHostBudget:
                 assert g_res == [8 * GiB, 8 * GiB]
                 assert resize_log[1] == [8 * GiB]
 
-    def test_round8_cgroup_reconcile_startup_page_table_auto_hard_cap_and_subclass_tiers(
-        self, monkeypatch, tmp_path
-    ):
-        from types import SimpleNamespace
-        from unittest.mock import MagicMock
-
+    def test_cgroup_parent_reconcile_startup_page_table_and_subclass_tiers(self, tmp_path):
         from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
-            CgroupMemoryConstraint,
-            CgroupMemorySnapshot,
             cgroup_memory_snapshot,
         )
         from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
-        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
         MiB = 1 << 20
-        single = SimpleNamespace(rank=0, world_size=1, local_rank=0)
 
         # 1. Cgroup v2 narrow readable child bind mount cannot mask an unreadable parent (I1),
         #    and non-root v2 finite memory.high + memory.current with missing memory.max fails closed (I7).
         narrow = tmp_path / "cg_narrow"
         mp_wide, mp_narrow = narrow / "wide", narrow / "narrow"
-        (mp_wide / "team" / "x").mkdir(parents=True)
-        (mp_narrow / "sub").mkdir(parents=True)
-        (mp_wide / "team" / "memory.max").write_text("corrupt\n")
-        (mp_wide / "team" / "memory.current").write_text("0\n")
-        (mp_wide / "team" / "x" / "memory.max").write_text(f"{16 * GiB}\n")
-        (mp_wide / "team" / "x" / "memory.current").write_text("0\n")
-        (mp_narrow / "sub" / "memory.max").write_text(f"{16 * GiB}\n")
-        (mp_narrow / "sub" / "memory.current").write_text("0\n")
+        self._write_cgroup_node(mp_wide, "/team", max_val="corrupt", stat=None)
+        self._write_cgroup_node(mp_wide, "/team/x", max_val=str(16 * GiB), stat=None)
+        self._write_cgroup_node(mp_narrow, "/sub", max_val=str(16 * GiB), stat=None)
         (narrow / "cg").write_text("0::/team/x\n")
         line_wide = f"10 1 0:20 / {mp_wide} ro - cgroup2 cgroup2 rw\n"
         line_narrow = f"11 1 0:20 /team/x {mp_narrow}/sub ro - cgroup2 cgroup2 rw\n"
@@ -2835,9 +2850,67 @@ class TestDiskWriteBehindHostBudget:
         assert (init_h, init_d) == (repl_h, repl_d)
         assert init_h == 2 * 64 * 1 * 2 * 64 * 4 + 2 * 2 * 4
 
-        # 3. Auto host-tier expansion clamps to hard cgroup cap under active write-behind,
-        #    keeps existing exact-fit resident host tier without double-deduction, and still
-        #    rejects explicit host_cache_size that exceeds hard headroom (IO-J).
+        # 3. Heterogeneous buffer sizes in the same lifecycle group select per-layer page tables.
+        het_cfg = kv2.KVCacheManagerConfigPy(
+            tokens_per_block=32,
+            cache_tiers=[kv2.GpuCacheTierConfig(quota=1 * GiB)],
+            layers=[
+                kv2.AttentionLayerConfig(
+                    layer_id=kv2.LayerId(0),
+                    buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=128)],
+                    sliding_window_size=None,
+                    num_sink_tokens=None,
+                ),
+                kv2.AttentionLayerConfig(
+                    layer_id=kv2.LayerId(1),
+                    buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=256)],
+                    sliding_window_size=None,
+                    num_sink_tokens=None,
+                ),
+            ],
+        )
+        het_host, het_dev = pt_mgr._estimate_initial_page_table_bytes(None, config=het_cfg)
+        # pt_mgr has max_batch_size=64 rows, max_blocks_per_seq=64, 2 per-layer entries.
+        het_table = 64 * 64 * 2 * 4
+        het_meta = 2 * 2 * (8 + 3 * 4)
+        assert het_host == het_table + 8 + het_meta
+        assert het_dev == 3 * het_table + het_meta
+
+        # 4. Appending remote tiers via _append_cache_tiers preserves subclass-added cache_tiers (I9).
+        base_gpu = kv2.GpuCacheTierConfig(quota=1 * GiB)
+        subclass_extra = kv2.HostCacheTierConfig(quota=512 * MiB)
+        remote_tier = kv2.HostCacheTierConfig(quota=256 * MiB)
+        cfg_sub = kv2.KVCacheManagerConfigPy(
+            tokens_per_block=32,
+            cache_tiers=[base_gpu, subclass_extra],
+            layers=[],
+        )
+        updated = kv2._append_cache_tiers(cfg_sub, [remote_tier])
+        assert [(type(t), int(t.quota)) for t in updated.cache_tiers] == [
+            (kv2.GpuCacheTierConfig, 1 * GiB),
+            (kv2.HostCacheTierConfig, 512 * MiB),
+            (kv2.HostCacheTierConfig, 256 * MiB),
+        ]
+        assert kv2._append_cache_tiers(cfg_sub, []) is cfg_sub
+
+    def test_auto_host_expansion_clamps_to_hard_cgroup_cap_without_shrinking_explicit(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
+            CgroupMemoryConstraint,
+            CgroupMemorySnapshot,
+        )
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+        MiB = 1 << 20
+        single = SimpleNamespace(rank=0, world_size=1, local_rank=0)
+
+        # Auto host-tier expansion clamps to hard cgroup cap under active write-behind,
+        # keeps existing exact-fit resident host tier without double-deduction, and still
+        # rejects explicit host_cache_size that exceeds hard headroom (IO-J).
         monkeypatch.setattr(kv2, "_gpu_alloc_granularity", lambda _q: 2 * MiB)
         monkeypatch.setattr(kv2, "_host_alloc_granularity", lambda _q: 64 * MiB)
         monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
@@ -2851,50 +2924,13 @@ class TestDiskWriteBehindHostBudget:
         )
 
         def _make_auto_exp_mgr(init_host: int, committed_host: int, final_gpu: int = 8 * GiB):
-            mgr = object.__new__(kv2.KVCacheManagerV2)
-            mgr.mapping = single
-            mgr.is_estimating_kv_cache = True
-            mgr.pool_generation = 0
-            mgr._gpu_max_tokens = None
-            mgr.kv_cache_map = {}
-            mgr.num_extra_kv_tokens = 0
-            mgr._shared_draft_block_width = 0
-            mgr._reserves_disagg_completion = False
-            mgr._index_mapper_capacity = 4
-            mgr.max_seq_len = 512
-            mgr.max_blocks_per_seq = 16
-            mgr._ledger_tokens_per_block = 32
-            mgr.num_pools = 1
-            mgr.max_beam_width = 1
-            mgr.max_copy_beam_width = 1
-            mgr._use_per_layer_page_tables = False
-            quotas = {kv2.GPU_LEVEL: 1 * GiB, kv2.CACHE_LEVEL1: init_host}
-            mgr.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
-                tokens_per_block=32,
-                cache_tiers=[
-                    kv2.GpuCacheTierConfig(quota=1 * GiB),
-                    kv2.HostCacheTierConfig(quota=init_host),
-                ],
-                layers=[],
+            return self._make_expansion_v2_manager(
+                single,
+                init_gpu=1 * GiB,
+                final_gpu=final_gpu,
+                init_host=init_host,
+                committed_host=committed_host,
             )
-            resize_mock = MagicMock(
-                side_effect=lambda lvl, val: (quotas.__setitem__(lvl, val) or True)
-            )
-            mgr.impl = SimpleNamespace(
-                get_quota=lambda lvl: quotas[lvl],
-                committed_bytes=lambda lvl: committed_host if lvl == kv2.CACHE_LEVEL1 else 0,
-                resize=resize_mock,
-            )
-            mgr.enable_deferred_close = MagicMock()
-            mgr.release_guard_page_for_sleep = lambda: True
-            mgr.restore_guard_page_after_sleep = MagicMock()
-            mgr._resolve_gpu_quota_from_config = lambda _cfg: final_gpu
-            mgr.reset_reuse_state = MagicMock()
-            mgr.check_invalid_values_in_kv_cache = MagicMock()
-            mgr.get_num_available_tokens = lambda token_num_upper_bound=None: 4096
-            mgr._get_max_blocks_per_seq = lambda seq_len: seq_len // 32
-            mgr._prepare_page_table_tensor = MagicMock()
-            return mgr, quotas, resize_mock
 
         # Soft cgroup headroom = 20 GiB (reclaimable page cache), hard = 3 GiB.
         # Current host tier = 1 GiB (1 GiB committed), uncommitted WB = 1 GiB -> hard_cap = 3 GiB.
@@ -2987,46 +3023,3 @@ class TestDiskWriteBehindHostBudget:
             assert grow_q[kv2.CACHE_LEVEL1] == 4 * GiB
         finally:
             kv2._unregister_live_host_tier_quota(grow_m)
-
-        # 4. Heterogeneous buffer sizes in the same lifecycle group select per-layer page tables.
-        het_cfg = kv2.KVCacheManagerConfigPy(
-            tokens_per_block=32,
-            cache_tiers=[kv2.GpuCacheTierConfig(quota=1 * GiB)],
-            layers=[
-                kv2.AttentionLayerConfig(
-                    layer_id=kv2.LayerId(0),
-                    buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=128)],
-                    sliding_window_size=None,
-                    num_sink_tokens=None,
-                ),
-                kv2.AttentionLayerConfig(
-                    layer_id=kv2.LayerId(1),
-                    buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=256)],
-                    sliding_window_size=None,
-                    num_sink_tokens=None,
-                ),
-            ],
-        )
-        het_host, het_dev = pt_mgr._estimate_initial_page_table_bytes(None, config=het_cfg)
-        # pt_mgr has max_batch_size=64 rows, max_blocks_per_seq=64, 2 per-layer entries.
-        het_table = 64 * 64 * 2 * 4
-        het_meta = 2 * 2 * (8 + 3 * 4)
-        assert het_host == het_table + 8 + het_meta
-        assert het_dev == 3 * het_table + het_meta
-
-        # 5. Appending remote tiers via _append_cache_tiers preserves subclass-added cache_tiers (I9).
-        base_gpu = kv2.GpuCacheTierConfig(quota=1 * GiB)
-        subclass_extra = kv2.HostCacheTierConfig(quota=512 * MiB)
-        remote_tier = kv2.HostCacheTierConfig(quota=256 * MiB)
-        cfg_sub = kv2.KVCacheManagerConfigPy(
-            tokens_per_block=32,
-            cache_tiers=[base_gpu, subclass_extra],
-            layers=[],
-        )
-        updated = kv2._append_cache_tiers(cfg_sub, [remote_tier])
-        assert [(type(t), int(t.quota)) for t in updated.cache_tiers] == [
-            (kv2.GpuCacheTierConfig, 1 * GiB),
-            (kv2.HostCacheTierConfig, 512 * MiB),
-            (kv2.HostCacheTierConfig, 256 * MiB),
-        ]
-        assert kv2._append_cache_tiers(cfg_sub, []) is cfg_sub

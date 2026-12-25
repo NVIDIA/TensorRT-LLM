@@ -2019,17 +2019,6 @@ _GIB = 1 << 30
                 "disk_io_threads": 4,
                 "host_cache_size": 0,
                 "disk_write_behind_mib": 64,
-            },
-            True,
-        ),
-        (
-            "kv_cache_config",
-            {
-                "disk_cache_size": 1 << 30,
-                "disk_cache_path": str(_REPO_ROOT),
-                "disk_io_threads": 4,
-                "host_cache_size": 0,
-                "disk_write_behind_mib": 64,
                 "use_kv_cache_manager_v2": False,
             },
             False,

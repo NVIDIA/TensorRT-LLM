@@ -2770,6 +2770,7 @@ def test_v2_hybrid_cold_typical_step(states, num_tiers, reuse, pool_ratio, expec
         assert [desc.history_length for desc in step.kv_caches] == [c - 1 for c in expected]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("has_remote_level", "is_draft", "expected_num_tiers"),
     [

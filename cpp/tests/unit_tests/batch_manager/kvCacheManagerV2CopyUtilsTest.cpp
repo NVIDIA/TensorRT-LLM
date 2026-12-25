@@ -112,6 +112,18 @@ int openTempFd(size_t bytes)
     return fd;
 }
 
+void retireAndUnregisterOwnedFile(std::shared_ptr<DiskFileHandle>& handle) noexcept
+{
+    if (handle != nullptr)
+    {
+        retireDiskWriteBehindFile(handle);
+        waitForDiskFileIo(handle);
+        discardDiskWriteBehindPages(handle->fd, 0, handle->fileGeneration);
+        unregisterDiskWriteBehindFile(handle->fd, handle->fileGeneration);
+        handle.reset();
+    }
+}
+
 class TempFile
 {
 public:
@@ -418,14 +430,7 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, DiskToDiskEofFailurePoisonsAndRejectsReads
             static_cast<void>(cuStreamSynchronize(mStream));
             for (auto* hp : {&hSrc, &hDstPos, &hDstZero})
             {
-                if (*hp != nullptr)
-                {
-                    retireDiskWriteBehindFile(*hp);
-                    waitForDiskFileIo(*hp);
-                    discardDiskWriteBehindPages((*hp)->fd, 0, (*hp)->fileGeneration);
-                    unregisterDiskWriteBehindFile((*hp)->fd, (*hp)->fileGeneration);
-                    hp->reset();
-                }
+                retireAndUnregisterOwnedFile(*hp);
             }
             unregisterDiskWriteBehindInstance(std::move(instPos));
             unregisterDiskWriteBehindInstance(std::move(instZero));
@@ -483,14 +488,7 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WaitForDiskFileIoDoesNotBlockOnSiblingFile
             static_cast<void>(cuStreamSynchronize(mStream));
             for (auto* hp : {&hA, &hB})
             {
-                if (*hp != nullptr)
-                {
-                    retireDiskWriteBehindFile(*hp);
-                    waitForDiskFileIo(*hp);
-                    discardDiskWriteBehindPages((*hp)->fd, 0, (*hp)->fileGeneration);
-                    unregisterDiskWriteBehindFile((*hp)->fd, (*hp)->fileGeneration);
-                    hp->reset();
-                }
+                retireAndUnregisterOwnedFile(*hp);
             }
             unregisterDiskWriteBehindInstance(std::move(inst));
         });
@@ -508,11 +506,7 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WaitForDiskFileIoDoesNotBlockOnSiblingFile
     EXPECT_EQ(diskWriteBehindPagesForTesting(), 2u);
 
     auto const t0 = std::chrono::steady_clock::now();
-    retireDiskWriteBehindFile(hA);
-    waitForDiskFileIo(hA);
-    discardDiskWriteBehindPages(hA->fd, 0, hA->fileGeneration);
-    unregisterDiskWriteBehindFile(hA->fd, hA->fileGeneration);
-    hA.reset();
+    retireAndUnregisterOwnedFile(hA);
     EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2));
     EXPECT_EQ(diskWriteBehindPagesForTesting(), 1u);
 
@@ -545,14 +539,7 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, PrefixStagingTwoPagesUnderOnePageQuota)
         {
             delayDiskWriteBehindFlushesForTesting(0.0);
             static_cast<void>(cuStreamSynchronize(mStream));
-            if (handle != nullptr)
-            {
-                retireDiskWriteBehindFile(handle);
-                waitForDiskFileIo(handle);
-                discardDiskWriteBehindPages(handle->fd, 0, handle->fileGeneration);
-                unregisterDiskWriteBehindFile(handle->fd, handle->fileGeneration);
-                handle.reset();
-            }
+            retireAndUnregisterOwnedFile(handle);
             unregisterDiskWriteBehindInstance(std::move(inst));
         });
 
@@ -613,14 +600,7 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, LaunchDiskTransferFallbackCallbackFailureS
         {
             delayDiskWriteBehindFlushesForTesting(0.0);
             static_cast<void>(cuStreamSynchronize(mStream));
-            if (handle != nullptr)
-            {
-                retireDiskWriteBehindFile(handle);
-                waitForDiskFileIo(handle);
-                discardDiskWriteBehindPages(handle->fd, 0, handle->fileGeneration);
-                unregisterDiskWriteBehindFile(handle->fd, handle->fileGeneration);
-                handle.reset();
-            }
+            retireAndUnregisterOwnedFile(handle);
             unregisterDiskWriteBehindInstance(std::move(inst));
         });
 

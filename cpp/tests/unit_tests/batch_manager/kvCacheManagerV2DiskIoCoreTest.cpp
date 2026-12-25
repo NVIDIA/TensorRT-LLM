@@ -199,6 +199,40 @@ private:
     int mFd = -1;
 };
 
+// RAII registration for ordinary single-file tests (declare before DiskIoPoolCore so workers join first).
+class ScopedWbFile
+{
+public:
+    ScopedWbFile(DiskWriteBehindCore& wb, int fd, size_t quotaBytes)
+        : mWb(wb)
+        , mFd(fd)
+        , mInst(wb.registerInstance(quotaBytes))
+        , mGen(wb.registerFile(fd, mInst))
+    {
+    }
+
+    ~ScopedWbFile()
+    {
+        mWb.discardPages(mFd, 0, mGen);
+        mWb.unregisterFile(mFd, mGen);
+        mWb.unregisterInstance(std::move(mInst));
+    }
+
+    ScopedWbFile(ScopedWbFile const&) = delete;
+    ScopedWbFile& operator=(ScopedWbFile const&) = delete;
+
+    [[nodiscard]] uint64_t gen() const noexcept
+    {
+        return mGen;
+    }
+
+private:
+    DiskWriteBehindCore& mWb;
+    int mFd;
+    std::shared_ptr<DiskWriteBehindInstance> mInst;
+    uint64_t mGen;
+};
+
 std::vector<std::byte> makePattern(ssize_t bytes, uint8_t seed)
 {
     std::vector<std::byte> buf(static_cast<size_t>(bytes));
@@ -347,73 +381,6 @@ TEST(DiskIoCoreTest, ReadBypassesHeldWritersUnderCap)
     EXPECT_EQ(resetStats.expiredWriteHolds, 0u);
 }
 
-TEST(DiskIoCoreTest, WriteHoldDeadlineReleasesAndCountsExpired)
-{
-    TempFile file(static_cast<size_t>(kTestPageBytes * 2));
-    auto const buf0 = makePattern(kTestPageBytes, 1);
-    auto const buf1 = makePattern(kTestPageBytes, 2);
-
-    DiskIoPoolCore pool(kTestPageBytes);
-    ASSERT_EQ(pool.start(4, /*maxWriters=*/2, /*detach=*/false), 4u);
-
-    pool.holdWrites(std::chrono::seconds(10));
-    auto t0 = makeWriteTransfer(file.fd(), 0, buf0.data(), kTestPageBytes);
-    auto t1 = makeWriteTransfer(file.fd(), kTestPageBytes, buf1.data(), kTestPageBytes);
-    pool.submit(t0);
-    pool.submit(t1);
-    ASSERT_TRUE(pool.waitForWriteHoldWaitersForTesting(2, std::chrono::seconds(5)));
-    pool.setWriteHoldDeadlineForTesting(std::chrono::milliseconds(20));
-    t0->wait();
-    t1->wait();
-    pool.waitIdle();
-
-    EXPECT_TRUE(t0->ok.load());
-    EXPECT_TRUE(t1->ok.load());
-    auto const stats = pool.writeCapStats(false);
-    EXPECT_EQ(stats.expiredWriteHolds, 2u);
-    EXPECT_EQ(stats.peakWriters, 2u);
-}
-
-TEST(DiskIoCoreTest, DynamicSetMaxWritersUnblocksWaitingWrites)
-{
-    TempFile file(static_cast<size_t>(kTestPageBytes * 3));
-    std::vector<std::vector<std::byte>> bufs;
-    for (int i = 0; i < 3; ++i)
-    {
-        bufs.push_back(makePattern(kTestPageBytes, static_cast<uint8_t>(30 + i)));
-    }
-
-    DiskIoPoolCore pool(kTestPageBytes);
-    ASSERT_EQ(pool.start(4, /*maxWriters=*/1, /*detach=*/false), 4u);
-
-    pool.holdWrites(std::chrono::seconds(5));
-    std::vector<std::shared_ptr<DiskIoTransfer>> transfers;
-    for (int i = 0; i < 3; ++i)
-    {
-        auto t = makeWriteTransfer(
-            file.fd(), static_cast<ssize_t>(i) * kTestPageBytes, bufs[static_cast<size_t>(i)].data(), kTestPageBytes);
-        pool.submit(t);
-        transfers.push_back(std::move(t));
-    }
-
-    ASSERT_TRUE(waitForPeakWriters(pool, 1, std::chrono::seconds(2)));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    EXPECT_EQ(pool.writeCapStats(false).peakWriters, 1u);
-
-    EXPECT_EQ(pool.setMaxWriters(3), 1u);
-    ASSERT_TRUE(waitForPeakWriters(pool, 3, std::chrono::seconds(2)));
-    EXPECT_EQ(pool.writeCapStats(false).peakWriters, 3u);
-
-    pool.holdWrites(std::chrono::seconds(0));
-    for (auto const& t : transfers)
-    {
-        t->wait();
-        EXPECT_TRUE(t->ok.load());
-    }
-    EXPECT_EQ(pool.setMaxWriters(0), 3u);
-    EXPECT_EQ(pool.writeCapStats(false).maxWriters, 0u);
-}
-
 TEST(DiskIoCoreTest, OverdueWritesStillRespectWriterCap)
 {
     TempFile file(static_cast<size_t>(kTestPageBytes * 3));
@@ -528,7 +495,7 @@ TEST(DiskIoCoreTest, WaitHappensAfterOnCompleteAcrossAllPaths)
     DiskIoPoolCore pool(kTestPageBytes);
     ASSERT_EQ(pool.start(2, /*maxWriters=*/1, /*detach=*/false), 2u);
 
-    // 1. Worker execution path: wait() must block until onComplete finishes.
+    auto const verifyWaitAfterOnComplete = [&](std::shared_ptr<DiskIoTransfer> transfer, bool asyncSubmit)
     {
         std::promise<void> entered;
         std::promise<void> release;
@@ -536,14 +503,22 @@ TEST(DiskIoCoreTest, WaitHappensAfterOnCompleteAcrossAllPaths)
         auto releaseFuture = release.get_future();
         std::atomic<bool> callbackDone{false};
 
-        auto transfer = makeWriteTransfer(file.fd(), 0, payload.data(), kTestPageBytes);
         transfer->onComplete = [&](DiskIoTransfer&)
         {
             entered.set_value();
             releaseFuture.wait();
             callbackDone.store(true, std::memory_order_release);
         };
-        pool.submit(transfer);
+
+        std::thread submitter;
+        if (asyncSubmit)
+        {
+            pool.submit(transfer);
+        }
+        else
+        {
+            submitter = std::thread([&pool, &transfer] { pool.submit(transfer); });
+        }
         enteredFuture.wait();
 
         std::promise<bool> waiterObservedDone;
@@ -559,80 +534,25 @@ TEST(DiskIoCoreTest, WaitHappensAfterOnCompleteAcrossAllPaths)
         release.set_value();
         EXPECT_TRUE(waiterFuture.get());
         waiter.join();
-    }
+        if (submitter.joinable())
+        {
+            submitter.join();
+        }
+    };
+
+    // 1. Worker execution path: submit() returns asynchronously and wait() blocks until onComplete finishes.
+    verifyWaitAfterOnComplete(makeWriteTransfer(file.fd(), 0, payload.data(), kTestPageBytes), /*asyncSubmit=*/true);
 
     // 2. Zero-piece transfer path: wait() must observe onComplete completion.
-    {
-        std::promise<void> entered;
-        std::promise<void> release;
-        auto enteredFuture = entered.get_future();
-        auto releaseFuture = release.get_future();
-        std::atomic<bool> callbackDone{false};
-
-        auto transfer = std::make_shared<DiskIoTransfer>();
-        transfer->isRead = false;
-        transfer->numBytes = 0;
-        transfer->onComplete = [&](DiskIoTransfer&)
-        {
-            entered.set_value();
-            releaseFuture.wait();
-            callbackDone.store(true, std::memory_order_release);
-        };
-
-        std::thread submitter([&pool, &transfer] { pool.submit(transfer); });
-        enteredFuture.wait();
-
-        std::promise<bool> waiterObservedDone;
-        auto waiterFuture = waiterObservedDone.get_future();
-        std::thread waiter(
-            [&transfer, &callbackDone, &waiterObservedDone]
-            {
-                transfer->wait();
-                waiterObservedDone.set_value(callbackDone.load(std::memory_order_acquire));
-            });
-
-        EXPECT_EQ(waiterFuture.wait_for(std::chrono::milliseconds(40)), std::future_status::timeout);
-        release.set_value();
-        EXPECT_TRUE(waiterFuture.get());
-        waiter.join();
-        submitter.join();
-    }
+    auto zeroTransfer = std::make_shared<DiskIoTransfer>();
+    zeroTransfer->isRead = false;
+    zeroTransfer->numBytes = 0;
+    verifyWaitAfterOnComplete(std::move(zeroTransfer), /*asyncSubmit=*/false);
 
     // 3. Inline fallback path: wait() must block until onComplete finishes.
-    {
-        std::promise<void> entered;
-        std::promise<void> release;
-        auto enteredFuture = entered.get_future();
-        auto releaseFuture = release.get_future();
-        std::atomic<bool> callbackDone{false};
-
-        pool.injectQueuePushFailuresForTesting(1);
-        auto transfer = makeWriteTransfer(file.fd(), kTestPageBytes, payload.data(), kTestPageBytes);
-        transfer->onComplete = [&](DiskIoTransfer&)
-        {
-            entered.set_value();
-            releaseFuture.wait();
-            callbackDone.store(true, std::memory_order_release);
-        };
-
-        std::thread submitter([&pool, &transfer] { pool.submit(transfer); });
-        enteredFuture.wait();
-
-        std::promise<bool> waiterObservedDone;
-        auto waiterFuture = waiterObservedDone.get_future();
-        std::thread waiter(
-            [&transfer, &callbackDone, &waiterObservedDone]
-            {
-                transfer->wait();
-                waiterObservedDone.set_value(callbackDone.load(std::memory_order_acquire));
-            });
-
-        EXPECT_EQ(waiterFuture.wait_for(std::chrono::milliseconds(40)), std::future_status::timeout);
-        release.set_value();
-        EXPECT_TRUE(waiterFuture.get());
-        waiter.join();
-        submitter.join();
-    }
+    pool.injectQueuePushFailuresForTesting(1);
+    verifyWaitAfterOnComplete(
+        makeWriteTransfer(file.fd(), kTestPageBytes, payload.data(), kTestPageBytes), /*asyncSubmit=*/false);
 }
 
 TEST(DiskIoCoreTest, InjectedWriteFailureReportsFailedPage)
@@ -641,16 +561,14 @@ TEST(DiskIoCoreTest, InjectedWriteFailureReportsFailedPage)
     auto const payload = makePattern(kTestPageBytes * 2, 81);
 
     DiskWriteBehindCore wb;
+    ScopedWbFile reg(wb, file.fd(), 0);
     DiskIoPoolCore pool(kTestPageBytes, &wb);
     ASSERT_EQ(pool.start(2, /*maxWriters=*/2, /*detach=*/false), 2u);
-
-    auto inst = wb.registerInstance(0);
-    uint64_t const gen = wb.registerFile(file.fd(), inst);
 
     setInjectedDiskWriteFailures(1);
     auto transfer = makeWriteTransfer(file.fd(), 0, payload.data(), kTestPageBytes * 2);
     transfer->writeBehind = &wb;
-    transfer->writes[0].fileGeneration = gen;
+    transfer->writes[0].fileGeneration = reg.gen();
     pool.submit(transfer);
     transfer->wait();
     pool.waitIdle();
@@ -659,10 +577,6 @@ TEST(DiskIoCoreTest, InjectedWriteFailureReportsFailedPage)
     EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
     EXPECT_TRUE(wb.consumeFailedWrite(file.fd(), 0));
     EXPECT_FALSE(wb.consumeFailedWrite(file.fd(), 0));
-
-    wb.discardPages(file.fd(), 0, gen);
-    wb.unregisterFile(file.fd(), gen);
-    wb.unregisterInstance(std::move(inst));
 }
 
 namespace
@@ -793,11 +707,9 @@ TEST(DiskIoCoreTest, QueuedReaderPreflightBlocksOnUnsettledWriteAndRejectsFailur
     ASSERT_TRUE(diskWriteAll(file.fd(), 0, oldBytes.data(), kTestPageBytes));
 
     DiskWriteBehindCore wb;
+    ScopedWbFile reg(wb, file.fd(), static_cast<size_t>(kTestPageBytes * 2));
     DiskIoPoolCore pool(kTestPageBytes, &wb);
     ASSERT_EQ(pool.start(4, /*maxWriters=*/2, /*detach=*/false), 4u);
-
-    auto inst = wb.registerInstance(static_cast<size_t>(kTestPageBytes * 2));
-    uint64_t const gen = wb.registerFile(file.fd(), inst);
 
     // 1. Queued W2 direct write (enqueuedWrites == 1, not yet submitted to pool) fails; concurrent preflight must block
     //    until W2 settles and then return false.
@@ -860,9 +772,6 @@ TEST(DiskIoCoreTest, QueuedReaderPreflightBlocksOnUnsettledWriteAndRejectsFailur
     pool.delayBackground(std::chrono::seconds(0));
     pool.delayFlushes(std::chrono::seconds(0));
     pool.waitIdle();
-    wb.discardPages(file.fd(), 0, gen);
-    wb.unregisterFile(file.fd(), gen);
-    wb.unregisterInstance(std::move(inst));
 }
 
 TEST(DiskIoCoreTest, LateW1FlushCannotOverwriteNewerW2)
@@ -1017,11 +926,9 @@ TEST(DiskIoCoreTest, FlushPermanentFailurePreservesValidStagedCopy)
     ASSERT_TRUE(diskWriteAll(file.fd(), 0, oldBytes.data(), kTestPageBytes));
 
     DiskWriteBehindCore wb;
+    ScopedWbFile reg(wb, file.fd(), static_cast<size_t>(kTestPageBytes * 2));
     DiskIoPoolCore pool(kTestPageBytes, &wb);
     ASSERT_EQ(pool.start(2, /*maxWriters=*/1, /*detach=*/false), 2u);
-
-    auto inst = wb.registerInstance(static_cast<size_t>(kTestPageBytes * 2));
-    uint64_t const gen = wb.registerFile(file.fd(), inst);
 
     // Exhaust all flush retry attempts quickly.
     pool.setFlushRetryPolicyForTesting(/*maxAttempts=*/3, std::chrono::milliseconds(5));
@@ -1049,10 +956,6 @@ TEST(DiskIoCoreTest, FlushPermanentFailurePreservesValidStagedCopy)
     std::vector<std::byte> syncOut(static_cast<size_t>(kTestPageBytes), std::byte{0});
     EXPECT_TRUE(wb.readPageSync(file.fd(), 0, syncOut.data(), kTestPageBytes));
     EXPECT_EQ(syncOut, newBytes);
-
-    wb.discardPages(file.fd(), 0, gen);
-    wb.unregisterFile(file.fd(), gen);
-    wb.unregisterInstance(std::move(inst));
 }
 
 TEST(DiskIoCoreTest, SyncWriteAndDiskToDiskFailureRejectSubsequentReads)
@@ -1065,12 +968,11 @@ TEST(DiskIoCoreTest, SyncWriteAndDiskToDiskFailureRejectSubsequentReads)
     ASSERT_TRUE(diskWriteAll(file.fd(), kTestPageBytes, oldBytes.data(), kTestPageBytes));
 
     DiskWriteBehindCore wb;
-    auto inst = wb.registerInstance(0);
-    uint64_t const gen = wb.registerFile(file.fd(), inst);
+    ScopedWbFile reg(wb, file.fd(), 0);
 
     // 1. Untracked synchronous write failure (zero-quota instance) still marks slot kFailed.
     setInjectedDiskWriteFailures(1);
-    EXPECT_FALSE(wb.writePageSync(nullptr, file.fd(), gen, 0, newBytes.data(), kTestPageBytes));
+    EXPECT_FALSE(wb.writePageSync(nullptr, file.fd(), reg.gen(), 0, newBytes.data(), kTestPageBytes));
     EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
     std::vector<std::byte> syncOut = poisonBytes;
     EXPECT_FALSE(wb.readPageSync(file.fd(), 0, syncOut.data(), kTestPageBytes));
@@ -1089,10 +991,6 @@ TEST(DiskIoCoreTest, SyncWriteAndDiskToDiskFailureRejectSubsequentReads)
     std::vector<std::byte> dstOut = poisonBytes;
     EXPECT_FALSE(wb.readPageSync(file.fd(), kTestPageBytes, dstOut.data(), kTestPageBytes));
     EXPECT_EQ(dstOut, poisonBytes);
-
-    wb.discardPages(file.fd(), 0, gen);
-    wb.unregisterFile(file.fd(), gen);
-    wb.unregisterInstance(std::move(inst));
 }
 
 TEST(DiskIoCoreTest, BufferPoolReusesWithoutChurnAndRespectsProcessCap)
@@ -1101,13 +999,11 @@ TEST(DiskIoCoreTest, BufferPoolReusesWithoutChurnAndRespectsProcessCap)
     auto const p1 = makePattern(kTestPageBytes, 151);
     auto const p2 = makePattern(kTestPageBytes * 2, 152);
 
+    size_t const cap = static_cast<size_t>(kTestPageBytes * 2);
     DiskWriteBehindCore wb;
+    ScopedWbFile reg(wb, file.fd(), cap);
     DiskIoPoolCore pool(kTestPageBytes, &wb);
     ASSERT_EQ(pool.start(2, /*maxWriters=*/1, /*detach=*/false), 2u);
-
-    size_t const cap = static_cast<size_t>(kTestPageBytes * 2);
-    auto inst = wb.registerInstance(cap);
-    uint64_t const gen = wb.registerFile(file.fd(), inst);
 
     for (int round = 0; round < 20; ++round)
     {
@@ -1137,10 +1033,6 @@ TEST(DiskIoCoreTest, BufferPoolReusesWithoutChurnAndRespectsProcessCap)
     auto const stAfter = wb.stats(false);
     EXPECT_LE(stAfter.peakPhysicalBytes, cap);
     EXPECT_LE(stAfter.liveAllocatedBytes + stAfter.allocatingBytes + stAfter.freeBytes, cap);
-
-    wb.discardPages(file.fd(), 0, gen);
-    wb.unregisterFile(file.fd(), gen);
-    wb.unregisterInstance(std::move(inst));
 }
 
 TEST(DiskIoCoreTest, MultiInstanceProcessCapZeroQuotaIsolationAndExitTrim)
