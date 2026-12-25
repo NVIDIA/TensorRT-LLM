@@ -36,7 +36,9 @@ starts afresh only the units of its caches.
   units, it leaves the directory empty and prints ``cold``. Either way, the directory is then one
   that ``load`` may replace again.
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
-  lists the units of the pool that the job read, which loads do not read. It removes nothing.
+  lists the units of the pool that the job read, which loads do not read. A unit that the load
+  copied and that a prune removed since is added again only if the job read it. It removes
+  nothing.
 * ``prune`` removes from every type of the store the units that no job added or read in the last
   ``--keep-days`` days, unless another prune did so in the last hour or so. Nothing else removes
   units, so a store that no job prunes only grows.
@@ -1062,9 +1064,11 @@ def publish_units(
     """Add the units of the kernel cache directory ``source`` that the pool lacks.
 
     The units of each type go into a record of their own, named after the run ``name``, ``scope``
-    and ``node``, and the units of the pool that the job read into a list of that name. A job that
-    would add more than ``max_bytes`` bytes adds nothing. Nothing of the pool is removed or
-    replaced; :func:`prune_store` removes what no job added or read lately.
+    and ``node``, and the units of the pool that the job read into a list of that name. A unit that
+    the load copied and that a prune removed from the pool since is added again only if the job
+    read it, and a unit that a quarantine removed since is not added again. A job that would add
+    more than ``max_bytes`` bytes adds nothing. Nothing of the pool is removed or replaced;
+    :func:`prune_store` removes what no job added or read lately.
 
     Returns:
         Whether a record or list was written for each type that has new or read units.
@@ -1085,21 +1089,29 @@ def publish_units(
     for variable, units in collect_units(source, digests).items():
         unit_type = types[variable]
         check_pool(store, unit_type)
-        present = pool_units(list_records(unit_type))
+        records = list_records(unit_type)
+        present = pool_units(records)
+        quarantined = {unit for record in records if record.quarantined for unit in record.units}
         new = {}
         used = set()
+        gone = 0
         for unit, files in units.items():
             usage = [_file_usage(path, loaded_at) for path in files.values()]
+            read = any(u is not None and u[2] for u in usage)
             if unit in present:
-                if any(u is not None and u[2] for u in usage):
+                if read:
                     used.add(unit)
+                continue
+            if all(u is not None and u[1] for u in usage) and (not read or unit in quarantined):
+                # The load copied the unit, and a prune or a quarantine removed it since.
+                gone += 1
                 continue
             new[unit] = files
             new_bytes += sum(u[0].st_size for u in usage if u is not None)
         plans.append((unit_type, new, sorted(used)))
         log(
             f"{unit_type.cache.subdir}: {len(new)} new units of {len(units)}, "
-            f"{len(used)} of the pool's {len(present)} read"
+            f"{len(used)} of the pool's {len(present)} read, {gone} loaded ones left the pool"
         )
     if new_bytes > max_bytes:
         log(f"not storing {new_bytes} new bytes, more than {max_bytes}")
@@ -1207,6 +1219,7 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
     changes = []
     dropped = set()
     referenced = set()
+    remaining = set()
     for record in records:
         units = record.units
         if record.path not in recent:
@@ -1221,6 +1234,7 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
                 )
                 units = kept
         referenced.update(entry[1] for files in units.values() for entry in files.values())
+        remaining.update(units)
     # A new mtime starts the grace of the objects that no record will name, before the records
     # change: a load that read a record before then can still copy the record's objects.
     for sha256 in dropped - referenced:
@@ -1228,17 +1242,20 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
             os.utime(objects / sha256[:2] / sha256)
         except OSError:
             pass
+    removed_records = 0
     for record, kept in changes:
         try:
             if kept:
                 _replace(record.path, {**record.data, "units": kept, "used": []})
             else:
                 record.path.unlink()
+                removed_records += 1
         except OSError as error:
             log(f"cannot prune {record.path}: {error}")
             referenced.update(
                 entry[1] for files in record.units.values() for entry in files.values()
             )
+            remaining.update(record.units)
     index = {unit: at for unit, at in sorted(last_used.items()) if at >= horizon}
     try:
         _replace(unit_type.path / INDEX, {"format": FORMAT, "pruned_at": now, "last_used": index})
@@ -1249,21 +1266,26 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
             path.unlink(missing_ok=True)
     cutoff = now - GRACE_SECONDS
 
-    def remove_if_old(path: Path) -> None:
+    def remove_if_old(path: Path) -> int | None:
+        """Remove ``path`` if it did not change within the grace; returns its size if removed."""
         try:
-            if os.lstat(path).st_mtime < cutoff:
+            info = os.lstat(path)
+            if info.st_mtime < cutoff:
                 path.unlink()
+                return info.st_size
         except OSError:
             pass
+        return None
 
+    removed = []
     if objects.is_dir():
         for path in objects.iterdir():
             if path.name.startswith("."):
                 remove_if_old(path)
             elif path.is_dir() and not path.is_symlink():
                 for obj in path.iterdir():
-                    if obj.name not in referenced:
-                        remove_if_old(obj)
+                    if obj.name not in referenced and (size := remove_if_old(obj)) is not None:
+                        removed.append(size)
     # Unfinished files, and the turns of earlier prunes (_prune_turn).
     for directory in (unit_type.path, unit_type.path / UNITS, unit_type.path / USES):
         for path in _entries(directory):
@@ -1274,6 +1296,11 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
             remove_if_old(path)
         elif not os.path.lexists(unit_type.path / UNITS / path.name):
             path.unlink(missing_ok=True)
+    total = len({unit for record in records for unit in record.units})
+    log(
+        f"pruned {'/'.join(unit_type.path.parts[-3:])}: {len(remaining)} of {total} units kept, "
+        f"{removed_records} records and {len(removed)} objects of {sum(removed)} bytes removed"
+    )
 
 
 def _entries(directory: Path) -> list[Path]:
