@@ -82,6 +82,15 @@ def _push(peers, offs, words, epoch, mask, RANKS: tl.constexpr):
 
 
 @triton.jit
+def _push_rotated(peers, offs, words, epoch, mask, rank, RANKS: tl.constexpr):
+    """``_push`` starting at the next rank and ending at ``rank``, so that no rank always
+    receives its copy last."""
+    pk = _packet(words, epoch)
+    for k in tl.static_range(1, RANKS + 1):
+        tl.store(_peer(peers, (rank + k) % RANKS) + offs, pk, mask=mask)
+
+
+@triton.jit
 def _poll(rx, offs, epoch, mask, timeout):
     """The int32 words at packet offsets ``offs`` of this rank's buffer once all carry ``epoch``;
     traps after ``timeout`` ns if a peer never writes them."""
@@ -623,7 +632,8 @@ def _shard_emission(
         row < length, proposal, (cols == tl.load(tokens + request * 8 + src)).to(tl.float32)
     )
     residual = _positive_residual(p, proposal, tl.load(selected_weight + request))
-    _push(peers, base + cols, _bits(tl.where(take, residual, p)), epoch, cols < VOCAB, RANKS)
+    words = _bits(tl.where(take, residual, p))
+    _push_rotated(peers, base + cols, words, epoch, cols < VOCAB, rank, RANKS)
     owners = tl.arange(0, RANKS)
     gcols = owners[:, None] * NCOL + tile * 1024 + tl.arange(0, 1024)[None, :]
     got = _poll(rx, base + gcols, epoch, owners[:, None] < RANKS, timeout)
