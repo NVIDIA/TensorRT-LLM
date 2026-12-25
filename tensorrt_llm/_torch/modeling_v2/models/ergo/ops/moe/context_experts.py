@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from torch import nn
@@ -15,6 +15,7 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.mapping import Mapping
 
 from ...comm_timeout import CommTimeout
+from ..comm.ergo_pair_exchange import COUNTERS
 
 if TYPE_CHECKING:
     from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
@@ -223,8 +224,20 @@ class ContextExperts(nn.Module):
         return self.data[:rows], self.scales[: rows * 256]
 
 
+class PairBuffers(NamedTuple):
+    """Both ranks' rows of the paired shared expert's inputs and partial outputs, this rank's
+    exchange counters, and the partner's views of the same three regions."""
+
+    rows: torch.Tensor
+    partials: torch.Tensor
+    counters: torch.Tensor
+    peer_rows: torch.Tensor
+    peer_partials: torch.Tensor
+    peer_counters: torch.Tensor
+
+
 class DecodeExperts(ContextExperts):
-    """Share the DEP16 expert workspace and two independent paired BF16 channels."""
+    """Share the DEP16 expert workspace and the paired shared expert's rows."""
 
     ep_size = 16
     max_num_tokens_per_rank = 256
@@ -234,34 +247,33 @@ class DecodeExperts(ContextExperts):
     _timeout_name = "ErgoDecodeExperts"
     # Reserve the rounded fabric mapping and the device pointer tables.
     _mapping_floor = 514 << 20
-    shared_slot_bytes = fallback_rows * 8192 * 2
-    # Two slots, a control region and local producer counters per channel.
-    _channel_bytes = 2 * shared_slot_bytes + 2 * _alignment
+    # Both ranks' BF16 rows, once for the inputs and once for the partial outputs.
+    _pair_bytes = 2 * fallback_rows * 8192 * 2
 
     @classmethod
     def _workspace_bytes(cls, size: int) -> int:
         start = (size + cls._alignment - 1) // cls._alignment * cls._alignment
-        return start + 2 * cls._channel_bytes
+        return start + 2 * cls._pair_bytes + cls._alignment
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        size = self.peer_buffers[0].numel()
+        base = size - 2 * self._pair_bytes - self._alignment
+
+        def views(rank: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            arena = self.peer_buffers[rank]
+            rows = arena[base : base + self._pair_bytes].view(torch.bfloat16).view(-1, 8192)
+            end = base + 2 * self._pair_bytes
+            partials = arena[base + self._pair_bytes : end].view(torch.bfloat16).view(-1, 8192)
+            return rows, partials, arena[end : end + 8 * COUNTERS].view(torch.int64)
+
+        partner = self.ep_rank ^ 1
+        self.pair = PairBuffers(*views(self.ep_rank), *views(partner))
 
     def inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         if rows not in self.verify_rows:
             raise ValueError("Unsupported DEP16 verification row count")
         return super().inputs(rows)
-
-    def shared_channel(self, index: int) -> tuple[int, int, torch.Tensor]:
-        """Return local and peer channel addresses and two local int32 counters."""
-        if index not in (0, 1):
-            raise ValueError("Expected an input or output channel")
-        if not self.comm.handle.is_mapped():
-            raise RuntimeError("Native expert workspace is detached")
-        local = self.comm.local
-        start = local.numel() - (2 - index) * self._channel_bytes
-        state = start + self._channel_bytes - self._alignment
-        return (
-            local.data_ptr() + start,
-            self.peer_buffers[self.ep_rank ^ 1].data_ptr() + start,
-            local[state : state + 8].view(torch.int32),
-        )
 
     def owns_inputs(
         self, data: torch.Tensor, scales: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor

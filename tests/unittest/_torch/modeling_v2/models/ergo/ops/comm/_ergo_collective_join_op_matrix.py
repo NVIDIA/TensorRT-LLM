@@ -34,6 +34,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_collective_join i
     ergo_collective_join,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_pair_exchange import (
+    COUNTERS,
     ergo_pair_exchange,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts import (
@@ -43,10 +44,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts impo
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_replica_slots import (
     replica_slots_reference,
 )
-from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import (
-    get_moe_comm_timeout_budgets,
-    set_moe_comm_warmup,
-)
+from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from tensorrt_llm.mapping import Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
@@ -58,6 +56,8 @@ EPS = 1.0e-12
 TRIALS = range(4)
 # Online replica slot `k` of a TP8 rank holds expert `ONLINE[k]` of its left neighbor's window.
 ONLINE = (6, 1, 7, 0, 4, 3, 5, 2, 31, 24, 29, 26, 27, 30, 25, 28)
+# The paired exchange's wait limit.
+WAIT_NS = 300 * 1_000_000_000
 
 
 def _weights_and_stream(t: int, seed: int) -> tuple[torch.Tensor, ...]:
@@ -207,32 +207,56 @@ def check_experts(
 
 @torch.no_grad()
 def check_pair_exchange(plan: CollectiveResidualPlan) -> None:
-    """Reuse the inactive join arena for two neighboring ranks' BF16 messages."""
-    _, local, _, peers, _ = plan.storage
-    rank = plan.rank % 2
-    peer = peers[plan.rank ^ 1]
-    timeout_ns = get_moe_comm_timeout_budgets().warmup_seconds * 1_000_000_000
+    """Trade two neighboring ranks' inputs, then their partial outputs, through the inactive
+    join arena, as the DEP16 paired shared expert does with interleaved batch sizes."""
+    handle, local, _, _, _ = plan.storage
+    index = plan.rank % 2
     for cell in ergo_pair_exchange.CELLS:
         rows = cell.spec["rows"]
-        size = max(rows) * HIDDEN * 2
-        assert plan.data_bytes >= 2 * size + 512
+        size = 2 * max(rows) * HIDDEN * 2
+        assert plan.data_bytes >= 2 * size + 8 * COUNTERS
+
+        def views(rank: int) -> tuple[torch.Tensor, ...]:
+            arena = handle.get_uc_buffer(rank, (2 * size + 8 * COUNTERS,), torch.uint8, 0)
+            return (
+                arena[:size].view(torch.bfloat16).view(-1, HIDDEN),
+                arena[size : 2 * size].view(torch.bfloat16).view(-1, HIDDEN),
+                arena[2 * size :].view(torch.int64),
+            )
+
+        (inputs, partials, counters), peer = views(plan.rank), views(plan.rank ^ 1)
         local.zero_()
-        state = local.view(torch.int32)[(2 * size + 256) // 4 :][:2]
-        channel = (local.data_ptr(), peer.data_ptr(), state)
         torch.cuda.synchronize()
         dist.barrier()
         gen = torch.Generator(device="cuda").manual_seed(cell.seed_base() + plan.rank // 2)
-        for n, scatter in product(rows, (False, True)):
-            inputs = torch.randn(
-                2, n * (1 + scatter), HIDDEN, dtype=torch.bfloat16, device="cuda", generator=gen
+        for n in (*rows, *reversed(rows)):
+            mine = slice(index * n, (index + 1) * n)
+            theirs = slice((1 - index) * n, (2 - index) * n)
+            x = torch.randn(2, n, HIDDEN, dtype=torch.bfloat16, device="cuda", generator=gen)
+            args = (
+                x[index],
+                x[index],
+                inputs[: 2 * n][mine],
+                peer[0][mine],
+                counters,
+                peer[2],
+                WAIT_NS,
             )
-            args = (rank, channel, size)
-            ergo_pair_exchange.is_valid(inputs[rank], *args, scatter=scatter, timeout_ns=timeout_ns)
-            actual = ergo_pair_exchange(inputs[rank], *args, scatter=scatter, timeout_ns=timeout_ns)
-            expected = ergo_pair_exchange.reference(
-                inputs.unbind(), *args, scatter=scatter, timeout_ns=timeout_ns
+            ergo_pair_exchange.is_valid(*args)
+            ergo_pair_exchange(*args)
+            assert torch.equal(inputs[: 2 * n], x.flatten(0, 1))
+            # Rank j's projection of both ranks' rows; each rank keeps every contribution to its own.
+            y = torch.randn(2, 2 * n, HIDDEN, dtype=torch.bfloat16, device="cuda", generator=gen)
+            ergo_pair_exchange(
+                y[index][mine],
+                y[index][theirs],
+                partials[: 2 * n][mine],
+                peer[1][mine],
+                counters,
+                peer[2],
+                WAIT_NS,
             )
-            assert torch.equal(actual, expected)
+            assert torch.equal(partials[: 2 * n].view(2, n, HIDDEN), y[:, mine])
         torch.cuda.synchronize()
         dist.barrier()
 

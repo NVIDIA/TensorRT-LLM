@@ -1,104 +1,153 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Exchange shared-expert inputs or BF16 output contributions between a pair of ranks."""
+"""Exchange BF16 row blocks with the paired rank through symmetric fabric memory."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import torch
+import triton
+import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+# int64 counters: copied programs, calls, rows, rows by call parity, rows received by call parity.
+COUNTERS = 7
+
+
+@triton.jit
+def _globaltimer():
+    return tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+    )
+
+
+@triton.jit
+def _check_timeout(start, timeout_ns):
+    # A missing partner traps instead of hanging silently.
+    if _globaltimer() - start > timeout_ns:
+        tl.inline_asm_elementwise("trap; // $0", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def _pair_exchange_kernel(
+    local_src,  # [rows, HIDDEN] bf16: rows this rank keeps
+    remote_src,  # [rows, HIDDEN] bf16: rows the partner receives
+    local_dst,  # [rows, HIDDEN] bf16 in this rank's memory
+    remote_dst,  # [rows, HIDDEN] bf16 in the partner's memory
+    counters,  # [COUNTERS] int64 in this rank's memory
+    peer_counters,  # the partner's
+    rows,
+    timeout_ns,
+    HIDDEN: tl.constexpr,
+):
+    """One row per program and direction. Program (0, 0) returns once every program of this
+    call and of the partner's matching call has landed, so the next kernel reads complete rows."""
+    row = tl.program_id(0)
+    remote = tl.program_id(1)
+    # A partner one call ahead counts into the other parity. Program (0, 0) bumps the call
+    # count only after every program of this call has counted itself, so all read one parity.
+    parity = tl.load(counters + 1, volatile=True) % 2
+    offs = tl.arange(0, HIDDEN)
+    base = row.to(tl.int64) * HIDDEN
+    if remote == 1:
+        tl.store(remote_dst + base + offs, tl.load(remote_src + base + offs))
+    else:
+        tl.store(local_dst + base + offs, tl.load(local_src + base + offs))
+    # Every thread's stores precede the counting thread's release.
+    tl.debug_barrier()
+    if remote == 1:
+        tl.atomic_add(peer_counters + 5 + parity, 1, sem="release", scope="sys")
+    tl.atomic_add(counters, 1, sem="release", scope="gpu")
+    if (row == 0) & (remote == 0):
+        # Calls of different batch sizes interleave, so count rows, not calls.
+        total = tl.load(counters + 2, volatile=True) + rows
+        mine = tl.load(counters + 3 + parity, volatile=True) + rows
+        start = _globaltimer()
+        copied = tl.atomic_add(counters, 0, sem="acquire", scope="gpu")
+        while copied < 2 * total:
+            copied = tl.atomic_add(counters, 0, sem="acquire", scope="gpu")
+            _check_timeout(start, timeout_ns)
+        received = tl.atomic_add(counters + 5 + parity, 0, sem="acquire", scope="sys")
+        while received < mine:
+            received = tl.atomic_add(counters + 5 + parity, 0, sem="acquire", scope="sys")
+            _check_timeout(start, timeout_ns)
+        tl.store(counters + 3 + parity, mine)
+        tl.store(counters + 2, total)
+        tl.store(counters + 1, tl.load(counters + 1, volatile=True) + 1)
+
 
 class ErgoPairExchange(OpWrapper):
-    """Gather [N, H] inputs or return each owner's half of [2N, H] projections.
-
-    Both shapes produce [2, N, H] BF16 values in source-rank order.
-    The residual join sums the two projection contributions in FP32.
-    """
+    """Copy `local_src` to `local_dst` and `remote_src` to the partner's `remote_dst`, then wait up
+    to `timeout_ns` for the partner's matching call. Both ranks make the same calls in order."""
 
     ARCHS = frozenset({Arch.SM_103})
-    CELLS = (Cell(why="paired shared-expert verification", spec=dict(rows=(126, 144))),)
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="paired shared-expert verification at 14 and 16 requests per rank",
+            spec=dict(rows=(126, 144)),
+        ),
+    )
+
+    note = """
+    The counters live in each rank's own symmetric memory and only grow. The partner's matching
+    call adds to this rank's counters, and this rank waits for it, so a call must not run beside
+    a kernel that needs every SM of the partner (the DEP16 expert kernel). Callers order it
+    before or after such launches.
+    """
 
     def __call__(
         self,
-        x: torch.Tensor,
-        rank: int,
-        channel: tuple[int, int, torch.Tensor],
-        slot_bytes: int,
-        *,
-        scatter: bool,
+        local_src: torch.Tensor,
+        remote_src: torch.Tensor,
+        local_dst: torch.Tensor,
+        remote_dst: torch.Tensor,
+        counters: torch.Tensor,
+        peer_counters: torch.Tensor,
         timeout_ns: int,
-    ) -> torch.Tensor:
-        local, remote, state = channel
-        rows = x.size(0) // 2 if scatter else x.size(0)
-        size = rows * x.size(1) * x.element_size()
-        stride = size if scatter else 0
-        out = x.new_empty((2, rows, x.size(1)))
-        peer = 1 - rank
-        torch.ops.trtllm.ep2_p2p_exchange_v256(
-            x.data_ptr() + peer * stride,
-            size,
-            x.data_ptr() + rank * stride,
-            out.data_ptr() + rank * size,
-            size,
-            out.data_ptr() + peer * size,
-            size,
-            local,
-            remote,
-            slot_bytes,
-            state,
-            128,
-            16,
-            False,
+    ) -> None:
+        rows, hidden = local_src.shape
+        _pair_exchange_kernel[(rows, 2)](
+            local_src,
+            remote_src,
+            local_dst,
+            remote_dst,
+            counters,
+            peer_counters,
+            rows,
             timeout_ns,
+            HIDDEN=hidden,
+            num_warps=8,
         )
-        return out
 
     def reference(
         self,
-        x: Sequence[torch.Tensor],
-        rank: int,
-        channel: tuple[int, int, torch.Tensor],
-        slot_bytes: int,
-        *,
-        scatter: bool,
+        local_src: torch.Tensor,
+        remote_src: torch.Tensor,
+        local_dst: torch.Tensor,
+        remote_dst: torch.Tensor,
+        counters: torch.Tensor,
+        peer_counters: torch.Tensor,
         timeout_ns: int,
-    ) -> torch.Tensor:
-        """Take both ranks' inputs. The reference ignores channel, slot_bytes and timeout_ns."""
-        return torch.stack([v.chunk(2)[rank] if scatter else v for v in x])
+    ) -> None:
+        local_dst.copy_(local_src)
+        remote_dst.copy_(remote_src)
 
     def is_valid(
         self,
-        x: torch.Tensor,
-        rank: int,
-        channel: tuple[int, int, torch.Tensor],
-        slot_bytes: int,
-        *,
-        scatter: bool,
+        local_src: torch.Tensor,
+        remote_src: torch.Tensor,
+        local_dst: torch.Tensor,
+        remote_dst: torch.Tensor,
+        counters: torch.Tensor,
+        peer_counters: torch.Tensor,
         timeout_ns: int,
     ) -> None:
-        local, remote, state = channel
+        for t in (local_src, remote_src, local_dst, remote_dst):
+            assert t.dtype == torch.bfloat16 and t.is_contiguous() and t.shape == local_src.shape
+        assert local_src.ndim == 2 and local_src.shape[0] > 0
+        for c in (counters, peer_counters):
+            assert c.dtype == torch.int64 and c.shape == (COUNTERS,) and c.is_contiguous()
         assert timeout_ns > 0
-        assert rank in (0, 1)
-        assert x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous()
-        assert (
-            x.ndim == 2
-            and x.size(1) == 8192
-            and x.size(0) in ((252, 288) if scatter else (126, 144))
-        )
-        assert slot_bytes % 256 == 0 and x.nbytes <= (2 if scatter else 1) * slot_bytes
-        assert 0 < min(local, remote) and local % 256 == remote % 256 == 0
-        channel_bytes = 2 * slot_bytes + 512
-        assert abs(local - remote) >= channel_bytes
-        start = x.data_ptr()
-        assert start % 32 == 0
-        for base in (local, remote):
-            assert start + x.nbytes <= base or base + channel_bytes <= start
-        assert state.device == x.device and state.dtype == torch.int32
-        assert state.is_contiguous() and state.shape == (2,)
-        assert state.data_ptr() == local + 2 * slot_bytes + 256
 
 
 ergo_pair_exchange = ErgoPairExchange()

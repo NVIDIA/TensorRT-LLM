@@ -170,9 +170,6 @@ class DecodeTarget(StagedDecodeTarget):
             or core._shared_group != [first, first + 1]
             or core.dims.expert_offset != core.rank * 16
             or core.dims.replica_offset is not None
-            or not hasattr(torch.ops.trtllm, "ep2_p2p_exchange_v256")
-            or not hasattr(torch.ops.trtllm, "engram_sm103_supported")
-            or not torch.ops.trtllm.engram_sm103_supported()
         ):
             return None
         layout = native_ops.decode_expert_layout()
@@ -212,7 +209,7 @@ class DecodeTarget(StagedDecodeTarget):
         h: torch.Tensor,
         next_norm: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Overlap only local shared-expert projections with the cooperative expert launch."""
+        """Run the paired shared expert beside the router; finish it before the expert launch."""
         core, side = self.core, self._shared_stream
         assert side is not None and layer.owner is not None
         assert layer.shared_up is not None and layer.shared_down is not None
@@ -222,26 +219,40 @@ class DecodeTarget(StagedDecodeTarget):
             and layer.shared_norm is not None
         )
         main = torch.cuda.current_stream(x.device)
-        rank, rows = plan.ep_rank % 2, x.size(0)
-        # Protect both allocations during eager warmup. The captured graph owns its buffers.
-        record = not (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing())
-        if record:
+        index, rows = plan.ep_rank % 2, x.size(0)
+        pair = plan.pair
+        mine = slice(index * rows, (index + 1) * rows)
+        theirs = slice((1 - index) * rows, (2 - index) * rows)
+        # Protect the input during eager warmup. The captured graph owns its buffers.
+        if not (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):
             x.record_stream(side)
         side.wait_stream(main)
         with torch.cuda.stream(side):
-            gathered = ergo_pair_exchange(
+            # Both ranks' rows land in each rank's workspace in rank order.
+            gathered = pair.rows[: 2 * rows]
+            ergo_pair_exchange(
                 x,
-                rank,
-                plan.shared_channel(0),
-                plan.shared_slot_bytes,
-                scatter=False,
-                timeout_ns=plan.timeout.timeout_ns,
+                x,
+                gathered[mine],
+                pair.peer_rows[mine],
+                pair.counters,
+                pair.peer_counters,
+                plan.timeout.timeout_ns,
             )
-            ready = side.record_event()
-            up = self._project(
-                gathered.flatten(0, 1), layer.shared_up, "shared_up", True, self._enable_pdl
-            )
+            up = self._project(gathered, layer.shared_up, "shared_up", True, self._enable_pdl)
             partial = cublas_mm(self._activate(up, self._enable_pdl), layer.shared_down)
+            # Block j of `shared` is rank j's BF16 contribution to this rank's rows.
+            received = pair.partials[: 2 * rows]
+            ergo_pair_exchange(
+                partial[mine],
+                partial[theirs],
+                received[mine],
+                pair.peer_partials[mine],
+                pair.counters,
+                pair.peer_counters,
+                plan.timeout.timeout_ns,
+            )
+            shared = received.view(2, rows, -1)
 
         cfg, d = core.checkpoint, core.dims
         logits = self._router_logits(x, layer.router, DOT_ROWS)
@@ -252,8 +263,8 @@ class DecodeTarget(StagedDecodeTarget):
             cfg.moe_routed_scaling_factor,
             routes=(plan.ids[:rows], plan.weights[:rows]),
         )
-        # The cooperative grid needs all SMs. Complete both peers' gathers first.
-        main.wait_event(ready)
+        # The pair exchange waits for the partner, so it must not run beside the cooperative grid.
+        main.wait_stream(side)
         expert = layer.owner
         routed = ergo_mxfp4_experts(
             inputs,
@@ -276,17 +287,6 @@ class DecodeTarget(StagedDecodeTarget):
             self._enable_pdl,
             dep16_verify=True,
             exchange=plan,
-        )
-        main.wait_stream(side)
-        if record:
-            partial.record_stream(main)
-        shared = ergo_pair_exchange(
-            partial,
-            rank,
-            plan.shared_channel(1),
-            plan.shared_slot_bytes,
-            scatter=True,
-            timeout_ns=plan.timeout.timeout_ns,
         )
         return ergo_feed_forward_join(
             routed,
