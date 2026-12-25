@@ -5376,6 +5376,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self.vocab_size = vocab_size
 
         config: Optional[KVCacheManagerConfigPy] = None
+        independent_draft: set[int] = set()
         arena_bytes = 0
         wb_connector_pinned = 0
         wb_remote_config = kv_cache_config.remote_cache_config
