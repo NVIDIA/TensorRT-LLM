@@ -1254,8 +1254,9 @@ def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
         def __init__(self) -> None:
             self.num_contexts = 0
             self._seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
-            self.kv_lens_runtime = torch.tensor([64] * num_seqs, dtype=torch.int32)
-            self.kv_lens_cuda_runtime = torch.tensor([64] * num_seqs, dtype=torch.int32)
+            kv_lens = torch.tensor([64 + 8 * i for i in range(num_seqs)], dtype=torch.int32)
+            self.kv_lens_runtime = kv_lens.clone()
+            self.kv_lens_cuda_runtime = kv_lens.clone()
             self.qsa_block_table = torch.zeros((8, 4), dtype=torch.int32)
             self.qsa_req_idx_per_token = torch.repeat_interleave(
                 torch.arange(num_seqs, dtype=torch.int32), self._seq_lens
@@ -1295,13 +1296,14 @@ def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
         split_qkv=lambda q, k, v: (q, k, v),
     )
 
+    metadata = _FakeMetadata()
     hooks = qsa_module.QSASparseHooks()
     out = hooks.forward(
         attention,
         q_tensor,
         kv_tensor,
         kv_tensor,
-        _FakeMetadata(),
+        metadata,
         PredefinedAttentionMask.CAUSAL,
         None,
         None,
@@ -1320,11 +1322,15 @@ def test_qsa_hooks_routes_ragged_generation_to_packed_prims_ts(
     assert call["block_table_rows"] == num_seqs
     assert call["is_decode"] is expected_is_decode
     if expected_is_decode:
-        assert call["seq_lens"] is not None
+        assert isinstance(call["seq_lens"], torch.Tensor)
+        assert torch.equal(call["seq_lens"], metadata.kv_lens_cuda_runtime[:num_seqs])
         assert call["request_indices"] is None
+        assert call["query_positions"] is None
         assert call["request_boundaries"] is None
     else:
         assert call["seq_lens"] is None
-        assert call["request_indices"] is not None
-        assert call["query_positions"] is not None
+        assert isinstance(call["request_indices"], torch.Tensor)
+        assert torch.equal(call["request_indices"], metadata.qsa_req_idx_per_token[:num_tokens])
+        assert isinstance(call["query_positions"], torch.Tensor)
+        assert torch.equal(call["query_positions"], metadata.qsa_logical_positions[:num_tokens])
         assert call["request_boundaries"] == expected_boundaries
