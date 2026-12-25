@@ -114,12 +114,11 @@ class DecodeTarget(PagedTarget):
             graph_pdl = self._enable_pdl and config.use_cuda_graph
             if (
                 graph_pdl
-                and (capacity is None or capacity >= 5)
                 and core.window == 512
                 and (core.dims.heads_q, core.dims.heads_kv, core.checkpoint.head_dim) == (8, 1, 128)
             ):
                 plan = SlidingAttention(device, self._enable_pdl, heads_per_kv=8)
-                self._sliding = dict.fromkeys(range(5, 11), plan)
+                self._sliding = dict.fromkeys(range(1, 11), plan)
             if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
                 from ..kernels.small_projection import SharedProjectionPlan
 

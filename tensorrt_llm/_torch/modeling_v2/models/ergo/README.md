@@ -377,7 +377,7 @@ The exchange for other graph sizes remains available. A rank group that
 cannot use the cooperative kernel keeps the standard exchange.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
-it for 5–10 requests per rank and DP16 for 2–9. Other batch sizes keep the
+it for 1–10 requests per rank and DP16 for 2–9. Other batch sizes keep the
 regular attention path.
 
 ### DSpark

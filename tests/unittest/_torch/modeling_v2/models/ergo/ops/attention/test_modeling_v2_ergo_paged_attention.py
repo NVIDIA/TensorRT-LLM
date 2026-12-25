@@ -225,7 +225,7 @@ def test_sliding(
     n = cell.spec["length"]
     batch = cell.spec.get("batch", 1)
     lengths = [n] * batch
-    if batch > 1:
+    if batch > 1 or "kv_heads" in cell.spec:
         sliding_plan = SlidingAttention(
             sliding_plan.device,
             get_env_enable_pdl(),
@@ -233,7 +233,8 @@ def test_sliding(
             splits=cell.spec.get("splits", 6 if batch == 5 else 5),
             heads_per_kv=8,
         )
-        lengths[-1] = 0
+        if batch > 1:
+            lengths[-1] = 0
     start, end = max(0, n - 512 - 8) // 32, (n + 31) // 32
     live = end - start
     table = torch.full((batch, 2, end + 3), -1, device="cuda", dtype=torch.int32)

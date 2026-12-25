@@ -145,6 +145,14 @@ class ErgoSlidingAttention(OpWrapper):
             why="eight queries per KV head on a TP8 rank with a cross-page append",
             spec=dict(length=545, batch=10, kv_heads=1, splits=7),
         ),
+        Cell(
+            why="one TP8 request at the smallest verification batch",
+            spec=dict(length=545, batch=1, kv_heads=1, splits=7),
+        ),
+        Cell(
+            why="a TP8 request beside a padded lane at two requests",
+            spec=dict(length=548, batch=2, kv_heads=1, splits=7),
+        ),
     )
 
     def bind_verify(
@@ -213,7 +221,7 @@ class ErgoSlidingAttention(OpWrapper):
         if plan.heads == 4:
             assert b == 1
         elif plan.heads == 8:
-            assert 5 <= b <= 10
+            assert 1 <= b <= 10
         else:
             assert 2 <= b <= 9
         for tensor, heads in ((qkv, plan.heads + 2 * plan.kv_heads), (out, plan.heads)):
