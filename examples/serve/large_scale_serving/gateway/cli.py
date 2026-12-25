@@ -700,6 +700,24 @@ async def main_async(args):
 
     supervisor_task = asyncio.create_task(supervisor_loop(fleet))
     gateway.handover.attach_supervisor(supervisor_task)
+    discovery_task = asyncio.create_task(discovery_loop(fleet))
+    gateway.handover.attach_discovery(discovery_task)
+
+    async def _discover_until_shutdown():
+        try:
+            await discovery_task
+        except asyncio.CancelledError:
+            lock = getattr(fleet, "supervisor_lock", None)
+            if lock is not None and getattr(lock, "retired", False):
+                await asyncio.Future()
+            raise
+        finally:
+            if not discovery_task.done():
+                discovery_task.cancel()
+                try:
+                    await discovery_task
+                except asyncio.CancelledError:
+                    pass
 
     async def _supervise_until_shutdown():
         try:
@@ -721,7 +739,7 @@ async def main_async(args):
                     pass
 
     background = asyncio.gather(
-        discovery_loop(fleet),
+        _discover_until_shutdown(),
         health_loop(fleet),
         _supervise_until_shutdown(),
         router_state_loop(fleet),

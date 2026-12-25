@@ -20,7 +20,9 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
+import uuid
 
 from .protocol import LOG, MAX_HEAD_BYTES, close
 
@@ -358,6 +360,8 @@ class Handover:
         # Held so the task is not collected mid-handover; see _run().
         self.task = None
         self.supervisor_task = None
+        self.discovery_task = None
+        self._handover_token = None
         # Pools the operator retired with this handover. Any other pool this
         # process serves, the successor has to serve too; see _wait_ready().
         self.dropping = ()
@@ -369,6 +373,10 @@ class Handover:
     def attach_supervisor(self, task):
         """Record the supervisor loop task so handover can quiesce it before lock release."""
         self.supervisor_task = task
+
+    def attach_discovery(self, task):
+        """Record the discovery loop task so handover can quiesce it before final ledger flush."""
+        self.discovery_task = task
 
     def listening(self):
         # Server.close() drops the socket list, so this is the question
@@ -411,6 +419,15 @@ class Handover:
             return False, "no healthy backend"
         return True, "%d healthy backend(s)" % len(healthy)
 
+    def _supervisor_unavailable(self):
+        lock = getattr(self.fleet, "supervisor_lock", None)
+        return lock is not None and (
+            not lock.held
+            or getattr(lock, "retired", False)
+            or getattr(self.fleet, "_takeover_loading", False)
+            or getattr(self.fleet, "_takeover_pending", False)
+        )
+
     def lifecycle_refusal(self):
         """Why this process must not act on the fleet's lifecycle, or None.
 
@@ -437,7 +454,7 @@ class Handover:
         in that world, so there is nothing to be exclusive about.
         """
         lock = getattr(self.fleet, "supervisor_lock", None)
-        if lock is not None and not lock.held:
+        if self._supervisor_unavailable():
             return {
                 "error": "this gateway is not the fleet's supervisor",
                 "detail": "lifecycle actions belong to whichever generation holds %s"
@@ -482,8 +499,7 @@ class Handover:
                 "phase": self.phase,
                 "detail": self.detail,
             }
-        lock = getattr(self.fleet, "supervisor_lock", None)
-        if lock is not None and (not lock.held or getattr(lock, "retired", False)):
+        if self._supervisor_unavailable():
             return 409, {
                 "status": "not_supervisor",
                 "detail": "this gateway does not hold the supervisor lock; handover refused",
@@ -558,6 +574,7 @@ class Handover:
             try:
                 self.successor = await self._spawn()
             except OSError as exc:
+                self._clear_handover_pending()
                 resume_reclaims(self.fleet)
                 self._set("aborted", "could not spawn a successor: %s" % exc)
                 LOG.error("handover: %s", self.detail)
@@ -567,6 +584,7 @@ class Handover:
                     "detail": self.detail,
                 }
         except BaseException:
+            self._clear_handover_pending()
             resume_reclaims(self.fleet)
             self._set("aborted", "handover interrupted before spawning successor")
             raise
@@ -759,10 +777,21 @@ class Handover:
         # turns a handover that failed safely into an outage.
         from .supervisor import resume_reclaims
 
+        self._clear_handover_pending()
         resume_reclaims(self.fleet)
         write_pid_file(self.fleet.args)
         self._set("aborted", why)
         LOG.warning("handover aborted: %s; still serving on the original listener", why)
+
+    def _clear_handover_pending(self):
+        token = self._handover_token
+        self._handover_token = None
+        if not token:
+            return
+        from .supervisor import clear_handover_pending, record_stale_handover_marker
+
+        if not clear_handover_pending(self.fleet.args, expected_token=token):
+            record_stale_handover_marker(self.fleet, token)
 
     # -- collaborators owned by other work items ---------------------------
     async def _flush_router(self):
@@ -789,27 +818,147 @@ class Handover:
         if written is False:
             LOG.info("handover: --router-state is disabled; nothing to flush")
 
-    async def _flush_relay_jobs(self):
-        """Step 2b: persist quitting/relay state before spawning the successor."""
-        from .supervisor import (
-            _pool_states,
-            _quitting_snapshot,
-            save_relay_jobs,
-            wait_pending_relay_saves,
-        )
+    def _relay_state_is_dirty(self):
+        from .supervisor import _pool_states, _quitting_snapshot, _relay_state_snapshot
 
-        has_state = any(
-            getattr(state, "quitting", None) or getattr(state, "relay_jobs", None)
-            for _, state in _pool_states(self.fleet)
-        )
         dirty_quitting = _quitting_snapshot(self.fleet) != getattr(
             self.fleet, "_last_saved_quitting", {}
         )
+        last_relay_state = getattr(self.fleet, "_last_saved_relay_state", None)
+        dirty_relay_state = (
+            last_relay_state is not None and _relay_state_snapshot(self.fleet) != last_relay_state
+        )
+        flag_dirty = getattr(self.fleet, "_relay_save_dirty", False) or any(
+            getattr(state, "_relay_save_dirty", False) for _, state in _pool_states(self.fleet)
+        )
+        return dirty_quitting or dirty_relay_state or flag_dirty
+
+    async def _flush_relay_jobs(
+        self, allow_retired=False, only_if_dirty=False, handover_commit=None, timeout=5.0
+    ):
+        """Step 2b: persist quitting/relay state before spawning the successor."""
+        from .supervisor import (
+            _pool_states,
+            _relay_state_snapshot,
+            clear_handover_pending,
+            record_stale_handover_marker,
+            save_relay_jobs,
+            wait_pending_relay_saves,
+            write_handover_pending,
+        )
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        has_state = (
+            False
+            if only_if_dirty
+            else any(
+                getattr(state, "quitting", None)
+                or getattr(state, "relay_jobs", None)
+                or getattr(state, "recovery_jobs", None)
+                or getattr(state, "pending", None)
+                or getattr(state, "stopped", False)
+                or getattr(state, "_stop_released", None)
+                or getattr(state, "_failed_releases", None)
+                or getattr(state, "_relay_save_dirty", False)
+                for _, state in _pool_states(self.fleet)
+            )
+        )
         ok = True
-        if has_state or dirty_quitting:
-            ok = await save_relay_jobs(self.fleet)
-        drained = await wait_pending_relay_saves(self.fleet, timeout=5.0)
-        return bool(ok and drained)
+        need_save = bool(handover_commit) or (
+            self._relay_state_is_dirty()
+            if only_if_dirty
+            else (has_state or self._relay_state_is_dirty())
+        )
+        for _ in range(4):
+            if not need_save:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                ok = False
+                break
+            pre_snap = _relay_state_snapshot(self.fleet)
+            try:
+                ok = await asyncio.wait_for(
+                    save_relay_jobs(
+                        self.fleet,
+                        allow_retired=allow_retired,
+                        handover_commit=handover_commit,
+                    ),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                ok = False
+                break
+            if not ok:
+                break
+            if getattr(self.fleet, "_last_saved_relay_state", None) is not None:
+                need_save = self._relay_state_is_dirty()
+            else:
+                need_save = _relay_state_snapshot(self.fleet) != pre_snap
+        remaining = max(0.0, deadline - time.monotonic())
+        drained = await wait_pending_relay_saves(self.fleet, timeout=remaining)
+        if ok and drained and self._relay_state_is_dirty():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                ok = False
+            else:
+                try:
+                    ok = await asyncio.wait_for(
+                        save_relay_jobs(
+                            self.fleet,
+                            allow_retired=allow_retired,
+                            handover_commit=handover_commit,
+                        ),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    ok = False
+                if ok:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    drained = await wait_pending_relay_saves(self.fleet, timeout=remaining)
+        if not (ok and drained and not self._relay_state_is_dirty()):
+            return False
+        if not allow_retired:
+            lock = getattr(self.fleet, "supervisor_lock", None)
+            if lock is not None and getattr(lock, "held", False):
+                token = self._handover_token or (
+                    "%d:%d:%s" % (os.getpid(), time.time_ns(), uuid.uuid4().hex)
+                )
+                remaining = max(0.05, deadline - time.monotonic())
+                cancel_event = threading.Event()
+                arm_task = asyncio.create_task(
+                    asyncio.to_thread(write_handover_pending, self.fleet.args, token, cancel_event)
+                )
+
+                def _cleanup_aborted_marker(
+                    _fut, _fleet=self.fleet, _args=self.fleet.args, _tok=token
+                ):
+                    if not clear_handover_pending(_args, expected_token=_tok):
+                        record_stale_handover_marker(_fleet, _tok)
+
+                try:
+                    armed = await asyncio.wait_for(asyncio.shield(arm_task), timeout=remaining)
+                except (OSError, asyncio.TimeoutError) as exc:
+                    cancel_event.set()
+                    if arm_task.done():
+                        if not clear_handover_pending(self.fleet.args, expected_token=token):
+                            record_stale_handover_marker(self.fleet, token)
+                    else:
+                        arm_task.add_done_callback(_cleanup_aborted_marker)
+                    LOG.warning("handover: cannot arm handover pending marker: %s", exc)
+                    return False
+                except BaseException:
+                    cancel_event.set()
+                    if arm_task.done():
+                        if not clear_handover_pending(self.fleet.args, expected_token=token):
+                            record_stale_handover_marker(self.fleet, token)
+                    else:
+                        arm_task.add_done_callback(_cleanup_aborted_marker)
+                    raise
+                if not armed:
+                    return False
+                self._handover_token = token
+        return True
 
     async def _release_lock(self):
         """Step 7, via the SupervisorLock on the fleet."""
@@ -860,6 +1009,35 @@ class Handover:
                     except Exception:
                         break
                 supervisor_stopped = sup_task.done()
+            disc_task = self.discovery_task
+            discovery_stopped = True
+            if disc_task is not None and not disc_task.done():
+                disc_task.cancel()
+                deadline = time.monotonic() + timeout
+                while not disc_task.done():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        LOG.warning(
+                            "handover: discovery task did not stop within %.1fs; "
+                            "holding supervisor lock until process exit",
+                            timeout,
+                        )
+                        break
+                    try:
+                        await asyncio.wait_for(asyncio.shield(disc_task), remaining)
+                    except asyncio.TimeoutError:
+                        LOG.warning(
+                            "handover: discovery task did not stop within %.1fs; "
+                            "holding supervisor lock until process exit",
+                            timeout,
+                        )
+                        break
+                    except asyncio.CancelledError:
+                        if disc_task.done():
+                            break
+                    except Exception:
+                        break
+                discovery_stopped = disc_task.done()
             wait_pending = getattr(self.fleet.router, "wait_pending_saves", None)
             if callable(wait_pending):
                 deadline = time.monotonic() + timeout
@@ -909,7 +1087,12 @@ class Handover:
                         break
                     except asyncio.CancelledError:
                         continue
-            from .supervisor import fence_relay_commits, wait_pending_relay_saves
+            from .supervisor import (
+                clear_handover_pending,
+                fence_relay_commits,
+                wait_pending_relay_saves,
+                write_handover_pending,
+            )
 
             relay_deadline = time.monotonic() + timeout
             while True:
@@ -921,6 +1104,69 @@ class Handover:
                     break
                 except asyncio.CancelledError:
                     continue
+            commit_token = self._handover_token
+            dirty_relay = self._relay_state_is_dirty()
+            if commit_token is None and dirty_relay:
+                token = "%d:%d:%s" % (os.getpid(), time.time_ns(), uuid.uuid4().hex)
+                arm_deadline = time.monotonic() + timeout
+                while True:
+                    remaining = arm_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    cancel_event = threading.Event()
+                    try:
+                        armed = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                write_handover_pending, self.fleet.args, token, cancel_event
+                            ),
+                            timeout=remaining,
+                        )
+                        if armed:
+                            commit_token = token
+                            self._handover_token = token
+                        break
+                    except (OSError, asyncio.TimeoutError):
+                        cancel_event.set()
+                        break
+                    except asyncio.CancelledError:
+                        cancel_event.set()
+                        continue
+            need_final_flush = bool(commit_token) or dirty_relay
+            relay_flushed = True
+            if need_final_flush:
+                if not supervisor_stopped or not discovery_stopped:
+                    relay_flushed = False
+                else:
+                    flush_deadline = time.monotonic() + timeout
+                    relay_flushed = False
+                    while True:
+                        remaining = flush_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            relay_flushed = await self._flush_relay_jobs(
+                                allow_retired=True,
+                                only_if_dirty=not bool(commit_token),
+                                handover_commit=commit_token,
+                                timeout=remaining,
+                            )
+                            break
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            LOG.warning(
+                                "handover: final dirty relay flush failed before lock release",
+                                exc_info=True,
+                            )
+                            relay_flushed = False
+                            break
+                    if not relay_flushed:
+                        LOG.warning(
+                            "handover: final relay state flush did not complete within %.1fs; "
+                            "leaving handover pending marker armed and holding supervisor lock "
+                            "until process exit",
+                            timeout,
+                        )
             relay_fenced = False
             relay_fence_deadline = time.monotonic() + timeout
             while True:
@@ -938,23 +1184,58 @@ class Handover:
                     break
                 except asyncio.CancelledError:
                     continue
-            if not supervisor_stopped:
-                # A lifecycle subprocess may still be shutting down. Keep flock
-                # held until os._exit(0) ends this process so the successor
-                # cannot overlap with an in-flight command.
+            if not supervisor_stopped or not discovery_stopped:
+                # A lifecycle subprocess or discovery sweep may still be running.
+                # Keep flock held and handover pending marker armed until os._exit(0)
+                # ends this process so the successor cannot take over an unfinalized ledger.
                 return
-            if not fenced or not relay_fenced:
-                # A worker thread may still be inside os.replace(). Keep flock
-                # held until os._exit(0) terminates the thread and releases the
-                # lock atomically, preventing any overwrite of the successor.
+            if not fenced or not relay_fenced or not relay_flushed:
+                # A worker thread may still be inside os.replace() or final dirty
+                # relay state failed to persist. Keep flock held and handover
+                # pending marker armed until os._exit(0) terminates this process.
                 LOG.warning(
-                    "handover: state commit fence did not complete within %.1fs "
-                    "(router=%s, relay=%s); holding supervisor lock until process exit",
+                    "handover: state commit/flush did not complete within %.1fs "
+                    "(router=%s, relay_flushed=%s, relay_fenced=%s); holding supervisor lock "
+                    "until process exit",
                     timeout,
                     fenced,
+                    relay_flushed,
                     relay_fenced,
                 )
                 return
+            if commit_token:
+                self._handover_token = None
+                clear_deadline = time.monotonic() + timeout
+                clear_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        clear_handover_pending,
+                        self.fleet.args,
+                        commit_token,
+                    )
+                )
+                marker_clear_done = False
+                while True:
+                    remaining = clear_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(asyncio.shield(clear_task), timeout=remaining)
+                        marker_clear_done = True
+                        break
+                    except asyncio.TimeoutError:
+                        break
+                    except asyncio.CancelledError:
+                        continue
+                if not marker_clear_done and not clear_task.done():
+                    # Background unlink thread may still be blocked inside os.unlink().
+                    # Keep flock held until os._exit(0) terminates this process so a
+                    # delayed unlink cannot delete the successor's next handover marker.
+                    LOG.warning(
+                        "handover: clearing handover pending marker did not finish within %.1fs; "
+                        "holding supervisor lock until process exit",
+                        timeout,
+                    )
+                    return
             lock.release()
         except OSError:
             # Nothing to do about it from here, and the listener is already

@@ -15,6 +15,7 @@
 """Slurm/fleetctl/serve.sh supervision, preemption recovery, and per-instance relay."""
 
 import asyncio
+import contextlib
 import fcntl
 import json
 import math
@@ -498,10 +499,17 @@ async def slurm_job_status(job_id):
     if code is None or code != 0:
         LOG.warning("cannot query successor %s: %s", job_id, out)
         return None
-    if not out:
+    if not out or not out.strip():
         return "GONE", ""
-    state, _, reason = out.splitlines()[0].partition("|")
-    return state.strip().upper(), reason.strip()
+    for line in out.splitlines():
+        if "|" not in line:
+            continue
+        state, _, reason = line.partition("|")
+        state = state.strip().upper().rstrip("+")
+        if state in _KNOWN_SLURM_STATES:
+            return state, reason.strip()
+    LOG.warning("unparsable squeue output for %s: %s", job_id, out)
+    return None
 
 
 # job id -> the PreemptTime last reported for it, so each notice is logged once.
@@ -548,6 +556,9 @@ async def slurm_preemption_notice(job_id):
     return found[0] if found is not None else None
 
 
+_SQUEUE_JOB_ID = re.compile(r"^\d+(?:[_.+]\d+)*$")
+
+
 async def find_untracked_job(fleet):
     """Newest queued job for this deployment that the fleet has no handle on."""
     name = os.path.basename(os.path.normpath(fleet.args.fleet_dir))
@@ -557,25 +568,127 @@ async def find_untracked_job(fleet):
     if code != 0:
         LOG.error("cannot reconcile %s by job name (rc=%s): %s", name, code, out)
         return None
-    known = set(fleet.backends) | ({fleet.pending[0]} if fleet.pending else set())
-    return next((job_id for job_id in out.split() if job_id not in known), None)
+    known = (
+        set(fleet.backends)
+        | ({fleet.pending[0]} if fleet.pending else set())
+        | set(_stop_released(fleet))
+    )
+    for line in out.splitlines():
+        job_id = line.strip()
+        if (
+            _SQUEUE_JOB_ID.match(job_id)
+            and job_id not in known
+            and not _job_owned_elsewhere(fleet, job_id)
+        ):
+            return job_id
+    return None
+
+
+def _is_healthy_backend(fleet, job_id):
+    backend = fleet.backends.get(job_id)
+    return backend is not None and getattr(backend, "healthy", False)
+
+
+def _active_recovery_jobs(fleet):
+    """Sorted recovery job IDs still owned by this pool and not confirmed released."""
+    released_done = _stop_released(fleet)
+    return [
+        jid
+        for jid in sorted(_recovery_jobs(fleet))
+        if jid not in released_done and not _job_owned_elsewhere(fleet, jid)
+    ]
+
+
+def _submit_timestamp(now, wall_start, mono_start):
+    """Advance `now` by elapsed await time when >= 1s so visibility grace starts at submit."""
+    elapsed = max(0.0, time.time() - wall_start, time.monotonic() - mono_start)
+    return now + elapsed if elapsed >= 1.0 else now
 
 
 async def submit_successor(fleet, now, label):
-    fleet.last_submit = now
-    code, out = await run_serve_sh(fleet, "submit", "--yaml", fleet.args.yaml, "--label", label)
-    match = re.search(r"Submitted batch job (\d+)", out)
-    if code == 0 and match:
-        fleet.pending = (match.group(1), now)
-        LOG.info("successor submitted: job %s", match.group(1))
-        return True
-    LOG.error("submit failed (rc=%d): %s", code, out)
-    job_id = await find_untracked_job(fleet)
-    if job_id is None:
+    if getattr(fleet, "stopped", False):
         return False
-    fleet.pending = (job_id, now)
-    LOG.warning("adopted %s: submit reported failure but the job exists", job_id)
-    return True
+    if label != "start" and (
+        _reclaim_gate(fleet).paused or getattr(_pool_state_obj(fleet), "_starting", False)
+    ):
+        return False
+    gen = _lifecycle_gen(fleet)
+    wall_start = time.time()
+    mono_start = time.monotonic()
+    fleet.last_submit = now
+    waiter = _begin_inflight_submit(fleet)
+    cleanup_result = ([], [])
+    try:
+        code, out = await run_serve_sh(fleet, "submit", "--yaml", fleet.args.yaml, "--label", label)
+        if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+            # Only cancel job IDs explicitly reported by this submission;
+            # never call find_untracked_job() which could match an unrelated job.
+            await _cancel_jobs_submitted_after_stop(
+                fleet, out, f"submit_successor ({label})", cleanup_result
+            )
+            return False
+        raw_explicit_jobs = _extract_submitted_jobs(out)
+        if raw_explicit_jobs:
+            explicit_jobs = [
+                jid for jid in raw_explicit_jobs if not _job_owned_elsewhere(fleet, jid)
+            ]
+            if not explicit_jobs:
+                LOG.warning(
+                    "ignoring submitted job id(s) %s owned elsewhere",
+                    ", ".join(raw_explicit_jobs),
+                )
+                return False
+            submit_ts = _submit_timestamp(now, wall_start, mono_start)
+            prev_pending = fleet.pending
+            if (
+                prev_pending
+                and prev_pending[0] != explicit_jobs[-1]
+                and not _is_healthy_backend(fleet, prev_pending[0])
+                and not _job_owned_elsewhere(fleet, prev_pending[0])
+            ):
+                _recovery_jobs(fleet)[prev_pending[0]] = prev_pending[1]
+            fleet.pending = (explicit_jobs[-1], submit_ts)
+            _pool_state_obj(fleet)._last_submitted_job = explicit_jobs[-1]
+            _stop_released(fleet).discard(explicit_jobs[-1])
+            for extra_id in explicit_jobs[:-1]:
+                if not _is_healthy_backend(fleet, extra_id) and not _job_owned_elsewhere(
+                    fleet, extra_id
+                ):
+                    _recovery_jobs(fleet)[extra_id] = submit_ts
+            if code == 0:
+                LOG.info("successor submitted: job %s", explicit_jobs[-1])
+            else:
+                LOG.warning(
+                    "submit reported rc=%d after submitting job %s: %s",
+                    code,
+                    explicit_jobs[-1],
+                    out,
+                )
+            await save_relay_jobs(fleet)
+            return True
+        LOG.error("submit failed (rc=%d): %s", code, out)
+        job_id = await find_untracked_job(fleet)
+        if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+            return False
+        if job_id is None or not _is_valid_job_id(job_id) or _job_owned_elsewhere(fleet, job_id):
+            return False
+        submit_ts = _submit_timestamp(now, wall_start, mono_start)
+        prev_pending = fleet.pending
+        if (
+            prev_pending
+            and prev_pending[0] != job_id
+            and prev_pending[0] not in fleet.backends
+            and not _job_owned_elsewhere(fleet, prev_pending[0])
+        ):
+            _recovery_jobs(fleet)[prev_pending[0]] = prev_pending[1]
+        fleet.pending = (job_id, submit_ts)
+        _pool_state_obj(fleet)._last_submitted_job = job_id
+        _stop_released(fleet).discard(job_id)
+        LOG.warning("adopted %s: submit reported failure but the job exists", job_id)
+        await save_relay_jobs(fleet)
+        return True
+    finally:
+        _finish_inflight_submit(fleet, waiter, cleanup_result)
 
 
 async def release_job(fleet, job_id, run_dir):
@@ -590,6 +703,11 @@ async def release_job(fleet, job_id, run_dir):
             LOG.info("released %s via quit (%s)", job_id, run_dir)
             return True
         LOG.warning("quit %s failed (rc=%s): %s; falling back to scancel", job_id, code, out)
+    if _job_owned_elsewhere(fleet, job_id):
+        return None
+    if not _is_valid_job_id(str(job_id)):
+        LOG.error("refusing to scancel invalid job id: %r", job_id)
+        return False
     code, out = await run_slurm_command("scancel", job_id)
     if code == 0:
         LOG.info("released %s via scancel", job_id)
@@ -598,45 +716,655 @@ async def release_job(fleet, job_id, run_dir):
     return False
 
 
+def _pool_state_obj(fleet):
+    """Return the underlying Fleet or Pool object holding per-pool mutable state."""
+    return fleet.state if isinstance(fleet, PoolView) else fleet
+
+
+def _lifecycle_lock(fleet):
+    """Per-pool asyncio.Lock (per event loop) serializing start_server and stop_server."""
+    state = _pool_state_obj(fleet)
+    locks = getattr(state, "_lifecycle_locks", None)
+    if locks is None:
+        locks = weakref.WeakKeyDictionary()
+        state._lifecycle_locks = locks
+    loop = asyncio.get_running_loop()
+    lock = locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[loop] = lock
+    return lock
+
+
+def _active_releases(fleet):
+    """Per-pool map of job_id -> Future for in-flight deduplicated release_job calls."""
+    state = _pool_state_obj(fleet)
+    active = getattr(state, "_active_releases", None)
+    if active is None:
+        active = {}
+        state._active_releases = active
+    return active
+
+
+def _lifecycle_gen(fleet):
+    """Per-pool monotonic counter bumped on every stop_server and start_server."""
+    return getattr(_pool_state_obj(fleet), "_lifecycle_gen", 0)
+
+
+def _bump_lifecycle_gen(fleet):
+    state = _pool_state_obj(fleet)
+    gen = getattr(state, "_lifecycle_gen", 0) + 1
+    state._lifecycle_gen = gen
+    return gen
+
+
+def _stop_release_cache(fleet):
+    """Per-stop-call map of job_id -> bool caching both success and failure outcomes."""
+    state = _pool_state_obj(fleet)
+    cache = getattr(state, "_stop_release_cache", None)
+    if cache is None:
+        cache = {}
+        state._stop_release_cache = cache
+    return cache
+
+
+def _stop_released(fleet):
+    """Per-pool set of job_ids confirmed released by stop_server and not yet gone."""
+    state = _pool_state_obj(fleet)
+    done = getattr(state, "_stop_released", None)
+    if done is None:
+        done = set()
+        state._stop_released = done
+    return done
+
+
+def _failed_releases(fleet):
+    """Per-pool set of job_ids whose stop_server release failed (exempt from 6h TTL)."""
+    state = _pool_state_obj(fleet)
+    failed = getattr(state, "_failed_releases", None)
+    if failed is None:
+        failed = set()
+        state._failed_releases = failed
+    return failed
+
+
+def _transferred_jobs(fleet):
+    """Per-pool set of job IDs observed owned by another pool or marked manual.
+
+    Shared across start_server, stop_server, and _supervise_pool so concurrent
+    pruning never loses track of a transfer if the other pool's registration
+    vanishes during an await.
+    """
+    state = _pool_state_obj(fleet)
+    transferred = getattr(state, "_transferred_jobs", None)
+    if transferred is None:
+        transferred = set()
+        state._transferred_jobs = transferred
+    return transferred
+
+
+def _job_owned_elsewhere(fleet, job_id):
+    """Return True if job_id is registered as manual / another pool, or was observed transferred.
+
+    Records a per-pool tombstone on first observation so concurrent pruning never
+    loses a transfer if the other pool's registration vanishes mid-await; clears
+    the tombstone only if job_id re-registers as a managed backend of this pool.
+    """
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    pool_name = fleet.name if isinstance(fleet, PoolView) else DEFAULT_POOL
+    backend = getattr(root, "backends", {}).get(job_id)
+    transferred = _transferred_jobs(fleet)
+    if backend is not None:
+        if getattr(backend, "manual", False) or getattr(backend, "pool", DEFAULT_POOL) != pool_name:
+            transferred.add(job_id)
+            return True
+        transferred.discard(job_id)
+        return False
+    return job_id in transferred
+
+
+def _legacy_relay_jobs(fleet):
+    """Per-pool set of relay job IDs loaded from a pre-deployment-ID ledger."""
+    state = _pool_state_obj(fleet)
+    jobs = getattr(state, "_legacy_relay_jobs", None)
+    if jobs is None:
+        jobs = set()
+        state._legacy_relay_jobs = jobs
+    return jobs
+
+
+def _forget_transferred_job(fleet, job_id):
+    """Drop all lifecycle tracking for a job now owned by another pool or marked manual."""
+    _transferred_jobs(fleet).add(job_id)
+    if getattr(fleet, "pending", None) and fleet.pending[0] == job_id:
+        fleet.pending = None
+    _recovery_jobs(fleet).pop(job_id, None)
+    _failed_releases(fleet).discard(job_id)
+    _stop_released(fleet).discard(job_id)
+    _stop_release_cache(fleet).pop(job_id, None)
+    _legacy_relay_jobs(fleet).discard(job_id)
+    relay_jobs = getattr(fleet, "relay_jobs", None)
+    if relay_jobs:
+        for label, entry in list(relay_jobs.items()):
+            if isinstance(entry, (list, tuple)) and entry and str(entry[0]) == job_id:
+                relay_jobs.pop(label, None)
+
+
+def _prune_transferred_jobs(fleet, extra_ids=()):
+    """Remove any tracked pending/recovery/relay/failed/released/extra jobs owned elsewhere.
+
+    Also snapshots any manual or other-pool backends currently visible in
+    root.backends into this pool's tombstone set so concurrent stop/start tasks
+    never miss a transient transfer whose registration vanishes mid-await.
+    Returns the set of tracked/extra job IDs observed transferred.
+    """
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    pool_name = fleet.name if isinstance(fleet, PoolView) else DEFAULT_POOL
+    transferred = _transferred_jobs(fleet)
+    for jid, backend in list(getattr(root, "backends", {}).items()):
+        if getattr(backend, "manual", False) or getattr(backend, "pool", DEFAULT_POOL) != pool_name:
+            transferred.add(jid)
+        else:
+            transferred.discard(jid)
+
+    pruned_ids = set()
+    dirty = False
+    if getattr(fleet, "pending", None) and _job_owned_elsewhere(fleet, fleet.pending[0]):
+        jid = fleet.pending[0]
+        _forget_transferred_job(fleet, jid)
+        pruned_ids.add(jid)
+        dirty = True
+    for jid in list(_recovery_jobs(fleet)):
+        if _job_owned_elsewhere(fleet, jid):
+            _forget_transferred_job(fleet, jid)
+            pruned_ids.add(jid)
+            dirty = True
+    relay_jobs = getattr(fleet, "relay_jobs", None)
+    if relay_jobs:
+        for label, entry in list(relay_jobs.items()):
+            jid = str(entry[0]) if isinstance(entry, (list, tuple)) and entry else None
+            if jid and _job_owned_elsewhere(fleet, jid):
+                _forget_transferred_job(fleet, jid)
+                relay_jobs.pop(label, None)
+                pruned_ids.add(jid)
+                dirty = True
+    for jid in list(_failed_releases(fleet)) + list(_stop_released(fleet)):
+        if _job_owned_elsewhere(fleet, jid):
+            _forget_transferred_job(fleet, jid)
+            pruned_ids.add(jid)
+            dirty = True
+    for jid in extra_ids:
+        if _job_owned_elsewhere(fleet, jid):
+            _forget_transferred_job(fleet, jid)
+            pruned_ids.add(jid)
+    if dirty:
+        _pool_state_obj(fleet)._relay_save_dirty = True
+    return pruned_ids
+
+
+async def _deduped_release_job(fleet, job_id, run_dir):
+    """Release job_id once per stop_server cycle; returns None if owned elsewhere."""
+    if _job_owned_elsewhere(fleet, job_id):
+        _forget_transferred_job(fleet, job_id)
+        return None
+    cache = _stop_release_cache(fleet)
+    if job_id in cache:
+        return cache[job_id]
+    active = _active_releases(fleet)
+    existing = active.get(job_id)
+    if existing is not None and not existing.done():
+        return await asyncio.shield(existing)
+    gen = _lifecycle_gen(fleet)
+    fut = asyncio.get_running_loop().create_future()
+    active[job_id] = fut
+    result = False
+    try:
+        if _job_owned_elsewhere(fleet, job_id):
+            _forget_transferred_job(fleet, job_id)
+            result = None
+            return None
+        res = await release_job(fleet, job_id, run_dir)
+        if res is None:
+            _forget_transferred_job(fleet, job_id)
+            result = None
+            return None
+        result = bool(res)
+        if _lifecycle_gen(fleet) == gen:
+            cache[job_id] = result
+            if result:
+                _stop_released(fleet).add(job_id)
+                _failed_releases(fleet).discard(job_id)
+        return result
+    except Exception as exc:
+        LOG.error("releasing %s raised: %r", job_id, exc)
+        if _lifecycle_gen(fleet) == gen:
+            cache[job_id] = False
+        return False
+    finally:
+        active.pop(job_id, None)
+        if not fut.done():
+            fut.set_result(result)
+
+
+def _job_terminated_in_slurm(status, submitted_at, now):
+    """Return True when `status` confirms a job ended, honoring visibility grace for GONE."""
+    if status is None:
+        return False
+    job_state = status[0]
+    if job_state not in _TERMINATED_SLURM_STATES:
+        return False
+    if (
+        job_state == "GONE"
+        and submitted_at is not None
+        and now - submitted_at < PENDING_VISIBILITY_GRACE
+    ):
+        return False
+    return True
+
+
+def _active_relay_jobs(fleet):
+    """Verified non-legacy (label, job_id, submitted_at) relay entries still owned by this pool."""
+    released_done = _stop_released(fleet)
+    legacy_set = _legacy_relay_jobs(fleet)
+    entries = []
+    for label, entry in list(getattr(fleet, "relay_jobs", {}).items()):
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+            continue
+        jid = str(entry[0])
+        try:
+            submitted = float(entry[1])
+        except (TypeError, ValueError):
+            continue
+        if jid in released_done or jid in legacy_set or _job_owned_elsewhere(fleet, jid):
+            continue
+        entries.append((label, jid, submitted))
+    return entries
+
+
 async def start_server(fleet):
     """POST /_gateway/start_server: get a serving job going if there is none."""
-    fleet.stopped = False
-    if fleet.backends or fleet.pending:
-        # Name the job being adopted: the one still loading if there is one,
-        # else the one taking traffic, else whatever registered.
-        if fleet.pending:
-            job_id = fleet.pending[0]
-        else:
-            job_id = fleet.active or sorted(fleet.backends)[0]
-        LOG.info("start_server: a serving job is already present (%s)", job_id)
-        return 200, {"action": "adopted", "job_id": job_id, "active": fleet.active}
-    if await submit_successor(fleet, time.time(), "start"):
-        return 200, {
-            "action": "submitted",
-            "job_id": fleet.pending[0],
-            "active": None,
-            "message": "queued; poll /_gateway/health until status is ok",
-        }
-    return 503, {
-        "action": "submit_failed",
-        "job_id": None,
-        "active": None,
-        "message": "sbatch refused the job; the gateway log has its output",
-    }
+    async with _lifecycle_lock(fleet):
+        root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+        if getattr(root, "_takeover_pending", False):
+            return 409, {
+                "action": "takeover_pending",
+                "job_id": None,
+                "active": getattr(fleet, "active", None),
+                "error": "supervisor takeover pending; relay ledger is unconfirmed",
+            }
+        pool_name = fleet.name if isinstance(fleet, PoolView) else DEFAULT_POOL
+        state = _pool_state_obj(fleet)
+        state._starting = True
+        try:
+            was_stopped = bool(getattr(fleet, "stopped", False))
+            fleet.stopped = False
+            _stop_release_cache(fleet).clear()
+            pruned = bool(_prune_transferred_jobs(fleet))
+            if was_stopped:
+                if not await save_relay_jobs(fleet):
+                    await wait_pending_relay_saves(root, timeout=5.0)
+                    last_saved = getattr(root, "_last_saved_relay_state", None)
+                    persisted_cleared = last_saved is not None and not last_saved[5].get(
+                        pool_name, True
+                    )
+                    if not persisted_cleared:
+                        fleet.stopped = True
+                        return 503, {
+                            "action": "start_failed",
+                            "job_id": None,
+                            "active": None,
+                            "message": "could not persist cleared stopped state; retry start_server",
+                        }
+                else:
+                    pruned = False
+
+            def _snapshot_adoptable():
+                nonlocal pruned
+                if _prune_transferred_jobs(fleet):
+                    pruned = True
+                released_done = _stop_released(fleet)
+                if fleet.pending and fleet.pending[0] in released_done:
+                    fleet.pending = None
+                    pruned = True
+                return {jid: b for jid, b in fleet.backends.items() if jid not in released_done}
+
+            adoptable = _snapshot_adoptable()
+            if not adoptable and not fleet.pending:
+                # Wait for any supervisor submit already in flight so start_server
+                # adopts its job instead of submitting a duplicate GPU allocation.
+                while True:
+                    in_flight = [w for w in list(_inflight_submits(fleet)) if not w.done()]
+                    if not in_flight:
+                        break
+                    await asyncio.gather(
+                        *[asyncio.shield(w) for w in in_flight], return_exceptions=True
+                    )
+                adoptable = _snapshot_adoptable()
+            failed_rel = _failed_releases(fleet)
+            live_tracked = None
+            while True:
+                adoptable = _snapshot_adoptable()
+                if not adoptable and fleet.pending and fleet.pending[0] in failed_rel:
+                    p_id, p_ts = fleet.pending
+                    query_now = time.time()
+                    if query_now - p_ts >= PENDING_VISIBILITY_GRACE:
+                        status = await slurm_job_status(p_id)
+                        pruned_now = _prune_transferred_jobs(fleet)
+                        if pruned_now:
+                            pruned = True
+                        if p_id in pruned_now or _job_owned_elsewhere(fleet, p_id):
+                            _forget_transferred_job(fleet, p_id)
+                            if fleet.pending and fleet.pending[0] == p_id:
+                                fleet.pending = None
+                            pruned = True
+                        elif _job_terminated_in_slurm(status, p_ts, query_now):
+                            if fleet.pending and fleet.pending[0] == p_id:
+                                fleet.pending = None
+                            _recovery_jobs(fleet).pop(p_id, None)
+                            failed_rel.discard(p_id)
+                            pruned = True
+                        elif status is not None:
+                            failed_rel.discard(p_id)
+                            pruned = True
+                    adoptable = _snapshot_adoptable()
+                if not adoptable and not fleet.pending and live_tracked is None:
+                    rec_jobs = _recovery_jobs(fleet)
+                    for jid in _active_recovery_jobs(fleet):
+                        if jid not in rec_jobs:
+                            continue
+                        submitted_at = rec_jobs.get(jid)
+                        query_now = time.time()
+                        if (
+                            submitted_at is not None
+                            and query_now - submitted_at < PENDING_VISIBILITY_GRACE
+                        ):
+                            live_tracked = jid
+                            break
+                        status = await slurm_job_status(jid)
+                        pruned_now = _prune_transferred_jobs(fleet)
+                        if pruned_now:
+                            pruned = True
+                        if jid in pruned_now or _job_owned_elsewhere(fleet, jid):
+                            _forget_transferred_job(fleet, jid)
+                            pruned = True
+                            continue
+                        if _job_terminated_in_slurm(status, submitted_at, query_now):
+                            rec_jobs.pop(jid, None)
+                            failed_rel.discard(jid)
+                            pruned = True
+                            continue
+                        live_tracked = jid
+                        if status is not None and jid in failed_rel:
+                            failed_rel.discard(jid)
+                            pruned = True
+                        break
+                    if live_tracked is None:
+                        for label, jid, submitted_at in _active_relay_jobs(fleet):
+                            cur_entry = getattr(fleet, "relay_jobs", {}).get(label)
+                            if cur_entry is None or str(cur_entry[0]) != jid:
+                                continue
+                            query_now = time.time()
+                            if query_now - submitted_at < PENDING_VISIBILITY_GRACE:
+                                live_tracked = jid
+                                break
+                            status = await slurm_job_status(jid)
+                            pruned_now = _prune_transferred_jobs(fleet)
+                            if pruned_now:
+                                pruned = True
+                            if jid in pruned_now or _job_owned_elsewhere(fleet, jid):
+                                _forget_transferred_job(fleet, jid)
+                                pruned = True
+                                continue
+                            if _job_terminated_in_slurm(status, submitted_at, query_now):
+                                cur = getattr(fleet, "relay_jobs", {}).get(label)
+                                if cur is not None and str(cur[0]) == jid:
+                                    fleet.relay_jobs.pop(label, None)
+                                failed_rel.discard(jid)
+                                pruned = True
+                                continue
+                            live_tracked = jid
+                            if status is not None and jid in failed_rel:
+                                failed_rel.discard(jid)
+                                pruned = True
+                            break
+                if _prune_transferred_jobs(fleet):
+                    pruned = True
+                if pruned:
+                    await save_relay_jobs(fleet)
+                    pruned = False
+                if not adoptable and not fleet.pending:
+                    # Re-read current fleet state after all Slurm/disk awaits in case
+                    # discovery registered a backend or another submit landed meanwhile.
+                    while True:
+                        in_flight = [w for w in list(_inflight_submits(fleet)) if not w.done()]
+                        if not in_flight:
+                            break
+                        await asyncio.gather(
+                            *[asyncio.shield(w) for w in in_flight], return_exceptions=True
+                        )
+                if _prune_transferred_jobs(fleet):
+                    pruned = True
+                adoptable = _snapshot_adoptable()
+                if live_tracked and _job_owned_elsewhere(fleet, live_tracked):
+                    _forget_transferred_job(fleet, live_tracked)
+                    live_tracked = None
+                    pruned = True
+                if pruned:
+                    continue
+                if (
+                    not adoptable
+                    and not fleet.pending
+                    and live_tracked is None
+                    and (_active_recovery_jobs(fleet) or _active_relay_jobs(fleet))
+                ):
+                    continue
+                break
+            if adoptable:
+                rec_jobs = _recovery_jobs(fleet)
+                failed_rel = _failed_releases(fleet)
+                for jid, b in adoptable.items():
+                    if getattr(b, "healthy", False):
+                        rec_jobs.pop(jid, None)
+                        failed_rel.discard(jid)
+            if adoptable or fleet.pending or live_tracked:
+                # Name the job being adopted: the one still loading if there is one,
+                # else the one taking traffic, else whatever registered or recovering.
+                if fleet.pending:
+                    job_id = fleet.pending[0]
+                elif adoptable:
+                    active = fleet.active if fleet.active in adoptable else None
+                    job_id = active or sorted(adoptable)[0]
+                else:
+                    job_id = live_tracked
+                LOG.info("start_server: a serving job is already present (%s)", job_id)
+                return 200, {"action": "adopted", "job_id": job_id, "active": fleet.active}
+            if await submit_successor(fleet, time.time(), "start"):
+                job_id = (
+                    fleet.pending[0]
+                    if fleet.pending
+                    else getattr(state, "_last_submitted_job", None)
+                )
+                return 200, {
+                    "action": "submitted",
+                    "job_id": job_id,
+                    "active": None,
+                    "message": "queued; poll /_gateway/health until status is ok",
+                }
+            return 503, {
+                "action": "submit_failed",
+                "job_id": None,
+                "active": None,
+                "message": "sbatch refused the job; the gateway log has its output",
+            }
+        finally:
+            state._starting = False
+
+
+def _inflight_submits(fleet):
+    """Per-pool set of short-lived Futures tracking in-flight submit + cleanup."""
+    state = _pool_state_obj(fleet)
+    waiters = getattr(state, "_inflight_submits", None)
+    if waiters is None:
+        waiters = set()
+        state._inflight_submits = waiters
+    return waiters
+
+
+def _recovery_jobs(fleet):
+    """Per-pool dict of recovery-submitted job_id -> timestamp awaiting registration."""
+    state = _pool_state_obj(fleet)
+    jobs = getattr(state, "recovery_jobs", None)
+    if jobs is None:
+        jobs = {}
+        state.recovery_jobs = jobs
+    return jobs
+
+
+def _begin_inflight_submit(fleet):
+    waiter = asyncio.get_running_loop().create_future()
+    _inflight_submits(fleet).add(waiter)
+    return waiter
+
+
+def _finish_inflight_submit(fleet, waiter, result=([], [])):
+    _inflight_submits(fleet).discard(waiter)
+    if not waiter.done():
+        waiter.set_result((list(result[0]), list(result[1])))
+
+
+def _extract_submitted_jobs(output):
+    text = output or ""
+    return list(
+        dict.fromkeys(SUBMITTED_JOB.findall(text) + re.findall(r"Submitted batch job (\d+)", text))
+    )
+
+
+async def _cancel_jobs_submitted_after_stop(fleet, output, context, result_lists=None):
+    """Cancel any Slurm jobs created by a submit that raced with stop_server()."""
+    if result_lists is None:
+        result_lists = ([], [])
+    cancelled, failed = result_lists
+    jobs = [j for j in _extract_submitted_jobs(output) if not _job_owned_elsewhere(fleet, j)]
+    now = time.time()
+    rec_jobs = _recovery_jobs(fleet)
+    skipped = set()
+    # Persist all candidate IDs before any await so cancellation/exceptions never drop them.
+    for job_id in jobs:
+        rec_jobs[job_id] = now
+    try:
+        for job_id in jobs:
+            # Re-check ownership right before each release in case job_id registered
+            # in another pool or became manual while an earlier job was releasing.
+            if _job_owned_elsewhere(fleet, job_id):
+                skipped.add(job_id)
+                _forget_transferred_job(fleet, job_id)
+                continue
+            LOG.warning(
+                "%s%s finished after stop_server; cancelling race-submitted job %s",
+                pool_tag(fleet),
+                context,
+                job_id,
+            )
+            run_dir = ""
+            backend = fleet.backends.get(job_id)
+            if backend is not None and not getattr(backend, "manual", False):
+                run_dir = trusted_run_dir(fleet, backend)
+            try:
+                ok = await _deduped_release_job(fleet, job_id, run_dir)
+            except Exception as exc:
+                LOG.error("cancelling race-submitted job %s raised: %r", job_id, exc)
+                ok = False
+            if ok is None:
+                skipped.add(job_id)
+                _forget_transferred_job(fleet, job_id)
+            elif ok:
+                if job_id not in cancelled:
+                    cancelled.append(job_id)
+                rec_jobs.pop(job_id, None)
+            else:
+                if job_id not in failed:
+                    failed.append(job_id)
+                rec_jobs[job_id] = now
+    finally:
+        # Ensure any job still uncancelled (e.g. CancelledError mid-loop) is reported
+        # as failed to waiting stop_server callers and retained in recovery_jobs.
+        for job_id in jobs:
+            if job_id in skipped or _job_owned_elsewhere(fleet, job_id):
+                _forget_transferred_job(fleet, job_id)
+                continue
+            if job_id not in cancelled and job_id not in failed:
+                failed.append(job_id)
+                rec_jobs[job_id] = now
+    return cancelled, failed
 
 
 async def stop_server(fleet):
     """POST /_gateway/stop_server: release every serving job, keep the gateway."""
+    async with _lifecycle_lock(fleet):
+        return await _stop_server_locked(fleet)
+
+
+async def _stop_server_locked(fleet):
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    if getattr(root, "_takeover_pending", False):
+        return 409, {
+            "released": [],
+            "failed": [],
+            "active": getattr(fleet, "active", None),
+            "error": "supervisor takeover pending; relay ledger is unconfirmed",
+        }
+    state = _pool_state_obj(fleet)
+    was_stopped = bool(getattr(fleet, "stopped", False))
+    _bump_lifecycle_gen(fleet)
+    _stop_release_cache(fleet).clear()
     targets = []
-    if fleet.pending and fleet.pending[0] not in fleet.backends:
-        # Submitted but never registered, so scancel is the only handle on it.
-        targets.append((fleet.pending[0], ""))
-    targets.extend(
-        (job_id, trusted_run_dir(fleet, b))
-        for job_id, b in sorted(fleet.backends.items())
-        if not getattr(b, "manual", False)
-    )
-    fleet.pending = None
+    seen_targets = set()
+    stale_relay_removed = False
+    stale_rec_removed = False
+    pending_id = fleet.pending[0] if fleet.pending else None
+    if pending_id and pending_id not in fleet.backends:
+        if _job_owned_elsewhere(fleet, pending_id):
+            _forget_transferred_job(fleet, pending_id)
+            fleet.pending = None
+            pending_id = None
+        else:
+            # Submitted but never registered, so scancel is the only handle on it.
+            targets.append((pending_id, ""))
+            seen_targets.add(pending_id)
+    relay_jobs = getattr(fleet, "relay_jobs", None)
+    legacy_relay = _legacy_relay_jobs(fleet)
+    relay_by_job = {}
+    if relay_jobs:
+        for label, (job_id, _) in sorted(list(relay_jobs.items())):
+            if _job_owned_elsewhere(fleet, job_id):
+                _forget_transferred_job(fleet, job_id)
+                relay_jobs.pop(label, None)
+                stale_relay_removed = True
+                continue
+            if job_id in legacy_relay and job_id not in fleet.backends:
+                # Loaded from a pre-deployment-ID ledger without ownership proof;
+                # drop local tracking rather than risking scancel on another deployment.
+                relay_jobs.pop(label, None)
+                legacy_relay.discard(job_id)
+                stale_relay_removed = True
+                continue
+            relay_by_job.setdefault(job_id, []).append(label)
+            if job_id not in fleet.backends and job_id not in seen_targets:
+                targets.append((job_id, ""))
+                seen_targets.add(job_id)
+    rec_jobs = _recovery_jobs(fleet)
+    for job_id in sorted(list(rec_jobs)):
+        if _job_owned_elsewhere(fleet, job_id):
+            _forget_transferred_job(fleet, job_id)
+            stale_rec_removed = True
+            continue
+        if job_id not in fleet.backends and job_id not in seen_targets:
+            targets.append((job_id, ""))
+            seen_targets.add(job_id)
+    for job_id, b in sorted(fleet.backends.items()):
+        if not getattr(b, "manual", False) and job_id not in seen_targets:
+            targets.append((job_id, trusted_run_dir(fleet, b)))
+            seen_targets.add(job_id)
     # The supervisor resubmits whenever a fleet that once had a backend goes
     # empty, which is exactly what is about to happen. Recorded in its own flag
     # rather than by clearing ever_active: the job being released stays
@@ -653,34 +1381,201 @@ async def stop_server(fleet):
     fleet._synced_quitting.clear()
     fleet.reclaim_retry.clear()
     fleet.superseded.clear()
+    fleet.lost.clear()
     # Stop routing before the servers go down: a clean 503 beats a truncated
     # response mid-stream.
     fleet.active = None
-    if had_quitting:
-        await save_relay_jobs(fleet)
+
+    # Snapshot in-flight submit Futures before releasing so we wait until any
+    # concurrent recovery/relay/successor submit AND its post-stop scancel finish.
+    inflight_waiters = [w for w in list(_inflight_submits(fleet)) if not w.done()]
 
     outcomes = await asyncio.gather(
-        *[release_job(fleet, job_id, run_dir) for job_id, run_dir in targets],
+        *[_deduped_release_job(fleet, job_id, run_dir) for job_id, run_dir in targets],
         return_exceptions=True,
     )
     released, failed = [], []
+    released_set = set()
     for (job_id, _), outcome in zip(targets, outcomes):
+        if outcome is None:
+            _forget_transferred_job(fleet, job_id)
+            stale_rec_removed = True
+            continue
         if isinstance(outcome, BaseException):
             LOG.error("releasing %s raised: %r", job_id, outcome)
-        (released if outcome is True else failed).append(job_id)
+            failed.append(job_id)
+        elif outcome is True:
+            released.append(job_id)
+            released_set.add(job_id)
+        else:
+            failed.append(job_id)
+
+    while True:
+        more = [
+            w for w in list(_inflight_submits(fleet)) if not w.done() and w not in inflight_waiters
+        ]
+        pending_waiters = [w for w in inflight_waiters + more if not w.done()]
+        inflight_waiters.extend(more)
+        if not pending_waiters:
+            break
+        # Shield shared Futures so cancelling one stop_server request never
+        # cancels completion notification for another caller.
+        await asyncio.gather(
+            *[asyncio.shield(w) for w in pending_waiters],
+            return_exceptions=True,
+        )
+
+    for w in inflight_waiters:
+        if w.done() and not w.cancelled():
+            exc = w.exception()
+            if exc is not None:
+                LOG.error("in-flight submit cleanup raised: %r", exc)
+                continue
+            c_ok, c_fail = w.result()
+            for job_id in c_ok:
+                if job_id not in released_set:
+                    released.append(job_id)
+                    released_set.add(job_id)
+            for job_id in c_fail:
+                if job_id not in released_set and job_id not in failed:
+                    failed.append(job_id)
+
+    # Keep released and failed strictly disjoint even if concurrent cleanup paths raced,
+    # drop any job whose ownership transferred to another pool or manual mid-stop,
+    # and clear already-terminated jobs past visibility grace so stop_server does not
+    # return 502 forever on jobs Slurm has already removed.
+    backend_target_ids = {job_id for job_id, run_dir in targets if run_dir}
+
+    def _submitted_at_for(job_id, fallback_now):
+        if job_id in rec_jobs:
+            return rec_jobs[job_id]
+        if pending_id == job_id and fleet.pending:
+            return fleet.pending[1]
+        if job_id in relay_by_job:
+            ts_vals = [
+                float(relay_jobs[lbl][1]) for lbl in relay_by_job[job_id] if lbl in relay_jobs
+            ]
+            if ts_vals:
+                return min(ts_vals)
+        if job_id in backend_target_ids:
+            return 0.0
+        return fallback_now
+
+    still_failed = []
+    terminated_set = set()
+    transferred_set = _prune_transferred_jobs(fleet, extra_ids=failed)
+    if transferred_set:
+        stale_rec_removed = True
+    for job_id in failed:
+        if job_id in released_set or job_id in transferred_set:
+            continue
+        if _job_owned_elsewhere(fleet, job_id):
+            _forget_transferred_job(fleet, job_id)
+            transferred_set.add(job_id)
+            stale_rec_removed = True
+            continue
+        query_now = time.time()
+        submitted_at = _submitted_at_for(job_id, query_now)
+        if query_now - submitted_at >= PENDING_VISIBILITY_GRACE:
+            status = await slurm_job_status(job_id)
+            pruned_now = _prune_transferred_jobs(fleet, extra_ids=failed)
+            if pruned_now:
+                transferred_set |= pruned_now
+                stale_rec_removed = True
+            if job_id in transferred_set or _job_owned_elsewhere(fleet, job_id):
+                _forget_transferred_job(fleet, job_id)
+                transferred_set.add(job_id)
+                stale_rec_removed = True
+                continue
+            if _job_terminated_in_slurm(status, submitted_at, query_now):
+                terminated_set.add(job_id)
+                _stop_released(fleet).add(job_id)
+                stale_rec_removed = True
+                continue
+        still_failed.append(job_id)
+    pruned_tail = _prune_transferred_jobs(fleet, extra_ids=failed)
+    if pruned_tail:
+        transferred_set |= pruned_tail
+        stale_rec_removed = True
+    failed = [
+        jid
+        for jid in still_failed
+        if jid not in transferred_set and not _job_owned_elsewhere(fleet, jid)
+    ]
+
+    # Retain every failed release (including previously-registered backends whose
+    # heartbeat might expire before the next stop_server retry) in recovery_jobs
+    # and mark them exempt from the 6-hour relay TTL until released.
+    failed_rel = _failed_releases(fleet)
+    rec_changed = stale_rec_removed or bool(failed)
+    now_ts = time.time()
+    for job_id in failed:
+        if job_id not in rec_jobs:
+            rec_jobs[job_id] = _submitted_at_for(job_id, now_ts)
+        failed_rel.add(job_id)
+    cleaned_set = released_set | terminated_set
+    for job_id in cleaned_set:
+        failed_rel.discard(job_id)
+
+    # Only drop pending / relay_jobs / recovery_jobs entries once their release
+    # succeeded (or Slurm confirmed termination); retain failed job IDs so a
+    # subsequent stop_server retries them.
+    if pending_id and pending_id not in failed:
+        if fleet.pending and fleet.pending[0] == pending_id:
+            fleet.pending = None
+    relay_changed = stale_relay_removed
+    if relay_jobs:
+        for job_id, labels in relay_by_job.items():
+            if job_id not in failed:
+                for label in labels:
+                    if relay_jobs.get(label, (None,))[0] == job_id:
+                        relay_jobs.pop(label, None)
+                        relay_changed = True
+    for job_id in list(rec_jobs):
+        if job_id not in failed and job_id in cleaned_set:
+            rec_jobs.pop(job_id, None)
+            rec_changed = True
+
+    save_failed = False
+    dirty_before = getattr(root, "_relay_save_dirty", False) or getattr(
+        state, "_relay_save_dirty", False
+    )
+    last_saved = getattr(root, "_last_saved_relay_state", None)
+    snapshot_changed = last_saved is None or _relay_state_snapshot(root) != last_saved
+    if (
+        had_quitting
+        or relay_changed
+        or rec_changed
+        or not was_stopped
+        or dirty_before
+        or snapshot_changed
+    ):
+        saved = await save_relay_jobs(fleet)
+        if not saved:
+            await wait_pending_relay_saves(root, timeout=5.0)
+            saved = getattr(root, "_last_saved_relay_state", None) == _relay_state_snapshot(root)
+        if saved:
+            state._relay_save_dirty = False
+        else:
+            state._relay_save_dirty = True
+            save_failed = True
 
     LOG.info(
-        "stop_server: released %s (interrupted %d request(s))%s",
+        "stop_server: released %s (interrupted %d request(s))%s%s",
         ", ".join(released) or "nothing",
         inflight,
         "; FAILED on %s" % ", ".join(failed) if failed else "",
+        "; relay_jobs save failed" if save_failed else "",
     )
-    message = (
-        "could not stop %s; check it with squeue and scancel it by hand" % ", ".join(failed)
-        if failed
-        else "POST /_gateway/start_server to bring a serving job back"
-    )
-    return (502 if failed else 200), {
+    if failed:
+        message = "could not stop %s; check it with squeue and scancel it by hand" % ", ".join(
+            failed
+        )
+    elif save_failed:
+        message = "stopped jobs but failed to persist relay/recovery state; retry stop_server"
+    else:
+        message = "POST /_gateway/start_server to bring a serving job back"
+    return (502 if (failed or save_failed) else 200), {
         "action": "stopped",
         "released": released,
         "failed": failed,
@@ -1057,10 +1952,14 @@ def _release_cancel_fence(fence):
 
 async def supervise_pending(fleet, now):
     """Keep a submitted successor tracked until it is actually healthy."""
-    if not fleet.pending:
+    if not fleet.pending or getattr(fleet, "stopped", False):
         return
+    gen = _lifecycle_gen(fleet)
     pending_entry = fleet.pending
     job_id, submitted_at = pending_entry
+    if _job_owned_elsewhere(fleet, job_id):
+        fleet.pending = None
+        return
     backend = fleet.backends.get(job_id)
     root = getattr(fleet, "fleet", fleet)
     cancelled_meta = getattr(root, "cancelled_runs", {}).get(job_id)
@@ -1096,7 +1995,11 @@ async def supervise_pending(fleet, now):
         return
     if backend is not None and not backend.awaiting_rediscovery:
         if not backend.healthy and attempt_failed(backend):
-            if _supervisor_lock_retired(fleet):
+            if (
+                _supervisor_lock_retired(fleet)
+                or getattr(fleet, "stopped", False)
+                or _lifecycle_gen(fleet) != gen
+            ):
                 return
             expected_epoch = backend.health_epoch
             expected_identity = (backend.run_dir, backend.end_time, backend.run_id)
@@ -1108,7 +2011,12 @@ async def supervise_pending(fleet, now):
                 live_state,
                 live_attempt,
             ) = await _read_trusted_identity_and_state_async(fleet, backend)
-            if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
+            if (
+                _supervisor_lock_retired(fleet)
+                or getattr(fleet, "stopped", False)
+                or _lifecycle_gen(fleet) != gen
+                or fleet.pending != pending_entry
+            ):
                 return
             cur_backend = fleet.backends.get(job_id)
             if (
@@ -1140,6 +2048,9 @@ async def supervise_pending(fleet, now):
                 # Controller on disk has already moved on from this failed
                 # attempt (e.g. recovered or started a newer attempt).
                 return
+            if _job_owned_elsewhere(fleet, job_id):
+                fleet.pending = None
+                return
             LOG.warning("successor %s failed to start; restarting its retained allocation", job_id)
             run_dir = live_dir
             if run_dir:
@@ -1147,7 +2058,12 @@ async def supervise_pending(fleet, now):
                     run_dir, expected_state, live_run_id, live_attempt
                 )
                 code, out = await run_serve_sh(fleet, *restart_args)
-                if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
+                if (
+                    _supervisor_lock_retired(fleet)
+                    or getattr(fleet, "stopped", False)
+                    or _lifecycle_gen(fleet) != gen
+                    or fleet.pending != pending_entry
+                ):
                     return
             else:
                 code, out = 1, "no trusted run_dir for %s" % job_id
@@ -1173,7 +2089,12 @@ async def supervise_pending(fleet, now):
                     disk_state,
                     disk_attempt,
                 ) = await _read_trusted_identity_and_state_async(fleet, cur_backend)
-                if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
+                if (
+                    _supervisor_lock_retired(fleet)
+                    or getattr(fleet, "stopped", False)
+                    or _lifecycle_gen(fleet) != gen
+                    or fleet.pending != pending_entry
+                ):
                     return
                 cur_backend = fleet.backends.get(job_id)
                 if (
@@ -1233,7 +2154,15 @@ async def supervise_pending(fleet, now):
                     return
                 control_dir = cancel_fence[2]
                 try:
-                    if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
+                    if (
+                        _supervisor_lock_retired(fleet)
+                        or getattr(fleet, "stopped", False)
+                        or _lifecycle_gen(fleet) != gen
+                        or fleet.pending != pending_entry
+                    ):
+                        return
+                    if _job_owned_elsewhere(fleet, job_id):
+                        fleet.pending = None
                         return
                     cur_backend = fleet.backends.get(job_id)
                     if (
@@ -1285,7 +2214,11 @@ async def supervise_pending(fleet, now):
     status = await slurm_job_status(job_id)
     if status is None:
         return
-    if _supervisor_lock_retired(fleet):
+    if (
+        _supervisor_lock_retired(fleet)
+        or getattr(fleet, "stopped", False)
+        or _lifecycle_gen(fleet) != gen
+    ):
         return
     if fleet.pending != pending_entry or _pending_backend_active(fleet, job_id):
         return
@@ -1347,9 +2280,14 @@ async def supervise_pending(fleet, now):
         try:
             if (
                 _supervisor_lock_retired(fleet)
+                or getattr(fleet, "stopped", False)
+                or _lifecycle_gen(fleet) != gen
                 or fleet.pending != pending_entry
                 or _pending_backend_active(fleet, job_id)
             ):
+                return
+            if _job_owned_elsewhere(fleet, job_id):
+                fleet.pending = None
                 return
             LOG.warning(
                 "successor %s is %s without registering (%s); cancelling and retrying",
@@ -1387,47 +2325,70 @@ async def supervisor_loop(fleet):
         LOG.info("--router-only: routing now, supervising once %s comes free", lock.path)
     while True:
         try:
-            if not lock.held and not lock.retired:
-                # On a thread, for the same reason a discovery sweep is: the
-                # lock file sits in the fleet directory, on the shared
-                # filesystem every serving job writes to, and an open() there
-                # can stall long enough to be felt on the request path.
-                acquired = await in_thread(lock.acquire)
-                path = relay_jobs_path(fleet.args)
-                status, data = await in_thread(read_relay_jobs_status, path)
-                apply_data = None
-                sync_only = False
-                if acquired:
-                    # Reload and reconcile the relay ledger and quitting state
-                    # after takeover so any successor submitted or backend quit
-                    # (or rolled back) by the predecessor after this process
-                    # booted is visible before the first supervisor sweep runs.
-                    if status == "ok":
+            if (not lock.held or getattr(fleet, "_takeover_pending", False)) and not lock.retired:
+                # Hold off HTTP lifecycle actions until lock acquisition and
+                # relay-ledger reconciliation both complete so a stale takeover
+                # snapshot cannot overwrite a newly accepted start/stop.
+                fleet._takeover_loading = True
+                try:
+                    # On a thread, for the same reason a discovery sweep is: the
+                    # lock file sits in the fleet directory, on the shared
+                    # filesystem every serving job writes to, and an open() there
+                    # can stall long enough to be felt on the request path.
+                    acquired = (
+                        True
+                        if getattr(fleet, "_takeover_pending", False) and lock.held
+                        else await in_thread(lock.acquire)
+                    )
+                    if acquired:
+                        # Mark takeover pending immediately on acquiring the lock so
+                        # any error during read, schema validation, identity probe,
+                        # or apply keeps supervision and lifecycle endpoints gated.
+                        fleet._takeover_pending = True
+                    path = relay_jobs_path(fleet.args)
+                    status, data = await in_thread(read_relay_jobs_status, path)
+                    apply_data = None
+                    sync_only = False
+                    if acquired:
+                        # Reload and reconcile the relay ledger and quitting state
+                        # after takeover so any successor submitted or backend quit
+                        # (or rolled back) by the predecessor after this process
+                        # booted is visible before the first supervisor sweep runs.
+                        if status == "ok":
+                            apply_data = data
+                        elif status == "missing":
+                            apply_data = {"pools": {}}
+                    elif status == "ok":
+                        # While waiting to take over, mirror the active supervisor's
+                        # quitting state so this process stops routing to backends
+                        # already told to shut down.
                         apply_data = data
+                        sync_only = True
                     elif status == "missing":
-                        apply_data = {"pools": {}}
-                elif status == "ok":
-                    # While waiting to take over, mirror the active supervisor's
-                    # quitting state so this process stops routing to backends
-                    # already told to shut down.
-                    apply_data = data
-                    sync_only = True
-                elif status == "missing":
-                    apply_data = {}
-                    sync_only = True
-                if apply_data is not None:
-                    targets = _pending_quitting_identity_targets(fleet, apply_data)
-                    identities = (
-                        await in_thread(_probe_identities_batch, fleet, targets) if targets else {}
-                    )
-                    _apply_relay_jobs(
-                        fleet,
-                        apply_data,
-                        path=path,
-                        sync_quitting_only=sync_only,
-                        identities=identities,
-                    )
-            if lock.held:
+                        apply_data = {}
+                        sync_only = True
+                    if apply_data is not None:
+                        targets = _pending_quitting_identity_targets(fleet, apply_data)
+                        identities = (
+                            await in_thread(_probe_identities_batch, fleet, targets)
+                            if targets
+                            else {}
+                        )
+                        applied = _apply_relay_jobs(
+                            fleet,
+                            apply_data,
+                            path=path,
+                            sync_quitting_only=sync_only,
+                            identities=identities,
+                        )
+                        if acquired and applied:
+                            fleet._takeover_pending = False
+                            if getattr(fleet, "_relay_save_dirty", False):
+                                await save_relay_jobs(fleet)
+                finally:
+                    if not getattr(fleet, "_takeover_pending", False):
+                        fleet._takeover_loading = False
+            if lock.held and not getattr(fleet, "_takeover_pending", False):
                 await supervise(fleet)
         except Exception:
             LOG.exception("supervisor failed")
@@ -1435,7 +2396,7 @@ async def supervisor_loop(fleet):
         # interval while holding it. A retired gateway asks for nothing and is
         # only still here to finish draining.
         delay = fleet.args.supervisor_interval
-        if not lock.held and not lock.retired:
+        if (not lock.held or getattr(fleet, "_takeover_pending", False)) and not lock.retired:
             delay = min(SUPERVISOR_LOCK_POLL, delay)
         await asyncio.sleep(delay)
 
@@ -1462,8 +2423,9 @@ async def revive_dead_backends(fleet, now):
       - capped per job, so a deployment that cannot start is left alone and
         reported instead of being restarted forever.
     """
-    if fleet.args.revive_limit <= 0:
+    if fleet.args.revive_limit <= 0 or getattr(fleet, "stopped", False):
         return
+    gen = _lifecycle_gen(fleet)
     tag = pool_tag(fleet)
     pending_job = fleet.pending[0] if fleet.pending else None
     for job_id, backend in sorted(fleet.backends.items()):
@@ -1624,6 +2586,8 @@ async def revive_dead_backends(fleet, now):
                         cur_run_id,
                     )
             continue
+        if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+            return
         LOG.warning(
             "%s%s is not serving (%s); restarting its retained allocation (attempt %d of %d)",
             tag,
@@ -1649,6 +2613,28 @@ SUBMITTED_JOB = re.compile(r"submitted job (\d+)")
 # queue -- means it is not coming, and the relay may submit another.
 COMING_STATES = frozenset(
     ("PENDING", "CONFIGURING", "RUNNING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "SUSPENDED")
+)
+
+_TERMINATED_SLURM_STATES = frozenset(
+    (
+        "GONE",
+        "BOOT_FAIL",
+        "CANCELLED",
+        "COMPLETED",
+        "DEADLINE",
+        "FAILED",
+        "NODE_FAIL",
+        "OUT_OF_MEMORY",
+        "PREEMPTED",
+        "REVOKED",
+        "TIMEOUT",
+    )
+)
+
+_KNOWN_SLURM_STATES = (
+    COMING_STATES
+    | _TERMINATED_SLURM_STATES
+    | frozenset(("COMPLETING", "RESIZING", "SIGNALING", "SPECIAL_EXIT", "STAGE_OUT", "STOPPED"))
 )
 
 # A recorded successor older than this is not trusted on load: no relay
@@ -1683,16 +2669,280 @@ def _quitting_snapshot(root):
     }
 
 
+_VALID_JOB_ID = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_.+-]*$")
+
+
+def _is_finite_number(val):
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
+
+
+def _is_nonempty_str(val):
+    return isinstance(val, str) and bool(val)
+
+
+def _is_valid_job_id(val):
+    return isinstance(val, str) and bool(_VALID_JOB_ID.fullmatch(val))
+
+
+def _validate_deployment_entry(entry):
+    """Return True when `entry` matches the supported single-deployment ledger schema."""
+    if not isinstance(entry, dict):
+        return False
+    pools = entry.get("pools")
+    if not isinstance(pools, dict):
+        return False
+    fleet_dir = entry.get("fleet_dir")
+    if fleet_dir is not None and not isinstance(fleet_dir, str):
+        return False
+    for pool_name, pool_entries in pools.items():
+        if not _is_nonempty_str(pool_name) or not isinstance(pool_entries, dict):
+            return False
+        for label, item in pool_entries.items():
+            if not _is_nonempty_str(label):
+                return False
+            if (
+                not isinstance(item, (list, tuple))
+                or len(item) < 2
+                or not _is_valid_job_id(item[0])
+                or not _is_finite_number(item[1])
+            ):
+                return False
+    if "recovery_jobs" in entry:
+        rec_map = entry["recovery_jobs"]
+        if not isinstance(rec_map, dict):
+            return False
+        for pool_name, rec_entries in rec_map.items():
+            if not _is_nonempty_str(pool_name) or not isinstance(rec_entries, dict):
+                return False
+            for jid, ts in rec_entries.items():
+                if not _is_valid_job_id(jid) or not _is_finite_number(ts):
+                    return False
+    if "pending" in entry:
+        pending_map = entry["pending"]
+        if not isinstance(pending_map, dict):
+            return False
+        for pool_name, item in pending_map.items():
+            if not _is_nonempty_str(pool_name):
+                return False
+            if (
+                not isinstance(item, (list, tuple))
+                or len(item) < 2
+                or not _is_valid_job_id(item[0])
+                or not _is_finite_number(item[1])
+            ):
+                return False
+    for list_map_key in ("failed_releases", "stop_released", "legacy_relay_jobs"):
+        if list_map_key in entry:
+            list_map = entry[list_map_key]
+            if not isinstance(list_map, dict):
+                return False
+            for pool_name, items in list_map.items():
+                if not _is_nonempty_str(pool_name) or not isinstance(items, list):
+                    return False
+                if any(not _is_valid_job_id(jid) for jid in items):
+                    return False
+    if "stopped" in entry:
+        stopped = entry["stopped"]
+        if not isinstance(stopped, list) or any(not _is_nonempty_str(p) for p in stopped):
+            return False
+    if "quitting" in entry:
+        quitting_map = entry["quitting"]
+        if not isinstance(quitting_map, dict):
+            return False
+        for pool_name, q_entries in quitting_map.items():
+            if not _is_nonempty_str(pool_name) or not isinstance(q_entries, dict):
+                return False
+            for jid, item in q_entries.items():
+                if not _is_valid_job_id(jid):
+                    return False
+                if (
+                    not isinstance(item, (list, tuple))
+                    or len(item) < 2
+                    or not _is_finite_number(item[0])
+                    or not _is_finite_number(item[1])
+                ):
+                    return False
+                if len(item) >= 3 and not isinstance(item[2], str):
+                    return False
+                if len(item) >= 4 and not _is_finite_number(item[3]):
+                    return False
+                if len(item) >= 5 and not isinstance(item[4], str):
+                    return False
+    if "handover_commit" in entry and not _is_nonempty_str(entry["handover_commit"]):
+        return False
+    return True
+
+
+def handover_pending_path(args):
+    """Per-deployment two-phase handover commit marker next to supervisor_lock."""
+    lock_path = getattr(args, "supervisor_lock", None)
+    if lock_path:
+        return lock_path + ".handover_pending"
+    fleet_dir = getattr(args, "fleet_dir", None)
+    if fleet_dir:
+        return os.path.join(fleet_dir, ".supervisor.lock.handover_pending")
+    return None
+
+
+_HANDOVER_MARKER_LOCK = threading.Lock()
+
+
+def write_handover_pending(args, token, cancel_event=None):
+    """Atomically record the active handover commit token for this deployment."""
+    path = handover_pending_path(args)
+    if not path:
+        raise OSError("cannot determine handover pending marker path")
+    temporary = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
+    try:
+        with open(temporary, "w") as handle:
+            handle.write(token)
+            handle.flush()
+            os.fsync(handle.fileno())
+        with _HANDOVER_MARKER_LOCK:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            os.replace(temporary, path)
+            if cancel_event is not None and cancel_event.is_set():
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    LOG.warning(
+                        "cannot roll back cancelled handover marker %s", path, exc_info=True
+                    )
+                return False
+        return True
+    finally:
+        if os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def clear_handover_pending(args, expected_token=None):
+    """Remove this deployment's handover pending marker; return True when gone or superseded."""
+    path = handover_pending_path(args)
+    if not path:
+        return True
+    with _HANDOVER_MARKER_LOCK:
+        if expected_token is not None:
+            try:
+                with open(path) as handle:
+                    if handle.read().strip() != expected_token:
+                        return True
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+        try:
+            os.unlink(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            LOG.warning("cannot remove handover pending marker %s", path, exc_info=True)
+            return False
+
+
+def record_stale_handover_marker(fleet, token):
+    """Queue an aborted handover marker token for retry cleanup on subsequent saves."""
+    if not token:
+        return
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    with _HANDOVER_MARKER_LOCK:
+        stale = getattr(root, "_stale_handover_markers", None)
+        if stale is None:
+            stale = set()
+            root._stale_handover_markers = stale
+        stale.add(token)
+
+
+def drain_stale_handover_markers(fleet):
+    """Retry removing any leftover handover markers while holding supervisor_lock."""
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    lock = getattr(root, "supervisor_lock", None)
+    if lock is None or not getattr(lock, "held", False):
+        return
+    with _HANDOVER_MARKER_LOCK:
+        stale = getattr(root, "_stale_handover_markers", None)
+        tokens = list(stale) if stale else []
+    args = getattr(root, "args", None)
+    for token in tokens:
+        if clear_handover_pending(args, expected_token=token):
+            with _HANDOVER_MARKER_LOCK:
+                stale = getattr(root, "_stale_handover_markers", None)
+                if stale is not None:
+                    stale.discard(token)
+    retained = getattr(root, "_retained_handover_commit", None)
+    if isinstance(retained, str) and retained:
+        if clear_handover_pending(args, expected_token=retained):
+            if getattr(root, "_retained_handover_commit", None) == retained:
+                root._retained_handover_commit = None
+
+
+def _check_handover_commit(root, scoped_data):
+    """Return ('none'|'match'|'mismatch', expected_token) for pending handover marker."""
+    path = handover_pending_path(getattr(root, "args", None))
+    if not path:
+        return "none", None
+    try:
+        with open(path) as handle:
+            expected = handle.read().strip()
+    except FileNotFoundError:
+        return "none", None
+    except OSError as exc:
+        LOG.warning("cannot read handover pending marker %s: %s", path, exc)
+        return "mismatch", None
+    if not expected:
+        return "mismatch", None
+    committed = scoped_data.get("handover_commit") if isinstance(scoped_data, dict) else None
+    if isinstance(committed, str) and committed == expected:
+        return "match", expected
+    return "mismatch", expected
+
+
+def _validate_relay_ledger(data):
+    """Return True when `data` matches a supported legacy or multi-deployment ledger."""
+    if not isinstance(data, dict):
+        return False
+    if "deployments" in data:
+        deployments = data["deployments"]
+        if not isinstance(deployments, dict):
+            return False
+        for dep_key, dep_entry in deployments.items():
+            if not _is_nonempty_str(dep_key):
+                return False
+            if not _validate_deployment_entry(dep_entry):
+                return False
+        if "pools" in data and not _validate_deployment_entry(data):
+            return False
+        if "fleet_dir" in data and not isinstance(data["fleet_dir"], str):
+            return False
+        return True
+    return _validate_deployment_entry(data)
+
+
 def read_relay_jobs_status(path):
     """Read and decode `relay_jobs.json`, returning ('ok'|'missing'|'error', data)."""
     try:
         with open(path) as handle:
-            return "ok", json.load(handle)
+            data = json.load(handle)
     except FileNotFoundError:
         return "missing", None
     except (OSError, ValueError) as exc:
         LOG.warning("ignoring %s: %s", path, exc)
         return "error", None
+    if not _validate_relay_ledger(data):
+        LOG.warning("ignoring %s: invalid relay ledger schema", path)
+        return "error", None
+    return "ok", data
 
 
 def read_relay_jobs(path):
@@ -1705,6 +2955,21 @@ def _pending_quitting_identity_targets(root, data):
     """Collect `(pool_name, job_id, backend, health_epoch)` entries whose disk identity needs probing."""
     if not isinstance(data, dict):
         return []
+    own_fleet_dir = _deployment_id(root)
+    deployments = data.get("deployments")
+    if isinstance(deployments, dict) and own_fleet_dir:
+        data = deployments.get(own_fleet_dir)
+        if not isinstance(data, dict):
+            return []
+    else:
+        file_fleet_dir = data.get("fleet_dir")
+        if (
+            isinstance(file_fleet_dir, str)
+            and file_fleet_dir
+            and own_fleet_dir
+            and file_fleet_dir != own_fleet_dir
+        ):
+            return []
     quitting_map = data.get("quitting")
     targets = []
     for name, state in _pool_states(root):
@@ -1742,22 +3007,84 @@ def _probe_identities_batch(root, targets):
     return results
 
 
+def _deployment_id(root):
+    fleet_dir = getattr(getattr(root, "args", None), "fleet_dir", None)
+    return os.path.realpath(fleet_dir) if fleet_dir else ""
+
+
 def _apply_relay_jobs(root, data, now=None, path=None, sync_quitting_only=False, identities=None):
-    """Apply decoded `relay_jobs.json` data on the event loop."""
+    """Apply decoded `relay_jobs.json` data on the event loop. Returns True when valid."""
     if data is None:
-        return
+        return False
     if not isinstance(data, dict):
         if path and not sync_quitting_only:
             LOG.warning("ignoring %s: no pools mapping", path)
-        return
+        return False
+    if not sync_quitting_only and not _validate_relay_ledger(data):
+        if path:
+            LOG.warning("ignoring %s: invalid relay ledger schema", path)
+        return False
+    own_fleet_dir = _deployment_id(root)
+    deployments = data.get("deployments")
+    legacy_unverified = False
+    if "deployments" in data:
+        if not isinstance(deployments, dict):
+            if path and not sync_quitting_only:
+                LOG.warning("ignoring %s: invalid deployments mapping", path)
+            return False
+        if own_fleet_dir:
+            scoped = deployments.get(own_fleet_dir)
+            if scoped is None:
+                # Valid shared ledger that does not yet have an entry for this deployment.
+                data = {"pools": {}}
+            elif not isinstance(scoped, dict):
+                if path and not sync_quitting_only:
+                    LOG.warning("ignoring %s: invalid entry for deployment %s", path, own_fleet_dir)
+                return False
+            else:
+                data = scoped
+    else:
+        file_fleet_dir = data.get("fleet_dir")
+        if (
+            isinstance(file_fleet_dir, str)
+            and file_fleet_dir
+            and own_fleet_dir
+            and file_fleet_dir != own_fleet_dir
+        ):
+            # Single-deployment ledger belonging to a different deployment sharing users.txt.
+            data = {"pools": {}}
+        elif own_fleet_dir and not (isinstance(file_fleet_dir, str) and file_fleet_dir):
+            legacy_unverified = True
     now = time.time() if now is None else now
+    filtered_on_load = False
+    commit_status, commit_token = ("none", None)
     if not sync_quitting_only:
+        commit_status, commit_token = _check_handover_commit(root, data)
+        if commit_status == "mismatch":
+            root._takeover_pending = True
+            root._takeover_loading = True
+            LOG.warning(
+                "handover takeover blocked: relay ledger %s does not match pending handover commit",
+                path or "<memory>",
+            )
+            return False
         pools = data.get("pools")
         if not isinstance(pools, dict):
             if path:
                 LOG.warning("ignoring %s: no pools mapping", path)
-            return
+            return False
+        legacy_map = data.get("legacy_relay_jobs")
+        expired_verified_relays = {}
         for name, state in _pool_states(root):
+            view = root.view(name) if getattr(root, "pools", None) else root
+            state.relay_jobs.clear()
+            legacy_set = _legacy_relay_jobs(state)
+            legacy_set.clear()
+            persisted_legacy = (
+                {str(j) for j in legacy_map[name]}
+                if isinstance(legacy_map, dict) and isinstance(legacy_map.get(name), list)
+                else set()
+            )
             entries = pools.get(name)
             if not isinstance(entries, dict):
                 continue
@@ -1766,11 +3093,100 @@ def _apply_relay_jobs(root, data, now=None, path=None, sync_quitting_only=False,
                     job_id, submitted = str(entry[0]), float(entry[1])
                 except (TypeError, ValueError, IndexError, KeyError):
                     continue
-                if math.isfinite(submitted) and now - submitted <= RELAY_JOB_MAX_AGE:
+                if not math.isfinite(submitted):
+                    continue
+                if _job_owned_elsewhere(view, job_id):
+                    filtered_on_load = True
+                    continue
+                is_legacy = legacy_unverified or job_id in persisted_legacy
+                if now - submitted <= RELAY_JOB_MAX_AGE:
                     state.relay_jobs[label] = (job_id, submitted)
+                    if is_legacy:
+                        legacy_set.add(job_id)
+                elif not is_legacy:
+                    # Expire relay dedup after RELAY_JOB_MAX_AGE while retaining the
+                    # cancellation handle until Slurm confirms termination or health.
+                    if not _is_healthy_backend(view, job_id):
+                        expired_verified_relays.setdefault(name, {})[job_id] = submitted
+                    filtered_on_load = True
         restored = sum(len(state.relay_jobs) for _, state in _pool_states(root))
         if restored and path:
             LOG.info("relay: %d submitted successor(s) restored from %s", restored, path)
+        failed_map = None if legacy_unverified else data.get("failed_releases")
+        rec_map = None if legacy_unverified else data.get("recovery_jobs")
+        if legacy_unverified and any(
+            data.get(k) for k in ("failed_releases", "recovery_jobs", "pending", "stop_released")
+        ):
+            filtered_on_load = True
+        for name, state in _pool_states(root):
+            view = root.view(name) if getattr(root, "pools", None) else root
+            failed_rel = _failed_releases(state)
+            failed_rel.clear()
+            if isinstance(failed_map, dict) and isinstance(failed_map.get(name), list):
+                for job_id in failed_map[name]:
+                    jid = str(job_id)
+                    if _job_owned_elsewhere(view, jid):
+                        filtered_on_load = True
+                        continue
+                    failed_rel.add(jid)
+            target_rec = getattr(state, "recovery_jobs", None)
+            if target_rec is None:
+                continue
+            target_rec.clear()
+            rec_entries = rec_map.get(name) if isinstance(rec_map, dict) else None
+            if isinstance(rec_entries, dict):
+                for job_id, submitted in rec_entries.items():
+                    jid = str(job_id)
+                    try:
+                        ts = float(submitted)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(ts):
+                        continue
+                    if _job_owned_elsewhere(view, jid):
+                        filtered_on_load = True
+                        continue
+                    # Retain recovery jobs across handover regardless of queue age;
+                    # they are cleared once healthy or once Slurm confirms termination.
+                    target_rec[jid] = ts
+            for jid, ts in expired_verified_relays.get(name, {}).items():
+                target_rec.setdefault(jid, ts)
+            for jid in failed_rel:
+                target_rec.setdefault(jid, 0.0)
+        pending_map = None if legacy_unverified else data.get("pending")
+        for name, state in _pool_states(root):
+            if not hasattr(state, "pending"):
+                continue
+            state.pending = None
+            entry = pending_map.get(name) if isinstance(pending_map, dict) else None
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                try:
+                    jid, ts = str(entry[0]), float(entry[1])
+                except (TypeError, ValueError):
+                    continue
+                view = root.view(name) if getattr(root, "pools", None) else root
+                if math.isfinite(ts):
+                    if _job_owned_elsewhere(view, jid):
+                        filtered_on_load = True
+                    else:
+                        state.pending = (jid, ts)
+        released_map = None if legacy_unverified else data.get("stop_released")
+        for name, state in _pool_states(root):
+            view = root.view(name) if getattr(root, "pools", None) else root
+            done = _stop_released(state)
+            done.clear()
+            if isinstance(released_map, dict) and isinstance(released_map.get(name), list):
+                for job_id in released_map[name]:
+                    jid = str(job_id)
+                    if _job_owned_elsewhere(view, jid):
+                        filtered_on_load = True
+                        continue
+                    done.add(jid)
+        stopped_list = data.get("stopped")
+        stopped_set = {str(n) for n in stopped_list} if isinstance(stopped_list, list) else set()
+        for name, state in _pool_states(root):
+            if hasattr(state, "stopped"):
+                state.stopped = name in stopped_set
 
     quitting_map = data.get("quitting")
     quitting_restored = 0
@@ -1941,10 +3357,28 @@ def _apply_relay_jobs(root, data, now=None, path=None, sync_quitting_only=False,
                         state.draining[job_id] = prev_deadline
     if not sync_quitting_only:
         root._last_saved_quitting = disk_quitting_snapshot
+        if filtered_on_load:
+            root._last_saved_relay_state = None
+            root._relay_save_dirty = True
+        else:
+            root._last_saved_relay_state = _relay_state_snapshot(root)
         if quitting_restored and path:
             LOG.info("reclaim: %d quitting backend(s) restored from %s", quitting_restored, path)
+    if not sync_quitting_only:
+        lock = getattr(root, "supervisor_lock", None)
+        holds_lock = lock is not None and getattr(lock, "held", False)
+        if commit_status == "match":
+            if holds_lock and clear_handover_pending(
+                getattr(root, "args", None), expected_token=commit_token
+            ):
+                root._retained_handover_commit = None
+            else:
+                root._retained_handover_commit = commit_token
+        elif commit_status == "none":
+            root._retained_handover_commit = None
     if reelect and callable(getattr(root, "elect", None)):
         root.elect()
+    return True
 
 
 def load_relay_jobs(root, now=None):
@@ -1952,9 +3386,16 @@ def load_relay_jobs(root, now=None):
     path = relay_jobs_path(root.args)
     status, data = read_relay_jobs_status(path)
     if status == "ok":
-        _apply_relay_jobs(root, data, now=now, path=path, sync_quitting_only=False)
+        applied = _apply_relay_jobs(root, data, now=now, path=path, sync_quitting_only=False)
+        if not applied:
+            _apply_relay_jobs(root, data, now=now, path=path, sync_quitting_only=True)
     elif status == "missing":
         _apply_relay_jobs(root, {"pools": {}}, now=now, path=path, sync_quitting_only=False)
+    else:
+        commit_status, _ = _check_handover_commit(root, {})
+        if commit_status == "mismatch":
+            root._takeover_pending = True
+            root._takeover_loading = True
 
 
 class _ReclaimGate:
@@ -2005,10 +3446,42 @@ def _reclaim_gate(fleet):
 
 
 async def pause_reclaims(fleet, timeout=10.0):
-    """Pause new backend reclaims and wait for any in-flight quit to finish."""
+    """Pause new backend reclaims/submits and wait for in-flight quit/submit/lifecycle ops."""
     gate = _reclaim_gate(fleet)
     gate.paused = True
-    return await gate.wait_idle(timeout=timeout)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    if not await gate.wait_idle(timeout=max(0.0, deadline - time.monotonic())):
+        return False
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    # Drain any in-flight start_server/stop_server lifecycle call and submit before
+    # flushing relay_jobs.json and releasing the supervisor lock for hot handover.
+    for _, state in _pool_states(root):
+        lock = _lifecycle_lock(state)
+        if lock.locked():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return False
+            lock.release()
+    while True:
+        waiters = []
+        for _, state in _pool_states(root):
+            waiters.extend(w for w in list(_inflight_submits(state)) if not w.done())
+        if not waiters:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*[asyncio.shield(w) for w in waiters], return_exceptions=True),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
+            return False
 
 
 def resume_reclaims(fleet):
@@ -2090,21 +3563,82 @@ def fence_relay_commits(fleet, timeout=None):
     return _relay_write_fence(fleet).fence(timeout=timeout)
 
 
+def _merge_deployments_payload(path, data):
+    """Preserve other deployments' entries when multiple deployments share a users dir."""
+    deploy_id = data.get("fleet_dir")
+    if not isinstance(deploy_id, str) or not deploy_id:
+        if not _validate_relay_ledger(data):
+            raise OSError("refusing to write invalid relay ledger schema to %s" % path)
+        return data
+    deployments = {}
+    _MISSING = object()
+    try:
+        with open(path) as handle:
+            existing = json.load(handle)
+    except FileNotFoundError:
+        existing = _MISSING
+    except ValueError as exc:
+        raise OSError("cannot parse existing %s: %s" % (path, exc)) from exc
+    if existing is not _MISSING:
+        if not _validate_relay_ledger(existing):
+            raise OSError("invalid schema in existing %s" % path)
+        prev_map = existing.get("deployments")
+        if isinstance(prev_map, dict):
+            for k, v in prev_map.items():
+                deployments[k] = v
+        else:
+            prev_dir = existing.get("fleet_dir")
+            if isinstance(prev_dir, str) and prev_dir and prev_dir != deploy_id:
+                deployments[prev_dir] = {k: v for k, v in existing.items() if k != "deployments"}
+    own_payload = {k: v for k, v in data.items() if k != "deployments"}
+    deployments[deploy_id] = own_payload
+    merged = dict(own_payload)
+    merged["deployments"] = deployments
+    if not _validate_relay_ledger(merged):
+        raise OSError("refusing to write invalid relay ledger schema to %s" % path)
+    return merged
+
+
+_RELAY_FILE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _lock_relay_file(path):
+    """Serialize read-merge-replace of relay_jobs.json across threads and processes."""
+    lock_path = "%s.lock" % path
+    with _RELAY_FILE_LOCK:
+        with open(lock_path, "a+") as lock_handle:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+
 def write_relay_jobs(path, data, fence=None, seq=None):
     """Replace the record in one rename, so a reader never sees half of it."""
     temporary = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
     try:
-        with open(temporary, "w") as handle:
-            json.dump(data, handle, indent=1)
         if fence is None:
-            os.replace(temporary, path)
+            with _lock_relay_file(path):
+                payload = _merge_deployments_payload(path, data)
+                with open(temporary, "w") as handle:
+                    json.dump(payload, handle, indent=1)
+                os.replace(temporary, path)
             return True
         with fence._lock:
             if fence._fenced:
                 return False
             if seq is not None and seq < fence._written_seq:
                 return False
-            os.replace(temporary, path)
+            with _lock_relay_file(path):
+                payload = _merge_deployments_payload(path, data)
+                with open(temporary, "w") as handle:
+                    json.dump(payload, handle, indent=1)
+                os.replace(temporary, path)
             if seq is not None:
                 fence._written_seq = seq
         return True
@@ -2116,18 +3650,39 @@ def write_relay_jobs(path, data, fence=None, seq=None):
                 pass
 
 
-async def save_relay_jobs(fleet):
+def _relay_state_snapshot(root):
+    """Snapshot of all pool fields persisted in relay_jobs.json for dirty detection."""
+    return (
+        {name: dict(state.relay_jobs) for name, state in _pool_states(root)},
+        {name: dict(getattr(state, "recovery_jobs", {})) for name, state in _pool_states(root)},
+        {name: frozenset(_failed_releases(state)) for name, state in _pool_states(root)},
+        {name: getattr(state, "pending", None) for name, state in _pool_states(root)},
+        {name: frozenset(_stop_released(state)) for name, state in _pool_states(root)},
+        {name: bool(getattr(state, "stopped", False)) for name, state in _pool_states(root)},
+        _quitting_snapshot(root),
+        {name: frozenset(_legacy_relay_jobs(state)) for name, state in _pool_states(root)},
+        {name: frozenset(_transferred_jobs(state)) for name, state in _pool_states(root)},
+    )
+
+
+async def save_relay_jobs(fleet, allow_retired=False, handover_commit=None):
     """Write every pool's submitted successors and quitting backends.
 
     Returns True iff the atomic rename succeeded; False if retired, fenced,
     superseded by a newer write, or failed with OSError.
     """
     root = fleet.fleet if isinstance(fleet, PoolView) else fleet
-    if _supervisor_lock_retired(root):
+    lock = getattr(root, "supervisor_lock", None)
+    if _supervisor_lock_retired(root) and not (
+        allow_retired and (lock is None or getattr(lock, "held", True))
+    ):
         return False
     fence = _relay_write_fence(root)
     if fence._fenced:
         return False
+    for name, _state in _pool_states(root):
+        view = root.view(name) if getattr(root, "pools", None) else root
+        _prune_transferred_jobs(view)
     now = time.time()
     quitting = {}
     for name, state in _pool_states(root):
@@ -2151,9 +3706,60 @@ async def save_relay_jobs(fleet):
             for name, state in _pool_states(root)
         },
     }
+    deploy_id = _deployment_id(root)
+    if deploy_id:
+        data["fleet_dir"] = deploy_id
+    recovery_map = {
+        name: dict(getattr(state, "recovery_jobs", {}))
+        for name, state in _pool_states(root)
+        if getattr(state, "recovery_jobs", None)
+    }
+    if recovery_map:
+        data["recovery_jobs"] = recovery_map
+    failed_map = {
+        name: sorted(_failed_releases(state))
+        for name, state in _pool_states(root)
+        if _failed_releases(state)
+    }
+    if failed_map:
+        data["failed_releases"] = failed_map
+    pending_map = {
+        name: list(state.pending)
+        for name, state in _pool_states(root)
+        if getattr(state, "pending", None)
+    }
+    if pending_map:
+        data["pending"] = pending_map
+    released_map = {
+        name: sorted(_stop_released(state))
+        for name, state in _pool_states(root)
+        if _stop_released(state)
+    }
+    if released_map:
+        data["stop_released"] = released_map
+    legacy_map = {
+        name: sorted(_legacy_relay_jobs(state))
+        for name, state in _pool_states(root)
+        if _legacy_relay_jobs(state)
+    }
+    if legacy_map:
+        data["legacy_relay_jobs"] = legacy_map
+    stopped_pools = sorted(
+        name for name, state in _pool_states(root) if getattr(state, "stopped", False)
+    )
+    if stopped_pools:
+        data["stopped"] = stopped_pools
     if quitting:
         data["quitting"] = quitting
+    effective_commit = handover_commit
+    if not (isinstance(effective_commit, str) and effective_commit):
+        cand = getattr(root, "_retained_handover_commit", None)
+        if isinstance(cand, str) and cand:
+            effective_commit = cand
+    if isinstance(effective_commit, str) and effective_commit:
+        data["handover_commit"] = effective_commit
     saved_quitting = _quitting_snapshot(root)
+    saved_relay_state = _relay_state_snapshot(root)
     path = relay_jobs_path(root.args)
     fence._next_seq += 1
     seq = fence._next_seq
@@ -2161,7 +3767,10 @@ async def save_relay_jobs(fleet):
     fence._idle_event().clear()
 
     def _run():
-        return write_relay_jobs(path, data, fence=fence, seq=seq)
+        written_ok = write_relay_jobs(path, data, fence=fence, seq=seq)
+        if written_ok:
+            drain_stale_handover_markers(root)
+        return written_ok
 
     _run.__name__ = "write_relay_jobs"
     write_task = asyncio.create_task(in_thread(_run))
@@ -2172,10 +3781,18 @@ async def save_relay_jobs(fleet):
         if not fut.cancelled():
             exc = fut.exception()
             if exc is not None:
+                root._relay_save_dirty = True
                 LOG.warning("cannot record relay jobs: %s", exc)
             elif fut.result() and seq >= getattr(root, "_last_saved_quitting_seq", 0):
                 root._last_saved_quitting = saved_quitting
+                root._last_saved_relay_state = saved_relay_state
                 root._last_saved_quitting_seq = seq
+                if _relay_state_snapshot(root) == saved_relay_state:
+                    root._relay_save_dirty = False
+                    for _, pool_state in _pool_states(root):
+                        pool_state._relay_save_dirty = False
+            elif not fut.result() and seq >= getattr(root, "_last_saved_quitting_seq", 0):
+                root._relay_save_dirty = True
         fence._pending -= 1
         if fence._pending == 0:
             for ev in list(fence._idle_events.values()):
@@ -2185,9 +3802,12 @@ async def save_relay_jobs(fleet):
     try:
         written = await asyncio.shield(write_task)
     except OSError as exc:
+        root._relay_save_dirty = True
         # Only a handover loses by this: the running process keeps its record.
         LOG.warning("cannot record relay jobs: %s", exc)
         return False
+    if not written and seq >= getattr(root, "_last_saved_quitting_seq", 0):
+        root._relay_save_dirty = True
     return bool(written)
 
 
@@ -2247,6 +3867,11 @@ async def relay_per_instance(fleet, now):
     cooldown remains for submissions fleetctl reported no job id for. Both are
     keyed per label, so one instance rolling cannot block another.
     """
+    if getattr(fleet, "stopped", False):
+        return
+    gen = _lifecycle_gen(fleet)
+    wall_start = time.time()
+    mono_start = time.monotonic()
     tag = pool_tag(fleet)
     by_label = {}
     for job_id, backend in fleet.backends.items():
@@ -2316,18 +3941,11 @@ async def relay_per_instance(fleet, now):
             # its 64 nodes. Only a successor the scheduler no longer has
             # coming earns a replacement.
             status = await slurm_job_status(submitted[0])
-            if status is None:
-                continue  # cannot tell; a blind submit is how duplicates start
-            if status[0] in COMING_STATES:
-                continue
-            if status[0] == "COMPLETING":
-                # A requeue passes through COMPLETING on its way back to
-                # PENDING: Slurm's own after a node failure, or a placement
-                # gate's requeuehold. In production 11-09 15:01Z a gate requeued
-                # successor 692585 off a dead KV rack pair; read as "never
-                # registered", its record was dropped and 692651 submitted a
-                # second later, two successors for one instance. Whether it is
-                # coming is known once it settles: PENDING again, or gone.
+            if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+                break
+            if not _job_terminated_in_slurm(status, submitted[1], now):
+                # Still coming, COMPLETING (requeue transition), unknown, or
+                # transiently GONE within PENDING_VISIBILITY_GRACE.
                 continue
             # Only the record goes here. Whether a successor is submitted is
             # decided below (cooldown, preemption), and the submit logs itself:
@@ -2371,6 +3989,8 @@ async def relay_per_instance(fleet, now):
         # passed, which a backend on its wall clock never shows here.
         if remaining <= 0:
             status = await slurm_job_status(newest_id)
+            if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+                break
             if status is not None and status[0] in COMING_STATES and status[0] != "RUNNING":
                 _REQUEUE_EXPECTED[newest_id] = newest.end_time
                 LOG.warning(
@@ -2383,6 +4003,8 @@ async def relay_per_instance(fleet, now):
                 )
                 continue
         preemption = await slurm_preemption(newest_id)
+        if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+            break
         if preemption is not None and preemption[1]:
             _REQUEUE_EXPECTED[newest_id] = newest.end_time
             if _REQUEUE_NOTED.get(newest_id) != preemption[0]:
@@ -2396,11 +4018,43 @@ async def relay_per_instance(fleet, now):
                     preemption[0],
                 )
             continue
+        if (
+            getattr(fleet, "stopped", False)
+            or _lifecycle_gen(fleet) != gen
+            or _reclaim_gate(fleet).paused
+            or getattr(_pool_state_obj(fleet), "_starting", False)
+        ):
+            break
         LOG.info(
             "%s%s (%s) ends in %ds; submitting its successor", tag, label, newest_id, int(remaining)
         )
-        code, out = await run_fleetctl(fleet, "up", "--only", label, "--force")
+        waiter = _begin_inflight_submit(fleet)
+        cleanup_result = ([], [])
+        try:
+            code, out = await run_fleetctl(fleet, "up", "--only", label, "--force")
+            if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+                await _cancel_jobs_submitted_after_stop(
+                    fleet, out, f"relay for {label}", cleanup_result
+                )
+                break
+        finally:
+            _finish_inflight_submit(fleet, waiter, cleanup_result)
+        jobs = [jid for jid in _extract_submitted_jobs(out) if not _job_owned_elsewhere(fleet, jid)]
+        submit_ts = _submit_timestamp(now, wall_start, mono_start)
+        legacy_set = _legacy_relay_jobs(fleet)
+        for jid in jobs:
+            legacy_set.discard(jid)
         if code != 0:
+            if jobs:
+                fleet.relay_jobs[label] = (jobs[-1], submit_ts)
+                if len(jobs) > 1:
+                    rec_jobs = _recovery_jobs(fleet)
+                    for extra_id in jobs[:-1]:
+                        if not _is_healthy_backend(fleet, extra_id) and not _job_owned_elsewhere(
+                            fleet, extra_id
+                        ):
+                            rec_jobs[extra_id] = submit_ts
+                changed = True
             # `out` as-is, like the recovery path below: an undefined helper
             # here raised NameError exactly when a successor submit failed,
             # replacing fleetctl's reason with a traceback and skipping the
@@ -2409,9 +4063,15 @@ async def relay_per_instance(fleet, now):
                 "%srelay submit for %s failed (rc=%s): %s", tag, label, code, out or "(no output)"
             )
             continue
-        jobs = SUBMITTED_JOB.findall(out or "")
         if jobs:
-            fleet.relay_jobs[label] = (jobs[-1], now)
+            fleet.relay_jobs[label] = (jobs[-1], submit_ts)
+            if len(jobs) > 1:
+                rec_jobs = _recovery_jobs(fleet)
+                for extra_id in jobs[:-1]:
+                    if not _is_healthy_backend(fleet, extra_id) and not _job_owned_elsewhere(
+                        fleet, extra_id
+                    ):
+                        rec_jobs[extra_id] = submit_ts
             changed = True
             LOG.info("%srelay for %s submitted job %s", tag, label, jobs[-1])
         else:
@@ -2447,6 +4107,11 @@ async def recover_lost_backends(fleet, now):
     """
     if not fleet.args.fleet_config or fleet.args.recover_limit <= 0:
         return
+    if getattr(fleet, "stopped", False):
+        return
+    gen = _lifecycle_gen(fleet)
+    wall_start = time.time()
+    mono_start = time.monotonic()
     if now - fleet.last_recovery < fleet.args.recover_cooldown:
         return
     tag = pool_tag(fleet)
@@ -2463,6 +4128,8 @@ async def recover_lost_backends(fleet, now):
     for job_id, (run_dir, _) in due:
         cancelled_before = getattr(root, "cancelled_runs", {}).get(job_id)
         status = await slurm_job_status(job_id)
+        if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+            return
         if status is None:
             continue  # cannot tell; ask again next sweep
         if status[0] != "GONE":
@@ -2485,7 +4152,13 @@ async def recover_lost_backends(fleet, now):
                 fleet.recovered[job_id] = (tries + 1, now)
             continue
         orphaned.append((job_id, run_dir, tries))
-    if not orphaned:
+    if (
+        not orphaned
+        or getattr(fleet, "stopped", False)
+        or _lifecycle_gen(fleet) != gen
+        or _reclaim_gate(fleet).paused
+        or getattr(_pool_state_obj(fleet), "_starting", False)
+    ):
         return
 
     labels = sorted(
@@ -2502,7 +4175,30 @@ async def recover_lost_backends(fleet, now):
     for job_id, _, tries in orphaned:
         fleet.recovered[job_id] = (tries + 1, now)
     fleet.last_recovery = now
-    code, out = await run_fleetctl(fleet, "up")
+    rec_jobs = _recovery_jobs(fleet)
+    for jid in list(rec_jobs):
+        b = fleet.backends.get(jid)
+        if b is not None and getattr(b, "healthy", False):
+            rec_jobs.pop(jid, None)
+    waiter = _begin_inflight_submit(fleet)
+    cleanup_result = ([], [])
+    try:
+        code, out = await run_fleetctl(fleet, "up")
+        if getattr(fleet, "stopped", False) or _lifecycle_gen(fleet) != gen:
+            await _cancel_jobs_submitted_after_stop(
+                fleet, out, "recovery fleetctl up", cleanup_result
+            )
+            return
+    finally:
+        _finish_inflight_submit(fleet, waiter, cleanup_result)
+    rec_added = False
+    submit_ts = _submit_timestamp(now, wall_start, mono_start)
+    for job_id in _extract_submitted_jobs(out):
+        if not _is_healthy_backend(fleet, job_id) and not _job_owned_elsewhere(fleet, job_id):
+            rec_jobs[job_id] = submit_ts
+            rec_added = True
+    if rec_added:
+        await save_relay_jobs(fleet)
     if code == 0:
         for job_id, _, _ in orphaned:
             fleet.lost.pop(job_id, None)
@@ -2613,10 +4309,24 @@ async def supervise(fleet):
             except Exception:
                 LOG.exception("%ssupervisor failed", pool_tag(view))
     root = fleet.fleet if isinstance(fleet, PoolView) else fleet
-    if not _supervisor_lock_retired(root) and _quitting_snapshot(root) != getattr(
-        root, "_last_saved_quitting", {}
-    ):
-        await save_relay_jobs(root)
+    last_relay_state = getattr(root, "_last_saved_relay_state", None)
+    dirty_relay = (
+        getattr(root, "_relay_save_dirty", False)
+        or any(getattr(state, "_relay_save_dirty", False) for _, state in _pool_states(root))
+        or (last_relay_state is not None and _relay_state_snapshot(root) != last_relay_state)
+    )
+    if not _supervisor_lock_retired(root):
+        if dirty_relay or _quitting_snapshot(root) != getattr(root, "_last_saved_quitting", {}):
+            if await save_relay_jobs(root):
+                saved = getattr(root, "_last_saved_relay_state", None)
+                if saved is None or _relay_state_snapshot(root) == saved:
+                    root._relay_save_dirty = False
+                    for _, state in _pool_states(root):
+                        state._relay_save_dirty = False
+        elif getattr(root, "_stale_handover_markers", None) or getattr(
+            root, "_retained_handover_commit", None
+        ):
+            await in_thread(drain_stale_handover_markers, root)
 
 
 _STOPPED_JOB_STATES = frozenset(
@@ -2702,21 +4412,95 @@ async def _prune_stopped_quitting(fleet, now):
 
 async def _supervise_pool(fleet):
     now = time.time()
-    await supervise_pending(fleet, now)
-    await revive_dead_backends(fleet, now)
+    if not getattr(fleet, "stopped", False):
+        await supervise_pending(fleet, now)
+        await revive_dead_backends(fleet, now)
     # Ahead of the --no-relay return below, deliberately. Relay is about a job
     # reaching its own wall clock, which a proxy-only gateway has no business
     # preempting; losing a node to the scheduler is the opposite situation --
     # nothing else is watching for it, and the fleet only shrinks until
     # somebody notices.
-    await recover_lost_backends(fleet, now)
-    await _prune_stopped_quitting(fleet, now)
+    submits_paused = _reclaim_gate(fleet).paused
+    starting = getattr(_pool_state_obj(fleet), "_starting", False)
+    if not getattr(fleet, "stopped", False) and not submits_paused and not starting:
+        now = time.time()
+        await recover_lost_backends(fleet, now)
+    await _prune_stopped_quitting(fleet, time.time())
 
     # Relay: submit the next job early enough that it finishes loading weights
     # before this one hits the wall clock.
-    if fleet.args.relay_per_instance:
+    if (
+        fleet.args.relay_per_instance
+        and not getattr(fleet, "stopped", False)
+        and not submits_paused
+        and not starting
+    ):
+        now = time.time()
         await relay_per_instance(fleet, now)
 
+    # Always prune jobs transferred to another pool or marked manual (even while
+    # stopped so a retried stop_server can never scancel another pool's job), and
+    # when running also prune recovery/relay jobs that Slurm already terminated.
+    now = time.time()
+    pruned_tracked = _prune_transferred_jobs(fleet)
+    if not getattr(fleet, "stopped", False):
+        rec_jobs = _recovery_jobs(fleet)
+        failed_rel = _failed_releases(fleet)
+        for jid in _active_recovery_jobs(fleet):
+            if jid in fleet.backends:
+                if getattr(fleet.backends[jid], "healthy", False) and jid in failed_rel:
+                    failed_rel.discard(jid)
+                    pruned_tracked = True
+                continue
+            submitted_at = rec_jobs.get(jid)
+            query_now = time.time()
+            if submitted_at is not None and query_now - submitted_at < PENDING_VISIBILITY_GRACE:
+                continue
+            status = await slurm_job_status(jid)
+            if _supervisor_lock_retired(fleet):
+                return
+            if _prune_transferred_jobs(fleet):
+                pruned_tracked = True
+            if getattr(fleet, "stopped", False):
+                break
+            if _job_terminated_in_slurm(status, rec_jobs.get(jid), query_now):
+                rec_jobs.pop(jid, None)
+                failed_rel.discard(jid)
+                if fleet.pending and fleet.pending[0] == jid:
+                    fleet.pending = None
+                pruned_tracked = True
+            elif status is not None and jid in failed_rel:
+                failed_rel.discard(jid)
+                pruned_tracked = True
+        if not fleet.backends and not getattr(fleet, "stopped", False):
+            for label, jid, submitted_at in _active_relay_jobs(fleet):
+                query_now = time.time()
+                if query_now - submitted_at < PENDING_VISIBILITY_GRACE:
+                    continue
+                status = await slurm_job_status(jid)
+                if _supervisor_lock_retired(fleet):
+                    return
+                if _prune_transferred_jobs(fleet):
+                    pruned_tracked = True
+                if getattr(fleet, "stopped", False):
+                    break
+                if _job_terminated_in_slurm(status, submitted_at, query_now):
+                    cur = getattr(fleet, "relay_jobs", {}).get(label)
+                    if cur is not None and str(cur[0]) == jid:
+                        fleet.relay_jobs.pop(label, None)
+                    failed_rel.discard(jid)
+                    if fleet.pending and fleet.pending[0] == jid:
+                        fleet.pending = None
+                    pruned_tracked = True
+                elif status is not None and jid in failed_rel:
+                    failed_rel.discard(jid)
+                    pruned_tracked = True
+    if _prune_transferred_jobs(fleet):
+        pruned_tracked = True
+    if pruned_tracked and not _supervisor_lock_retired(fleet):
+        await save_relay_jobs(fleet)
+
+    now = time.time()
     tag = pool_tag(fleet)
     # The single-lineage relay below resubmits --yaml, a serve.sh deployment
     # file that only the default pool has.
@@ -2725,6 +4509,9 @@ async def _supervise_pool(fleet):
     if (
         lineage
         and backend is not None
+        and not getattr(fleet, "stopped", False)
+        and not _reclaim_gate(fleet).paused
+        and not getattr(_pool_state_obj(fleet), "_starting", False)
         and not fleet.args.no_relay
         and not fleet.args.relay_per_instance
     ):
@@ -2740,7 +4527,13 @@ async def _supervise_pool(fleet):
             # works; relaying on `0 - now` would read as "already expired" and
             # submit a job every single sweep.
             LOG.warning("backend %s has no end time; relay disabled for it", fleet.active)
-        elif remaining < fleet.args.lead_time and not successors and not fleet.pending:
+        elif (
+            remaining < fleet.args.lead_time
+            and not successors
+            and not fleet.pending
+            and not getattr(_pool_state_obj(fleet), "_starting", False)
+            and not _inflight_submits(fleet)
+        ):
             LOG.info("%s ends in %ds; submitting successor", fleet.active, int(remaining))
             await submit_successor(fleet, now, "relay")
     elif (
@@ -2748,8 +4541,13 @@ async def _supervise_pool(fleet):
         and not fleet.args.no_relay
         and fleet.ever_active
         and not fleet.stopped
+        and not _reclaim_gate(fleet).paused
+        and not getattr(_pool_state_obj(fleet), "_starting", False)
         and not fleet.backends
         and not fleet.pending
+        and not _active_recovery_jobs(fleet)
+        and not _active_relay_jobs(fleet)
+        and not _inflight_submits(fleet)
         and now - fleet.last_submit >= fleet.args.min_submit_interval
     ):
         # Recovery cannot depend on a live active backend: a cancelled pending

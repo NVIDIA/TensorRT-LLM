@@ -641,6 +641,10 @@ class Pool:
         self.reclaim_retry = {}
         self.relaying = {}
         self.relay_jobs = {}
+        self.recovery_jobs = {}
+        self._failed_releases = set()
+        self._transferred_jobs = set()
+        self._inflight_submits = set()
         self.lost = {}
         self.recovered = {}
         self.last_recovery = 0.0
@@ -826,6 +830,15 @@ class Fleet:
         # (relay_jobs.json), so a gateway handed over mid-relay knows the job
         # is already on its way. See relay_per_instance.
         self.relay_jobs = {}
+        # job_id -> submitted_at for jobs submitted by recover_lost_backends
+        # that have not yet registered, so stop_server can still cancel them.
+        self.recovery_jobs = {}
+        self._failed_releases = set()
+        self._transferred_jobs = set()
+        # Per-pool short-lived Futures tracking in-flight async submit + post-stop
+        # cleanup coroutines so stop_server can wait for them without waiting on
+        # the persistent supervisor_loop task.
+        self._inflight_submits = set()
         # job_id -> (restarts attempted, last attempt). Kept on the fleet
         # rather than the Backend so a job that re-registers cannot reset its
         # own budget by being rediscovered.
@@ -1001,6 +1014,33 @@ class Fleet:
                         # every sweep.
                         continue
             return _SnapshotRecords(records, seq=seq)
+
+    def _record_backend_ownership(self, job_id, backend):
+        """Sync per-pool transfer tombstones whenever discovery observes a backend."""
+        is_manual = bool(getattr(backend, "manual", False))
+        owner_pool = getattr(backend, "pool", DEFAULT_POOL)
+        for name, state in [(DEFAULT_POOL, self), *self.pools.items()]:
+            transferred = getattr(state, "_transferred_jobs", None)
+            if transferred is None:
+                transferred = set()
+                state._transferred_jobs = transferred
+            if is_manual or owner_pool != name:
+                transferred.add(job_id)
+                pending = getattr(state, "pending", None)
+                tracked = (
+                    (pending is not None and pending[0] == job_id)
+                    or job_id in getattr(state, "recovery_jobs", ())
+                    or job_id in getattr(state, "_failed_releases", ())
+                    or job_id in getattr(state, "_stop_released", ())
+                    or any(
+                        isinstance(entry, (list, tuple)) and entry and str(entry[0]) == job_id
+                        for entry in getattr(state, "relay_jobs", {}).values()
+                    )
+                )
+                if tracked:
+                    state._relay_save_dirty = True
+            else:
+                transferred.discard(job_id)
 
     def _sync_retired_identities(self, pool, job_id, identities):
         """Persist retired run identities at Fleet scope across transient removals."""
@@ -1377,7 +1417,8 @@ class Fleet:
                 self.inflight.setdefault(job_id, 0)
                 # It came back on its own -- SLURM requeued it, or an operator
                 # brought it up. Either way nothing needs recovering.
-                self.state_for(pool).lost.pop(job_id, None)
+                state = self.state_for(pool)
+                state.lost.pop(job_id, None)
                 LOG.info(
                     "%sbackend appeared: %s at %s (ends %s)",
                     self.tag_for(pool),
@@ -1387,6 +1428,7 @@ class Fleet:
                 )
             state = self.state_for(pool)
             cur_backend = self.backends[job_id]
+            self._record_backend_ownership(job_id, cur_backend)
             if prev_identity is not None and not is_same_live_run(prev_identity, cur_backend):
                 if (
                     cur_backend.healthy
@@ -1439,7 +1481,8 @@ class Fleet:
             # registration through clear_fleet, and SIGKILL leaves one that
             # goes stale -- so this is the single place that sees all three,
             # and the only place still holding the run_dir.
-            state.lost.setdefault(job_id, (backend.run_dir, now))
+            if not state.stopped:
+                state.lost.setdefault(job_id, (backend.run_dir, now))
             if job_id in self.revived:
                 self.revived_meta[job_id] = (
                     backend.run_dir or "",
@@ -1655,6 +1698,14 @@ class Fleet:
         tag = pool_tag(self)
         quitting = getattr(self, "quitting", ())
         candidates = [j for j, b in self.backends.items() if b.healthy and j not in quitting]
+        if not getattr(self, "stopped", False):
+            rec_jobs = getattr(self, "recovery_jobs", None)
+            failed_rel = getattr(self, "_failed_releases", None)
+            for jid in candidates:
+                if rec_jobs is not None:
+                    rec_jobs.pop(jid, None)
+                if failed_rel is not None:
+                    failed_rel.discard(jid)
         if self.pending and self.pending[0] in candidates:
             LOG.info("%ssuccessor %s is healthy", tag, self.pending[0])
             self.pending = None
@@ -1747,6 +1798,10 @@ class PoolView:
         "reclaim_retry",
         "relaying",
         "relay_jobs",
+        "recovery_jobs",
+        "_failed_releases",
+        "_transferred_jobs",
+        "_inflight_submits",
         "lost",
         "recovered",
         "last_recovery",

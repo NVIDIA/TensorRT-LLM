@@ -9641,3 +9641,2484 @@ class ReviewHardeningTests(PoolFixture):
             asyncio.run(sup_mod.supervise_pending(f10, now))
         self.assertEqual(0, mock_restart10.await_count)
         self.assertEqual(0, mock_scancel10.await_count)
+
+    def test_stopped_pool_skips_lost_backend_recovery(self):
+        import gateway.supervisor as sup_mod
+
+        now = time.time()
+
+        # 1. stop_server followed by registration removal and supervise sweep must
+        #    not invoke fleetctl up when the pool is explicitly stopped.
+        f1 = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        self.register(
+            self.fleet_dir,
+            "901",
+            run_dir=os.path.join(self.tmp, "stopped_901_i00"),
+            run_id="run-901",
+            state="running attempt 1",
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f1.discover()
+        f1.elect()
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=True)):
+            code, _ = asyncio.run(sup_mod.stop_server(f1))
+        self.assertEqual(200, code)
+        self.assertTrue(f1.stopped)
+        # Registration vanishes after stop_server releases the job.
+        os.remove(os.path.join(self.fleet_dir, "901.json"))
+        f1.discover()
+        self.assertNotIn("901", f1.lost)
+        # Even if a lost record was already present, _supervise_pool must skip recovery.
+        f1.lost["901"] = (os.path.join(self.tmp, "stopped_901_i00"), now - 3600.0)
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ) as mock_status,
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted"))
+            ) as mock_fleetctl,
+        ):
+            asyncio.run(sup_mod._supervise_pool(f1))
+        self.assertEqual(0, mock_status.await_count)
+        self.assertEqual(0, mock_fleetctl.await_count)
+
+        # 2. If stop_server sets fleet.stopped while slurm_job_status is awaiting,
+        #    recover_lost_backends must recheck stopped before running fleetctl up.
+        f2 = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f2.lost["902"] = (os.path.join(self.tmp, "race_902_i00"), now - 3600.0)
+
+        async def stop_during_query(_jid):
+            f2.stopped = True
+            return ("GONE", "")
+
+        with (
+            mock.patch.object(sup_mod, "slurm_job_status", side_effect=stop_during_query),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted"))
+            ) as mock_fleetctl2,
+        ):
+            asyncio.run(sup_mod.recover_lost_backends(f2, now))
+        self.assertEqual(0, mock_fleetctl2.await_count)
+        self.assertNotIn("902", f2.recovered)
+
+        # 3. Unexpected loss (stopped == False) still triggers recovery as before.
+        f3 = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f3.lost["903"] = (os.path.join(self.tmp, "unexp_903_i00"), now - 3600.0)
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted"))
+            ) as mock_fleetctl3,
+        ):
+            asyncio.run(sup_mod.recover_lost_backends(f3, now))
+        self.assertEqual(1, mock_fleetctl3.await_count)
+        self.assertNotIn("903", f3.lost)
+
+        # 4. Concurrent stop_server while recover_lost_backends is inside a persistent
+        #    supervisor loop must wait for the in-flight submit AND its scancel (including
+        #    partial-success rc=1 output), return promptly without hanging on the loop,
+        #    and propagate scancel failures as HTTP 502 while retaining the job for retry.
+        f4 = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f4.lost["904"] = (os.path.join(self.tmp, "inflight_904_i00"), now - 3600.0)
+
+        async def _run_concurrent_recovery_stop():
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            scancel_started = asyncio.Event()
+            scancel_release = asyncio.Event()
+            cancelled = []
+            scancel_rc = [1, 0]
+
+            async def slow_fleetctl(_fleet, *args):
+                self.assertEqual(("up",), args)
+                entered.set()
+                await release.wait()
+                # Partial success: non-zero exit code after submitting one job.
+                return 1, "submitted job 9904\nfailed on second instance"
+
+            async def fake_slurm(*cmd):
+                if cmd[0] == "scancel":
+                    cancelled.append(cmd[1])
+                    scancel_started.set()
+                    await scancel_release.wait()
+                    rc = scancel_rc.pop(0) if scancel_rc else 0
+                    return rc, "" if rc == 0 else "slurmctld temporarily unavailable"
+                return 0, ""
+
+            async def persistent_loop():
+                await sup_mod.recover_lost_backends(f4, now)
+                while True:
+                    await asyncio.sleep(60)
+
+            with (
+                mock.patch.object(
+                    sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+                ),
+                mock.patch.object(sup_mod, "run_fleetctl", side_effect=slow_fleetctl),
+                mock.patch.object(sup_mod, "run_slurm_command", side_effect=fake_slurm),
+            ):
+                loop_task = asyncio.create_task(persistent_loop())
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=2.0)
+                    stop_task = asyncio.create_task(sup_mod.stop_server(f4))
+                    await asyncio.sleep(0)
+                    self.assertTrue(f4.stopped)
+                    self.assertFalse(stop_task.done())
+                    release.set()
+                    await asyncio.wait_for(scancel_started.wait(), timeout=2.0)
+                    await asyncio.sleep(0)
+                    # stop_server must NOT return before scancel finishes.
+                    self.assertFalse(stop_task.done())
+                    scancel_release.set()
+                    # Must return promptly even though persistent_loop is still running.
+                    code4, body4 = await asyncio.wait_for(stop_task, timeout=2.0)
+                    self.assertEqual(502, code4)
+                    self.assertEqual(["9904"], body4["failed"])
+                    # Retry stop_server now that scancel succeeds -> HTTP 200 and cleans up.
+                    code4b, body4b = await asyncio.wait_for(sup_mod.stop_server(f4), timeout=2.0)
+                finally:
+                    loop_task.cancel()
+                    try:
+                        await loop_task
+                    except asyncio.CancelledError:
+                        pass
+            return code4b, body4b, cancelled
+
+        code4b, body4b, cancelled4 = asyncio.run(_run_concurrent_recovery_stop())
+        self.assertEqual(200, code4b)
+        self.assertEqual(["9904"], body4b["released"])
+        self.assertEqual(["9904", "9904"], cancelled4)
+
+        # 4b. A recovery job that finished submitting before stop_server (not yet registered)
+        #     must still be cancelled by stop_server, and a relay_jobs cancellation failure
+        #     must remain persisted/tracked until a retry succeeds.
+        f4r = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f4r.lost["9040"] = (os.path.join(self.tmp, "unreg_9040_i00"), now - 3600.0)
+        f4r.relay_jobs["i01"] = ("9905", now)
+        scancel_attempts = []
+        fail_first = {"9905"}
+
+        async def fake_slurm_retry(*cmd):
+            if cmd[0] == "scancel":
+                jid = cmd[1]
+                scancel_attempts.append(jid)
+                if jid in fail_first:
+                    fail_first.remove(jid)
+                    return 1, "transient slurm error"
+                return 0, ""
+            return 0, ""
+
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted job 99040"))
+            ),
+            mock.patch.object(sup_mod, "run_slurm_command", side_effect=fake_slurm_retry),
+        ):
+            asyncio.run(sup_mod.recover_lost_backends(f4r, now))
+            self.assertIn("99040", f4r.recovery_jobs)
+            c1, b1 = asyncio.run(sup_mod.stop_server(f4r))
+            self.assertEqual(502, c1)
+            self.assertIn("99040", b1["released"])
+            self.assertEqual(["9905"], b1["failed"])
+            self.assertIn("i01", f4r.relay_jobs)
+            c2, b2 = asyncio.run(sup_mod.stop_server(f4r))
+            self.assertEqual(200, c2)
+            self.assertEqual(["9905"], b2["released"])
+            self.assertNotIn("i01", f4r.relay_jobs)
+
+        # 4c. Failed submit_successor during concurrent stop must NOT cancel an unrelated
+        #     job returned by find_untracked_job().
+        f4s = self.fleet("--yaml", self.glm_config)
+
+        async def fail_submit_while_stopping(_fleet, *args):
+            f4s.stopped = True
+            return 1, "yaml parse error"
+
+        with (
+            mock.patch.object(sup_mod, "run_serve_sh", side_effect=fail_submit_while_stopping),
+            mock.patch.object(
+                sup_mod, "find_untracked_job", new=mock.AsyncMock(return_value="7777")
+            ) as mock_untracked,
+            mock.patch.object(
+                sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_scancel_untracked,
+        ):
+            ok = asyncio.run(sup_mod.submit_successor(f4s, now, "relay"))
+        self.assertFalse(ok)
+        self.assertEqual(0, mock_untracked.await_count)
+        self.assertEqual(0, mock_scancel_untracked.await_count)
+
+        # 5. Stopped pool must not submit relay successors via relay_per_instance
+        #    (neither on entry nor after stop_server flips mid-flight), and must
+        #    skip single-lineage relay too.
+        f5 = self.fleet(
+            "--fleet-config",
+            self.glm_config,
+            "--relay-per-instance",
+            "--lead-time",
+            "600",
+        )
+        self.register(
+            self.fleet_dir,
+            "905",
+            run_dir=os.path.join(self.tmp, "relay_905_i00"),
+            run_id="run-905",
+            state="running attempt 1",
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f5.discover()
+        f5.backends["905"].healthy = True
+        f5.backends["905"].end_time = now + 60.0
+        f5.stopped = True
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_preemption", new=mock.AsyncMock(return_value=None)
+            ) as mock_preempt5,
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted job 9905"))
+            ) as mock_relay5,
+        ):
+            asyncio.run(sup_mod._supervise_pool(f5))
+            asyncio.run(sup_mod.relay_per_instance(f5, now))
+        self.assertEqual(0, mock_preempt5.await_count)
+        self.assertEqual(0, mock_relay5.await_count)
+
+        # Flip stopped while slurm_preemption is awaiting inside relay_per_instance.
+        f5.stopped = False
+
+        async def stop_during_preemption(_jid):
+            f5.stopped = True
+            return None
+
+        with (
+            mock.patch.object(sup_mod, "slurm_preemption", side_effect=stop_during_preemption),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted job 9906"))
+            ) as mock_relay5b,
+        ):
+            asyncio.run(sup_mod.relay_per_instance(f5, now))
+        self.assertEqual(0, mock_relay5b.await_count)
+
+        # Single-lineage relay (explicit --yaml so no_relay is False) must also be skipped when stopped.
+        f6 = self.fleet("--yaml", self.glm_config, "--lead-time", "600")
+        self.assertFalse(f6.args.no_relay)
+        self.register(
+            self.fleet_dir,
+            "906",
+            run_dir=os.path.join(self.tmp, "single_906"),
+            run_id="run-906",
+            state="running attempt 1",
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f6.discover()
+        f6.backends["906"].healthy = True
+        f6.backends["906"].end_time = now + 60.0
+        f6.active = "906"
+        f6.stopped = True
+        with mock.patch.object(
+            sup_mod, "submit_successor", new=mock.AsyncMock(return_value=True)
+        ) as mock_submit6:
+            asyncio.run(sup_mod._supervise_pool(f6))
+        self.assertEqual(0, mock_submit6.await_count)
+
+        # 6. Cross-pool protection, cleanup exception resilience, handover persistence
+        #    of recovery_jobs, and save_relay_jobs failure retry.
+        f7 = self.fleet("--fleet-config", self.glm_config, k3_config=True)
+        self.backend(f7, "44", K3)
+        f7.relay_jobs["i00"] = ("44", now)
+        f7.recovery_jobs["44"] = now
+        cancelled7 = []
+
+        async def track_release(_fl, jid, _rd):
+            cancelled7.append(jid)
+            return True
+
+        with mock.patch.object(sup_mod, "release_job", side_effect=track_release):
+            c7, _ = asyncio.run(sup_mod.stop_server(f7.lifecycle_view()))
+        self.assertEqual(200, c7)
+        self.assertEqual([], cancelled7)
+        self.assertNotIn("i00", f7.relay_jobs)
+        self.assertNotIn("44", f7.recovery_jobs)
+
+        # Exception on first race-submitted job must still attempt second job and return 502.
+        f8 = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f8.lost["801"] = (os.path.join(self.tmp, "exc_801_i00"), now - 3600.0)
+        rel8 = []
+
+        async def flaky_release(_fl, jid, _rd):
+            rel8.append(jid)
+            if jid == "8801":
+                raise OSError("boom")
+            return True
+
+        async def two_job_up(_fl, *args):
+            f8.stopped = True
+            return 0, "submitted job 8801\nsubmitted job 8802"
+
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(sup_mod, "run_fleetctl", side_effect=two_job_up),
+            mock.patch.object(sup_mod, "release_job", side_effect=flaky_release),
+        ):
+            asyncio.run(sup_mod.recover_lost_backends(f8, now))
+        self.assertEqual(["8801", "8802"], rel8)
+        self.assertIn("8801", f8.recovery_jobs)
+        self.assertNotIn("8802", f8.recovery_jobs)
+
+        # Handover save/load preserves recovery_jobs; failed save_relay_jobs returns 502 and retries.
+        f9 = self.fleet("--fleet-config", self.glm_config)
+        f9.recovery_jobs["9911"] = now
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f9)))
+        f9_next = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f9_next, now=now)
+        self.assertIn("9911", f9_next.recovery_jobs)
+
+        f9_next.relay_jobs["i00"] = ("9912", now)
+        save_results = [False, True]
+        orig_save = sup_mod.save_relay_jobs
+
+        async def flaky_save(fl):
+            if save_results and not save_results.pop(0):
+                return False
+            return await orig_save(fl)
+
+        with (
+            mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=True)),
+            mock.patch.object(sup_mod, "save_relay_jobs", side_effect=flaky_save),
+        ):
+            c9a, _ = asyncio.run(sup_mod.stop_server(f9_next))
+            self.assertEqual(502, c9a)
+            c9b, _ = asyncio.run(sup_mod.stop_server(f9_next))
+            self.assertEqual(200, c9b)
+
+        # Concurrent start_server during stop_server must serialize via _lifecycle_lock
+        # and never adopt a pending job that stop_server is actively cancelling.
+        f10 = self.fleet("--fleet-config", self.glm_config)
+        f10.pending = ("9920", now)
+
+        async def run_start_stop_race():
+            rel_entered = asyncio.Event()
+            rel_go = asyncio.Event()
+
+            async def slow_release(_fl, _jid, _rd):
+                rel_entered.set()
+                await rel_go.wait()
+                return True
+
+            async def fake_submit(fl, submit_now, _label):
+                fl.pending = ("9921", submit_now)
+                return True
+
+            with (
+                mock.patch.object(sup_mod, "release_job", side_effect=slow_release),
+                mock.patch.object(sup_mod, "submit_successor", side_effect=fake_submit),
+            ):
+                stop_t = asyncio.create_task(sup_mod.stop_server(f10))
+                await asyncio.wait_for(rel_entered.wait(), timeout=2.0)
+                start_t = asyncio.create_task(sup_mod.start_server(f10))
+                await asyncio.sleep(0)
+                self.assertFalse(start_t.done())
+                rel_go.set()
+                sc, _ = await asyncio.wait_for(stop_t, timeout=2.0)
+                ac, abody = await asyncio.wait_for(start_t, timeout=2.0)
+                return sc, ac, abody
+
+        sc10, ac10, abody10 = asyncio.run(run_start_stop_race())
+        self.assertEqual(200, sc10)
+        self.assertEqual(200, ac10)
+        self.assertEqual("submitted", abody10["action"])
+        self.assertEqual("9921", abody10["job_id"])
+
+    def test_stop_server_round3_lifecycle_invariants(self):
+        """Regression tests for stop/start/handover lifecycle invariants.
+
+        Covers cross-pool dynamic recheck, per-stop release dedup, failed-release
+        preservation across rediscovery, stopped handover persistence,
+        discovery-deletion handover flush, partial relay tracking, start exclusion
+        of just-released backends, and lifecycle_gen invalidation across stop+start.
+        """
+        import gateway.supervisor as sup_mod
+        from gateway.handover import Handover
+
+        now = time.time()
+
+        # P1-1: Job becoming owned by another pool or manual mid-cleanup is skipped.
+        for mode in ("cross-pool", "manual"):
+            f = self.fleet("--fleet-config", self.glm_config, k3_config=True)
+            f.stopped = True
+            calls = []
+
+            async def release_mid(_fl, jid, _rd):
+                calls.append(jid)
+                if jid == "1":
+                    if mode == "cross-pool":
+                        self.backend(f, "2", K3)
+                    else:
+                        self.backend(f, "2", gateway.DEFAULT_POOL).manual = True
+                return True
+
+            with mock.patch.object(sup_mod, "release_job", side_effect=release_mid):
+                ok_ids, fail_ids = asyncio.run(
+                    sup_mod._cancel_jobs_submitted_after_stop(
+                        f.lifecycle_view(), "submitted job 1\nsubmitted job 2", mode
+                    )
+                )
+            self.assertEqual(["1"], calls)
+            self.assertEqual(["1"], ok_ids)
+            self.assertEqual([], fail_ids)
+            self.assertNotIn("2", f.recovery_jobs)
+
+        # P1-2: Failed release cached within a single stop_server call (no contradictory
+        #       released+failed, no double release) and supervise_pending skipped while stopped.
+        f2 = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f2.lost["3"] = (os.path.join(self.tmp, "p1_2_3_i00"), now - 1000.0)
+
+        async def run_dedup_fail():
+            entered = asyncio.Event()
+            resume = asyncio.Event()
+
+            async def slow_up(_fl, *args):
+                entered.set()
+                await resume.wait()
+                return 0, "submitted job 4"
+
+            with (
+                mock.patch.object(
+                    sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+                ),
+                mock.patch.object(sup_mod, "run_fleetctl", side_effect=slow_up),
+                mock.patch.object(sup_mod, "release_job", side_effect=[False, True]) as mock_rel,
+            ):
+                t = asyncio.create_task(sup_mod.recover_lost_backends(f2, now))
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+                f2.recovery_jobs["4"] = now
+                stop_t = asyncio.create_task(sup_mod.stop_server(f2))
+                await asyncio.sleep(0)
+                resume.set()
+                await t
+                code, body = await asyncio.wait_for(stop_t, timeout=2.0)
+                return code, body, mock_rel.await_count
+
+        c2, b2, rel_calls2 = asyncio.run(run_dedup_fail())
+        self.assertEqual(502, c2)
+        self.assertEqual([], b2["released"])
+        self.assertEqual(["4"], b2["failed"])
+        self.assertEqual(1, rel_calls2)
+        self.assertIn("4", f2.recovery_jobs)
+
+        # P1-3: Failed release of registered backend survives rediscovery + heartbeat expiry.
+        f3 = self.fleet("--fleet-config", self.glm_config)
+        reg3 = self.register(self.fleet_dir, "500")
+        f3.discover()
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)):
+            c3a, b3a = asyncio.run(sup_mod.stop_server(f3))
+        self.assertEqual(502, c3a)
+        self.assertEqual(["500"], b3a["failed"])
+        os.unlink(reg3)
+        f3.discover()
+        reg3b = self.register(self.fleet_dir, "500")
+        f3.discover()
+        self.assertIn("500", f3.recovery_jobs)
+        os.unlink(reg3b)
+        f3.discover()
+        with mock.patch.object(
+            sup_mod, "release_job", new=mock.AsyncMock(return_value=True)
+        ) as rel3b:
+            c3b, b3b = asyncio.run(sup_mod.stop_server(f3))
+        self.assertEqual(200, c3b)
+        self.assertEqual(["500"], b3b["released"])
+        self.assertEqual(1, rel3b.await_count)
+
+        # P1-4: Stopped state persists across hot handover so successor does not auto-recover.
+        f4 = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        reg4 = self.register(self.fleet_dir, "601")
+        f4.discover()
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=True)):
+            c4, _ = asyncio.run(sup_mod.stop_server(f4))
+        self.assertEqual(200, c4)
+        self.assertTrue(asyncio.run(Handover(f4)._flush_relay_jobs()))
+        f4_next = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f4_next.discover()
+        sup_mod.load_relay_jobs(f4_next, now=now)
+        self.assertTrue(f4_next.stopped)
+        os.unlink(reg4)
+        f4_next.discover()
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted job 602"))
+            ) as mock_up4,
+        ):
+            asyncio.run(sup_mod.supervise(f4_next))
+        self.assertEqual(0, mock_up4.await_count)
+
+        # P2-6: Unhealthy discovery retains recovery_jobs (so a heartbeat lapse before
+        # health cannot lose it), and healthy elect() clears it + handover flush overwrites disk.
+        f6 = self.fleet("--fleet-config", self.glm_config)
+        f6.recovery_jobs["700"] = now
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f6)))
+        reg6 = self.register(self.fleet_dir, "700")
+        f6.discover()
+        self.assertIn("700", f6.recovery_jobs)
+        f6.backends["700"].healthy = True
+        f6.elect()
+        self.assertNotIn("700", f6.recovery_jobs)
+        os.unlink(reg6)
+        f6.discover()
+        self.assertTrue(asyncio.run(Handover(f6)._flush_relay_jobs()))
+        f6_next = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f6_next, now=now)
+        self.assertNotIn("700", f6_next.recovery_jobs)
+
+        # P2-7: Partial-success relay_per_instance (rc != 0 with job ID) populates relay_jobs[label].
+        f7 = self.fleet(
+            "--fleet-config", self.glm_config, "--relay-per-instance", "--min-submit-interval", "0"
+        )
+        b7 = self.backend(f7, "710", gateway.DEFAULT_POOL)
+        b7.run_dir = os.path.join(self.tmp, "p2_7_710_i00")
+        b7.healthy = True
+        b7.end_time = now + 60.0
+        with (
+            mock.patch.object(sup_mod, "slurm_preemption", new=mock.AsyncMock(return_value=None)),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(1, "submitted job 711"))
+            ) as mock_up7,
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("PENDING", ""))
+            ) as mock_st7,
+        ):
+            asyncio.run(sup_mod.relay_per_instance(f7, now))
+            asyncio.run(sup_mod.relay_per_instance(f7, now + 10.0))
+        self.assertEqual("711", f7.relay_jobs["i00"][0])
+        self.assertEqual(1, mock_up7.await_count)
+        self.assertEqual(1, mock_st7.await_count)
+
+        # P2-8: start_server after stop_server does not adopt a just-released lingering backend.
+        f8 = self.fleet("--fleet-config", self.glm_config)
+        self.backend(f8, "804", gateway.DEFAULT_POOL)
+        with (
+            mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=True)),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 805")),
+            ),
+        ):
+            c8_stop, b8_stop = asyncio.run(sup_mod.stop_server(f8))
+            c8_start, b8_start = asyncio.run(sup_mod.start_server(f8))
+        self.assertEqual(200, c8_stop)
+        self.assertEqual(["804"], b8_stop["released"])
+        self.assertEqual(200, c8_start)
+        self.assertEqual("submitted", b8_start["action"])
+        self.assertEqual("805", b8_start["job_id"])
+
+        # P2-9: stop + immediate start invalidates pre-stop recovery via _lifecycle_gen.
+        f9 = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f9.lost["901"] = (os.path.join(self.tmp, "p2_9_901_i00"), now - 1000.0)
+
+        async def run_gen_invalidation():
+            status_entered = asyncio.Event()
+            status_go = asyncio.Event()
+
+            async def slow_status(_jid):
+                status_entered.set()
+                await status_go.wait()
+                return ("GONE", "")
+
+            with (
+                mock.patch.object(sup_mod, "slurm_job_status", side_effect=slow_status),
+                mock.patch.object(
+                    sup_mod,
+                    "run_fleetctl",
+                    new=mock.AsyncMock(return_value=(0, "submitted job 902")),
+                ) as mock_up9,
+                mock.patch.object(
+                    sup_mod,
+                    "run_serve_sh",
+                    new=mock.AsyncMock(return_value=(0, "Submitted batch job 903")),
+                ),
+            ):
+                rec_t = asyncio.create_task(sup_mod.recover_lost_backends(f9, now))
+                await asyncio.wait_for(status_entered.wait(), timeout=2.0)
+                await sup_mod.stop_server(f9)
+                c_start, b_start = await sup_mod.start_server(f9)
+                status_go.set()
+                await rec_t
+                return c_start, b_start, mock_up9.await_count
+
+        c9_start, b9_start, up9_calls = asyncio.run(run_gen_invalidation())
+        self.assertEqual(200, c9_start)
+        self.assertEqual("903", b9_start["job_id"])
+        self.assertEqual(0, up9_calls)
+
+    def test_stop_server_round4_isolation_and_persistence(self):
+        """Regression tests for Round 4 isolation, concurrency, and persistence fixes."""
+        import gateway.supervisor as sup_mod
+        from gateway.handover import Handover
+
+        now = time.time()
+
+        # P1-1: relay_jobs.json stamped with fleet_dir is ignored by another deployment.
+        f_a = self.fleet("--fleet-config", self.glm_config)
+        f_a.stopped = True
+        f_a.recovery_jobs["11"] = now
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_a)))
+        other_dir = os.path.join(self.tmp, "other_fleet")
+        os.makedirs(other_dir, exist_ok=True)
+        f_b = self.fleet("--fleet-dir", other_dir, "--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f_b, now=now)
+        self.assertFalse(f_b.stopped)
+        self.assertEqual({}, f_b.recovery_jobs)
+
+        # P1-2: release_job re-checks ownership before falling back from quit to scancel.
+        f_q = self.fleet("--fleet-config", self.glm_config)
+        b_q = self.backend(f_q, "21", gateway.DEFAULT_POOL)
+        b_q.run_dir = os.path.join(self.tmp, "quit_21_i00")
+
+        async def quit_fails_and_flips_manual(_fl, *_args):
+            b_q.manual = True
+            return 1, "quit failed"
+
+        with (
+            mock.patch.object(sup_mod, "run_serve_sh", side_effect=quit_fails_and_flips_manual),
+            mock.patch.object(
+                sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_sc,
+        ):
+            cq, bq = asyncio.run(sup_mod.stop_server(f_q))
+        self.assertEqual(200, cq)
+        self.assertEqual([], bq["released"])
+        self.assertEqual(0, mock_sc.await_count)
+
+        # P1-3 & P2-11: start_server blocks empty-fleet recovery while saving, and rolls back
+        # stopped=True on save_relay_jobs failure.
+        f_st = self.fleet("--yaml", self.glm_config, "--min-submit-interval", "0")
+        f_st.ever_active = True
+        f_st.stopped = True
+        with mock.patch.object(sup_mod, "save_relay_jobs", new=mock.AsyncMock(return_value=False)):
+            c_fail, b_fail = asyncio.run(sup_mod.start_server(f_st))
+        self.assertEqual(503, c_fail)
+        self.assertEqual("start_failed", b_fail["action"])
+        self.assertTrue(f_st.stopped)
+
+        # P1-4: Idempotent start_server must NOT cancel a normal in-flight successor submit.
+        f_idem = self.fleet("--yaml", self.glm_config)
+        self.backend(f_idem, "2", gateway.DEFAULT_POOL)
+
+        async def run_idempotent_start():
+            entered = asyncio.Event()
+            go = asyncio.Event()
+
+            async def slow_submit(_fl, *_args):
+                entered.set()
+                await go.wait()
+                return 0, "Submitted batch job 3"
+
+            with (
+                mock.patch.object(sup_mod, "run_serve_sh", side_effect=slow_submit),
+                mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ) as mock_scancel,
+            ):
+                t = asyncio.create_task(sup_mod.submit_successor(f_idem, now, "relay"))
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+                cs, bs = await sup_mod.start_server(f_idem)
+                go.set()
+                ok = await t
+                return cs, bs, ok, mock_scancel.await_count
+
+        cs, bs, ok_sub, sc_cnt = asyncio.run(run_idempotent_start())
+        self.assertEqual(200, cs)
+        self.assertEqual("adopted", bs["action"])
+        self.assertTrue(ok_sub)
+        self.assertEqual(0, sc_cnt)
+        self.assertEqual("3", f_idem.pending[0])
+
+        # P1-5: Stopped pool skips revive_dead_backends even when a backend failed release.
+        f_rev = self.fleet("--fleet-config", self.glm_config, "--revive-limit", "3")
+        b_rev = self.backend(f_rev, "31", gateway.DEFAULT_POOL)
+        b_rev.healthy = False
+        b_rev.state = "exited (allocation retained)"
+        f_rev.stopped = True
+        with mock.patch.object(
+            sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(0, ""))
+        ) as mock_rev:
+            asyncio.run(sup_mod._supervise_pool(f_rev))
+        self.assertEqual(0, mock_rev.await_count)
+
+        # P1-6, P2-8, P2-9, P2-10: pending, >6h failed_releases, full-load relay clear,
+        # and _stop_released persist across handover.
+        f_p = self.fleet("--yaml", self.glm_config)
+        f_p.pending = ("120", now)
+        f_p.relay_jobs["i00"] = ("121", now)
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_p)))
+        f_p2 = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_p2, now=now)
+        self.assertEqual("120", f_p2.pending[0])
+        self.assertEqual("121", f_p2.relay_jobs["i00"][0])
+
+        # Full load with cleared relay_jobs removes stale in-memory entry (P2-9).
+        f_p.relay_jobs.clear()
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_p)))
+        sup_mod.load_relay_jobs(f_p2, now=now)
+        self.assertEqual({}, f_p2.relay_jobs)
+
+        # Failed release survives > 7h handover (P2-8), and _stop_released survives handover (P2-10).
+        f_h = self.fleet("--fleet-config", self.glm_config)
+        self.backend(f_h, "501", gateway.DEFAULT_POOL)
+        self.backend(f_h, "502", gateway.DEFAULT_POOL)
+
+        async def rel_mixed(_fl, jid, _rd):
+            return jid == "501"
+
+        with mock.patch.object(sup_mod, "release_job", side_effect=rel_mixed):
+            ch, bh = asyncio.run(sup_mod.stop_server(f_h))
+        self.assertEqual(502, ch)
+        self.assertEqual(["501"], bh["released"])
+        self.assertEqual(["502"], bh["failed"])
+        self.assertTrue(asyncio.run(Handover(f_h)._flush_relay_jobs()))
+
+        f_h_next = self.fleet("--fleet-config", self.glm_config)
+        self.backend(f_h_next, "501", gateway.DEFAULT_POOL)
+        sup_mod.load_relay_jobs(f_h_next, now=now + 7 * 3600.0)
+        self.assertTrue(f_h_next.stopped)
+        self.assertIn("502", f_h_next.recovery_jobs)
+        # start_server on successor must not adopt lingering released backend 501
+        # once failed-release job 502 is confirmed gone in Slurm.
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 503")),
+            ),
+        ):
+            cs_h, bs_h = asyncio.run(sup_mod.start_server(f_h_next))
+        self.assertEqual(200, cs_h)
+        self.assertEqual("submitted", bs_h["action"])
+        self.assertEqual("503", bs_h["job_id"])
+
+        # Round 5: legacy ledger without fleet_dir does not scancel unverified job IDs,
+        # and two deployments sharing users.txt preserve independent entries.
+        legacy_path = sup_mod.relay_jobs_path(f_h.args)
+        with open(legacy_path, "w") as fh:
+            json.dump({"version": 1, "pools": {"default": {"i00": ["78", now]}}}, fh)
+        f_leg = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f_leg, now=now)
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=True)) as rl:
+            c_leg, b_leg = asyncio.run(sup_mod.stop_server(f_leg))
+        self.assertEqual(200, c_leg)
+        self.assertEqual([], b_leg["released"])
+        self.assertEqual(0, rl.await_count)
+
+        dir_a = os.path.join(self.tmp, "deploy_a")
+        dir_b = os.path.join(self.tmp, "deploy_b")
+        os.makedirs(dir_a, exist_ok=True)
+        os.makedirs(dir_b, exist_ok=True)
+        fa = self.fleet("--fleet-config", self.glm_config)
+        fb = self.fleet("--fleet-config", self.glm_config)
+        fa.args.fleet_dir = dir_a
+        fb.args.fleet_dir = dir_b
+        fa.pending = ("801", now)
+        fb.pending = ("802", now)
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(fa)))
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(fb)))
+        fa_reload = self.fleet("--fleet-config", self.glm_config)
+        fa_reload.args.fleet_dir = dir_a
+        sup_mod.load_relay_jobs(fa_reload, now=now)
+        self.assertEqual("801", fa_reload.pending[0])
+
+        # Round 5: ownership transfer clears _failed_releases across handover.
+        f_xfer = self.fleet("--fleet-config", self.glm_config)
+        b_xfer = self.backend(f_xfer, "810", gateway.DEFAULT_POOL)
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)):
+            c_xf1, _ = asyncio.run(sup_mod.stop_server(f_xfer))
+        self.assertEqual(502, c_xf1)
+        b_xfer.manual = True
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=True)) as rx:
+            c_xf2, _ = asyncio.run(sup_mod.stop_server(f_xfer))
+        self.assertEqual(200, c_xf2)
+        self.assertEqual(0, rx.await_count)
+        f_xfer_next = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f_xfer_next, now=now)
+        self.assertNotIn("810", f_xfer_next.recovery_jobs)
+        self.assertNotIn("810", sup_mod._failed_releases(f_xfer_next))
+
+        # Round 5: reverse concurrency (_supervise_pool submits first, start_server waits/adopts).
+        f_rev2 = self.fleet("--yaml", self.glm_config, "--min-submit-interval", "0")
+        f_rev2.ever_active = True
+
+        async def run_reverse_start():
+            sub_started = asyncio.Event()
+            sub_go = asyncio.Event()
+            calls = []
+
+            async def fake_sub(_fl, *args):
+                calls.append(args[-1])
+                if len(calls) == 1:
+                    sub_started.set()
+                    await sub_go.wait()
+                return 0, f"Submitted batch job {900 + len(calls)}"
+
+            with mock.patch.object(sup_mod, "run_serve_sh", side_effect=fake_sub):
+                t_sup = asyncio.create_task(sup_mod._supervise_pool(f_rev2))
+                await asyncio.wait_for(sub_started.wait(), timeout=2.0)
+                t_start = asyncio.create_task(sup_mod.start_server(f_rev2))
+                await asyncio.sleep(0)
+                sub_go.set()
+                await t_sup
+                return calls, await t_start
+
+        rev_calls, (rev_code, rev_body) = asyncio.run(run_reverse_start())
+        self.assertEqual(["recovery"], rev_calls)
+        self.assertEqual(200, rev_code)
+        self.assertEqual("adopted", rev_body["action"])
+        self.assertEqual("901", rev_body["job_id"])
+
+        # Round 5: 7h pending survives handover and is cancelled on stop_server.
+        f_p7 = self.fleet("--yaml", self.glm_config)
+        f_p7.pending = ("920", now - 7 * 3600.0)
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_p7)))
+        f_p7_next = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_p7_next, now=now)
+        self.assertIsNotNone(f_p7_next.pending)
+        self.assertEqual("920", f_p7_next.pending[0])
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=True)) as r7:
+            c_p7, b_p7 = asyncio.run(sup_mod.stop_server(f_p7_next))
+        self.assertEqual(200, c_p7)
+        self.assertEqual(["920"], b_p7["released"])
+        self.assertEqual(1, r7.await_count)
+
+        # Round 5: find_untracked_job excludes _stop_released jobs, and handover
+        # lifecycle_refusal blocks during _takeover_loading.
+        f_u = self.fleet("--yaml", self.glm_config)
+        sup_mod._stop_released(f_u).add("950")
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, "950\n"))
+        ):
+            self.assertIsNone(asyncio.run(sup_mod.find_untracked_job(f_u)))
+        f_u.supervisor_lock = types.SimpleNamespace(held=True, path="/tmp/lock")
+        f_u._takeover_loading = True
+        self.assertIsNotNone(Handover(f_u).lifecycle_refusal())
+        f_u._takeover_loading = False
+        self.assertIsNone(Handover(f_u).lifecycle_refusal())
+
+        # Round 5: start_server returns submitted job_id even if pending cleared during save.
+        f_clr = self.fleet("--yaml", self.glm_config)
+
+        async def clear_pending_on_save(_fl):
+            f_clr.pending = None
+            return True
+
+        with (
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 960")),
+            ),
+            mock.patch.object(sup_mod, "save_relay_jobs", side_effect=clear_pending_on_save),
+        ):
+            c_clr, b_clr = asyncio.run(sup_mod.start_server(f_clr))
+        self.assertEqual(200, c_clr)
+        self.assertEqual("submitted", b_clr["action"])
+        self.assertEqual("960", b_clr["job_id"])
+
+        # Round 6: legacy relay_jobs remain unverified after handover flush so stop
+        # still does not blindly scancel them; cross-pool pending is rejected;
+        # start_server adopts live recovery_jobs; pause_reclaims blocks post-await recovery.
+        with open(legacy_path, "w") as fh:
+            json.dump({"version": 1, "pools": {"default": {"i00": ["978", now]}}}, fh)
+        f_leg2 = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f_leg2, now=now)
+        self.assertTrue(asyncio.run(Handover(f_leg2)._flush_relay_jobs()))
+        f_leg2_next = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f_leg2_next, now=now)
+        with mock.patch.object(
+            sup_mod, "release_job", new=mock.AsyncMock(return_value=True)
+        ) as rl2:
+            c_l2, b_l2 = asyncio.run(sup_mod.stop_server(f_leg2_next))
+        self.assertEqual(200, c_l2)
+        self.assertEqual([], b_l2["released"])
+        self.assertEqual(0, rl2.await_count)
+
+        # start_server adopts a live recovery job (PENDING), preserves a fresh GONE
+        # job during visibility grace, and prunes GONE once past visibility grace.
+        f_rec_adopt = self.fleet("--yaml", self.glm_config)
+        f_rec_adopt.recovery_jobs["980"] = now
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("PENDING", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 981")),
+            ) as m_dup,
+        ):
+            c_ra, b_ra = asyncio.run(sup_mod.start_server(f_rec_adopt))
+        self.assertEqual(200, c_ra)
+        self.assertEqual("adopted", b_ra["action"])
+        self.assertEqual("980", b_ra["job_id"])
+        self.assertEqual(0, m_dup.await_count)
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 981")),
+            ) as m_grace,
+        ):
+            c_gr, b_gr = asyncio.run(sup_mod.start_server(f_rec_adopt))
+        self.assertEqual(200, c_gr)
+        self.assertEqual("adopted", b_gr["action"])
+        self.assertEqual("980", b_gr["job_id"])
+        self.assertIn("980", f_rec_adopt.recovery_jobs)
+        self.assertEqual(0, m_grace.await_count)
+        f_rec_adopt.recovery_jobs["980"] = now - sup_mod.PENDING_VISIBILITY_GRACE - 10.0
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 981")),
+            ) as m_sub_gone,
+        ):
+            c_rg, b_rg = asyncio.run(sup_mod.start_server(f_rec_adopt))
+        self.assertEqual(200, c_rg)
+        self.assertEqual("submitted", b_rg["action"])
+        self.assertEqual("981", b_rg["job_id"])
+        self.assertNotIn("980", f_rec_adopt.recovery_jobs)
+        self.assertEqual(1, m_sub_gone.await_count)
+
+        # Round 7 & 8: 7h recovery job survives handover; both Handover.start() and
+        # lifecycle_refusal() refuse while _takeover_pending alone is True.
+        f_r7 = self.fleet("--fleet-config", self.glm_config)
+        f_r7.recovery_jobs["990"] = now - 7 * 3600.0
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_r7)))
+        f_r7_next = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f_r7_next, now=now)
+        self.assertIn("990", f_r7_next.recovery_jobs)
+        f_r7_next.supervisor_lock = types.SimpleNamespace(
+            held=True, retired=False, path="/tmp/lock"
+        )
+        f_r7_next._takeover_loading = False
+        f_r7_next._takeover_pending = True
+        self.assertIsNotNone(Handover(f_r7_next).lifecycle_refusal())
+        c_ho, b_ho = asyncio.run(Handover(f_r7_next).start())
+        self.assertEqual(409, c_ho)
+        self.assertEqual("not_supervisor", b_ho["status"])
+
+        # Round 8 (Finding 1): fresh recovery job submitted in _supervise_pool must NOT
+        # be pruned when Slurm transiently returns GONE in the same tick, so stop_server
+        # still cancels it.
+        f_vis = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f_vis.lost["1100"] = (os.path.join(self.tmp, "r8_1100_i00"), now - 1000.0)
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted job 1101"))
+            ),
+        ):
+            asyncio.run(sup_mod._supervise_pool(f_vis))
+        self.assertIn("1101", f_vis.recovery_jobs)
+        with mock.patch.object(
+            sup_mod, "release_job", new=mock.AsyncMock(return_value=True)
+        ) as r_vis:
+            c_vis, b_vis = asyncio.run(sup_mod.stop_server(f_vis))
+        self.assertEqual(200, c_vis)
+        self.assertEqual(["1101"], b_vis["released"])
+        self.assertEqual(1, r_vis.await_count)
+
+        # Round 8, 9 & 10: structurally invalid JSON (valid syntax, bad schema,
+        # nested bad entry, JSON null, flag-like job ID, or overflowing integer
+        # timestamp) must fail closed without raising and preserve the on-disk file.
+        for bad_schema in (
+            '{"deployments": [{"fleet_dir": "/other", "pools": {}, "stopped": ["default"]}]}',
+            '{"version": 1, "pools": {}, "pending": {"default": ["123"]}}',
+            '{"version": 1, "pools": {}, "recovery_jobs": {"default": {"-invalid": 1.0}}}',
+            '{"version": 1, "pools": {}, "recovery_jobs": {"default": {"123": %s}}}'
+            % ("1" + "0" * 400),
+            "null",
+        ):
+            with open(legacy_path, "w") as fh:
+                fh.write(bad_schema)
+            f_bad = self.fleet("--fleet-config", self.glm_config)
+            self.assertEqual(("error", None), sup_mod.read_relay_jobs_status(legacy_path))
+            self.assertFalse(asyncio.run(sup_mod.save_relay_jobs(f_bad)))
+            with open(legacy_path) as fh:
+                self.assertEqual(bad_schema, fh.read())
+
+        # Round 10 (Finding 1): legacy ledger without fleet_dir must NOT restore
+        # pending, recovery_jobs, or failed_releases as scancellable handles.
+        with open(legacy_path, "w") as fh:
+            json.dump(
+                {
+                    "version": 1,
+                    "pools": {"default": {"i00": ["1401", now]}},
+                    "pending": {"default": ["1402", now]},
+                    "recovery_jobs": {"default": {"1403": now}},
+                    "failed_releases": {"default": ["1404"]},
+                },
+                fh,
+            )
+        f_leg_nc = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f_leg_nc, now=now)
+        self.assertIsNone(f_leg_nc.pending)
+        self.assertEqual({}, f_leg_nc.recovery_jobs)
+        self.assertEqual(set(), sup_mod._failed_releases(f_leg_nc))
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+        ) as m_sc_leg:
+            c_lnc, b_lnc = asyncio.run(sup_mod.stop_server(f_leg_nc))
+        self.assertEqual(200, c_lnc)
+        self.assertEqual([], b_lnc["released"])
+        self.assertEqual(0, m_sc_leg.await_count)
+
+        # Round 8 (Finding 3): cross-pool/manual jobs in relay_jobs, recovery_jobs,
+        # failed_releases, and stop_released are filtered on load, mark state dirty,
+        # and are never cancelled even if the other pool's registration later vanishes.
+        f_xp = self.fleet("--fleet-config", self.glm_config)
+        f_xp.relay_jobs["i01"] = ("1201", now)
+        f_xp.recovery_jobs["1201"] = now
+        sup_mod._failed_releases(f_xp).add("1201")
+        sup_mod._stop_released(f_xp).add("1201")
+        os.unlink(legacy_path)
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_xp)))
+        f_xp_next = self.fleet("--fleet-config", self.glm_config)
+        b_other = self.backend(f_xp_next, "1201", "other")
+        sup_mod.load_relay_jobs(f_xp_next, now=now)
+        self.assertEqual({}, f_xp_next.relay_jobs)
+        self.assertEqual({}, f_xp_next.recovery_jobs)
+        self.assertNotIn("1201", sup_mod._failed_releases(f_xp_next))
+        self.assertNotIn("1201", sup_mod._stop_released(f_xp_next))
+        self.assertTrue(getattr(f_xp_next, "_relay_save_dirty", False))
+        f_xp_next.backends.pop("1201", None)
+        with mock.patch.object(
+            sup_mod, "release_job", new=mock.AsyncMock(return_value=True)
+        ) as r_xp:
+            c_xp, b_xp = asyncio.run(sup_mod.stop_server(f_xp_next))
+        self.assertEqual(200, c_xp)
+        self.assertEqual([], b_xp["released"])
+        self.assertEqual(0, r_xp.await_count)
+        self.assertIsNotNone(b_other)
+
+        # Round 8 (Finding 4): supervisor_loop takeover with invalid JSON root ([])
+        # or exception during identity probing keeps _takeover_pending & _takeover_loading
+        # True and skips supervise().
+        async def run_one_takeover_tick(fleet_obj, probe_side_effect=None):
+            import contextlib
+
+            sup_calls = []
+
+            async def fake_sup(_fl):
+                sup_calls.append(1)
+
+            async def stop_after_one(_delay):
+                raise asyncio.CancelledError
+
+            patches = [
+                mock.patch.object(sup_mod, "supervise", side_effect=fake_sup),
+                mock.patch.object(asyncio, "sleep", side_effect=stop_after_one),
+            ]
+            if probe_side_effect is not None:
+                patches.append(
+                    mock.patch.object(
+                        sup_mod, "_probe_identities_batch", side_effect=probe_side_effect
+                    )
+                )
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                try:
+                    await sup_mod.supervisor_loop(fleet_obj)
+                except asyncio.CancelledError:
+                    pass
+            return sup_calls
+
+        class _OneShotLock:
+            def __init__(self):
+                self.held = False
+                self.retired = False
+                self.path = "/tmp/lock"
+
+            def acquire(self):
+                self.held = True
+                return True
+
+        with open(legacy_path, "w") as fh:
+            fh.write("[]")
+        f_tk1 = self.fleet("--fleet-config", self.glm_config)
+        f_tk1.supervisor_lock = _OneShotLock()
+        self.assertEqual([], asyncio.run(run_one_takeover_tick(f_tk1)))
+        self.assertTrue(getattr(f_tk1, "_takeover_pending", False))
+        self.assertTrue(getattr(f_tk1, "_takeover_loading", False))
+
+        with open(legacy_path, "w") as fh:
+            json.dump(
+                {"version": 1, "pools": {}, "quitting": {"default": {"1210": [now, now]}}}, fh
+            )
+        f_tk2 = self.fleet("--fleet-config", self.glm_config)
+        f_tk2.supervisor_lock = _OneShotLock()
+        f_tk2.quitting.add("1211")
+        f_tk2._synced_quitting["1211"] = now
+        self.assertEqual(
+            [],
+            asyncio.run(run_one_takeover_tick(f_tk2, probe_side_effect=RuntimeError("probe boom"))),
+        )
+        self.assertTrue(getattr(f_tk2, "_takeover_pending", False))
+        self.assertTrue(getattr(f_tk2, "_takeover_loading", False))
+
+        # Round 8 (Finding 5): backend registering during start_server's slurm_job_status
+        # await is adopted instead of submitting a duplicate job.
+        os.unlink(legacy_path)
+        f_st_race = self.fleet("--yaml", self.glm_config)
+        f_st_race.recovery_jobs["1301"] = now - sup_mod.PENDING_VISIBILITY_GRACE - 10.0
+
+        async def status_and_register(_jid):
+            self.backend(f_st_race, "1302", gateway.DEFAULT_POOL)
+            return ("GONE", "")
+
+        with (
+            mock.patch.object(sup_mod, "slurm_job_status", side_effect=status_and_register),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1303")),
+            ) as m_dup5,
+        ):
+            c_sr, b_sr = asyncio.run(sup_mod.start_server(f_st_race))
+        self.assertEqual(200, c_sr)
+        self.assertEqual("adopted", b_sr["action"])
+        self.assertEqual("1302", b_sr["job_id"])
+        self.assertEqual(0, m_dup5.await_count)
+
+        # Round 8 & 9 (Finding 6 / auto-recovery): start_server AND _supervise_pool
+        # respect a live verified relay_jobs entry instead of submitting an extra job.
+        f_st_rel = self.fleet("--yaml", self.glm_config, "--min-submit-interval", "0")
+        f_st_rel.ever_active = True
+        f_st_rel.relay_jobs["i00"] = ("1310", now)
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("PENDING", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1311")),
+            ) as m_dup6,
+        ):
+            c_rel, b_rel = asyncio.run(sup_mod.start_server(f_st_rel))
+            asyncio.run(sup_mod._supervise_pool(f_st_rel))
+        self.assertEqual(200, c_rel)
+        self.assertEqual("adopted", b_rel["action"])
+        self.assertEqual("1310", b_rel["job_id"])
+        self.assertEqual(0, m_dup6.await_count)
+
+        # Round 9 & 10: relay_per_instance honors PENDING_VISIBILITY_GRACE even
+        # when an earlier await inside the sweep took longer than the grace window.
+        f_rel_vis = self.fleet(
+            "--fleet-config", self.glm_config, "--relay-per-instance", "--lead-time", "1800"
+        )
+        b_rv = self.backend(f_rel_vis, "1315", gateway.DEFAULT_POOL)
+        b_rv.run_dir = os.path.join(self.tmp, "rv_1315_i00")
+        b_rv.end_time = now + 300.0
+        clock_rv = [now]
+
+        async def slow_submit(_fl, *_args):
+            clock_rv[0] += sup_mod.PENDING_VISIBILITY_GRACE + 15.0
+            return 0, "submitted job 1316"
+
+        with (
+            mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock_rv[0]),
+            mock.patch.object(sup_mod, "slurm_preemption", new=mock.AsyncMock(return_value=None)),
+            mock.patch.object(sup_mod, "run_fleetctl", side_effect=slow_submit),
+        ):
+            asyncio.run(sup_mod.relay_per_instance(f_rel_vis, now))
+        self.assertIn("i00", f_rel_vis.relay_jobs)
+        self.assertGreaterEqual(
+            f_rel_vis.relay_jobs["i00"][1], now + sup_mod.PENDING_VISIBILITY_GRACE
+        )
+        with (
+            mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock_rv[0] + 1.0),
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted job 1317"))
+            ) as m_rv_dup,
+        ):
+            asyncio.run(sup_mod.relay_per_instance(f_rel_vis, clock_rv[0] + 1.0))
+        self.assertEqual(0, m_rv_dup.await_count)
+        self.assertEqual("1316", f_rel_vis.relay_jobs["i00"][0])
+
+        # Round 8 (Finding 7): verified relay job >6h old expires from relay_jobs dedup
+        # across handover while keeping its cancel handle in recovery_jobs for stop_server.
+        f_old_rel = self.fleet("--fleet-config", self.glm_config)
+        f_old_rel.relay_jobs["i00"] = ("1320", now - 7 * 3600.0)
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_old_rel)))
+        f_old_next = self.fleet("--fleet-config", self.glm_config)
+        sup_mod.load_relay_jobs(f_old_next, now=now)
+        self.assertEqual({}, f_old_next.relay_jobs)
+        self.assertIn("1320", f_old_next.recovery_jobs)
+        with mock.patch.object(
+            sup_mod, "release_job", new=mock.AsyncMock(return_value=True)
+        ) as r_old:
+            c_old, b_old = asyncio.run(sup_mod.stop_server(f_old_next))
+        self.assertEqual(200, c_old)
+        self.assertEqual(["1320"], b_old["released"])
+        self.assertEqual(1, r_old.await_count)
+
+        # pause_reclaims called while recover_lost_backends awaits slurm_job_status
+        # must prevent fleetctl up from running afterwards.
+        f_pr = self.fleet("--fleet-config", self.glm_config, "--recover-grace", "0")
+        f_pr.lost["985"] = (os.path.join(self.tmp, "r6_985_i00"), now - 1000.0)
+
+        async def pause_during_status(_jid):
+            self.assertTrue(await sup_mod.pause_reclaims(f_pr))
+            return ("GONE", "")
+
+        with (
+            mock.patch.object(sup_mod, "slurm_job_status", side_effect=pause_during_status),
+            mock.patch.object(
+                sup_mod, "run_fleetctl", new=mock.AsyncMock(return_value=(0, "submitted job 986"))
+            ) as m_up_pr,
+        ):
+            asyncio.run(sup_mod.recover_lost_backends(f_pr, now))
+        self.assertEqual(0, m_up_pr.await_count)
+
+        # Round 11 (Finding 1): _supervise_pool refreshes `now` after slow pruning
+        # awaits before calling submit_successor so visibility grace starts at submit.
+        f_slow_pr = self.fleet("--yaml", self.glm_config)
+        f_slow_pr.ever_active = True
+        clock_sp = [now]
+        f_slow_pr.recovery_jobs["1401"] = now - 300.0
+
+        async def slow_prune_status(jid):
+            if jid == "1401":
+                clock_sp[0] += 75.0
+            return ("GONE", "")
+
+        with (
+            mock.patch.object(sup_mod.time, "time", lambda: clock_sp[0]),
+            mock.patch.object(sup_mod, "slurm_job_status", side_effect=slow_prune_status),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                side_effect=[(0, "Submitted batch job 1402"), (0, "Submitted batch job 1403")],
+            ) as m_sp_sub,
+        ):
+            asyncio.run(sup_mod._supervise_pool(f_slow_pr))
+            self.assertEqual("1402", f_slow_pr.pending[0])
+            self.assertLess(clock_sp[0] - f_slow_pr.pending[1], 1.0)
+            clock_sp[0] += 1.0
+            asyncio.run(sup_mod._supervise_pool(f_slow_pr))
+        self.assertEqual(1, m_sp_sub.await_count)
+        self.assertEqual("1402", f_slow_pr.pending[0])
+
+        # Round 11 (Finding 2): squeue stderr warning lines before STATE|REASON must
+        # not cause slurm_job_status/_job_terminated_in_slurm to drop live jobs.
+        f_warn = self.fleet("--yaml", self.glm_config)
+        f_warn.recovery_jobs["1404"] = now - 300.0
+        with (
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                new=mock.AsyncMock(
+                    return_value=(0, "Warning: connection message\nPENDING|Resources")
+                ),
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1405")),
+            ) as m_warn_sub,
+        ):
+            c_w, b_w = asyncio.run(sup_mod.start_server(f_warn))
+        self.assertEqual(200, c_w)
+        self.assertEqual("adopted", b_w["action"])
+        self.assertEqual("1404", b_w["job_id"])
+        self.assertIn("1404", f_warn.recovery_jobs)
+        self.assertEqual(0, m_warn_sub.await_count)
+        # Unparsable squeue output (warning only) returns None and never prunes.
+        with mock.patch.object(
+            sup_mod,
+            "run_slurm_command",
+            new=mock.AsyncMock(return_value=(0, "Warning: transient daemon issue\n")),
+        ):
+            self.assertIsNone(asyncio.run(sup_mod.slurm_job_status("1404")))
+        self.assertFalse(
+            sup_mod._job_terminated_in_slurm(("UNKNOWN_GARBAGE", ""), now - 300.0, now)
+        )
+
+        # Round 11 (Finding 3): find_untracked_job ignores warning lines and only
+        # adopts valid numeric Slurm job IDs; ledger writes reject invalid schemas.
+        f_ad = self.fleet("--yaml", self.glm_config)
+        with (
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                new=mock.AsyncMock(return_value=(0, "Warning: connection message\n1406\n")),
+            ),
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "failed"))
+            ),
+        ):
+            c_ad, b_ad = asyncio.run(sup_mod.start_server(f_ad))
+        self.assertEqual(200, c_ad)
+        self.assertEqual("1406", b_ad["job_id"])
+        self.assertEqual(
+            "ok", sup_mod.read_relay_jobs_status(sup_mod.relay_jobs_path(f_ad.args))[0]
+        )
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_ad)))
+        with self.assertRaises(OSError):
+            sup_mod.write_relay_jobs(
+                sup_mod.relay_jobs_path(f_ad.args),
+                {
+                    "version": 1,
+                    "fleet_dir": f_ad.args.fleet_dir,
+                    "pending": {"default": ["Warning:", 1.0]},
+                },
+            )
+
+        # Round 12 (Finding 1): start_server checks visibility grace BEFORE querying
+        # Slurm so a slow squeue call crossing the 60s boundary does not drop a fresh job.
+        for kind in ("recovery", "relay"):
+            f_gr2 = self.fleet("--yaml", self.glm_config)
+            clk2 = [now]
+            if kind == "relay":
+                f_gr2.relay_jobs["i00"] = ("1410", clk2[0] - 59.0)
+            else:
+                f_gr2.recovery_jobs["1410"] = clk2[0] - 59.0
+
+            async def slow_gone(_jid, _clk=clk2):
+                _clk[0] += 2.0
+                return ("GONE", "")
+
+            with (
+                mock.patch.object(sup_mod.time, "time", lambda _clk=clk2: _clk[0]),
+                mock.patch.object(sup_mod, "slurm_job_status", side_effect=slow_gone) as m_sq2,
+                mock.patch.object(
+                    sup_mod,
+                    "run_serve_sh",
+                    new=mock.AsyncMock(return_value=(0, "Submitted batch job 1411")),
+                ) as m_sub2,
+            ):
+                c_g2, b_g2 = asyncio.run(sup_mod.start_server(f_gr2))
+            self.assertEqual(200, c_g2)
+            self.assertEqual("adopted", b_g2["action"])
+            self.assertEqual("1410", b_g2["job_id"])
+            self.assertEqual(0, m_sq2.await_count)
+            self.assertEqual(0, m_sub2.await_count)
+
+        # Round 12 (Finding 2): a failed-release job still PENDING in Slurm is adopted
+        # by start_server instead of submitting a duplicate GPU allocation.
+        f_fr = self.fleet("--yaml", self.glm_config)
+        f_fr.recovery_jobs["1412"] = now - 300.0
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)):
+            c_st_fr, _ = asyncio.run(sup_mod.stop_server(f_fr))
+        self.assertEqual(502, c_st_fr)
+        self.assertIn("1412", sup_mod._failed_releases(f_fr))
+        with (
+            mock.patch.object(
+                sup_mod,
+                "slurm_job_status",
+                new=mock.AsyncMock(return_value=("PENDING", "Resources")),
+            ) as m_sq_fr,
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1413")),
+            ) as m_sub_fr,
+        ):
+            c_sr_fr, b_sr_fr = asyncio.run(sup_mod.start_server(f_fr))
+        self.assertEqual(200, c_sr_fr)
+        self.assertEqual("adopted", b_sr_fr["action"])
+        self.assertEqual("1412", b_sr_fr["job_id"])
+        self.assertEqual(1, m_sq_fr.await_count)
+        self.assertEqual(0, m_sub_fr.await_count)
+        self.assertNotIn("1412", sup_mod._failed_releases(f_fr))
+
+        # Round 13 (Finding 1): start_server verifies failed-release pending jobs against
+        # Slurm instead of blindly adopting a GONE pending job.
+        f_fp = self.fleet("--yaml", self.glm_config)
+        f_fp.pending = ("1414", now - 300.0)
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)):
+            c_st_fp, _ = asyncio.run(sup_mod.stop_server(f_fp))
+        self.assertEqual(502, c_st_fp)
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ) as m_sq_fp,
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1415")),
+            ) as m_sub_fp,
+        ):
+            c_sr_fp, b_sr_fp = asyncio.run(sup_mod.start_server(f_fp))
+        self.assertEqual(200, c_sr_fp)
+        self.assertEqual("submitted", b_sr_fp["action"])
+        self.assertEqual("1415", b_sr_fp["job_id"])
+        self.assertEqual(1, m_sq_fp.await_count)
+        self.assertEqual(1, m_sub_fp.await_count)
+        self.assertNotIn("1414", sup_mod._failed_releases(f_fp))
+
+        # Round 13 (Finding 2): _supervise_pool and fleet.elect clear _failed_releases
+        # for secondary live/healthy jobs so handover does not resurrect them.
+        f_fr2 = self.fleet("--yaml", self.glm_config)
+        f_fr2.recovery_jobs.update({"1416": now - 300.0, "1417": now - 300.0})
+        with (
+            mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)),
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("PENDING", ""))
+            ),
+        ):
+            asyncio.run(sup_mod.stop_server(f_fr2))
+            asyncio.run(sup_mod.start_server(f_fr2))
+            asyncio.run(sup_mod.supervise(f_fr2))
+        self.assertEqual(set(), sup_mod._failed_releases(f_fr2))
+        f_fr2.backends["1417"] = self.backend(f_fr2, "1417", gateway.DEFAULT_POOL)
+        f_fr2.elect()
+        self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_fr2)))
+        f_fr2_next = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_fr2_next, now=now)
+        self.assertNotIn("1417", f_fr2_next.recovery_jobs)
+        self.assertEqual(set(), sup_mod._failed_releases(f_fr2_next))
+
+        # Round 14 (Finding 1 & 2): failed-release pending job adopted within grace keeps
+        # its _failed_releases marker so a post-grace start_server verifies Slurm; and
+        # stop_server clears already-GONE jobs past visibility grace instead of 502 looping.
+        f_r14 = self.fleet("--yaml", self.glm_config)
+        f_r14.pending = ("1418", now)
+        with (
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                new=mock.AsyncMock(return_value=(1, "Invalid job id specified")),
+            ),
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ) as m_sq_r14,
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1419")),
+            ),
+        ):
+            with mock.patch.object(sup_mod.time, "time", return_value=now):
+                c_s1, _ = asyncio.run(sup_mod.stop_server(f_r14))
+                self.assertEqual(502, c_s1)
+                c_a1, b_a1 = asyncio.run(sup_mod.start_server(f_r14))
+                self.assertEqual(200, c_a1)
+                self.assertEqual("adopted", b_a1["action"])
+                # Marker preserved while still inside visibility grace.
+                self.assertIn("1418", sup_mod._failed_releases(f_r14))
+            with mock.patch.object(sup_mod.time, "time", return_value=now + 90.0):
+                # Past grace: stop_server confirms GONE and returns 200 instead of 502 loop.
+                c_s2, b_s2 = asyncio.run(sup_mod.stop_server(f_r14))
+                self.assertEqual(200, c_s2)
+                self.assertEqual([], b_s2["failed"])
+                self.assertIsNone(f_r14.pending)
+                self.assertEqual({}, f_r14.recovery_jobs)
+                self.assertGreaterEqual(m_sq_r14.await_count, 1)
+        # Also verify post-grace start_server queries Slurm and replaces GONE pending job.
+        f_r14b = self.fleet("--yaml", self.glm_config)
+        f_r14b.pending = ("1420", now)
+        with (
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                new=mock.AsyncMock(return_value=(1, "Invalid job id specified")),
+            ),
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+            ) as m_sq_r14b,
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1421")),
+            ),
+        ):
+            with mock.patch.object(sup_mod.time, "time", return_value=now):
+                asyncio.run(sup_mod.stop_server(f_r14b))
+                asyncio.run(sup_mod.start_server(f_r14b))
+            with mock.patch.object(sup_mod.time, "time", return_value=now + 90.0):
+                c_sr2, b_sr2 = asyncio.run(sup_mod.start_server(f_r14b))
+                self.assertEqual(200, c_sr2)
+                self.assertEqual("submitted", b_sr2["action"])
+                self.assertEqual("1421", b_sr2["job_id"])
+                self.assertEqual(1, m_sq_r14b.await_count)
+
+        # Round 15 (Finding 1 & 2): unhealthy backend does not clear _failed_releases,
+        # and _supervise_pool clears matching fleet.pending when pruning a GONE job.
+        f_r15a = self.fleet("--yaml", self.glm_config)
+        f_r15a.pending = ("1422", now)
+        f_r15a.backends["1422"] = self.backend(f_r15a, "1422", gateway.DEFAULT_POOL, healthy=False)
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)):
+            asyncio.run(sup_mod.stop_server(f_r15a))
+        asyncio.run(sup_mod.start_server(f_r15a))
+        self.assertIn("1422", sup_mod._failed_releases(f_r15a))
+
+        f_r15b = self.fleet("--yaml", self.glm_config)
+        f_r15b.pending = ("1423", now)
+        with (
+            mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)),
+            mock.patch.object(
+                sup_mod,
+                "slurm_job_status",
+                new=mock.AsyncMock(side_effect=[None, ("GONE", ""), ("GONE", "")]),
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1424")),
+            ),
+        ):
+            with mock.patch.object(sup_mod.time, "time", return_value=now):
+                asyncio.run(sup_mod.stop_server(f_r15b))
+                asyncio.run(sup_mod.start_server(f_r15b))
+            with mock.patch.object(sup_mod.time, "time", return_value=now + 90.0):
+                asyncio.run(sup_mod._supervise_pool(f_r15b))
+                self.assertIsNone(f_r15b.pending)
+                c_r15b, b_r15b = asyncio.run(sup_mod.start_server(f_r15b))
+                self.assertEqual(200, c_r15b)
+                self.assertEqual("submitted", b_r15b["action"])
+                self.assertEqual("1424", b_r15b["job_id"])
+
+        # Round 16: start_server drops a pending job whose ownership transferred to
+        # another pool instead of adopting another pool's backend.
+        f_r16 = self.fleet("--yaml", self.glm_config)
+        v_r16 = f_r16.lifecycle_view()
+        v_r16.pending = ("1425", now)
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)):
+            asyncio.run(sup_mod.stop_server(v_r16))
+        f_r16.backends["1425"] = self.backend(f_r16, "1425", K3)
+        with mock.patch.object(
+            sup_mod,
+            "run_serve_sh",
+            new=mock.AsyncMock(return_value=(0, "Submitted batch job 1426")),
+        ) as m_sub_r16:
+            c_r16, b_r16 = asyncio.run(sup_mod.start_server(v_r16))
+        self.assertEqual(200, c_r16)
+        self.assertEqual("submitted", b_r16["action"])
+        self.assertEqual("1426", b_r16["job_id"])
+        self.assertEqual(1, m_sub_r16.await_count)
+        self.assertNotIn("1425", sup_mod._failed_releases(v_r16))
+
+        # Round 17: transfer during slurm_job_status await is not adopted, and
+        # find_untracked_job excludes jobs owned by another pool.
+        f_r17 = self.fleet("--yaml", self.glm_config)
+        v_r17 = f_r17.lifecycle_view()
+        v_r17.pending = ("1427", now - 300.0)
+        with mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)):
+            asyncio.run(sup_mod.stop_server(v_r17))
+
+        async def transfer_during_query(jid):
+            f_r17.backends[jid] = self.backend(f_r17, jid, K3)
+            return ("RUNNING", "")
+
+        with (
+            mock.patch.object(sup_mod, "slurm_job_status", side_effect=transfer_during_query),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(1, "sbatch failed")),
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                new=mock.AsyncMock(return_value=(0, "1427\n")),
+            ),
+        ):
+            c_r17, b_r17 = asyncio.run(sup_mod.start_server(v_r17))
+        self.assertEqual(503, c_r17)
+        self.assertEqual("submit_failed", b_r17["action"])
+        self.assertIsNone(v_r17.pending)
+
+        # Round 18: transferred recovery jobs are actively pruned (never left behind for
+        # a later stop_server to scancel), and if a candidate transfers during
+        # save_relay_jobs, start_server re-scans remaining candidates instead of submitting.
+        for race in (False, True):
+            f_r18 = self.fleet("--yaml", self.glm_config)
+            v_r18 = f_r18.lifecycle_view()
+            v_r18.recovery_jobs.update({"1428": now - 600.0, "1429": now - 600.0})
+            if not race:
+                self.backend(f_r18, "1428", K3)
+            else:
+                sup_mod._failed_releases(v_r18).add("1428")
+
+            async def save_with_transfer(*_a, _race=race, _f=f_r18):
+                if _race:
+                    self.backend(_f, "1428", K3)
+                return True
+
+            with (
+                mock.patch.object(sup_mod, "save_relay_jobs", side_effect=save_with_transfer),
+                mock.patch.object(
+                    sup_mod,
+                    "slurm_job_status",
+                    new=mock.AsyncMock(return_value=("PENDING", "")),
+                ),
+                mock.patch.object(
+                    sup_mod,
+                    "run_serve_sh",
+                    new=mock.AsyncMock(return_value=(0, "Submitted batch job 1430")),
+                ) as m_sub_r18,
+                mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=True)),
+            ):
+                c_r18, b_r18 = asyncio.run(sup_mod.start_server(v_r18))
+                self.assertEqual(200, c_r18)
+                self.assertEqual("adopted", b_r18["action"])
+                self.assertEqual("1429", b_r18["job_id"])
+                self.assertEqual(0, m_sub_r18.await_count)
+                self.assertNotIn("1428", v_r18.recovery_jobs)
+                f_r18.backends.pop("1428", None)
+                _, b_stop_r18 = asyncio.run(sup_mod.stop_server(v_r18))
+                self.assertEqual(["1429"], b_stop_r18["released"])
+
+        # Round 19: (a) stopped pool still prunes transferred jobs during _supervise_pool;
+        # (b) unchosen recovery job transferring during slurm_job_status is pruned;
+        # (c) pending transferring during save_relay_jobs re-scans remaining candidates.
+        f_r19a = self.fleet("--yaml", self.glm_config)
+        v_r19a = f_r19a.lifecycle_view()
+        v_r19a.pending = ("1431", now)
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(1, "failed"))
+        ):
+            c_r19a, _ = asyncio.run(sup_mod.stop_server(v_r19a))
+        self.assertEqual(502, c_r19a)
+        self.backend(f_r19a, "1431", K3)
+        asyncio.run(sup_mod._supervise_pool(v_r19a))
+        self.assertIsNone(v_r19a.pending)
+        self.assertNotIn("1431", v_r19a.recovery_jobs)
+        f_r19a.backends.pop("1431", None)
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+        ) as m_sc_r19a:
+            c_r19a2, b_r19a2 = asyncio.run(sup_mod.stop_server(v_r19a))
+        self.assertEqual(200, c_r19a2)
+        self.assertEqual([], b_r19a2["released"])
+        self.assertEqual(0, m_sc_r19a.await_count)
+
+        f_r19b = self.fleet("--yaml", self.glm_config)
+        v_r19b = f_r19b.lifecycle_view()
+        v_r19b.recovery_jobs.update({"1432": now - 600.0, "1433": now - 600.0})
+
+        async def status_transfers_sibling(_jid):
+            self.backend(f_r19b, "1433", K3)
+            return ("RUNNING", "")
+
+        with mock.patch.object(sup_mod, "slurm_job_status", side_effect=status_transfers_sibling):
+            c_r19b, b_r19b = asyncio.run(sup_mod.start_server(v_r19b))
+        self.assertEqual(200, c_r19b)
+        self.assertEqual("1432", b_r19b["job_id"])
+        self.assertNotIn("1433", v_r19b.recovery_jobs)
+        f_r19b.backends.pop("1433", None)
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+        ):
+            _, b_stop_r19b = asyncio.run(sup_mod.stop_server(v_r19b))
+        self.assertEqual(["1432"], b_stop_r19b["released"])
+
+        f_r19c = self.fleet("--yaml", self.glm_config)
+        v_r19c = f_r19c.lifecycle_view()
+        v_r19c.pending = ("1434", now)
+        v_r19c.recovery_jobs.update({"1435": now, "1436": now})
+        self.backend(f_r19c, "1435", K3)
+
+        async def save_transfers_pending(*_a):
+            self.backend(f_r19c, "1434", K3)
+            return True
+
+        with (
+            mock.patch.object(sup_mod, "save_relay_jobs", side_effect=save_transfers_pending),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                new=mock.AsyncMock(return_value=(0, "Submitted batch job 1437")),
+            ) as m_sub_r19c,
+        ):
+            c_r19c, b_r19c = asyncio.run(sup_mod.start_server(v_r19c))
+        self.assertEqual(200, c_r19c)
+        self.assertEqual("adopted", b_r19c["action"])
+        self.assertEqual("1436", b_r19c["job_id"])
+        self.assertEqual(0, m_sub_r19c.await_count)
+
+        # Round 20: (a) start_server persists transferred pending cleared during initial
+        # snapshot so a restarted gateway never restores it; (b) sibling transferring
+        # between consecutive slurm_job_status awaits in start_server is pruned before
+        # its other-pool registration vanishes; (c) job transferring during stop_server's
+        # failed-release slurm_job_status await is forgotten instead of retained.
+        f_r20a = self.fleet("--yaml", self.glm_config)
+        v_r20a = f_r20a.lifecycle_view()
+        v_r20a.pending = ("1438", now)
+        v_r20a.recovery_jobs["1439"] = now
+        v_r20a.stopped = True
+        self.backend(f_r20a, "1438", K3)
+        c_r20a, b_r20a = asyncio.run(sup_mod.start_server(v_r20a))
+        self.assertEqual(200, c_r20a)
+        self.assertEqual("1439", b_r20a["job_id"])
+        f_r20a_re = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_r20a_re, now=now)
+        self.assertIsNone(f_r20a_re.pending)
+
+        f_r20b = self.fleet("--yaml", self.glm_config)
+        v_r20b = f_r20b.lifecycle_view()
+        v_r20b.recovery_jobs.update({"1440": now - 1000.0, "1441": now - 1000.0, "1442": now})
+
+        async def status_transfers_then_vanishes(jid):
+            if jid == "1440":
+                self.backend(f_r20b, "1442", K3)
+                return ("GONE", 0)
+            f_r20b.backends.pop("1442", None)
+            return ("RUNNING", 0)
+
+        with mock.patch.object(
+            sup_mod, "slurm_job_status", side_effect=status_transfers_then_vanishes
+        ):
+            c_r20b, b_r20b = asyncio.run(sup_mod.start_server(v_r20b))
+        self.assertEqual(200, c_r20b)
+        self.assertEqual("1441", b_r20b["job_id"])
+        self.assertNotIn("1442", v_r20b.recovery_jobs)
+
+        f_r20c = self.fleet("--yaml", self.glm_config)
+        v_r20c = f_r20c.lifecycle_view()
+        v_r20c.recovery_jobs["1443"] = now - 1000.0
+
+        async def status_transfers_failed(jid):
+            self.backend(f_r20c, jid, K3)
+            return ("RUNNING", 0)
+
+        with (
+            mock.patch.object(sup_mod, "slurm_job_status", side_effect=status_transfers_failed),
+            mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)),
+        ):
+            c_r20c, b_r20c = asyncio.run(sup_mod.stop_server(v_r20c))
+        self.assertEqual(200, c_r20c)
+        self.assertEqual([], b_r20c["failed"])
+        self.assertNotIn("1443", v_r20c.recovery_jobs)
+        f_r20c.backends.pop("1443", None)
+        with mock.patch.object(
+            sup_mod, "release_job", new=mock.AsyncMock(return_value=True)
+        ) as m_rel_r20c:
+            _, b_r20c2 = asyncio.run(sup_mod.stop_server(v_r20c))
+        self.assertEqual([], b_r20c2["released"])
+        self.assertEqual(0, m_rel_r20c.await_count)
+
+        # Round 21: (a) start_server prunes transferred pending BEFORE its initial
+        # save_relay_jobs when clearing was_stopped; (b) registered backend transferring
+        # while querying a second failed backend is dropped from failed/recovery_jobs;
+        # (c) concurrent _supervise_pool pruning shares _transferred_jobs with stop_server.
+        f_r21a = self.fleet("--yaml", self.glm_config)
+        v_r21a = f_r21a.lifecycle_view()
+        v_r21a.stopped = True
+        v_r21a.pending = ("1444", now)
+        self.backend(f_r21a, "1444", K3)
+        orig_save = sup_mod.save_relay_jobs
+
+        async def save_then_drop_k3(view):
+            res = await orig_save(view)
+            f_r21a.backends.pop("1444", None)
+            return res
+
+        with (
+            mock.patch.object(sup_mod, "save_relay_jobs", side_effect=save_then_drop_k3),
+            mock.patch.object(sup_mod, "submit_successor", new=mock.AsyncMock(return_value=False)),
+        ):
+            c_r21a, b_r21a = asyncio.run(sup_mod.start_server(v_r21a))
+        self.assertEqual(503, c_r21a)
+        self.assertEqual("submit_failed", b_r21a["action"])
+        self.assertIsNone(v_r21a.pending)
+        f_r21a_re = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_r21a_re, now=now)
+        self.assertIsNone(f_r21a_re.pending)
+
+        for mode in ("registered", "concurrent"):
+            f_r21b = self.fleet("--yaml", self.glm_config)
+            v_r21b = f_r21b.lifecycle_view()
+            if mode == "registered":
+                self.backend(f_r21b, "1445", gateway.DEFAULT_POOL)
+                self.backend(f_r21b, "1446", gateway.DEFAULT_POOL)
+            else:
+                v_r21b.recovery_jobs["1445"] = now - 1000.0
+                v_r21b.recovery_jobs["1446"] = now - 1000.0
+
+            async def query_transfers_first(jid, _mode=mode, _f=f_r21b, _v=v_r21b):
+                if jid == "1446":
+                    self.backend(_f, "1445", K3)
+                    if _mode == "concurrent":
+                        await sup_mod._supervise_pool(_v)
+                        _f.backends.pop("1445", None)
+                return ("RUNNING", 0)
+
+            with (
+                mock.patch.object(sup_mod, "slurm_job_status", side_effect=query_transfers_first),
+                mock.patch.object(sup_mod, "release_job", new=mock.AsyncMock(return_value=False)),
+                mock.patch.object(sup_mod, "trusted_run_dir", return_value="/test"),
+            ):
+                _, b_r21b = asyncio.run(sup_mod.stop_server(v_r21b))
+            self.assertEqual(["1446"], b_r21b["failed"])
+            self.assertNotIn("1445", v_r21b.recovery_jobs)
+            f_r21b.backends.pop("1445", None)
+            with (
+                mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ) as m_sc_r21b,
+                mock.patch.object(sup_mod, "trusted_run_dir", return_value=""),
+            ):
+                asyncio.run(sup_mod.stop_server(v_r21b))
+            self.assertEqual([mock.call("scancel", "1446")], m_sc_r21b.await_args_list)
+
+        # Round 22: unified _job_owned_elsewhere tombstones + root.backends snapshotting
+        # protect start_server adoption, stop_server failed registered backends, and
+        # release_job quit->scancel fallback when a transfer occurs and vanishes mid-await.
+        for mode in ("start", "stop", "quit"):
+            f_r22 = self.fleet("--yaml", self.glm_config)
+            v_r22 = f_r22.lifecycle_view()
+
+            async def transfer_and_vanish(_f=f_r22, _v=v_r22):
+                self.backend(_f, "1447", K3)
+                await sup_mod._supervise_pool(_v)
+                _f.backends.pop("1447", None)
+
+            async def status_r22(jid, _mode=mode):
+                if _mode == "start" or jid == "1448":
+                    await transfer_and_vanish()
+                return ("RUNNING", 0)
+
+            async def quit_r22(*_a):
+                await transfer_and_vanish()
+                return (1, "failed")
+
+            with (
+                mock.patch.object(sup_mod, "slurm_job_status", side_effect=status_r22),
+                mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ) as m_sc_r22,
+                mock.patch.object(sup_mod, "run_serve_sh", side_effect=quit_r22),
+                mock.patch.object(sup_mod, "trusted_run_dir", return_value="/test"),
+                mock.patch.object(
+                    sup_mod, "submit_successor", new=mock.AsyncMock(return_value=False)
+                ),
+            ):
+                if mode == "start":
+                    v_r22.recovery_jobs["1447"] = now - 1000.0
+                    c_r22, b_r22 = asyncio.run(sup_mod.start_server(v_r22))
+                    self.assertEqual(503, c_r22)
+                    self.assertEqual("submit_failed", b_r22["action"])
+                    self.assertEqual({}, v_r22.recovery_jobs)
+                elif mode == "stop":
+                    self.backend(f_r22, "1447", gateway.DEFAULT_POOL)
+                    self.backend(f_r22, "1448", gateway.DEFAULT_POOL)
+                    with mock.patch.object(
+                        sup_mod, "release_job", new=mock.AsyncMock(return_value=False)
+                    ):
+                        _, b_r22 = asyncio.run(sup_mod.stop_server(v_r22))
+                    self.assertEqual(["1448"], b_r22["failed"])
+                    self.assertNotIn("1447", v_r22.recovery_jobs)
+                    asyncio.run(sup_mod.stop_server(v_r22))
+                    self.assertEqual([mock.call("scancel", "1448")], m_sc_r22.await_args_list)
+                else:
+                    self.backend(f_r22, "1447", gateway.DEFAULT_POOL)
+                    v_r22.pending = ("1447", now)
+                    c_r22, b_r22 = asyncio.run(sup_mod.stop_server(v_r22))
+                    self.assertEqual(200, c_r22)
+                    self.assertEqual([], b_r22["released"])
+                    self.assertEqual(0, m_sc_r22.await_count)
+
+        # Round 23: (a) Fleet.discover() immediately syncs _transferred_jobs across pools
+        # so a registration that appears and vanishes between supervisor ticks cannot be
+        # scancelled by another pool; (b) submit_successor() and relay_per_instance()
+        # reject explicit job IDs owned elsewhere instead of persisting them.
+        f_r23a = self.fleet("--yaml", self.glm_config)
+        v_r23a = f_r23a.lifecycle_view()
+        v_r23a.pending = ("1449", now)
+        p_r23a = self.register(self.k3_dir, "1449")
+        f_r23a.discover()
+        os.unlink(p_r23a)
+        f_r23a.discover()
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+        ) as m_sc_r23a:
+            c_r23a, b_r23a = asyncio.run(sup_mod.stop_server(v_r23a))
+        self.assertEqual(200, c_r23a)
+        self.assertEqual([], b_r23a["released"])
+        self.assertEqual(0, m_sc_r23a.await_count)
+
+        f_r23b = self.fleet("--yaml", self.glm_config)
+        v_r23b = f_r23b.lifecycle_view()
+        self.backend(f_r23b, "1450", K3)
+        sup_mod._prune_transferred_jobs(v_r23b)
+        f_r23b.backends.clear()
+        with mock.patch.object(
+            sup_mod,
+            "run_serve_sh",
+            new=mock.AsyncMock(return_value=(0, "Submitted batch job 1450")),
+        ):
+            c_r23b, b_r23b = asyncio.run(sup_mod.start_server(v_r23b))
+        self.assertEqual(503, c_r23b)
+        self.assertEqual("submit_failed", b_r23b["action"])
+        self.assertIsNone(v_r23b.pending)
+        f_r23b_re = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_r23b_re, now=now)
+        self.assertIsNone(f_r23b_re.pending)
+
+        # Round 24: handover flush (save_relay_jobs) prunes transferred jobs across all
+        # pools before persisting so a new gateway process never restores or scancels them.
+        f_r24 = self.fleet("--yaml", self.glm_config)
+        v_r24 = f_r24.lifecycle_view()
+        v_r24.pending = ("1451", now)
+        p_r24 = self.register(self.k3_dir, "1451")
+        f_r24.discover()
+        os.unlink(p_r24)
+        f_r24.discover()
+        ho_r24 = Handover(f_r24)
+        self.assertTrue(asyncio.run(ho_r24._flush_relay_jobs()))
+        f_r24_next = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_r24_next, now=now)
+        self.assertIsNone(f_r24_next.pending)
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+        ) as m_sc_r24:
+            c_r24, b_r24 = asyncio.run(sup_mod.stop_server(f_r24_next.lifecycle_view()))
+        self.assertEqual(200, c_r24)
+        self.assertEqual([], b_r24["released"])
+        self.assertEqual(0, m_sc_r24.await_count)
+
+        # Round 25: transfer discovered while save_relay_jobs is writing on the worker
+        # thread keeps _relay_save_dirty set via _relay_state_snapshot and causes
+        # Handover._flush_relay_jobs() to persist the pruned ledger before returning.
+        f_r25 = self.fleet("--yaml", self.glm_config)
+        v_r25 = f_r25.lifecycle_view()
+        v_r25.pending = ("1452", now)
+        orig_write = sup_mod.write_relay_jobs
+        injected = [False]
+
+        def write_with_mid_transfer(path, data, **kwargs):
+            if not injected[0]:
+                injected[0] = True
+                p_r25 = self.register(self.k3_dir, "1452")
+                f_r25.discover()
+                os.unlink(p_r25)
+                f_r25.discover()
+            return orig_write(path, data, **kwargs)
+
+        ho_r25 = Handover(f_r25)
+        with mock.patch.object(sup_mod, "write_relay_jobs", side_effect=write_with_mid_transfer):
+            self.assertTrue(asyncio.run(ho_r25._flush_relay_jobs()))
+        self.assertIsNone(v_r25.pending)
+        f_r25_next = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_r25_next, now=now)
+        self.assertIsNone(f_r25_next.pending)
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+        ) as m_sc_r25:
+            c_r25, b_r25 = asyncio.run(sup_mod.stop_server(f_r25_next.lifecycle_view()))
+        self.assertEqual(200, c_r25)
+        self.assertEqual([], b_r25["released"])
+        self.assertEqual(0, m_sc_r25.await_count)
+
+        # Round 26: transfer discovered AFTER Handover._flush_relay_jobs() succeeds
+        # and BEFORE Handover._release_lock() drops the supervisor lock must be
+        # flushed to disk (and discovery quiesced) before fencing and releasing the lock.
+        f_r26 = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r26.supervisor_lock.acquire())
+        v_r26 = f_r26.lifecycle_view()
+        v_r26.pending = ("1453", now)
+
+        async def _run_r26():
+            ho_r26 = Handover(f_r26)
+            disc_stopped = asyncio.Event()
+
+            async def _fake_discovery():
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    disc_stopped.set()
+                    raise
+
+            disc_task = asyncio.create_task(_fake_discovery())
+            ho_r26.attach_discovery(disc_task)
+            self.assertTrue(await ho_r26._flush_relay_jobs())
+            p_r26 = self.register(self.k3_dir, "1453")
+            f_r26.discover()
+            os.unlink(p_r26)
+            f_r26.discover()
+            self.assertTrue(ho_r26._relay_state_is_dirty())
+            await ho_r26._release_lock()
+            self.assertTrue(disc_stopped.is_set())
+            self.assertFalse(f_r26.supervisor_lock.held)
+            self.assertFalse(ho_r26._relay_state_is_dirty())
+
+        asyncio.run(_run_r26())
+        f_r26_next = self.fleet("--yaml", self.glm_config)
+        sup_mod.load_relay_jobs(f_r26_next, now=now)
+        self.assertIsNone(f_r26_next.pending)
+        with mock.patch.object(
+            sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+        ) as m_sc_r26:
+            c_r26, b_r26 = asyncio.run(sup_mod.stop_server(f_r26_next.lifecycle_view()))
+        self.assertEqual(200, c_r26)
+        self.assertEqual([], b_r26["released"])
+        self.assertEqual(0, m_sc_r26.await_count)
+
+        # Round 27a: if the final relay flush fails with OSError (even on a read-only FS)
+        # during Handover._release_lock(), the supervisor lock is NOT released, the
+        # per-deployment handover pending marker stays armed, shared relay_jobs.json
+        # remains intact for other deployments, and deployment A's successor fail-closes
+        # takeover (409, pending=None, 0 scancel).
+        f_r27a = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r27a.supervisor_lock.acquire())
+        f_r27_other = self.fleet("--yaml", self.glm_config, "--fleet-dir", self.k3_dir, pool=False)
+        try:
+            f_r27a.lifecycle_view().pending = ("1454", now)
+            ho_r27a = Handover(f_r27a)
+            self.assertTrue(asyncio.run(ho_r27a._flush_relay_jobs()))
+            f_r27_other.pending = ("3000", now)
+            self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_r27_other)))
+            p_r27a = self.register(self.k3_dir, "1454")
+            f_r27a.discover()
+            os.unlink(p_r27a)
+            f_r27a.discover()
+            with mock.patch.object(
+                sup_mod, "write_relay_jobs", side_effect=OSError("read-only fs")
+            ):
+                asyncio.run(ho_r27a._release_lock())
+            self.assertTrue(f_r27a.supervisor_lock.held)
+            status_r27a, data_r27a = sup_mod.read_relay_jobs_status(
+                sup_mod.relay_jobs_path(f_r27a.args)
+            )
+            self.assertEqual("ok", status_r27a)
+            self.assertEqual(2, len(data_r27a["deployments"]))
+            # Other deployment sharing relay_jobs.json is unaffected.
+            f_r27_other_next = self.fleet(
+                "--yaml", self.glm_config, "--fleet-dir", self.k3_dir, pool=False
+            )
+            sup_mod.load_relay_jobs(f_r27_other_next, now=now)
+            self.assertEqual("3000", f_r27_other_next.pending[0])
+            # Deployment A's successor fail-closes takeover due to unconfirmed commit token.
+            f_r27a.supervisor_lock.release()
+            f_r27a_next = self.fleet("--yaml", self.glm_config)
+            self.assertTrue(f_r27a_next.supervisor_lock.acquire())
+            try:
+                sup_mod.load_relay_jobs(f_r27a_next, now=now)
+                self.assertTrue(getattr(f_r27a_next, "_takeover_pending", False))
+                self.assertIsNone(f_r27a_next.pending)
+                with mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ) as m_sc_r27a:
+                    c_r27a, b_r27a = asyncio.run(sup_mod.stop_server(f_r27a_next.lifecycle_view()))
+                self.assertEqual(409, c_r27a)
+                self.assertEqual([], b_r27a["released"])
+                self.assertEqual(0, m_sc_r27a.await_count)
+            finally:
+                f_r27a_next.supervisor_lock.release()
+        finally:
+            if f_r27a.supervisor_lock.held:
+                f_r27a.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r27a.args)
+
+        # Round 27b: a stalled write_relay_jobs() during Handover._release_lock() is
+        # bounded by handover_drain_deadline, keeps supervisor_lock held, and even if
+        # an earlier stale os.replace() overwrites relay_jobs.json late, the successor
+        # detects the missing handover_commit token and fail-closes (409, 0 scancel).
+        f_r27b = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r27b.supervisor_lock.acquire())
+        f_r27b.args.handover_drain_deadline = 0.05
+        release_replace = threading.Event()
+        replace_entered = threading.Event()
+        try:
+            f_r27b.lifecycle_view().pending = ("1455", now)
+            ho_r27b = Handover(f_r27b)
+            self.assertTrue(asyncio.run(ho_r27b._flush_relay_jobs()))
+            orig_replace = os.replace
+            stale_blocked = [False]
+            relay_path_r27b = sup_mod.relay_jobs_path(f_r27b.args)
+
+            def blocking_stale_replace(src, dst):
+                if dst == relay_path_r27b and not stale_blocked[0]:
+                    stale_blocked[0] = True
+                    replace_entered.set()
+                    release_replace.wait(timeout=2.0)
+                return orig_replace(src, dst)
+
+            async def _run_r27b():
+                with mock.patch.object(os, "replace", side_effect=blocking_stale_replace):
+                    stale_task = asyncio.create_task(sup_mod.save_relay_jobs(f_r27b))
+                    while not replace_entered.is_set():
+                        await asyncio.sleep(0.005)
+                    p_r27b = self.register(self.k3_dir, "1455")
+                    f_r27b.discover()
+                    os.unlink(p_r27b)
+                    f_r27b.discover()
+                    t0 = time.monotonic()
+                    await ho_r27b._release_lock()
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 0.5)
+                    self.assertTrue(f_r27b.supervisor_lock.held)
+                    # Let the stale pre-transfer os.replace() finish late.
+                    release_replace.set()
+                    await stale_task
+                    await sup_mod.wait_pending_relay_saves(f_r27b, timeout=2.0)
+
+            asyncio.run(_run_r27b())
+            f_r27b.supervisor_lock.release()
+            f_r27b_next = self.fleet("--yaml", self.glm_config)
+            self.assertTrue(f_r27b_next.supervisor_lock.acquire())
+            try:
+                sup_mod.load_relay_jobs(f_r27b_next, now=now)
+                self.assertTrue(getattr(f_r27b_next, "_takeover_pending", False))
+                self.assertIsNone(f_r27b_next.pending)
+                with mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ) as m_sc_r27b:
+                    c_r27b, b_r27b = asyncio.run(sup_mod.stop_server(f_r27b_next.lifecycle_view()))
+                self.assertEqual(409, c_r27b)
+                self.assertEqual([], b_r27b["released"])
+                self.assertEqual(0, m_sc_r27b.await_count)
+            finally:
+                f_r27b_next.supervisor_lock.release()
+        finally:
+            release_replace.set()
+            if f_r27b.supervisor_lock.held:
+                f_r27b.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r27b.args)
+
+        # Round 28: if supervisor_task fails to stop within handover_drain_deadline,
+        # _release_lock() skips committing the handover token, keeps lock held, and
+        # the successor fail-closes takeover (409, pending=None, 0 scancel).
+        f_r28 = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r28.supervisor_lock.acquire())
+        f_r28.args.handover_drain_deadline = 0.03
+        try:
+            f_r28.lifecycle_view().pending = ("1456", now)
+            ho_r28 = Handover(f_r28)
+            self.assertTrue(asyncio.run(ho_r28._flush_relay_jobs()))
+            p_r28 = self.register(self.k3_dir, "1456")
+            f_r28.discover()
+            os.unlink(p_r28)
+            f_r28.discover()
+
+            async def _run_r28():
+                async def _slow_sup():
+                    try:
+                        await asyncio.sleep(3.0)
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0.15)
+
+                sup_task = asyncio.create_task(_slow_sup())
+                ho_r28.attach_supervisor(sup_task)
+                await asyncio.sleep(0)
+                await ho_r28._release_lock()
+                self.assertTrue(f_r28.supervisor_lock.held)
+                await sup_task
+
+            asyncio.run(_run_r28())
+            f_r28.supervisor_lock.release()
+            f_r28_next = self.fleet("--yaml", self.glm_config)
+            self.assertTrue(f_r28_next.supervisor_lock.acquire())
+            try:
+                sup_mod.load_relay_jobs(f_r28_next, now=now)
+                self.assertTrue(getattr(f_r28_next, "_takeover_pending", False))
+                self.assertIsNone(f_r28_next.pending)
+                with mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ) as m_sc_r28:
+                    c_r28, b_r28 = asyncio.run(sup_mod.stop_server(f_r28_next.lifecycle_view()))
+                self.assertEqual(409, c_r28)
+                self.assertEqual([], b_r28["released"])
+                self.assertEqual(0, m_sc_r28.await_count)
+            finally:
+                f_r28_next.supervisor_lock.release()
+        finally:
+            if f_r28.supervisor_lock.held:
+                f_r28.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r28.args)
+
+        # Round 29a: if discovery_task fails to stop within handover_drain_deadline,
+        # _release_lock() skips committing the handover token, keeps lock held, and
+        # the successor fail-closes takeover (409, pending=None, 0 scancel).
+        f_r29a = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r29a.supervisor_lock.acquire())
+        f_r29a.args.handover_drain_deadline = 0.03
+        try:
+            f_r29a.lifecycle_view().pending = ("1457", now)
+            ho_r29a = Handover(f_r29a)
+            self.assertTrue(asyncio.run(ho_r29a._flush_relay_jobs()))
+            p_r29a = self.register(self.k3_dir, "1457")
+            f_r29a.discover()
+            os.unlink(p_r29a)
+            f_r29a.discover()
+
+            async def _run_r29a():
+                async def _slow_disc():
+                    try:
+                        await asyncio.sleep(3.0)
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0.15)
+
+                disc_task = asyncio.create_task(_slow_disc())
+                ho_r29a.attach_discovery(disc_task)
+                await asyncio.sleep(0)
+                await ho_r29a._release_lock()
+                self.assertFalse(disc_task.done())
+                self.assertTrue(f_r29a.supervisor_lock.held)
+                await disc_task
+
+            asyncio.run(_run_r29a())
+            f_r29a.supervisor_lock.release()
+            f_r29a_next = self.fleet("--yaml", self.glm_config)
+            self.assertTrue(f_r29a_next.supervisor_lock.acquire())
+            try:
+                sup_mod.load_relay_jobs(f_r29a_next, now=now)
+                self.assertTrue(getattr(f_r29a_next, "_takeover_pending", False))
+                self.assertIsNone(f_r29a_next.pending)
+                with mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ) as m_sc_r29a:
+                    c_r29a, b_r29a = asyncio.run(sup_mod.stop_server(f_r29a_next.lifecycle_view()))
+                self.assertEqual(409, c_r29a)
+                self.assertEqual([], b_r29a["released"])
+                self.assertEqual(0, m_sc_r29a.await_count)
+            finally:
+                f_r29a_next.supervisor_lock.release()
+        finally:
+            if f_r29a.supervisor_lock.held:
+                f_r29a.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r29a.args)
+
+        # Round 29b: if arming the handover pending marker times out during step 2,
+        # the background worker thread must NOT leave an orphan marker behind when it
+        # later finishes, so the next boot/handover is unaffected.
+        f_r29b = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r29b.supervisor_lock.acquire())
+        release_fsync = threading.Event()
+        fsync_entered = threading.Event()
+        try:
+            f_r29b.lifecycle_view().pending = ("1458", now)
+            ho_r29b = Handover(f_r29b)
+            orig_fsync = os.fsync
+
+            def slow_fsync(fd):
+                fsync_entered.set()
+                release_fsync.wait(timeout=2.0)
+                return orig_fsync(fd)
+
+            async def _run_r29b():
+                with mock.patch.object(os, "fsync", side_effect=slow_fsync):
+                    ok = await ho_r29b._flush_relay_jobs(timeout=0.05)
+                self.assertFalse(ok)
+                self.assertTrue(fsync_entered.is_set())
+                release_fsync.set()
+                await asyncio.sleep(0.05)
+
+            asyncio.run(_run_r29b())
+            self.assertFalse(os.path.exists(sup_mod.handover_pending_path(f_r29b.args)))
+            f_r29b.supervisor_lock.release()
+            f_r29b_next = self.fleet("--yaml", self.glm_config)
+            self.assertTrue(f_r29b_next.supervisor_lock.acquire())
+            try:
+                sup_mod.load_relay_jobs(f_r29b_next, now=now)
+                self.assertFalse(getattr(f_r29b_next, "_takeover_pending", False))
+            finally:
+                f_r29b_next.supervisor_lock.release()
+        finally:
+            release_fsync.set()
+            if f_r29b.supervisor_lock.held:
+                f_r29b.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r29b.args)
+
+        # Round 29c: if deleting the handover pending marker fails transiently on
+        # takeover, subsequent normal save_relay_jobs() retains the verified
+        # handover_commit token until deletion succeeds, so a restart is not blocked.
+        f_r29c = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r29c.supervisor_lock.acquire())
+        try:
+            f_r29c.lifecycle_view().pending = ("1459", now)
+            ho_r29c = Handover(f_r29c)
+            self.assertTrue(asyncio.run(ho_r29c._flush_relay_jobs()))
+            marker_r29c = sup_mod.handover_pending_path(f_r29c.args)
+            orig_unlink_r29c = os.unlink
+
+            def fail_marker_unlink(path):
+                if path == marker_r29c:
+                    raise OSError("transient unlink failure")
+                return orig_unlink_r29c(path)
+
+            with mock.patch.object(os, "unlink", side_effect=fail_marker_unlink):
+                asyncio.run(ho_r29c._release_lock())
+                self.assertFalse(f_r29c.supervisor_lock.held)
+                self.assertTrue(os.path.exists(marker_r29c))
+                f_r29c_next = self.fleet("--yaml", self.glm_config)
+                self.assertTrue(f_r29c_next.supervisor_lock.acquire())
+                sup_mod.load_relay_jobs(f_r29c_next, now=now)
+                self.assertFalse(getattr(f_r29c_next, "_takeover_pending", False))
+                self.assertEqual("1459", f_r29c_next.pending[0])
+                # Normal save while marker still fails to unlink retains token.
+                f_r29c_next.pending = None
+                self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_r29c_next)))
+                f_r29c_restart = self.fleet("--yaml", self.glm_config)
+                sup_mod.load_relay_jobs(f_r29c_restart, now=now)
+                self.assertFalse(getattr(f_r29c_restart, "_takeover_pending", False))
+                self.assertIsNone(f_r29c_restart.pending)
+            # Once unlink recovers, a subsequent save clears the marker and retained token.
+            try:
+                self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_r29c_next)))
+                self.assertFalse(os.path.exists(marker_r29c))
+            finally:
+                f_r29c_next.supervisor_lock.release()
+        finally:
+            if f_r29c.supervisor_lock.held:
+                f_r29c.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r29c.args)
+
+        # Round 30a: if clear_handover_pending() times out during _release_lock(),
+        # _release_lock() must keep supervisor_lock held until process exit so a
+        # delayed os.unlink() thread cannot race with and delete a successor's marker.
+        f_r30a = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r30a.supervisor_lock.acquire())
+        f_r30a.args.handover_drain_deadline = 0.05
+        unlink_entered_r30a = threading.Event()
+        unlink_release_r30a = threading.Event()
+        unlink_done_r30a = threading.Event()
+        try:
+            f_r30a.lifecycle_view().pending = ("1460", now)
+            ho_r30a = Handover(f_r30a)
+            self.assertTrue(asyncio.run(ho_r30a._flush_relay_jobs()))
+            marker_r30a = sup_mod.handover_pending_path(f_r30a.args)
+            orig_unlink_r30a = os.unlink
+
+            def slow_unlink_r30a(path):
+                if path == marker_r30a:
+                    unlink_entered_r30a.set()
+                    unlink_release_r30a.wait(timeout=2.0)
+                    try:
+                        return orig_unlink_r30a(path)
+                    finally:
+                        unlink_done_r30a.set()
+                return orig_unlink_r30a(path)
+
+            with mock.patch.object(os, "unlink", side_effect=slow_unlink_r30a):
+                asyncio.run(ho_r30a._release_lock())
+                self.assertTrue(unlink_entered_r30a.is_set())
+                self.assertTrue(f_r30a.supervisor_lock.held)
+                unlink_release_r30a.set()
+                self.assertTrue(unlink_done_r30a.wait(timeout=2.0))
+        finally:
+            unlink_release_r30a.set()
+            if f_r30a.supervisor_lock.held:
+                f_r30a.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r30a.args)
+
+        # Round 30b: if an aborted handover fails transiently to delete its marker,
+        # the next normal save_relay_jobs() retries deletion by token so restarting
+        # afterwards is not blocked by a stale marker.
+        f_r30b = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r30b.supervisor_lock.acquire())
+        try:
+            f_r30b.lifecycle_view().pending = ("1461", now)
+            ho_r30b = Handover(f_r30b)
+            self.assertTrue(asyncio.run(ho_r30b._flush_relay_jobs()))
+            marker_r30b = sup_mod.handover_pending_path(f_r30b.args)
+            self.assertTrue(os.path.exists(marker_r30b))
+            with mock.patch.object(os, "unlink", side_effect=OSError("transient abort unlink")):
+                ho_r30b._clear_handover_pending()
+            self.assertTrue(os.path.exists(marker_r30b))
+            # Once unlink recovers, a normal save clears the stale aborted marker.
+            self.assertTrue(asyncio.run(sup_mod.save_relay_jobs(f_r30b)))
+            self.assertFalse(os.path.exists(marker_r30b))
+            f_r30b.supervisor_lock.release()
+            f_r30b_next = self.fleet("--yaml", self.glm_config)
+            self.assertTrue(f_r30b_next.supervisor_lock.acquire())
+            try:
+                sup_mod.load_relay_jobs(f_r30b_next, now=now)
+                self.assertFalse(getattr(f_r30b_next, "_takeover_pending", False))
+                self.assertEqual("1461", f_r30b_next.pending[0])
+            finally:
+                f_r30b_next.supervisor_lock.release()
+        finally:
+            if f_r30b.supervisor_lock.held:
+                f_r30b.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r30b.args)
+
+        # Round 31a: a standby/booting process that does NOT hold supervisor_lock
+        # must NEVER unlink a matching handover pending marker during load_relay_jobs().
+        f_r31a = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r31a.supervisor_lock.acquire())
+        try:
+            marker_r31a = sup_mod.handover_pending_path(f_r31a.args)
+            self.assertTrue(sup_mod.write_handover_pending(f_r31a.args, "tok-r31a"))
+            self.assertTrue(
+                asyncio.run(sup_mod.save_relay_jobs(f_r31a, handover_commit="tok-r31a"))
+            )
+            f_r31a_standby = self.fleet("--yaml", self.glm_config)
+            self.assertFalse(f_r31a_standby.supervisor_lock.held)
+            sup_mod.load_relay_jobs(f_r31a_standby, now=now)
+            self.assertFalse(getattr(f_r31a_standby, "_takeover_pending", False))
+            self.assertTrue(os.path.exists(marker_r31a))
+            # Neither drain nor direct save_relay_jobs on an unheld standby removes the marker.
+            sup_mod.drain_stale_handover_markers(f_r31a_standby)
+            self.assertTrue(os.path.exists(marker_r31a))
+            asyncio.run(sup_mod.save_relay_jobs(f_r31a_standby))
+            self.assertTrue(os.path.exists(marker_r31a))
+            # Once the successor acquires supervisor_lock and loads, it clears the marker.
+            f_r31a.supervisor_lock.release()
+            self.assertTrue(f_r31a_standby.supervisor_lock.acquire())
+            try:
+                sup_mod.load_relay_jobs(f_r31a_standby, now=now)
+                self.assertFalse(os.path.exists(marker_r31a))
+            finally:
+                f_r31a_standby.supervisor_lock.release()
+        finally:
+            if f_r31a.supervisor_lock.held:
+                f_r31a.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r31a.args)
+
+        # Round 31b: an idle supervise() sweep (with no dirty relay state and no
+        # explicit save_relay_jobs call) retries deleting a stale aborted handover
+        # marker so a subsequent restart is not blocked.
+        f_r31b = self.fleet("--yaml", self.glm_config)
+        self.assertTrue(f_r31b.supervisor_lock.acquire())
+        try:
+            f_r31b.lifecycle_view().stopped = True
+            ho_r31b = Handover(f_r31b)
+            self.assertTrue(asyncio.run(ho_r31b._flush_relay_jobs()))
+            marker_r31b = sup_mod.handover_pending_path(f_r31b.args)
+            self.assertTrue(os.path.exists(marker_r31b))
+            with mock.patch.object(os, "unlink", side_effect=OSError("transient idle unlink")):
+                ho_r31b._clear_handover_pending()
+            self.assertTrue(os.path.exists(marker_r31b))
+            asyncio.run(sup_mod.supervise(f_r31b))
+            self.assertFalse(os.path.exists(marker_r31b))
+            f_r31b.supervisor_lock.release()
+            f_r31b_next = self.fleet("--yaml", self.glm_config)
+            self.assertTrue(f_r31b_next.supervisor_lock.acquire())
+            try:
+                sup_mod.load_relay_jobs(f_r31b_next, now=now)
+                self.assertFalse(getattr(f_r31b_next, "_takeover_pending", False))
+            finally:
+                f_r31b_next.supervisor_lock.release()
+        finally:
+            if f_r31b.supervisor_lock.held:
+                f_r31b.supervisor_lock.release()
+            sup_mod.clear_handover_pending(f_r31b.args)

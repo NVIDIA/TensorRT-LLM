@@ -444,14 +444,32 @@ emit("CFG_GATEWAY_POOL", gateway.get("pool") or "")
 # sbatch runs a spool copy of serve.sh, so its own directory says nothing about
 # where gateway.py lives. Resolve it against the deployment YAML instead, the
 # same rule the rest of this resolver follows.
+example_root = os.path.dirname(scenario_dir)
 gateway_script = gateway.get("script") or os.path.join(
-    os.path.dirname(scenario_dir), "gateway.py")
+    example_root, "gateway.py")
 if not os.path.isabs(gateway_script):
     gateway_script = os.path.join(scenario_dir, gateway_script)
+gateway_script = os.path.normpath(gateway_script)
 emit("CFG_GW_SCRIPT", gateway_script)
-# serve.sh sits next to gateway.py by construction. The gateway resubmits
-# through this path rather than through $0, which under sbatch is a spool copy.
-emit("CFG_SERVE_SH", os.path.join(os.path.dirname(gateway_script), "serve.sh"))
+# serve.sh lives under slurm/ in the example root (matching gateway/cli.py),
+# while custom gateway.script deployments may place serve.sh beside it.
+# The gateway resubmits through this path rather than through $0, which under
+# sbatch is a spool copy.
+serve_sh_candidates = [
+    os.path.join(os.path.dirname(gateway_script), "slurm", "serve.sh"),
+    os.path.join(os.path.dirname(gateway_script), "serve.sh"),
+    os.path.join(example_root, "slurm", "serve.sh"),
+]
+serve_sh = next(
+    (p for p in serve_sh_candidates if os.path.isfile(p) and os.access(p, os.X_OK)),
+    None,
+)
+if serve_sh is None:
+    serve_sh = next(
+        (p for p in serve_sh_candidates if os.path.isfile(p)),
+        os.path.join(example_root, "slurm", "serve.sh"),
+    )
+emit("CFG_SERVE_SH", serve_sh)
 
 gateway_users = gateway.get("users") or "gateway_users.txt"
 if not os.path.isabs(gateway_users):
@@ -2328,6 +2346,8 @@ cmd_gateway() {
     fi
 
     [[ -f "${CFG_GW_SCRIPT}" ]] || die "gateway script not found: ${CFG_GW_SCRIPT}"
+    [[ -f "${CFG_SERVE_SH}" && -x "${CFG_SERVE_SH}" ]] \
+        || die "launcher script not found or not executable: ${CFG_SERVE_SH}"
     [[ -f "${CFG_GW_USERS}" ]] || die "users file not found: ${CFG_GW_USERS}
 create it with one username per line; every request is checked against it"
 
