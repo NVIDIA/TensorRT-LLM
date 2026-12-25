@@ -990,15 +990,19 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             pg = get_current_placement_group()
             if pg is not None:
                 bundle_indices = list(map(int, bundle_indices.split(",")))
-                assert len(bundle_indices) == self.world_size, (
-                    f"Need {self.world_size} bundle indices for world_size, got {bundle_indices=}"
-                )
-                assert len(set(bundle_indices)) == len(bundle_indices), (
-                    f"TRTLLM_RAY_BUNDLE_INDICES cannot have duplicate values, but got {bundle_indices=}."
-                )
-                assert max(bundle_indices) < len(pg.bundle_specs), (
-                    f"{bundle_indices=} out of range for PG with {len(pg.bundle_specs)} bundles"
-                )
+                if len(bundle_indices) != self.world_size:
+                    raise ValueError(
+                        f"Need {self.world_size} bundle indices for world_size, got {bundle_indices=}"
+                    )
+                if len(set(bundle_indices)) != len(bundle_indices):
+                    raise ValueError(
+                        f"TRTLLM_RAY_BUNDLE_INDICES cannot have duplicate values, but got {bundle_indices=}."
+                    )
+                if min(bundle_indices) < 0 or max(bundle_indices) >= len(
+                        pg.bundle_specs):
+                    raise ValueError(
+                        f"{bundle_indices=} out of range for PG with {len(pg.bundle_specs)} bundles"
+                    )
                 return pg, bundle_indices
             else:
                 raise ValueError("No global placement group is found.")
