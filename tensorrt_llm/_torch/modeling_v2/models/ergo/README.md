@@ -345,8 +345,8 @@ verification. Batch sizes count requests per rank after graph padding.
   expert's up projection. It serves 1–10 requests without replicas,
   2–10 requests with online replicas and 5–10 requests with static replicas.
   Static replicas can balance expert tiles for 5–10 requests, and online
-  replicas for 2–10 requests. For 2–4 requests, SM103 kernels project QKV
-  and the attention output.
+  replicas for 2–10 requests. SM103 kernels project QKV for 2–4 requests
+  and the attention output for 2–10 requests.
 * **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
   each rank can send MXFP8 rows directly to the expert owners.
   Paired shared experts support up to 16 requests when the exchange

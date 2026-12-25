@@ -106,12 +106,13 @@ class SharedProjectionPlan:
         device: torch.device,
         layers: list["LayerWeights"],
         route_rows: range,
-        attention_rows: range = range(0),
+        qkv_rows: range = range(0),
+        output_rows: range = range(0),
     ) -> "SharedProjectionPlan | None":
         """Prepare the local workspace only for supported devices and matrix layouts.
 
-        Steps of `route_rows` rows route from the joint projection. Steps of `attention_rows`
-        rows also project QKV and the attention output.
+        Steps of `route_rows` rows route from the joint projection. Steps of `qkv_rows` rows
+        also project QKV, and steps of `output_rows` rows the attention output.
         """
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
@@ -130,17 +131,22 @@ class SharedProjectionPlan:
         if not eligible:
             return None
         with torch.cuda.device(device):
-            return cls(device, route_rows, attention_rows)
+            return cls(device, route_rows, qkv_rows, output_rows)
 
     def __init__(
-        self, device: torch.device, route_rows: range, attention_rows: range = range(0)
+        self,
+        device: torch.device,
+        route_rows: range,
+        qkv_rows: range = range(0),
+        output_rows: range = range(0),
     ) -> None:
         self.route_rows = route_rows
-        self.attention_rows = attention_rows
-        rows = sorted({*route_rows, *attention_rows})
+        self.qkv_rows = qkv_rows
+        self.output_rows = output_rows
+        rows = sorted({*route_rows, *qkv_rows, *output_rows})
         self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in route_rows}
-        self._qkv = {n: _compile(n, OUTPUT_WIDTH, True, qkv=True) for n in attention_rows}
-        self._down = {n: _compile(n, SHARED, True) for n in rows}
+        self._qkv = {n: _compile(n, OUTPUT_WIDTH, True, qkv=True) for n in qkv_rows}
+        self._down = {n: _compile(n, SHARED, True) for n in sorted({*route_rows, *output_rows})}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
             (JOINT_TILES * SPLITS, rows[-1], TILE_M), device=device, dtype=torch.float32

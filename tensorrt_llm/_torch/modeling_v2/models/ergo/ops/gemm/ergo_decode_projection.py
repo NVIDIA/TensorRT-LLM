@@ -92,8 +92,8 @@ class ErgoDecodeProjection(OpWrapper):
 
     The activation is row-major [T, K]. The weight is a column-major view [K, N].
     The attention output and shared expert down projections use the same kernel.
-    A TEP8 plan serves the shared expert on its routed steps, and QKV and the attention output
-    on its attention steps. QKV uses the joint kernel's BF16 mode.
+    A TEP8 plan serves the shared expert on its routed steps, QKV on its QKV steps and the
+    attention output on its output steps. QKV uses the joint kernel's BF16 mode.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -117,6 +117,22 @@ class ErgoDecodeProjection(OpWrapper):
         Cell(
             why="TEP8 attention output for two verification blocks",
             spec=dict(projection="o", k=1024, n=8192, tokens=18, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for five verification blocks",
+            spec=dict(projection="o", k=1024, n=8192, tokens=45, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for seven verification blocks: 64-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=63, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for eight verification blocks: 80-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=72, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for ten verification blocks",
+            spec=dict(projection="o", k=1024, n=8192, tokens=90, tep8=True),
         ),
         Cell(
             why="TEP8 QKV with eleven K partitions for two verification blocks",
@@ -158,10 +174,10 @@ class ErgoDecodeProjection(OpWrapper):
             rows = x.shape[0]
             out = None
             if (projection == "shared_down" and rows in plan.route_rows) or (
-                projection == "o" and rows in plan.attention_rows
+                projection == "o" and rows in plan.output_rows
             ):
                 out = plan.down(x, weight)
-            elif projection == "qkv" and rows in plan.attention_rows:
+            elif projection == "qkv" and rows in plan.qkv_rows:
                 out = plan.qkv(x, weight)
             if out is not None:
                 return out

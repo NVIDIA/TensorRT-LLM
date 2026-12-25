@@ -143,13 +143,15 @@ class DecodeTarget(PagedTarget):
             else:
                 first = self._balance_rows[0]
             route_rows = range(first, last + 1, QUERY_ROWS)
-            # Steps of two to four requests also project QKV and the attention output.
-            attention_rows = range(2 * QUERY_ROWS, min(4 * QUERY_ROWS, last) + 1, QUERY_ROWS)
-            if graph_pdl and (route_rows or attention_rows):
+            # Steps of two to four requests also project QKV, and steps of two to ten requests
+            # the attention output.
+            qkv_rows = range(2 * QUERY_ROWS, min(4 * QUERY_ROWS, last) + 1, QUERY_ROWS)
+            output_rows = range(2 * QUERY_ROWS, last + 1, QUERY_ROWS)
+            if graph_pdl and (route_rows or output_rows):
                 from ..kernels.small_projection import SharedProjectionPlan
 
                 self._shared_projection = SharedProjectionPlan.build(
-                    device, layers, route_rows, attention_rows
+                    device, layers, route_rows, qkv_rows, output_rows
                 )
             if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
                 if (
