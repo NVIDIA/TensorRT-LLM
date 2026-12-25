@@ -319,9 +319,6 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
 
     executor_class = StreamingDiffusionExecutor
 
-    # None until ``_init_ipc`` has set up the sockets the loop waits on.
-    _traffic: Optional[asyncio.Event] = None
-
     def __init__(self, args: VisualGenArgs):
         # All of this is set before the base constructor runs: it starts the
         # background loop, which uses it from its first pass.
@@ -389,33 +386,10 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                     self._discard_unsent_request(req)
                 raise refusal
             req_ids = super().enqueue_requests(requests)
-        self._wake_loop()
         return req_ids
 
-    def _wake_loop(self) -> None:
-        """Any thread: the background loop has something new to send."""
-        traffic = self._traffic
-        if traffic is None:
-            return  # the loop is not waiting yet; its first pass sends what is queued
-        try:
-            self._event_loop.call_soon_threadsafe(traffic.set)
-        except RuntimeError:
-            pass  # the loop has closed: nothing is left to wake
-
-    async def _wait_for_traffic(self) -> None:
-        """Let the event loop run until a response may be readable, something was
-        enqueued for this loop, or ``POLL_TIMEOUT`` passed. The timeout bounds
-        how late a dead worker or the shutdown signal is noticed and a send the
-        socket refused is retried."""
-        traffic = self._traffic
-        if traffic is None:
-            await asyncio.sleep(0.001)
-            return
-        try:
-            await asyncio.wait_for(traffic.wait(), timeout=POLL_TIMEOUT)
-        except asyncio.TimeoutError:
-            pass
-        traffic.clear()
+    def _waits_for_traffic(self) -> bool:
+        return True
 
     def _init_ipc(self) -> bool:
         """Initialize IPC queues."""
@@ -429,11 +403,6 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                 socket_type=zmq.PUSH,
                 use_hmac_encryption=True,
             )
-            # Set when a response may be readable or something was enqueued for
-            # the background loop, which waits on it between passes.
-            self._traffic = asyncio.Event()
-            self._responses_fd = self.responses_ipc.socket.getsockopt(zmq.FD)
-            asyncio.get_running_loop().add_reader(self._responses_fd, self._traffic.set)
             return True
         except Exception as e:
             logger.error(f"DiffusionClient: session IPC init failed: {e}")
@@ -441,9 +410,6 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
 
     def _cleanup_ipc(self):
         """Cleanup IPC."""
-        if self._traffic is not None:
-            self._event_loop.remove_reader(self._responses_fd)
-            self._traffic = None
         super()._cleanup_ipc()
         self._close_socket(self.controls_ipc)
 
