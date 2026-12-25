@@ -25,11 +25,22 @@ small set of introspection helpers (``actual_backend`` / ``scheduler_kind``
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional
+from functools import partial
+from typing import Any, Callable, Dict, List, Optional, cast
 
 import torch
 
-from tensorrt_llm._torch.modules.fused_moe.interface import MoESchedulerKind, MoEWeightLoadingMode
+from tensorrt_llm._torch.moe.fused_moe.activation import (
+    ACTIVATION_PAYLOAD,
+    MoEActivation,
+    SimpleActivation,
+    SiTuActivation,
+    SwigluActivation,
+    SwigluBiasActivation,
+)
+from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEEnvFlag, collect_moe_environment
+from tensorrt_llm._torch.moe.fused_moe.interface import MoESchedulerKind, MoEWeightLoadingMode
+from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
@@ -39,29 +50,22 @@ from .quantize import get_test_quant_params
 from .specs import ConfigSpec, ModelSpec
 from .utils import _ensure_dist_for_megamoe
 
-# Map concrete MoE module class names to short backend identifiers used in
-# results and the dashboard. Anything not in this table falls back to the
-# upper-case class name.
-_BACKEND_CLASS_TO_NAME: Dict[str, str] = {
-    "CutlassFusedMoE": "CUTLASS",
-    "TRTLLMGenFusedMoE": "TRTLLM",
-    "CuteDslFusedMoE": "CUTEDSL",
-    "DeepGemmFusedMoE": "DEEPGEMM",
-    "DenseGEMMFusedMoE": "DENSEGEMM",
-    "MegaMoEDeepGemm": "MEGAMOE_DEEPGEMM",
-    "MegaMoECuteDsl": "MEGAMOE_CUTEDSL",
-    "VanillaMoE": "VANILLA",
-}
-
 
 def _backend_name_from_module(moe) -> str:
-    """Resolve ``actual_backend`` for both ConfigurableMoE and legacy modules."""
+    """Resolve ``actual_backend`` for both ConfigurableMoE and legacy modules.
+
+    Read off ``BACKEND_FAMILY``, which is the table resolution itself uses, so
+    a backend that gains or splits classes stays labelled without an edit
+    here. A hand-written class-name table used to do this and went stale the
+    moment TRTLLM-Gen split into one class per identity.
+    """
+    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import backend_family_of
+
     backend_attr = getattr(moe, "backend", None)
-    if backend_attr is not None and backend_attr is not moe:
-        backend_cls = type(backend_attr).__name__
-    else:
-        backend_cls = type(moe).__name__
-    return _BACKEND_CLASS_TO_NAME.get(backend_cls, backend_cls.upper())
+    backend_cls = (
+        type(backend_attr) if backend_attr is not None and backend_attr is not moe else type(moe)
+    )
+    return backend_family_of(backend_cls) or backend_cls.__name__.upper()
 
 
 def _scheduler_kind_name(moe) -> Optional[str]:
@@ -83,6 +87,28 @@ def _comm_method_name(moe) -> str:
     return type(comm).__name__
 
 
+def _epilogue_activation_name(moe) -> str:
+    """Return the resolved epilogue kind: ``swiglu``, ``swiglu_bias``, ``situ``, or ``relu2``.
+
+    The SiTU request can be dropped for reasons the spec cannot see (wrong
+    backend, wrong quant, upstream fallback), so read it back rather than
+    reporting what was asked for. Every impl records the resolved kind in
+    ``activation_type``; TRTLLM-Gen additionally exposes a predicate, which is
+    checked first because SiTU shares its constant slots with SwiGLU there.
+    """
+    backend = getattr(moe, "backend", None) or moe
+    if getattr(backend, "is_situ_activation", False):
+        return "situ"
+    activation_type = getattr(backend, "activation_type", None)
+    if activation_type is not None and ActivationType(activation_type) == ActivationType.SiTu:
+        return "situ"
+    if activation_type is not None and ActivationType(activation_type) == ActivationType.SwigluBias:
+        return "swiglu_bias"
+    if activation_type is not None and ActivationType(activation_type) == ActivationType.Relu2:
+        return "relu2"
+    return "swiglu"
+
+
 def _calculate_num_chunks_safe(moe, all_rank_num_tokens: List[int]) -> Optional[int]:
     """Best-effort lookup of ``num_chunks`` for the case we are about to time."""
     scheduler = getattr(moe, "scheduler", None)
@@ -97,9 +123,67 @@ def _calculate_num_chunks_safe(moe, all_rank_num_tokens: List[int]) -> Optional[
         return None
 
 
+#: Backends whose kernels implement the SiTU epilogue, with the quant they
+#: implement it on. Not a capability check -- ``create_moe`` does that, and
+#: rejects rather than degrades; this is the bench choosing which cases are
+#: worth asking for.
+_SITU_PATHS = frozenset(
+    {
+        ("MEGAMOE_DEEPGEMM", QuantAlgo.W4A8_MXFP4_MXFP8),
+        ("MEGAMOE_CUTEDSL", QuantAlgo.NVFP4),
+        ("CUTEDSL", QuantAlgo.NVFP4),
+        ("TRTLLM", QuantAlgo.NVFP4),
+        ("TRTLLM", QuantAlgo.W4A8_MXFP4_MXFP8),
+        ("CUTLASS", QuantAlgo.NVFP4),
+    }
+)
+
+
+def _situ_kwargs(
+    model: ModelSpec,
+    moe_backend: str,
+    quant_algo: Optional[QuantAlgo],
+) -> Dict:
+    """``create_moe`` kwargs that switch the epilogue to SiTU, or ``{}``.
+
+    A spec carrying SiTU constants falls back to the SwiGLU proxy on any other
+    backend/quant pair rather than failing the case -- SiTU is gated, so the
+    GEMM shapes and comm volume are the same either way.
+
+    The constants go out as scalars for every backend: each one's
+    ``activation_support`` decides whether its kernels read them as a baked
+    scalar or a per-expert ``float32`` buffer, so the bench no longer sizes
+    tensors against the EP partition to match a particular kernel ABI.
+    """
+    if model.situ_beta is None:
+        return {}
+    if (moe_backend.upper(), quant_algo) not in _SITU_PATHS:
+        return {}
+    return {
+        "activation": SiTuActivation(
+            gate_softcap=float(model.situ_beta),
+            linear_softcap=float(model.situ_linear_beta),
+        )
+    }
+
+
+def _plain_activation(kind: ActivationType) -> MoEActivation:
+    """The spec's ``activation_type`` as a carrier, for the no-constants case.
+
+    Reads ``ACTIVATION_PAYLOAD`` rather than naming the two kinds ``specs.py``
+    currently allows, so a third one added there needs no change here.
+    """
+    payload = ACTIVATION_PAYLOAD[ActivationType(kind)]
+    return (
+        SimpleActivation(kind)
+        if payload is SimpleActivation
+        else cast(Callable[[], MoEActivation], payload)()
+    )
+
+
 def _create_moe_for_benchmark(**kwargs):
     ensure_cute_dsl_importable_for_benchmark()
-    from tensorrt_llm._torch.modules.fused_moe.create_moe import create_moe
+    from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 
     return create_moe(**kwargs)
 
@@ -161,6 +245,108 @@ class _UnfusedSharedMoE(torch.nn.Module):
         return routed + shared
 
 
+class _OutputScaledMoE(torch.nn.Module):
+    """Apply checkpoint routed scaling after expert aggregation and reduction."""
+
+    def __init__(self, moe: torch.nn.Module, scale: float) -> None:
+        super().__init__()
+        self.moe = moe
+        self.scale = float(scale)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(super().__getattr__("moe"), name)
+
+    def forward(self, x: torch.Tensor, router_logits: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        # HF BeamMoE.forward scales after expert aggregation; this separate
+        # multiply is included in the benchmark's timed forward.
+        # https://github.com/huggingface/transformers/blob/863d2620210d72fc0a9a03fdfe200bc9699154f6/src/transformers/models/beam/modeling_beam.py#L383-L389
+        return self.moe(x, router_logits, **kwargs) * self.scale
+
+
+class _MusePostNormMoE(torch.nn.Module):
+    """Own routed experts and their native post-expert normalization/combine."""
+
+    def __init__(
+        self,
+        mapping: Mapping,
+        hidden_size: int,
+        top_k: int,
+        eps: float,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        from tensorrt_llm._torch.distributed import AllReduce
+        from tensorrt_llm._torch.models.modeling_musespark_open import LayerNvtx
+        from tensorrt_llm.functional import AllReduceStrategy
+
+        pure_ep = mapping.moe_tp_size == 1 and mapping.moe_ep_size == mapping.tp_size
+        pure_tp = (
+            mapping.moe_ep_size == 1
+            and mapping.moe_tp_size == mapping.tp_size
+            and not mapping.enable_attention_dp
+        )
+        if not (pure_ep or pure_tp):
+            raise NotImplementedError(
+                "MuseSparkOpen production supports pure MoE EP or pure MoE TP without attention DP"
+            )
+        self.mapping = mapping
+        self.expert_hidden_size = hidden_size
+        self.top_k = top_k
+        self.post_expert_norm_eps = eps
+        # Reuse the production finalize callback without its fused AllReduce workspace.
+        self._reduce_in_finalize = False
+        # Zero-centered gamma: this is the identity checkpoint gain, not zero output.
+        self.post_expert_norm_weight = torch.nn.Parameter(
+            torch.zeros(hidden_size, dtype=dtype, device=device), requires_grad=False
+        )
+        self._all_reduce = AllReduce(mapping=mapping, strategy=AllReduceStrategy.NCCL)
+        self.nvtx = LayerNvtx("moe", 0, ("finalize", "all_reduce"))
+
+    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        """Reject counts that the NCCL wrapper cannot represent."""
+        if self.mapping.tp_size > 1 and x.numel() > torch.iinfo(torch.int32).max:
+            raise RuntimeError(
+                f"MuseSparkOpen benchmark refused NCCL AllReduce with {x.numel()} elements: "
+                "this TensorRT-LLM path uses a signed int32 element count."
+            )
+        return self._all_reduce(x)
+
+    def finalize_callback(self) -> Callable[..., torch.Tensor]:
+        # Import lazily so other presets do not require the Muse model module.
+        from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenMoE
+
+        return partial(MuseSparkOpenMoE.finalize, self)
+
+    def attach_experts(self, moe: torch.nn.Module) -> "_MusePostNormMoE":
+        assert "moe" not in self._modules
+        self.moe = moe
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(super().__getattr__("moe"), name)
+
+    def forward(self, x: torch.Tensor, router_logits: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        # The production callback normalizes individual selected-expert rows
+        # before weighted combine; pure TP reduces FC2 partials before that norm.
+        kwargs.update(do_finalize=False, output_dtype=x.dtype, use_dp_padding=False)
+        combined = self.moe(x, router_logits, **kwargs).to(x.dtype)
+        if (
+            not self.mapping.enable_attention_dp
+            and self.mapping.has_tp()
+            and self.mapping.moe_tp_size == 1
+        ):
+            with self.nvtx("all_reduce"):
+                combined = self.all_reduce(combined)
+        return combined
+
+
 def _build_moe_module(
     *,
     model: ModelSpec,
@@ -213,20 +399,30 @@ def _build_moe_module(
 
     # Shared-expert fusion is opt-in in TRTLLMGenFusedMoE; "fused" cases must
     # enable it explicitly or they would silently benchmark the unfused path.
+    # The flag is read through the cached selection environment, which
+    # ``expand_and_prune`` already collected, so the write has to be followed
+    # by a re-collect or it lands behind the snapshot and is read by nothing.
     if model.n_shared_experts > 0 and model.shared_expert_mode != "unfused":
-        os.environ["TLLM_MOE_ENABLE_SHARED_EXPERT_FUSION"] = "1"
+        os.environ[MoEEnvFlag.SHARED_EXPERT_FUSION.value] = "1"
     else:
-        os.environ.pop("TLLM_MOE_ENABLE_SHARED_EXPERT_FUSION", None)
+        os.environ.pop(MoEEnvFlag.SHARED_EXPERT_FUSION.value, None)
+    collect_moe_environment(force=True)
 
     mc = model.to_moe_model_config()
     swiglu_gptoss_style = model.swiglu_gptoss_style
+    expert_bias = swiglu_gptoss_style if model.expert_bias is None else model.expert_bias
+    activation_type = model.activation_type_enum
 
     routing_method = _create_routing_method(
         model.routing_method_cls,
         top_k=mc.top_k,
         num_experts=mc.num_experts,
-        bias_dtype=dtype,
+        bias_dtype=torch.float32 if model.router_fp32 else dtype,
         profile_model_config=mc,
+        routed_scaling_factor=(
+            1.0 if model.routed_scale_after_combine else model.routed_scaling_factor
+        ),
+        renorm_eps=model.routing_renorm_eps,
     )
 
     model_config = _build_model_config(
@@ -258,12 +454,13 @@ def _build_moe_module(
         intermediate_size=mc.intermediate_size,
         hidden_size=mc.hidden_size,
         quant_config=quant_config,
-        bias=swiglu_gptoss_style,
+        bias=expert_bias,
         swiglu_gptoss_style=swiglu_gptoss_style,
         swiglu_alpha=model.swiglu_alpha if swiglu_gptoss_style else None,
         swiglu_beta=model.swiglu_beta if swiglu_gptoss_style else None,
         swiglu_limit=model.swiglu_limit if swiglu_gptoss_style else None,
         num_local_experts=num_local_experts,
+        activation_type=activation_type,
     )
 
     weight_loading_mode = getattr(
@@ -271,8 +468,19 @@ def _build_moe_module(
     )
 
     swiglu_tensors = quantize_util.get_swiglu_tensors()
+    if model.swiglu_clamp is not None:
+        activation = SwigluActivation(clamp=model.swiglu_clamp)
+    elif swiglu_tensors:
+        activation = SwigluBiasActivation(
+            gate_sigmoid_scale=swiglu_tensors["swiglu_alpha"],
+            linear_offset=swiglu_tensors["swiglu_beta"],
+            clamp=swiglu_tensors["swiglu_limit"],
+        )
+    else:
+        activation = _plain_activation(activation_type)
 
-    moe = _create_moe_for_benchmark(
+    # Merge then unpack so SiTU can override activation_type / swiglu_alpha-beta.
+    moe_kwargs = dict(
         routing_method=routing_method,
         num_experts=mc.num_experts,
         hidden_size=mc.hidden_size,
@@ -281,11 +489,24 @@ def _build_moe_module(
         reduce_results=True,
         model_config=model_config,
         weight_loading_mode=weight_loading_mode,
-        bias=swiglu_gptoss_style,
-        swiglu_alpha=swiglu_tensors["swiglu_alpha"] if swiglu_tensors else None,
-        swiglu_beta=swiglu_tensors["swiglu_beta"] if swiglu_tensors else None,
-        swiglu_limit=swiglu_tensors["swiglu_limit"] if swiglu_tensors else None,
+        bias=expert_bias,
+        activation=activation,
     )
+    moe_kwargs.update(_situ_kwargs(model, moe_backend, quant_algo))
+    post_norm = None
+    if model.post_expert_norm_eps is not None:
+        if model.routing_method == "ERGO":
+            from .ergo import ErgoPostNormMoE
+
+            post_norm = ErgoPostNormMoE(mapping, model, device)
+        else:
+            post_norm = _MusePostNormMoE(
+                mapping, mc.hidden_size, mc.top_k, model.post_expert_norm_eps, dtype, device
+            )
+        moe_kwargs.update(
+            reduce_results=False, unfinalized_combine_fn=post_norm.finalize_callback()
+        )
+    moe = _create_moe_for_benchmark(**moe_kwargs)
 
     if quant_algo == QuantAlgo.W4A8_MXFP4_MXFP8:
         weights, _ref_weights, _ref_kwargs = quantize_util.prepare_weights_from_backend(
@@ -297,6 +518,10 @@ def _build_moe_module(
     moe.load_weights([weights])
     moe.post_load_weights()
     moe.cuda(f"cuda:{torch.cuda.current_device()}")
+    if post_norm is not None:
+        moe = post_norm.attach_experts(moe)
+    if model.routed_scale_after_combine:
+        moe = _OutputScaledMoE(moe, model.routed_scaling_factor)
 
     # "unfused" baseline: the routed MoE above was built without fused shared
     # experts (mapping.py forces pretrained_config.n_shared_experts=0 in this mode);

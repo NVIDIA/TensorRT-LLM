@@ -13,6 +13,8 @@ from unittest import mock
 
 import torch
 
+from tensorrt_llm.mapping import Mapping
+
 
 def encode_block_offsets(page_ids: torch.Tensor) -> torch.Tensor:
     """Native V2 [pool, request, K/V, block] layout: K = 2*page, V = K+1."""
@@ -112,7 +114,10 @@ def build_compaction(**overrides):
     destination bases, and hands the test's pre-settled
     ``kept_token_ordinals`` in as the decision rows. Returns the opaque
     ``params`` plus a test-side mirror of the caller-owned inputs."""
-    from tensorrt_llm._torch.kv_cache_compression.compaction import build_compaction_params
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import KVLayout
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.dense_kv_kernels import (
+        build_compaction_params,
+    )
 
     args = dict(
         eviction_mode="union",
@@ -127,13 +132,16 @@ def build_compaction(**overrides):
     args.update(overrides)
     args.pop("eviction_mode")
     kept = args.pop("kept_token_ordinals")
+    assert isinstance(kept, torch.Tensor)
     request_count = args["request_count"]
     keep_count = args["decode_keep_count"]
     tail = int(args.get("protected_tail_capacity", 0))
     draft_tail = int(args.get("draft_protected_tail_capacity") or 0)
     has_draft = bool(args.get("draft_layers"))
     has_swa = bool(args["swa_layers"])
-    device = args["layer_pools"][args["dense_layers"][0]].device
+    pool = args["layer_pools"][args["dense_layers"][0]]
+    assert isinstance(pool, torch.Tensor)
+    device = pool.device
     swa_window = int(args["swa_window"] or 0) if has_swa else 0
     swa_destination_bases = torch.empty_like(args["prompt_offsets"]) if has_swa else None
 
@@ -146,32 +154,32 @@ def build_compaction(**overrides):
         args.setdefault("draft_move_offsets", capacity_offsets(keep_count + draft_tail))
     params_list = [
         build_compaction_params(
-            dict(
-                layer_pools=args["layer_pools"],
-                dense_layers=args["dense_layers"],
-                swa_layers=args["swa_layers"],
-                swa_window=args["swa_window"],
-                layer_pool_ids=args["layer_pool_ids"],
+            KVLayout(
+                tuple(args["layer_pools"]),
+                tuple(args["layer_pool_ids"]),
+                tuple(args["dense_layers"]),
+                {swa_window: tuple(args["swa_layers"])} if has_swa else {},
             ),
+            selected_counts=torch.full_like(args["valid_sequence_lengths"], keep_count),
             block_offsets=args["kv_block_offsets"],
             kept_ordinals=kept.reshape(-1, keep_count),
             source_lengths=args["valid_sequence_lengths"],
             dense_destination_bases=args["prompt_offsets"],
             dense_move_offsets=args["dense_move_offsets"],
             protected_tail_capacity=tail,
-            swa_move_offsets=args["swa_move_offsets"],
-            swa_destination_bases=swa_destination_bases,
+            swa_move_offsets=args["swa_move_offsets"][None] if has_swa else None,
+            swa_destination_bases=swa_destination_bases[None] if has_swa else None,
         )
     ]
     if has_draft:
         params_list.append(
             build_compaction_params(
-                dict(
-                    layer_pools=args["draft_layer_pools"],
-                    dense_layers=args["draft_layers"],
-                    swa_layers=[],
-                    layer_pool_ids=args["draft_layer_pool_ids"],
+                KVLayout(
+                    tuple(args["draft_layer_pools"]),
+                    tuple(args["draft_layer_pool_ids"]),
+                    tuple(args["draft_layers"]),
                 ),
+                selected_counts=torch.full_like(args["valid_sequence_lengths"], keep_count),
                 block_offsets=args["draft_kv_block_offsets"],
                 kept_ordinals=kept.reshape(-1, keep_count),
                 source_lengths=args["valid_sequence_lengths"],
@@ -205,7 +213,9 @@ def run_compaction(compaction):
     """Replica of the round's move stage in production order: SWA
     destination rebase, then ``compact`` loops the opaque params (each packs
     its decision rows into move sources and fires its native moves)."""
-    from tensorrt_llm._torch.kv_cache_compression.compaction import compact
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.dense_kv_kernels import (
+        compact,
+    )
 
     if compaction["swa_destination_bases"] is not None:
         torch.add(
@@ -216,72 +226,55 @@ def run_compaction(compaction):
     compact(compaction["params"], compaction["request_count"])
 
 
-def make_bare_staging(device, *, max_requests, staged_blocks_per_seq):
-    """A bare manager carrying only the page-table staging attributes."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
-        TriAttentionCompressionManager,
-    )
-
-    staging = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
-    staging.kv_cache_manager = None
-    staging.draft_kv_cache_manager = None
-    staging._request_capacity = max_requests
-    staging.budget = 4
-    staging._swa_window = None
-    staging._draft_protected_tail_capacity = 0
-    staging._compaction_done_event = torch.cuda.Event()
-    staging._staging_reuse_event = torch.cuda.Event()
-    staging._block_offsets_host = torch.empty(
-        1, max_requests, 2, staged_blocks_per_seq, dtype=torch.int32, device="cpu", pin_memory=True
-    )
-    staging._identity_copy_indices_host = torch.arange(
-        max_requests, dtype=torch.int32, device="cpu", pin_memory=True
-    )
-    staging._block_offsets_device = torch.empty(
-        1, max_requests, 2, staged_blocks_per_seq, dtype=torch.int32, device=device
-    )
-    return staging
-
-
-def make_staging_manager(host_table, gather, manager_stream, *, num_slots=1):
-    """The manager surface ``_stage_block_offset_snapshot`` consumes."""
-    return SimpleNamespace(
-        host_kv_cache_block_offsets=host_table,
-        kv_factor=2,
-        index_mapper=SimpleNamespace(gather_k_block_offsets=gather),
-        index_scales=torch.full((num_slots,), 2, dtype=torch.int32, pin_memory=True),
-        kv_offset=torch.ones(num_slots, dtype=torch.int32, pin_memory=True),
-        _stream=manager_stream,
-    )
-
-
-def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
+def make_fake_v2(enable_block_reuse=False, *, is_draft=False, num_layers=1):
     """Build an unallocated V2 double with TriAttention's production contract."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     fake_v2 = KVCacheManagerV2.__new__(KVCacheManagerV2)
+    fake_v2.kv_connector_manager = None
+    fake_v2.is_estimating_kv_cache = False
     fake_v2.enable_block_reuse = enable_block_reuse
     fake_v2.is_draft = is_draft
+    fake_v2.is_disagg = False
     fake_v2.kv_compression_manages_history = False
     fake_v2.kv_factor = 2
+    fake_v2.layer_specs = None
+    fake_v2._appended_draft_layer_specs = {}
+    fake_v2._legacy_draft_layer_ids = set()
+    fake_v2.mapping = Mapping()
+    fake_v2._sparse_kv_offload = None
+    fake_v2.mixed_precision_high_layers = {}
+    fake_v2._use_per_layer_page_tables = False
+    fake_v2._inflight_draft_lens = {}
+    fake_v2._retained_generation_allocations = {}
+    fake_v2._buffer_roles = set()
     fake_v2.max_beam_width = 1
     fake_v2.max_batch_size = 8
     fake_v2.num_extra_kv_tokens = 0
     fake_v2.max_draft_len = 0
     fake_v2.max_total_draft_tokens = 0
-    fake_v2._kv_reserve_draft_tokens = 0
+    fake_v2._generation_kv_capacity_headroom = 1
     fake_v2.max_seq_len = 65536
-    fake_v2.tokens_per_block = 64
+    fake_v2.tokens_per_block = fake_v2._ledger_tokens_per_block = 64
     fake_v2.max_blocks_per_seq = 1028
     fake_v2.get_num_available_tokens = lambda *, token_num_upper_bound, **_: token_num_upper_bound
     fake_v2.max_attention_window_vec = []
     fake_v2.kv_cache_manager_py_config = SimpleNamespace(layers=[])
     fake_v2.impl = object()
+    fake_v2.index_mapper = mock.Mock()
+    fake_v2.index_scales = torch.tensor([2], dtype=torch.int32)
+    fake_v2.kv_offset = torch.tensor([1], dtype=torch.int32)
     fake_v2.kv_cache_map = {}
+    fake_v2._stream = mock.Mock()
     fake_v2.host_kv_cache_block_offsets = torch.zeros(1, 8, 2, 8, dtype=torch.int32)
-    fake_v2.pp_layers = []
-    fake_v2.layer_offsets = {}
-    fake_v2.layer_to_pool_mapping_dict = {}
+    fake_v2._page_table_materializer = SimpleNamespace(
+        uses_device_expansion=False,
+        uses_device_staging=False,
+    )
+    fake_v2.pp_layers = list(range(num_layers))
+    fake_v2.layer_offsets = {i: i for i in fake_v2.pp_layers}
+    fake_v2.layer_to_pool_mapping_dict = fake_v2.layer_offsets.copy()
+    fake_v2.get_buffers = mock.Mock(return_value=torch.empty(1, 2, 1, 32, 64))
     return fake_v2
 
 
@@ -341,45 +334,22 @@ def make_test_pretrained_config():
     return AutoConfig.from_pretrained(make_test_model_dir())
 
 
-def make_triattention(**overrides):
+def make_triattention(*, mapping=None, **overrides):
     """Construct a manager while isolating GPU-owned persistent state."""
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
         TriAttentionCompressionManager,
     )
 
-    with mock.patch.object(TriAttentionCompressionManager, "_initialize_eviction_state"):
-        return TriAttentionCompressionManager(
+    with mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv"):
+        manager = TriAttentionCompressionManager(
             make_tri_config(**overrides),
-            make_fake_v2(),
             pretrained_config=make_test_pretrained_config(),
         )
-
-
-def make_eviction_request(
-    request=None,
-    *,
-    request_id=0,
-    source_length,
-    target_tail_length=0,
-    target_cache=None,
-    draft_cache=None,
-):
-    """One due request shaped exactly like ``_evict_due_requests`` builds."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import _EvictionRequest
-
-    if request is None:
-        request = SimpleNamespace(
-            py_request_id=request_id,
-            py_prompt_len=0,
-            py_num_compressed_tokens=0,
-        )
-    return _EvictionRequest(
-        request=request,
-        target_cache=target_cache,
-        draft_cache=draft_cache,
-        source_length=int(source_length),
-        target_tail_length=int(target_tail_length),
-    )
+        cache = make_fake_v2()
+        if mapping is not None:
+            cache.mapping = mapping
+        manager.bind_kv_cache_managers(cache)
+        return manager
 
 
 def make_request(request_id, **overrides):
@@ -402,9 +372,19 @@ def make_request(request_id, **overrides):
 
 @contextmanager
 def mocked_eviction_internals(manager):
-    """Run the real ``_evict_due_requests`` transaction around a mocked round executor."""
-    with mock.patch.object(manager, "_execute_eviction_round") as execute:
-        yield SimpleNamespace(execute=execute)
+    """Exercise scheduling, publication and resize without running CUDA."""
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import DenseKVCompaction
+
+    moves = DenseKVCompaction.__new__(DenseKVCompaction)
+    moves.last_use = None
+    moves.prepare_inputs = mock.Mock()
+    moves.compact = mock.Mock()
+    with (
+        mock.patch.object(manager, "compaction", moves, create=True),
+        mock.patch.object(manager, "_score_requests"),
+        mock.patch.object(manager, "_select_kept_ordinals"),
+    ):
+        yield moves.prepare_inputs
 
 
 def torch_tri_score_oracle(
@@ -461,19 +441,6 @@ def torch_tri_score_oracle(
     return scores
 
 
-def make_phase_table(offsets, omega, initial_rows):
-    """Build the semantic phase-table surface consumed by an eviction round."""
-    omega = omega.to(dtype=torch.float32).contiguous()
-    positions = torch.arange(max(int(initial_rows), 1), dtype=torch.float32, device=omega.device)
-    angles = (positions[:, None, None] + offsets[None, :, None]) * omega[None, None, :]
-    num_freqs = int(omega.numel())
-    return SimpleNamespace(
-        cos=torch.cos(angles).mean(dim=1).contiguous(),
-        sin=torch.sin(angles).mean(dim=1).contiguous(),
-        num_freqs=num_freqs,
-    )
-
-
 def make_cute_buffers(
     *,
     eviction_mode,
@@ -492,8 +459,13 @@ def make_cute_buffers(
     protected_tail_capacity=0,
     layer_pool_ids=None,
     normalize_scores=True,
+    target=None,
 ):
     """Build a bare manager with a real score pipeline over test pools."""
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+        DenseKVCompaction,
+        build_dense_kv_layout,
+    )
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
         TriAttentionCompressionManager,
     )
@@ -504,66 +476,62 @@ def make_cute_buffers(
         decode_width = seq_len
     if layer_pool_ids is None:
         layer_pool_ids = [0] * num_layers
-    requested_tokens = seq_len + protected_tail_capacity
-    tokens_per_block = int(layer_pools[0].shape[3])
-    source_blocks = -(-int(requested_tokens) // tokens_per_block)
-    source_blocks = (source_blocks + 3) // 4 * 4
-    layout = dict(
-        layer_pools=layer_pools,
-        dense_layers=list(range(num_layers)),
-        swa_layers=[],
-        swa_window=None,
-        layer_pool_ids=layer_pool_ids,
-    )
+    if target is None:
+        target = make_fake_v2()
+        target.max_batch_size = max_requests
+        target.max_seq_len = seq_len
+        target.num_pools = max(layer_pool_ids) + 1
+        target.index_scales = torch.full((target.num_pools,), 2, dtype=torch.int32, pin_memory=True)
+        target.kv_offset = torch.ones(target.num_pools, dtype=torch.int32, pin_memory=True)
+        target._generation_kv_capacity_headroom = protected_tail_capacity
+        target.tokens_per_block = target._ledger_tokens_per_block = int(layer_pools[0].shape[3])
+        target.max_blocks_per_seq = target._get_max_blocks_per_seq(seq_len)
+        target._stream = torch.cuda.current_stream(layer_pools[0].device)
+        target.pp_layers = list(range(num_layers))
+        target.layer_offsets = {i: i for i in target.pp_layers}
+        target.layer_to_pool_mapping_dict = dict(enumerate(layer_pool_ids))
+        target.get_buffers = lambda layer, kv_layout: layer_pools[layer]
     manager = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
-    manager.kv_cache_manager = SimpleNamespace(
-        num_pools=max(layer_pool_ids) + 1,
-        tokens_per_block=tokens_per_block,
-        max_blocks_per_seq=source_blocks,
-        host_kv_cache_block_offsets=torch.empty(1, 1, 2, source_blocks, dtype=torch.int32),
-        mapping=SimpleNamespace(tp_size=1, tp_rank=0, enable_attention_dp=False),
-    )
+    manager._attention_windows = {}
+    manager.kv_cache_manager = target
     manager.draft_kv_cache_manager = None
-    manager._draft_protected_tail_capacity = 0
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
     manager._request_capacity = max_requests
     manager._selection_width_capacity = decode_width
-    manager._phase = make_phase_table(offsets, omega, seq_len)
+    manager._phase_omega = omega
+    manager.beta = 1
     manager.budget = keep_count
-    manager._protected_tail_capacity = protected_tail_capacity
     manager._freq_scale_sq = freq_scale_sq
     manager._score_q_real = q_real
     manager._score_q_imag = q_imag
     manager._score_mlr_coef = mlr_coef
-    manager._target_layout = layout
-    manager._draft_layout = None
+    layout = build_dense_kv_layout(target)
     manager._num_layers = num_layers
     manager._num_q_heads = num_q_heads
     manager._num_kv_heads = int(layer_pools[0].shape[2])
-    manager._union_tp_mapping = None
-    manager._swa_window = None
-    manager._allocate_metadata_buffers(
-        layer_pools[0].device,
-        num_freqs=int(q_real.shape[2]),
+    device = layer_pools[0].device
+    manager._mean_cos = torch.empty(
+        max_requests, q_real.shape[2], dtype=torch.float32, device=device
     )
-    manager._allocate_selection_buffers(layer_pools[0].device, tp_size=1)
-    manager._score_scratch = None
-    manager._score_token_capacity = 0
-    manager._launch_score = None
-    manager._compaction_params = ()
-    manager._staging_reuse_event = torch.cuda.Event()
-    manager._staging_reuse_event.record(torch.cuda.current_stream(layer_pools[0].device))
-    manager._compaction_done_event = torch.cuda.Event()
-    manager._compaction_done_event.record(torch.cuda.current_stream(layer_pools[0].device))
-    manager._build_score_runtime(score_token_capacity=seq_len)
+    manager._mean_sin = torch.empty_like(manager._mean_cos)
+    manager._allocate_selection_buffers(device, tp_size=1)
+    manager.compaction = DenseKVCompaction(
+        target,
+        None,
+        layout,
+        kept_positions=manager._kept_ordinal_rows,
+    )
+    manager._build_score_runtime(
+        score_token_capacity=seq_len, score_layout=layout, resident_requests=max_requests
+    )
     return manager
 
 
 def write_block_offsets(manager, encoded):
-    """Load a test page table into the staged block-offset plane."""
-    manager._block_offsets_device.zero_()
-    manager._block_offsets_device[:, : encoded.shape[1], :, : encoded.shape[-1]].copy_(encoded)
+    """Load test page offsets into the target snapshot."""
+    manager.compaction.block_offsets.zero_()
+    manager.compaction.block_offsets[:, : encoded.shape[1], :, : encoded.shape[-1]].copy_(encoded)
 
 
 def rect_to_score_scratch(scores, num_kv_heads, padded_head_columns=8):
@@ -590,8 +558,8 @@ def stage_score_metadata(manager, request_count, source_lengths, decode_lengths,
         prompt_lengths[:request_count],
         out=decode_lengths[:request_count],
     )
-    manager._source_lengths_device[:request_count].copy_(source_lengths[:request_count])
-    manager._prompt_lengths_device[:request_count].copy_(prompt_lengths[:request_count])
+    manager.compaction.source_lengths[:request_count].copy_(source_lengths[:request_count])
+    manager.compaction.prefix_lengths[:request_count].copy_(prompt_lengths[:request_count])
 
 
 def launch_split_scores(
@@ -617,7 +585,9 @@ def launch_split_scores(
         )[:, :group_size]
         .permute(2, 3, 0, 1, 4)
     )
-    columns = prompt_lengths[:request_count].to(torch.int64).view(-1, 1, 1, 1, 1) + torch.arange(
+    columns = (prompt_lengths[:request_count] % 128).to(torch.int64).view(
+        -1, 1, 1, 1, 1
+    ) + torch.arange(
         manager._selection_width_capacity,
         dtype=torch.int64,
         device=score_scratch.device,

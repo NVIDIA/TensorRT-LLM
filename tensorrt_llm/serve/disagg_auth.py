@@ -12,15 +12,46 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+import binascii
 import hashlib
 import hmac
 import json
 import warnings
-from typing import Any, Mapping, Optional
+from collections.abc import Mapping, Sequence
+from typing import TypeVar
 
-from tensorrt_llm.serve.openai_protocol import UCompletionRequest
+from pydantic import BaseModel
+
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
+from tensorrt_llm.serve.conversation_id import (
+    SUBAGENT_AFFINITY_HEADER,
+    extract_subagent_affinity_id_from_headers,
+    get_request_conversation_id,
+    get_request_subagent_affinity_id,
+)
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionResponse,
+    CompletionResponse,
+    DisaggregatedParams,
+    ResponsesResponse,
+    UCompletionRequest,
+    decode_opaque_state,
+)
 
 INTERNAL_DISAGG_AUTH_HEADER = "x-trtllm-disagg-auth"
+SUBAGENT_AFFINITY_AUTH_HEADER = "x-trtllm-subagent-affinity-auth"
+SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
+_SIGNED_HANDOFF_B64_PREFIX = base64.b64encode(SIGNED_HANDOFF_OPAQUE_MAGIC).decode("ascii")
+_REDACTED_OPAQUE_STATE = "[REDACTED]"
+_OPAQUE_STATE_FIELD_NAMES = frozenset({"encoded_opaque_state", "opaque_state"})
+_OPAQUE_STATE_BYTES_FIELD_NAMES = frozenset(
+    name.encode("ascii") for name in _OPAQUE_STATE_FIELD_NAMES
+)
+_HARD_OPAQUE_STATE_SECRET_MARKERS = (_SIGNED_HANDOFF_B64_PREFIX, "TRTLLM_SH1")
+_OPAQUE_STATE_SECRET_MARKERS = (*_HARD_OPAQUE_STATE_SECRET_MARKERS, "opaque_state")
+_MAX_REDACT_DEPTH = 32
+_MAX_REDACT_NODES = 1024
 _SIGNATURE_PREFIX = "sha256="
 _INTERNAL_DISAGG_AUTH_FIELDS = ("encoded_opaque_state", "ctx_info_endpoint")
 _MISSING_AUTH_KEY_WARNING = (
@@ -29,14 +60,227 @@ _MISSING_AUTH_KEY_WARNING = (
     "use internal_request_auth_key will be enforced. Please update workflow "
     "accordingly."
 )
+_MISSING_AUTH_KEY_ERROR = "Protected disaggregated request fields require internal_request_auth_key"
+_MISSING_SIGNED_HANDOFF_AUTH_KEY_ERROR = (
+    "SignedHandoff disaggregated opaque state requires internal_request_auth_key"
+)
+_ResponseT = TypeVar(
+    "_ResponseT", bound=ChatCompletionResponse | CompletionResponse | ResponsesResponse
+)
+
+
+def is_signed_handoff_opaque_state(encoded_opaque_state: object) -> bool:
+    """Return whether ``encoded_opaque_state`` decodes with ``SIGNED_HANDOFF_OPAQUE_MAGIC``."""
+    if not isinstance(encoded_opaque_state, str) or not encoded_opaque_state:
+        return False
+    try:
+        decoded = decode_opaque_state(encoded_opaque_state)
+    except (binascii.Error, ValueError):
+        return False
+    return decoded is not None and decoded.startswith(SIGNED_HANDOFF_OPAQUE_MAGIC)
+
+
+def _request_has_signed_handoff_opaque_state(request: UCompletionRequest) -> bool:
+    params = getattr(request, "disaggregated_params", None)
+    return params is not None and is_signed_handoff_opaque_state(
+        getattr(params, "encoded_opaque_state", None)
+    )
+
+
+def is_context_only_disagg_params(disaggregated_params: object) -> bool:
+    """Return whether ``disaggregated_params`` represents a ``context_only`` handoff."""
+    request_type = getattr(disaggregated_params, "request_type", None)
+    return isinstance(request_type, str) and request_type.lower() == "context_only"
+
+
+def contains_opaque_state_secret(text: str) -> bool:
+    """Return whether ``text`` contains an opaque-state or SignedHandoff marker."""
+    return any(marker in text for marker in _OPAQUE_STATE_SECRET_MARKERS)
+
+
+def sanitize_opaque_state_text(text: str, *, fallback: str = _REDACTED_OPAQUE_STATE) -> str:
+    """Return ``fallback`` when ``text`` contains an opaque-state marker; else ``text``."""
+    return fallback if contains_opaque_state_secret(text) else text
+
+
+def _has_secret(value: object) -> bool:
+    try:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return contains_opaque_state_secret(bytes(value).decode("utf-8", errors="replace"))
+        return contains_opaque_state_secret(str(value)) or contains_opaque_state_secret(repr(value))
+    except Exception:
+        return True
+
+
+def _is_opaque_key(key: object) -> bool:
+    return (isinstance(key, str) and key in _OPAQUE_STATE_FIELD_NAMES) or (
+        isinstance(key, (bytes, bytearray)) and key in _OPAQUE_STATE_BYTES_FIELD_NAMES
+    )
+
+
+def _redact_detail(value: object, *, depth: int, budget: list[int]) -> object:
+    if depth >= _MAX_REDACT_DEPTH or budget[0] <= 0:
+        return _REDACTED_OPAQUE_STATE
+    budget[0] -= 1
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return sanitize_opaque_state_text(value)
+    if isinstance(value, BaseModel):
+        try:
+            dumped = value.model_dump(mode="python", warnings=False)
+        except Exception:
+            return _REDACTED_OPAQUE_STATE
+        redacted = _redact_detail(dumped, depth=depth + 1, budget=budget)
+        if redacted is not dumped:
+            return redacted
+        return _REDACTED_OPAQUE_STATE if _has_secret(value) else value
+    if isinstance(value, Mapping):
+        out: dict[object, object] = {}
+        changed = False
+        for k, v in value.items():
+            is_field = _is_opaque_key(k)
+            rk = (
+                k
+                if isinstance(k, str) and is_field
+                else _redact_detail(k, depth=depth + 1, budget=budget)
+            )
+            try:
+                hash(rk)
+            except TypeError:
+                rk = _REDACTED_OPAQUE_STATE
+            rv = (
+                _REDACTED_OPAQUE_STATE
+                if is_field and v is not None
+                else _redact_detail(v, depth=depth + 1, budget=budget)
+            )
+            if rk is not k or rv is not v:
+                changed = True
+            out[rk] = rv
+        return out if changed else value
+    if isinstance(value, (list, tuple)):
+        items = [_redact_detail(item, depth=depth + 1, budget=budget) for item in value]
+        if not any(a is not b for a, b in zip(items, value)):
+            return value
+        return tuple(items) if isinstance(value, tuple) else items
+    return _REDACTED_OPAQUE_STATE if _has_secret(value) else value
+
+
+def redact_opaque_state_detail(value: object) -> object:
+    """Recursively redact opaque-state values from structured error details."""
+    return _redact_detail(value, depth=0, budget=[_MAX_REDACT_NODES])
+
+
+def _safe_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return sanitize_opaque_state_text(value)
+    return _REDACTED_OPAQUE_STATE if _has_secret(value) else str(value)
+
+
+def _redact_loc(loc: object) -> object:
+    if isinstance(loc, (tuple, list)):
+        items = [
+            p
+            if isinstance(p, str) and p in _OPAQUE_STATE_FIELD_NAMES
+            else redact_opaque_state_detail(p)
+            for p in loc
+        ]
+        return tuple(items) if isinstance(loc, tuple) else items
+    if isinstance(loc, str) and loc in _OPAQUE_STATE_FIELD_NAMES:
+        return loc
+    return redact_opaque_state_detail(loc)
+
+
+def redact_validation_errors(
+    exc: BaseException, *, limit: int | None = None
+) -> list[dict[str, object]] | None:
+    """Project validation errors onto a safe ``[{type, loc, msg}]`` whitelist."""
+    errors_fn = getattr(exc, "errors", None)
+    if not callable(errors_fn):
+        return None
+    try:
+        errors = errors_fn()
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    if not isinstance(errors, Sequence) or isinstance(errors, (str, bytes, bytearray)):
+        return None
+    selected = errors if limit is None else errors[:limit]
+    return [
+        {
+            "type": _safe_text(err.get("type")),
+            "loc": _redact_loc(err.get("loc")),
+            "msg": _safe_text(err.get("msg")),
+        }
+        if isinstance(err, Mapping)
+        else {"type": "validation_error", "loc": (), "msg": _safe_text(err)}
+        for err in selected
+    ]
+
+
+def redact_validation_error(exc: BaseException) -> str:
+    """Format a validation exception using only safe ``[{type, loc, msg}]`` fields."""
+    projected = redact_validation_errors(exc)
+    if projected is not None:
+        try:
+            rendered = str(projected)
+        except Exception:
+            return "Validation error"
+        if not any(marker in rendered for marker in _HARD_OPAQUE_STATE_SECRET_MARKERS):
+            return rendered
+        return "Validation error"
+    return "Validation error" if _has_secret(exc) else str(exc)
+
+
+def _redact_params_copy(
+    params: DisaggregatedParams | None, *, preserve_context_only: bool = False
+) -> DisaggregatedParams | None:
+    if params is None or params.encoded_opaque_state is None:
+        return params
+    if preserve_context_only and is_context_only_disagg_params(params):
+        return params
+    return params.model_copy(update={"encoded_opaque_state": None})
+
+
+def redact_response_opaque_state(
+    response: _ResponseT, *, preserve_context_only: bool = False
+) -> _ResponseT:
+    """Return ``response`` with ``encoded_opaque_state`` cleared when disallowed."""
+    if isinstance(response, (ChatCompletionResponse, CompletionResponse)):
+        new_choices: list[object] | None = None
+        for idx, choice in enumerate(response.choices):
+            redacted = _redact_params_copy(
+                choice.disaggregated_params, preserve_context_only=preserve_context_only
+            )
+            if redacted is not choice.disaggregated_params:
+                if new_choices is None:
+                    new_choices = list(response.choices)
+                new_choices[idx] = choice.model_copy(update={"disaggregated_params": redacted})
+        return (
+            response.model_copy(update={"choices": new_choices})
+            if new_choices is not None
+            else response
+        )
+    if isinstance(response, ResponsesResponse):
+        redacted = _redact_params_copy(
+            response.disaggregated_params, preserve_context_only=preserve_context_only
+        )
+        if redacted is not response.disaggregated_params:
+            return response.model_copy(update={"disaggregated_params": redacted})
+    return response
 
 
 def get_internal_disagg_auth_fields() -> tuple[str, ...]:
     return _INTERNAL_DISAGG_AUTH_FIELDS
 
 
-def _warn_missing_auth_key() -> None:
-    warnings.warn(_MISSING_AUTH_KEY_WARNING, FutureWarning, stacklevel=2)
+def _handle_missing_auth_key(request: UCompletionRequest, *, require_key: bool) -> None:
+    if _request_has_signed_handoff_opaque_state(request):
+        raise ValueError(_MISSING_SIGNED_HANDOFF_AUTH_KEY_ERROR)
+    if require_key:
+        raise ValueError(_MISSING_AUTH_KEY_ERROR)
+    warnings.warn(_MISSING_AUTH_KEY_WARNING, FutureWarning, stacklevel=3)
 
 
 def request_requires_internal_disagg_auth(request: UCompletionRequest) -> bool:
@@ -47,7 +291,7 @@ def request_requires_internal_disagg_auth(request: UCompletionRequest) -> bool:
     )
 
 
-def _canonical_ctx_info_endpoint(endpoint: Any) -> Any:
+def _canonical_ctx_info_endpoint(endpoint: object) -> object:
     if isinstance(endpoint, list):
         return endpoint[0] if endpoint else None
     return endpoint
@@ -73,29 +317,103 @@ def _sign_request(internal_disagg_auth_key: str, request: UCompletionRequest) ->
 
 
 def build_internal_disagg_auth_headers(
-    internal_disagg_auth_key: Optional[str],
+    internal_disagg_auth_key: str | None,
     request: UCompletionRequest,
+    *,
+    require_key: bool = False,
 ) -> dict[str, str]:
     if not request_requires_internal_disagg_auth(request):
         return {}
     if not internal_disagg_auth_key:
-        _warn_missing_auth_key()
+        _handle_missing_auth_key(request, require_key=require_key)
         return {}
     return {INTERNAL_DISAGG_AUTH_HEADER: _sign_request(internal_disagg_auth_key, request)}
 
 
 def validate_internal_disagg_request(
-    internal_disagg_auth_key: Optional[str],
+    internal_disagg_auth_key: str | None,
     request: UCompletionRequest,
-    headers: Optional[Mapping[str, str]],
+    headers: Mapping[str, str] | None,
+    *,
+    require_key: bool = False,
 ) -> None:
     if not request_requires_internal_disagg_auth(request):
         return
     if not internal_disagg_auth_key:
-        _warn_missing_auth_key()
+        _handle_missing_auth_key(request, require_key=require_key)
         return
 
     expected = _sign_request(internal_disagg_auth_key, request)
     provided = None if headers is None else headers.get(INTERNAL_DISAGG_AUTH_HEADER)
-    if provided is None or not hmac.compare_digest(provided, expected):
+    if provided is None or not hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
         raise ValueError("Invalid internal disaggregated request authentication")
+
+
+def _sign_subagent_affinity(
+    key: str, request: UCompletionRequest, role: ServerRole, affinity_id: str
+) -> str:
+    params = request.disaggregated_params
+    # Use a separate signature to preserve the existing KV-transfer protocol
+    # during rolling upgrades. Bind the routing hint to its destination and
+    # child's identity rather than issuing a reusable signature of the parent ID.
+    payload = {
+        "purpose": SUBAGENT_AFFINITY_HEADER,
+        "role": role.name,
+        "model": request.model,
+        "conversation_id": get_request_conversation_id(request),
+        "subagent_affinity_id": affinity_id,
+        "request_type": None if params is None else params.request_type,
+        "disagg_request_id": None if params is None else params.disagg_request_id,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signature = hmac.new(key.encode("utf-8"), encoded, hashlib.sha256).hexdigest()
+    return f"{_SIGNATURE_PREFIX}{signature}"
+
+
+def build_subagent_affinity_headers(
+    key: str | None, request: UCompletionRequest, role: ServerRole
+) -> dict[str, str]:
+    """Authenticate the edge's affinity hint for a context or generation worker."""
+    affinity_id = get_request_subagent_affinity_id(request)
+    affinity_id = None if affinity_id is None else affinity_id.strip()
+    if not affinity_id or role not in (ServerRole.CONTEXT, ServerRole.GENERATION):
+        return {}
+    if not key:
+        raise ValueError("Subagent affinity requires internal_request_auth_key")
+    return {
+        SUBAGENT_AFFINITY_HEADER: affinity_id,
+        SUBAGENT_AFFINITY_AUTH_HEADER: _sign_subagent_affinity(key, request, role, affinity_id),
+    }
+
+
+def validate_subagent_affinity(
+    key: str | None,
+    request: UCompletionRequest,
+    role: ServerRole | None,
+    headers: Mapping[str, str] | None,
+) -> str | None:
+    """Authenticate a worker routing hint, inferring an absent role from the request."""
+    if role is None and request.disaggregated_params is not None:
+        # Standalone workers may serve CTX/GEN requests without --server_role.
+        # This identifies which signature to verify; it does not authorize the hint.
+        role = {
+            "context_only": ServerRole.CONTEXT,
+            "generation_only": ServerRole.GENERATION,
+        }.get(request.disaggregated_params.request_type)
+    if headers is None or role is None or role not in (ServerRole.CONTEXT, ServerRole.GENERATION):
+        return None
+    affinity_id = extract_subagent_affinity_id_from_headers(headers)
+    if affinity_id is None:
+        return None
+    if not key:
+        raise ValueError("Subagent affinity requires internal_request_auth_key")
+    expected = _sign_subagent_affinity(key, request, role, affinity_id)
+    lower_headers = {name.lower(): value for name, value in headers.items()}
+    provided = lower_headers.get(SUBAGENT_AFFINITY_AUTH_HEADER)
+    if provided is None or not hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise ValueError("Invalid internal subagent affinity authentication")
+    return affinity_id

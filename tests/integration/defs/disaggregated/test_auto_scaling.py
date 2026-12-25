@@ -1,10 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import asyncio
 import os
-import platform
+import time
 
+import disagg_test_utils
 import pytest
 import requests
-from defs.conftest import get_sm_version, llm_models_root
+from defs.conftest import llm_models_root
 from disagg_test_utils import (CHECK_STATUS_INTERVAL, request_completion,
                                run_ctx_worker, run_disagg_server,
                                run_gen_worker, terminate, verify_cluster_info,
@@ -15,50 +31,32 @@ from disagg_test_utils import (CHECK_STATUS_INTERVAL, request_completion,
 pytest_plugins = ["disagg_test_utils"]
 
 ROUTER_TYPES = ["round_robin", "load_balancing", "kv_cache_aware"]
+# Share the full default startup budget across registration, readiness, and
+# port-release waits while keeping explicit teardown headroom inside pytest's timeout.
+AUTOSCALING_STARTUP_BUDGET = disagg_test_utils.DEFAULT_SERVER_START_TIMEOUT
+AUTOSCALING_TEARDOWN_HEADROOM = 300
+AUTOSCALING_TEST_TIMEOUT = AUTOSCALING_STARTUP_BUDGET + AUTOSCALING_TEARDOWN_HEADROOM
 
 
-def get_ucx_tls():
-    """Get UCX_TLS value based on GPU architecture.
-
-    Pre-Hopper GPUs need cuda_ipc excluded from UCX transports.
-    On some gb300 cluster, we need to set `cuda_copy,cuda_ipc,sm,self,tcp`
-    explicitly to avoid UCX auto-selection picking a misbehaving NIC transport.
-    """
-    sm = get_sm_version()
-    if sm == 103 and "aarch" in platform.machine().lower():
-        return "cuda_copy,cuda_ipc,sm,self,tcp"
-    if sm < 90:
-        return "^cuda_ipc,ib,gdr_copy"
-    if sm == 90:
-        # Allow IB on Hopper: KVCacheManagerV2 KV pools are VMM allocations that
-        # CUDA IPC cannot map without fabric handles, so KV transfers need IB
-        # GPUDirect RDMA to avoid falling back to slow non-IPC emulation.
-        return "^gdr_copy"
-    return "^ib,gdr_copy"
+def _remaining_startup_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(
+            f"Exceeded shared {AUTOSCALING_STARTUP_BUDGET}s startup budget")
+    return remaining
 
 
-# get_ucx_tls() above allows IB transports on SM90. Some CI clusters inject
-# UCX_IB_ROCE_LOCAL_SUBNET=y container-wide (via enroot); on multi-rail RoCE
-# fabrics with one subnet per rail (e.g. OCI) it makes UCX UD wireup build
-# address handles to cross-rail peers and time out, hanging the workers.
-# Drop it at import time so worker environments (copied from os.environ)
-# fall back to standard GID-based address resolution; no-op when absent.
-if get_sm_version() == 90:
-    os.environ.pop("UCX_IB_ROCE_LOCAL_SUBNET", None)
-
-
-@pytest.fixture
-def worker_env():
-    """Per-worker environment with UCX_TLS set for the current GPU arch."""
+def _worker_env() -> dict[str, str]:
+    """Environment for TP=1 workers: in-process executor and explicit KV size."""
     env = os.environ.copy()
-    env["UCX_TLS"] = get_ucx_tls()
+    env.setdefault("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+    env.setdefault("TRTLLM_SKIP_KV_CACHE_ESTIMATION", "1")
     return env
 
 
 @pytest.fixture
 def model_name():
-    model_path = os.path.join(llm_models_root(),
-                              "llama-models-v2/TinyLlama-1.1B-Chat-v1.0")
+    model_path = os.path.join(llm_models_root(), "Qwen3/Qwen3-0.6B")
     assert os.path.exists(model_path), f"Model path {model_path} does not exist"
     return model_path
 
@@ -66,15 +64,18 @@ def model_name():
 @pytest.mark.skip_less_device(2)
 @pytest.mark.parametrize("router", ROUTER_TYPES, indirect=True)
 @pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.timeout(900)
+@pytest.mark.timeout(AUTOSCALING_TEST_TIMEOUT)
 @pytest.mark.parametrize("service_discovery", ["etcd", "http"], indirect=True)
 async def test_service_discovery(model_name, disagg_server_config,
                                  worker_config, router, service_discovery,
-                                 disagg_port, work_dir, worker_env):
+                                 disagg_port, work_dir):
+    etcd_proc, _ = service_discovery
+    worker_env = _worker_env()
     ctx_worker1 = None
     gen_worker1 = None
     disagg_server = None
     try:
+        startup_deadline = time.monotonic() + AUTOSCALING_STARTUP_BUDGET
         # initial cluster, 1 ctx, 1 gen, request should succeed
         ctx_worker1 = run_ctx_worker(model_name,
                                      worker_config,
@@ -84,11 +85,14 @@ async def test_service_discovery(model_name, disagg_server_config,
                                      worker_config,
                                      work_dir,
                                      env=worker_env)
-        disagg_server = run_disagg_server(disagg_server_config,
-                                          work_dir,
-                                          disagg_port,
-                                          env=worker_env)
-        await wait_for_disagg_server_ready(disagg_port)
+        disagg_server = run_disagg_server(disagg_server_config, work_dir,
+                                          disagg_port)
+        await wait_for_disagg_server_ready(
+            disagg_port,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -104,10 +108,10 @@ async def test_service_discovery(model_name, disagg_server_config,
 )  # use only round_robin to reduce the test time, this router type doesn't matter for this test
 @pytest.mark.parametrize("service_discovery", ["etcd", "http"], indirect=True)
 @pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.timeout(900)
+@pytest.mark.timeout(AUTOSCALING_TEST_TIMEOUT)
 async def test_minimal_instances(model_name, disagg_server_config,
                                  worker_config, router, service_discovery,
-                                 disagg_port, work_dir, worker_env):
+                                 disagg_port, work_dir):
     # the cluster should have at least 2 ctx and 2 gen workers
     minimal_instances = {
         "context_servers": 2,
@@ -117,12 +121,15 @@ async def test_minimal_instances(model_name, disagg_server_config,
         "minimal_instances"] = minimal_instances
     worker_config["disagg_cluster"]["minimal_instances"] = minimal_instances
 
+    etcd_proc, _ = service_discovery
+    worker_env = _worker_env()
     ctx_worker1 = None
     gen_worker1 = None
     ctx_worker2 = None
     gen_worker2 = None
     disagg_server = None
     try:
+        startup_deadline = time.monotonic() + AUTOSCALING_STARTUP_BUDGET
         ctx_worker1 = run_ctx_worker(model_name,
                                      worker_config,
                                      work_dir,
@@ -131,12 +138,21 @@ async def test_minimal_instances(model_name, disagg_server_config,
                                      worker_config,
                                      work_dir,
                                      env=worker_env)
-        disagg_server = run_disagg_server(disagg_server_config,
-                                          work_dir,
-                                          disagg_port,
-                                          env=worker_env)
-        await wait_for_disagg_server_status(disagg_port, 1, 1)
-        verify_cluster_info(False, 1, 1, port=disagg_port)
+        disagg_server = run_disagg_server(disagg_server_config, work_dir,
+                                          disagg_port)
+        await wait_for_disagg_server_status(
+            disagg_port,
+            min_ctx_workers=1,
+            min_gen_workers=1,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            check_routed_workers=True)
+        verify_cluster_info(False,
+                            1,
+                            1,
+                            port=disagg_port,
+                            check_routed_workers=True,
+                            minimal_instances=(2, 2))
         # with only 1 ctx and 1 gen worker, the request should fail
         with pytest.raises(Exception):
             response = request_completion(model_name,
@@ -147,12 +163,22 @@ async def test_minimal_instances(model_name, disagg_server_config,
         ctx_worker2 = run_ctx_worker(model_name,
                                      worker_config,
                                      work_dir,
-                                     env=worker_env)
+                                     env=worker_env,
+                                     worker_index=1)
         gen_worker2 = run_gen_worker(model_name,
                                      worker_config,
                                      work_dir,
-                                     env=worker_env)
-        await wait_for_disagg_server_ready(disagg_port)
+                                     env=worker_env,
+                                     worker_index=1)
+        await wait_for_disagg_server_ready(
+            disagg_port,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[
+                ctx_worker1, ctx_worker2, gen_worker1, gen_worker2,
+                disagg_server, etcd_proc
+            ],
+            min_ctx_workers=2,
+            min_gen_workers=2)
         verify_cluster_info(True, 2, 2, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -167,10 +193,11 @@ async def test_minimal_instances(model_name, disagg_server_config,
 @pytest.mark.parametrize("router", ROUTER_TYPES, indirect=True)
 @pytest.mark.parametrize("service_discovery", ["etcd", "http"], indirect=True)
 @pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.timeout(900)
+@pytest.mark.timeout(AUTOSCALING_TEST_TIMEOUT)
 async def test_worker_restart(model_name, disagg_server_config, worker_config,
-                              router, service_discovery, disagg_port, work_dir,
-                              worker_env):
+                              router, service_discovery, disagg_port, work_dir):
+    etcd_proc, _ = service_discovery
+    worker_env = _worker_env()
     ctx_worker1 = None
     ctx_worker2 = None
     gen_worker1 = None
@@ -178,6 +205,7 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
     disagg_server = None
 
     try:
+        startup_deadline = time.monotonic() + AUTOSCALING_STARTUP_BUDGET
         # initial cluster, 1 ctx, 1 gen, request should succeed
         ctx_worker1 = run_ctx_worker(model_name,
                                      worker_config,
@@ -189,11 +217,14 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
                                      work_dir,
                                      device=1,
                                      env=worker_env)
-        disagg_server = run_disagg_server(disagg_server_config,
-                                          work_dir,
-                                          disagg_port,
-                                          env=worker_env)
-        await wait_for_disagg_server_ready(disagg_port)
+        disagg_server = run_disagg_server(disagg_server_config, work_dir,
+                                          disagg_port)
+        await wait_for_disagg_server_ready(
+            disagg_port,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -201,8 +232,18 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
         print(response)
         # kill gen1, the request should fail
         terminate(gen_worker1)
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
-        verify_cluster_info(False, 1, 0, port=disagg_port)
+        await disagg_test_utils.wait_for_disagg_server_cluster_state(
+            disagg_port,
+            ready=False,
+            ctx_workers=1,
+            gen_workers=0,
+            timeout=min(30.0, _remaining_startup_timeout(startup_deadline)),
+            processes=[ctx_worker1, disagg_server, etcd_proc])
+        verify_cluster_info(False,
+                            1,
+                            0,
+                            port=disagg_port,
+                            check_routed_workers=True)
         with pytest.raises(Exception):
             request_completion(model_name,
                                "Hello, my name is",
@@ -216,9 +257,14 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
                                      work_dir,
                                      port=0,
                                      device=1,
-                                     env=worker_env)
-        await wait_for_disagg_server_status(disagg_port, 1, 1)
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
+                                     env=worker_env,
+                                     worker_index=1)
+        await wait_for_disagg_server_ready(
+            disagg_port,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[ctx_worker1, gen_worker2, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
 
         response = request_completion(model_name, test_prompt, port=disagg_port)
@@ -228,8 +274,18 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
 
         # kill ctx1, the request should fail
         terminate(ctx_worker1)
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
-        verify_cluster_info(False, 0, 1, port=disagg_port)
+        await disagg_test_utils.wait_for_disagg_server_cluster_state(
+            disagg_port,
+            ready=False,
+            ctx_workers=0,
+            gen_workers=1,
+            timeout=min(30.0, _remaining_startup_timeout(startup_deadline)),
+            processes=[gen_worker2, disagg_server, etcd_proc])
+        verify_cluster_info(False,
+                            0,
+                            1,
+                            port=disagg_port,
+                            check_routed_workers=True)
         with pytest.raises(Exception):
             request_completion(model_name, test_prompt, port=disagg_port)
 
@@ -239,9 +295,14 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
                                      work_dir,
                                      port=0,
                                      device=0,
-                                     env=worker_env)
-        await wait_for_disagg_server_status(disagg_port, 1, 1)
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
+                                     env=worker_env,
+                                     worker_index=1)
+        await wait_for_disagg_server_ready(
+            disagg_port,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[ctx_worker2, gen_worker2, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
 
         response = request_completion(model_name, test_prompt, port=disagg_port)
@@ -254,15 +315,24 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
                                      work_dir,
                                      port=0,
                                      device=0,
-                                     env=worker_env)
+                                     env=worker_env,
+                                     worker_index=0)
         gen_worker1 = run_gen_worker(model_name,
                                      worker_config,
                                      work_dir,
                                      port=0,
                                      device=1,
-                                     env=worker_env)
-        await wait_for_disagg_server_status(disagg_port, 2, 2)
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
+                                     env=worker_env,
+                                     worker_index=0)
+        await wait_for_disagg_server_ready(
+            disagg_port,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[
+                ctx_worker1, ctx_worker2, gen_worker1, gen_worker2,
+                disagg_server, etcd_proc
+            ],
+            min_ctx_workers=2,
+            min_gen_workers=2)
         verify_cluster_info(True, 2, 2, port=disagg_port)
 
         # send 10 requests, the responses will be generated by the different ctx/gen workers (but we can't verify it now)
@@ -281,14 +351,17 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
 @pytest.mark.parametrize("router", ["round_robin"], indirect=True)
 @pytest.mark.parametrize("service_discovery", ["etcd", "http"], indirect=True)
 @pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.timeout(900)
+@pytest.mark.timeout(AUTOSCALING_TEST_TIMEOUT)
 async def test_disagg_server_restart(model_name, disagg_server_config,
                                      worker_config, router, service_discovery,
-                                     disagg_port, work_dir, worker_env):
+                                     disagg_port, work_dir):
+    etcd_proc, _ = service_discovery
+    worker_env = _worker_env()
     ctx_worker1 = None
     gen_worker1 = None
     disagg_server = None
     try:
+        startup_deadline = time.monotonic() + AUTOSCALING_STARTUP_BUDGET
         # initial cluster, 1 ctx, 1 gen, request should succeed
         ctx_worker1 = run_ctx_worker(model_name,
                                      worker_config,
@@ -298,11 +371,14 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
                                      worker_config,
                                      work_dir,
                                      env=worker_env)
-        disagg_server = run_disagg_server(disagg_server_config,
-                                          work_dir,
-                                          disagg_port,
-                                          env=worker_env)
-        await wait_for_disagg_server_ready(disagg_port)
+        disagg_server = run_disagg_server(disagg_server_config, work_dir,
+                                          disagg_port)
+        await wait_for_disagg_server_ready(
+            disagg_port,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -313,7 +389,8 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
         # kill disagg server, the request should fail
         terminate(disagg_server)
         # wait for the port to be released, so we can rebind the new process to the same port
-        await wait_for_port_released(disagg_port)
+        await wait_for_port_released(
+            disagg_port, timeout=_remaining_startup_timeout(startup_deadline))
         await asyncio.sleep(CHECK_STATUS_INTERVAL)
 
         with pytest.raises(requests.exceptions.RequestException):
@@ -324,11 +401,14 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
                                 expected_code=500)
 
         # restart disagg server, the request should succeed
-        disagg_server = run_disagg_server(disagg_server_config,
-                                          work_dir,
-                                          disagg_port,
-                                          env=worker_env)
-        await wait_for_disagg_server_ready(disagg_port)
+        disagg_server = run_disagg_server(disagg_server_config, work_dir,
+                                          disagg_port)
+        await wait_for_disagg_server_ready(
+            disagg_port,
+            timeout=_remaining_startup_timeout(startup_deadline),
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",

@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prompt resolution in the Cosmos3 example CLI.
+"""Prompt and action-file resolution in the Cosmos3 example CLI.
 
 ``--prompt``/``--negative_prompt`` take literal text or a file path; the
 ``*_file`` variants take a path only. Passing a checkpoint's structured caption
 file to ``--prompt`` used to silently generate from the path string itself.
+
+``--action_json`` takes the trajectory itself, or an object that also names the
+embodiment of each action row.
 """
 
 import importlib.util
@@ -14,6 +17,16 @@ import sys
 from pathlib import Path
 
 import pytest
+from cosmos3_fixtures import bare_resolver
+
+from tensorrt_llm._torch.visual_gen.models.cosmos3.action import ACTION_MODE_POLICY
+from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
+    VIDEO_RES_SIZE_INFO,
+    find_closest_target_size,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import RequestParameters
+
+pytestmark = pytest.mark.cpu_only
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 _EXAMPLE_DIR = _PROJECT_ROOT / "examples" / "visual_gen" / "models" / "cosmos3"
@@ -80,6 +93,29 @@ class TestPromptAcceptsTextOrPath:
         assert enable_audio is True
         assert output_type == "image"
 
+    def test_nested_structured_prompt_is_serialized_at_request_boundary(self, tmp_path):
+        """The client transports model-specific JSON; the pipeline does not create it."""
+        caption = {
+            "cinematography": {"framing": "concatenated robot camera views"},
+            "actions": [{"time": "0:00-0:02", "description": "Pick up the cup."}],
+            "fps": 15.0,
+        }
+        path = tmp_path / "policy.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "prompt": caption,
+                    "vision_path": "observation.png",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        prompt, image, _, _ = _resolve(prompt=str(path))
+
+        assert json.loads(prompt) == caption
+        assert image == "observation.png"
+
     def test_plain_text_file(self, tmp_path):
         path = tmp_path / "prompt.txt"
         path.write_text("  the camera pans right  \n", encoding="utf-8")
@@ -135,6 +171,12 @@ class TestPromptFileIsStrict:
         path = tmp_path / "list.json"
         path.write_text("[1, 2]", encoding="utf-8")
         with pytest.raises(ValueError, match="JSON object or text"):
+            cosmos3.load_prompt_file(str(path))
+
+    def test_nested_prompt_array_raises(self, tmp_path):
+        path = tmp_path / "list-prompt.json"
+        path.write_text(json.dumps({"prompt": ["not", "caption"]}), encoding="utf-8")
+        with pytest.raises(ValueError, match="must be text or a JSON object"):
             cosmos3.load_prompt_file(str(path))
 
     def test_no_prompt_source_raises(self):
@@ -205,13 +247,205 @@ class TestNegativePromptFile:
             cosmos3.load_negative_prompt_file("no/such/negative.json")
 
 
+class TestActionJson:
+    """``--action_json`` holds the trajectory itself, or an object with the trajectory
+    and the embodiment of each action row."""
+
+    ROWS = [[0.0, 0.5], [1.0, 1.5], [2.0, 2.5]]
+
+    def _extra_params(self, tmp_path, payload):
+        path = tmp_path / "action.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return cosmos3._action_extra_params(str(path))
+
+    def test_bare_trajectory_is_the_action(self, tmp_path):
+        assert self._extra_params(tmp_path, self.ROWS) == {"action": self.ROWS}
+
+    def test_row_names_become_the_domain_name_list(self, tmp_path):
+        """The names go out under the request's ``domain_name``; other keys are dropped."""
+        names = ["agibotworld", "agibotworld", "abc_yam"]
+        payload = {"action": self.ROWS, "domain_names": names, "fps": 30}
+
+        assert self._extra_params(tmp_path, payload) == {"action": self.ROWS, "domain_name": names}
+
+    @pytest.mark.parametrize("row_names", [{}, {"domain_names": []}, {"domain_names": None}])
+    def test_object_without_row_names_sets_no_domain(self, tmp_path, row_names):
+        """No ``domain_name`` entry, so one given on the command line stays in the request."""
+        payload = {"action": self.ROWS, **row_names}
+
+        assert self._extra_params(tmp_path, payload) == {"action": self.ROWS}
+
+    def test_object_without_action_raises(self, tmp_path):
+        payload = {"trajectory": self.ROWS, "domain_names": ["agibotworld"]}
+        with pytest.raises(
+            ValueError,
+            match=r"without an 'action' or 'data' key \(keys: \['domain_names', 'trajectory'\]\)",
+        ):
+            self._extra_params(tmp_path, payload)
+
+    @pytest.mark.parametrize(
+        "in_file",
+        [{"domain_names": ["agibotworld", "agibotworld", "abc_yam"]}, {"domain_id": 15}],
+    )
+    def test_file_embodiment_replaces_the_command_lines(self, tmp_path, in_file):
+        """Whichever selector the file uses, the request ends with the file's alone: both
+        of the command line's are dropped."""
+        path = tmp_path / "action.json"
+        path.write_text(json.dumps({"action": self.ROWS, **in_file}), encoding="utf-8")
+        extra_params = {
+            "action_mode": "forward_dynamics",
+            "domain_name": "abc_yam",
+            "domain_id": 16,
+        }
+        cosmos3._apply_action_json(extra_params, str(path))
+        expected = (
+            {"domain_name": in_file["domain_names"]} if "domain_names" in in_file else in_file
+        )
+        assert extra_params == {"action_mode": "forward_dynamics", "action": self.ROWS, **expected}
+
+    @staticmethod
+    def _policy_args(action_json, **selectors):
+        import argparse
+
+        fields = dict(
+            action_mode="policy",
+            action_json=action_json,
+            image_path=None,
+            video_path=None,
+            enable_audio=False,
+            output_type="video",
+            raw_action_dim=None,
+            domain_name=None,
+            domain_id=None,
+        )
+        return argparse.Namespace(**{**fields, **selectors})
+
+    @pytest.mark.parametrize("in_file", [{"domain_name": "abc_yam"}, {"domain_id": 16}])
+    @pytest.mark.parametrize("mode", ["policy", "inverse_dynamics"])
+    def test_file_embodiment_satisfies_the_embodiment_requirement(self, tmp_path, mode, in_file):
+        """A state file that names the embodiment needs no embodiment flag."""
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps({"action": self.ROWS, **in_file}), encoding="utf-8")
+        args = self._policy_args(str(path), action_mode=mode, video_path="clip.mp4")
+        cosmos3._validate_action_args(args, resolved_image_path="first_frame.png")
+
+    @pytest.mark.parametrize("state", [ROWS, {"action": ROWS}])
+    def test_policy_without_any_embodiment_is_rejected(self, tmp_path, state):
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps(state), encoding="utf-8")
+        with pytest.raises(SystemExit, match="names the embodiment"):
+            cosmos3._validate_action_args(
+                self._policy_args(str(path)), resolved_image_path="first_frame.png"
+            )
+
+    def test_file_without_embodiment_keeps_the_command_lines(self, tmp_path):
+        path = tmp_path / "action.json"
+        path.write_text(json.dumps(self.ROWS), encoding="utf-8")
+        extra_params = {"domain_name": "abc_yam", "domain_id": 16}
+        cosmos3._apply_action_json(extra_params, str(path))
+        assert extra_params == {"domain_name": "abc_yam", "domain_id": 16, "action": self.ROWS}
+
+    @pytest.mark.parametrize(
+        "request_embodiment",
+        [
+            {"domain_name": ["agibotworld", "agibotworld", "abc_yam"]},
+            {"domain_name": "agibotworld"},
+            {"domain_id": 15},
+            {"domain_name": "agibotworld", "domain_id": 15},
+        ],
+    )
+    def test_saved_action_file_reads_back(self, tmp_path, request_embodiment):
+        """What ``_save_action_output`` writes for a request, ``--action_json`` reads back
+        as that request's trajectory and embodiment."""
+        import torch
+
+        path = tmp_path / "saved.json"
+        output = type("Output", (), {"action": torch.tensor([self.ROWS])})()
+        cosmos3._save_action_output(
+            output, str(path), dict(request_embodiment), action_mode="forward_dynamics"
+        )
+        assert cosmos3._action_extra_params(str(path)) == {
+            "action": self.ROWS,
+            **request_embodiment,
+        }
+
+
 class TestShippedPromptFiles:
     """The files this README tells users to pass must actually load."""
 
-    @pytest.mark.parametrize("name", ["t2v", "t2i", "i2v", "v2v", "t2av"])
-    def test_bundled_prompt_files_load(self, name):
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "t2v",
+            "t2i",
+            "i2v",
+            "v2v",
+            "t2av",
+            "action_policy",
+            "action_forward_dynamics",
+            "action_inverse_dynamics",
+            "action_edge_policy_droid",
+        ],
+    )
+    def test_bundled_prompt_files_load(self, name: str) -> None:
         data = cosmos3.load_prompt_file(f"prompts/{name}.json")
         assert data["prompt"]
+
+    @pytest.mark.parametrize(
+        ("name", "domain_name"),
+        [
+            ("action_policy", "bridge_orig_lerobot"),
+            ("action_forward_dynamics", "av"),
+            ("action_inverse_dynamics", "bridge_orig_lerobot"),
+        ],
+    )
+    def test_action_prompt_matches_example_domain(self, name: str, domain_name: str) -> None:
+        data = cosmos3.load_prompt_file(f"prompts/{name}.json")
+        prompt = json.loads(data["prompt"])
+        config = bare_resolver("qwen3").request(
+            RequestParameters(action_mode="forward_dynamics", domain_name=domain_name)
+        )
+
+        assert list(prompt) == [
+            "cinematography",
+            "actions",
+            "duration",
+            "fps",
+            "resolution",
+            "aspect_ratio",
+        ]
+        assert prompt["cinematography"] == {
+            "framing": "This video is captured from a first-person perspective looking at the scene."
+        }
+        duration_seconds = config.num_frames / config.frame_rate
+        minutes, seconds = divmod(round(duration_seconds), 60)
+        assert prompt["duration"] == f"{int(duration_seconds)}s"
+        assert prompt["actions"][0]["time"] == f"0:00-{minutes}:{seconds:02d}"
+        assert prompt["fps"] == config.frame_rate
+        width, height = find_closest_target_size(720, 1280, config.action_resolution)
+        assert prompt["resolution"] == {"H": height, "W": width}
+        assert VIDEO_RES_SIZE_INFO[str(config.action_resolution)][prompt["aspect_ratio"]] == (
+            width,
+            height,
+        )
+
+    def test_edge_policy_prompt_matches_checkpoint_defaults(self):
+        data = cosmos3.load_prompt_file("prompts/action_edge_policy_droid.json")
+        prompt = json.loads(data["prompt"])
+        policy = {"action_chunk_size": 32, "conditioning_fps": 15.0, "domain_name": "droid_lerobot"}
+        config = bare_resolver("nemotron_dense", policy=policy).request(
+            RequestParameters(action_mode=ACTION_MODE_POLICY)
+        )
+
+        duration_seconds = config.num_frames / config.frame_rate
+        minutes, seconds = divmod(round(duration_seconds), 60)
+        assert prompt["duration"] == f"{int(duration_seconds)}s"
+        assert prompt["actions"][0]["time"] == f"0:00-{minutes}:{seconds:02d}"
+        assert prompt["fps"] == config.frame_rate
+        width, height = find_closest_target_size(544, 736, config.action_resolution)
+        assert prompt["resolution"] == {"H": height, "W": width}
+        width, height = VIDEO_RES_SIZE_INFO[str(config.action_resolution)][prompt["aspect_ratio"]]
+        assert prompt["resolution"] == {"H": height, "W": width}
 
     def test_default_prompt_file(self):
         assert cosmos3.load_prompt_file(cosmos3.DEFAULT_PROMPT_FILE)["prompt"]

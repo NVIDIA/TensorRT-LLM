@@ -22,14 +22,16 @@ from tensorrt_llm._torch.modules.linear import (
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.modules.swiglu import swiglu
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor
+from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode, apply_rotary_emb
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.flux.joint_proj import (
     FluxJointAttnMLPProj,
     FluxJointQKVMLPProj,
 )
-from tensorrt_llm._torch.visual_gen.modules.attention import Attention, QKVMode, apply_rotary_emb
+from tensorrt_llm._torch.visual_gen.quantization.ops import FP8_E4M3_MAX
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 
 # =============================================================================
 # Joint Attention (shared by FLUX.1 and FLUX.2 dual-stream blocks)
@@ -63,7 +65,25 @@ class FluxJointAttention(Attention):
         config: Optional[DiffusionModelConfig] = None,
         layer_idx: int = 0,
         module_name: Optional[str] = None,
+        supports_static_e4m3_attention: bool = True,
     ):
+        quant_attention_config = (
+            config.attention.quant_attention_config if config is not None else None
+        )
+        requests_static_e4m3_attention = bool(
+            config is not None
+            and config.attention.backend == "CUTEDSL"
+            and isinstance(quant_attention_config, QuantAttentionConfig)
+            and quant_attention_config.qk_dtype == "fp8"
+            and quant_attention_config.v_dtype == "fp8"
+            and quant_attention_config.v_scale_granularity == "per_tensor"
+        )
+        if requests_static_e4m3_attention and not supports_static_e4m3_attention:
+            raise ValueError(
+                "Static CUTEDSL E4M3 attention is not yet implemented for FLUX.2 because "
+                "its attention paths do not load or forward the required Q/K/V scales."
+            )
+
         # Opt in to the fused DiT QK-norm + RoPE kernel (per-head template), but
         # only when TP=1: the fused op asserts tp_size == 1
         # (apply_packed_qk_norm_rope), so under TP>1 we fall back to the unfused
@@ -84,6 +104,22 @@ class FluxJointAttention(Attention):
             layer_idx=layer_idx,
             module_name=module_name,
         )
+
+        self.requires_static_e4m3_attention = bool(
+            requests_static_e4m3_attention
+            and self.attn_backend == "CUTEDSL"
+            and not self._quantization_excluded
+        )
+        self.register_buffer(
+            "_static_q_dequant_scale", torch.empty((), dtype=torch.float32), persistent=False
+        )
+        self.register_buffer(
+            "_static_k_dequant_scale", torch.empty((), dtype=torch.float32), persistent=False
+        )
+        self.register_buffer(
+            "_static_v_dequant_scale", torch.empty((), dtype=torch.float32), persistent=False
+        )
+        self._static_e4m3_attention_scales_loaded = False
 
         self.pre_only = pre_only
         self.added_kv_proj_dim = added_kv_proj_dim
@@ -148,6 +184,22 @@ class FluxJointAttention(Attention):
                 reduce_output=True,
                 override_tp_sharding=(self.local_kv_dim_start, self.local_kv_dim_end),
             )
+
+    def load_static_e4m3_attention_scales(
+        self,
+        q_amax: torch.Tensor,
+        k_amax: torch.Tensor,
+        v_amax: torch.Tensor,
+    ) -> None:
+        """Install calibrated ModelOpt Q/K/V scales before CUDA Graph capture."""
+        self._static_q_dequant_scale.copy_(q_amax.float().reshape(()) / FP8_E4M3_MAX)
+        self._static_k_dequant_scale.copy_(k_amax.float().reshape(()) / FP8_E4M3_MAX)
+        self._static_v_dequant_scale.copy_(v_amax.float().reshape(()) / FP8_E4M3_MAX)
+        self._static_e4m3_attention_scales_loaded = True
+
+    @property
+    def static_e4m3_attention_scales_loaded(self) -> bool:
+        return self._static_e4m3_attention_scales_loaded
 
     def apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Override: use F.rms_norm for per-head norm
@@ -234,6 +286,35 @@ class FluxJointAttention(Attention):
 
         q_add = self.norm_added_q.weight if hasattr(self, "norm_added_q") else None
         k_add = self.norm_added_k.weight if hasattr(self, "norm_added_k") else None
+
+        if self.requires_static_e4m3_attention and self.attention_quantization_enabled:
+            batch_size, seq_len, _ = qkv.shape
+            query, key, value = torch.ops.trtllm.fused_dit_qk_norm_rope_quant_fp8(
+                qkv.view(batch_size * seq_len, -1),
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+                self.eps,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                q_add,
+                k_add,
+                self._static_q_dequant_scale,
+                self._static_k_dequant_scale,
+                self._static_v_dequant_scale,
+                freqs_cos,
+                freqs_sin,
+                num_txt,
+                self.interleave,
+                seq_len if num_txt > 0 else 0,
+            )
+            return (
+                query.view(batch_size, seq_len, -1),
+                key.view(batch_size, seq_len, -1),
+                value.view(batch_size, seq_len, -1),
+            )
+
         self.apply_packed_qk_norm_rope(
             qkv,
             freqs_cos,
@@ -266,6 +347,8 @@ class FluxJointAttention(Attention):
         attention_mask: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         timestep: Optional[torch.Tensor] = None,
+        qkv_hidden_states: Optional[Union[torch.Tensor, Fp4QuantizedTensor]] = None,
+        token_tags: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Forward pass of joint attention.
 
@@ -274,6 +357,7 @@ class FluxJointAttention(Attention):
             encoder_hidden_states: Text tokens [batch, txt_seq, dim] (for dual-stream)
             attention_mask: Optional attention mask (unused, for API compat)
             image_rotary_emb: Tuple of (cos, sin) for RoPE
+            token_tags: Modality tags of the joint sequence
 
         Returns:
             For dual-stream: Tuple of (img_attn_output, txt_attn_output)
@@ -282,12 +366,31 @@ class FluxJointAttention(Attention):
         is_dual_stream = encoder_hidden_states is not None and self.added_kv_proj_dim is not None
         txt_seq_len = encoder_hidden_states.shape[1] if is_dual_stream else 0
 
+        projection_hidden_states = (
+            qkv_hidden_states if qkv_hidden_states is not None else hidden_states
+        )
+        if self.requires_static_e4m3_attention and not self.static_e4m3_attention_scales_loaded:
+            raise RuntimeError(
+                "Static CUTEDSL FP8 attention scales were not loaded. Quantize the "
+                "checkpoint with ModelOpt --quantize-mha and preserve the Q/K/V amax tensors."
+            )
+        output_dtype = hidden_states.dtype
         query, key, value = self._prepare_qkv(
-            hidden_states, encoder_hidden_states, image_rotary_emb
+            projection_hidden_states, encoder_hidden_states, image_rotary_emb
         )
 
-        hidden_states = self._attn_impl(query, key, value, timestep=timestep)
-        hidden_states = hidden_states.to(query.dtype)
+        attention_kwargs = {"timestep": timestep, "token_tags": token_tags}
+        if self.requires_static_e4m3_attention and self.attention_quantization_enabled:
+            attention_kwargs.update(
+                {
+                    "static_q_scale": self._static_q_dequant_scale,
+                    "static_k_scale": self._static_k_dequant_scale,
+                    "static_v_scale": self._static_v_dequant_scale,
+                }
+            )
+
+        hidden_states = self._attn_impl(query, key, value, **attention_kwargs)
+        hidden_states = hidden_states.to(output_dtype)
 
         if is_dual_stream:
             encoder_hidden_states_out, hidden_states = hidden_states.split(
@@ -357,6 +460,7 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
             config=config,
             layer_idx=layer_idx,
             module_name=module_name,
+            supports_static_e4m3_attention=False,
         )
 
         # Output projection needs FULL dims (ROW parallel divides internally)
@@ -512,7 +616,9 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
             return False
 
         return (
-            gate_up_proj.use_cute_dsl_blockscaling_mm
+            # Same predicate the weight transform uses, so dispatch can never
+            # consume a layout the loader did not produce.
+            gate_up_proj.can_use_cute_dsl_nvfp4_swiglu_blackwell()
             and gate_up_proj.has_nvfp4
             and not gate_up_proj.has_bias
             and self._is_cute_dsl_swiglu_layout_compatible(
@@ -633,12 +739,14 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
         attention_mask: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         timestep: Optional[torch.Tensor] = None,
+        token_tags: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Args:
             hidden_states: [batch, seq, dim]
             attention_mask: Optional attention mask
             image_rotary_emb: Tuple of (freqs_cos, freqs_sin)
+            token_tags: Modality tags of the joint sequence
 
         Returns:
             hidden_states [batch, seq, dim]
@@ -646,7 +754,7 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
         if self._can_project_hidden_mlp_with_cute_dsl():
             qkv = self.to_qkv_mlp_proj.qkv_proj(hidden_states)
             q, k, v = self._apply_norm_rope(qkv, image_rotary_emb)
-            attn_out = self._attn_impl(q, k, v, timestep=timestep)
+            attn_out = self._attn_impl(q, k, v, timestep=timestep, token_tags=token_tags)
             attn_out = attn_out.to(q.dtype)
             mlp_out = self._project_hidden_mlp_with_cute_dsl(hidden_states)
             return self._combine_split_projection(attn_out, mlp_out)
@@ -656,7 +764,7 @@ class Flux2ParallelSelfAttention(FluxJointAttention):
 
         q, k, v = self._apply_norm_rope(qkv, image_rotary_emb)
 
-        attn_out = self._attn_impl(q, k, v, timestep=timestep)
+        attn_out = self._attn_impl(q, k, v, timestep=timestep, token_tags=token_tags)
         attn_out = attn_out.to(q.dtype)
 
         # Parallel MLP path (reshape to 2D for Triton kernel, then back)

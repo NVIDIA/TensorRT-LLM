@@ -24,8 +24,16 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm._torch.modules.mamba import PAD_SLOT_ID
 from tensorrt_llm._utils import get_sm_version
+
+
+def _get_kernel_width(weight: torch.Tensor) -> int:
+    _, width = weight.shape
+    if not 2 <= width <= 4:
+        raise ValueError(f"Causal convolution supports widths 2 through 4, got {width}")
+    return width
 
 
 @triton.jit()
@@ -69,6 +77,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
+    tl.static_assert(2 <= KERNEL_WIDTH and KERNEL_WIDTH <= 4)
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
     stride_conv_state_seq = stride_istate_seq
@@ -148,26 +157,13 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
                 conv_states_ptrs = prior_tokens - 2 * stride_conv_state_tok  # [BLOCK_N]
                 col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
-            if KERNEL_WIDTH == 5:
-                conv_states_ptrs = prior_tokens  # [BLOCK_N]
-                col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 1 * stride_conv_state_tok  # [BLOCK_N]
-                col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 2 * stride_conv_state_tok  # [BLOCK_N]
-                col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
-                conv_states_ptrs = prior_tokens - 3 * stride_conv_state_tok  # [BLOCK_N]
-                col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
         else:
-            # No cached prefix: start the convolution window from zeros.
-            if KERNEL_WIDTH >= 2:  # STRATEGY1
-                # first chunk and does not have prior-token, so just set to 0
-                col0 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
-            if KERNEL_WIDTH >= 3:  # STRATEGY1
+            # Without a cached prefix, the convolution starts with a zero window.
+            col0 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
+            if KERNEL_WIDTH >= 3:
                 col1 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
-            if KERNEL_WIDTH >= 4:  # STRATEGY1
+            if KERNEL_WIDTH >= 4:
                 col2 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
-            if KERNEL_WIDTH >= 5:  # STRATEGY1
-                col3 = tl.zeros((BLOCK_N,), dtype=x_ptr.dtype.element_ty)
 
         # STEP 2:
         # here prepare data for updating conv_state
@@ -194,7 +190,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             )
 
             mask = (idx_tokens_conv < state_len)[:, None] & (idx_feats < dim)[None, :]
-            # tl.debug_barrier()  #  NOTE: use this due to bug in Triton compiler
+            tl.debug_barrier()  #  NOTE: use this due to bug in Triton compiler
             tl.store(conv_states_ptrs_target, new_conv_state, mask)
 
         else:
@@ -228,7 +224,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 )  # token-index  # token-index  # feature-index
                 loaded_x = tl.load(x_ptrs, mask_x, 0.0)
 
-                # tl.debug_barrier()  # need this due to the bug in tl.where not enforcing this when data is the result of another tl.load
+                tl.debug_barrier()  # need this due to the bug in tl.where not enforcing this when data is the result of another tl.load
                 new_conv_state = tl.where(
                     mask, conv_state, loaded_x
                 )  # BUG in 'tl.where'  which requires a barrier before this
@@ -281,16 +277,6 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             col1 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
             conv_states_ptrs = prior_tokens - 2 * stride_x_token  # [BLOCK_N]
             col0 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
-        if KERNEL_WIDTH == 5:
-            # ruff: noqa: F841
-            conv_states_ptrs = prior_tokens  # [BLOCK_N]
-            col3 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
-            conv_states_ptrs = prior_tokens - 1 * stride_x_token  # [BLOCK_N]
-            col2 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
-            conv_states_ptrs = prior_tokens - 2 * stride_x_token  # [BLOCK_N]
-            col1 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
-            conv_states_ptrs = prior_tokens - 3 * stride_x_token  # [BLOCK_N]
-            col0 = tl.load(conv_states_ptrs, mask_w, 0.0, cache_modifier=".ca")
 
     if HAS_BIAS:
         bias = bias_ptr + idx_feats
@@ -303,11 +289,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
     # PRE-LOAD WEIGHTS
     mask_w = idx_feats < dim
-    if KERNEL_WIDTH >= 2:
-        w_ptrs = w_base + (0 * stride_w_width)  # [BLOCK_N] tensor
-        w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
-        w_ptrs = w_base + (1 * stride_w_width)  # [BLOCK_N] tensor
-        w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
+    w_col0 = tl.load(w_base, mask_w, other=0.0)
+    w_col1 = tl.load(w_base + stride_w_width, mask_w, other=0.0)
     if KERNEL_WIDTH >= 3:
         w_ptrs = w_base + (2 * stride_w_width)  # [BLOCK_N] tensor
         w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
@@ -428,6 +411,7 @@ def causal_conv1d_fn(
 
     out: same shape as `x`
     """
+    width = _get_kernel_width(weight)
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
@@ -435,7 +419,6 @@ def causal_conv1d_fn(
 
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
-    _, width = weight.shape
     state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
 
@@ -562,7 +545,9 @@ def causal_conv1d_fn(
 # When calculating token 3's convolution, it should conv to token 1 (parent) and token 0 (grand-parent)
 # When calculating token 2's convolution, it should conv to token 0 (parent)
 # This kernel is a fused kernel which will also produce retrieve_parent_token based on retrieve_next_token & retrieve_next_sibling
-@triton.jit()
+# The request count and the slot vector's offset (on a mixed step, the decode half starts after the
+# prefill entries) change every step: keep them out of the cache key.
+@triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["conv_state_indices_ptr"])
 def _causal_conv1d_update_kernel(
     # Pointers to matrices
     x_ptr,  # (batch, dim, seqlen)
@@ -623,10 +608,12 @@ def _causal_conv1d_update_kernel(
     SAVE_INTERMEDIATE: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
     LAUNCH_DEPENDENT_KERNELS: tl.constexpr,
+    WAIT_PRODUCER: tl.constexpr = False,
+    HOIST_X: tl.constexpr = False,
 ):
+    tl.static_assert(2 <= KERNEL_WIDTH and KERNEL_WIDTH <= 4)
     if LAUNCH_DEPENDENT_KERNELS:
         tl.extra.cuda.gdc_launch_dependents()
-
     # ruff: noqa: E501
     idx_seq = tl.program_id(0)
     if idx_seq >= batch:
@@ -640,12 +627,15 @@ def _causal_conv1d_update_kernel(
         conv_state_batch_coord = tl.load(
             conv_state_indices_ptr + idx_seq * stride_state_indices
         ).to(tl.int64)
-        if SAVE_INTERMEDIATE:
-            intermediate_state_batch_coord = tl.load(
-                intermediate_state_indices_ptr + idx_seq * stride_intermediate_state_indices
-            ).to(tl.int64)
     else:
         conv_state_batch_coord = idx_seq
+    intermediate_state_batch_coord = (
+        tl.load(intermediate_state_indices_ptr + idx_seq * stride_intermediate_state_indices).to(
+            tl.int64
+        )
+        if SAVE_INTERMEDIATE and intermediate_state_indices_ptr is not None
+        else idx_seq
+    )
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
             # not processing as this is not the actual sequence
@@ -678,18 +668,13 @@ def _causal_conv1d_update_kernel(
     mask_w = idx_feats < dim
 
     prior_tokens = conv_states_base + conv_state_token_offset * stride_conv_state_tok
-    if KERNEL_WIDTH >= 2:
-        conv_states_ptrs = prior_tokens  # [BLOCK_N]
-        col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
+    col0 = tl.load(prior_tokens, mask_w, 0.0)
     if KERNEL_WIDTH >= 3:
         conv_states_ptrs = prior_tokens + 1 * stride_conv_state_tok  # [BLOCK_N]
         col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
     if KERNEL_WIDTH >= 4:
         conv_states_ptrs = prior_tokens + 2 * stride_conv_state_tok  # [BLOCK_N]
         col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
-    if KERNEL_WIDTH == 5:
-        conv_states_ptrs = prior_tokens + 3 * stride_conv_state_tok  # [BLOCK_N]
-        col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
 
     # STEP 2: assume state_len > seqlen
     idx_tokens = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
@@ -710,6 +695,10 @@ def _causal_conv1d_update_kernel(
         & (idx_feats < dim)[None, :]
     )
     conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
+    if WAIT_PRODUCER:
+        # PDL dependent of the producer of x: the slot, accepted-count and conv-state reads above (data of
+        # earlier steps, which the producer does not write) overlap it; x is read after the dependency wait.
+        gdc_wait_with_memory_clobber()
 
     VAL = state_len - seqlen
     x_base = x_ptr + (idx_seq * stride_x_seq) + (idx_feats * stride_x_dim)  # [BLOCK_N]
@@ -722,7 +711,16 @@ def _causal_conv1d_update_kernel(
         & (idx_feats < dim)[None, :]
     )  # token-index  # token-index  # feature-index
     loaded_x = tl.load(x_ptrs, mask_x, 0.0)
-    # tl.debug_barrier()
+    if HOIST_X:
+        # All token rows in flight at once (a tuple of [BLOCK_N] vectors), before the conv-state / output stores:
+        # otherwise every token's load sits behind the previous token's stores (ptxas cannot prove they do not
+        # alias), so a T-token verify step pays T dependent L2 round trips.
+        xs_hoisted = ()
+        for idx_token_h in tl.static_range(seqlen):
+            xs_hoisted = xs_hoisted + (
+                tl.load(x_base + idx_token_h * stride_x_token, mask=idx_feats < dim),
+            )
+    tl.debug_barrier()
 
     new_conv_state = tl.where(mask, conv_state, loaded_x)
 
@@ -768,11 +766,8 @@ def _causal_conv1d_update_kernel(
 
     w_base = w_ptr + (idx_feats * stride_w_dim)  # [BLOCK_N,]
     mask_w = idx_feats < dim
-    if KERNEL_WIDTH >= 2:
-        w_ptrs = w_base + (0 * stride_w_width)  # [BLOCK_N] tensor
-        w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
-        w_ptrs = w_base + (1 * stride_w_width)  # [BLOCK_N] tensor
-        w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
+    w_col0 = tl.load(w_base, mask_w, other=0.0)
+    w_col1 = tl.load(w_base + stride_w_width, mask_w, other=0.0)
     if KERNEL_WIDTH >= 3:
         w_ptrs = w_base + (2 * stride_w_width)  # [BLOCK_N] tensor
         w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
@@ -909,8 +904,11 @@ def _causal_conv1d_update_kernel(
                         matrix_x = col2
                     elif j == 3:
                         matrix_w = w_col3
-                        x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                        matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                        if HOIST_X:
+                            matrix_x = xs_hoisted[idx_token]
+                        else:
+                            x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
+                            matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
 
                 acc += matrix_x * matrix_w  # [BLOCK_N]
 
@@ -984,6 +982,8 @@ def causal_conv1d_update(
     _block_n: int | None = None,
     _num_warps: int | None = None,
     _num_stages: int | None = None,
+    launch_with_pdl_wait: bool = False,
+    hoist_x: bool = False,
 ):
     """x: (batch, dim) or (batch, dim, seqlen)
         [shape=2: single token prediction]
@@ -1012,10 +1012,25 @@ def causal_conv1d_update(
         which can profitably start fetching already available inputs
         like the state before needing the output of this kernel.
         Ignored on hardware that doesn't support PDL (sm < 90).
+    launch_with_pdl_wait: If true, launch as a PDL dependent of the producer of x; x is read after
+        griddepcontrol.wait, the slots, accepted counts and conv state (data of earlier steps) before it.
+        Ignored on hardware that doesn't support PDL (sm < 90).
+    hoist_x: If true (width 4, no tree / num_accepted_tokens), load the x rows of all tokens before the first
+        store. Same values and arithmetic.
     """
+    width = _get_kernel_width(weight)
+    if (
+        conv_state_indices is not None
+        and intermediate_conv_window is not None
+        and intermediate_state_indices is None
+    ):
+        raise ValueError(
+            "Saving snapshots with conv_state_indices requires intermediate_state_indices"
+        )
     # PDL needs sm >= 90.
     if get_sm_version() < 90:
         launch_dependent_kernels = False
+        launch_with_pdl_wait = False
 
     if validate_data:
         assert cache_seqlens is None  # not implemented yet - ok for vLLM
@@ -1030,7 +1045,6 @@ def causal_conv1d_update(
         # make it (batch, dim, seqlen) with seqlen == 1
         x = x.unsqueeze(-1)
     batch, dim, seqlen = x.shape
-    _, width = weight.shape
     # conv_state: (..., dim, state_len), where state_len >= width - 1
     num_cache_lines, _, state_len = conv_state.size()
 
@@ -1179,6 +1193,15 @@ def causal_conv1d_update(
         LAUNCH_DEPENDENT_KERNELS=launch_dependent_kernels,
         num_warps=_num_warps if _num_warps is not None else 4,
         **({"num_stages": _num_stages} if _num_stages else {}),
+        **({"WAIT_PRODUCER": True, "launch_pdl": True} if launch_with_pdl_wait else {}),
+        **(
+            {"HOIST_X": True}
+            if hoist_x
+            and width == 4
+            and retrieve_next_token is None
+            and num_accepted_tokens is None
+            else {}
+        ),
     )
     if unsqueeze:
         out = out.squeeze(-1)

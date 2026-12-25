@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -24,10 +24,13 @@ from tensorrt_llm._torch.disaggregation.base.region import (
 )
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.resource.page import (
+    CacheKind,
     KVCachePageTable,
     MambaLayerGroup,
-    PhysicalPool,
+    MapperKind,
+    PoolView,
 )
+from tensorrt_llm._torch.disaggregation.resource.utils import find_role_mismatch_sides
 from tensorrt_llm._utils import nvtx_range
 
 
@@ -333,7 +336,137 @@ def _compute_tp_offsets(
 class MambaPolicy:
     """
     Dispatch mappers and build frags for Mamba state transfer.
+
+    Instance-based: holds ``self_rank_info`` for TP resolution, exposing a
+    ``build_mapper`` method with the same signature as ``AttentionPolicy``
+    so that ``peer.py`` can dispatch polymorphically.
     """
+
+    def __init__(self, self_rank_info: RankInfo):
+        self._ri = self_rank_info
+
+    def should_send(
+        self, peer_overlap, peer_rank_info, *, mapper_kind: Optional[MapperKind] = None
+    ) -> "bool | None":
+        """Pair recurrent shards by head range.
+
+        Replicated views and unsharded state use one elected sender per destination.
+        Only CP rank zero participates in the TP election for these views.
+        """
+        if mapper_kind != MapperKind.REPLICATED:
+            mamba_tp, _ = self._mamba_tp(self._ri)
+            if mamba_tp > 1:
+                return self.is_paired(self._ri, peer_rank_info)
+
+        # A Helix sender requires a CP1 receiver, so all its CP ranks share a destination.
+        return None if self._ri.cp_rank == 0 else False
+
+    def build_mapper(
+        self,
+        *,
+        peer_ri: RankInfo,
+        mapper_kind: MapperKind,
+        self_layer_offsets,
+        peer_layer_offsets,
+        self_bytes_per_layer: int,
+        peer_bytes_per_layer: int,
+        self_buffers_per_layer: int = 1,
+        peer_buffers_per_layer: int = 1,
+        self_lg=None,
+        peer_lg=None,
+        self_pv: Optional[PoolView] = None,
+        peer_pv: Optional[PoolView] = None,
+        src_layer_off: int = 0,
+        dst_layer_off: int = 0,
+    ) -> RegionMapperBase:
+        """Pick the mapper for one mamba pool-view pair.
+
+        For mamba, ``self_layer_offsets`` / ``peer_layer_offsets`` byte offsets
+        are not used by the mapper internally (mamba mappers work on per-layer
+        ptrs from extraction). The number of overlapping layers is inferred
+        from ``len(self_layer_offsets)``.
+
+        ``src_layer_off`` / ``dst_layer_off`` are the starting positions of
+        the overlapping layers within the full ptrs array returned by
+        ``extract_slot``. Under full PP overlap these are 0; under partial PP
+        overlap they identify which slice of the extraction to transfer.
+
+        The ``mapper_kind`` discriminates conv (SECTIONED), ssm (INDEXED) and
+        replicated side state (REPLICATED). TP info comes from ``self._ri``
+        and ``peer_ri``. Per-section / per-head resharding metadata comes
+        from the views themselves (``PoolView.section_bytes`` /
+        ``PoolView.bytes_per_head``).
+        """
+        transfer_layers = len(self_layer_offsets)
+
+        if mapper_kind == MapperKind.REPLICATED:
+            # Identical bytes on every rank: whole per-layer copy, no TP
+            # resharding. Fan-in ownership is decided by should_send.
+            if self_bytes_per_layer != peer_bytes_per_layer:
+                raise ValueError(
+                    "Replicated state size differs between peers: "
+                    f"local={self_bytes_per_layer}, peer={peer_bytes_per_layer}"
+                )
+            return MambaHeadMatchMapper(
+                transfer_layers=transfer_layers,
+                src_layer_off=src_layer_off,
+                dst_layer_off=dst_layer_off,
+                block_bytes_per_layer=self_bytes_per_layer,
+            )
+
+        self_mamba_tp, self_mamba_tp_rank = MambaPolicy._mamba_tp(self._ri)
+        peer_mamba_tp, peer_mamba_tp_rank = MambaPolicy._mamba_tp(peer_ri)
+        tp_match = self_mamba_tp == peer_mamba_tp
+
+        if tp_match:
+            return MambaHeadMatchMapper(
+                transfer_layers=transfer_layers,
+                src_layer_off=src_layer_off,
+                dst_layer_off=dst_layer_off,
+                block_bytes_per_layer=self_bytes_per_layer,
+            )
+
+        if self_pv is None or peer_pv is None:
+            raise ValueError("MambaPolicy.build_mapper needs both pool views under a TP mismatch")
+
+        if mapper_kind == MapperKind.SECTIONED:
+            if self_pv.section_bytes is None or peer_pv.section_bytes is None:
+                raise ValueError(
+                    f"SECTIONED view {sorted(self_pv.pool_role)} lacks section_bytes on "
+                    "one side; cannot reshard under a TP mismatch"
+                )
+            return ConvStateMismatchMapper(
+                transfer_layers=transfer_layers,
+                src_layer_off=src_layer_off,
+                dst_layer_off=dst_layer_off,
+                self_section_bytes=self_pv.section_bytes,
+                peer_section_bytes=peer_pv.section_bytes,
+                self_tp_per_dp=self_mamba_tp,
+                peer_tp_per_dp=peer_mamba_tp,
+                self_tp_rank=self_mamba_tp_rank,
+                peer_tp_rank=peer_mamba_tp_rank,
+            )
+
+        # INDEXED state: head-level granularity
+        if self_pv.bytes_per_head is None or peer_pv.bytes_per_head is None:
+            raise ValueError(
+                f"INDEXED view {sorted(self_pv.pool_role)} lacks bytes_per_head on one "
+                "side; cannot reshard under a TP mismatch"
+            )
+        self_nheads = self_bytes_per_layer // self_pv.bytes_per_head
+        peer_nheads = peer_bytes_per_layer // peer_pv.bytes_per_head
+        return MambaHeadMismatchMapper(
+            transfer_layers=transfer_layers,
+            src_layer_off=src_layer_off,
+            dst_layer_off=dst_layer_off,
+            bytes_per_head=self_pv.bytes_per_head,
+            self_nheads=self_nheads,
+            peer_nheads=peer_nheads,
+            self_tp_per_dp=self_mamba_tp,
+            peer_tp_per_dp=peer_mamba_tp,
+            self_tp_rank=self_mamba_tp_rank,
+            peer_tp_rank=peer_mamba_tp_rank,
+        )
 
     @staticmethod
     def _find_mamba_layer_group(
@@ -341,10 +474,15 @@ class MambaPolicy:
     ) -> Optional[MambaLayerGroup]:
         if page_table is None:
             return None
-        return next(
-            (lg for lg in page_table.layer_groups if isinstance(lg, MambaLayerGroup)),
-            None,
-        )
+        groups = [
+            lg for lg in page_table.layer_groups if lg.kind == CacheKind.STATE and lg.pool_views
+        ]
+        if len(groups) > 1:
+            raise ValueError(
+                "Mamba transfer requires one recurrent-state lifecycle; "
+                "multiple transferable state groups need separate slot indices"
+            )
+        return groups[0] if groups else None
 
     @staticmethod
     def validate_peer_compatible(
@@ -360,15 +498,13 @@ class MambaPolicy:
         memory at transfer time. Raises ``ValueError`` naming the mismatched
         field.
 
-        The core invariant checked is *global* (TP-aggregated) state size:
-        for a TP-sharded state, ``per_rank_bytes * mamba_tp`` is
-        TP-invariant, so it must match between peers even when their TP
-        sizes differ. Models with *replicated* recurrent state (e.g. Kimi K3
-        KDA, whose per-rank state is pre-scaled to full size when
-        attention-DP is off) violate this invariant under heterogeneous TP —
-        exactly the configuration where the TP-mismatch mappers would
-        compute shard offsets past the end of the slot, silently corrupting
-        the replicated state — and are therefore rejected here.
+        Sharded recurrent state needs equal global byte counts and group sizes that divide one another.
+        Each worker derives its recurrent group from its mapping. Attention DP can replicate state
+        or shard it across a local Helix group.
+
+        It also rejects any transferable STATE role (after ignored-role
+        filtering) declared on only one side for shared global layers, while
+        allowing disjoint pipeline-parallel stages.
         """
         self_mlg = MambaPolicy._find_mamba_layer_group(self_page_table)
         peer_mlg = MambaPolicy._find_mamba_layer_group(peer_page_table)
@@ -376,7 +512,7 @@ class MambaPolicy:
             # Under pipeline parallelism each rank publishes only its own
             # stage's layers, so a hybrid model can pair a rank holding
             # recurrent layers with a peer stage holding none. The transfer
-            # path (build_mamba_frags) intersects the two layer sets and
+            # path intersects the two layer sets and
             # moves nothing when either side has no recurrent layers, so
             # there is nothing to validate for this pair.
             return
@@ -387,21 +523,13 @@ class MambaPolicy:
         # invariants below are per-layer-slot quantities, uniform across a
         # model's recurrent layers, so they apply regardless of which layers
         # overlap.
-        if (
-            self_mlg.ssm_bytes_per_head is not None
-            and peer_mlg.ssm_bytes_per_head is not None
-            and self_mlg.ssm_bytes_per_head != peer_mlg.ssm_bytes_per_head
-        ):
-            # TP-invariant: head_dim * d_state * element_size. A mismatch
-            # means different state shape or SSM cache dtype.
-            raise ValueError(
-                "MambaPolicy.validate_peer_compatible: ssm_bytes_per_head differs "
-                f"(local={self_mlg.ssm_bytes_per_head}, peer={peer_mlg.ssm_bytes_per_head}); "
-                "check head_dim / d_state / mamba_ssm_cache_dtype"
-            )
-
         self_tp, _ = MambaPolicy._mamba_tp(self_ri)
         peer_tp, _ = MambaPolicy._mamba_tp(peer_ri)
+
+        if max(self_tp, peer_tp) % min(self_tp, peer_tp):
+            raise ValueError(
+                f"Recurrent head group sizes must divide one another (local={self_tp}, peer={peer_tp})"
+            )
 
         def _check_global(field: str, self_bytes: int, peer_bytes: int) -> None:
             if self_bytes * self_tp != peer_bytes * peer_tp:
@@ -411,244 +539,122 @@ class MambaPolicy:
                     f"peer {peer_bytes} bytes/rank x mamba_tp={peer_tp}. Per-rank state "
                     "sizes are inconsistent with a TP-sharded layout across the two "
                     "sides; either the state shape/dtype differs, or the model keeps a "
-                    "replicated (non-TP-sharded) recurrent state (e.g. Kimi K3 KDA), "
-                    "which supports heterogeneous ctx/gen TP only with attention-DP "
-                    "enabled on both sides."
+                    "replicated (non-TP-sharded) per-rank recurrent state while "
+                    "reporting mamba_tp > 1, which supports heterogeneous ctx/gen TP "
+                    "only with attention-DP enabled on both sides."
                 )
 
-        _check_global(
-            "ssm slot_bytes", self_mlg.ssm_states.slot_bytes, peer_mlg.ssm_states.slot_bytes
-        )
-        _check_global(
-            "conv slot_bytes", self_mlg.conv_states.slot_bytes, peer_mlg.conv_states.slot_bytes
-        )
-
-        if self_mlg.conv_section_bytes is not None and peer_mlg.conv_section_bytes is not None:
-            if len(self_mlg.conv_section_bytes) != len(peer_mlg.conv_section_bytes):
+        # Views pair up by pool_role, matching get_pool_mapping. Any role
+        # declared on only one side for a shared global layer is rejected below.
+        peer_views = {pv.pool_role: pv for pv in peer_mlg.pool_views}
+        for self_pv in self_mlg.pool_views:
+            peer_pv = peer_views.get(self_pv.pool_role)
+            if peer_pv is None:
+                continue
+            role = sorted(self_pv.pool_role)
+            if self_pv.mapper_kind != peer_pv.mapper_kind:
                 raise ValueError(
-                    "MambaPolicy.validate_peer_compatible: conv section count differs "
-                    f"(local={len(self_mlg.conv_section_bytes)}, "
-                    f"peer={len(peer_mlg.conv_section_bytes)})"
+                    f"MambaPolicy.validate_peer_compatible: mapper kind of role {role} differs "
+                    f"(local={self_pv.mapper_kind.name}, peer={peer_pv.mapper_kind.name})"
                 )
-            for i, (s, p) in enumerate(
-                zip(self_mlg.conv_section_bytes, peer_mlg.conv_section_bytes)
+            if self_pv.bytes_per_layer is None or peer_pv.bytes_per_layer is None:
+                continue
+
+            if self_pv.mapper_kind == MapperKind.REPLICATED:
+                # Identical bytes on every rank: sizes must match exactly.
+                if self_pv.bytes_per_layer != peer_pv.bytes_per_layer:
+                    raise ValueError(
+                        "MambaPolicy.validate_peer_compatible: replicated state size differs "
+                        f"for role {role} (local={self_pv.bytes_per_layer}, "
+                        f"peer={peer_pv.bytes_per_layer})"
+                    )
+                continue
+
+            _check_global(f"{role} slot_bytes", self_pv.bytes_per_layer, peer_pv.bytes_per_layer)
+
+            if self_pv.mapper_kind == MapperKind.SECTIONED:
+                if self_pv.section_bytes is not None and peer_pv.section_bytes is not None:
+                    if len(self_pv.section_bytes) != len(peer_pv.section_bytes):
+                        raise ValueError(
+                            f"MambaPolicy.validate_peer_compatible: section count of role {role} "
+                            f"differs (local={len(self_pv.section_bytes)}, "
+                            f"peer={len(peer_pv.section_bytes)})"
+                        )
+                    for i, (s, p) in enumerate(zip(self_pv.section_bytes, peer_pv.section_bytes)):
+                        _check_global(f"{role} section_bytes[{i}]", s, p)
+            elif (
+                self_pv.bytes_per_head is not None
+                and peer_pv.bytes_per_head is not None
+                and self_pv.bytes_per_head != peer_pv.bytes_per_head
             ):
-                _check_global(f"conv_section_bytes[{i}]", s, p)
+                # TP-invariant: head_dim * d_state * element_size. A mismatch
+                # means different state shape or SSM cache dtype.
+                raise ValueError(
+                    f"MambaPolicy.validate_peer_compatible: bytes_per_head of role {role} "
+                    f"differs (local={self_pv.bytes_per_head}, peer={peer_pv.bytes_per_head}); "
+                    "check head_dim / d_state / mamba_ssm_cache_dtype"
+                )
+
+        # Every transferable STATE role (after ignored-role filtering) must be
+        # declared on both sides for shared global layers; a one-sided role
+        # would otherwise leave the receiver with stale or zeroed state.
+        local_only, peer_only = find_role_mismatch_sides(
+            self_page_table, peer_page_table, CacheKind.STATE
+        )
+        if local_only or peer_only:
+            max_layers = 8
+
+            def _fmt_side(side: dict[tuple[str, ...], list[int]]) -> str:
+                parts = []
+                for role, gids in side.items():
+                    shown = gids[:max_layers]
+                    suffix = f", ... ({len(gids)} total)" if len(gids) > max_layers else ""
+                    layer_str = ", ".join(str(g) for g in shown) + suffix
+                    parts.append(f"{list(role)} on layers [{layer_str}]")
+                return "; ".join(parts)
+
+            details = []
+            if local_only:
+                details.append(f"local_only={{{_fmt_side(local_only)}}}")
+            if peer_only:
+                details.append(f"peer_only={{{_fmt_side(peer_only)}}}")
+            raise ValueError(
+                "MambaPolicy.validate_peer_compatible: roles differ on overlapping layers "
+                f"({', '.join(details)}); both workers must declare the same transferable "
+                "recurrent-state roles (list generation-only buffers in "
+                "get_disagg_ignored_roles())"
+            )
 
     @staticmethod
     def _mamba_tp(ri: RankInfo) -> Tuple[int, int]:
-        """Return (mamba_effective_tp_size, mamba_effective_tp_rank).
-
-        When attention_dp is enabled, mamba is not TP-sharded.
-        """
-        if ri.attention and ri.attention.enable_attention_dp:
+        """Use the recurrent state layout from the worker mapping."""
+        attention_dp = bool(ri.attention and ri.attention.enable_attention_dp)
+        if ri.cp_size > 1:
+            if attention_dp:
+                if ri.tp_size == 1 or ri.helix_adp_local_tp:
+                    return ri.cp_size, ri.cp_rank
+                return 1, 0
+            # Helix repurposes CP ranks as TP for the mamba layers, so the
+            # shard grid is tp*cp with CP-minor flat rank (matches Mapping).
+            return ri.tp_size * ri.cp_size, ri.tp_rank * ri.cp_size + ri.cp_rank
+        if attention_dp:
             return 1, 0
         return ri.tp_size, ri.tp_rank
 
     @staticmethod
-    def _build_layer_ptrs(
-        pool: PhysicalPool,
-        layer_offsets: Dict[int, int],
-        overlapping_layers: List[int],
-        slot: int,
-    ) -> np.ndarray:
-        """Build per-layer pointers from a pool's affine layer/slot layout."""
-        slot_stride_bytes = pool.slot_stride_bytes
-        layer_stride_bytes = pool.layer_stride_bytes
-        assert slot_stride_bytes is not None
-        assert layer_stride_bytes is not None
-        ptrs = [
-            pool.base_address
-            + layer_offsets[global_layer_id] * layer_stride_bytes
-            + slot * slot_stride_bytes
-            for global_layer_id in overlapping_layers
-        ]
-        return np.array(ptrs, dtype=np.int64)
+    def is_paired(self_ri: RankInfo, peer_ri: RankInfo) -> bool:
+        """Check if sender and receiver are paired for mamba state transfer.
 
-    @staticmethod
-    def _select_mapper(
-        *,
-        is_conv: bool,
-        tp_match: bool,
-        transfer_layers: int,
-        self_mlg: MambaLayerGroup,
-        peer_mlg: MambaLayerGroup,
-        self_pool: PhysicalPool,
-        peer_pool: PhysicalPool,
-        self_mamba_tp: int,
-        peer_mamba_tp: int,
-        self_mamba_tp_rank: int,
-        peer_mamba_tp_rank: int,
-    ) -> RegionMapperBase:
-        """Select the appropriate mapper for a conv/ssm pool pair."""
-        if tp_match:
-            return MambaHeadMatchMapper(
-                transfer_layers=transfer_layers,
-                src_layer_off=0,
-                dst_layer_off=0,
-                block_bytes_per_layer=self_pool.slot_bytes,
-            )
-        if is_conv:
-            return ConvStateMismatchMapper(
-                transfer_layers=transfer_layers,
-                src_layer_off=0,
-                dst_layer_off=0,
-                self_section_bytes=self_mlg.conv_section_bytes,
-                peer_section_bytes=peer_mlg.conv_section_bytes,
-                self_tp_per_dp=self_mamba_tp,
-                peer_tp_per_dp=peer_mamba_tp,
-                self_tp_rank=self_mamba_tp_rank,
-                peer_tp_rank=peer_mamba_tp_rank,
-            )
-        # SSM state: head-level granularity
-        self_nheads = self_pool.slot_bytes // self_mlg.ssm_bytes_per_head
-        peer_nheads = peer_pool.slot_bytes // peer_mlg.ssm_bytes_per_head
-        return MambaHeadMismatchMapper(
-            transfer_layers=transfer_layers,
-            src_layer_off=0,
-            dst_layer_off=0,
-            bytes_per_head=self_mlg.ssm_bytes_per_head,
-            self_nheads=self_nheads,
-            peer_nheads=peer_nheads,
-            self_tp_per_dp=self_mamba_tp,
-            peer_tp_per_dp=peer_mamba_tp,
-            self_tp_rank=self_mamba_tp_rank,
-            peer_tp_rank=peer_mamba_tp_rank,
-        )
-
-    @staticmethod
-    def build_mamba_frags(
-        self_mlg: MambaLayerGroup,
-        peer_mlg: MambaLayerGroup,
-        src_slot: int,
-        dst_slot: int,
-        self_ri: RankInfo,
-        peer_ri: RankInfo,
-    ) -> Tuple[List[int], List[int], List[int]]:
-        """Build (src_frags, dst_frags, kv_sizes) for mamba state transfer.
-
-        Returns empty lists if there are no overlapping layers.
+        Overlap targets are attention-domain (helix: every ctx rank targets
+        every gen rank) but mamba mappers assume corresponding shards;
+        unpaired senders must send nothing, or they last-writer-win the
+        receiver's slot with the wrong head range.
         """
-        overlapping_layers = sorted(
-            set(self_mlg.mamba_layer_offsets.keys()) & set(peer_mlg.mamba_layer_offsets.keys())
-        )
-        transfer_layers = len(overlapping_layers)
-        if transfer_layers == 0:
-            return [], [], []
-
-        self_mamba_tp, self_mamba_tp_rank = MambaPolicy._mamba_tp(self_ri)
-        peer_mamba_tp, peer_mamba_tp_rank = MambaPolicy._mamba_tp(peer_ri)
-        tp_match = self_mamba_tp == peer_mamba_tp
-
-        src_frags: List[int] = []
-        dst_frags: List[int] = []
-        kv_sizes: List[int] = []
-
-        for self_pool, peer_pool, is_conv in [
-            (self_mlg.conv_states, peer_mlg.conv_states, True),
-            (self_mlg.ssm_states, peer_mlg.ssm_states, False),
-        ]:
-            src_ptrs = MambaPolicy._build_layer_ptrs(
-                self_pool,
-                self_mlg.mamba_layer_offsets,
-                overlapping_layers,
-                src_slot,
-            )
-            dst_ptrs = MambaPolicy._build_layer_ptrs(
-                peer_pool,
-                peer_mlg.mamba_layer_offsets,
-                overlapping_layers,
-                dst_slot,
-            )
-
-            src_region = SpecRegion(
-                memory=MemRegionGroup(ptrs=src_ptrs, bytes_per_region=self_pool.slot_bytes)
-            )
-            dst_region = SpecRegion(
-                memory=MemRegionGroup(ptrs=dst_ptrs, bytes_per_region=peer_pool.slot_bytes)
-            )
-
-            mapper = MambaPolicy._select_mapper(
-                is_conv=is_conv,
-                tp_match=tp_match,
-                transfer_layers=transfer_layers,
-                self_mlg=self_mlg,
-                peer_mlg=peer_mlg,
-                self_pool=self_pool,
-                peer_pool=peer_pool,
-                self_mamba_tp=self_mamba_tp,
-                peer_mamba_tp=peer_mamba_tp,
-                self_mamba_tp_rank=self_mamba_tp_rank,
-                peer_mamba_tp_rank=peer_mamba_tp_rank,
-            )
-
-            region_pair = mapper.map(src_region, dst_region)
-            region_pairs = region_pair if isinstance(region_pair, list) else [region_pair]
-            for rp in region_pairs:
-                src_frags.extend(rp.src.memory.ptrs)
-                dst_frags.extend(rp.dst.memory.ptrs)
-                frag_size = rp.src.memory.bytes_per_region
-                kv_sizes.extend([frag_size] * len(rp.src.memory.ptrs))
-
-        return src_frags, dst_frags, kv_sizes
-
-    @staticmethod
-    def payload_bytes(
-        sender_page_table: KVCachePageTable,
-        receiver_page_table: KVCachePageTable,
-        dst_slot: Optional[int],
-        sender_ri: RankInfo,
-        receiver_ri: RankInfo,
-    ) -> int:
-        """Total recurrent-state bytes one sender appends to the KV write for a request.
-
-        Mirrors the sender's ``collect_frags`` call in ``_build_kv_write_meta`` with the same
-        argument roles (sender as self/src), so the receiver can size a bounce region for the
-        exact bytes the coalesced write will carry. Slot indices only shift pointers, never
-        fragment sizes, so a dummy ``src_slot`` stands in for the sender's state index (which
-        the receiver does not know at reserve time). Returns 0 when either side has no mamba
-        layer group or the receiver has no state slot for the request.
-        """
-        if dst_slot is None:
-            return 0
-        _, _, sizes = MambaPolicy.collect_frags(
-            self_page_table=sender_page_table,
-            peer_page_table=receiver_page_table,
-            src_slot=0,
-            dst_slot=dst_slot,
-            self_ri=sender_ri,
-            peer_ri=receiver_ri,
-        )
-        return int(sum(sizes))
-
-    @staticmethod
-    def collect_frags(
-        self_page_table: KVCachePageTable,
-        peer_page_table: KVCachePageTable,
-        src_slot: Optional[int],
-        dst_slot: Optional[int],
-        self_ri: RankInfo,
-        peer_ri: RankInfo,
-    ) -> Tuple[List[int], List[int], List[int]]:
-        """Find mamba layer groups from page tables and build transfer frags.
-
-        Returns (src_frags, dst_frags, kv_sizes) — all empty if not applicable.
-        """
-        self_mlg = next(
-            (lg for lg in self_page_table.layer_groups if isinstance(lg, MambaLayerGroup)),
-            None,
-        )
-        peer_mlg = next(
-            (lg for lg in peer_page_table.layer_groups if isinstance(lg, MambaLayerGroup)),
-            None,
-        )
-        if self_mlg is None or peer_mlg is None or src_slot is None or dst_slot is None:
-            return [], [], []
-        return MambaPolicy.build_mamba_frags(
-            self_mlg=self_mlg,
-            peer_mlg=peer_mlg,
-            src_slot=src_slot,
-            dst_slot=dst_slot,
-            self_ri=self_ri,
-            peer_ri=peer_ri,
-        )
+        self_tp, self_rank = MambaPolicy._mamba_tp(self_ri)
+        peer_tp, peer_rank = MambaPolicy._mamba_tp(peer_ri)
+        if self_tp <= peer_tp:
+            ratio = peer_tp // self_tp
+            return (peer_rank // ratio) == self_rank
+        else:
+            ratio = self_tp // peer_tp
+            return (self_rank // ratio) == peer_rank

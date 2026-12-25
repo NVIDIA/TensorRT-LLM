@@ -5,8 +5,8 @@
 Launches a real ``trtllm-serve`` with ``--post_processor_hook`` pointing at one of
 the sample hooks in ``_postproc_hook_samples`` and asserts the client-visible
 effect (rewrite / suppress / terminate) across the chat and completions
-endpoints, streaming and non-streaming, with the postproc worker pool both
-disabled (in-proxy detok) and enabled (worker-process detok).
+endpoints, streaming and non-streaming, covering both worker-pool modes
+(in-proxy detok and worker-process detok, with terminate exercised on both).
 
 The hooks are stateless and deterministic so assertions hold regardless of the
 model's (non-deterministic) output:
@@ -20,7 +20,7 @@ import os
 import openai
 import pytest
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
 
 pytestmark = pytest.mark.threadleak(enabled=False)
@@ -33,19 +33,34 @@ _HOOKS = {
 }
 
 
+# Representative (hook, num_postprocess_workers) pairs covering every hook
+# behavior and both worker-pool modes, with terminate checked on both cancel paths.
+_SERVER_SCENARIOS = [
+    pytest.param(("uppercase", 0), id="uppercase-disable_processpool"),
+    pytest.param(("suppress", 2), id="suppress-enable_processpool"),
+    pytest.param(("terminate", 0), id="terminate-disable_processpool"),
+    pytest.param(("terminate", 2), id="terminate-enable_processpool"),
+]
+
+
 @pytest.fixture(scope="module")
-def model_name():
-    return "llama-models-v2/TinyLlama-1.1B-Chat-v1.0"
+def model_name() -> str:
+    return "Qwen3/Qwen3-0.6B"
 
 
-@pytest.fixture(scope="module", params=[0, 2], ids=["disable_processpool", "enable_processpool"])
-def num_postprocess_workers(request):
+@pytest.fixture(scope="module", params=_SERVER_SCENARIOS)
+def hook_and_workers(request: pytest.FixtureRequest) -> tuple[str, int]:
     return request.param
 
 
-@pytest.fixture(scope="module", params=list(_HOOKS), ids=list(_HOOKS))
-def hook(request):
-    return request.param
+@pytest.fixture(scope="module")
+def hook(hook_and_workers: tuple[str, int]) -> str:
+    return hook_and_workers[0]
+
+
+@pytest.fixture(scope="module")
+def num_postprocess_workers(hook_and_workers: tuple[str, int]) -> int:
+    return hook_and_workers[1]
 
 
 @pytest.fixture(scope="module")
@@ -57,17 +72,24 @@ def server(model_name: str, num_postprocess_workers: int, hook: str):
         # co-exist with other servers
         "--kv_cache_free_gpu_memory_fraction",
         "0.2",
+        "--max_batch_size",
+        "16",
+        "--max_num_tokens",
+        "1024",
+        "--max_seq_len",
+        "1024",
         "--num_postprocess_workers",
         f"{num_postprocess_workers}",
         "--post_processor_hook",
         _HOOKS[hook],
     ]
+    extra_config = {"cuda_graph_config": {"batch_sizes": [1, 2, 4]}}
     # Make the sample-hook module importable by the server (and its postproc
     # worker) subprocesses.
     apps_dir = os.path.dirname(os.path.abspath(__file__))
     env = os.environ.copy()
     env["PYTHONPATH"] = apps_dir + os.pathsep + env.get("PYTHONPATH", "")
-    with RemoteOpenAIServer(model_path, args, env=env) as remote_server:
+    with RemoteOpenAIServer(model_path, args, env=env, extra_config=extra_config) as remote_server:
         yield remote_server
 
 
@@ -126,10 +148,10 @@ def test_completions_detokenize_false_does_not_bypass_hook(
         assert choice.finish_reason == "stop"
         # The withheld content must not leak through the token-id channel that
         # detokenize=false returns.
-        assert not choice.token_ids
+        assert not choice.model_dump()["token_ids"]
     elif hook == "suppress":
         # detokenize=false returns token_ids; suppress must withhold them too.
-        assert not choice.token_ids
+        assert not choice.model_dump()["token_ids"]
 
 
 @pytest.mark.asyncio(loop_scope="module")

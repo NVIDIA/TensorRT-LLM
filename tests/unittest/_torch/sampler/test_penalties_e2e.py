@@ -23,14 +23,14 @@ from utils.llm_data import llm_models_root
 
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
-from tensorrt_llm.executor.result import CompletionOutput, GenerationResult
 from tensorrt_llm.llmapi import CudaGraphConfig, NGramDecodingConfig
 from tensorrt_llm.llmapi import KvCacheConfig as TRT_KvCacheConfig
+from tensorrt_llm.llmapi.engine_client.result import CompletionOutput, GenerationResult
 
 
 @pytest.fixture(scope="module")
 def model_path() -> Path:
-    return llm_models_root() / "llama-models-v2/TinyLlama-1.1B-Chat-v1.0"
+    return llm_models_root() / "Qwen3/Qwen3-0.6B"
 
 
 @dataclass(frozen=True)
@@ -125,7 +125,6 @@ def _create_torch_llm(
         trust_remote_code=True,
         enable_chunked_prefill=True,
         cuda_graph_config=CudaGraphConfig(),
-        sampler_type="TorchSampler",
         kv_cache_config=TRT_KvCacheConfig(enable_block_reuse=False),
         max_num_tokens=128,
         enable_iter_perf_stats=enable_iter_perf_stats,
@@ -137,7 +136,7 @@ def _run_penalty_e2e_cases(
     model_dir: Path,
     cases: list[_PenaltyE2ECase],
 ) -> tuple[dict[str, GenerationResult], dict[str, tuple[int, ...]]]:
-    with _create_torch_llm(model_dir) as llm:
+    with _create_torch_llm(model_dir, max_batch_size=len(cases)) as llm:
         outputs = llm.generate(
             [case.prompt for case in cases],
             sampling_params=[case.sampling_params for case in cases],
@@ -227,6 +226,7 @@ def _assert_completion_penalty_logprobs(
         zip(completion.token_ids, completion.generation_logits, completion.logprobs, strict=True)
     ):
         location = f"{case.name}/step_{step}"
+        assert isinstance(actual_logprobs, dict)
         assert token_id in actual_logprobs, location
         expected_logprobs = _reference_processed_logprobs(
             raw_logits,
@@ -412,7 +412,6 @@ def test_beam_search_penalties_e2e(overlap: bool) -> None:
             weight_loader=DummyWeightLoader(),
             config_loader=DummyConfigLoader(),
         ),
-        sampler_type="TorchSampler",
         max_batch_size=_E2E_BEAM_WIDTH,
         kv_cache_config=TRT_KvCacheConfig(max_tokens=10000),
         max_seq_len=32,

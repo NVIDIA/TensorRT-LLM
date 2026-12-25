@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025–2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 
 import json
 import math
@@ -12,13 +12,18 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import safetensors.torch
 import torch
 import torch.distributed as dist
+from diffusers.utils.torch_utils import randn_tensor
 
 from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod
-from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig, SharedGraphPool
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
-from tensorrt_llm._torch.visual_gen.quantization.ops import quantize_fp8_blockwise, quantize_nvfp4
-from tensorrt_llm._torch.visual_gen.utils import postprocess_video_tensor
+from tensorrt_llm._torch.visual_gen.quantization.ops import (
+    quantize_fp8_blockwise,
+    quantize_fp8_rowwise,
+    quantize_nvfp4,
+)
+from tensorrt_llm._torch.visual_gen.utils import make_noise_generator, postprocess_video_tensor
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.utils.fp8_utils import (
@@ -56,10 +61,11 @@ class _TwoStagePhaseTimer(CudaPhaseTimer):
     """CudaPhaseTimer + the two-stage extras: the stage-2 refinement loop and
     the decode section.
 
-    Inherited marks keep their contract (``denoise`` = the whole stage-1
-    forward; stage 2 folds into ``post_denoise`` on ``PipelineOutput``).
+    ``mark_post_start`` is placed at the decode boundary, so ``denoise``
+    spans stage 1 plus the stage-2 upsample / LoRA bind / refinement loop
+    and ``post_denoise`` is the decode only (matching single-stage models).
     The extra event pair brackets the stage-2 refinement step loop only
-    (upsample / LoRA bind / text-cache prep stay outside).
+    (upsample / LoRA bind / text-cache prep stay outside), for logging.
 
     Event deltas are GPU-stream distances: they include GPU work plus any
     CPU time exposed to the stream, and stay correct under CUDA graphs and
@@ -247,6 +253,7 @@ def _load_lora_deltas(
         if key.endswith(".alpha"):
             base_name = key[: -len(".alpha")]
             alpha_dict[base_name] = tensor.item()
+    raw.clear()
 
     # Build list of prefixes to try stripping, ordered from longest to
     # shortest so we prefer the most specific match.  LoRA checkpoints
@@ -264,8 +271,10 @@ def _load_lora_deltas(
     model_params = {n for n, _ in transformer.named_parameters()}
     deltas: Dict[str, torch.Tensor] = {}
     skipped_non_targets = 0
-    for base_name in down_keys:
-        if base_name not in up_keys:
+    for base_name in list(down_keys.keys()):
+        A = down_keys.pop(base_name)  # (rank, in_features)
+        B = up_keys.pop(base_name, None)  # (out_features, rank)
+        if B is None:
             continue
 
         param_name = _map_lora_param_name(base_name, strip_prefixes)
@@ -273,8 +282,6 @@ def _load_lora_deltas(
             skipped_non_targets += 1
             continue
 
-        A = down_keys[base_name]  # (rank, in_features)
-        B = up_keys[base_name]  # (out_features, rank)
         rank = A.shape[0]
         alpha = alpha_dict.get(base_name, float(rank))
         scale = strength * alpha / rank
@@ -283,7 +290,6 @@ def _load_lora_deltas(
 
     # Fuse separate to_q / to_k / to_v deltas into a single qkv_proj
     # delta when the transformer uses QKV fusion (FUSE_QKV mode).
-    fused_keys: set = set()
     qkv_groups: Dict[str, List[str]] = {}
     for key in list(deltas.keys()):
         for suffix in _QKV_SUFFIXES:
@@ -292,7 +298,7 @@ def _load_lora_deltas(
                 qkv_groups.setdefault(attn_prefix, []).append(key)
                 break
 
-    for attn_prefix, keys in qkv_groups.items():
+    for attn_prefix in qkv_groups:
         q_key = f"{attn_prefix}.to_q"
         k_key = f"{attn_prefix}.to_k"
         v_key = f"{attn_prefix}.to_v"
@@ -304,11 +310,9 @@ def _load_lora_deltas(
         if f"{fused_key}.weight" not in model_params:
             continue
 
-        deltas[fused_key] = torch.cat([deltas[q_key], deltas[k_key], deltas[v_key]], dim=0)
-        fused_keys.update((q_key, k_key, v_key))
-
-    for key in fused_keys:
-        del deltas[key]
+        deltas[fused_key] = torch.cat(
+            [deltas.pop(q_key), deltas.pop(k_key), deltas.pop(v_key)], dim=0
+        )
 
     logger.info(
         f"Loaded {len(deltas)} LoRA deltas from {lora_path} "
@@ -346,23 +350,29 @@ def _dequantize_fp4_weight(
         interleaved_scale.view(padded_rows, padded_cols)
     )
 
-    scale_fp32 = (
-        linear_scale[:out_features, :scale_cols].view(torch.float8_e4m3fn).to(torch.float32)
-    )
-
     device = packed_weight.device
-    high = (packed_weight >> 4) & 0x0F
-    low = packed_weight & 0x0F
-    idx = torch.empty(out_features, in_features, dtype=torch.long, device=device)
-    idx[..., 0::2] = low.long()
-    idx[..., 1::2] = high.long()
-
+    scale_real = (
+        linear_scale[:out_features, :scale_cols].view(torch.float8_e4m3fn).to(torch.float32)
+        * weight_scale_2.float()
+    ).view(out_features, scale_cols, 1)
     e2m1_table = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=device)
-    vals = e2m1_table[idx]
 
-    scale_real = (scale_fp32 * weight_scale_2.float()).view(out_features, scale_cols, 1)
-    vals = vals.view(out_features, scale_cols, block_size) * scale_real
-    return vals.view(out_features, in_features).to(torch.bfloat16)
+    # Dequantize 1024 rows at a time so the index and FP32 temporaries stay
+    # bounded by the chunk size.
+    out = torch.empty((out_features, in_features), dtype=torch.bfloat16, device=device)
+    row_chunk = 1024
+    for r0 in range(0, out_features, row_chunk):
+        r1 = min(r0 + row_chunk, out_features)
+        rows = r1 - r0
+        packed_chunk = packed_weight[r0:r1]
+        low_idx = (packed_chunk & 0x0F).long()
+        high_idx = ((packed_chunk >> 4) & 0x0F).long()
+        vals = torch.empty((rows, in_features), dtype=torch.float32, device=device)
+        vals[:, 0::2] = e2m1_table[low_idx]
+        vals[:, 1::2] = e2m1_table[high_idx]
+        vals.view(rows, scale_cols, block_size).mul_(scale_real[r0:r1])
+        out[r0:r1].copy_(vals)
+    return out
 
 
 def _requantize_fp4_weight(
@@ -413,13 +423,18 @@ def _dequantize_fp8_weight(
 ) -> torch.Tensor:
     """Dequantize FP8 E4M3 weight back to BF16.
 
-    Handles per-tensor scales (scalar), standard float32 block-scale grids,
-    and the packed int32 layout.
+    Handles per-tensor scales (scalar), per-output-row (rowwise) float32
+    scales, standard float32 block-scale grids, and the packed int32
+    layout.
     """
     bf16 = fp8_weight.to(torch.bfloat16)
 
     if weight_scale.numel() == 1:
         return bf16 * weight_scale.float().item()
+
+    if weight_scale.dim() == 1:
+        # Rowwise (per-output-channel) scale: one value per output row.
+        return bf16 * weight_scale.float().to(bf16.device).unsqueeze(1)
 
     out_features, in_features = fp8_weight.shape
 
@@ -443,11 +458,14 @@ def _requantize_fp8_weight(
     repack: bool = False,
     block_size: int = 128,
     per_tensor: bool = False,
+    rowwise: bool = False,
 ) -> tuple:
     """Quantize BF16 weight to FP8 E4M3.
 
     When *per_tensor* is True, a single scalar scale is computed from the
-    tensor-wide absmax.  Otherwise 128x128 block scales are used.
+    tensor-wide absmax. When *rowwise* is True, one scale per output row
+    (per-output-channel) is computed. Otherwise 128x128 block scales are
+    used.
 
     When *repack* is True (block-scale only) the returned weight/scale pair
     is post-processed through ``resmooth_to_fp8_e8m0`` +
@@ -462,6 +480,9 @@ def _requantize_fp8_weight(
         scale = amax / fp8_max
         qw = (bf16_weight.float() / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
         return qw, scale.to(bf16_weight.device)
+
+    if rowwise:
+        return quantize_fp8_rowwise(bf16_weight)
 
     qw, scale = quantize_fp8_blockwise(bf16_weight, block_size)
 
@@ -559,6 +580,7 @@ def _apply_lora_deltas(
                     is_packed = not is_per_tensor and _is_fp8_scale_packed(
                         ws_param.data, out_f, in_f
                     )
+                    is_rowwise = not is_per_tensor and not is_packed and ws_param.data.dim() == 1
 
                     saved_state[param_name] = param.data.clone()
                     saved_state[scale_key] = ws_param.data.clone()
@@ -574,7 +596,9 @@ def _apply_lora_deltas(
                         bf16,
                         repack=is_packed,
                         per_tensor=is_per_tensor,
+                        rowwise=is_rowwise,
                     )
+                    del bf16
                     new_scale = _scale_like(new_scale, ws_param.data)
                     param.data.copy_(qw)
                     ws_param.data.copy_(new_scale)
@@ -824,6 +848,7 @@ class _PersistentLoRAWeightCache:
                     is_packed = not is_per_tensor and _is_fp8_scale_packed(
                         ws_param.data, out_f, in_f
                     )
+                    is_rowwise = not is_per_tensor and not is_packed and ws_param.data.dim() == 1
 
                     bf16 = _dequantize_fp8_weight(
                         param.data,
@@ -835,7 +860,9 @@ class _PersistentLoRAWeightCache:
                         bf16,
                         repack=is_packed,
                         per_tensor=is_per_tensor,
+                        rowwise=is_rowwise,
                     )
+                    del bf16
                     new_scale = _scale_like(new_scale, ws_param.data)
 
                     entries.append(
@@ -957,6 +984,13 @@ class _PersistentLoRAWeightCache:
             counts[entry.precision] = counts.get(entry.precision, 0) + 1
         return counts
 
+    def clear(self) -> None:
+        """Restore original parameter bindings and release all cached merged tensors."""
+        if self._entries:
+            self.bind_original()
+            self._entries.clear()
+        self.applied_count = 0
+
 
 class _LTX2TwoStageCUDAGraphRunner(_LTX2CUDAGraphRunner):
     """CUDA graph runner keyed by LTX-2 two-stage LoRA weight state and the
@@ -969,8 +1003,9 @@ class _LTX2TwoStageCUDAGraphRunner(_LTX2CUDAGraphRunner):
         config: CUDAGraphRunnerConfig,
         lora_state_getter: Callable[[], str],
         topology_getter: Callable[[], str],
+        shared_pool: Optional[SharedGraphPool] = None,
     ) -> None:
-        super().__init__(config)
+        super().__init__(config, shared_pool)
         self._lora_state_getter = lora_state_getter
         self._topology_getter = topology_getter
 
@@ -1085,7 +1120,12 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             CUDAGraphRunnerConfig(use_cuda_graph=True),
             self._current_lora_cuda_graph_state,
             lambda: self.transformer.active_topology,
+            self._get_or_create_cuda_graph_shared_pool(),
         )
+        # Same registration the single-stage pipeline does: without it the
+        # dense-prefix and sparse phases of skip-softmax / Sol-Attn share one
+        # captured graph and the wrong kernel is replayed.
+        self.transformer.register_cuda_graph_extra_key_fns(runner)
         compile_note = " (with torch.compile)" if self.pipeline_config.torch_compile.enable else ""
         logger.info(
             "CUDA graph runner: wrapping LTX-2 two-stage transformer.forward "
@@ -1198,33 +1238,65 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             logger.info(
                 f"Distilled LoRA ready: {len(self._distilled_lora_deltas)} parameter deltas"
             )
+            entries: List[_PersistentLoRAParamState] = []
+            cache: Optional[_PersistentLoRAWeightCache] = None
             try:
-                self._distilled_lora_weight_cache = _PersistentLoRAWeightCache.build(
-                    self.transformer,
-                    self._distilled_lora_deltas,
-                )
+                for _, model in self.transformer_quant_models("transformer"):
+                    cache = _PersistentLoRAWeightCache.build(model, self._distilled_lora_deltas)
+                    entries.extend(cache._entries)
+                self._distilled_lora_weight_cache = _PersistentLoRAWeightCache(entries)
             except torch.cuda.OutOfMemoryError as exc:
+                entries.clear()
+                if cache is not None:
+                    cache._entries.clear()
+                    cache = None
+                if self._transformer_quant_dispatchers:
+                    raise
                 logger.warning(
                     "Persistent LTX-2 LoRA weights disabled after CUDA OOM "
                     f"during cache build: {exc}"
                 )
-                torch.cuda.empty_cache()
                 self._distilled_lora_weight_cache = None
             else:
                 self._distilled_lora_weight_cache.bind_original()
+                if self._distilled_lora_weight_cache.applied_count > 0:
+                    # Persistent GPU weight cache replaces per-request delta merges;
+                    # drop the multi-GiB CPU FP32 delta dict so host RAM is reclaimed.
+                    self._distilled_lora_deltas.clear()
                 logger.info(
                     "Persistent LTX-2 LoRA weights ready: "
                     f"{self._distilled_lora_weight_cache.applied_count} params, "
                     f"precision_counts={self._distilled_lora_weight_cache.precision_counts()}"
                 )
+            if self._distilled_lora_weight_cache is None:
+                # Run after the except block exits so exc.__traceback__ no longer
+                # retains build()'s local partial entries.
+                torch.cuda.empty_cache()
         self._assert_cuda_graph_safe_lora_bindings()
+
+    def cleanup(self) -> None:
+        """Release CUDA graphs first, then free persistent LoRA weight cache and deltas."""
+        super().cleanup()
+        cache = getattr(self, "_distilled_lora_weight_cache", None)
+        if cache is not None:
+            cache.clear()
+            self._distilled_lora_weight_cache = None
+        deltas = getattr(self, "_distilled_lora_deltas", None)
+        if isinstance(deltas, dict):
+            deltas.clear()
 
     # ------------------------------------------------------------------
     # Inference entry point
     # ------------------------------------------------------------------
 
+    def _validate_quant_ignore_steps(self, num_steps: int) -> None:
+        if not getattr(self, "_quant_ignore_step_offset", 0):
+            num_steps += len(STAGE_2_DISTILLED_SIGMA_VALUES) - 1
+        super()._validate_quant_ignore_steps(num_steps)
+
     def infer(self, req):
         extra = req.params.extra_params or {}
+        refs = req.params.image_reference
         return self.forward(
             prompt=req.prompt,
             negative_prompt=req.params.negative_prompt,
@@ -1238,7 +1310,7 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             output_type=extra["output_type"],
             guidance_rescale=extra["guidance_rescale"],
             max_sequence_length=req.params.max_sequence_length,
-            image=req.params.image,
+            image=refs[0].content if refs else None,
             image_cond_strength=extra["image_cond_strength"],
             stg_scale=extra["stg_scale"],
             stg_blocks=extra["stg_blocks"],
@@ -1356,8 +1428,6 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
         audio_latents = out.audio  # (B, C, F_aud, M) or None
         assert video_latents is not None, "stage-1 latents missing on this rank"
 
-        timer.mark_post_start()
-
         # ================================================================
         # Stage 2: spatial upsample + refinement denoise — all ranks, collectively
         # ================================================================
@@ -1373,6 +1443,7 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
         # built at load time. Stage 2 only rebinds pointers and FP4 quant_method
         # state, so no per-request clone, merge, or unmerge math is needed.
         self._assert_cuda_graph_safe_lora_bindings()
+        transformers = [model for _, model in self.transformer_quant_models("transformer")]
         lora_cache = self._distilled_lora_weight_cache
         using_persistent_lora = lora_cache is not None
         saved_lora_state: Dict[str, Any] = {}
@@ -1407,7 +1478,8 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                 # attention stacks (the key reads active_topology). It precedes
                 # prepare_text_cache (topology-dependent) inside
                 # _refinement_denoise and is restored in the finally below.
-                self.transformer.set_ulysses_topology(is_stage2=True)
+                for model in transformers:
+                    model.set_ulysses_topology(is_stage2=True)
                 if self.rank == 0:
                     vgm = self.pipeline_config.visual_gen_mapping
                     logger.info(
@@ -1415,23 +1487,25 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                         f"uly{vgm.ulysses_size} to uly {self.transformer._sharder_s2.size} "
                         "(there is no cfg in stage 2)"
                     )
-            video_latents, audio_latents = self._refinement_denoise(
-                video_latents=video_latents,
-                audio_latents=audio_latents,
-                prompt=prompt,
-                height=height,
-                width=width,
-                num_frames=num_frames,
-                frame_rate=frame_rate,
-                seed=seed,
-                max_sequence_length=max_sequence_length,
-                image=image,
-                image_cond_strength=image_cond_strength,
-                timer=timer,
-            )
+            with self.transformer_quant_stage(ignore_steps_offset=len(self.scheduler.timesteps)):
+                video_latents, audio_latents = self._refinement_denoise(
+                    video_latents=video_latents,
+                    audio_latents=audio_latents,
+                    prompt=prompt,
+                    height=height,
+                    width=width,
+                    num_frames=num_frames,
+                    frame_rate=frame_rate,
+                    seed=seed,
+                    max_sequence_length=max_sequence_length,
+                    image=image,
+                    image_cond_strength=image_cond_strength,
+                    timer=timer,
+                )
         finally:
             if self.transformer._has_stage2:
-                self.transformer.set_ulysses_topology(is_stage2=False)
+                for model in transformers:
+                    model.set_ulysses_topology(is_stage2=False)
             if using_persistent_lora:
                 lora_cache.bind_original()
                 self._lora_cuda_graph_state = "original"
@@ -1465,6 +1539,9 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                 logger.info("Un-merged distilled LoRA after stage 2")
             else:
                 self._lora_cuda_graph_state = "original"
+
+        # Denoise (stage 1 + stage 2) complete; decode is the post phase.
+        timer.mark_post_start()
 
         # ================================================================
         # Decode
@@ -1598,7 +1675,7 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             (video_latents, audio_latents) in 5-D un-patchified form.
         """
         logger.info("Stage 2: refinement denoising...")
-        generator = torch.Generator(device=self.device).manual_seed(seed)
+        generator = make_noise_generator(seed, self.device)
 
         # --- Text conditioning: reuse Stage 1 encoder output ---
         # Gemma3 + Connector outputs depend only on prompt text, not on
@@ -1626,7 +1703,8 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             sample_rate=getattr(self, "audio_sampling_rate", 16000),
             hop_length=getattr(self, "audio_hop_length", 160),
         )
-        self.transformer.configure_audio_ulysses(audio_shape.frames)
+        for _, model in self.transformer_quant_models("transformer"):
+            model.configure_audio_ulysses(audio_shape.frames)
 
         # --- Video: patchify, positions ---
         v_latents = self.video_patchifier.patchify(video_latents)
@@ -1661,7 +1739,12 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             )
             clean_latent = self.video_patchifier.patchify(full_clean)
 
-            noise_5d = torch.randn_like(video_latents)
+            noise_5d = randn_tensor(
+                video_latents.shape,
+                generator=generator,
+                device=video_latents.device,
+                dtype=video_latents.dtype,
+            )
             mask_5d = torch.ones(
                 1,
                 1,
@@ -1697,16 +1780,21 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
         #   z_t = noise * sigma + clean * (1 - sigma)
         # This matches the reference GaussianNoiser, NOT additive noise.
         sigma_0 = sigmas[0]
-        v_noise = torch.randn_like(v_latents, generator=generator)
+        v_noise = randn_tensor(
+            v_latents.shape, generator=generator, device=v_latents.device, dtype=v_latents.dtype
+        )
         v_working = v_noise * sigma_0 + v_latents * (1.0 - sigma_0)
 
         a_working = a_latents
         if a_working is not None:
-            a_noise = torch.randn_like(a_working, generator=generator)
+            a_noise = randn_tensor(
+                a_working.shape, generator=generator, device=a_working.device, dtype=a_working.dtype
+            )
             a_working = a_noise * sigma_0 + a_working * (1.0 - sigma_0)
 
         # --- Pre-compute static preproc (context, PE, KV) for Stage 2 ---
-        _s2_static = self.transformer.prepare_text_cache(
+        _s2_static = self.prepare_transformer_inputs(
+            "prepare_text_cache",
             video_context=video_embeds,
             video_context_mask=connector_mask,
             video_positions=video_positions,
@@ -1759,8 +1847,9 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                 vel_v, vel_a = self.transformer(
                     video=video_mod,
                     audio=audio_mod,
-                    text_cache=_s2_static,
+                    text_cache=self.resolve_transformer_inputs(_s2_static),
                     step_index=i,
+                    timestep=timestep,
                 )
 
                 # Video: velocity → x0 → post-process → Euler step

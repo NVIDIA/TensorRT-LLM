@@ -20,29 +20,17 @@ from typing import Callable
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
+from test_common.visual_gen import record_token_tags
 
-try:
-    import sys
-    from pathlib import Path
+from tensorrt_llm._torch.visual_gen.config import (
+    DiffusionModelConfig,
+    create_attention_metadata_state,
+)
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig
 
-    from tensorrt_llm._torch.visual_gen.config import (
-        DiffusionModelConfig,
-        create_attention_metadata_state,
-    )
-    from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
-
-    # Spawn distributed workers via a helper that retries with a fresh master
-    # port when the c10d rendezvous TCPStore loses the bind race (EADDRINUSE).
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from _visual_gen_dist_utils import spawn_with_retry
-
-    from tensorrt_llm.models.modeling_utils import QuantConfig
-    from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig
-
-    MODULES_AVAILABLE = True
-except ImportError:
-    MODULES_AVAILABLE = False
+from ._worker_pool import run_distributed
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -57,51 +45,12 @@ def _cleanup_mpi_env():
 # =============================================================================
 
 
-def init_distributed_worker(rank: int, world_size: int, backend: str = "nccl", port: int = 29500):
-    """Initialize distributed environment for a worker process."""
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    os.environ["RANK"] = str(rank)
-    os.environ["WORLD_SIZE"] = str(world_size)
-
-    torch.cuda.set_device(rank % torch.cuda.device_count())
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
-
-
-def cleanup_distributed():
-    """Clean up distributed environment."""
-    if dist.is_initialized():
-        dist.destroy_process_group()
-
-
-def _distributed_worker(rank, world_size, backend, test_fn, port):
-    """Worker function that runs in each process. Module-level for pickling."""
-    try:
-        init_distributed_worker(rank, world_size, backend, port)
-        test_fn(rank, world_size)
-    except Exception as e:
-        print(f"Rank {rank} failed with error: {e}")
-        raise
-    finally:
-        cleanup_distributed()
-
-
 def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool = True):
     """Run a test function in a distributed environment."""
-    if not MODULES_AVAILABLE:
-        pytest.skip("Required modules not available")
-
     if use_cuda and torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
-
-    backend = "nccl" if use_cuda else "gloo"
-    spawn_with_retry(
-        lambda port: mp.spawn(
-            _distributed_worker,
-            args=(world_size, backend, test_fn, port),
-            nprocs=world_size,
-            join=True,
-        )
+    run_distributed(
+        world_size, test_fn, dist_backend="nccl" if use_cuda else "gloo", preload=("tensorrt_llm",)
     )
 
 
@@ -190,6 +139,11 @@ def _stabilize_model_weights(model):
                 p.data.uniform_(-0.01, 0.01)
 
 
+def _rank_major_tags(txt_seq: int, img_seq: int, world_size: int) -> list:
+    """Tags after the all-to-all: the [text | image] shards of each rank in rank order."""
+    return ([1] * (txt_seq // world_size) + [0] * (img_seq // world_size)) * world_size
+
+
 # =============================================================================
 # FLUX.1 test logic functions (module-level for pickling)
 # =============================================================================
@@ -226,7 +180,8 @@ def _logic_flux1_ulysses_forward(rank, world_size):
     img_ids = torch.randn(img_seq, 3, device=device)
     txt_ids = torch.randn(txt_seq, 3, device=device)
 
-    with torch.no_grad():
+    tags = []
+    with torch.no_grad(), record_token_tags(tags):
         output = model(
             hidden_states=hidden_states,
             encoder_hidden_states=encoder_hidden_states,
@@ -235,6 +190,8 @@ def _logic_flux1_ulysses_forward(rank, world_size):
             img_ids=img_ids,
             txt_ids=txt_ids,
         )
+    expected = _rank_major_tags(txt_seq, img_seq, world_size)
+    assert tags and all(t == expected for t in tags)
 
     sample = output["sample"]
     # Output should have full image sequence (gathered)
@@ -346,7 +303,8 @@ def _logic_flux2_ulysses_forward(rank, world_size):
     img_ids = torch.randn(img_seq, 4, device=device)
     txt_ids = torch.randn(txt_seq, 4, device=device)
 
-    with torch.no_grad():
+    tags = []
+    with torch.no_grad(), record_token_tags(tags):
         output = model(
             hidden_states=hidden_states,
             encoder_hidden_states=encoder_hidden_states,
@@ -354,6 +312,8 @@ def _logic_flux2_ulysses_forward(rank, world_size):
             img_ids=img_ids,
             txt_ids=txt_ids,
         )
+    expected = _rank_major_tags(txt_seq, img_seq, world_size)
+    assert tags and all(t == expected for t in tags)
 
     sample = output["sample"]
     # Output should have full image sequence (gathered), out_channels=128

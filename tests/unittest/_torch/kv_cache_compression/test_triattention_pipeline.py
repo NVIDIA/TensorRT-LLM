@@ -15,25 +15,20 @@
 
 """Unit tests for the TriAttention compression-manager pipeline.
 
-Config, construction, eviction lifecycle, page-table staging, and admission-sized
+Config, construction, eviction lifecycle, and admission-sized
 score state; the manager publishes evicted counts via
 ``LlmRequest.py_num_compressed_tokens``. Draft contracts live in
 ``test_triattention_draft_cocompaction.py``.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
-from conftest import make_bare_staging as _make_bare_staging
-from conftest import make_fake_v2 as _make_fake_v2
-from conftest import make_request as _make_request
-from conftest import make_staging_manager as _make_staging_manager
-from conftest import make_test_pretrained_config as _make_test_pretrained_config
-from conftest import make_tri_config as _make_tri_config
-from conftest import make_triattention as _make_triattention
-from conftest import mocked_eviction_internals as _mocked_eviction_internals
+
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_dense_kv_layout
 
 # TriAttention lives in the kv_cache_compression package. It exposes only the
 # compression manager -- no attention classes or KV-cache-manager subclass.
@@ -47,6 +42,14 @@ from tensorrt_llm._torch.pyexecutor._util import (
     create_kv_cache_compression_manager,
     validate_kv_cache_compression_compatibility,
 )
+from tensorrt_llm.mapping import Mapping
+
+from .conftest import make_fake_v2 as _make_fake_v2
+from .conftest import make_request as _make_request
+from .conftest import make_test_pretrained_config as _make_test_pretrained_config
+from .conftest import make_tri_config as _make_tri_config
+from .conftest import make_triattention as _make_triattention
+from .conftest import mocked_eviction_internals as _mocked_eviction_internals
 
 
 @pytest.fixture
@@ -65,44 +68,144 @@ def flat_calibration_pt(tmp_path):
 
 def _make_hf_config(**values):
     """Expose the normalized Hugging Face text-config contract."""
-    text_config = SimpleNamespace(to_dict=lambda: dict(values))
+    text_config = SimpleNamespace(**values, to_dict=lambda: dict(values))
     return SimpleNamespace(get_text_config=lambda: text_config)
 
 
+def _factory_model_engine(pretrained_config: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        mapping=Mapping(),
+        spec_config=None,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=pretrained_config,
+                quant_config=None,
+                attn_backend="TRTLLM",
+            )
+        ),
+    )
+
+
 class TestConfigAndFactory:
-    def test_factory_allows_block_reuse_and_propagates_config_fields(self):
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("source", ["target", "draft", "layer", "draft_layer"])
+    def test_rejects_vanilla_before_calibration(self, source):
+        from tensorrt_llm._torch.attention.backends import VanillaAttention
+
+        engine = _factory_model_engine(_make_hf_config(num_key_value_heads=1))
+        model = engine.model
+        model.draft_config = SimpleNamespace(attn_backend="TRTLLM")
+        config = model.draft_config if source.startswith("draft") else model.model_config
+        if source.endswith("layer"):
+            layer = SimpleNamespace(layer_idx=0, attn_backend="VANILLA")
+            if source == "draft_layer":
+                layer = SimpleNamespace(layer_idx=0, attn=mock.Mock(spec=VanillaAttention))
+            config.extra_attrs = {"attn_layers": {"0": lambda: layer}}
+        else:
+            config.attn_backend = "vanilla"
+        with (
+            mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True),
+            mock.patch.object(TriAttentionCompressionManager, "_load_calibration") as load,
+            pytest.raises(ValueError, match="VANILLA"),
+        ):
+            create_kv_cache_compression_manager(
+                _make_tri_config(),
+                model_engine=engine,
+                kv_cache_config=SimpleNamespace(enable_block_reuse=False),
+            )
+        load.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_pp_rejects_local_vanilla_before_cache_ownership(self):
+        config = _make_hf_config(num_hidden_layers=2, num_key_value_heads=1)
+        engine = _factory_model_engine(config)
+        layer = SimpleNamespace(layer_idx=0, attn_backend="VANILLA")
+        engine.model.model_config.extra_attrs = {"attn_layers": {"0": lambda: layer}}
+        cache = _make_fake_v2()
+        cache.mapping = Mapping(world_size=2, pp_size=2)
+        method = TriAttentionCompressionManager(
+            _make_tri_config(eviction_mode="per_layer_perhead"),
+            pretrained_config=config,
+            model=engine.model,
+            mapping=cache.mapping,
+        )
+        with pytest.raises(ValueError, match="VANILLA at layer 0"):
+            method.bind_kv_cache_managers(cache)
+        cache.get_buffers.assert_not_called()
+        assert not cache.kv_compression_manages_history
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        "mode,options,error",
+        [
+            ("union", {"cp_size": 2}, "does not support cp"),
+            ("union", {"pp_size": 2}, "pipeline parallelism"),
+            ("per_head", {"pp_size": 2}, "pipeline parallelism"),
+            ("per_layer_perhead", {"pp_size": 2}, None),
+            ("per_head", {"tp_size": 2}, "replicated KV heads"),
+            ("per_layer_perhead", {"tp_size": 2}, "replicated KV heads"),
+            ("union", {"tp_size": 2}, None),
+            ("per_head", {"tp_size": 2, "enable_attention_dp": True}, None),
+        ],
+    )
+    def test_parallelism_before_calibration(self, mode, options, error):
+        engine = _factory_model_engine(_make_hf_config(num_hidden_layers=2, num_key_value_heads=1))
+        engine.mapping = Mapping(world_size=2, **options)
+        with (
+            mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True),
+            mock.patch.object(TriAttentionCompressionManager, "_load_calibration") as load,
+            pytest.raises(ValueError, match=error) if error else nullcontext(),
+        ):
+            create_kv_cache_compression_manager(
+                _make_tri_config(eviction_mode=mode),
+                model_engine=engine,
+                kv_cache_config=SimpleNamespace(enable_block_reuse=False),
+            )
+        assert load.called == (error is None)
+
+    def test_factory_allows_block_reuse_and_propagates_config_fields(self) -> None:
         # The factory contract is independent of GPU-owned persistent buffers.
         fake_v2 = _make_fake_v2(enable_block_reuse=True)
         cfg = _make_tri_config(budget=32, beta=16, eviction_mode="per_head")
-        validate_kv_cache_compression_compatibility(
-            cfg,
-            SimpleNamespace(enable_block_reuse=True),
-            None,
-        )
+        pretrained_config = _make_test_pretrained_config()
         with (
             mock.patch(
                 "tensorrt_llm._torch.pyexecutor._util.is_sm_100f",
                 return_value=True,
             ),
-            mock.patch.object(
-                TriAttentionCompressionManager, "_initialize_eviction_state"
-            ) as initialize,
+            mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv") as initialize,
         ):
             mgr = create_kv_cache_compression_manager(
                 cfg,
-                kv_cache_manager=fake_v2,
-                pretrained_config=_make_test_pretrained_config(),
+                model_engine=_factory_model_engine(pretrained_config),
+                kv_cache_config=SimpleNamespace(enable_block_reuse=True),
             )
+            mgr.bind_kv_cache_managers(fake_v2)
         assert isinstance(mgr, TriAttentionCompressionManager)
         assert mgr.budget == 32
         assert mgr.beta == 16
         assert mgr.eviction_mode == "per_head"
+        assert mgr.pretrained_config is pretrained_config
         assert mgr.kv_cache_manager is fake_v2
         assert fake_v2.kv_compression_manages_history
         assert cfg.changes_physical_kv_length
         assert cfg.supports_block_reuse()
         assert not cfg.supports_speculative_decoding()
-        initialize.assert_called_once_with()
+        initialize.assert_called_once()
+
+        # The selector limit applies to both single-request and batch execution.
+        # Reject unsupported budgets before calibration I/O, while accepting the boundary.
+        with mock.patch.object(TriAttentionCompressionManager, "_load_calibration") as load:
+            with pytest.raises(ValueError, match="budget must be at most 16384"):
+                TriAttentionCompressionManager(
+                    _make_tri_config(budget=16385), pretrained_config=pretrained_config
+                )
+            load.assert_not_called()
+            supported = TriAttentionCompressionManager(
+                _make_tri_config(budget=16384), pretrained_config=pretrained_config
+            )
+            assert supported.budget == 16384
+            load.assert_called_once_with()
 
 
 class TestTriAttentionCompressionManager:
@@ -260,9 +363,9 @@ class TestCompressedTokenPublication:
         manager.kv_cache_manager.kv_cache_map = {7: cache}
 
         with _mocked_eviction_internals(manager) as internals:
-            manager._evict_due_requests(SimpleNamespace(generation_requests=[request]))
+            manager.on_generation_step_end(SimpleNamespace(generation_requests=[request]))
 
-        internals.execute.assert_not_called()
+        internals.assert_not_called()
         assert request.py_num_compressed_tokens == 0
         cache.resize.assert_not_called()
 
@@ -275,7 +378,7 @@ class TestEvictionLifecycle:
             context_requests_last_chunk=[],
             generation_requests=[_make_request(7)],
         )
-        with mock.patch.object(manager, "_evict_due_requests") as evict_due:
+        with mock.patch.object(manager, "on_generation_step_end") as evict_due:
             manager.prepare_resources(batch)
             evict_due.assert_not_called()
 
@@ -285,8 +388,6 @@ class TestEvictionLifecycle:
 
     @staticmethod
     def _make_due_decode_request(seq_len, *, num_extra_kv_tokens=0, kv_reserve_draft_tokens=0):
-        # The growth and protected-tail capacity constants snapshot the
-        # manager at construction, so the reserve widths are set up front.
         request = _make_request(
             7,
             py_prompt_len=1024,
@@ -295,27 +396,21 @@ class TestEvictionLifecycle:
         batch = SimpleNamespace(generation_requests=[request])
         fake_v2 = _make_fake_v2()
         fake_v2.num_extra_kv_tokens = num_extra_kv_tokens
-        fake_v2._kv_reserve_draft_tokens = kv_reserve_draft_tokens
-        with mock.patch.object(TriAttentionCompressionManager, "_initialize_eviction_state"):
+        fake_v2._generation_kv_capacity_headroom = num_extra_kv_tokens + 1 + kv_reserve_draft_tokens
+        with mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv"):
             mgr = TriAttentionCompressionManager(
                 _make_tri_config(budget=8),
-                fake_v2,
                 pretrained_config=_make_test_pretrained_config(),
             )
+            mgr.bind_kv_cache_managers(fake_v2)
         cache = SimpleNamespace(
             capacity=seq_len,
             history_length=1024,
             is_active=True,
             resize=mock.Mock(return_value=True),
         )
-        mgr.kv_cache_manager = SimpleNamespace(
-            get_buffers=lambda *args, **kwargs: None,
-            kv_cache_map={7: cache},
-            pp_layers=[0, 1],
-            _stream=mock.Mock(),
-            num_extra_kv_tokens=num_extra_kv_tokens,
-            _kv_reserve_draft_tokens=kv_reserve_draft_tokens,
-        )
+        fake_v2.kv_cache_map = {7: cache}
+        fake_v2._stream = mock.Mock()
         mgr.beta = 128
         mgr.budget = 4096
         mgr._selection_width_capacity = mgr.budget + mgr.beta + 1
@@ -337,18 +432,18 @@ class TestEvictionLifecycle:
         batch = SimpleNamespace(generation_requests=[first_request, second_request])
 
         with _mocked_eviction_internals(manager) as internals:
-            manager._evict_due_requests(batch)
+            manager.on_generation_step_end(batch)
             # Only the active request launched in the first round.
-            eviction_requests = internals.execute.call_args.args[0]
+            eviction_requests = internals.call_args.args[0]
             assert [item.request.py_request_id for item in eviction_requests] == [7]
             assert second_request.py_num_compressed_tokens == 0
 
             second_cache.is_active = True
             # Resumption executes one more token before the next final update.
             second_cache.capacity += 1
-            manager._evict_due_requests(SimpleNamespace(generation_requests=[second_request]))
+            manager.on_generation_step_end(SimpleNamespace(generation_requests=[second_request]))
 
-        resumed = internals.execute.call_args.args[0]
+        resumed = internals.call_args.args[0]
         assert [item.request.py_request_id for item in resumed] == [8]
         assert second_request.py_num_compressed_tokens == 129
         second_cache.resize.assert_called_once_with(1024 + 4096, None)
@@ -358,9 +453,9 @@ class TestEvictionLifecycle:
 
         with _mocked_eviction_internals(manager) as internals:
             with pytest.raises(RuntimeError, match="selection width"):
-                manager._evict_due_requests(batch)
+                manager.on_generation_step_end(batch)
 
-        internals.execute.assert_not_called()
+        internals.assert_not_called()
 
     # Accepted draft tokens may cross the same cadence boundary; they do not
     # change the fixed overlap reservation.
@@ -382,19 +477,19 @@ class TestEvictionLifecycle:
         cache.capacity = confirmed + tail
         mgr.on_generation_step_begin(SimpleNamespace(generation_requests=[request]))
         draft_manager = _make_fake_v2(is_draft=True)
-        draft_cache = SimpleNamespace(is_active=True, resize=mock.Mock(return_value=True))
+        draft_cache = SimpleNamespace(
+            is_active=True, capacity=confirmed + 1, resize=mock.Mock(return_value=True)
+        )
         draft_manager.kv_cache_map = {7: draft_cache}
         draft_manager._stream = mock.Mock()
         mgr.draft_kv_cache_manager = draft_manager
-        # Injected post-construction: mirror the ctor-cached manager-lifetime tail.
-        mgr._draft_protected_tail_capacity = 1
 
         with _mocked_eviction_internals(mgr) as internals:
-            mgr._evict_due_requests(batch)
+            mgr.on_generation_step_end(batch)
 
         # Tail excluded from the source length; keep target = prompt + budget.
-        internals.execute.assert_called_once()
-        (launched,) = internals.execute.call_args.args[0]
+        internals.assert_called_once()
+        (launched,) = internals.call_args.args[0]
         assert launched.request is request
         assert launched.target_cache is cache
         assert launched.draft_cache is draft_cache
@@ -428,27 +523,74 @@ class TestEvictionLifecycle:
         )
 
         with _mocked_eviction_internals(manager) as internals:
-            manager._evict_due_requests(SimpleNamespace(generation_requests=[request]))
+            manager.on_generation_step_end(SimpleNamespace(generation_requests=[request]))
 
-        eviction_requests = internals.execute.call_args.args[0]
+        eviction_requests = internals.call_args.args[0]
         assert eviction_requests[0].source_length == physical_confirmed
         assert request.py_num_compressed_tokens == (
             compressed_tokens + physical_confirmed - 1024 - manager.budget
         )
         cache.resize.assert_called_once_with(1024 + manager.budget, None)
 
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("appended", [0, 1, 2])
+    def test_shared_manager_scores_only_full_target_layers(self, appended):
+        from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
+
+        target = _make_fake_v2(num_layers=2 + appended)
+        target._legacy_draft_layer_ids = set(target.pp_layers[2:])
+        if appended:
+            with pytest.raises(ValueError, match="eviction_mode='union'"):
+                _make_triattention(eviction_mode="per_head").bind_kv_cache_managers(target)
+        method = _make_triattention()
+        method._attention_windows = {0: 4, 1: None}
+        method._calibration_q_real[1].fill_(1.0)
+        with (
+            mock.patch.object(triattention, "DenseKVCompaction") as copy,
+            mock.patch.object(
+                triattention, "build_score_pipeline", return_value=(None, None)
+            ) as score,
+            mock.patch.object(method, "_warmup_eviction"),
+        ):
+            method.bind_kv_cache_managers(target)
+        moved = copy.call_args.args[2]
+        assert moved.global_layer_ids == tuple(target.pp_layers)
+        assert moved.sliding_layers == {4: (0,)}
+        assert score.call_args.args[0].global_layer_ids == (1,)
+        assert score.call_args.args[0].layer_pool_ids == (1,)
+        assert score.call_args.kwargs["q_real"][0].eq(1.0).all()
+
+    @pytest.mark.cpu_only
+    def test_separate_draft_uses_its_own_window_for_overlapping_layer_ids(self):
+        manager = _make_triattention()
+        target = _make_fake_v2(num_layers=2)
+        draft = _make_fake_v2(is_draft=True)
+        # Both caches have layer 0, but only the target's layer slides.
+        manager._attention_windows = {0: 4, 1: None}
+        draft.max_attention_window_vec = [None]
+        with mock.patch.object(manager, "_initialize_dense_kv") as initialize:
+            manager.bind_kv_cache_managers(target, draft)
+            target_layout, draft_layout = initialize.call_args.args
+            assert target_layout.sliding_layers == {4: (0,)}
+            assert not draft_layout.sliding_layers
+
+        draft.max_attention_window_vec = [4]
+        with pytest.raises(ValueError, match="draft compaction"):
+            manager.bind_kv_cache_managers(target, draft)
+
     @pytest.mark.parametrize("spec_mode", ["mtp", "eagle3"])
     def test_one_model_draft_co_compression_is_accepted(self, spec_mode):
         draft_manager = _make_fake_v2(is_draft=True)
-        with mock.patch.object(TriAttentionCompressionManager, "_initialize_eviction_state"):
-            TriAttentionCompressionManager(
+        method = _make_triattention(eviction_mode="per_layer_perhead")
+        with pytest.raises(ValueError, match="eviction_mode='union'"):
+            method.bind_kv_cache_managers(_make_fake_v2(), draft_manager)
+        with mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv"):
+            manager = TriAttentionCompressionManager(
                 _make_tri_config(budget=8),
-                _make_fake_v2(),
-                draft_kv_cache_manager=draft_manager,
                 pretrained_config=_make_test_pretrained_config(),
             )
+            manager.bind_kv_cache_managers(_make_fake_v2(), draft_manager)
 
-        from tensorrt_llm._torch.pyexecutor._util import validate_kv_cache_compression_compatibility
         from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, MTPDecodingConfig
 
         spec_config = (
@@ -457,15 +599,18 @@ class TestEvictionLifecycle:
             else Eagle3DecodingConfig(
                 max_draft_len=1,
                 speculative_model="draft",
-                eagle3_one_model=True,
             )
         )
 
-        validate_kv_cache_compression_compatibility(
-            _make_tri_config(budget=8),
-            SimpleNamespace(enable_block_reuse=False),
-            spec_config,
-        )
+        with mock.patch(
+            "tensorrt_llm._torch.pyexecutor._util.is_sm_100f",
+            return_value=True,
+        ):
+            validate_kv_cache_compression_compatibility(
+                _make_tri_config(budget=8),
+                SimpleNamespace(enable_block_reuse=False),
+                spec_config,
+            )
 
 
 class TestFixedScoreMetadata:
@@ -474,88 +619,10 @@ class TestFixedScoreMetadata:
         triattention = _make_triattention(budget=4, eviction_mode="union", normalize_scores=False)
         assert triattention.normalize_scores is True
 
-    def test_bulk_page_table_copy_snapshots_on_current_stream(self):
-        """Snapshot and order bulk page-table copies on the caller's current stream."""
-        device = torch.device("cuda", torch.cuda.current_device())
-        current_stream = torch.cuda.current_stream(device)
-        host_table = torch.zeros(
-            1,
-            2,
-            2,
-            12,
-            dtype=torch.int32,
-            device="cpu",
-            pin_memory=True,
-        )
-        host_table[0, 0, 0, :5] = torch.tensor([3, 4, 5, 6, 7], dtype=torch.int32)
-        host_table[0, 1, 0, :5] = torch.tensor([8, 9, 10, 11, 12], dtype=torch.int32)
-        selected_slot = [0]
-
-        def gather_k_block_offsets(source, destination, request_ids, num_blocks):
-            assert request_ids == [7]
-            destination[:, :1, 0, :num_blocks].copy_(
-                source[:, selected_slot[0], 0, :num_blocks].unsqueeze(1)
-            )
-
-        gather = mock.Mock(side_effect=gather_k_block_offsets)
-        staging = _make_bare_staging(device, max_requests=1, staged_blocks_per_seq=8)
-        manager = _make_staging_manager(host_table, gather, current_stream)
-
-        def stage_once():
-            # Raises on any staging failure; success returns None.
-            with torch.cuda.stream(current_stream):
-                staging._stage_block_offset_snapshot(
-                    manager,
-                    [7],
-                    staging._block_offsets_host,
-                    staging._block_offsets_device,
-                )
-
-        # Round 1: mutate the host table and the slot assignment right after
-        # staging. The staged result must still reflect the gathered snapshot.
-        with mock.patch.object(
-            torch,
-            "index_select",
-            side_effect=AssertionError("page-table staging used torch.index_select"),
-        ):
-            stage_once()
-        assert staging._block_offsets_host.shape == (1, 1, 2, 8)
-        host_table[0, 0, 0, :5] = torch.tensor([13, 14, 15, 16, 17], dtype=torch.int32)
-        selected_slot[0] = 1
-        current_stream.synchronize()
-
-        assert staging._block_offsets_device[0, 0, 0, :5].tolist() == [6, 8, 10, 12, 14]
-        assert staging._block_offsets_device[0, 0, 1, :5].tolist() == [7, 9, 11, 13, 15]
-
-        # Round 2: same contract on a re-staged request group.
-        host_table[0, 0, 0, :5] = torch.tensor([18, 19, 20, 21, 22], dtype=torch.int32)
-        selected_slot[0] = 0
-        stage_once()
-        host_table[0, 0, 0, :5] = torch.tensor([23, 24, 25, 26, 27], dtype=torch.int32)
-        selected_slot[0] = 1
-        current_stream.synchronize()
-
-        assert staging._block_offsets_device[0, 0, 0, :5].tolist() == [36, 38, 40, 42, 44]
-        assert staging._block_offsets_device[0, 0, 1, :5].tolist() == [37, 39, 41, 43, 45]
-
-        # Round 3: a consumer queued before restaging sees the prior table.
-        selected_slot[0] = 0
-        snapshot = torch.empty_like(staging._block_offsets_device)
-        snapshot.copy_(staging._block_offsets_device)
-
-        stage_once()
-        current_stream.synchronize()
-
-        assert snapshot[0, 0, 0, :5].tolist() == [36, 38, 40, 42, 44]
-        assert staging._block_offsets_device[0, 0, 0, :5].tolist() == [46, 48, 50, 52, 54]
-
 
 class TestKernelMaskedSwa:
-    @pytest.mark.parametrize("budget,fits_window", [(128, True), (127, False)])
-    def test_attention_layers_use_local_config_and_validate_window(self, budget, fits_window):
-        mgr = _make_triattention()
-        mgr.budget = budget
-        mgr._global_layers = [0, 1, 2, 3]
+    def test_attention_layers_use_local_config_and_validate_window(self):
+        cache = _make_fake_v2(num_layers=4)
         config = _make_hf_config(
             layer_types=[
                 "sliding_attention",
@@ -566,15 +633,86 @@ class TestKernelMaskedSwa:
             sliding_window=128,
         )
 
-        mgr.pretrained_config = config
+        layout = build_dense_kv_layout(cache, model_config=config.get_text_config())
+        assert layout.dense_layers == (1, 3)
+        assert layout.sliding_layers == {128: (0, 2)}
+        cache.max_attention_window_vec = [130, None, 130, None]
+        assert build_dense_kv_layout(
+            cache, model_config=config.get_text_config()
+        ).sliding_layers == {128: (0, 2)}
+        cache.max_attention_window_vec[0] = 64
+        with pytest.raises(ValueError, match="retention"):
+            build_dense_kv_layout(cache, model_config=config.get_text_config())
+        cache.max_attention_window_vec[0] = 130
+        method = _make_triattention(budget=127)
+        method.pretrained_config = config
+        with pytest.raises(ValueError, match="budget=127"):
+            method.bind_kv_cache_managers(cache)
 
-        if not fits_window:
-            # The decode budget must cover the kernel-masked SWA window.
-            with pytest.raises(ValueError, match="budget=127"):
-                mgr._resolve_attention_layers()
-            return
-        dense, sliding, window = mgr._resolve_attention_layers()
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("v2", [False, True])
+    def test_decoder_windows_override_config_and_skip_independent_state(self, v2):
+        config = _make_hf_config(
+            use_sliding_window=False, sliding_window=4, num_key_value_heads=[1, 1, 2, 1]
+        )
+        engine = _factory_model_engine(config)
+        if v2:
+            engine.model.model = SimpleNamespace(sliding=[True, False, False, True], window=4)
+        else:
+            engine.model.model_config.extra_attrs = {
+                "attn_layers": {
+                    "0": lambda: SimpleNamespace(layer_idx=0, sliding_window=4),
+                    "2": lambda: SimpleNamespace(layer_idx=2, attention_window_size=None),
+                    "3": lambda: SimpleNamespace(layer_idx=3, attention_window_size=8),
+                }
+            }
+        method = TriAttentionCompressionManager(
+            _make_tri_config(eviction_mode="per_layer_perhead"),
+            model=engine.model,
+            pretrained_config=config,
+        )
+        cache = _make_fake_v2(num_layers=4)
+        cache.is_local_recurrent_layer = lambda local: local == 1
+        layout = build_dense_kv_layout(
+            cache,
+            model_config=config.get_text_config(),
+            attention_windows=method._attention_windows,
+        )
+        assert layout.global_layer_ids == (0, 2, 3)
+        assert layout.layer_pool_ids == (0, 2, 3)
+        assert layout.dense_layers == (1,)
+        assert layout.sliding_layers == ({4: (0, 2)} if v2 else {4: (0,), 8: (2,)})
+        assert [call.args[0] for call in cache.get_buffers.call_args_list] == [0, 2, 3]
+        # Replicated heads on sliding or recurrent layers do not require shared scores.
+        cache.mapping = Mapping(world_size=4, tp_size=2, pp_size=2)
+        with mock.patch.object(method, "_initialize_dense_kv"):
+            method.bind_kv_cache_managers(cache)
+        method._attention_windows[0] = None
+        with pytest.raises(ValueError, match="replicated KV heads"):
+            method.bind_kv_cache_managers(cache)
 
-        assert dense == [1, 3]
-        assert sliding == [0, 2]
-        assert window == 128
+    @pytest.mark.cpu_only
+    def test_exaone_decoder_and_draft_windows(self):
+        config = _make_hf_config(
+            model_type="exaone_moe",
+            num_hidden_layers=4,
+            sliding_window=4,
+            layer_types=["sliding_attention"] * 3 + ["full_attention"],
+            sliding_windows=[4096, 8192, 4, 0],
+            mtp_layer_types=["sliding_attention"],
+            mtp_sliding_windows=[4],
+        )
+        with pytest.raises(ValueError, match="non-rotary EXAONE"):
+            TriAttentionCompressionManager(
+                _make_tri_config(), pretrained_config=config, has_appended_mtp=True
+            )
+        method = TriAttentionCompressionManager(
+            _make_tri_config(budget=4096), pretrained_config=config
+        )
+        assert method._attention_windows == {0: 4096, 1: 8192, 2: 4, 3: None, 4: 4}
+        draft = _make_fake_v2(is_draft=True)
+        draft.pp_layers = [4]  # MTP uses an appended layer in the model's window schedule.
+        with pytest.raises(ValueError, match="draft compaction"):
+            method.bind_kv_cache_managers(_make_fake_v2(num_layers=4), draft)
+        with pytest.raises(ValueError, match="budget=4096.*8192"):
+            method.bind_kv_cache_managers(_make_fake_v2(num_layers=4))

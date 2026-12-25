@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
+import json
 import os
 import platform
 import random
@@ -26,14 +27,33 @@ from typing import Any, Optional
 import yaml
 from packaging import version
 
-from tensorrt_llm import LLM as LLM_torch
-from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._utils import get_free_port
-from tensorrt_llm.executor.request import LoRARequest
-from tensorrt_llm.sampling_params import SamplingParams
 
 from .trt_test_alternative import (check_call, check_output, print_info,
                                    print_warning)
+
+
+def single_host_ucx_env() -> dict[str, str]:
+    """Return UCX_TLS and UCX_NET_DEVICES for workers whose UCX peers are local.
+
+    UCX_TLS selects the transports for this GPU. UCX_NET_DEVICES=lo keeps UCX
+    off the other host interfaces: UCX would probe each of them for every new
+    endpoint, and some refuse connections from this host. Apply the result
+    over the inherited environment, which may already set either variable.
+    """
+    from .conftest import get_sm_version
+
+    sm = get_sm_version()
+    if sm == 103 and "aarch" in platform.machine().lower():
+        # Some GB300 ARM clusters need an explicit list: UCX auto-selection
+        # picks a misbehaving NIC transport there.
+        transports = "cuda_copy,cuda_ipc,sm,self,tcp"
+    elif sm < 90:
+        # Pre-Hopper GPUs need cuda_ipc excluded.
+        transports = "^cuda_ipc,ib,gdr_copy"
+    else:
+        transports = "^ib,gdr_copy"
+    return {"UCX_TLS": transports, "UCX_NET_DEVICES": "lo"}
 
 
 def venv_check_call(venv, cmd, env=None, **kwargs):
@@ -216,430 +236,6 @@ def run_and_check(llm_venv, run_cmd, valid_outputs, streaming=False):
         ]), f"output is: {output}"
 
 
-def generate_dummy_loras(
-        hf_model_dir,
-        lora_output_dir,
-        num_loras=1,
-        lora_rank=8,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
-        zero_weights=False):
-
-    import torch
-    from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForCausalLM
-
-    print("Creating pseudo LoRAs...")
-
-    # Avoid meta tensors by loading model to CPU first (ensures all parameters are materialized)
-    try:
-        model = AutoModelForCausalLM.from_pretrained(
-            hf_model_dir,
-            dtype=torch.float16,
-            device_map=None,  # Load everything to CPU first
-            trust_remote_code=True,
-            low_cpu_mem_usage=False,
-        )
-    except Exception:
-        # Fallback to auto device mapping if CPU loading fails
-        print(
-            "Warning: Loading model to CPU failed, falling back to auto device mapping"
-        )
-        model = AutoModelForCausalLM.from_pretrained(
-            hf_model_dir,
-            dtype=torch.float16,
-            device_map="auto",
-            trust_remote_code=True,
-        )
-
-    lora_config = LoraConfig(r=lora_rank,
-                             target_modules=target_modules,
-                             bias="none",
-                             task_type="CAUSAL_LM")
-    lora_output_paths = []
-    for lora_idx in range(num_loras):
-        lora_model = get_peft_model(model, lora_config)
-        if zero_weights:
-            for param in lora_model.parameters():
-                param.data.zero_()
-
-        pseudo_lora_dir = f"{lora_output_dir}/pseudo_lora_{lora_idx}"
-        lora_model.save_pretrained(pseudo_lora_dir)
-        lora_output_paths.append(pseudo_lora_dir)
-    return lora_output_paths
-
-
-def get_test_prompts(use_code_prompts: bool = False) -> list[str]:
-    """Get test prompts for LoRA testing.
-
-    Args:
-        use_code_prompts: If True, return code-related prompts. If False, return general prompts.
-
-    Returns:
-        List of test prompts.
-    """
-    if use_code_prompts:
-        return [
-            "Write a function that outputs the fibonacci sequence.",
-            "Convert the following C++ code to Python:  x = 0;x++;",
-            "Find the largest prime factor of 42.",
-            "write a unit test for this function: $(cat fib.py)",
-            "# A simple python function to remove whitespace from a string:",
-            "How to load CodeLlama from HuggingFace?",
-        ]
-    else:
-        return [
-            "Hey how are you doing today?",
-            "How is the weather in Seattle, WA?",
-            "Is it ok to fill diesel in a petrol car?",
-            "Can you check the top 5 trending songs on spotify?",
-            "What is the capital of France?",
-            "How to load CodeLlama from HuggingFace?",
-        ]
-
-
-def get_test_prompts_for_torch() -> list[str]:
-    """Get test prompts for LoRA Torch testing.
-
-    Returns:
-        List of test prompts.
-    """
-    return [
-        "Hey how are you doing today?",
-        "How is the weather in Seattle, WA?",
-        "Is it ok to fill diesel in a petrol car?",
-        "Can you check the top 5 trending songs on spotify?",
-        "What is the capital of France?",
-    ]
-
-
-def test_multi_lora_support(
-    hf_model_dir,
-    tllm_ckpt_dir,
-    engine_dir,
-    llm_venv,
-    example_root,
-    num_loras=2,
-    lora_rank=8,
-    target_hf_modules=["q_proj", "k_proj", "v_proj"],
-    target_trtllm_modules=["attn_q", "attn_k", "attn_v"],
-    zero_lora_weights=True,
-    use_code_prompts=False,
-):
-    start_time = time.time()
-    print("Creating dummy LoRAs...")
-    lora_start = time.time()
-    lora_paths = generate_dummy_loras(
-        hf_model_dir=hf_model_dir,
-        lora_output_dir=llm_venv.get_working_directory(),
-        num_loras=num_loras,
-        lora_rank=lora_rank,
-        target_modules=target_hf_modules,
-        zero_weights=zero_lora_weights)
-    lora_end = time.time()
-    print(
-        f"Creating dummy LoRAs completed in {(lora_end - lora_start):.2f} seconds."
-    )
-
-    print("Build engines...")
-    build_start = time.time()
-    build_cmd = [
-        "trtllm-build",
-        f"--checkpoint_dir={tllm_ckpt_dir}",
-        f"--output_dir={engine_dir}",
-        "--remove_input_padding=enable",
-        "--context_fmha=enable",
-        "--gemm_plugin=auto",
-        "--lora_plugin=auto",
-        "--max_batch_size=8",
-        "--max_input_len=512",
-        "--max_seq_len=562",
-        "--lora_dir",
-        f"{lora_paths[0]}",
-        f"{lora_paths[1]}",
-        "--max_lora_rank=8",
-        "--lora_target_modules",
-        *target_trtllm_modules,
-        "--max_beam_width=1",
-    ]
-    check_call(" ".join(build_cmd), shell=True, env=llm_venv._new_env)
-    build_end = time.time()
-    print(
-        f"Build engines completed in {(build_end - build_start):.2f} seconds.")
-
-    input_prompts = get_test_prompts(use_code_prompts)
-
-    print("Run inference with C++ runtime with pybind...")
-    inference_start = time.time()
-    run_script = f"{example_root}/../../../run.py" if "core" in example_root else f"{example_root}/../run.py"
-    run_cmd = [
-        run_script,
-        f"--tokenizer_dir={hf_model_dir}",
-        f"--engine_dir={engine_dir}",
-        "--input_text",
-        *input_prompts,
-        "--lora_task_uids",
-        "-1",
-        "0",
-        "1",
-        "-1",
-        "0",
-        "1",
-        "--top_p=0.5",
-        "--top_k=0",
-        "--random_seed=0",
-        "--max_output_len=30",
-    ]
-    venv_check_call(llm_venv, run_cmd)
-    inference_end = time.time()
-    print(
-        f"Inference completed in {(inference_end - inference_start):.2f} seconds."
-    )
-
-    total_time = time.time() - start_time
-    print(
-        f"Total test_multi_lora_support execution time: {total_time:.2f} seconds"
-    )
-
-
-def test_llm_torch_multi_lora_support(
-        hf_model_dir,
-        llm_venv,
-        num_loras=2,
-        lora_rank=8,
-        target_hf_modules=["q_proj", "k_proj", "v_proj"],
-        target_trtllm_modules=["attn_q", "attn_k", "attn_v"],
-        zero_lora_weights=True,
-        tensor_parallel_size=1,
-        pipeline_parallel_size=1):
-    """Test multi-LoRA support with LLM-API Torch backend.
-
-    When zero_lora_weights=True, validates that LoRA outputs match base model
-    outputs (since zero-weight LoRAs should not alter behavior).
-    """
-
-    assert zero_lora_weights, (
-        "This test compares LoRA outputs against base model outputs, "
-        "which is only valid when zero_lora_weights=True.")
-
-    start_time = time.time()
-    print("Creating dummy LoRAs...")
-    lora_start = time.time()
-
-    lora_paths = generate_dummy_loras(
-        hf_model_dir=hf_model_dir,
-        lora_output_dir=llm_venv.get_working_directory(),
-        num_loras=num_loras,
-        lora_rank=lora_rank,
-        target_modules=target_hf_modules,
-        zero_weights=zero_lora_weights)
-    lora_end = time.time()
-    print(
-        f"Creating dummy LoRAs completed in {(lora_end - lora_start):.2f} seconds."
-    )
-
-    lora_config = LoraConfig(lora_dir=lora_paths,
-                             max_lora_rank=lora_rank,
-                             max_loras=num_loras,
-                             max_cpu_loras=num_loras,
-                             lora_target_modules=target_trtllm_modules)
-
-    input_prompts = get_test_prompts_for_torch()
-
-    sampling_params = SamplingParams(max_tokens=30,
-                                     top_p=0.5,
-                                     top_k=0,
-                                     temperature=0.0)
-
-    # Step 1: Get base model outputs (no LoRA) as the ground truth.
-    print("Initializing LLM_torch without LoRA for base model outputs...")
-    init_start = time.time()
-
-    with LLM_torch(model=hf_model_dir,
-                   tensor_parallel_size=tensor_parallel_size,
-                   pipeline_parallel_size=pipeline_parallel_size,
-                   dtype="bfloat16",
-                   max_batch_size=8,
-                   max_input_len=512,
-                   max_seq_len=562,
-                   max_beam_width=1) as base_llm:
-
-        init_end = time.time()
-        print(
-            f"Base LLM_torch initialization completed in {(init_end - init_start):.2f} seconds."
-        )
-
-        print("Running base model inference (no LoRA)...")
-        base_inference_start = time.time()
-
-        base_outputs = base_llm.generate(input_prompts,
-                                         sampling_params=sampling_params)
-
-        base_inference_end = time.time()
-        print(
-            f"Base inference completed in {(base_inference_end - base_inference_start):.2f} seconds."
-        )
-
-    expected_outputs = [o.outputs[0].text for o in base_outputs]
-    for i, text in enumerate(expected_outputs):
-        print(f"Base output {i+1}: {text!r}")
-
-    # Step 2: Run with LoRA adapters and compare against base outputs.
-    print("Initializing LLM_torch with LoRA support...")
-    init_start = time.time()
-
-    with LLM_torch(model=hf_model_dir,
-                   lora_config=lora_config,
-                   tensor_parallel_size=tensor_parallel_size,
-                   pipeline_parallel_size=pipeline_parallel_size,
-                   dtype="bfloat16",
-                   max_batch_size=8,
-                   max_input_len=512,
-                   max_seq_len=562,
-                   max_beam_width=1) as llm:
-
-        init_end = time.time()
-        print(
-            f"LLM_torch initialization completed in {(init_end - init_start):.2f} seconds."
-        )
-
-        print("Running inference with LLM-API Torch backend...")
-        inference_start = time.time()
-
-        # Create LoRA requests cycling through available adapters.
-        lora_requests = []
-        lora_counter = 0
-        for i in range(len(input_prompts)):
-            if i % 2 == 1:
-                lora_requests.append(None)
-            else:
-                lora_idx = lora_counter % num_loras
-                lora_counter += 1
-                lora_requests.append(
-                    LoRARequest(f"lora-{lora_idx}", lora_idx,
-                                lora_paths[lora_idx]))
-
-        outputs = llm.generate(input_prompts,
-                               sampling_params=sampling_params,
-                               lora_request=lora_requests)
-
-        inference_end = time.time()
-        print(
-            f"Inference completed in {(inference_end - inference_start):.2f} seconds."
-        )
-
-        # Validate that LoRA outputs match base model outputs.
-        print("Validating outputs against base model...")
-        assert len(outputs) == len(expected_outputs), \
-            f"Expected {len(expected_outputs)} outputs, got {len(outputs)}"
-
-        for i, (output, expected) in enumerate(zip(outputs, expected_outputs)):
-            actual_text = output.outputs[0].text
-            print(f"Prompt {i+1}: {input_prompts[i]}")
-            print(
-                f"LoRA: {lora_requests[i].lora_int_id if lora_requests[i] else 'None'}"
-            )
-            print(f"Expected (base): {expected!r}")
-            print(f"Actual (LoRA):   {actual_text!r}")
-            print("-" * 50)
-
-            assert actual_text == expected, \
-                f"Output {i+1} mismatch:\nExpected (base): {expected!r}\nActual (LoRA):   {actual_text!r}"
-
-    total_time = time.time() - start_time
-    print(f"Total test execution time: {total_time:.2f} seconds")
-
-
-def get_dummy_spec_decoding_heads(hf_model_dir,
-                                  save_dir,
-                                  mode='medusa',
-                                  num_heads=4,
-                                  num_layers=1):
-
-    import os
-
-    import modelopt.torch.opt as mto
-    import modelopt.torch.speculative as mtsp
-    import transformers
-    from modelopt.torch.export import export_hf_checkpoint
-
-    # Create the base model.
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        hf_model_dir, trust_remote_code=True)
-
-    if mode == "medusa":
-        config = {
-            "medusa_num_heads": num_heads,
-            "medusa_num_layers": num_layers,
-        }
-    elif mode == "eagle":
-        config = {
-            "eagle_num_layers": num_layers,
-            "use_input_layernorm_in_first_layer": True,
-            "use_last_layernorm": False,
-        }
-    else:
-        raise NotImplementedError(f"Unknown mode {mode}.")
-    mtsp.convert(model, [(mode, config)])
-
-    tokenizer = transformers.AutoTokenizer.from_pretrained(hf_model_dir)
-    tokenizer.pad_token_id = tokenizer.eos_token_id
-
-    # Create a dummy trainer.
-    trainer = transformers.Trainer(model=model, tokenizer=tokenizer)
-    trainer._move_model_to_device(model, 'cuda')
-
-    # Enable HF checkpointing so that the saved model will contain the speculative decoding module.
-    mto.enable_huggingface_checkpointing()
-    trainer.save_model(os.path.join(save_dir, 'native'))
-    tokenizer.save_pretrained(os.path.join(save_dir, 'native'))
-
-    import modelopt.torch.quantization as mtq
-    import modelopt.torch.utils.dataset_utils as dataset_utils
-
-    mto.enable_huggingface_checkpointing()
-
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        os.path.join(save_dir, 'native'))
-    tokenizer = transformers.AutoTokenizer.from_pretrained(
-        os.path.join(save_dir, 'native'))
-
-    calib_dataloader = dataset_utils.get_dataset_dataloader(
-        dataset_name="cnn_dailymail",
-        tokenizer=tokenizer,
-        batch_size=1,
-        num_samples=1,
-        device=model.device,
-        include_labels=False,
-    )
-
-    quant_cfg = getattr(mtq, "FP8_DEFAULT_CFG")
-    # Following quantizers are needed for KV cache quantization.
-    quant_cfg["quant_cfg"]["*output_quantizer"] = {
-        "num_bits": (4, 3),
-        "axis": None,
-        "enable": True,
-    }
-    quant_cfg["quant_cfg"]["*k_bmm_quantizer"] = {
-        "num_bits": (4, 3),
-        "axis": None,
-        "enable": True,
-    }
-    quant_cfg["quant_cfg"]["*v_bmm_quantizer"] = {
-        "num_bits": (4, 3),
-        "axis": None,
-        "enable": True,
-    }
-
-    calibrate_loop = dataset_utils.create_forward_loop(
-        calib_dataloader, dataloader=calib_dataloader)
-    model = mtq.quantize(model, quant_cfg, forward_loop=calibrate_loop)
-    mtq.print_quant_summary(model)
-
-    export_hf_checkpoint(model,
-                         dtype=model.config.torch_dtype,
-                         export_dir=os.path.join(save_dir, 'fp8'))
-
-
 def get_mmlu_accuracy(output):
     mmlu_line = None
     for line in output.split('\n'):
@@ -758,10 +354,19 @@ def get_static_port_range() -> Optional[tuple[int, int]]:
     return low, high
 
 
+def _port_accepts_connections(port: int) -> bool:
+    """Check for reachable services that a local bind probe cannot detect."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.2)
+        return probe.connect_ex(("localhost", port)) == 0
+
+
 def reserve_port_from_range(port_range: tuple[int, int],
                             source: str) -> Optional[int]:
-    """Probe-bind random ports from an inclusive (low, high) window.
+    """Probe random ports from an inclusive (low, high) window.
 
+    A port must allow binding and reject loopback connections. Forwarded
+    services can accept connections without a local listening socket.
     The first port found free is recorded in PORTS_IN_USE and returned;
     None is returned once every candidate in the window is taken.
     """
@@ -782,6 +387,13 @@ def reserve_port_from_range(port_range: tuple[int, int],
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("localhost", port))
+                if _port_accepts_connections(port):
+                    print_info(
+                        f"[get_free_port_in_ci] pid={pid} candidate port={port} "
+                        f"in {source} range {port_range} accepts connections; "
+                        "trying another.")
+                    available_ports.remove(port)
+                    continue
                 PORTS_IN_USE.add(port)
                 print_info(
                     f"[get_free_port_in_ci] pid={pid} allocated port={port} "
@@ -836,7 +448,7 @@ def get_free_port_in_ci(max_attempts: int = 100) -> int:
     # Last resort: a system-assigned ephemeral port.
     for _ in range(max_attempts):
         port = get_free_port()
-        if port not in PORTS_IN_USE:
+        if port not in PORTS_IN_USE and not _port_accepts_connections(port):
             PORTS_IN_USE.add(port)
             print_info(
                 f"[get_free_port_in_ci] pid={pid} allocated system ephemeral "
@@ -916,3 +528,128 @@ def parse_gsm8k_output(output_text: str) -> float:
     print_warning(f"Output text: {output_text}")
 
     return 0.0
+
+
+def enforce_aiperf_error_rate(artifact_dir,
+                              max_error_rate,
+                              expected_records=None):
+    """Fail if the fraction of non-cancellation request errors exceeds max_error_rate.
+
+    aiperf exits 0 and counts HTTP 500s as completed requests, so without this
+    gate a mid-run server error storm (e.g. "Cluster is not ready" readiness
+    flapping, nvbugs/6472256) passes silently. Reads aiperf's per-record export
+    (profile_export.jsonl in artifact_dir), where each line carries an optional
+    "error" object with code/type/message. Intentional client-side cancellations
+    (HTTP 499 / RequestCancellationError) are excluded from both the numerator
+    and the denominator — stress tests cancel a fraction of requests on purpose.
+
+    Record schema validated against aiperf==0.8.0 (the pin in
+    requirements-dev.txt): each JSONL line is a MetricRecordInfo object
+    ({"metadata", "metrics", "error"}), and both cancellation construction
+    sites in aiperf's aiohttp client emit exactly error.code == 499 with
+    error.type == "RequestCancellationError". Reference gate output from the
+    35000-request DeepSeek R1 FP4 validation run (cancellation_rate=10):
+    [aiperf-gate] non-cancellation errors: 0/31561 (0.00%), cancelled: 3439.
+
+    The export must be substantive for the gate to pass: an empty or
+    unparsable export, an all-cancelled record set, or a record count far
+    below expected_records fails loudly instead of degrading into a silent
+    pass (a broken export is itself evidence of a broken run).
+    """
+    export_path = os.path.join(artifact_dir, "profile_export.jsonl")
+    # Explicit raise (not assert): asserts are stripped under python -O, which
+    # would defer the failure to open() without this diagnostic.
+    if not os.path.exists(export_path):
+        raise FileNotFoundError(
+            f"aiperf per-record export not found at {export_path}; cannot "
+            "enforce the request error-rate gate. If this aiperf "
+            "version/export level does not produce it, pass "
+            "max_error_rate=None explicitly.")
+    total = 0
+    cancelled = 0
+    decode_failures = 0
+    non_request = 0
+    # (code, type) -> [count, example message]
+    error_counts: dict[tuple, list] = {}
+    with open(export_path, "r", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                decode_failures += 1
+                continue
+            if not isinstance(record, dict) or ("metrics" not in record
+                                                and "error" not in record):
+                # Non-request records would inflate the denominator and
+                # under-report the rate. The aiperf==0.8.0 record export is
+                # request-only, but stay robust to future metadata additions.
+                non_request += 1
+                continue
+            total += 1
+            error = record.get("error")
+            # Schema-drift fallback: per-record metadata carries was_cancelled
+            # independently of the error object's code/type, so a cancelled
+            # request is excluded even if a future aiperf changes the error
+            # shape (or omits the error object for cancellations entirely).
+            metadata = record.get("metadata") or {}
+            was_cancelled = bool(metadata.get("was_cancelled"))
+            if not error:
+                if was_cancelled:
+                    cancelled += 1
+                continue
+            code = error.get("code")
+            err_type = error.get("type")
+            if code == 499 or err_type == "RequestCancellationError" or was_cancelled:
+                cancelled += 1
+                continue
+            entry = error_counts.setdefault((code, err_type),
+                                            [0, error.get("message", "")])
+            entry[0] += 1
+    # Substantiveness checks: never let a broken export read as a clean run.
+    # A single truncated trailing line is tolerated; wholesale parse failure
+    # means the record format changed and the gate can no longer be trusted.
+    if decode_failures > max(1, (total + decode_failures) // 100):
+        raise AssertionError(
+            f"{export_path}: {decode_failures} of {total + decode_failures} "
+            "lines failed to parse as JSON — the export is corrupt or the "
+            "aiperf record format changed; refusing to compute an error rate "
+            "from it.")
+    if total == 0:
+        raise AssertionError(
+            f"{export_path} contained no parseable request records — the "
+            "benchmark produced no per-request accounting, which itself "
+            "indicates a broken run.")
+    if expected_records is not None and total < expected_records * 0.9:
+        raise AssertionError(
+            f"{export_path} contained only {total} records but "
+            f"~{expected_records} were expected — per-request accounting is "
+            "incomplete; refusing to compute an error rate from it.")
+    considered = total - cancelled
+    if considered <= 0:
+        raise AssertionError(
+            f"all {total} records in {export_path} were classified as "
+            "cancelled — implausible at the configured cancellation rate and "
+            "indicates a broken run or cancellation-classification drift.")
+    errors = sum(count for count, _ in error_counts.values())
+    error_rate = errors / considered
+    print(
+        f"[aiperf-gate] non-cancellation errors: {errors}/{considered} "
+        f"({error_rate:.2%}), cancelled: {cancelled}, "
+        f"decode failures: {decode_failures}, "
+        f"non-request records: {non_request}, "
+        f"threshold: {max_error_rate:.2%}",
+        flush=True,
+    )
+    if error_rate > max_error_rate:
+        breakdown = "\n".join(
+            f"  code={code} type={err_type}: {count} (e.g. {message[:200]})"
+            for (code, err_type), (count, message) in sorted(
+                error_counts.items(), key=lambda kv: -kv[1][0]))
+        raise AssertionError(
+            f"aiperf request error rate {error_rate:.2%} exceeds threshold "
+            f"{max_error_rate:.2%} ({errors} non-cancellation errors out of "
+            f"{considered} requests; {cancelled} intentional cancellations "
+            f"excluded). Error breakdown:\n{breakdown}")

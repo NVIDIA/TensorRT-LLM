@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "tensorrt_llm/common/cudaUtils.h"
-#include "tensorrt_llm/kernels/moeLoadBalance/moeLoadBalanceCommon.h"
+#include "tensorrt_llm/kernels/moe/loadBalance/moeLoadBalanceCommon.h"
 
 namespace tensorrt_llm::runtime
 {
@@ -187,7 +187,7 @@ private:
 
     // interface for worker thread from MoeLoadBalancer
     void startCpuNewIter(int64_t iterId, bool enableStatistic, bool enableUpdateWeights);
-    void setGpuStage();
+    void setGpuStage(bool needCpuStage = true);
     void waitCpuStage();
     void maybeStartUpdateWeights();
     void waitLastUpdateDone();
@@ -202,6 +202,7 @@ private:
     int64_t mIterId = -1;
     bool mStatisticEnabled = true;
     bool mUpdateWeightsEnabled = true;
+    bool mExpectsCpuStage = false;
 
     void copyPlacementInfoToGpu();
     void copyPlacementInfoToGpuByCpu();

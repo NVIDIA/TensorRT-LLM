@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 
 import math
 import random
@@ -6,17 +6,20 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from tensorrt_llm.executor.result import CompletionOutput, GenerationResult
+from typing_extensions import Self
+
+from tensorrt_llm.llmapi.engine_client.result import (CompletionOutput,
+                                                      GenerationResult)
 from tensorrt_llm.scaffolding.controller import Controller, ParallelProcess
-from tensorrt_llm.scaffolding.task import GenerationTask, Task
+from tensorrt_llm.scaffolding.task import GenerationTask
 
 
 @dataclass
 class TreeNode:
     """Base class for tree nodes in tree-based inference methods."""
     state: str = ""
-    parent: Optional['TreeNode'] = None
-    children: List['TreeNode'] = field(default_factory=list)
+    parent: Optional[Self] = None
+    children: List[Self] = field(default_factory=list)
     visits: int = 0
     value: float = 0.0
     is_terminal: bool = False
@@ -30,13 +33,13 @@ class TreeNode:
         """node has no parent?"""
         return self.parent is None
 
-    def add_child(self, child: 'TreeNode') -> 'TreeNode':
+    def add_child(self, child: Self) -> Self:
         child.parent = self
         child.depth = self.depth + 1
         self.children.append(child)
         return child
 
-    def get_path_to_root(self) -> List['TreeNode']:
+    def get_path_to_root(self) -> List[Self]:
         """Get the path from this node to the root."""
         path = []
         current = self
@@ -111,7 +114,7 @@ class MCTSController(Controller):
         self.num_thoughts_per_step = num_thoughts_per_step
         self.expansion_parallel_samples = max(1, expansion_parallel_samples)
 
-    def process(self, tasks: List[Task], **kwargs) -> Any:
+    def process(self, tasks: List[GenerationTask], **kwargs) -> Any:
         """Process tasks using MCTS with yield-based orchestration."""
         assert len(
             tasks) == 1, "MCTS Controller only supports single task processing"
@@ -144,8 +147,10 @@ class MCTSController(Controller):
                     gen_kwargs_list.append({})
 
                 if gen_controllers:
-                    yield ParallelProcess(gen_controllers, gen_tasks_wrapped,
-                                          gen_kwargs_list)
+                    yield ParallelProcess(gen_controllers,
+                                          gen_tasks_wrapped,
+                                          gen_kwargs_list,
+                                          publish_output=False)
 
                 # Collect and merge thoughts from all parallel samples
                 merged_thoughts: List[str] = []
@@ -164,15 +169,21 @@ class MCTSController(Controller):
 
             # Evaluate node
             if self.reward_controller is not None:
+                # Expansion trims the state. The reward prompt already includes the question.
+                candidate = node.state.strip().removeprefix(
+                    initial_state.strip()).strip()
+                if not candidate:
+                    continue
                 reward_task = GenerationTask()
                 reward_task.input_str = initial_state
-                completion_output = CompletionOutput(index=0, text=node.state)
+                completion_output = CompletionOutput(index=0, text=candidate)
 
                 from tensorrt_llm.sampling_params import SamplingParams
                 mock_sampling_params = SamplingParams()
                 reward_result = GenerationResult.__new__(GenerationResult)
                 reward_result._outputs = [completion_output]
                 reward_result.sampling_params = mock_sampling_params
+                reward_task.output_str = completion_output.text
                 reward_task.result = reward_result
 
                 yield from self.reward_controller.process([reward_task])
@@ -210,7 +221,7 @@ class MCTSController(Controller):
         yield from self.generation_controller.process([final_task])
 
         # Assign the result to the original task
-        tasks[0].result = final_task.result
+        tasks[0].copy_output_from(final_task)
 
     def _create_expansion_prompt(self, node: MCTSNode, goal: str) -> str:
         """Create a prompt for expanding a node."""
@@ -295,7 +306,7 @@ class TOTController(Controller):
         self.selection_strategy = selection_strategy  # "best", "vote", "random"
         self.branch_factor = max(1, branch_factor)
 
-    def process(self, tasks: List[Task], **kwargs) -> Any:
+    def process(self, tasks: List[GenerationTask], **kwargs) -> Any:
         """Process tasks using Tree of Thoughts with yield-based orchestration."""
         assert len(
             tasks) == 1, "TOT Controller only supports single task processing"
@@ -341,8 +352,10 @@ class TOTController(Controller):
                     break
 
             if gen_controllers:
-                yield ParallelProcess(gen_controllers, gen_tasks_wrapped,
-                                      gen_kwargs_list)
+                yield ParallelProcess(gen_controllers,
+                                      gen_tasks_wrapped,
+                                      gen_kwargs_list,
+                                      publish_output=False)
 
             # 2) Parse thoughts per node, then (optionally) reward scoring per node
             evaluated_by_node: Dict[int, List[Dict[str, Any]]] = {}
@@ -370,7 +383,8 @@ class TOTController(Controller):
                         reward_task.input_str = root_state
 
                         candidate_content = self._combine_state_and_thought(
-                            node.state, thought)
+                            node.state,
+                            thought).removeprefix(root_state).strip()
 
                         completion_output = CompletionOutput(
                             index=0, text=candidate_content)
@@ -379,6 +393,7 @@ class TOTController(Controller):
                             GenerationResult)
                         reward_result._outputs = [completion_output]
                         reward_result.sampling_params = mock_sampling_params
+                        reward_task.output_str = completion_output.text
                         reward_task.result = reward_result
 
                         reward_indices_for_node.append(len(all_reward_tasks))
@@ -490,7 +505,7 @@ class TOTController(Controller):
             final_task.stop = ['</think>']
         yield from self.generation_controller.process([final_task])
 
-        tasks[0].result = final_task.result
+        tasks[0].copy_output_from(final_task)
 
     def _generate_prompt(self, node: TOTNode, goal: str) -> str:
         return f"""Goal: {goal}

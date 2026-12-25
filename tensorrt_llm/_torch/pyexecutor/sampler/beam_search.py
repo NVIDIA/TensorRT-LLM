@@ -11,36 +11,47 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""Beam search for ``TorchSampler``.
 
-"""PyTorch-native beam-search sampling kernels.
+The candidate-selection, beam-expansion and candidate-beams-array (CBA) logic:
+pure tensor functions plus the metadata dataclasses they consume
+(:class:`BeamSearchStore`, :class:`BeamSearchMetadata`, :class:`CBAState`,
+:class:`BeamHistory`).
 
-The candidate-selection, beam-expansion, and candidate-beams-array (CBA)
-beam-search logic for TorchSampler, split out of ``ops.vanilla``. Pure tensor
-functions plus their metadata dataclasses; no dependency on the
-``sampling_utils`` interface.
+:class:`BeamSearchHandler` sits on top of those: it owns the store and the
+host-side state the CBA path needs, builds the per-step
+:class:`BeamSearchMetadata`, and is driven by ``TorchSampler``, which holds one
+instance.
+
+Unlike the per-step log-prob path, a beam's tokens and log-probs are only
+final once the winning path is known, so they are accumulated in
+:class:`BeamHistory` and emitted in one go by :func:`finalize_beam`.
 """
 
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, TypeAlias, cast
+from typing import Any, Callable, NamedTuple, Optional, TypeAlias, cast
 
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.executor.logprobs import Logprob
 
+from ...host_completion import host_completion_event, synchronize_stream
 from ..llm_request import LlmRequest, LlmRequestState
-from .logprobs import LogProbsStore, convert_logprobs_tensor_to_list
-from .ops.flashinfer import radix_topk_op
-from .ops.vanilla import StrategyMetadata
-from .sampler_common import _get_beam_width_in, _unwrap_singleton, int_tensor
-
-if TYPE_CHECKING:
-    # Type-only: the async-D2H copier is a private detail of sampler.py and is
-    # injected as a bound method, so importing it at runtime would create a cycle.
-    from .sampler import _SideStreamCopier
+from .logprobs import LogProbsStore
+from .ops.flashinfer import radix_topk_op, topk_module_ready
+from .ops.triton import (
+    fused_beam_log_softmax_topk,
+    fused_cba_step_and_writeback,
+    gather_beam_histories,
+    reorder_compact_stop_word_history,
+)
+from .sampler_common import _get_beam_width_out, int_tensor
+from .sampler_features import _SideStreamCopier
 
 BEAM_SEARCH_PAD_TOKEN = -1
 
@@ -50,7 +61,7 @@ class BeamSearchEarlyStop(IntEnum):
     ``early_stopping`` (``True`` / ``False`` / ``"never"``).
 
     An ``IntEnum`` so it stays interchangeable with the raw integers coming from
-    ``sampling_config.early_stopping`` and used in the strategy grouping key.
+    ``sampling_config.early_stopping`` and used in ``BeamSearchParams.group_key``.
     Member names follow HF's ``early_stopping`` values (``True`` / ``False`` /
     ``"never"``) directly.
 
@@ -105,12 +116,14 @@ def _beam_topk(values: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor
     follows flashinfer's own guidance (``flashinfer.top_k`` docstring).
 
     Beam search is not a flashinfer-gated feature, so fall back to torch.topk
-    when flashinfer is missing: real vocabularies are always past the crossover,
-    which would otherwise make the whole default beam path require it. The two
-    kernels agree on values and on descending order; only the index order among
-    equal values may differ, which torch.topk leaves unspecified anyway.
+    when flashinfer is missing or its topk module is not built yet (a cold
+    build takes ~10 minutes, see ``warmup_topk_module``): real vocabularies are
+    always past the crossover, which would otherwise make the whole default
+    beam path require it. The two kernels agree on values and on descending
+    order; only the index order among equal values may differ, which torch.topk
+    leaves unspecified anyway.
     """
-    if IS_FLASHINFER_AVAILABLE and values.size(-1) > 10000:
+    if IS_FLASHINFER_AVAILABLE and values.size(-1) > 10000 and topk_module_ready():
         return radix_topk_op(values, k)
     return torch.topk(values, k=k, dim=-1, sorted=True)
 
@@ -122,8 +135,8 @@ class _CBAFields:
     same tensors). Field shapes and semantics are documented here once; both
     subclasses inherit these fields.
 
-    Maintained for every beam-search request; allocated lazily by
-    ``BeamSearchStore.ensure_cba`` on the first such request.
+    Maintained for every beam-search request on the sampling rank; allocated at
+    sampler creation by ``BeamSearchStore.ensure_cba`` on the rank that samples.
 
     Fields written on every beam-search step regardless of stopping mode
     (``original_tokens``, ``prompt_lens``, ``batch_dones``) live on
@@ -147,8 +160,7 @@ class _CBAFields:
     variable-beam-width requests."""
     original_log_probs: torch.Tensor
     """[max_num_sequences, max_beam_width, max_seq_len] float32, uncorrected
-    per-slot sampled log-prob per step (log-prob analog of original_tokens).
-    Written and read by the CBA path for logprobs."""
+    per-slot sampled log-prob per step (log-prob analog of original_tokens)."""
     cba_log_probs: torch.Tensor
     """[max_num_sequences, max_beam_width, max_seq_len] float32, per-token
     log-probs of the CBA path snapshots."""
@@ -192,17 +204,14 @@ class BeamSearchStore:
     """Persistent per-sampler beam-search storage.
 
     The candidate-beams-array tensors live in the optional ``cba`` member,
-    allocated by :meth:`ensure_cba` on the first beam-search request. Every
-    early_stopping mode runs on that path, so the only sampler that never
-    allocates them is one that never sees a beam-search request.
+    allocated at sampler construction by :meth:`ensure_cba` on the sampling
+    rank (and left ``None`` on non-sampling pipeline-parallel ranks, which only
+    apply cache-indirection relays).
     """
 
     cache_indirection: torch.Tensor
     """[max_num_sequences, max_beam_width, attention_size] int32, cache
     indirection for beam search sampling."""
-    cache_indirection_buffer: torch.Tensor
-    """[max_num_sequences, max_beam_width, attention_size] int32, second buffer
-    used to update the cache indirection during sampling."""
     cum_log_probs: torch.Tensor
     """[max_num_sequences, max_beam_width] float32, current cumulative logprob
     of each active beam."""
@@ -235,7 +244,10 @@ class BeamSearchStore:
     batch_dones: torch.Tensor
     """[max_num_sequences] bool, per-slot beam-search termination verdict."""
     cba: Optional[_CBAFields] = None
-    """CBA tensors; None until the first beam-search request."""
+    """CBA tensors; allocated on the sampling rank, None on non-sampling PP ranks."""
+
+    def reset_prompt_cache_indirection(self, slots: torch.Tensor, max_prompt_len: int) -> None:
+        self.cache_indirection.narrow(2, 0, max_prompt_len).index_fill_(0, slots, 0)
 
     @classmethod
     def create(
@@ -244,6 +256,7 @@ class BeamSearchStore:
         cache_indirection_shape: tuple[int, ...],
         max_num_sequences: int,
         max_beam_width: int,
+        device: torch.device | str = "cuda",
     ) -> "BeamSearchStore":
         """Allocate the per-sampler beam-search buffers.
 
@@ -252,38 +265,38 @@ class BeamSearchStore:
         """
         per_beam = cache_indirection_shape[:-1]
         return cls(
-            cache_indirection=torch.empty(cache_indirection_shape, device="cuda", dtype=torch.int),
-            cache_indirection_buffer=int_tensor(cache_indirection_shape),
-            cum_log_probs=torch.empty(per_beam, device="cuda", dtype=torch.float32),
-            predecessor_beams=int_tensor(per_beam),
-            original_tokens=int_tensor(cache_indirection_shape),
-            first_finish_reasons=int_tensor(per_beam),
-            pending_harvest=torch.zeros(per_beam, device="cuda", dtype=torch.bool),
-            beam_idx_arange=torch.arange(max_beam_width, device="cuda", dtype=torch.int32),
-            prompt_lens=int_tensor((max_num_sequences,)),
-            batch_dones=torch.zeros((max_num_sequences,), device="cuda", dtype=torch.bool),
+            cache_indirection=torch.empty(cache_indirection_shape, device=device, dtype=torch.int),
+            cum_log_probs=torch.empty(per_beam, device=device, dtype=torch.float32),
+            predecessor_beams=int_tensor(per_beam, device=device),
+            original_tokens=int_tensor(cache_indirection_shape, device=device),
+            first_finish_reasons=int_tensor(per_beam, device=device),
+            pending_harvest=torch.zeros(per_beam, device=device, dtype=torch.bool),
+            beam_idx_arange=torch.arange(max_beam_width, device=device, dtype=torch.int32),
+            prompt_lens=int_tensor((max_num_sequences,), device=device),
+            batch_dones=torch.zeros((max_num_sequences,), device=device, dtype=torch.bool),
         )
 
     def ensure_cba(self) -> _CBAFields:
-        """Allocate the CBA tensors on first use and return them.
+        """Allocate the CBA tensors if not yet present and return them.
 
-        Called when the first beam-search request is admitted, whatever its
-        early_stopping mode; idempotent afterwards.
+        Called during sampler store construction on the sampling rank;
+        idempotent afterwards.
         """
         if self.cba is None:
-            shape = self.original_tokens.shape
+            shape = tuple(self.original_tokens.shape)
+            device = self.original_tokens.device
             per_beam = shape[:-1]
             num_sequences = shape[0]
             self.cba = _CBAFields(
-                cba_tokens=int_tensor(tuple(shape)),
-                cba_cum_log_probs=torch.zeros(per_beam, device="cuda", dtype=torch.float32),
+                cba_tokens=int_tensor(shape, device=device),
+                cba_cum_log_probs=torch.zeros(per_beam, device=device, dtype=torch.float32),
                 cba_normed_scores=torch.full(
-                    per_beam, float("-inf"), device="cuda", dtype=torch.float32
+                    per_beam, float("-inf"), device=device, dtype=torch.float32
                 ),
-                cba_lengths=int_tensor(per_beam),
-                cba_caps=int_tensor((num_sequences,)),
-                original_log_probs=torch.zeros(tuple(shape), device="cuda", dtype=torch.float32),
-                cba_log_probs=torch.zeros(tuple(shape), device="cuda", dtype=torch.float32),
+                cba_lengths=int_tensor(per_beam, device=device),
+                cba_caps=int_tensor((num_sequences,), device=device),
+                original_log_probs=torch.zeros(shape, device=device, dtype=torch.float32),
+                cba_log_probs=torch.zeros(shape, device=device, dtype=torch.float32),
             )
         return self.cba
 
@@ -303,6 +316,37 @@ class BeamHistory:
     """[num_beams] float, cumulative log-prob per beam."""
 
 
+@dataclass(kw_only=True)
+class BeamSearchRelayState:
+    """Beam-search state of one step, for the pipeline-parallel ranks that do not sample.
+
+    Only the last pipeline-parallel rank samples, so only its store is updated
+    by sampling, and only it holds the builders for the final beams. The other ranks still run
+    attention over every beam, and the first one returns the results, so the
+    last rank sends them this with the host state of each step.
+    """
+
+    request_ids: list[int]
+    """The step's requests, in the row order of the relayed tensors."""
+    num_context_requests: int
+    """Number of leading requests whose prompt columns must be initialized."""
+    predecessor_beams: torch.Tensor
+    """[len(request_ids), max(beam_widths)] int, host copy of this step's parent
+    beam indices. Receivers apply the same cache-indirection update as sampling."""
+    seq_lens: list[int]
+    """Each request's token position written by this step, captured before request updates."""
+    beam_widths: list[int]
+    """The number of live beams each request's sampling step produced."""
+    cum_log_probs: torch.Tensor
+    """[len(request_ids), max_beam_width] float32, host copy of each request's
+    cumulative beam log-probs after the step, which a context-only request
+    returns with its first tokens."""
+    beam_histories: dict[int, BeamHistory] | None = None
+    """Final beams of the requests the step finishes, by request id. Filled in
+    on the last rank, once the step's copies have completed, right before the
+    PP relay."""
+
+
 def _gather_beam_path(
     *, current_path: torch.Tensor, cache_indirection: torch.Tensor
 ) -> torch.Tensor:
@@ -313,11 +357,44 @@ def _gather_beam_path(
 
 
 @dataclass(kw_only=True)
-class BeamSearchMetadata(StrategyMetadata):
+class PendingBeamHistories:
+    """Live beam histories whose device-to-host copy may still be running.
+
+    Made by ``BeamSearchHandler.start_beam_histories``. ``paths`` holds, for each
+    request, the generated tokens of every beam, starting at the request's own
+    prompt length; it is None when no request has generated a token yet.
+    """
+
+    paths: torch.Tensor | None
+    copied: torch.cuda.Event | None
+    widths: list[int]
+    prompt_lens: list[int]
+    num_tokens: list[int]
+
+    def wait(self) -> list[list[list[int]]]:
+        """Per request, one list of generated tokens (prompt excluded) per beam.
+
+        There is one list for each of the
+        ``get_beam_width_by_iter(for_next_iteration=False)`` beams the current
+        iteration scores.
+        """
+        if self.paths is None:
+            return [[[] for _ in range(width)] for width in self.widths]
+        assert self.copied is not None
+        self.copied.synchronize()
+        return [
+            self.paths[i, :width, : max(length - prompt_len, 0)].tolist()
+            for i, (width, prompt_len, length) in enumerate(
+                zip(self.widths, self.prompt_lens, self.num_tokens)
+            )
+        ]
+
+
+@dataclass(kw_only=True)
+class BeamSearchMetadata:
     """Stateful tensors required by beam_search_sampling_batch_cba."""
 
     cache_indirection: torch.Tensor
-    cache_indirection_buffer: torch.Tensor
     cum_log_probs: torch.Tensor
     new_log_probs: torch.Tensor
     seq_slots: torch.Tensor
@@ -326,26 +403,39 @@ class BeamSearchMetadata(StrategyMetadata):
     pending_harvest: torch.Tensor
     predecessor_beams: torch.Tensor
     beam_idx_arange: torch.Tensor
-    stop_past_tokens: Optional[torch.Tensor] = None
-    """[max_stop_word_length, max_num_sequences, max_beam_width] int32, the
-    finish handler's rolling stop-word window (FinishReasonsHandler store).
-    The beam axis is reordered by the
-    step's predecessor beams so the handler's stop-word matching stays correct
-    across beam swaps. When None (tests without stop words), the reorder is
-    skipped — multi-token stop-word matching would then be unreliable across
-    beam swaps."""
+    stop_words_metadata: Optional[torch.Tensor] = None
+    """Per-slot compact stop-word allocations, including the rolling history."""
     cba: Optional[CBAState] = None
     """Candidate-Beams-Array state, present for every beam-search request
     regardless of its early_stopping mode; None until the first one."""
 
 
-def _update_cache_indirection_buffer(
-    cache_indirection_input: torch.Tensor,
-    cache_indirection_output: torch.Tensor,
-    seq_slots: torch.Tensor,
-) -> None:
-    assert cache_indirection_input.device == cache_indirection_output.device
-    cache_indirection_input.index_copy_(0, seq_slots, cache_indirection_output[seq_slots])
+def _reorder_cache_indirection(
+    previous_cache_indirection: torch.Tensor,
+    predecessor_beams: torch.Tensor,
+    seq_lens: torch.Tensor,
+    beam_idx_arange: torch.Tensor,
+) -> torch.Tensor:
+    """Gather each beam's parent history and record its newly emitted token.
+
+    Args:
+        previous_cache_indirection: [batch, input_beams, positions] int history.
+        predecessor_beams: [batch, output_beams] int parent beam indices.
+        seq_lens: [batch] int positions of the newly emitted tokens.
+        beam_idx_arange: [max_beam_width] int beam indices.
+    """
+    batch_size, num_beams = predecessor_beams.shape
+    cache_indirection = torch.gather(
+        previous_cache_indirection,
+        dim=1,
+        index=predecessor_beams.long()
+        .unsqueeze(2)
+        .expand(-1, -1, previous_cache_indirection.size(2)),
+    )
+    index = seq_lens.view(-1, 1, 1).expand(-1, num_beams, 1)
+    src = beam_idx_arange[:num_beams].view(1, num_beams, 1).expand(batch_size, num_beams, 1)
+    cache_indirection.scatter_(2, index, src)
+    return cache_indirection
 
 
 def _beam_step_preprocess(
@@ -357,13 +447,10 @@ def _beam_step_preprocess(
     return_probs: bool,
     args: "BeamSearchMetadata",
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], int]:
-    """Shared front-end of both beam-search step ops.
+    """Shared front-end of the beam-search step op.
 
-    Applies temperature, snapshots the cache indirection into its buffer, and
-    returns ``(logprobs, softmax, batch_size)``. ``softmax`` is None when
-    ``return_probs`` is False.
-
-    Eager only: it mutates ``args.cache_indirection_buffer`` in place.
+    Applies temperature and returns ``(logprobs, softmax, batch_size)``.
+    ``softmax`` is None when ``return_probs`` is False.
 
     ``row_stride`` is how many rows the forward path allocated per request,
     which is the static admission width. It differs from ``beam_width_in``
@@ -387,16 +474,15 @@ def _beam_step_preprocess(
         # Drop the padding rows; the live beams are the leading ones.
         logits = logits[:, :beam_width_in, :]
     if temperature is not None and temperature != 0:
+        if logits.dtype != torch.float32:
+            logits = logits.to(torch.float32)
         logits = logits / max(temperature, 1e-5)
     softmax: Optional[torch.Tensor] = None
     if return_probs:
-        softmax = torch.softmax(logits, dim=-1)
-    _update_cache_indirection_buffer(
-        args.cache_indirection_buffer, args.cache_indirection, args.seq_slots
-    )
+        softmax = torch.softmax(logits, dim=-1, dtype=torch.float32)
     assert batch_size == args.seq_slots.size(0)
 
-    return torch.log_softmax(logits, dim=-1), softmax, batch_size
+    return torch.log_softmax(logits, dim=-1, dtype=torch.float32), softmax, batch_size
 
 
 def _pad_next_tokens(next_tokens: torch.Tensor, store_width: int) -> torch.Tensor:
@@ -418,6 +504,52 @@ def _pad_next_tokens(next_tokens: torch.Tensor, store_width: int) -> torch.Tenso
     return torch.nn.functional.pad(
         next_tokens, (0, store_width - next_tokens.size(1)), value=BEAM_SEARCH_PAD_TOKEN
     )
+
+
+def _beam_candidate_stage2(
+    per_beam_vals: torch.Tensor,
+    per_beam_tokens: torch.Tensor,
+    *,
+    beam_width_out: int,
+    length_penalty: "torch.Tensor | float | None" = None,
+    cand_gen_lengths: Optional[torch.Tensor] = None,
+    diversity_rate: "torch.Tensor | float | None" = None,
+    source_beam_indices: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Stage 2 of two-stage beam candidate top-k over [batch, beam_width_in, stage1_k]."""
+    batch_size, beam_width_in, stage1_k = per_beam_vals.shape
+    beam_width_out = min(beam_width_out, beam_width_in * stage1_k)
+    keys = per_beam_vals
+    if diversity_rate is not None:
+        rate = (
+            diversity_rate.view(-1, 1, 1)
+            if isinstance(diversity_rate, torch.Tensor)
+            else diversity_rate
+        )
+        if source_beam_indices is None:
+            source_beam_indices = torch.arange(
+                beam_width_in, device=per_beam_vals.device, dtype=torch.int32
+            )
+        keys = keys + rate * source_beam_indices[:beam_width_in].view(1, -1, 1)
+    if length_penalty is not None:
+        assert cand_gen_lengths is not None, (
+            "cand_gen_lengths is required when length_penalty is active"
+        )
+        exponent = (
+            length_penalty.view(-1, 1)
+            if isinstance(length_penalty, torch.Tensor)
+            else length_penalty
+        )
+        # Candidate lengths are >= 1 by construction (active beams:
+        # generated + 1; finished beams froze after generating at least one
+        # token), so the power is always well-defined.
+        penalty_factor = cand_gen_lengths.to(torch.float32).pow(exponent)
+        keys = keys / penalty_factor.unsqueeze(-1)
+    _, selected = _beam_topk(keys.view(batch_size, -1), beam_width_out)
+    sorted_logprobs = per_beam_vals.view(batch_size, -1).gather(1, selected)
+    predecessor_beams = (selected // stage1_k).to(torch.int32)
+    tokens = per_beam_tokens.view(batch_size, -1).gather(1, selected).to(torch.int32)
+    return sorted_logprobs, predecessor_beams, tokens
 
 
 def beam_candidate_topk(
@@ -474,7 +606,6 @@ def beam_candidate_topk(
     # Clamps are only relevant for tiny test vocabularies: stage 1 cannot
     # exceed the vocab, the global top-k cannot exceed the pooled candidates.
     stage1_k = min(beam_width_out, vocab_size)
-    beam_width_out = min(beam_width_out, beam_width_in * stage1_k)
     # Stage 1: raw per-beam top-k (the per-beam adjustments are constant
     # along the vocab axis, so raw ordering == adjusted ordering).
     per_beam_vals, per_beam_tokens = _beam_topk(
@@ -482,44 +613,21 @@ def beam_candidate_topk(
     )
     per_beam_vals = per_beam_vals.view(batch_size, beam_width_in, stage1_k)
     per_beam_tokens = per_beam_tokens.view(batch_size, beam_width_in, stage1_k)
-    # Stage 2: adjust only the survivors and pick the global top-k.
-    keys = per_beam_vals
-    if diversity_rate is not None:
-        rate = (
-            diversity_rate.view(-1, 1, 1)
-            if isinstance(diversity_rate, torch.Tensor)
-            else diversity_rate
-        )
-        if source_beam_indices is None:
-            source_beam_indices = torch.arange(
-                beam_width_in, device=logprobs.device, dtype=torch.int32
-            )
-        keys = keys + rate * source_beam_indices[:beam_width_in].view(1, -1, 1)
-    if length_penalty is not None:
-        assert cand_gen_lengths is not None, (
-            "cand_gen_lengths is required when length_penalty is active"
-        )
-        exponent = (
-            length_penalty.view(-1, 1)
-            if isinstance(length_penalty, torch.Tensor)
-            else length_penalty
-        )
-        # Candidate lengths are >= 1 by construction (active beams:
-        # generated + 1; finished beams froze after generating at least one
-        # token), so the power is always well-defined.
-        penalty_factor = cand_gen_lengths.to(logprobs.dtype).pow(exponent)
-        keys = keys / penalty_factor.unsqueeze(-1)
-    _, selected = _beam_topk(keys.view(batch_size, -1), beam_width_out)
-    sorted_logprobs = per_beam_vals.view(batch_size, -1).gather(1, selected)
-    predecessor_beams = (selected // stage1_k).to(torch.int32)
-    tokens = per_beam_tokens.view(batch_size, -1).gather(1, selected).to(torch.int32)
-    return sorted_logprobs, predecessor_beams, tokens
+    return _beam_candidate_stage2(
+        per_beam_vals,
+        per_beam_tokens,
+        beam_width_out=beam_width_out,
+        length_penalty=length_penalty,
+        cand_gen_lengths=cand_gen_lengths,
+        diversity_rate=diversity_rate,
+        source_beam_indices=source_beam_indices,
+    )
 
 
 class CBAStepResult(NamedTuple):
     """Return of ``_cba_step_math``. A NamedTuple (not a dataclass) so it is a
     valid output of the torch.compile'd fullgraph function while still naming
-    the eleven tensors the caller writes back."""
+    the tensors the caller writes back."""
 
     slot_pred: torch.Tensor
     """[bs, num_beams] int32, predecessor beam of each continuing slot."""
@@ -541,9 +649,6 @@ class CBAStepResult(NamedTuple):
     """[bs, pool_width, snap_len] float32, merged CBA pool per-token log-probs."""
     done: torch.Tensor
     """[bs] bool, per-slot beam-search termination verdict."""
-    reordered_window: Optional[torch.Tensor]
-    """Stop-word window reordered to follow the beam swap, or None when no
-    stop-word window is present."""
 
 
 def _cba_step_math(
@@ -569,7 +674,6 @@ def _cba_step_math(
     cba_lengths: torch.Tensor,
     cba_tokens: torch.Tensor,
     cba_log_probs: torch.Tensor,
-    stop_past_tokens: Optional[torch.Tensor],
     # static (graph-specializing) parameters
     beam_width_in: int,
     num_beams: int,
@@ -642,11 +746,11 @@ def _cba_step_math(
     # applied before log_softmax and so never reaches the accumulated score,
     # and vLLM, which ranks purely by cum_logprob / seq_len**length_penalty.
     #
-    # The C++ kernels here diverge from all three: they fold
-    # `diversityRate * source_beam_index` into pLocalLogProbs
-    # (beamSearchKernels.cu), which then flows into normedScoresCBA and
-    # bestAttainableScore (beamSearchKernelsTemplate.h), so with diversity_rate
-    # set they order the pool and reach the done verdict differently. Do not
+    # The former C++ beam-search kernels diverged from all three: they folded
+    # `diversityRate * source_beam_index` into the local log-probs, which then
+    # flowed into the normalized CBA scores and the best-attainable score, so
+    # with diversity_rate set they ordered the pool and reached the done verdict
+    # differently. Do not
     # "fix" this by matching them: a cumulative_logprob carrying
     # `diversity_rate * beam_index` is no longer a log-probability, and the
     # offset depends on which slot the beam happened to occupy (TRTLLM-14792).
@@ -663,24 +767,18 @@ def _cba_step_math(
     ind_at = torch.gather(cache_indirection[slots, :beam_width_in].long(), 2, step_idx_e)
     ind_at = ind_at.clamp_(0, beam_width_in - 1)
     tok_at = torch.gather(original_tokens[slots, :beam_width_in], 2, step_idx_e)
-    lp_at = torch.gather(original_log_probs[slots, :beam_width_in], 2, step_idx_e)
     snap_len = snap_arange.size(0)
     parent_exp = cand_pred.long().unsqueeze(-1).expand(-1, -1, snap_len)
     src_beam = torch.gather(ind_at, 1, parent_exp)
     t_valid = snap_arange.view(1, 1, -1) < gen_lens.view(-1, 1, 1)
     new_paths = torch.gather(tok_at, 1, src_beam).masked_fill(~t_valid, BEAM_SEARCH_PAD_TOKEN)
-    new_lp_paths = torch.gather(lp_at, 1, src_beam).masked_fill(~t_valid, 0.0)
     end_pos = gen_lens.view(-1, 1, 1).expand(-1, num_candidates, 1).clamp(max=snap_len - 1)
     new_paths = new_paths.scatter(2, end_pos, cand_tok.unsqueeze(-1).to(new_paths.dtype))
-    # the terminating token's own log-prob = candidate cum - parent cum
-    parent_cum = cum_log_probs[slots, :beam_width_in].gather(1, cand_pred.long())
-    new_lp_paths = new_lp_paths.scatter(2, end_pos, (cand_cum - parent_cum).unsqueeze(-1))
 
     # Harvested beams (stop-word finishes latched after the previous step):
     # their recorded tokens already include the terminating stop word, so the
     # snapshot is the beam's own path (parent = itself) at the current length.
     harvest_paths = torch.gather(tok_at, 1, ind_at).masked_fill(~t_valid, BEAM_SEARCH_PAD_TOKEN)
-    harvest_lp_paths = torch.gather(lp_at, 1, ind_at).masked_fill(~t_valid, 0.0)
     harvest_cum = cum_log_probs[slots, :beam_width_in]
     harvest_normed = harvest_cum / gen_lens.to(harvest_cum.dtype).pow(exponent)
     harvest_normed = harvest_normed.masked_fill(~harvest_mask, neg_inf)
@@ -703,11 +801,17 @@ def _cba_step_math(
         dim=1,
     )
     all_tokens = torch.cat([cba_tokens[slots, :, :snap_len], new_paths, harvest_paths], dim=1)
-    all_lps = torch.cat([cba_log_probs[slots, :, :snap_len], new_lp_paths, harvest_lp_paths], dim=1)
     merged_cum = all_cum.gather(1, top_i)
     merged_len = all_len.gather(1, top_i)
     top_i_wide = top_i.unsqueeze(-1).expand(-1, -1, snap_len)
     merged_tokens = all_tokens.gather(1, top_i_wide)
+    lp_at = torch.gather(original_log_probs[slots, :beam_width_in], 2, step_idx_e)
+    new_lp_paths = torch.gather(lp_at, 1, src_beam).masked_fill(~t_valid, 0.0)
+    # the terminating token's own log-prob = candidate cum - parent cum
+    parent_cum = cum_log_probs[slots, :beam_width_in].gather(1, cand_pred.long())
+    new_lp_paths = new_lp_paths.scatter(2, end_pos, (cand_cum - parent_cum).unsqueeze(-1))
+    harvest_lp_paths = torch.gather(lp_at, 1, ind_at).masked_fill(~t_valid, 0.0)
+    all_lps = torch.cat([cba_log_probs[slots, :, :snap_len], new_lp_paths, harvest_lp_paths], dim=1)
     merged_lps = all_lps.gather(1, top_i_wide)
 
     # --- Done verdict: CBA full, and the best candidate's
@@ -736,15 +840,6 @@ def _cba_step_math(
     ignore_attainable = early_stopping == BeamSearchEarlyStop.TRUE
     done = pool_full & (ignore_attainable | (min_kept >= best_attainable))
 
-    # Reorder the finish handler's rolling stop-word window to follow the
-    # beam swap (matching stays correct across swaps).
-    reordered_window = None
-    if stop_past_tokens is not None:
-        window = stop_past_tokens[:, slots, :beam_width_in]
-        reordered_window = torch.gather(
-            window, 2, slot_pred.long().unsqueeze(0).expand(window.size(0), -1, -1)
-        )
-
     return CBAStepResult(
         slot_pred=slot_pred,
         slot_tok=slot_tok,
@@ -756,7 +851,6 @@ def _cba_step_math(
         merged_tokens=merged_tokens,
         merged_lps=merged_lps,
         done=done,
-        reordered_window=reordered_window,
     )
 
 
@@ -780,6 +874,7 @@ def _cba_step_compiled(*args: Any, **kwargs: Any) -> CBAStepResult:
 
 
 _cba_step_compiled_inner = torch.compile(_cba_step_math, dynamic=None, fullgraph=True)
+_DEFAULT_CBA_STEP_COMPILED_INNER = _cba_step_compiled_inner
 
 
 def beam_search_sampling_batch_cba(
@@ -848,54 +943,85 @@ def beam_search_sampling_batch_cba(
     device = logits.device
     slots = args.seq_slots
 
-    logprobs, softmax, batch_size = _beam_step_preprocess(
-        logits,
-        beam_width_in=beam_width_in,
-        row_stride=row_stride,
-        temperature=temperature,
-        return_probs=return_probs,
-        args=args,
-    )
-    # Beams latched finished by the finish handler after the previous step
-    # are harvested into the CBA below; mask their rows so the freed slots
-    # refill with active candidates from the other beams. Only STOP_WORDS
-    # latches can reach this point: LENGTH fires on all beams at once (their
-    # lengths are uniform here) and the END_ID flood below is all-beams too —
-    # either way the request stops that same step, so there is no next step
-    # to harvest them (finalize handles those paths instead).
-    harvest_mask = args.pending_harvest[slots, :beam_width_in]
-    logprobs = logprobs.masked_fill(harvest_mask.unsqueeze(-1), float("-inf"))
-    logprobs += args.cum_log_probs.unsqueeze(-1)[slots, :beam_width_in]
-
-    # --- Top 2K candidates by raw score (+ diversity), two-stage. The
-    # "at least K non-end candidates" invariant that keeps the K beam slots
-    # fillable relies on each source beam contributing at most one *end-token*
-    # candidate, which holds because end-token detection matches the single
-    # per-request end id (``end_ids``) below. Other ways a beam can finish do
-    # NOT add end-token candidates and so cannot break the invariant:
-    #   * Stop words (any length, including a second EOS supplied as a stop
-    #     word) are latched by the finish handler at the previous step and
-    #     harvested here (see the docstring). Their rows are masked to -inf
-    #     above, so the isfinite guard on ``is_end`` counts them as active
-    #     fillers, not end candidates.
-    #   * LENGTH / all-beam END_ID floods stop the whole request that step, so
-    #     there is no next step whose slots would need filling.
-    # A model with multiple EOS tokens is therefore supported by registering
-    # the extra EOS ids as stop words; matching several ids directly in
-    # ``is_end`` would instead require widening the candidate pool and is out
-    # of scope here.
-    if not isinstance(diversity_rate, torch.Tensor) and not diversity_rate:
-        diversity_rate = None
     # Each source beam contributes at most one finite end-token candidate, so
     # beam_width_in extra candidates on top of the slots to fill always leave
-    # >= num_beams active ones — also on narrowing variable-beam-width steps
-    # (beam_width_in > num_beams), where 2 * num_beams would not.
-    cand_cum, cand_pred, cand_tok = beam_candidate_topk(
-        logprobs,
-        beam_width_out=num_beams + max(num_beams, beam_width_in),
-        diversity_rate=diversity_rate,
-        source_beam_indices=args.beam_idx_arange,
+    # >= num_beams active ones (also on narrowing variable-beam-width steps).
+    cand_k = num_beams + max(num_beams, beam_width_in)
+    if not isinstance(diversity_rate, torch.Tensor) and not diversity_rate:
+        diversity_rate = None
+
+    effective_row_stride = beam_width_in if row_stride is None else row_stride
+    assert logits.dim() == 2, "logits should be 2D: [batch_size * beam_width, vocab_size]"
+    num_rows, vocab_size = logits.size()
+    assert effective_row_stride >= beam_width_in, (
+        f"row_stride ({effective_row_stride}) must cover beam_width_in ({beam_width_in})"
     )
+    batch_size = num_rows // effective_row_stride
+    assert batch_size == slots.size(0)
+
+    # Fused CUDA fast path: compute log_softmax + harvest mask + cum_log_probs
+    # + stage-1 per-beam top-k in one streaming Triton pass without materializing
+    # the [bs, beam_width_in, vocab_size] logprobs tensor.
+    stage1_k = min(cand_k, vocab_size)
+    use_fused_stage1 = (
+        logits.is_cuda
+        and not return_probs
+        and logits.stride(1) == 1
+        and slots.is_contiguous()
+        and args.cum_log_probs.stride(1) == 1
+        and args.pending_harvest.stride(1) == 1
+        and stage1_k <= 16
+        and vocab_size >= 1024
+    )
+    softmax: Optional[torch.Tensor] = None
+    if use_fused_stage1:
+        per_beam_vals, per_beam_tokens = fused_beam_log_softmax_topk(
+            logits,
+            beam_width_in=beam_width_in,
+            row_stride=effective_row_stride,
+            top_k=stage1_k,
+            slots=slots,
+            cum_log_probs=args.cum_log_probs,
+            pending_harvest=args.pending_harvest,
+            temperature=temperature,
+        )
+        cand_cum, cand_pred, cand_tok = _beam_candidate_stage2(
+            per_beam_vals,
+            per_beam_tokens,
+            beam_width_out=cand_k,
+            diversity_rate=diversity_rate,
+            source_beam_indices=args.beam_idx_arange,
+        )
+    else:
+        logprobs, softmax, batch_size = _beam_step_preprocess(
+            logits,
+            beam_width_in=beam_width_in,
+            row_stride=row_stride,
+            temperature=temperature,
+            return_probs=return_probs,
+            args=args,
+        )
+        # Beams latched finished by the finish handler after the previous step
+        # are harvested into the CBA below; mask their rows so the freed slots
+        # refill with active candidates from the other beams. Only STOP_WORDS
+        # latches can reach this point: LENGTH fires on all beams at once (their
+        # lengths are uniform here) and the END_ID flood below is all-beams too —
+        # either way the request stops that same step, so there is no next step
+        # to harvest them (finalize handles those paths instead).
+        harvest_mask = args.pending_harvest[slots, :beam_width_in]
+        logprobs = logprobs.masked_fill(harvest_mask.unsqueeze(-1), float("-inf"))
+        logprobs += args.cum_log_probs.unsqueeze(-1)[slots, :beam_width_in]
+
+        # Each source beam contributes at most one finite end-token candidate, so
+        # beam_width_in extra candidates on top of the slots to fill always leave
+        # >= num_beams active ones — also on narrowing variable-beam-width steps
+        # (beam_width_in > num_beams), where 2 * num_beams would not.
+        cand_cum, cand_pred, cand_tok = beam_candidate_topk(
+            logprobs,
+            beam_width_out=cand_k,
+            diversity_rate=diversity_rate,
+            source_beam_indices=args.beam_idx_arange,
+        )
 
     # Length penalty normalized to a per-request exponent tensor (0 == off),
     # so the compiled step math is branch-free.
@@ -912,10 +1038,70 @@ def beam_search_sampling_batch_cba(
         # pool entry lengths are bounded by the running maximum generation
         # length; columns beyond it keep their (unread) previous content.
         snap_len = min(snap_len, cba.max_gen_len)
+
+    # On CUDA, run the CBA step and its store writebacks as three Triton kernels.
+    if (
+        logits.is_cuda
+        and slots.is_contiguous()
+        and args.seq_lens.is_contiguous()
+        and args.cache_indirection.stride(2) == 1
+        and cba.original_tokens.stride(2) == 1
+        and cba.cba_tokens.stride(2) == 1
+        and cba.original_log_probs.stride(2) == 1
+        and cba.cba_log_probs.stride(2) == 1
+        and args.cum_log_probs.stride(1) == 1
+        and args.new_log_probs.stride(1) == 1
+        and args.predecessor_beams.stride(1) == 1
+        and args.pending_harvest.stride(1) == 1
+        and args.finished_beams.stride(1) == 1
+        and cba.cba_normed_scores.stride(1) == 1
+        and cba.cba_cum_log_probs.stride(1) == 1
+        and cba.cba_lengths.stride(1) == 1
+        and cba.cba_normed_scores.size(1) <= 16
+        and num_beams <= 16
+        and cand_cum.size(1) <= 32
+        and _cba_step_compiled_inner is _DEFAULT_CBA_STEP_COMPILED_INNER
+    ):
+        slot_pred, slot_tok = fused_cba_step_and_writeback(
+            cand_cum=cand_cum.contiguous(),
+            cand_pred=cand_pred.contiguous(),
+            cand_tok=cand_tok.contiguous(),
+            slots=slots,
+            seq_lens=args.seq_lens,
+            exponent=exponent.contiguous(),
+            cache_indirection=args.cache_indirection,
+            original_tokens=cba.original_tokens,
+            original_log_probs=cba.original_log_probs,
+            cum_log_probs=args.cum_log_probs,
+            new_log_probs=args.new_log_probs,
+            predecessor_beams=args.predecessor_beams,
+            pending_harvest=args.pending_harvest,
+            finished_beams=args.finished_beams,
+            end_ids=cba.end_ids,
+            prompt_lens=cba.prompt_lens,
+            batch_dones=cba.batch_dones,
+            cba_caps=cba.cba_caps,
+            cba_normed_scores=cba.cba_normed_scores,
+            cba_cum_log_probs=cba.cba_cum_log_probs,
+            cba_lengths=cba.cba_lengths,
+            cba_tokens=cba.cba_tokens,
+            cba_log_probs=cba.cba_log_probs,
+            beam_width_in=beam_width_in,
+            num_beams=num_beams,
+            early_stopping=early_stopping,
+            max_seq_len=cba.max_seq_len,
+            snap_len=snap_len,
+            pad_token=BEAM_SEARCH_PAD_TOKEN,
+            not_finished_value=FinishReason.NOT_FINISHED.value,
+            length_value=FinishReason.LENGTH.value,
+        )
+        if args.stop_words_metadata is not None:
+            reorder_compact_stop_word_history(args.stop_words_metadata, slots, slot_pred)
+        return _pad_next_tokens(slot_tok, args.finished_beams.size(1)), softmax
+
     snap_arange = torch.arange(snap_len, device=device)
 
-    # CPU callers (unit tests) take the eager function: inductor's CPU
-    # compile latency would dominate, and the fusion only pays off on CUDA.
+    # CPU callers (unit tests) and large beam widths (>16) take the eager/compiled fallback.
     step_fn = _cba_step_compiled if logits.is_cuda else _cba_step_math
     if logits.is_cuda:
         for t in (cand_cum, cand_pred, cand_tok, slots, args.seq_lens, exponent):
@@ -935,7 +1121,6 @@ def beam_search_sampling_batch_cba(
         merged_tokens,
         merged_lps,
         done,
-        reordered_window,
     ) = step_fn(
         cand_cum=cand_cum,
         cand_pred=cand_pred,
@@ -957,7 +1142,6 @@ def beam_search_sampling_batch_cba(
         cba_lengths=cba.cba_lengths,
         cba_tokens=cba.cba_tokens,
         cba_log_probs=cba.cba_log_probs,
-        stop_past_tokens=args.stop_past_tokens,
         beam_width_in=beam_width_in,
         num_beams=num_beams,
         early_stopping=early_stopping,
@@ -995,38 +1179,160 @@ def beam_search_sampling_batch_cba(
         torch.full_like(prev_reasons, FinishReason.LENGTH.value),
         prev_reasons,
     )
-    stop_window = args.stop_past_tokens
-    if reordered_window is not None and stop_window is not None:
-        stop_window[:, slots, :num_beams] = reordered_window
+    if args.stop_words_metadata is not None:
+        reorder_compact_stop_word_history(args.stop_words_metadata, slots, slot_pred)
 
     # --- Beam-slot state updates (same contract as beam_search_sampling_batch_cba).
     args.predecessor_beams[slots, :num_beams] = slot_pred
-    cache_indirection = args.cache_indirection[slots, :num_beams]
-    cache_indirection_buffer = args.cache_indirection_buffer[slots, :beam_width_in]
-    torch.gather(
-        cache_indirection_buffer,
-        dim=1,
-        index=slot_pred.long().unsqueeze(2).expand(-1, -1, cache_indirection.size(2)),
-        out=cache_indirection,
+    args.cache_indirection[slots, :num_beams] = _reorder_cache_indirection(
+        args.cache_indirection[slots, :beam_width_in],
+        slot_pred,
+        args.seq_lens,
+        args.beam_idx_arange,
     )
-    index = args.seq_lens.view(-1, 1, 1).expand(-1, num_beams, 1)
-    src = args.beam_idx_arange[:num_beams].view(1, num_beams, 1).expand(batch_size, num_beams, 1)
-    cache_indirection.scatter_(2, index, src)
-    args.cache_indirection[slots, :num_beams] = cache_indirection
 
     args.new_log_probs[slots, :num_beams] = step_log_probs
-    # Record this step's per-slot log-prob at the emission position so path
-    # snapshots can recover per-token log-probs (analog of original_tokens).
-    # Advanced indexing copies, so scatter into the copy and write it back.
-    beam_log_probs = cba.original_log_probs[slots, :num_beams]
-    beam_log_probs.scatter_(
-        2,
-        args.seq_lens.view(-1, 1, 1).expand(-1, num_beams, 1).long(),
-        step_log_probs.unsqueeze(-1),
-    )
-    cba.original_log_probs[slots, :num_beams] = beam_log_probs
+    # Record this step's per-slot log-prob at the emission position with a point
+    # write (analog of _update_original_tokens) instead of a full-width round trip.
+    cba.original_log_probs[slots, :num_beams, args.seq_lens.long()] = step_log_probs
     args.cum_log_probs[slots, :num_beams] = slot_cum
     return _pad_next_tokens(slot_tok, args.finished_beams.size(1)), softmax
+
+
+class BeamSearchParams(NamedTuple):
+    """A beam-search request's params for one step.
+
+    Not cached per slot like the other sampling params: the beam widths and
+    ``row_stride`` change between the context step and later steps.
+    """
+
+    beam_width_in: int
+    beam_width_out: int
+    # Logits rows the forward laid out per request: the static admission width,
+    # which exceeds beam_width_in while a variable beam width array widens.
+    row_stride: int
+    temperature: float
+    length_penalty: float
+    diversity_rate: float
+    early_stopping: BeamSearchEarlyStop
+
+    @classmethod
+    def from_request(cls, request: LlmRequest) -> "BeamSearchParams":
+        sc = request.sampling_config
+        bwa = sc.beam_width_array
+        is_ctx = request.is_context_init_state
+        if bwa:
+            bw_out = _get_beam_width_out(request)
+            bw_in = 1 if is_ctx else request.get_beam_width_by_iter(for_next_iteration=False)
+            row_stride = 1 if is_ctx else request.py_beam_width
+        else:
+            # Fixed beam width across iterations when beam_width_array is empty.
+            bw = request.py_beam_width
+            bw_in = 1 if is_ctx else bw
+            bw_out = bw
+            row_stride = bw_in
+        temperature = sc.temperature or 1.0
+        assert temperature > 0, f"beam search needs temperature > 0, got {temperature}"
+        return cls(
+            beam_width_in=bw_in,
+            beam_width_out=bw_out,
+            row_stride=row_stride,
+            temperature=temperature,
+            length_penalty=sc.length_penalty or 0.0,
+            diversity_rate=sc.beam_search_diversity_rate or 0.0,
+            early_stopping=BeamSearchEarlyStop.from_raw(sc.early_stopping),
+        )
+
+    @property
+    def group_key(self) -> tuple[int, int, int, BeamSearchEarlyStop]:
+        """What requests sampled in one beam-search step must share.
+
+        ``row_stride`` is part of it: a context request (one logits row) and a
+        generation request (``py_beam_width`` rows) can have the same beam
+        widths under different beam width arrays.
+        """
+        return self.beam_width_in, self.beam_width_out, self.row_stride, self.early_stopping
+
+
+class BeamSearchStep:
+    """One candidate-beams-array step for a group of beam-search requests.
+
+    Every early_stopping mode runs here; the mode only selects the done verdict
+    computed inside :func:`beam_search_sampling_batch_cba`.
+    """
+
+    def __init__(
+        self,
+        beam_width_in: int,
+        beam_width_out: int,
+        row_stride: int,
+        temperature: Optional[torch.Tensor],
+        length_penalty: Optional[torch.Tensor],
+        diversity_rate: Optional[torch.Tensor],
+        early_stopping: BeamSearchEarlyStop,
+        *,
+        computes_probs: bool = False,
+    ):
+        self._beam_width_in = beam_width_in
+        self._beam_width_out = beam_width_out
+        self._row_stride = row_stride
+        self.temperature = temperature
+        self._length_penalty = length_penalty
+        self._diversity_rate = diversity_rate
+        self._early_stopping = early_stopping
+        self._computes_probs = computes_probs
+
+    @classmethod
+    def from_params(
+        cls, params: list[BeamSearchParams], device: torch.device, *, return_probs: bool
+    ) -> "BeamSearchStep":
+        (group_key,) = set(p.group_key for p in params)
+        beam_width_in, beam_width_out, row_stride, early_stopping = group_key
+
+        def _to_device(values: list[float]) -> torch.Tensor:
+            return torch.tensor(values, dtype=torch.float32, pin_memory=prefer_pinned()).to(
+                device=device, non_blocking=True
+            )
+
+        # Unset length_penalty / diversity_rate stay None so the op skips them.
+        # Temperature stays None when it is 1.0 everywhere, so ``sample`` skips
+        # the full-vocab rescaling pass over the logits.
+        temperatures = [p.temperature for p in params]
+        length_penalties = [p.length_penalty for p in params]
+        diversity_rates = [p.diversity_rate for p in params]
+        return cls(
+            beam_width_in,
+            beam_width_out,
+            row_stride,
+            _to_device(temperatures) if any(t != 1.0 for t in temperatures) else None,
+            _to_device(length_penalties) if any(length_penalties) else None,
+            _to_device(diversity_rates) if any(diversity_rates) else None,
+            early_stopping,
+            computes_probs=return_probs,
+        )
+
+    def sample(
+        self, logits: torch.Tensor, *, metadata: BeamSearchMetadata
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Sample the group's logits rows, ``row_stride`` per request."""
+        if self.temperature is not None:
+            # Temperature is applied before the op slices the padding rows off,
+            # so it must cover every row the forward laid out. Dividing by
+            # float32 temperature promotes bf16/fp16 logits to float32 directly.
+            temperature = self.temperature.repeat_interleave(self._row_stride).unsqueeze(-1)
+            logits = logits / temperature
+        return beam_search_sampling_batch_cba(
+            logits,
+            beam_width_in=self._beam_width_in,
+            beam_width_out=self._beam_width_out,
+            row_stride=self._row_stride,
+            beam_search_args=metadata,
+            temperature=None,
+            early_stopping=self._early_stopping,
+            length_penalty=self._length_penalty,
+            diversity_rate=self._diversity_rate,
+            return_probs=self._computes_probs,
+        )
 
 
 BeamHistoryBuilder: TypeAlias = Callable[[], BeamHistory | None]
@@ -1039,24 +1345,33 @@ Used to defer possibly unnecessary host-tensor construction until update_request
 @dataclass(kw_only=True)
 class CBAGroupHost:
     """Host-side snapshot of the CBA state for a group of beam-search requests,
-    produced by ``TorchSampler._prepare_cba_group_host`` and consumed by
+    produced by ``BeamSearchHandler.prepare_cba_group_host`` and consumed by
     ``_prepare_beam_history_cba``. One batched D2H copy per tensor covers the
     whole group; the consumer slices per-request rows via ``pos[slot]``.
+
+    ``active_tokens`` (and ``active_log_probs`` when requested) are already
+    gathered through ``cache_indirection`` on device over each request's own
+    generated window ``[prompt_len, prompt_len + max_generated)``, so column 0
+    is always each request's first generated token regardless of prompt-length
+    spread across the batch.
     """
 
     pos: dict[int, int]
     """Maps a request's seq slot to its row index in the batched tensors below."""
     should_stop: torch.Tensor
-    cache_indirection: torch.Tensor
-    original_tokens: torch.Tensor
+    active_tokens: torch.Tensor
+    """[group_size, max_beam_width, max_generated] int32, gathered active-beam
+    generated tokens starting at column 0 for each request."""
     cum: torch.Tensor
     cba_tokens: torch.Tensor
     cba_cum: torch.Tensor
     cba_normed: torch.Tensor
     cba_lengths: torch.Tensor
-    original_log_probs: Optional[torch.Tensor]
-    """None when no request in the group requests log-probs."""
-    cba_log_probs: Optional[torch.Tensor]
+    active_log_probs: Optional[torch.Tensor] = None
+    """[group_size, max_beam_width, max_generated] float32, gathered active-beam
+    per-token log-probs starting at column 0; None when no request asks for
+    log-probs."""
+    cba_log_probs: Optional[torch.Tensor] = None
     """None when no request in the group requests log-probs."""
 
 
@@ -1075,9 +1390,7 @@ def prepare_beam_search(
 
     ``seq_slots_long`` must be int64 (required by ``index_fill_``).
     """
-    beam_search_store.cache_indirection.narrow(2, 0, max_prompt_len).index_fill_(
-        0, seq_slots_long, 0
-    )
+    beam_search_store.reset_prompt_cache_indirection(seq_slots_long, max_prompt_len)
     beam_search_store.cum_log_probs.index_fill_(0, seq_slots_long, 0)
     log_probs_store.sampled_log_probs.index_fill_(0, seq_slots_long, 0)
     log_probs_store.sampled_log_prob_ranks.index_fill_(0, seq_slots_long, 0)
@@ -1089,8 +1402,8 @@ def prepare_beam_search(
     beam_search_store.original_tokens.index_fill_(0, seq_slots_long, 0)
     beam_search_store.prompt_lens.index_copy_(0, seq_slots_long, prompt_lens_cuda)
     beam_search_store.batch_dones.index_fill_(0, seq_slots_long, False)
-    # The CBA tensors only exist once a beam-search request has
-    # been admitted; nothing reads them before that, so skip the reset.
+    # Non-sampling pipeline-parallel ranks leave cba as None; skip the reset
+    # there since nothing reads CBA tensors on those ranks.
     cba = beam_search_store.cba
     if cba is not None:
         cba.cba_tokens.index_fill_(0, seq_slots_long, BEAM_SEARCH_PAD_TOKEN)
@@ -1100,6 +1413,87 @@ def prepare_beam_search(
         cba.original_log_probs.index_fill_(0, seq_slots_long, 0)
         cba.cba_log_probs.index_fill_(0, seq_slots_long, 0)
         cba.cba_caps.index_copy_(0, seq_slots_long, beam_caps_cuda)
+
+
+def _assemble_final_beams(
+    *,
+    order: torch.Tensor,
+    all_normed: torch.Tensor,
+    pool_width: int,
+    width: int,
+    num_generated_tokens: int,
+    cba_tokens: torch.Tensor,
+    cba_lengths: torch.Tensor,
+    cba_cum: torch.Tensor,
+    active_path: torch.Tensor,
+    active_cum: torch.Tensor,
+    cba_log_probs: torch.Tensor | None,
+    active_lp_path: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Materialize the ranked output beams from the CBA pool and the active slots.
+
+    ``order`` indexes the concatenation ``[CBA pool (pool_width) | active slots]``
+    ranked by normalized score. A CBA entry contributes its first
+    ``cba_lengths`` tokens, an active slot its full ``num_generated_tokens``
+    path; everything else stays ``BEAM_SEARCH_PAD_TOKEN`` (tokens) or ``0``
+    (log-probs). Entries with a non-finite score (fewer finite candidates than
+    output beams) are left padded.
+
+    Whole-tensor host ops: the per-beam loop this replaces cost several CPU
+    tensor ops per output beam, which at wide beams was the largest host cost
+    of the finishing step.
+    """
+    num_beams = order.size(0)
+    sel_normed = all_normed[order]
+    finite = torch.isfinite(sel_normed)
+    is_cba = (order < pool_width) & finite
+    is_active = (order >= pool_width) & finite
+    cba_idx = order.clamp(max=max(pool_width - 1, 0))
+    active_idx = (order - pool_width).clamp(min=0, max=max(active_path.size(0) - 1, 0))
+
+    tokens = torch.full((num_beams, width), BEAM_SEARCH_PAD_TOKEN, dtype=torch.int32)
+    log_probs: torch.Tensor | None = None
+    if cba_log_probs is not None or active_lp_path is not None:
+        log_probs = torch.zeros((num_beams, width), dtype=torch.float32)
+
+    # CBA entries: columns [0, cba_lengths) of the selected pool rows.
+    cba_width = min(width, cba_tokens.size(1))
+    if cba_width > 0:
+        cba_valid = is_cba.view(-1, 1) & (
+            torch.arange(cba_width).view(1, -1) < cba_lengths[cba_idx].view(-1, 1)
+        )
+        tokens[:, :cba_width] = torch.where(
+            cba_valid, cba_tokens[cba_idx, :cba_width].to(torch.int32), tokens[:, :cba_width]
+        )
+        if log_probs is not None and cba_log_probs is not None:
+            log_probs[:, :cba_width] = torch.where(
+                cba_valid, cba_log_probs[cba_idx, :cba_width], log_probs[:, :cba_width]
+            )
+    # Active slots: the full generated path.
+    if num_generated_tokens > 0 and active_path.size(0) > 0:
+        active_valid = is_active.view(-1, 1)
+        tokens[:, :num_generated_tokens] = torch.where(
+            active_valid,
+            active_path[active_idx, :num_generated_tokens].to(torch.int32),
+            tokens[:, :num_generated_tokens],
+        )
+        if log_probs is not None and active_lp_path is not None:
+            log_probs[:, :num_generated_tokens] = torch.where(
+                active_valid,
+                active_lp_path[active_idx, :num_generated_tokens],
+                log_probs[:, :num_generated_tokens],
+            )
+
+    cum_logprobs = torch.where(
+        is_cba,
+        cba_cum[cba_idx].to(torch.float32),
+        torch.where(
+            is_active,
+            active_cum[active_idx].to(torch.float32),
+            torch.zeros((), dtype=torch.float32),
+        ),
+    )
+    return tokens, cum_logprobs, log_probs
 
 
 def _prepare_beam_history_cba(
@@ -1127,33 +1521,30 @@ def _prepare_beam_history_cba(
     slot = request.py_seq_slot
     assert slot is not None
     row = cba_group.pos[slot]
-    # Active beams currently in the slots: the input width of the current
-    # step (== num_beams except for variable-beam-width requests).
-    active_width = _get_beam_width_in(request)
+    # Beams live in the slots: the width the step being finalized produced,
+    # which is the same _get_beam_width_out the sampler sized that step with.
+    # That is not the width which entered the step whenever the step changed it
+    # -- a variable-beam-width step that widens, or any request's context step,
+    # which enters with one row and leaves beam_width beams -- and slicing the
+    # snapshot with the input width drops the beams the step added, so a run
+    # ending on such a step finalizes fewer paths than it produced and the
+    # remaining output beams stay padded.
+    active_width = _get_beam_width_out(request)
     return_log_probs = request.py_return_log_probs
 
-    length_penalty = (
-        _unwrap_singleton(cast(Optional[list[float]], request.sampling_config.length_penalty))
-        or 0.0
-    )
+    length_penalty = request.sampling_config.length_penalty or 0.0
 
     def _builder() -> BeamHistory | None:
         if not cba_group.should_stop[row].item():
             return None
 
-        cache_indirection = cba_group.cache_indirection[
-            row, :active_width, prompt_length:num_tokens
-        ]
-        current_path = cba_group.original_tokens[row, :active_width, prompt_length:num_tokens]
+        active_path = cba_group.active_tokens[row, :active_width, :num_generated_tokens]
         active_cum = cba_group.cum[row, :active_width]
         cba_tokens = cba_group.cba_tokens[row]
         cba_cum = cba_group.cba_cum[row]
         cba_normed = cba_group.cba_normed[row]
         cba_lengths = cba_group.cba_lengths[row]
 
-        active_path = _gather_beam_path(
-            current_path=current_path, cache_indirection=cache_indirection
-        )
         active_normed = active_cum
         if length_penalty != 0.0:
             active_normed = active_cum / float(num_generated_tokens) ** length_penalty
@@ -1161,47 +1552,33 @@ def _prepare_beam_history_cba(
         cba_log_probs: torch.Tensor | None = None
         if return_log_probs:
             assert cba_group.cba_log_probs is not None
-            assert cba_group.original_log_probs is not None
+            assert cba_group.active_log_probs is not None
             cba_log_probs = cba_group.cba_log_probs[row]
-            current_lp_path = cba_group.original_log_probs[
-                row, :active_width, prompt_length:num_tokens
-            ]
-            active_lp_path = _gather_beam_path(
-                current_path=current_lp_path, cache_indirection=cache_indirection
-            )
+            active_lp_path = cba_group.active_log_probs[row, :active_width, :num_generated_tokens]
 
         pool_width = cba_normed.size(0)
         all_normed = torch.cat([cba_normed, active_normed])
         order = torch.argsort(all_normed, descending=True)[:num_beams]
 
         width = max(num_generated_tokens, cast(int, cba_lengths.max().item()))
-        tokens = torch.full((num_beams, width), BEAM_SEARCH_PAD_TOKEN, dtype=torch.int32)
-        cum_logprobs = torch.zeros((num_beams,), dtype=torch.float32)
-        log_probs: torch.Tensor | None = None
-        if return_log_probs:
-            log_probs = torch.zeros((num_beams, width), dtype=torch.float32)
-        for out_idx, merged_idx in enumerate(order.tolist()):
-            if not torch.isfinite(all_normed[merged_idx]):
-                continue  # unreachable unless fewer finite candidates than
-                # output beams (early termination edge); leaves a padded row
-            if merged_idx < pool_width:  # CBA entry
-                entry_len = int(cba_lengths[merged_idx].item())
-                tokens[out_idx, :entry_len] = cba_tokens[merged_idx, :entry_len]
-                cum_logprobs[out_idx] = cba_cum[merged_idx]
-                if log_probs is not None:
-                    assert cba_log_probs is not None
-                    log_probs[out_idx, :entry_len] = cba_log_probs[merged_idx, :entry_len]
-            else:
-                active_idx = merged_idx - pool_width
-                tokens[out_idx, :num_generated_tokens] = active_path[active_idx]
-                cum_logprobs[out_idx] = active_cum[active_idx]
-                if log_probs is not None:
-                    assert active_lp_path is not None
-                    log_probs[out_idx, :num_generated_tokens] = active_lp_path[active_idx]
+        tokens, cum_logprobs, log_probs = _assemble_final_beams(
+            order=order,
+            all_normed=all_normed,
+            pool_width=pool_width,
+            width=width,
+            num_generated_tokens=num_generated_tokens,
+            cba_tokens=cba_tokens,
+            cba_lengths=cba_lengths,
+            cba_cum=cba_cum,
+            active_path=active_path,
+            active_cum=active_cum,
+            cba_log_probs=cba_log_probs,
+            active_lp_path=active_lp_path,
+        )
         return BeamHistory(
             tokens=tokens,
             # [beam, tokens, 1]: the sampled token's logprob per position,
-            # matching the shape contract of _convert_logprobs_tensor_to_list.
+            # matching the shape contract of convert_logprobs_tensor_to_list.
             logprobs=log_probs.unsqueeze(-1) if log_probs is not None else None,
             logprobs_indices=tokens.unsqueeze(-1) if return_log_probs else None,
             cum_logprobs=cum_logprobs,
@@ -1210,6 +1587,42 @@ def _prepare_beam_history_cba(
     return _builder
 
 
+def convert_logprobs_tensor_to_list(
+    token_tensor: torch.Tensor,
+    logprobs_tensor: torch.Tensor,
+) -> list[list[dict[int, Logprob]]]:
+    """Convert the logprobs tensor to a list of lists of dictionaries of Logprob objects
+
+    Logprobs storage expects logprobs as a list[list[dict[int, Logprob]]] object
+
+    args:
+        token_tensor: torch.Tensor. Shape: beam_width, num_tokens, num_logprobs
+        logprobs_tensor: torch.Tensor. Shape: beam_width, num_tokens, num_logprobs
+    output:
+        list[list[dict[int, Logprob]]]. Shape: (beam_width, num_tokens)
+    """
+    assert token_tensor.dim() == 3 and logprobs_tensor.dim() == 3, (
+        f"Token and logprobs tensors must have 3 dimensions (beam_width, num_tokens, num_logprobs). \
+        Got shapes (token_tensor) {token_tensor.shape} and (logprobs_tensor) {logprobs_tensor.shape} instead"
+    )
+
+    token_log_probs: list[list[dict[int, Logprob]]] = []
+    token_list = token_tensor.tolist()
+    logprobs_list = logprobs_tensor.tolist()
+    for beam_idx in range(token_tensor.shape[0]):
+        beam_token_log_probs: list[dict[int, Logprob]] = []
+        for topk_token, topk_logprob in zip(token_list[beam_idx], logprobs_list[beam_idx]):
+            logprobs = {
+                token: Logprob(logprob=logprob, rank=rank + 1)
+                for rank, (token, logprob) in enumerate(zip(topk_token, topk_logprob))
+            }
+            beam_token_log_probs.append(logprobs)
+        token_log_probs.append(beam_token_log_probs)
+
+    return token_log_probs
+
+
+@nvtx_range("finalize_beam")
 def finalize_beam(
     request: LlmRequest,
     beam_history: BeamHistory,
@@ -1243,14 +1656,18 @@ def finalize_beam(
                 {beam_history.cum_logprobs.shape[0]} != {beam_width}"
         )
     valid_tokens = (beam_history.tokens != BEAM_SEARCH_PAD_TOKEN).sum(dim=-1).tolist()
-    gen_token_list = []
+    # One conversion for the whole [beam_width, width] tensor; slicing the
+    # resulting lists is far cheaper than a tensor slice + tolist per beam.
+    all_tokens_list = beam_history.tokens.tolist()
+    gen_token_list = [
+        row[:beam_valid_tokens] for row, beam_valid_tokens in zip(all_tokens_list, valid_tokens)
+    ]
     gen_log_probs_list = []
-    for beam_idx in range(beam_width):
-        beam_valid_tokens = valid_tokens[beam_idx]
-        gen_token_list.append(beam_history.tokens[beam_idx, :beam_valid_tokens].tolist())
-        if request.py_return_log_probs:
-            assert beam_history.logprobs_indices is not None
-            assert beam_history.logprobs is not None
+    if request.py_return_log_probs:
+        assert beam_history.logprobs_indices is not None
+        assert beam_history.logprobs is not None
+        for beam_idx in range(beam_width):
+            beam_valid_tokens = valid_tokens[beam_idx]
             gen_log_probs_list.append(
                 convert_logprobs_tensor_to_list(
                     beam_history.logprobs_indices[beam_idx : beam_idx + 1, :beam_valid_tokens],
@@ -1286,7 +1703,7 @@ class BeamSearchHandler:
         use_speculative_d2h: bool,
         has_multi_token_stop_words: Callable[[LlmRequest], bool],
         copy_to_host: Callable[[torch.Tensor], torch.Tensor],
-        make_side_stream_copier: Callable[[], AbstractContextManager["_SideStreamCopier"]],
+        make_side_stream_copier: Callable[[], AbstractContextManager[_SideStreamCopier]],
     ):
         self._store = store
         self._max_seq_len = max_seq_len
@@ -1304,6 +1721,185 @@ class BeamSearchHandler:
         # uses it outside beam search; injected rather than duplicated here.
         self._has_multi_token_stop_words = has_multi_token_stop_words
 
+    def start_relay(
+        self,
+        requests: list[LlmRequest],
+        seq_slots_cuda: torch.Tensor,
+        seq_lens_host: torch.Tensor,
+        num_context_requests: int,
+    ) -> BeamSearchRelayState:
+        """Start the host copies of the step's beam-search state for the other ranks.
+
+        Parent beam indices let each rank update its cache indirection without
+        transferring the full token history. Context-only requests also need
+        the cumulative log-probs of their first tokens. The copies complete
+        with the sampler event.
+
+        Args:
+            requests: The step's requests, after the beam-search step.
+            seq_slots_cuda: The step's existing device sequence-slot indices.
+            seq_lens_host: The token positions used by this sampling step.
+            num_context_requests: Number of leading context requests.
+        """
+        store = self._store
+        assert store is not None
+        beam_widths = [_get_beam_width_out(request) for request in requests]
+        return BeamSearchRelayState(
+            request_ids=[request.py_request_id for request in requests],
+            num_context_requests=num_context_requests,
+            predecessor_beams=self._copy_to_host(
+                store.predecessor_beams[seq_slots_cuda, : max(beam_widths)]
+            ),
+            seq_lens=seq_lens_host.tolist(),
+            beam_widths=beam_widths,
+            cum_log_probs=self._copy_to_host(store.cum_log_probs[seq_slots_cuda]),
+        )
+
+    def apply_relay(self, requests: list[LlmRequest], beam_relay: BeamSearchRelayState) -> None:
+        """Apply the sampling rank's beam-parent update to this rank's cache indirection.
+
+        Token positions and output widths are captured before later request
+        updates can advance them.
+
+        Args:
+            requests: This rank's requests of the step.
+            beam_relay: The step's relay state from the sampling rank.
+        """
+        store = self._store
+        assert store is not None
+        assert beam_relay.request_ids == [request.py_request_id for request in requests], (
+            "PP beam-search relay request order differs from the scheduled batch"
+        )
+        # Completed requests may have released their slots to a new request.
+        live_rows = [
+            row
+            for row, request in enumerate(requests)
+            if request.state != LlmRequestState.GENERATION_COMPLETE
+        ]
+        if not live_rows:
+            return
+        seq_slots = [request.py_seq_slot for request in requests]
+        seq_slots_cuda, seq_lens_cuda = torch.tensor(
+            [seq_slots, beam_relay.seq_lens], dtype=torch.int64, pin_memory=prefer_pinned()
+        ).to(device="cuda", non_blocking=True)
+        context_rows = [row for row in live_rows if row < beam_relay.num_context_requests]
+        if context_rows:
+            max_prompt_len = max(requests[row].py_prompt_len for row in context_rows)
+            if len(context_rows) == beam_relay.num_context_requests:
+                context_slots = seq_slots_cuda[: beam_relay.num_context_requests]
+            else:
+                context_slots = torch.tensor(
+                    [seq_slots[row] for row in context_rows],
+                    dtype=torch.int64,
+                    pin_memory=prefer_pinned(),
+                ).to(device="cuda", non_blocking=True)
+            store.reset_prompt_cache_indirection(context_slots, max_prompt_len)
+        predecessor_beams_cuda = beam_relay.predecessor_beams.to(device="cuda", non_blocking=True)
+        rows_by_width: dict[int, list[int]] = {}
+        for row in live_rows:
+            beam_width = beam_relay.beam_widths[row]
+            rows_by_width.setdefault(beam_width, []).append(row)
+        num_positions = max(beam_relay.seq_lens) + 1
+        for beam_width, rows in rows_by_width.items():
+            if len(rows) == len(requests):
+                slots, lengths = seq_slots_cuda, seq_lens_cuda
+                predecessors = predecessor_beams_cuda[:, :beam_width]
+            else:
+                rows_cuda = torch.tensor(rows, dtype=torch.int64, pin_memory=prefer_pinned()).to(
+                    device="cuda", non_blocking=True
+                )
+                slots, lengths = seq_slots_cuda[rows_cuda], seq_lens_cuda[rows_cuda]
+                predecessors = predecessor_beams_cuda[rows_cuda, :beam_width]
+            store.cache_indirection[slots, :beam_width, :num_positions] = (
+                _reorder_cache_indirection(
+                    store.cache_indirection[slots, :, :num_positions],
+                    predecessors,
+                    lengths,
+                    store.beam_idx_arange,
+                )
+            )
+
+    def build_metadata(
+        self,
+        *,
+        requests: list[LlmRequest],
+        group_req_indices: torch.Tensor,
+        seq_slots: torch.Tensor,
+        seq_lens: torch.Tensor | None,
+        seq_slots_cuda: torch.Tensor,
+        seq_lens_cuda: torch.Tensor,
+        num_requests: int,
+        new_log_probs: torch.Tensor,
+        end_ids_cuda: torch.Tensor,
+        stop_words_metadata_cuda: torch.Tensor | None,
+    ) -> BeamSearchMetadata:
+        """Build the beam-search metadata for a beam-search group.
+
+        Assembles the per-step view the CBA op consumes: the persistent store
+        tensors plus the group's slot/length tensors and the host-derived
+        ``max_gen_len`` bound. Mirrors ``TopPDecayHandler.build_metadata``.
+
+        ``new_log_probs``, ``end_ids_cuda`` and ``stop_words_metadata_cuda`` are owned
+        by the log-probs and finish-reason handlers respectively and are passed
+        in rather than reached for, keeping this module independent of them.
+        """
+        store = self._store
+        assert store is not None
+        assert seq_lens is not None, "seq_lens is required for beam search"
+        # Reuse the precomputed CUDA tensors when the group covers the full
+        # batch (the typical case);
+        # otherwise fall back to a per-group H2D for the subset.
+        if group_req_indices.size(0) == num_requests:
+            group_seq_slots_cuda = seq_slots_cuda
+            group_seq_lens_cuda = seq_lens_cuda
+        else:
+            group_seq_slots_cuda = seq_slots[group_req_indices].to(
+                device="cuda", dtype=torch.int64, non_blocking=True
+            )  # Should be on device for beam search, need long for index_copy_
+            group_seq_lens_cuda = seq_lens[group_req_indices].to(
+                device="cuda", non_blocking=True
+            )  # Should be on device for beam search
+        return BeamSearchMetadata(
+            cache_indirection=store.cache_indirection,
+            cum_log_probs=store.cum_log_probs,
+            new_log_probs=new_log_probs,
+            seq_slots=group_seq_slots_cuda,
+            seq_lens=group_seq_lens_cuda,
+            finished_beams=store.first_finish_reasons,
+            pending_harvest=store.pending_harvest,
+            predecessor_beams=store.predecessor_beams,
+            beam_idx_arange=store.beam_idx_arange,
+            stop_words_metadata=stop_words_metadata_cuda,
+            # None on non-sampling pipeline-parallel ranks, which do not allocate CBA tensors.
+            cba=None
+            if store.cba is None
+            else CBAState(
+                # Context-only requests already carry the masked end id in the
+                # store -- FinishReasonsHandler.prepare_for_new_request writes
+                # the sentinel for them once, at setup -- so the CBA op reads
+                # it from here with no per-step work.
+                end_ids=end_ids_cuda,
+                prompt_lens=store.prompt_lens,
+                original_tokens=store.original_tokens,
+                batch_dones=store.batch_dones,
+                cba_tokens=store.cba.cba_tokens,
+                cba_cum_log_probs=store.cba.cba_cum_log_probs,
+                cba_normed_scores=store.cba.cba_normed_scores,
+                cba_lengths=store.cba.cba_lengths,
+                original_log_probs=store.cba.original_log_probs,
+                cba_log_probs=store.cba.cba_log_probs,
+                cba_caps=store.cba.cba_caps,
+                max_seq_len=self._max_seq_len,
+                max_gen_len=max(
+                    (
+                        requests[i].max_beam_num_tokens + 2 - requests[i].py_prompt_len
+                        for i in group_req_indices.tolist()
+                    ),
+                    default=0,
+                ),
+            ),
+        )
+
     def clear_slot(self, slot: int) -> None:
         """Drop stale predictor state from a prior occupant of ``slot``."""
         self._prev_first_finish_reasons[slot] = None
@@ -1311,6 +1907,66 @@ class BeamSearchHandler:
     def record_first_finish_reasons(self, slot: int, reasons: torch.Tensor | None) -> None:
         """Snapshot this step's first_finish_reasons for the next step's predictor."""
         self._prev_first_finish_reasons[slot] = reasons
+
+    def start_beam_histories(self, requests: list[LlmRequest]) -> PendingBeamHistories:
+        """Start copying the generated tokens of each live beam, as the search holds them.
+
+        A request's per-beam token lists are appended slot by slot, so once the
+        search reorders its beams a slot's list no longer matches the hypothesis
+        the slot holds; the corrected paths are only written back when the
+        request finishes (see ``finalize_beam``). This rebuilds the live
+        hypotheses mid-flight with the gather finalization uses:
+        ``original_tokens`` read through ``cache_indirection`` over the
+        generated positions. One gather for all requests, one device-to-host
+        copy, both sized by the most tokens any request has generated, so
+        requests with very different prompt lengths cost no more than requests
+        with equal ones.
+
+        The copy is queued without waiting, so that a caller can start it before
+        launching the forward pass and only wait for the copy, not the forward,
+        when it needs the result (``PendingBeamHistories.wait``).
+        """
+        widths = [request.get_beam_width_by_iter(for_next_iteration=False) for request in requests]
+        prompt_lens = [request.py_prompt_len for request in requests]
+        num_tokens = [request.max_beam_num_tokens for request in requests]
+        max_generated = max(
+            (length - prompt_len for length, prompt_len in zip(num_tokens, prompt_lens)),
+            default=0,
+        )
+        if max_generated <= 0:
+            return PendingBeamHistories(
+                paths=None,
+                copied=None,
+                widths=widths,
+                prompt_lens=prompt_lens,
+                num_tokens=num_tokens,
+            )
+        store = self._store
+        assert store is not None
+        slots = [request.py_seq_slot for request in requests]
+        assert all(slot is not None for slot in slots), "beam-search requests must have seq slots"
+        slots_cuda, prompt_lens_cuda = torch.tensor(
+            [slots, prompt_lens], dtype=torch.int64, pin_memory=prefer_pinned()
+        ).to(device="cuda", non_blocking=True)
+        paths_cuda, _ = gather_beam_histories(
+            cache_indirection=store.cache_indirection,
+            original_tokens=store.original_tokens,
+            slots=slots_cuda,
+            prompt_lens=prompt_lens_cuda,
+            num_beams=max(widths),
+            max_generated=max_generated,
+        )
+        paths = torch.empty_like(paths_cuda, device="cpu", pin_memory=prefer_pinned())
+        paths.copy_(paths_cuda, non_blocking=True)
+        copied = host_completion_event("result")
+        copied.record()
+        return PendingBeamHistories(
+            paths=paths,
+            copied=copied,
+            widths=widths,
+            prompt_lens=prompt_lens,
+            num_tokens=num_tokens,
+        )
 
     def predict_is_likely_finishing(
         self,
@@ -1352,6 +2008,12 @@ class BeamSearchHandler:
         The per-request variant issued ~8 small copies per request per step,
         which is host-call-count bound; one batched copy per tensor for the
         whole group replaces them (the builders slice the host rows).
+
+        Active-beam paths are gathered through ``cache_indirection`` on device
+        over each request's own generated window ``[prompt_len, prompt_len +
+        max_generated)``, so D2H traffic scales with ``max_generated`` (not
+        prompt length or prompt-length spread across the batch) and
+        ``cache_indirection`` itself is not transferred to the host.
         """
         # Every beam-search request runs on this path.
         cba_requests = list(requests)
@@ -1359,51 +2021,96 @@ class BeamSearchHandler:
             return None
         store = self._store
         assert store is not None
-        # cba_requests is non-empty here, so the tensors were allocated at
-        # admission (see BeamSearchStore.ensure_cba, called from
-        # TorchSampler._sample_batched_by_strategy).
+        # Sampling ranks allocate the CBA tensors at store construction (see
+        # BeamSearchStore.ensure_cba, called from TorchSampler._create_store).
         cba = store.cba
         assert cba is not None, "CBA tensors must be allocated before a CBA step"
         slots = [request.py_seq_slot for request in cba_requests]
         assert all(slot is not None for slot in slots), "CBA requests must have seq slots"
         widths = [request.py_beam_width for request in cba_requests]
-        both_host = torch.tensor([slots, widths], dtype=torch.int64, pin_memory=prefer_pinned())
-        both_cuda = both_host.to(device="cuda", non_blocking=True)
-        slots_cuda, widths_cuda = both_cuda[0], both_cuda[1]
-        num_tokens_max = max(request.max_beam_num_tokens + 1 for request in cba_requests)
-        attn_width = min(store.cache_indirection.size(-1), num_tokens_max)
-        snap_width = min(
-            cba.cba_tokens.size(-1),
+        prompt_lens = [request.py_prompt_len for request in cba_requests]
+        device = store.cache_indirection.device
+        meta_host = torch.tensor(
+            [slots, widths, prompt_lens],
+            dtype=torch.int64,
+            pin_memory=prefer_pinned() and device.type == "cuda",
+        )
+        meta_device = meta_host.to(device=device, non_blocking=True)
+        slots_device, widths_device, prompt_lens_device = (
+            meta_device[0],
+            meta_device[1],
+            meta_device[2],
+        )
+        max_generated = min(
+            store.original_tokens.size(-1),
             max(
-                request.max_beam_num_tokens + 2 - request.py_prompt_len for request in cba_requests
+                (
+                    request.max_beam_num_tokens + 1 - request.py_prompt_len
+                    for request in cba_requests
+                ),
+                default=0,
             ),
         )
-        group_reasons = finish_reasons[slots_cuda]
+        max_generated = max(max_generated, 0)
+        snap_width = max(
+            0,
+            min(
+                cba.cba_tokens.size(-1),
+                max(
+                    request.max_beam_num_tokens + 2 - request.py_prompt_len
+                    for request in cba_requests
+                ),
+            ),
+        )
+        group_reasons = finish_reasons[slots_device]
         should_stop = (
             (group_reasons > 0)
             | (
                 torch.arange(group_reasons.size(1), device=group_reasons.device).view(1, -1)
-                >= widths_cuda.view(-1, 1)
+                >= widths_device.view(-1, 1)
             )
         ).all(dim=1)
         return_log_probs = any(request.py_return_log_probs for request in cba_requests)
+        max_active_width = max(_get_beam_width_out(request) for request in cba_requests)
+        # Gather each request's active-beam generated window in one fused kernel
+        # so D2H traffic scales with max_generated instead of prompt-length spread.
+        active_tokens_device, active_log_probs_device = gather_beam_histories(
+            cache_indirection=store.cache_indirection,
+            original_tokens=store.original_tokens,
+            slots=slots_device,
+            prompt_lens=prompt_lens_device,
+            num_beams=max_active_width,
+            max_generated=max_generated,
+            original_log_probs=cba.original_log_probs if return_log_probs else None,
+        )
+        # Pack the three [group_size, K] float32 per-beam scalar tensors along
+        # dim=0 -> [3 * group_size, K] so they share one 2-D D2H copy + pinned
+        # allocation instead of 3 separate ones.
+        group_size = len(slots)
+        scalar_f32_host = d2h_copier(
+            torch.cat(
+                (
+                    store.cum_log_probs[slots_device],
+                    cba.cba_cum_log_probs[slots_device],
+                    cba.cba_normed_scores[slots_device],
+                ),
+                dim=0,
+            )
+        )
         return CBAGroupHost(
             pos={cast(int, slot): i for i, slot in enumerate(slots)},
             should_stop=d2h_copier(should_stop),
-            cache_indirection=d2h_copier(store.cache_indirection[slots_cuda, :, :attn_width]),
-            original_tokens=d2h_copier(store.original_tokens[slots_cuda, :, :attn_width]),
-            cum=d2h_copier(store.cum_log_probs[slots_cuda]),
-            cba_tokens=d2h_copier(cba.cba_tokens[slots_cuda, :, :snap_width]),
-            cba_cum=d2h_copier(cba.cba_cum_log_probs[slots_cuda]),
-            cba_normed=d2h_copier(cba.cba_normed_scores[slots_cuda]),
-            cba_lengths=d2h_copier(cba.cba_lengths[slots_cuda]),
-            original_log_probs=(
-                d2h_copier(cba.original_log_probs[slots_cuda, :, :attn_width])
-                if return_log_probs
-                else None
+            active_tokens=d2h_copier(active_tokens_device),
+            cum=scalar_f32_host[:group_size],
+            cba_tokens=d2h_copier(cba.cba_tokens[slots_device, :, :snap_width]),
+            cba_cum=scalar_f32_host[group_size : 2 * group_size],
+            cba_normed=scalar_f32_host[2 * group_size :],
+            cba_lengths=d2h_copier(cba.cba_lengths[slots_device]),
+            active_log_probs=(
+                d2h_copier(active_log_probs_device) if active_log_probs_device is not None else None
             ),
             cba_log_probs=(
-                d2h_copier(cba.cba_log_probs[slots_cuda, :, :snap_width])
+                d2h_copier(cba.cba_log_probs[slots_device, :, :snap_width])
                 if return_log_probs
                 else None
             ),
@@ -1413,17 +2120,27 @@ class BeamSearchHandler:
         self,
         requests: list[LlmRequest],
         finish_reasons: torch.Tensor,
-    ) -> tuple[list[BeamHistoryBuilder | None], torch.cuda.Event | None]:
+    ) -> tuple[list[BeamHistoryBuilder | None], torch.cuda.Event | None, bool]:
         """Create the corrected tokens and logprobs for each beam of a request.
 
         The builders returned by this function create a beam history object containing
         the corrected tokens and logprobs for each beam of a request.
 
-        Returns (builders, side_stream_event). side_stream_event is set
+        Returns (builders, side_stream_event, snapshot_deferred). side_stream_event is set
         only when the speculative path queued copies; the caller must
         forward it to _record_sampler_event so SamplerEvent.synchronize
         awaits the side stream before any builder is invoked.
         """
+        # Context-only (disaggregated prefill) requests never finalize on the
+        # context server (update_requests appends their first token for the
+        # handoff instead of calling the builder), and single-beam requests
+        # never use beam histories. Only snapshot requests that can finalize.
+        snapshot_requests = [
+            req for req in requests if req.py_beam_width > 1 and not req.is_context_only_request
+        ]
+        if not snapshot_requests:
+            return [None] * len(requests), None, False
+
         # The snapshot is only ever read when a request finishes on this step,
         # so in speculative mode skip it entirely on steps where no request can
         # finish. The predictor is per request but the copy is per group, so
@@ -1436,26 +2153,54 @@ class BeamSearchHandler:
                 num_generated_tokens=req.max_beam_num_tokens + 1 - req.py_prompt_len,
                 num_tokens=req.max_beam_num_tokens + 1,
             )
-            for req in requests
+            for req in snapshot_requests
         )
         if not issue_copies:
             # No snapshot. A builder falls back to a synchronous read if the
             # step turns out to have finished a request after all -- see
-            # _deferred_cba_group.
-            return [self._speculative_builder(req) for req in requests], None
+            # _speculative_builder.
+            return (
+                [
+                    self._speculative_builder(req)
+                    if req.py_beam_width > 1 and not req.is_context_only_request
+                    else None
+                    for req in requests
+                ],
+                None,
+                True,
+            )
 
         # Single `with` for both modes; nullcontext yields None.
-        copier_ctx: AbstractContextManager["_SideStreamCopier | None"] = (
+        copier_ctx: AbstractContextManager[_SideStreamCopier | None] = (
             self._make_side_stream_copier() if self._use_speculative_d2h else nullcontext()
         )
         with copier_ctx as copier:
             d2h_copier: Callable[[torch.Tensor], torch.Tensor] = (
                 copier.stage_copy_to_host if copier is not None else self._copy_to_host
             )
-            cba_group = self.prepare_cba_group_host(requests, finish_reasons, d2h_copier)
-            builders = [_prepare_beam_history_cba(req, cba_group=cba_group) for req in requests]
+            cba_group = self.prepare_cba_group_host(snapshot_requests, finish_reasons, d2h_copier)
+            assert cba_group is not None
+            builders = [
+                _prepare_beam_history_cba(req, cba_group=cba_group)
+                if req.py_beam_width > 1 and not req.is_context_only_request
+                else None
+                for req in requests
+            ]
         side_stream_event = copier.event if copier is not None else None
-        return builders, side_stream_event
+        return builders, side_stream_event, False
+
+    def build_deferred_beam_histories(self, requests: list[LlmRequest]) -> list[BeamHistory | None]:
+        """Copy and finalize the finishing rows whose snapshot was skipped."""
+        store = self._store
+        assert store is not None
+        cba_group = self.prepare_cba_group_host(
+            requests, store.first_finish_reasons, self._copy_to_host
+        )
+        assert cba_group is not None
+        # Copies are non-blocking; every builder below reads their host values.
+        synchronize_stream(torch.cuda.current_stream(), "result")
+        builders = [_prepare_beam_history_cba(request, cba_group=cba_group) for request in requests]
+        return [builder() if builder is not None else None for builder in builders]
 
     def _speculative_builder(self, request: LlmRequest) -> BeamHistoryBuilder:
         """Builder for a step whose snapshot was skipped.
@@ -1475,14 +2220,6 @@ class BeamSearchHandler:
         """
 
         def _builder() -> BeamHistory | None:
-            store = self._store
-            assert store is not None
-            cba_group = self.prepare_cba_group_host(
-                [request], store.first_finish_reasons, self._copy_to_host
-            )
-            if cba_group is None:
-                return None
-            inner = _prepare_beam_history_cba(request, cba_group=cba_group)
-            return inner() if inner is not None else None
+            return self.build_deferred_beam_histories([request])[0]
 
         return _builder

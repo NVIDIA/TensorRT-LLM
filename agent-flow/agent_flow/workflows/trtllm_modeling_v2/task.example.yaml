@@ -1,0 +1,346 @@
+# trtllm-modeling-v2 task specification: every key the spec accepts, with its default. Fill it in
+# by following spec/INTAKE.md and check it
+# with `trtllm-modeling-v2 --task task.yaml --workspace W --dry-run`. `trtllm-modeling-v2 intake
+# derive --checkpoint <dir> --repo <checkout> --goal "..." --out D` writes a starting spec. Or derive one:
+# `trtllm-modeling-v2 --checkpoint <dir> --site site.yaml --goal "..." --workspace W` writes
+# W/task.derived.yaml (beside W/derive.report.md) and runs it; spec/derive.py lists goal words.
+#
+# Every block is CLOSED: an unknown key is an error naming the nearest real key, never a silent
+# default. Commented-out keys are optional, with their default beside them.
+# README.md summarizes the workflow's design and code ownership.
+
+# ---------------------------------------------------------------- identity
+
+# REQUIRED: the HuggingFace checkpoint directory.
+checkpoint_path: /path/to/Qwen3-30B-A3B
+
+# REQUIRED and never inferred: catalog receipts are per architecture. sm_100 = B200, sm_103 = GB300.
+arch: sm_103
+
+# tp<N> | tep<N> | dep<N> | unified (the default). The number is the world size, and how many
+# devices a local run claims; `unified` takes its world size from the member set.
+parallel: tp1
+
+# The configurations a `unified` target is gated at, each paying boot + accuracy per unit (on a
+# `local` run, all of one world size). Default: tp, tep and dep at the widest world size a variant's
+# members declare, else 4. A list, or per unit over `default`:
+# members: {default: [tp4, tep4, dep4], multimodal: [tep4]}
+
+# Feature units, built after core in the order listed: mtp, eagle3, dflash, dspark, multimodal,
+# host_offload, disagg, kv_quant, decoder_replay, encoder_replay. Speculators get the acceptance
+# gate. disagg owes its disaggregated-serving test alone (`verification.disagg`, below), once, at the
+# member the request validates fully, on one node: its boot and accuracy would run an aggregated
+# engine. `mtp.*` stages that are a DSpark block drafter (`dspark_*` config keys) are `dspark`,
+# never `mtp`.
+features: []
+
+# Configurations a built unit must also serve, each gated on its own (a KV-cache or SSM-state dtype,
+# a speculation depth): its checks (`<variant>:<gate>@<member>`) run on the unit's target under the
+# unit's settings plus an overlay of `runtime`, `llm_api_options` or `env`.
+# variants:
+#   kv_fp8:
+#     unit: core                    # default core
+#     members: [tep4]               # default: the unit's, and the benchmark runs at one of them
+#     gates: [accuracy]             # default [boot, accuracy]: its e2e test (the benchmark) at one
+#                                   # member, and with boot its `boot` test at the members of its
+#                                   # unit its benchmark does not run at; accuracy alone judges the
+#                                   # setting by its score (spec/INTAKE.md). `acceptance` (in its
+#                                   # e2e test) needs a speculator unit
+#     runtime: {extra_flags: [--kv_cache_dtype=fp8]}      # over the unit's; flags appended
+#     llm_api_options: {kv_cache_config: {dtype: fp8}}    # merged into the unit's YAML
+#     env: {}                       # added to the check command's environment
+#     # Where they differ: reference_yaml, model_key, discriminators,
+#     # evaluator_kwargs, acceptance, anchor. Naming no row of its own, a variant is judged against its
+#     # unit's own score at the same member and target (`anchor: relative`: KV fp8 against auto).
+#     # With a row: `{discriminators: {kv_cache_quant_algo: FP8}}`, layered over the unit's.
+#     note: KV cache stored as FP8
+#   # A variant of disagg owes nothing: its axis is proven on core. A variant
+#   # on a feature unit that changes a KV dtype or chunking is a combination; core's own variant
+#   # proves the axis, so add it only when the request names it.
+
+# `smoke` (a unit's boot alone), `bringup` (each unit at its cheapest member; no variant, no
+# delivery check, and no CI files: the e2e test's test list entry, the anchor's row,
+# when every unit is smoke or bringup), `standard` (the default: this file as written), `certified` (also the
+# serve gate, and each benchmark at every member). For the
+# run, or per unit and variant over `default`. A switch the spec sets itself keeps its value.
+# profile: {default: standard, multimodal: smoke}
+
+# The run's tests, by the feature each proves (core, a feature or a variant). The flow derives
+# its own from this file: per feature an `e2e` test (one engine per member: the boot prompts, the
+# benchmark and, on a speculator, its acceptance), `boot` for variants with `gates: [boot, accuracy]`
+# at members their benchmark skips (or units at `profile: smoke`),
+# `serve` and `serve_one_rank` when it serves, `e2e` for the disagg feature (`--dry-run`
+# lists them). An entry of one of those names changes it, flat, key by key, and `enabled: false`
+# turns it off; any other name is a test of the spec's own, with a `purpose` and `datasets` or
+# `pytest`. `datasets` run in order on one engine through the target's generated e2e test
+# (`generate`, `acceptance`, and the accuracy_core benchmarks: gsm8k, mmlu, gpqa_diamond, mmmu,
+# cnn_dailymail, json_mode_eval, longbench_v1, longbench_v2), each benchmark judged against its
+# references row. `pytest` names nodes
+# of the tree, judged by their JUnit report (a skip fails it); with `members` once per member
+# with that member's configuration (`MV2FLOW_LLM_OPTIONS`, `MV2FLOW_MODEL`, `MV2FLOW_FEATURE`,
+# `MV2FLOW_MEMBER`), with `devices` (default 1) once. A test runs at a stage: `landing` (the
+# default, when a landing names it) or `delivery` (once the work is done). Keep `landing` lean
+# (see spec/INTAKE.md "Stage placement and landing timings") and put heavy benchmarks
+# (`gpqa_diamond`, `longbench_v1`, `longbench_v2`), thinking-mode runs, or `members: all` custom
+# tests on `stage: delivery` (`--dry-run` reports the stage breakdown and warns on heavy or
+# thinking-mode landing benchmarks). Its checks are
+# `<feature>:<name>@<member>`. `e2e` is each feature's foundation test, not cut down and about
+# no particular path; a path that runs only at some length or switch is a test of its own, with
+# `config` (LLM-API options laid over the feature's at the member), `evaluator_kwargs` (laid
+# over `accuracy.evaluator_kwargs`) and `extra_checks` (names of functions `f(result)` that judge
+# what its datasets did, in the target's extra_checks.py or the shared _extra_checks.py; see
+# "Extra checks" in tests/integration/defs/accuracy/modeling_v2/_e2e.py). A test of datasets
+# another test of the same feature, member and settings already measures takes that test's
+# pass on the same tree.
+# verification:
+#   core:
+#     e2e:                          # the flow's own, with MMLU too, at delivery
+#       datasets: [generate, gsm8k, mmlu]
+#       stage: delivery
+#     long_ctx:
+#       purpose: LongBench v2 passes on every member, past the sparse TopK budget
+#       datasets: [longbench_v2]
+#       config: {max_seq_len: 131072, enable_chunked_prefill: true}
+#       extra_checks: [sparse_topk_exceeded]
+#       members: all
+#       stage: delivery
+#     moe_routing:
+#       purpose: the router picks the experts the HF reference picks, on 64 prompts
+#       pytest: tests/unittest/_torch/modeling_v2/test_moe_routing.py
+#       devices: 1
+#       timeout: 1800
+
+# REQUIRED: the checkout the target is built in.
+trtllm_repo_path: /path/to/TensorRT-LLM
+
+# Overrides of the derived Python package names: the family (from `architectures[0]`) and the
+# checkpoint segment (from the directory name). A native params.json checkpoint uses
+# checkpoint_format: mistral. Set family explicitly if the metadata names none.
+# arch_segment and parallel_segment name the package when it covers several configurations.
+# The run's arch and members still name the hardware and layouts to measure.
+# target: {family: qwen3_5, checkpoint_segment: qwen3_5_27b}
+# target: {family: mistral_large4, arch_segment: sm_10x, parallel_segment: default}
+
+# `full` (default) | `text_only`: a multimodal checkpoint built and gated as a language model.
+# scope: text_only
+
+# Free text passed verbatim to every role. It never relaxes a gate or the scope.
+# notes: |
+#   Reuse the NVFP4 MoE kernels in tensorrt_llm/_torch/modules/fused_moe.
+
+# ----------------------------------------------------------------- runtime
+# What every gate command runs with. Its limits (max_batch_size, max_num_tokens, max_seq_len, the
+# CUDA-graph capture batches) are the serving envelope the target claims.
+#
+# runtime:
+#   cuda_graph: true           # default true: eager gates make every accuracy run 10-50x
+#                              # slower and score a path the target does not serve
+#   chunked_prefill: false     # default false
+#   overlap_scheduler: true    # default true  (--disable_overlap_scheduler)
+#   kv_cache_reuse: false      # default false: block reuse is a non-core feature, proven by a
+#                              # `reuse` variant (runtime: {kv_cache_reuse: true})
+#   # Anything else the gate command needs, verbatim. Without --max_seq_len the engine sizes its
+#   # cache for `max_position_embeddings` (`Impossible to fit in any sequence in kvCache`).
+#   # max_seq_len = isl + osl; max_batch_size >= the concurrency the workload claims (a global total).
+#   extra_flags: [--max_seq_len=9216, --max_batch_size=64, --kv_cache_fraction=0.7]
+#
+# Per unit, layered over `default`: {default: {extra_flags: [...]}, multimodal: {...}}. A setting
+# both launchers take (the KV fraction, KV and SSM cache dtypes, tokens per block, max_num_tokens,
+# trust_remote_code) is stated once, here or in `llm_api_options`; two values are refused.
+
+# ------------------------------------------------------------- environment
+# REQUIRED: how GPU work is launched, resolved once into the command prefix every prompt carries.
+
+environment:
+  # REQUIRED. `local`: this host, the devices preflight claims. `session_spool`: long-lived compute
+  # sessions whose spool scheduler runs every job (infra/compute/sessions.py).
+  kind: local
+
+  # REQUIRED: the interpreter every Python command runs under, the editable install to measure.
+  # It must exist at launch.
+  python: /path/to/TensorRT-LLM/.venv-3.12/bin/python
+
+  # Exported to every command. Preflight requires TMPDIR outside /tmp and at most 61 characters
+  # (the LLM API binds a unix socket under it); graph runs, which start agents, also require
+  # CLAUDE_CODE_TMPDIR outside /tmp. Putting
+  # checkpoint_path under LLM_MODELS_ROOT makes e2e_cases.yaml portable across CI runners.
+  env:
+    TMPDIR: /path/to/scratch/tmp
+    CLAUDE_CODE_TMPDIR: /path/to/scratch/tmp
+    LLM_MODELS_ROOT: /path/to
+
+  # --- session_spool ------------------------------------------------------
+  # REQUIRED with session_spool: the gate spool, a directory a running session watches.
+  # spool: /path/to/scratch/spool
+  # gpus_per_node: 4                        # a member or a deployment wider than this spans nodes
+  # gpu_memory_gib: 288                     # per device: engines and disagg are sized by it
+  # time_limit: "04:00:00"                  # the bare spool's own session
+  # The image the GPU jobs run in, if any, and how host paths appear inside it. How the image is
+  # started is yours.
+  # container_image: /path/to/image
+  # mounts: [/data:/data]
+  # The site's words that enter the session's container on a step across nodes: the image, the
+  # container's name, and where the site needs them its mounts and an account (README).
+  # step_args: [--container-image=/path/to/image, --container-name=mv2flow,
+  #             "--container-mounts=/data:/data"]
+  #
+  # The sessions the run stands on, each a process on a GPU node whose main process is the spool
+  # scheduler (a bare `spool` is one, `default`); `trtllm-modeling-v2 session render --task
+  # task.yaml --name a` writes its entry script, and you start it however your cluster starts
+  # work. With a `time_limit` it is in hand-over `handover_lead` before its end: start the next
+  # session on the same spool before then and it takes the jobs that no longer fit.
+  # `nodes: N` runs the entry once on each of N nodes, each a watcher of the spool: a job submitted
+  # with `--nodes N` holds them all. A member wider than `gpus_per_node` (dep16 on 4-GPU nodes)
+  # or a disaggregated deployment across nodes needs a gates session of that many nodes, started
+  # with its lead (README, "anything wider than one node"); otherwise one node is enough.
+  # sessions:
+  #   - name: a
+  #     spool: /path/to/scratch/spool          # the gate spool above; absolute, one per session
+  #     role: gates                            # gates | work | any (the default)
+  #     # Gates run on environment.spool and every `gates` or `any` session; a `work` session
+  #     # gets only what a worker submits to it.
+  #     nodes: 1                               # default 1
+  #     gpus_per_node: 4
+  #     time_limit: "24:00:00"
+  #     handover_lead: "01:00:00"              # default 1h
+  #     env: {}                                # over environment.env
+  #     setup: []                              # shell lines the entry script runs first
+  #     scheduler: {default_wall: 2h}          # wall limit for GPU jobs that set none; the only option
+  #   - {name: b, spool: /path/to/scratch/spool-b, role: work}   # catalog tests, microbenchmarks
+  # How long a gate lost to its session waits for one to heart-beat again before the check is left
+  # without a verdict, to run again later: seconds, 90m, 2h or HH:MM:SS. Default 1h.
+  # session_wait: 1h
+
+# ---------------------------------------------------------------- accuracy
+# Reference anchors, shared scoring protocol, built-in workloads and engine limits.
+# Test selection, serving, disaggregated deployments, timeouts and custom tests live under
+# `verification:` below.
+
+accuracy:
+  # Optional; defaults to tests/integration/defs/accuracy/references/<dataset>.yaml.
+  # Also takes the per-unit form, {default: ..., <unit>: ...}.
+  reference_yaml: tests/integration/defs/accuracy/references/gsm8k.yaml
+
+  # Anchors are in percent; one of 1 or less is refused. Where no written or measured anchor exists
+  # yet, record a low placeholder (e.g. 10 on GSM8K) and replace it when one is measured (the
+  # user's, the reference's on this hardware, or the onboarding's). Commit the rows: each check
+  # reads the anchor table from the commit it measures. Replacing a row runs the checks again.
+
+  # The reference_yaml row's model, stated (`org/model`); default: the checkpoint path's last two
+  # components, which name no model when config.json states no `_name_or_path`.
+  # model_key: openai/gpt-oss-120b
+
+  # The row's tags, matched EXACTLY (`quant_algo`, `kv_cache_quant_algo`, `spec_dec_algo`). Omitted,
+  # the untagged row: for a quantized checkpoint the bf16 number. Flat, or per unit:
+  # discriminators: {core: {quant_algo: NVFP4}, mtp: {quant_algo: NVFP4, spec_dec_algo: MTP}}
+
+  # The ACCEPTANCE dataset of a speculator's e2e test: accepted tokens per iteration over the
+  # workload, in one load, held to 1.0 (every draft rejected) and to the floor the unit declares:
+  # `measured_reference` (floor 0.95 x it) or `min_absolute`, with its `floor_source`. A unit that
+  # declares none is held to 1.0 alone, and its verdict says so.
+  # acceptance:
+  #   # Default: the first `num_prompts` questions of the accuracy dataset, from the local cache.
+  #   # Each workload key below also works inside a unit's entry, for that unit alone.
+  #   # dataset: /data/gsm8k        # or a cached id; dataset_config, split, text_field pick them
+  #   num_prompts: 32               # default
+  #   prompt_template: "{text} Solve it step by step, then give the answer."
+  #   # prompts: [...]              # or the prompts outright, or prompts_file: a YAML/JSON list
+  #   max_tokens: 256               # default
+  #   min_draft_iterations: 32      # default; fewer fails as "workload too short"
+  #   mtp: {min_absolute: 1.5, floor_source: "03-plan/acceptance-spike.md: reference 2.31"}
+  #   dspark: {measured_reference: 3.32}   # floor 3.15
+
+  # The boot prompts (the GENERATE dataset), run-wide or per unit. An answer must not be empty; what it
+  # says is the benchmark's to judge. A `multimodal` unit with no image prompt sends the
+  # tree's tests/integration/test_input_files/merlion.png.
+  # boot:
+  #   prompts:
+  #     - "The capital of France is"
+  #     - "In one sentence, photosynthesis is"
+  #   # prompts_file: boot_prompts.yaml   # or a YAML/JSON list of plain prompts
+  #   max_tokens: 32                # default
+  #   multimodal:
+  #     prompts:
+  #       - prompt: "<|User|><image>What vegetable is this? One word.<|Assistant|>"
+  #         images: [examples/images/carrots.jpeg]   # beside this file, or in the tree
+  #         render: raw                              # pre-rendered; or `loader`
+
+  # The e2e test's engine limits. Without `max_seq_len` the engine sizes its KV cache for the
+  # checkpoint's `max_position_embeddings` and may not fit. The flow derives a default `serve`
+  # test per unit (customizable under `verification.<unit>.serve`) under the certified profile,
+  # and under the standard profile when `max_seq_len` is bounded; smoke and bringup derive none.
+  # max_seq_len: 8192
+  # max_batch_size: 32
+
+  # Where the benchmark's dataset is, for a models root that lacks it (staged beside it):
+  # dataset_path: /path/to/datasets/gsm8k
+
+  # The LLM-API YAML every check's engine runs under: a path, or per unit, relative to THIS FILE. A
+  # speculator unit's carries its `speculative_config`, or its checks re-measure the base path; the
+  # draft depth is read there (`max_draft_len`; DSpark: `block_size`).
+  # llm_api_options: {core: scripts/core_llm_api.yaml, mtp: scripts/mtp_llm_api.yaml}
+
+  # The benchmark's PROTOCOL, which must match the anchor's (a chat template in one and not the
+  # other reads as a large regression): accuracy_core's `extra_evaluator_kwargs`, as the tree's
+  # own test of the model passes them. Run-wide; a variant or verification test may override it.
+  # evaluator_kwargs: {apply_chat_template: true, fewshot_as_multiturn: true,
+  #                    chat_template_kwargs: {enable_thinking: false}}
+
+# ------------------------------------------------------------ verification
+# Optional per-feature test overrides and custom tests. Every test — built-in (`e2e`, `boot`,
+# `serve`, `serve_one_rank`) and custom (`datasets:`, `pytest:`, or `deployment:`) — is declared
+# here with its own `stage`, `timeout`, `env`, `members`/`devices`/`nodes`, and `evaluator_kwargs`.
+#
+# verification:
+#   core:
+#     e2e:
+#       datasets: [generate, gsm8k]
+#       members: all
+#       timeout: 14400
+#     serve:
+#       enabled: true
+#       prompt: "The capital of France is"
+#       max_tokens: 32
+#       timeout: 1800
+#   disagg:
+#     # Stated deployment (three YAMLs served via trtllm-serve + trtllm-serve disaggregated):
+#     e2e:
+#       deployment:
+#         config: disagg_config.yaml
+#         context: ctx_config.yaml
+#         generation: gen_config.yaml
+#       datasets: [gsm8k]                  # optional, default [gsm8k]
+#       env: {UCX_TLS: "^cuda_ipc"}
+#       timeout: 7200
+#     # Or custom single/multi-node disaggregated pytest (nodes > 1 runs one pytest per node):
+#     two_node_hop:
+#       purpose: verify KV transfer across 2 nodes
+#       pytest: tests/integration/defs/accuracy/test_disaggregated_serving.py::TestMyModel::test_hop
+#       devices: 4
+#       nodes: 2
+#       env: {LLM_MODELS_ROOT: /path/to/models}
+#       timeout: 7200
+#       stage: delivery
+
+# ------------------------------------------------------- agent backends
+# Required for graph runs only: the model every role runs on. The launching agent writes its own backend, model and
+# reasoning_effort into defaults (spec/INTAKE.md section 7); nothing is inherited from the launching
+# session or the environment, and a role with no stated model stops the run before any worker starts.
+# `roles.<name>` overrides `defaults` per field: backend (claude-code | codex, default claude-code),
+# model, reasoning_effort, extra_mcp_servers. A role on another backend than defaults states its own
+# model. Models are pinned once for probes and all stages; an unset effort is the backend's.
+# agents:
+#   defaults: {backend: claude-code, model: <your-model-id>, reasoning_effort: <your-effort>}
+#   roles:
+#     planner: {backend: codex, model: <your-codex-model-id>, reasoning_effort: high}
+#   # defaults: {extra_mcp_servers: {knowledge-base: {type: http, url: https://example.test/mcp}}}
+
+# ----------------------------------------------------------- commit policy
+# What a task's commits may touch, audited before each integration and over the branch at delivery.
+# Every commit is authored and signed off as the repository's user (or MV2FLOW_GIT_NAME /
+# MV2FLOW_GIT_EMAIL); an added symlink, a sandbox placeholder and the workspace are always refused.
+# commit_policy:
+#   allowed_paths: [tensorrt_llm/, tests/, cpp/, examples/]   # the default
+#   allow_co_authors: false    # the default
+#   base_ref: origin/main      # delivery audits merge-base(HEAD, base_ref)..HEAD; default
+#                              # origin/main, else upstream/main, else main

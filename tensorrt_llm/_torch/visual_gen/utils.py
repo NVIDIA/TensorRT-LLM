@@ -1,14 +1,167 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Utility functions for visual generation pipelines."""
 
 from __future__ import annotations
 
+import functools
+import os
+from enum import IntEnum
 from typing import List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell._deco_eligibility import (
+    indexed_device,
+)
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+
+
+class Modality(IntEnum):
+    """Row modality of an attention call. The values are the DeCo-Attention kernel tags."""
+
+    NONE = -1  # Padding.
+    VISUAL = 0
+    TEXT = 1
+    AUDIO = 2
+    ACTION = 3
+
+
+def modality_tags(*runs: tuple[Modality, int], device: torch.device | str) -> torch.Tensor:
+    """Return int32 tags [S] for the (modality, count) runs.
+
+    Eager calls return a cached tensor (do not write to the result); compiled or captured calls
+    build a new tensor.
+    """
+    runs = tuple((Modality(modality), count) for modality, count in runs)
+    for _, count in runs:
+        if type(count) is not int or count < 0:
+            raise ValueError(f"Each run must have a nonnegative integer row count. Got {count!r}.")
+    if torch.compiler.is_compiling():
+        # Dynamo traces the build into the graph: no cache, no sync, no graph break.
+        return _build_tags(runs, device)
+    device = indexed_device(device)
+    if device.type == "cuda" and torch.cuda.current_stream(device).is_capturing():
+        # Build the same non-inference tensor kind as the cached warmup tags so compiled guards match.
+        with torch.inference_mode(False):
+            return _build_tags(runs, device)
+    tags = _cached_tags(runs, device)
+    if device.type == "cuda":
+        # Keep the cached storage alive on this stream if the entry is later evicted.
+        tags.record_stream(torch.cuda.current_stream(device))
+    return tags
+
+
+def _build_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device | str) -> torch.Tensor:
+    parts = [
+        torch.full((count,), int(modality), dtype=torch.int32, device=device)
+        for modality, count in runs
+        if count
+    ]
+    return torch.cat(parts) if parts else torch.empty(0, dtype=torch.int32, device=device)
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device) -> torch.Tensor:
+    # The row-order cache needs a version counter. Inference tensors do not have one.
+    with torch.inference_mode(False):
+        tags = _build_tags(runs, device)
+    if device.type == "cuda":
+        # Other streams can read the cached tags.
+        torch.cuda.current_stream(device).synchronize()
+    return tags
+
+
+def kernel_tags(
+    token_tags: Modality | torch.Tensor | None,
+    kv_token_tags: Modality | torch.Tensor | None,
+    seq_len: int,
+    seq_len_kv: int,
+    device: torch.device,
+    *,
+    cross_attention: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Validate modality tags for a DeCo-Attention call and return ``(q_tags, kv_tags)``.
+
+    * ``(None, None)``: each side has one modality (sampled uniformly).
+    * ``(tags, None)``: shared self-attention tags for equal-length Q and K/V.
+    * ``(q_tags, kv_tags)``: separate Q and K/V tag tensors when at least one side is a tensor;
+      a scalar ``Modality`` on the other side becomes all-``VISUAL`` (zero) tags so that side is
+      sampled uniformly as a single modality.
+    """
+    if not isinstance(token_tags, (Modality, torch.Tensor)):
+        raise ValueError(f"DeCo-Attention requires token_tags. Got {token_tags!r}.")
+    if (cross_attention or kv_token_tags is not None) and not isinstance(
+        kv_token_tags, (Modality, torch.Tensor)
+    ):
+        raise ValueError(
+            f"DeCo-Attention requires kv_token_tags as a Modality or a tensor. Got {kv_token_tags!r}."
+        )
+    _check_tags("token_tags", token_tags, seq_len)
+    if kv_token_tags is None:
+        if isinstance(token_tags, Modality):
+            return None, None
+        if seq_len != seq_len_kv:
+            raise ValueError("Q and K/V of different lengths need kv_token_tags.")
+        return token_tags, None
+    _check_tags("kv_token_tags", kv_token_tags, seq_len_kv)
+    if (
+        isinstance(token_tags, Modality)
+        and isinstance(kv_token_tags, Modality)
+        and (cross_attention or seq_len != seq_len_kv)
+    ):
+        return None, None
+    return _tag_tensor(token_tags, seq_len, device), _tag_tensor(kv_token_tags, seq_len_kv, device)
+
+
+def _check_tags(name: str, tags: Modality | torch.Tensor, length: int) -> None:
+    if tags is Modality.NONE:
+        raise ValueError(f"{name} cannot be Modality.NONE.")
+    if isinstance(tags, torch.Tensor) and tags.shape != (length,):
+        raise ValueError(f"{name} must hold {length} tags. Got shape {tuple(tags.shape)}.")
+
+
+def _tag_tensor(tags: Modality | torch.Tensor, length: int, device: torch.device) -> torch.Tensor:
+    if isinstance(tags, Modality):
+        return modality_tags((Modality.VISUAL, length), device=device)
+    return tags
+
+
+def make_noise_generator(seed: int, device: torch.device | str) -> torch.Generator:
+    """Create the RNG used to sample a pipeline's initial noise.
+
+    Defaults to an **on-device** generator (``device``), matching mainstream
+    diffusion serving (vLLM-omni and SGLang-Diffusion default the noise generator
+    to the compute device) and TRT-LLM's own LLM sampling path, so a fixed seed
+    reproduces the same latent as before on a given GPU.
+
+    Set ``TLLM_VISUALGEN_CPU_RNG=1`` to force a **CPU** generator instead: the
+    caller samples on CPU and copies to the device (``diffusers.randn_tensor`` does
+    this automatically), so a fixed seed yields an identical latent across GPU
+    archs -- an on-device ``torch.randn`` keys its Philox stream to an
+    SM-count-dependent thread grid, so e.g. sm_100 and sm_107 draw different noise
+    for the same seed. Useful for cross-hardware validation or bit-reproducible
+    serving, at the cost of one small host draw plus an H2D copy.
+
+    If a per-request device choice is ever needed, promote this to a
+    ``generator_device`` request/config field (as vLLM-omni / SGLang-Diffusion do).
+    """
+    gen_device = "cpu" if os.environ.get("TLLM_VISUALGEN_CPU_RNG") == "1" else device
+    return torch.Generator(device=gen_device).manual_seed(seed)
 
 
 @torch.compile
@@ -123,6 +276,9 @@ class SequenceSharder:
     leak in (the sole exception is :meth:`shard_rope`, which infers the
     seq axis from a ``seq_len`` argument).
     """
+
+    # True on TokenShardedSequenceSharder (parallel/token_sharded_tp.py).
+    token_sharded_tp = False
 
     def __init__(
         self,
@@ -262,6 +418,14 @@ class SequenceSharder:
         # A dim>=1 block slice is non-contiguous when a leading dim is >1 (e.g.
         # batched CFG B=2); fused DiT kernels need a dense buffer. No-op at B==1.
         return tensor[tuple(idx)].contiguous()
+
+    def shard_per_sample(self, table: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        """Return the per-sample ``[B, ...]`` table for the local tokens.
+
+        Unchanged here: every rank holds all ``B`` samples (token-sharded TP slices it to the
+        rank's sample groups).
+        """
+        return table
 
     def shard_rope(
         self,

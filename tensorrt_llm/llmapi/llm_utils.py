@@ -3,42 +3,165 @@
 
 import json
 import os
-import tempfile
-import weakref
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import transformers
+from pydantic import BaseModel
 
+from .._errors import ConfigInputError, ModelLoadError, UnsupportedError
 from .._utils import global_mpi_rank, local_mpi_rank, mpi_rank
 # yapf: disable
-from ..bindings.executor import (BatchingType, CapacitySchedulerPolicy,
-                                 ContextChunkingPolicy, ExecutorConfig,
+from ..bindings.executor import (CapacitySchedulerPolicy, ContextChunkingPolicy,
                                  KvCacheRetentionConfig)
+from ..checkpoint_format import CheckpointFormat
 # yapf: enable
+from ..executor.mpi_session import MpiSession
 from ..logger import logger
 from ..models.modeling_utils import QuantAlgo, QuantConfig
 from ..models.quant_config_utils import \
     update_quant_config_from_compressed_tensors
-from ..quantization.modelopt_config import (is_modelopt_quant_config,
+from ..quantization.modelopt_config import (is_foreign_hf_quant_config,
+                                            is_modelopt_quant_config,
                                             read_modelopt_quant_config,
+                                            reject_checkpoint_nvfp4_plus,
                                             warn_if_inline_diverges)
 # yapf: disable
 from .llm_args import (CalibConfig, CudaGraphConfig, DecodeCudaGraphConfig,
-                       DraftTargetDecodingConfig, Eagle3DecodingConfig,
-                       EagleDecodingConfig, EncodeCudaGraphConfig,
-                       KvCacheConfig, LlmArgs, LookaheadDecodingConfig,
-                       MedusaDecodingConfig, MTPDecodingConfig,
-                       NGramDecodingConfig, SchedulerConfig, TorchLlmArgs,
+                       DFlashDecodingConfig, DraftTargetDecodingConfig,
+                       Eagle3DecodingConfig, EagleDecodingConfig,
+                       EncodeCudaGraphConfig, KvCacheConfig, KVEventsConfig,
+                       LlmArgs, MTPDecodingConfig, NGramDecodingConfig,
+                       SchedulerConfig, TorchLlmArgs,
                        UserProvidedDecodingConfig, _ModelWrapper,
                        _ParallelConfig, update_llm_args_with_extra_dict,
                        update_llm_args_with_extra_options)
 # yapf: enable
-from .mpi_session import MpiSession
 from .tokenizer import TransformersTokenizer, load_hf_tokenizer
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
-from .utils import download_hf_model, print_traceback_on_error
+from .utils import (download_hf_model, download_hf_partial,
+                    print_traceback_on_error)
+
+_REMOTE_METADATA_PATTERNS: list[str] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer*",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab*",
+    "merges.txt",
+    "*.model",
+    "*.tiktoken",
+    "chat_template*",
+    "*.jinja",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "image_processor_config.json",
+    "video_preprocessor_config.json",
+    "feature_extractor_config.json",
+    "tekken.json",
+    "params.json",
+]
+
+
+def tokenizer_source(spec: object) -> Path | str | None:
+    """Normalize a tokenizer or model specification for source comparison.
+
+    Args:
+        spec: Local directory path, HuggingFace Hub repo identifier, or other value.
+
+    Returns:
+        Resolved ``Path`` when ``spec`` points to an existing local directory, a
+        trimmed Hub identifier string with trailing slashes removed, or ``None``
+        when ``spec`` is empty or not a ``str``/``Path``.
+    """
+    if not isinstance(spec, (str, Path)) or not (raw := str(spec).strip()):
+        return None
+    path = Path(os.path.expanduser(raw))
+    return path.resolve() if path.is_dir() else raw.rstrip("/")
+
+
+def resolve_remote_tokenizer_dir(
+    tokenizer_spec: str | Path,
+    *,
+    model_spec: object,
+    revision: str | None,
+    tokenizer_revision: str | None,
+    trust_remote_code: bool,
+    strict_revision: bool = True,
+) -> Path | None:
+    """Resolve a tokenizer directory by downloading metadata files without weights.
+
+    Args:
+        tokenizer_spec: Local tokenizer directory or HuggingFace Hub repo ID.
+        model_spec: Associated model directory or Hub repo ID; used to inherit
+            ``revision`` when ``tokenizer_spec`` refers to the same source.
+        revision: Optional model revision pin inherited when ``tokenizer_revision``
+            is unset and ``tokenizer_spec`` matches ``model_spec``.
+        tokenizer_revision: Explicit tokenizer revision pin (takes precedence over
+            ``revision``).
+        trust_remote_code: Whether to also download ``*.py`` files for custom
+            tokenizers.
+        strict_revision: When ``True`` and a revision pin is active, raise
+            ``ValueError`` if downloading or resolving the pinned snapshot fails;
+            when ``False`` (or unpinned), log a warning and return ``None``.
+
+    Returns:
+        Local directory ``Path`` containing tokenizer metadata, or ``None`` when
+        ``tokenizer_spec`` is a non-existent local-looking path or metadata
+        download fails in non-strict/unpinned mode.
+
+    Raises:
+        ValueError: If ``strict_revision`` is ``True``, an effective revision pin is
+            present, and the Hub metadata snapshot cannot be resolved to a directory.
+    """
+    source = tokenizer_source(tokenizer_spec)
+    if isinstance(source, Path):
+        return source
+    if not source or source.startswith((".", "/", "~")):
+        return None
+
+    from huggingface_hub.errors import HfHubHTTPError
+
+    from .utils import download_hf_partial as download_metadata
+
+    download_errors: tuple[type[Exception], ...] = (
+        OSError,
+        RuntimeError,
+        ValueError,
+        HfHubHTTPError,
+    )
+    try:
+        from httpx import HTTPError as HttpxError
+    except ImportError:
+        pass
+    else:
+        download_errors = (*download_errors, HttpxError)
+
+    same_as_model = source == tokenizer_source(model_spec)
+    pin = tokenizer_revision or (revision if same_as_model else None)
+    patterns = list(_REMOTE_METADATA_PATTERNS)
+    if trust_remote_code:
+        patterns.append("*.py")
+    try:
+        snapshot = download_metadata(source,
+                                     allow_patterns=patterns,
+                                     revision=pin)
+    except download_errors as exc:
+        if strict_revision and pin is not None:
+            raise ValueError(
+                f"Failed to resolve tokenizer snapshot for {source!r} "
+                f"at revision {pin!r}: {exc}") from exc
+        logger.warning(
+            f"Failed to download tokenizer metadata for {source!r}: {exc}")
+        return None
+    if snapshot.is_dir():
+        return snapshot
+    if strict_revision and pin is not None:
+        raise ValueError(
+            f"Tokenizer snapshot for {source!r} at revision {pin!r} "
+            f"did not resolve to a local directory: {snapshot}")
+    return None
 
 
 class ModelLoader:
@@ -47,13 +170,8 @@ class ModelLoader:
     It accepts model name or a local model dir, and will download the model if necessary.
     """
 
-    def __init__(self,
-                 llm_args: LlmArgs,
-                 workspace: Optional[str | tempfile.TemporaryDirectory] = None,
-                 llm_build_stats: Optional["LlmBuildStats"] = None):
+    def __init__(self, llm_args: LlmArgs):
         self.llm_args = llm_args
-        self._workspace = workspace or tempfile.TemporaryDirectory()
-        self.llm_build_stats = llm_build_stats or LlmBuildStats()
 
         self.model_obj = _ModelWrapper(self.llm_args.model)
         self.speculative_model_obj = _ModelWrapper(
@@ -82,16 +200,20 @@ class ModelLoader:
         quant_config = self.llm_args.quant_config
         hf_quant_algo = hf_quant_config.pop("quant_algo", None)
         if hf_quant_algo is None:
-            raise ValueError("Pre-quantized checkpoint must have quant_algo.")
+            raise ModelLoadError(
+                "Pre-quantized checkpoint must have quant_algo.")
+        reject_checkpoint_nvfp4_plus(hf_quant_algo,
+                                     "The checkpoint quantization config")
         hf_quant_algo = QuantAlgo(hf_quant_algo)
         if quant_config.quant_algo is None:
             logger.info(
                 f"Setting quant_algo={hf_quant_algo} from HF quant config.")
             quant_config.quant_algo = hf_quant_algo
         elif quant_config.quant_algo != hf_quant_algo:
-            raise ValueError(
-                f"Specified quant_algo={quant_config.quant_algo}, conflicting with quant_algo={hf_quant_algo} from HF quant config."
-            )
+            raise ConfigInputError(
+                f"Specified quant_algo={quant_config.quant_algo}, conflicting with quant_algo={hf_quant_algo} from HF quant config.",
+                hint="Remove quant_config.quant_algo; the quantization of a "
+                "pre-quantized checkpoint is read from the checkpoint.")
 
         hf_kv_cache_quant_algo = hf_quant_config.pop("kv_cache_quant_algo",
                                                      None)
@@ -109,14 +231,15 @@ class ModelLoader:
                 )
                 quant_config.kv_cache_quant_algo = hf_kv_cache_quant_algo
             elif quant_config.kv_cache_quant_algo != hf_kv_cache_quant_algo:
-                raise ValueError(
-                    f"Specified kv_cache_quant_algo={quant_config.kv_cache_quant_algo}, conflicting with kv_cache_quant_algo={hf_kv_cache_quant_algo} from HF quant config."
-                )
+                raise ConfigInputError(
+                    f"Specified kv_cache_quant_algo={quant_config.kv_cache_quant_algo}, conflicting with kv_cache_quant_algo={hf_kv_cache_quant_algo} from HF quant config.",
+                    hint="Set the KV cache format with kv_cache_config.dtype, "
+                    "which overrides the checkpoint's.")
         else:
             if quant_config.kv_cache_quant_algo not in [
                     None, QuantAlgo.FP8, QuantAlgo.NVFP4
             ]:
-                raise ValueError(
+                raise UnsupportedError(
                     f"Only kv_cache_quant_algo={QuantAlgo.FP8} or {QuantAlgo.NVFP4} is allowed for pre-quantized checkpoint, got {quant_config.kv_cache_quant_algo}."
                 )
 
@@ -137,6 +260,15 @@ class ModelLoader:
             setattr(quant_config, key, value)
         self.llm_args.quant_config = quant_config
 
+    def _is_mistral_large4_checkpoint(self) -> bool:
+        """Whether the model is a Mistral-Large-4 checkpoint read in the Mistral-native format."""
+        if self.llm_args.checkpoint_format not in (
+                CheckpointFormat.MISTRAL, CheckpointFormat.MISTRAL_LARGE_3):
+            return False
+        from .._torch.models.checkpoints.mistral.config_loader import \
+            is_mistral_large4_checkpoint
+        return is_mistral_large4_checkpoint(self._model_dir)
+
     def _update_from_hf_quant_config(self) -> bool:
         """Update quant_config from the config file of pre-quantized HF checkpoint.
 
@@ -146,17 +278,29 @@ class ModelLoader:
         kv_cache_dtype = self.llm_args.kv_cache_config.dtype
         explicit_kv_cache_quant_algo = {
             "fp8": QuantAlgo.FP8,
+            "fp8_ds_mla": QuantAlgo.FP8,
             "nvfp4": QuantAlgo.NVFP4,
+            "mixed_nvfp4_fp8": QuantAlgo.FP8,
         }.get(kv_cache_dtype)
         requires_global_quant_config_fallback = False
 
         hf_quant_config_path = f"{self._model_dir}/hf_quant_config.json"
         if os.path.exists(hf_quant_config_path):
+            with open(hf_quant_config_path, "r") as f:
+                hf_quant_config_raw = json.load(f)
+            if is_foreign_hf_quant_config(hf_quant_config_raw):
+                # The model implementation reads the checkpoint's own format;
+                # the inline config.json block does not apply either.
+                logger.info(
+                    "hf_quant_config.json declares quant_method="
+                    f"{hf_quant_config_raw['quant_method']!r}, which is not a "
+                    "ModelOpt config; leaving the checkpoint's quantization to "
+                    "the model implementation")
+                return False
             logger.info(
                 f"Found {hf_quant_config_path}, pre-quantized checkpoint is used."
             )
-            with open(hf_quant_config_path, "r") as f:
-                normalized = read_modelopt_quant_config(json.load(f))
+            normalized = read_modelopt_quant_config(hf_quant_config_raw)
             # Cross-check against inline config.json.quantization_config if any.
             # Done before _apply_modelopt_quant_config since the apply step
             # mutates ``normalized`` via ``.pop()``.
@@ -177,7 +321,7 @@ class ModelLoader:
                         "falling back to config.json or model_kwargs for global "
                         "quantization.")
                 else:
-                    raise ValueError(
+                    raise ModelLoadError(
                         "Pre-quantized checkpoint must have quant_algo.")
             else:
                 self._apply_modelopt_quant_config(normalized,
@@ -186,14 +330,24 @@ class ModelLoader:
 
         hf_config_path = f"{self._model_dir}/config.json"
         hf_quant_config = None
-        if os.path.exists(hf_config_path):
+        hf_config = None
+        if self._is_mistral_large4_checkpoint():
+            # Its params.json states the ModelOpt quantization a config.json
+            # would.
+            from .._torch.models.checkpoints.mistral.config_loader import \
+                MistralConfigLoader
+            hf_config = MistralConfigLoader().load_pretrained_config(
+                self._model_dir).to_dict()
+            hf_config_path = f"{self._model_dir}/params.json"
+        elif os.path.exists(hf_config_path):
             with open(hf_config_path, "r") as f:
                 hf_config = json.load(f)
-                hf_quant_config = hf_config.get("quantization_config", None)
-                if hf_quant_config is not None:
-                    logger.info(
-                        f"Found quantization_config field in {hf_config_path}, pre-quantized checkpoint is used."
-                    )
+        if hf_config is not None:
+            hf_quant_config = hf_config.get("quantization_config", None)
+            if hf_quant_config is not None:
+                logger.info(
+                    f"Found quantization_config field in {hf_config_path}, pre-quantized checkpoint is used."
+                )
         if self.llm_args.model_kwargs is not None and "quantization_config" in self.llm_args.model_kwargs:
             logger.info(
                 f"Update hf_quant_config from model_kwargs: quantization_config={self.llm_args.model_kwargs['quantization_config']} (previous value: {hf_quant_config})"
@@ -205,7 +359,7 @@ class ModelLoader:
             )
 
         if requires_global_quant_config_fallback and hf_quant_config is None:
-            raise ValueError(
+            raise ModelLoadError(
                 "hf_quant_config.json does not set a global quant_algo and no "
                 "quantization_config fallback was found.")
 
@@ -229,7 +383,8 @@ class ModelLoader:
             elif hf_quant_config.get("quant_method") == "mxfp4":
                 from .._torch.model_config import ModelConfig
                 quant_config.quant_algo = ModelConfig.get_mxfp4_quant_algo(
-                    self.llm_args.moe_config.backend)
+                    self.llm_args.moe_config.backend,
+                    moe_tactic=self.llm_args.moe_config.tactic)
                 quant_config.group_size = 32
                 quant_config.exclude_modules = [
                     'block.*.attn.out', 'block.*.mlp.gate', 'block.*.attn.qkv',
@@ -363,27 +518,16 @@ class CachedModelLoader:
     """The CachedModelLoader is used to build the model in both single or multi-gpu, with optional caching.
     """
 
-    def __init__(
-        self,
-        llm_args: LlmArgs,
-        llm_build_stats: weakref.ReferenceType["LlmBuildStats"],
-        mpi_session: Optional[MpiSession] = None,
-        workspace: Optional[str] = None,
-    ):
+    def __init__(self,
+                 llm_args: LlmArgs,
+                 mpi_session: Optional[MpiSession] = None,
+                 is_attached_frontend: bool = False,
+                 metadata_only_download: bool = False) -> None:
         self.llm_args = llm_args
         self.mpi_session = mpi_session
-        self._workspace = workspace or tempfile.TemporaryDirectory()
-        self.llm_build_stats = llm_build_stats
-
-        # This is used for build cache. To compute the cache key, a local HF model is required, it could be download
-        # from HF model hub, so this helps to hold the path.
+        self._is_attached_frontend = is_attached_frontend
+        self._metadata_only_download = metadata_only_download
         self._hf_model_dir: Optional[Path] = None
-
-    @property
-    def workspace(self) -> Path:
-        return Path(self._workspace.name) if isinstance(
-            self._workspace, tempfile.TemporaryDirectory) else Path(
-                self._workspace)
 
     def _submit_to_all_workers(
         self,
@@ -404,48 +548,75 @@ class CachedModelLoader:
         Also updates the model_obj.model_dir with the local model dir.
         """
         if model_obj.is_hub_model:
-            model_dirs = self._submit_to_all_workers(
-                CachedModelLoader._node_download_hf_model,
-                model=model_obj.model_name,
-                revision=revision)
-            model_dir = next((d for d in model_dirs if d is not None), None)
+            if self._metadata_only_download:
+                patterns = list(_REMOTE_METADATA_PATTERNS)
+                if getattr(self.llm_args, "trust_remote_code", False):
+                    patterns.append("*.py")
+                model_dir = download_hf_partial(model_obj.model_name,
+                                                allow_patterns=patterns,
+                                                revision=revision)
+            elif self._is_attached_frontend:
+                # Attached frontends have no MPI session; resolve the cached
+                # snapshot locally, independent of their CUDA device index.
+                model_dir = download_hf_model(model_obj.model_name, revision)
+            else:
+                model_dirs = self._submit_to_all_workers(
+                    CachedModelLoader._node_download_hf_model,
+                    model=model_obj.model_name,
+                    revision=revision)
+                model_dir = next((d for d in model_dirs if d is not None), None)
             model_obj.model_dir = model_dir
             return model_dir
         return model_obj.model_dir
 
-    def __call__(self) -> Tuple[Path, Union[Path, None]]:
+    def __call__(self) -> Optional[Path]:
 
         # Download speculative model from HuggingFace if needed (all backends)
-        if (self.llm_args.speculative_config is not None and
+        if (not self._metadata_only_download
+                and self.llm_args.speculative_config is not None and
                 self.llm_args.speculative_config.speculative_model is not None):
             spec_model_obj = _ModelWrapper(
                 self.llm_args.speculative_config.speculative_model)
+            was_hub_model = spec_model_obj.is_hub_model
             spec_model_dir = self._download_hf_model_if_needed(spec_model_obj)
             self.llm_args.speculative_config.speculative_model = spec_model_dir
-
-        # AutoDeploy doesn't use ModelLoader
-        if self.llm_args.backend == "_autodeploy":
-            return None, ""
+            # Some speculative configs read defaults out of the draft
+            # checkpoint's config.json (e.g. DFlash's target_layer_ids). A hub
+            # repo id had no readable config.json at validation time; a local
+            # path was already resolved back then.
+            if was_hub_model:
+                self.llm_args.speculative_config.resolve_from_checkpoint(
+                    trust_remote_code=self.llm_args.trust_remote_code)
+                # The DFlash buffer-fit check reads the drafter geometry from
+                # the same config.json, so for a hub repo id the validation
+                # pass only covered the token budget. Re-run it now that the
+                # checkpoint is local. For MLA, the model loader checks the
+                # pooled-buffer budget once the target's storage policy is known.
+                if (isinstance(self.llm_args, TorchLlmArgs)
+                        and isinstance(self.llm_args.speculative_config,
+                                       DFlashDecodingConfig)):
+                    self.llm_args._validate_dflash_ctx_budget()
 
         self._hf_model_dir = None
         self.model_loader = ModelLoader(self.llm_args)
 
-        if self.llm_args.backend not in ["pytorch", "_autodeploy"]:
+        if self.llm_args.backend != "pytorch":
             raise ValueError(
                 f'backend {self.llm_args.backend} is not supported.')
 
         self._hf_model_dir = self._download_hf_model_if_needed(
             self.model_loader.model_obj, revision=self.llm_args.revision)
 
-        if self.llm_args.quant_config.quant_algo is not None:
-            logger.warning(
-                "QuantConfig for pytorch backend is ignored. You can load "
-                "quantized model with hf_quant_config.json directly.")
-        # Currently, this is to make updated quant_config visible by llm.args.quant_config
-        # TODO: Unify the logics with those in tensorrt_llm/_torch/model_config.py
-        self.model_loader._update_from_hf_quant_config()
+        if not self._metadata_only_download:
+            if self.llm_args.quant_config.quant_algo is not None:
+                logger.warning(
+                    "QuantConfig for pytorch backend is ignored. You can load "
+                    "quantized model with hf_quant_config.json directly.")
+            # Currently, this is to make updated quant_config visible by llm.args.quant_config
+            # TODO: Unify the logics with those in tensorrt_llm/_torch/model_config.py
+            self.model_loader._update_from_hf_quant_config()
 
-        return None, self._hf_model_dir
+        return self._hf_model_dir
 
     @print_traceback_on_error
     @staticmethod
@@ -459,36 +630,13 @@ class CachedModelLoader:
             return None
 
 
-@dataclass
-class LlmBuildStats:
-    """LlmBuildStats is the statistics for the LLM model building."""
-    # Whether the cache is hit for the engine
-    cache_hitted: bool = False
-    cache_info: Optional[str] = None
-
-    model_from_hf_hub: bool = False
-
-    local_model_dir: Optional[Path] = None
-
-    # The path to the trt-llm engine
-    engine_dir: Optional[Path] = None
-
-    # The build steps information, including the step name and the latency in seconds.
-    build_steps_info: List[Tuple[str, float]] = field(default_factory=list)
-
-
 __all__ = [
     'LlmArgs',
-    'LlmBuildStats',
     'ModelLoader',
     '_ParallelConfig',
     '_ModelWrapper',
-    'BatchingType',
-    'ExecutorConfig',
     'SchedulerConfig',
     'KvCacheRetentionConfig',
-    'LookaheadDecodingConfig',
-    'MedusaDecodingConfig',
     'MTPDecodingConfig',
     'NGramDecodingConfig',
     'DraftTargetDecodingConfig',
@@ -501,12 +649,15 @@ __all__ = [
     'DecodeCudaGraphConfig',
     'EncodeCudaGraphConfig',
     'KvCacheConfig',
+    'KVEventsConfig',
     'CachedModelLoader',
     'EagleDecodingConfig',
     'Eagle3DecodingConfig',
     'update_llm_args_with_extra_dict',
     'update_llm_args_with_extra_options',
     'apply_model_defaults_to_llm_args',
+    'tokenizer_source',
+    'resolve_remote_tokenizer_dir',
 ]
 
 
@@ -550,8 +701,30 @@ def apply_model_defaults_to_llm_args(
             "via get_preferred_transceiver_runtime() instead.")
 
     user_overrides = llm_args.model_dump(exclude_unset=True)
+    fields_set_before = _snapshot_fields_set(llm_args)
+
+    # A user's ``moe_config.tactic`` already names the implementation, so a
+    # model's preferred ``moe_config.backend`` yields to it instead of being
+    # merged into a combination that MoeConfig rejects.
+    user_moe_config = user_overrides.get("moe_config")
+    default_moe_config = model_defaults_dict.get("moe_config")
+    if (isinstance(user_moe_config, dict)
+            and user_moe_config.get("tactic") is not None
+            and isinstance(default_moe_config, dict)
+            and "backend" in default_moe_config):
+        model_defaults_dict = {
+            **model_defaults_dict,
+            "moe_config": {
+                key: value
+                for key, value in default_moe_config.items() if key != "backend"
+            },
+        }
+
     base_state = llm_args.model_dump()
     merged_state = _deep_merge(base_state, model_defaults_dict, user_overrides)
+    # Model defaults cannot change this config; retain its private launcher state,
+    # which is intentionally excluded from model_dump().
+    merged_state["cache_transceiver_config"] = llm_args.cache_transceiver_config
 
     new_args = llm_args.__class__(**merged_state)
 
@@ -568,7 +741,9 @@ def apply_model_defaults_to_llm_args(
                 if isinstance(user_override, dict):
                     nested_applied = _compute_applied(default_value,
                                                       user_override)
-                    if nested_applied:
+                    # A default for a key the user left unset constructs that
+                    # config even when it sets nothing inside it.
+                    if nested_applied or key not in overrides:
                         applied[key] = nested_applied
                 elif key not in overrides:
                     applied[key] = default_value
@@ -577,24 +752,64 @@ def apply_model_defaults_to_llm_args(
                     applied[key] = default_value
         return applied
 
-    return _compute_applied(model_defaults_dict, user_overrides)
+    applied = _compute_applied(model_defaults_dict, user_overrides)
+    # Rebuilding from a full dump marks every field, nested ones included, as
+    # set. Keep only the fields the user set and the ones the model defaults
+    # applied, at every level, so checks of whether a deployment set a field
+    # (``model_fields_set``) still hold.
+    _restore_fields_set(llm_args, fields_set_before, applied)
+    return applied
 
 
-def _two_model_spec_dec_decoding_type(
-        llm_args: 'TorchLlmArgs') -> Optional[str]:
-    """Return the decoding type when a separate draft engine is configured.
+def _snapshot_fields_set(value: Any) -> Any:
+    """Record which fields are set on each config in ``value``.
 
-    ``has_draft_model()`` is the same predicate py_executor_creator uses to
-    decide whether to build a separate draft model engine, which is what forces
-    the second KV cache manager. Returns ``None`` for single-engine runs.
+    Descends into config fields and into dicts and lists that hold configs.
+    A config maps to ``(fields_set, {field: snapshot})``; a dict or list maps
+    to the same container of snapshots; anything else maps to None.
     """
-    spec_config = llm_args.speculative_config
-    if spec_config is None:
-        return None
-    spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
-    if spec_dec_mode is None or not spec_dec_mode.has_draft_model():
-        return None
-    return getattr(spec_config, "decoding_type", "speculative decoding")
+    if isinstance(value, BaseModel):
+        return (frozenset(value.model_fields_set), {
+            name: _snapshot_fields_set(getattr(value, name, None))
+            for name in type(value).model_fields
+        })
+    if isinstance(value, dict):
+        return {key: _snapshot_fields_set(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_fields_set(item) for item in value]
+    return None
+
+
+def _restore_fields_set(value: Any, snapshot: Any, applied: Any) -> None:
+    """Mark the snapshot's fields and the applied names as set.
+
+    Applies to each config in ``value``. ``snapshot`` comes from
+    ``_snapshot_fields_set`` and is None where no config existed before the
+    defaults were applied; ``applied`` is the defaults applied at this level.
+    """
+    if isinstance(applied, BaseModel):
+        applied = applied.model_dump(exclude_unset=True)
+    if isinstance(value, BaseModel):
+        applied = applied if isinstance(applied, dict) else {}
+        fields_set, nested = (snapshot if isinstance(snapshot, tuple) else
+                              (frozenset(), {}))
+        object.__setattr__(value, "__pydantic_fields_set__",
+                           set(fields_set) | applied.keys())
+        for name in type(value).model_fields:
+            _restore_fields_set(getattr(value, name, None), nested.get(name),
+                                applied.get(name))
+    elif isinstance(value, dict):
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        applied = applied if isinstance(applied, dict) else {}
+        for key, item in value.items():
+            _restore_fields_set(item, snapshot.get(key), applied.get(key))
+    elif isinstance(value, (list, tuple)):
+        snapshot = snapshot if isinstance(snapshot, list) else []
+        applied = applied if isinstance(applied, (list, tuple)) else []
+        for index, item in enumerate(value):
+            _restore_fields_set(
+                item, snapshot[index] if index < len(snapshot) else None,
+                applied[index] if index < len(applied) else None)
 
 
 def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
@@ -602,37 +817,51 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
                                       pretrained_config: Any = None) -> bool:
     """Resolve the KV cache manager auto setting from the model preference.
 
-    A model preference for V2 is demoted to V1 for routes V2 cannot serve; an
-    explicit user value otherwise wins. The compatibility arms are:
-
-    - Disaggregated serving: hybrid Mamba V2 requires the Python transceiver
-      with NIXL, so any other route falls back to V1. The transceiver runtime
-      auto setting must be resolved first.
-    - Two-model speculative decoding: the draft model runs in a separate engine
-      with its own KV cache manager. ``build_managers`` hands that manager the
-      target's ``kv_cache_config`` unsplit, and V2 capacity is governed solely
-      by ``max_gpu_total_bytes``, so both managers size their pools from the
-      full budget. The model preference falls back to V1, and an explicit
-      ``True`` is rejected rather than deferred to that allocation.
+    A model preference for V2 is demoted to V1 for routes V2 cannot serve; a
+    boolean value otherwise wins, including the default ``True``.
+    Disaggregated serving with V2 requires the Python transceiver with NIXL,
+    so ``auto`` falls back to V1 for any other route. The transceiver runtime
+    auto setting must be resolved first.
 
     The fallback only reaches models whose manager class is selected by
-    ``use_kv_cache_manager_v2``. Models routed to a V2 manager unconditionally
-    -- sparse attention picks its class from the algorithm alone -- keep a V2
-    manager after the demotion, so the arm does not protect them.
+    ``use_kv_cache_manager_v2``, such as dense models and Skip Softmax. Models
+    whose manager class ignores the setting -- variable per-layer KV geometry
+    and sparse algorithms with a fixed manager -- keep that manager after the
+    demotion, so the arm does not protect them.
+
+    A model whose ``requires_kv_cache_manager_v2`` hook returns True has no
+    supported V1 route: the disaggregated-serving arm raises instead of
+    demoting, and an explicit ``use_kv_cache_manager_v2=False`` is rejected.
     """
+    model_name = getattr(model_cls, "__name__", "the model")
+    requires_v2 = False
+    if model_cls is not None:
+        get_required = getattr(model_cls, 'requires_kv_cache_manager_v2', None)
+        if get_required is not None:
+            requires_v2 = bool(get_required(pretrained_config))
+    if not requires_v2 and pretrained_config is not None:
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.models.modeling_utils import (
+            resolve_model_class, resolve_requires_kv_cache_manager_v2)
+
+        registered_cls = resolve_model_class(pretrained_config)
+        if registered_cls is None or (model_cls is not None
+                                      and model_cls is not registered_cls):
+            target = model_cls if model_cls is not registered_cls else None
+            requires_v2, declaring_cls = resolve_requires_kv_cache_manager_v2(
+                SimpleNamespace(pretrained_config=pretrained_config,
+                                modeling_v2_target=target))
+            if requires_v2 and declaring_cls is not None:
+                model_name = declaring_cls.__name__
+
     setting = llm_args.kv_cache_config.use_kv_cache_manager_v2
     if setting != "auto":
-        if setting is True:
-            decoding_type = _two_model_spec_dec_decoding_type(llm_args)
-            if decoding_type is not None:
-                raise ValueError(
-                    "kv_cache_config.use_kv_cache_manager_v2=True is not "
-                    f"supported with {decoding_type}: the draft model runs in "
-                    "a separate engine and V2 sizes both KV cache managers "
-                    "from the full max_gpu_total_bytes budget instead of "
-                    "partitioning it between them. Set "
-                    "use_kv_cache_manager_v2 to False or 'auto', or use the "
-                    "one-model variant of this decoding mode.")
+        if requires_v2 and setting is False:
+            raise ValueError(
+                f"{model_name} requires KV cache manager v2; "
+                "kv_cache_config.use_kv_cache_manager_v2=False is not supported "
+                "for this model.")
         return setting
 
     preferred_version = None
@@ -646,7 +875,7 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
             f"{model_cls.__name__}.get_preferred_kv_cache_manager_version() "
             f"must return 'V1', 'V2', or None, got {preferred_version!r}.")
 
-    use_v2 = preferred_version == "V2"
+    use_v2 = preferred_version == "V2" or requires_v2
 
     transceiver_config = llm_args.cache_transceiver_config
     if (use_v2 and transceiver_config is not None
@@ -654,24 +883,79 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
         effective_backend, _ = transceiver_config._resolve_default_backend()
         runtime = transceiver_config.transceiver_runtime
         if effective_backend != "NIXL" or runtime != "PYTHON":
+            if requires_v2:
+                raise ValueError(
+                    f"{model_name} requires KV cache manager v2, which "
+                    "disaggregated serving keeps only on backend='NIXL' with "
+                    "transceiver_runtime='PYTHON'; this run uses "
+                    f"transceiver_runtime={runtime!r} with "
+                    f"backend={effective_backend!r}. Configure the cache "
+                    "transceiver for NIXL with the Python runtime.")
             logger.info(
                 "KV cache manager V2 is the model preference, but disaggregated "
                 "serving uses transceiver_runtime=%r with backend=%r; "
                 "falling back to V1.", runtime, effective_backend)
             use_v2 = False
 
-    if use_v2:
-        decoding_type = _two_model_spec_dec_decoding_type(llm_args)
-        if decoding_type is not None:
-            logger.info(
-                "KV cache manager V2 is the model preference, but %s runs the "
-                "draft model in a separate engine and V2 sizes both KV cache "
-                "managers from the full max_gpu_total_bytes budget; falling "
-                "back to V1.", decoding_type)
-            use_v2 = False
-
+    if (not use_v2 and llm_args.kv_cache_config.block_reuse_config.
+            swa_endpoint_rewind_tokens > 0):
+        raise ValueError(
+            "block_reuse_config.swa_endpoint_rewind_tokens requires KV cache "
+            "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
+            "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
+    if (not use_v2 and
+            llm_args.kv_cache_config.block_reuse_config.enable_branch_snapshot):
+        raise ValueError(
+            "block_reuse_config.enable_branch_snapshot requires KV cache "
+            "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
+            "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
+    if not use_v2 and llm_args.kv_cache_config.enable_disagg_completion_reservation:
+        logger.warning(
+            "use_kv_cache_manager_v2='auto' resolved to V1; "
+            "enable_disagg_completion_reservation will not take effect. "
+            "Select a supported V2 configuration to reserve completion capacity."
+        )
+        # V1 plus the opt-in is invalid, so a reloaded dump of the resolved
+        # config would fail validation.
+        llm_args.kv_cache_config.enable_disagg_completion_reservation = False
+    if not use_v2 and llm_args.kv_cache_config.disagg_gen_prealloc_tokens > 0:
+        raise ValueError(
+            "kv_cache_config.disagg_gen_prealloc_tokens requires KV cache "
+            "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
+            "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
     llm_args.kv_cache_config.use_kv_cache_manager_v2 = use_v2
     return use_v2
+
+
+def _transceiver_python_fallback_reason(
+        llm_args: 'TorchLlmArgs') -> Optional[str]:
+    """Why 'auto' should not default to the Python transceiver, or None.
+
+    Checks only the constraints that are decidable from
+    ``cache_transceiver_config`` itself (backend and timeout). Any other
+    incompatibility (e.g. non-helix context parallelism) is NOT resolved
+    here and fails loudly at transceiver creation instead. Only consulted
+    when the model expressed no runtime preference: a model preferring
+    'PYTHON' may genuinely require it (e.g. recurrent-state transfer), so it
+    is never silently rerouted — transceiver creation raises with an
+    actionable message instead.
+    """
+    cfg = llm_args.cache_transceiver_config
+    effective_backend, _ = cfg._resolve_default_backend()
+    if effective_backend != "NIXL":
+        return (f"backend {effective_backend!r} (the Python transceiver "
+                "requires NIXL)")
+    if cfg.kv_transfer_timeout_ms is None:
+        return ("kv_transfer_timeout_ms=None (the Python transceiver "
+                "requires a finite timeout)")
+    # Deliberately reads only cache_transceiver_config: external callers
+    # (e.g. the perf-sanity cache-transceiver precheck) invoke the resolver
+    # with a lightweight stand-in object, and per-server fields beyond this
+    # config could resolve differently on ctx and gen servers (e.g. context
+    # parallelism, where only the gen side runs helix). Conditions the
+    # Python transceiver cannot serve (such as non-helix CP) fail loudly at
+    # transceiver creation instead.
+    return None
 
 
 def _resolve_transceiver_runtime_auto(llm_args: 'TorchLlmArgs',
@@ -680,13 +964,17 @@ def _resolve_transceiver_runtime_auto(llm_args: 'TorchLlmArgs',
     """Resolve the 'auto' sentinel in cache_transceiver_config.transceiver_runtime.
 
     Semantics:
-    - Disagg disabled (config is None or backend is None): no-op. The model
-      preference must never materialize or alter a transceiver config that the
-      user did not enable.
+    - Disagg disabled (config is None or backend is None): no-op. Resolution
+      must never materialize or alter a transceiver config that the user did
+      not enable.
     - Explicit user value ('CPP'/'PYTHON'/None): left untouched.
-    - 'auto': adopt ``model_cls.get_preferred_transceiver_runtime()`` when the
-      effective backend supports it (the Python transceiver requires NIXL);
-      otherwise fall back to None (C++ transceiver).
+    - 'auto': a model preference from
+      ``model_cls.get_preferred_transceiver_runtime()`` ('CPP' or 'PYTHON')
+      is adopted verbatim — never rerouted, so unsupported configurations
+      surface as transceiver-creation errors. Without a preference, default
+      to the Python (V2) transceiver, falling back to None (C++ transceiver)
+      for configurations it does not support (non-NIXL backend or an
+      infinite kv_transfer_timeout_ms).
 
     ``pretrained_config`` is forwarded to the hook so implementation classes
     shared by several architectures can differentiate per checkpoint.
@@ -708,15 +996,18 @@ def _resolve_transceiver_runtime_auto(llm_args: 'TorchLlmArgs',
             f"{model_cls.__name__}.get_preferred_transceiver_runtime() must "
             f"return 'CPP', 'PYTHON', or None, got {preferred!r}.")
 
-    effective_backend, _ = cfg._resolve_default_backend()
-    if preferred == "PYTHON" and effective_backend != "NIXL":
-        logger.info(
-            f"Model prefers the Python transceiver, but backend "
-            f"{effective_backend} does not support it; falling back to the "
-            f"C++ transceiver.")
-        preferred = None
+    resolved = preferred if preferred is not None else "PYTHON"
 
-    cfg.transceiver_runtime = preferred
+    # Fallbacks apply only to the no-preference default: an explicit model
+    # preference is adopted verbatim (see _transceiver_python_fallback_reason).
+    if preferred is None:
+        fallback_reason = _transceiver_python_fallback_reason(llm_args)
+        if fallback_reason is not None:
+            logger.info(
+                f"Falling back to the C++ transceiver: {fallback_reason}.")
+            resolved = None
+
+    cfg.transceiver_runtime = resolved
     logger.info(
-        f"Resolved transceiver_runtime='auto' to {preferred!r} for "
+        f"Resolved transceiver_runtime='auto' to {resolved!r} for "
         f"{model_cls.__name__ if model_cls is not None else 'unknown model'}.")

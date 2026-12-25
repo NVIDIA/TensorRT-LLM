@@ -6,9 +6,11 @@ import math
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention_backend.sparse.rocket.kernels import (
+from tensorrt_llm._torch.attention.backends.sparse.rocket.kernels import (
     triton_bmm,
     triton_rocket_paged_kt_cache_bmm,
+    triton_rocket_update_kt_cache_ctx,
+    triton_rocket_update_kt_cache_gen,
     triton_topk,
 )
 
@@ -302,6 +304,8 @@ def test_triton_bmm(batch_size, q_len_per_seq, k_lens, num_q_heads, num_kv_heads
         (1, [128], 8, 4, 128, 3, 64),
         # Multiple batches with different kv_len
         (3, [100, 200, 150], 8, 4, 128, 3, 64),
+        # Non-power-of-two head_dim exercises masked q lanes
+        (1, [128], 8, 4, 80, 3, 64),
     ],
 )
 def test_triton_rocket_paged_kt_cache_bmm(
@@ -377,6 +381,269 @@ def test_triton_rocket_paged_kt_cache_bmm(
     print(f"Max absolute difference: {max_diff:.6f}")
 
     assert max_diff < 0.05, f"Max difference {max_diff} exceeds threshold"
+
+
+def test_kt_kernels_address_pages_past_int32_element_offsets():
+    """KT kernels must address pages whose element offsets exceed int32.
+
+    KVCacheManagerV2 KT page indices are slot indices scaled by the number of
+    KT pages per slot, so large pools place KT pages past 2**31 elements.
+    """
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    num_kv_heads, num_heads_per_kv, head_dim = 2, 4, 64
+    kt_page_size, tokens_per_block = 4, 16
+    kv_lens = torch.tensor([37, 64], dtype=torch.int32, device=device)
+    num_gen_tokens = kv_lens.numel()
+    q = torch.randn(
+        (num_gen_tokens, num_kv_heads, num_heads_per_kv, head_dim), dtype=dtype, device=device
+    )
+    k = torch.randn((num_gen_tokens, num_kv_heads * head_dim), dtype=dtype, device=device)
+    compact, block_offsets, max_kt_blocks_per_seq = create_kt_cache_from_k(
+        k=k,
+        kv_lens=kv_lens,
+        kt_page_size=kt_page_size,
+        tokens_per_block=tokens_per_block,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+    )
+
+    # Place the same pages past element 2**31 of a larger pool.
+    first_page = 2**31 // compact[0].numel() + 1
+    pool = torch.empty(
+        (first_page + compact.shape[0], *compact.shape[1:]), dtype=dtype, device=device
+    )
+    pool[first_page:] = compact
+    pool_block_offsets = torch.where(block_offsets >= 0, block_offsets + first_page, block_offsets)
+
+    max_kt_tokens = math.ceil(kv_lens.max().item() / kt_page_size)
+    output_offsets = (
+        torch.arange(num_gen_tokens + 1, device=device, dtype=torch.int32) * max_kt_tokens
+    )
+
+    def kt_scores(kt_cache, kt_block_offsets):
+        return triton_rocket_paged_kt_cache_bmm(
+            q=q,
+            kt_cache_tensor=kt_cache,
+            kt_cache_block_offsets=kt_block_offsets,
+            kv_lens=kv_lens,
+            output_offsets=output_offsets,
+            kt_page_size=kt_page_size,
+            tokens_per_block=tokens_per_block,
+            max_kt_blocks_per_seq=max_kt_blocks_per_seq,
+            total_kt_tokens=num_gen_tokens * max_kt_tokens,
+        )
+
+    # The kernel writes only the scores of each request's own KT rows.
+    valid = torch.zeros(num_gen_tokens * max_kt_tokens, dtype=torch.bool, device=device)
+    for batch_idx, kv_len in enumerate(kv_lens.tolist()):
+        start = batch_idx * max_kt_tokens
+        valid[start : start + math.ceil(kv_len / kt_page_size)] = True
+    torch.testing.assert_close(
+        kt_scores(pool, pool_block_offsets)[..., valid],
+        kt_scores(compact, block_offsets)[..., valid],
+        rtol=0,
+        atol=0,
+    )
+
+    new_k = torch.randn_like(k)
+    for kt_cache, kt_block_offsets in ((compact, block_offsets), (pool, pool_block_offsets)):
+        triton_rocket_update_kt_cache_gen(
+            new_k,
+            kt_cache,
+            kt_block_offsets,
+            kv_lens,
+            kt_page_size,
+            tokens_per_block,
+            max_kt_blocks_per_seq,
+            num_kv_heads,
+            head_dim,
+        )
+    torch.testing.assert_close(pool[first_page:], compact, rtol=0, atol=0)
+
+
+def _reference_kt_cache_ctx(
+    k_tokens: torch.Tensor, kt_page_size: int, kt_dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference KT cache min/max reduction matching RocketKV padding rules."""
+    num_tokens, num_kv_heads, head_dim = k_tokens.shape
+    pad_len = kt_page_size - ((num_tokens - 1) % kt_page_size + 1)
+    pad_inf = torch.full(
+        (pad_len, num_kv_heads, head_dim),
+        float("inf"),
+        device=k_tokens.device,
+        dtype=torch.float32,
+    )
+    k_f = k_tokens.float()
+    k_min = (
+        torch.cat([k_f, pad_inf], dim=0).reshape(-1, kt_page_size, num_kv_heads, head_dim).amin(1)
+    )
+    k_max = (
+        torch.cat([k_f, -pad_inf], dim=0).reshape(-1, kt_page_size, num_kv_heads, head_dim).amax(1)
+    )
+    return k_min.to(kt_dtype), k_max.to(kt_dtype)
+
+
+@pytest.mark.parametrize(
+    "input_dtype,kt_dtype,head_dim,prompt_len",
+    [
+        (torch.bfloat16, torch.bfloat16, 128, 1),
+        (torch.bfloat16, torch.bfloat16, 96, 3),
+        (torch.float16, torch.bfloat16, 128, 4),
+        (torch.float16, torch.float8_e5m2, 96, 34),
+        (torch.float32, torch.bfloat16, 96, 37),
+        (torch.float32, torch.float8_e5m2, 128, 39),
+        (torch.bfloat16, torch.float8_e5m2, 128, 40),
+        (torch.bfloat16, torch.bfloat16, 128, 37),
+        (torch.bfloat16, torch.float8_e5m2, 128, 37),
+    ],
+)
+def test_triton_rocket_update_kt_cache_ctx_masks_padding(
+    input_dtype: torch.dtype,
+    kt_dtype: torch.dtype,
+    head_dim: int,
+    prompt_len: int,
+):
+    """Partial tail KT pages must exclude masked lanes from min/max reductions."""
+    torch.manual_seed(42 + prompt_len)
+    device = torch.device("cuda")
+    num_heads, num_kv_heads = 16, 4
+    kt_page_size, prompt_budget, tokens_per_block = 4, 2048, 8
+
+    q_dim, kv_dim = num_heads * head_dim, num_kv_heads * head_dim
+    qkv = torch.randn((prompt_len, q_dim + 2 * kv_dim), device=device, dtype=input_dtype)
+    if kt_dtype == torch.float8_e5m2:
+        # Quantize inputs to e5m2 values so comparisons stay exact across architectures
+        # (Triton software FP8 downcast on SM8x differs from RTNE on exact ties).
+        qkv = qkv.to(torch.float8_e5m2).to(input_dtype)
+    k_true = qkv[:, q_dim : q_dim + kv_dim].view(prompt_len, num_kv_heads, head_dim)
+
+    num_kt_pages = math.ceil(prompt_len / kt_page_size)
+    max_kt_blocks = math.ceil(num_kt_pages / tokens_per_block)
+
+    context_cumsum = torch.tensor([0, prompt_len], device=device, dtype=torch.int32)
+    sparse_kv_offsets = torch.tensor([0, prompt_len], device=device, dtype=torch.int32)
+    sparse_kv_indices = (
+        torch.arange(prompt_len, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(num_kv_heads, -1)
+        .contiguous()
+    )
+    kt_block_offsets = (
+        torch.arange(max_kt_blocks, device=device, dtype=torch.int32).unsqueeze(0).contiguous()
+    )
+
+    sentinel = 7.0
+    kt_cache = torch.full(
+        (max_kt_blocks, tokens_per_block, num_kv_heads, 2 * head_dim),
+        sentinel,
+        device=device,
+        dtype=kt_dtype,
+    )
+
+    triton_rocket_update_kt_cache_ctx(
+        qkv_input=qkv,
+        kt_cache_tensor=kt_cache,
+        kt_cache_block_offsets=kt_block_offsets,
+        context_cumsum=context_cumsum,
+        sparse_kv_indices=sparse_kv_indices,
+        sparse_kv_offsets=sparse_kv_offsets,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        kt_page_size=kt_page_size,
+        prompt_budget=prompt_budget,
+        tokens_per_block=tokens_per_block,
+        max_kt_blocks_per_seq=max_kt_blocks,
+    )
+    torch.cuda.synchronize()
+
+    ref_min, ref_max = _reference_kt_cache_ctx(k_true, kt_page_size, kt_dtype)
+    flat_all = kt_cache.reshape(-1, num_kv_heads, 2 * head_dim)
+    flat_valid = flat_all[:num_kt_pages]
+    flat_unused = flat_all[num_kt_pages:]
+
+    torch.testing.assert_close(flat_valid[..., :head_dim].float(), ref_min.float(), rtol=0, atol=0)
+    torch.testing.assert_close(flat_valid[..., head_dim:].float(), ref_max.float(), rtol=0, atol=0)
+    assert not torch.isinf(flat_all.float()).any(), "KT cache must not contain infinities"
+    if flat_unused.numel() > 0:
+        assert (flat_unused.float() == sentinel).all(), "Unused KT slots must retain sentinel"
+
+
+@pytest.mark.parametrize("kt_dtype", [torch.bfloat16, torch.float8_e5m2])
+def test_triton_rocket_update_kt_cache_ctx_partial_page_persists_through_gen(
+    kt_dtype: torch.dtype,
+):
+    """A partial tail page written by ctx must match reference after a gen append."""
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    num_heads, num_kv_heads, head_dim = 32, 8, 128
+    kt_page_size, prompt_budget, tokens_per_block = 4, 2048, 8
+    prompt_len = 37
+
+    q_dim, kv_dim = num_heads * head_dim, num_kv_heads * head_dim
+    qkv = torch.randn((prompt_len, q_dim + 2 * kv_dim), device=device, dtype=torch.bfloat16)
+    k_gen = torch.randn((1, kv_dim), device=device, dtype=torch.bfloat16)
+    if kt_dtype == torch.float8_e5m2:
+        qkv = qkv.to(torch.float8_e5m2).to(torch.bfloat16)
+        k_gen = k_gen.to(torch.float8_e5m2).to(torch.bfloat16)
+    k_true = qkv[:, q_dim : q_dim + kv_dim].view(prompt_len, num_kv_heads, head_dim)
+
+    num_kt_pages = math.ceil(prompt_len / kt_page_size)
+    max_kt_blocks = math.ceil(num_kt_pages / tokens_per_block)
+    context_cumsum = torch.tensor([0, prompt_len], device=device, dtype=torch.int32)
+    sparse_kv_offsets = torch.tensor([0, prompt_len], device=device, dtype=torch.int32)
+    sparse_kv_indices = (
+        torch.arange(prompt_len, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(num_kv_heads, -1)
+        .contiguous()
+    )
+    kt_block_offsets = (
+        torch.arange(max_kt_blocks, device=device, dtype=torch.int32).unsqueeze(0).contiguous()
+    )
+    kt_cache = torch.zeros(
+        (max_kt_blocks, tokens_per_block, num_kv_heads, 2 * head_dim),
+        device=device,
+        dtype=kt_dtype,
+    )
+
+    triton_rocket_update_kt_cache_ctx(
+        qkv_input=qkv,
+        kt_cache_tensor=kt_cache,
+        kt_cache_block_offsets=kt_block_offsets,
+        context_cumsum=context_cumsum,
+        sparse_kv_indices=sparse_kv_indices,
+        sparse_kv_offsets=sparse_kv_offsets,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        kt_page_size=kt_page_size,
+        prompt_budget=prompt_budget,
+        tokens_per_block=tokens_per_block,
+        max_kt_blocks_per_seq=max_kt_blocks,
+    )
+    triton_rocket_update_kt_cache_gen(
+        k=k_gen,
+        kt_cache_tensor=kt_cache,
+        kt_cache_block_offsets=kt_block_offsets,
+        kv_lens=torch.tensor([prompt_len + 1], device=device, dtype=torch.int32),
+        kt_page_size=kt_page_size,
+        tokens_per_block=tokens_per_block,
+        max_kt_blocks_per_seq=max_kt_blocks,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+    )
+    torch.cuda.synchronize()
+
+    ref_min, ref_max = _reference_kt_cache_ctx(k_true, kt_page_size, kt_dtype)
+    k_gen_view = k_gen.view(num_kv_heads, head_dim).float()
+    ref_tail_min = torch.minimum(ref_min[-1].float(), k_gen_view).to(kt_dtype).float()
+    ref_tail_max = torch.maximum(ref_max[-1].float(), k_gen_view).to(kt_dtype).float()
+
+    tail = kt_cache.reshape(-1, num_kv_heads, 2 * head_dim)[num_kt_pages - 1]
+    torch.testing.assert_close(tail[..., :head_dim].float(), ref_tail_min, rtol=0, atol=0)
+    torch.testing.assert_close(tail[..., head_dim:].float(), ref_tail_max, rtol=0, atol=0)
 
 
 # ==================== Triton TopK Tests ====================

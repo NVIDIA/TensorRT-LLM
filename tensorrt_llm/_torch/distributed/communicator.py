@@ -1,36 +1,165 @@
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import math
+import os
 import pickle  # nosec B403
+import threading
 from abc import ABC, abstractmethod
-from enum import IntEnum
+from collections.abc import Generator, Iterable
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from enum import Enum, IntEnum
 from functools import lru_cache, wraps
-from typing import Any, Callable, List, Optional, Tuple
+from typing import (TYPE_CHECKING, Any, Callable, List, Literal, Optional,
+                    Protocol, Tuple, TypeVar, cast)
 
 import numpy as np
 import torch
 import torch.distributed as dist
+from numpy.typing import ArrayLike
 from torch.distributed.distributed_c10d import (_object_to_tensor,
                                                 _tensor_to_object)
 
 try:
     from mpi4py import MPI
+    from mpi4py.MPI import Request as MPIRequest
 except Exception:
     MPI = None  # deferred; functions will error if used when ENABLE_MULTI_DEVICE is True
 
-from tensorrt_llm._mnnvl_utils import init_helix_cp_comm
+from tensorrt_llm._profiler import (MISSING_METADATA, MetadataValue,
+                                    custom_region_enabled,
+                                    record_function_metadata_scope,
+                                    tensor_metadata)
+from tensorrt_llm._torch.distributed.mnnvl_memory import init_helix_cp_comm
+from tensorrt_llm._torch.memory.monitor import names as monitor_names
+from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._utils import (local_mpi_size, mpi_allgather, mpi_barrier,
                                  mpi_comm, mpi_disabled, mpi_isend,
                                  mpi_isend_object, mpi_recv, mpi_recv_object,
                                  mpi_send, mpi_send_object, mpi_world_size,
-                                 torch_pybind11_abi)
+                                 prefer_pinned, torch_pybind11_abi)
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.bindings.internal.process_group import init_pg
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import DeviceMeshTopology, Mapping, MpiTopology
 
 try:
     import ray
 except ModuleNotFoundError:
     from tensorrt_llm.executor.ray import stub as ray
+
+if TYPE_CHECKING:
+    _T = TypeVar("_T")
+
+_INACTIVE_MPI_SCOPE: AbstractContextManager[None] = nullcontext()
+
+
+def _mpi_metadata_value(value: object) -> MetadataValue:
+    """Normalize direct enum and NumPy scalar fields to Python literals."""
+    if isinstance(value, Enum):
+        value = value.value
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    return cast(MetadataValue, value)
+
+
+def _mpi_payload_metadata(payload: object) -> dict[str, MetadataValue]:
+    """Describe payload size and layout without traversing container contents."""
+    fields: dict[str, MetadataValue] = {
+        "mpi.payload.type": type(payload).__name__
+    }
+    if isinstance(payload, torch.Tensor):
+        numel = payload.numel()
+        fields.update(tensor_metadata(payload, "mpi.payload."))
+        fields["mpi.payload.numel"] = numel
+        fields["mpi.payload.bytes"] = numel * payload.element_size()
+    elif isinstance(payload, np.ndarray):
+        fields.update({
+            "mpi.payload.shape": list(payload.shape),
+            "mpi.payload.dtype": str(payload.dtype),
+            "mpi.payload.numel": int(payload.size),
+            "mpi.payload.bytes": int(payload.nbytes),
+        })
+    elif isinstance(payload, memoryview):
+        fields["mpi.payload.bytes"] = payload.nbytes
+    elif isinstance(payload, (bytes, bytearray)):
+        fields["mpi.payload.bytes"] = len(payload)
+    elif isinstance(payload, (str, list, tuple, dict, set)):
+        fields["mpi.payload.length"] = len(payload)
+    return fields
+
+
+@contextmanager
+def record_mpi_function(
+    operation: str,
+    *,
+    communicator: str,
+    group: Callable[[], Iterable[int]],
+    rank: int | Callable[[], int],
+    direction: Literal["send", "recv"] | None = None,
+    payload: object = MISSING_METADATA,
+    **fields: MetadataValue,
+) -> Generator[None, None, None]:
+    """Record shallow MPI metadata through the shared observational scope.
+
+    Args:
+        operation: Wrapped MPI method name, without the ``mpi_`` prefix.
+        communicator: Logical world, TP, PP, or CP communicator label.
+        group: Lazy ordered members in the active parent MPI communicator's rank space.
+        rank: Rank in that same space, or a lazy rank query.
+        direction: Send or receive direction for point-to-point operations.
+        payload: Optional object described without serialization or recursive traversal.
+            Tensors/NumPy arrays of any shape/dtype provide only shape, dtype and byte
+            counts; tensors also provide stride/device. No tensor values are read or
+            copied, including during CUDA capture. Other objects provide type and,
+            for built-in containers, length; byte buffers provide byte size.
+        **fields: Additional direct fields, such as communicator-local root/peer, tag,
+            reduction enum or chunk size. Direct NumPy scalars/enums become literals.
+
+    Yields:
+        None while the operation executes. Group, rank and payload inspection are
+        skipped for disabled/inactive scopes. Metadata/setup/cleanup failures are
+        observational and operation exceptions propagate unchanged.
+    """
+
+    def metadata() -> dict[str, MetadataValue]:
+        """Resolve lazy communicator fields and describe the optional payload."""
+        values: dict[str, MetadataValue] = {
+            "mpi.operation": operation,
+            "mpi.communicator": communicator,
+            "mpi.group": ",".join(str(int(member)) for member in group()),
+            "mpi.kind": "p2p" if direction is not None else "collective",
+            "mpi.rank": _mpi_metadata_value(rank() if callable(rank) else rank),
+        }
+        if direction is not None:
+            values["mpi.direction"] = direction
+        values.update({
+            f"mpi.{name}": _mpi_metadata_value(value)
+            for name, value in fields.items() if value is not None
+        })
+        if payload is not MISSING_METADATA:
+            values.update(_mpi_payload_metadata(payload))
+        return values
+
+    with record_function_metadata_scope(f"trtllm::mpi_{operation}", "mpi",
+                                        metadata):
+        yield
 
 
 class ReduceOp(IntEnum):
@@ -54,7 +183,17 @@ _reduce_op_to_torch_dict = {
 }
 
 
+def _check_reduce_op(op: ReduceOp) -> None:
+    if not isinstance(op, ReduceOp):
+        raise TypeError(
+            f"expected tensorrt_llm ReduceOp, got {type(op).__name__}: {op!r}. "
+            "torch.distributed.ReduceOp and MPI.Op use different numeric values "
+            "(e.g. torch MIN==3 collides with tensorrt_llm MAX==3), so a foreign "
+            "enum would silently select the wrong reduction.")
+
+
 def reduce_op_to_torch(op: ReduceOp) -> torch.distributed.ReduceOp:
+    _check_reduce_op(op)
     return _reduce_op_to_torch_dict[op]
 
 
@@ -70,10 +209,54 @@ _reduce_op_to_mpi_dict = {
 
 
 def reduce_op_to_mpi(op: ReduceOp) -> MPI.Op:
+    _check_reduce_op(op)
     return _reduce_op_to_mpi_dict[op]
 
 
+class _ObjectSendHandle(Protocol):
+
+    def wait(self) -> object:
+        """Wait until the object send completes."""
+        ...
+
+
 class Distributed(ABC):
+
+    if TYPE_CHECKING:
+
+        def isend(self,
+                  buf: np.ndarray,
+                  dest: int,
+                  tag: int = 0) -> "MPIRequest | dist.Work | None":
+            ...
+
+        def recv(self,
+                 buf: np.ndarray,
+                 src: int,
+                 tag: int = 0) -> np.ndarray | None:
+            ...
+
+        def send_object(self, obj: object, dest: int, tag: int = 0) -> None:
+            ...
+
+        def recv_object(self, src: int, tag: int = 0) -> Any:
+            ...
+
+        def isend_object(
+                self,
+                obj: object,
+                dest: int,
+                tag: int = 0) -> "MPIRequest | MultiHandleWrapper | None":
+            ...
+
+        def tp_gather(self, obj: _T, root: int = 0, /) -> list[_T] | None:
+            ...
+
+        def pp_allgather(self, obj: _T) -> list[_T]:
+            ...
+
+        def pp_broadcast(self, obj: object, root: int = 0) -> Any:
+            ...
 
     def __init__(self, mapping: Mapping):
         self.mapping = mapping
@@ -81,6 +264,12 @@ class Distributed(ABC):
     @staticmethod
     @lru_cache(maxsize=None)
     def get(mapping: Mapping) -> "Distributed":
+        """Cache physical transport by topology, not attention-DP mode.
+
+        The transport retains the first caller's mapping. Only topology fields
+        on that mapping are reliable for later callers; mode-dependent decisions
+        must use the current model's mapping.
+        """
         if mpi_disabled():
             return TorchDist(mapping)
         else:
@@ -171,9 +360,64 @@ class Distributed(ABC):
     def tp_barrier(self):
         pass
 
+    def isend_object(self,
+                     obj: object,
+                     dest: int,
+                     tag: int = 0) -> Optional[_ObjectSendHandle]:
+        """Start sending a Python object on backends with point-to-point transport."""
+        raise NotImplementedError("This backend does not support object sends")
+
+    def recv_object(self, src: int, tag: int = 0) -> Any:
+        """Receive a Python object on backends with point-to-point transport."""
+        raise NotImplementedError(
+            "This backend does not support object receives")
+
     @abstractmethod
-    def broadcast(self, obj, root=0):
-        pass
+    def broadcast(self, obj, root=0, prefer_cpu=False):
+        """Broadcast ``obj`` from ``root``.
+
+        ``prefer_cpu`` keeps the collective on the CPU transport where the
+        implementation would otherwise stage it through the GPU: callers
+        whose peers may PARK in this collective for a long time (e.g. the
+        idle-path request-count probe, where non-root ranks wait while rank
+        0 blocks on the request queue) must set it -- a GPU-staged NCCL wait
+        spins a kernel on the device for the whole park and is subject to
+        the NCCL watchdog, which killed idle context engines after 600 s in
+        production (Qwen3.5-397B disagg incidents, 2026-08-31). MPI-backed
+        implementations may ignore it.
+        """
+
+    # Transports that can tell "nothing to send" apart from a payload inside
+    # the payload round itself set this (TorchDist's CUDA object path) and
+    # override ``broadcast_or_none`` with a single collective round.
+    supports_single_round_broadcast = False
+
+    def broadcast_or_none(self, obj, root=0):
+        """Broadcast ``obj`` from ``root``; ``None`` on the root means "nothing".
+
+        Every rank returns the root's object, or ``None`` on every rank when
+        the root passed ``None``. This generic form spends a flag broadcast
+        plus a payload broadcast -- the two rounds callers used to issue by
+        hand as request-count probe + payload; single-round transports
+        override it. Rank-consistent by construction: the branch is decided
+        by the root's data as received by every rank.
+        """
+        has_payload = self.broadcast(int(obj is not None), root=root)
+        if not has_payload:
+            return None
+        return self.broadcast(obj, root=root)
+
+    def broadcast_or_none_with_header(self, obj, header: list[int], root=0):
+        """``broadcast_or_none`` plus a fixed-size int64 ``header`` that rides
+        with the "anything?" word, so it costs no extra round.
+
+        ``header`` holds the root's values; other ranks pass a placeholder of
+        the same length. Returns ``(root's header, root's object or None)``.
+        """
+        values = self.broadcast_int64([int(obj is not None), *header],
+                                      root=root)
+        received = self.broadcast(obj, root=root) if values[0] else None
+        return [int(v) for v in values[1:]], received
 
     @abstractmethod
     def allgather(self, obj, root=0):
@@ -200,6 +444,8 @@ class Distributed(ABC):
 
         This is used when both TP and CP parallelism are enabled (e.g., helix parallelism).
         First broadcasts within the TP group, then within the CP group.
+        ``root`` is reused as a local rank in each group. Use ``root=0`` for
+        the TP/CP leader; other values are not ranks in the combined mesh.
         """
         if self.tp_size > 1:
             obj = self.tp_broadcast(obj, root=root, **kwargs)
@@ -208,14 +454,32 @@ class Distributed(ABC):
         return obj
 
     @abstractmethod
-    def tp_allgather(self, obj):
+    def tp_allgather(self, obj, *, small_payload: bool = False):
         pass
+
+    def allgather_ints(self, values: List[int]) -> List[List[int]]:
+        """All-gather one fixed-width vector of Python ints per TP rank.
+
+        Rides ``tp_allgather_int64``: one buffer collective under MPI and the
+        CUDA-staged CPU-tensor path under TorchDist, falling back to the
+        object gather where that is unavailable.  Every rank must pass the
+        same number of values: fixed-size gathers have no size exchange.
+        Returns one plain ``list[int]`` per rank, indexed by TP rank.
+        """
+        width = len(values)
+        result = self.tp_allgather_int64(values).tolist()
+        if any(len(row) != width for row in result):
+            raise RuntimeError(
+                f"allgather_ints: rank {self.rank} sent {width} values but "
+                f"received rows of widths {[len(row) for row in result]}; "
+                "every rank must send the same fixed-width vector")
+        return result
 
     @abstractmethod
-    def cp_allgather(self, obj):
+    def cp_allgather(self, obj, *, small_payload: bool = False):
         pass
 
-    def tp_cp_allgather(self, obj):
+    def tp_cp_allgather(self, obj, *, small_payload: bool = False):
         """Allgather across both TP and CP dimensions.
 
         First gathers within CP group, then across TP groups, returning
@@ -223,18 +487,78 @@ class Distributed(ABC):
         """
         # Gather across CP dimension.
         if self.cp_size > 1:
-            obj = self.cp_allgather(obj)
+            obj = self.cp_allgather(obj, small_payload=small_payload)
         else:
             obj = [obj]  # Wrap to match cp_allgather output format.
 
         # Gather across TP dimension.
         if self.tp_size > 1:
-            obj = self.tp_allgather(obj)
+            obj = self.tp_allgather(obj, small_payload=small_payload)
         else:
             obj = [obj]  # Wrap to match tp_allgather output format.
 
         # Flatten: [[cp0, cp1], [cp0, cp1], ...] -> [tp0_cp0, tp0_cp1, tp1_cp0, ...]
         return [entry for tp_group in obj for entry in tp_group]
+
+    # Fixed-size int64 exchanges. MPIDist does each as one buffer collective
+    # (no pickle); the defaults below reuse the object paths, sending plain
+    # int lists so the pickled payload stays small on every backend.
+
+    def tp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        """All-gather a fixed-size int64 vector across the TP group.
+
+        Returns an int64 array of shape ``[tp_size, len(values)]`` whose row
+        *i* is rank *i*'s vector. Every rank must pass the same length.
+        ``prefer_cpu`` keeps it on the CPU transport (see :meth:`broadcast`),
+        for example for an error vote that must still work after a CUDA
+        error. Every rank must pass the same value.
+        """
+        vec = np.asarray(values, dtype=np.int64).reshape(-1)
+        gathered = self.tp_allgather(vec.tolist(), small_payload=True)
+        return np.asarray(gathered, dtype=np.int64).reshape(len(gathered), -1)
+
+    def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+        """All-gather a fixed-size int64 vector across the CP group; rows are
+        ordered by CP rank."""
+        vec = np.asarray(values, dtype=np.int64).reshape(-1)
+        gathered = self.cp_allgather(vec.tolist(), small_payload=True)
+        return np.asarray(gathered, dtype=np.int64).reshape(len(gathered), -1)
+
+    def tp_cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+        """Fixed-size int64 all-gather across TP x CP; rows are ordered like
+        :meth:`tp_cp_allgather` (tp-major, cp-minor)."""
+        vec = np.asarray(values, dtype=np.int64).reshape(-1)
+        n = vec.size
+        if self.cp_size > 1:
+            vec = self.cp_allgather_int64(vec).reshape(-1)
+        if self.tp_size > 1:
+            vec = self.tp_allgather_int64(vec).reshape(-1)
+        return vec.reshape(-1, n)
+
+    def broadcast_int64(self,
+                        values: ArrayLike,
+                        root: int = 0,
+                        *,
+                        prefer_cpu: bool = False) -> np.ndarray:
+        """Broadcast a fixed-size int64 vector from *root* to every rank.
+        Non-root ranks pass a placeholder vector of the same length.
+        ``prefer_cpu`` has the meaning documented on :meth:`broadcast`."""
+        vec = np.asarray(values, dtype=np.int64).reshape(-1)
+        return np.asarray(self.broadcast(vec.tolist(),
+                                         root=root,
+                                         prefer_cpu=prefer_cpu),
+                          dtype=np.int64)
+
+    def tp_cp_broadcast_int64(self,
+                              values: ArrayLike,
+                              root: int = 0) -> np.ndarray:
+        """Broadcast a fixed-size int64 vector from *root* across TP and CP."""
+        vec = np.asarray(values, dtype=np.int64).reshape(-1)
+        return np.asarray(self.tp_cp_broadcast(vec.tolist(), root=root),
+                          dtype=np.int64)
 
 
 def safe_broadcast(comm, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
@@ -645,6 +969,8 @@ def safe_allgather(
 
 
 class MPIDist(Distributed):
+    # Mapping.__new__ selects one of these two implementations.
+    mapping: MpiTopology | DeviceMeshTopology
     tp_comm: MPI.Comm
 
     def __init__(self, mapping: Mapping):
@@ -652,6 +978,9 @@ class MPIDist(Distributed):
         self._cp_comm = None
         self._tp_comm = None
         self._pp_comm = None
+        # Comm identity and active parent bind each cached membership to its
+        # rank space; externally supplied/replaced comms are translated once.
+        self._profile_groups: dict[str, tuple[object, object, list[int]]] = {}
 
     def _validate_world_size(self):
         """Validate world size before creating sub-communicators to prevent segfaults."""
@@ -666,43 +995,163 @@ class MPIDist(Distributed):
                     f"(tp_size={self.mapping.tp_size} * pp_size={self.mapping.pp_size} * cp_size={self.mapping.cp_size}), "
                     f"but MPI world size is only {actual_world_size}. ")
 
-    def broadcast(self, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
-        comm = mpi_comm()
-        return safe_broadcast(comm, obj, root=root, chunk_size=chunk_size)
+    def _profile_group(
+            self, communicator: Literal["world", "tp", "pp",
+                                        "cp"]) -> list[int]:
+        """Resolve members in the active MPI parent without creating a
+        subgroup.
+        """
+        parent = mpi_comm()
+        if communicator == "world":
+            return list(range(parent.Get_size()))
+        comm = {
+            "tp": self._tp_comm,
+            "pp": self._pp_comm,
+            "cp": self._cp_comm
+        }[communicator]
+        if comm is None:
+            if communicator == "tp":
+                return list(self.mapping.tp_group)
+            if communicator == "pp":
+                return list(self.mapping.pp_group)
+            return list(self.mapping.cp_group)
+        cached = self._profile_groups.get(communicator)
+        if cached is not None and cached[0] is comm and cached[1] is parent:
+            return list(cached[2])
+        if MPI is None:
+            raise RuntimeError(
+                "mpi4py is required to translate MPI group ranks")
+        group = comm.Get_group()
+        try:
+            parent_group = parent.Get_group()
+            try:
+                members = list(
+                    MPI.Group.Translate_ranks(group, range(comm.Get_size()),
+                                              parent_group))
+                if any(member < 0 for member in members):
+                    raise ValueError(
+                        "MPI subgroup is outside the active parent")
+                self._profile_groups[communicator] = (comm, parent, members)
+                return list(members)
+            finally:
+                parent_group.Free()
+        finally:
+            group.Free()
 
-    def allgather(self, obj):
-        return mpi_allgather(obj)
+    def _record_mpi(self,
+                    operation: str,
+                    communicator: Literal["world", "tp", "pp", "cp"] = "world",
+                    *,
+                    direction: Literal["send", "recv"] | None = None,
+                    payload: object = MISSING_METADATA,
+                    **fields: MetadataValue) -> AbstractContextManager[None]:
+        """Avoid constructing metadata scopes for inactive MPI calls."""
+        if not custom_region_enabled(
+                "mpi") or not torch.autograd._profiler_enabled():
+            return _INACTIVE_MPI_SCOPE
+        return record_mpi_function(
+            operation,
+            communicator=communicator,
+            group=lambda: self._profile_group(communicator),
+            rank=lambda: mpi_comm().Get_rank(),
+            direction=direction,
+            payload=payload,
+            **fields)
+
+    def broadcast(self,
+                  obj: object,
+                  root: int = 0,
+                  chunk_size: int = 4 * 1024 * 1024,
+                  prefer_cpu: bool = False) -> object:
+        # prefer_cpu is a no-op here: MPI object collectives are host-side.
+        with self._record_mpi("broadcast",
+                              payload=obj,
+                              root=root,
+                              chunk_bytes=chunk_size):
+            comm = mpi_comm()
+            return safe_broadcast(comm, obj, root=root, chunk_size=chunk_size)
+
+    def allgather(self, obj: object) -> object:
+        with self._record_mpi("allgather", payload=obj):
+            return mpi_allgather(obj)
 
     @property
     def local_world_size(self):
         return local_mpi_size()
 
-    def barrier(self):
-        mpi_barrier()
+    def barrier(self) -> None:
+        with self._record_mpi("barrier"):
+            mpi_barrier()
 
-    def tp_barrier(self):
-        self.tp_comm.Barrier()
+    def tp_barrier(self) -> None:
+        with self._record_mpi("tp_barrier", "tp"):
+            self.tp_comm.Barrier()
 
-    def isend(self, buf: np.ndarray, dest, tag=0):
+    def isend(self,
+              buf: np.ndarray,
+              dest: int,
+              tag: int = 0) -> "MPIRequest | None":
         # non-blocking send numpy buffer
-        return mpi_isend(buf, dest, tag)
+        with self._record_mpi("isend",
+                              direction="send",
+                              payload=buf,
+                              peer=dest,
+                              tag=tag):
+            return mpi_isend(buf, dest, tag)
 
-    def send(self, buf: np.ndarray, dest, tag=0):
+    def send(self, buf: np.ndarray, dest: int, tag: int = 0) -> None:
         # blocking send numpy buffer
-        mpi_send(buf, dest, tag)
+        with self._record_mpi("send",
+                              direction="send",
+                              payload=buf,
+                              peer=dest,
+                              tag=tag):
+            mpi_send(buf, dest, tag)
 
-    def recv(self, buf: np.ndarray, src, tag=0):
+    def recv(self, buf: np.ndarray, src: int, tag: int = 0) -> None:
         # in-place recv numpy buffer
-        return mpi_recv(buf, src, tag)
+        with self._record_mpi("recv",
+                              direction="recv",
+                              payload=buf,
+                              peer=src,
+                              tag=tag):
+            return mpi_recv(buf, src, tag)
 
-    def send_object(self, obj, dest, tag=0):
-        mpi_send_object(obj, dest, tag)
+    def send_object(self, obj: object, dest: int, tag: int = 0) -> None:
+        if (not custom_region_enabled("mpi")
+                or not torch.autograd._profiler_enabled()):
+            mpi_send_object(obj, dest, tag)
+            return
+        with self._record_mpi("send_object",
+                              direction="send",
+                              payload=obj,
+                              peer=dest,
+                              tag=tag):
+            mpi_send_object(obj, dest, tag)
 
-    def isend_object(self, obj, dest, tag=0):
-        return mpi_isend_object(obj, dest, tag)
+    def isend_object(self,
+                     obj: object,
+                     dest: int,
+                     tag: int = 0) -> "MPIRequest | None":
+        if (not custom_region_enabled("mpi")
+                or not torch.autograd._profiler_enabled()):
+            return mpi_isend_object(obj, dest, tag)
+        with self._record_mpi("isend_object",
+                              direction="send",
+                              payload=obj,
+                              peer=dest,
+                              tag=tag):
+            return mpi_isend_object(obj, dest, tag)
 
-    def recv_object(self, src, tag=0):
-        return mpi_recv_object(src, tag)
+    def recv_object(self, src: int, tag: int = 0) -> object:
+        if (not custom_region_enabled("mpi")
+                or not torch.autograd._profiler_enabled()):
+            return mpi_recv_object(src, tag)
+        with self._record_mpi("recv_object",
+                              direction="recv",
+                              peer=src,
+                              tag=tag):
+            return mpi_recv_object(src, tag)
 
     @property
     def tp_comm(self):
@@ -711,6 +1160,8 @@ class MPIDist(Distributed):
             mapping = self.mapping
             new_group = mpi_comm().group.Incl(mapping.tp_group)
             self._tp_comm = mpi_comm().Create_group(new_group)
+            self._profile_groups["tp"] = (self._tp_comm, mpi_comm(),
+                                          list(self.mapping.tp_group))
         return self._tp_comm
 
     @property
@@ -720,6 +1171,8 @@ class MPIDist(Distributed):
             mapping = self.mapping
             new_group = mpi_comm().group.Incl(mapping.pp_group)
             self._pp_comm = mpi_comm().Create_group(new_group)
+            self._profile_groups["pp"] = (self._pp_comm, mpi_comm(),
+                                          list(self.mapping.pp_group))
         return self._pp_comm
 
     @property
@@ -728,54 +1181,200 @@ class MPIDist(Distributed):
             self._validate_world_size()
             new_group = mpi_comm().group.Incl(self.mapping.cp_group)
             self._cp_comm = mpi_comm().Create_group(new_group)
+            self._profile_groups["cp"] = (self._cp_comm, mpi_comm(),
+                                          list(self.mapping.cp_group))
         return self._cp_comm
 
-    def cp_allgather(self, obj, chunk_size: int = 4 * 1024 * 1024):
-        comm = self.cp_comm
-        return safe_allgather(comm, obj, chunk_size=chunk_size)
+    def cp_allgather(self,
+                     obj: object,
+                     chunk_size: int = 4 * 1024 * 1024,
+                     *,
+                     small_payload: bool = False) -> object:
+        """Gather objects across the CP group using native or chunked transport.
+
+        Args:
+            obj: Local object to gather from each group member.
+            chunk_size: Maximum serialized bytes per chunk.
+            small_payload: Use native allgather when every rank has a small
+                payload.
+
+        Returns:
+            Gathered objects in communicator rank order.
+        """
+        with self._record_mpi("cp_allgather",
+                              "cp",
+                              payload=obj,
+                              chunk_bytes=chunk_size):
+            comm = self.cp_comm
+            if small_payload:
+                # mpi4py's native object allgather is cheaper for tiny payloads;
+                # callers must guarantee the payload stays small on every rank.
+                return comm.allgather(obj)
+            return safe_allgather(comm, obj, chunk_size=chunk_size)
 
     def cp_broadcast(self,
-                     obj,
-                     root=0,
+                     obj: object,
+                     root: int = 0,
                      chunk_size: int = 4 * 1024 * 1024,
-                     **kwargs):
-        comm = self.cp_comm
-        return safe_broadcast(comm, obj, root=root, chunk_size=chunk_size)
+                     **kwargs: object) -> object:
+        with self._record_mpi("cp_broadcast",
+                              "cp",
+                              payload=obj,
+                              root=root,
+                              chunk_bytes=chunk_size):
+            comm = self.cp_comm
+            return safe_broadcast(comm, obj, root=root, chunk_size=chunk_size)
 
-    def tp_allgather(self, obj, chunk_size: int = 4 * 1024 * 1024):
-        comm = self.tp_comm
-        return safe_allgather(comm, obj, chunk_size=chunk_size)
+    def tp_allgather(self,
+                     obj: object,
+                     chunk_size: int = 4 * 1024 * 1024,
+                     *,
+                     small_payload: bool = False) -> object:
+        """Gather objects across the TP group using native or chunked transport.
 
-    def tp_gather(self, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
-        comm = self.tp_comm
-        return safe_gather(comm, obj, root=root, chunk_size=chunk_size)
+        Args:
+            obj: Local object to gather from each group member.
+            chunk_size: Maximum serialized bytes per chunk.
+            small_payload: Use native allgather when every rank has a small
+                payload.
+
+        Returns:
+            Gathered objects in communicator rank order.
+        """
+        with self._record_mpi("tp_allgather",
+                              "tp",
+                              payload=obj,
+                              chunk_bytes=chunk_size):
+            comm = self.tp_comm
+            if small_payload:
+                return comm.allgather(obj)
+            return safe_allgather(comm, obj, chunk_size=chunk_size)
+
+    def tp_gather(self,
+                  obj: object,
+                  root: int = 0,
+                  chunk_size: int = 4 * 1024 * 1024) -> object:
+        with self._record_mpi("tp_gather",
+                              "tp",
+                              payload=obj,
+                              root=root,
+                              chunk_bytes=chunk_size):
+            comm = self.tp_comm
+            return safe_gather(comm, obj, root=root, chunk_size=chunk_size)
 
     def tp_broadcast(self,
-                     obj,
-                     root=0,
+                     obj: object,
+                     root: int = 0,
                      chunk_size: int = 4 * 1024 * 1024,
-                     **kwargs):
-        comm = self.tp_comm
-        return safe_broadcast(comm, obj, root=root, chunk_size=chunk_size)
+                     **kwargs: object) -> object:
+        with self._record_mpi("tp_broadcast",
+                              "tp",
+                              payload=obj,
+                              root=root,
+                              chunk_bytes=chunk_size):
+            comm = self.tp_comm
+            return safe_broadcast(comm, obj, root=root, chunk_size=chunk_size)
 
-    def pp_allgather(self, obj, chunk_size: int = 4 * 1024 * 1024):
-        comm = self.pp_comm
-        return safe_allgather(comm, obj, chunk_size=chunk_size)
+    def pp_allgather(self,
+                     obj: object,
+                     chunk_size: int = 4 * 1024 * 1024) -> object:
+        with self._record_mpi("pp_allgather",
+                              "pp",
+                              payload=obj,
+                              chunk_bytes=chunk_size):
+            comm = self.pp_comm
+            return safe_allgather(comm, obj, chunk_size=chunk_size)
 
-    def pp_gather(self, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
-        comm = self.pp_comm
-        return safe_gather(comm, obj, root=root, chunk_size=chunk_size)
+    def pp_gather(self,
+                  obj: object,
+                  root: int = 0,
+                  chunk_size: int = 4 * 1024 * 1024) -> object:
+        with self._record_mpi("pp_gather",
+                              "pp",
+                              payload=obj,
+                              root=root,
+                              chunk_bytes=chunk_size):
+            comm = self.pp_comm
+            return safe_gather(comm, obj, root=root, chunk_size=chunk_size)
 
-    def pp_broadcast(self, obj, root=0):
-        return self.pp_comm.bcast(obj, root)
+    def pp_broadcast(self, obj: object, root: int = 0) -> object:
+        with self._record_mpi("pp_broadcast", "pp", payload=obj, root=root):
+            return self.pp_comm.bcast(obj, root)
 
-    def allreduce(self, obj, op: ReduceOp = ReduceOp.SUM):
-        reduce_op = reduce_op_to_mpi(op)
-        return mpi_comm().allreduce(obj, reduce_op)
+    def allreduce(self, obj: object, op: ReduceOp = ReduceOp.SUM) -> object:
+        with self._record_mpi("allreduce", payload=obj, reduce_op=op):
+            reduce_op = reduce_op_to_mpi(op)
+            return mpi_comm().allreduce(obj, reduce_op)
 
-    def tp_allreduce(self, obj, op: ReduceOp = ReduceOp.SUM):
-        reduce_op = reduce_op_to_mpi(op)
-        return self.tp_comm.allreduce(obj, reduce_op)
+    def tp_allreduce(self, obj: object, op: ReduceOp = ReduceOp.SUM) -> object:
+        with self._record_mpi("tp_allreduce", "tp", payload=obj, reduce_op=op):
+            reduce_op = reduce_op_to_mpi(op)
+            return self.tp_comm.allreduce(obj, reduce_op)
+
+    @staticmethod
+    def _allgather_int64_comm(comm, values: ArrayLike) -> np.ndarray:
+        sendbuf = np.ascontiguousarray(
+            np.asarray(values, dtype=np.int64).reshape(-1))
+        size = comm.Get_size()
+        recvbuf = np.empty(size * sendbuf.size, dtype=np.int64)
+        comm.Allgather([sendbuf, MPI.INT64_T], [recvbuf, MPI.INT64_T])
+        return recvbuf.reshape(size, sendbuf.size)
+
+    @staticmethod
+    def _broadcast_int64_comm(comm, values: ArrayLike, root: int) -> np.ndarray:
+        buf = np.ascontiguousarray(
+            np.asarray(values, dtype=np.int64).reshape(-1))
+        comm.Bcast([buf, MPI.INT64_T], root=root)
+        return buf
+
+    def tp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        # prefer_cpu is a no-op here: MPI buffer collectives are host-side.
+        with self._record_mpi("tp_allgather_int64", "tp", payload=values):
+            return self._allgather_int64_comm(self.tp_comm, values)
+
+    def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+        with self._record_mpi("cp_allgather_int64", "cp", payload=values):
+            return self._allgather_int64_comm(self.cp_comm, values)
+
+    def broadcast_int64(self,
+                        values: ArrayLike,
+                        root: int = 0,
+                        *,
+                        prefer_cpu: bool = False) -> np.ndarray:
+        # prefer_cpu is a no-op here: MPI buffer collectives are host-side.
+        with self._record_mpi("broadcast_int64", payload=values, root=root):
+            return self._broadcast_int64_comm(mpi_comm(), values, root)
+
+    def tp_cp_broadcast_int64(self,
+                              values: ArrayLike,
+                              root: int = 0) -> np.ndarray:
+        """Broadcast a flat int64 buffer through TP and then CP communicators.
+
+        Args:
+            values: Values flattened and converted to an int64 array of shape
+                [N].
+            root: Source rank within each participating communicator.
+
+        Returns:
+            The broadcast int64 array of shape [N].
+        """
+        buf = np.asarray(values, dtype=np.int64).reshape(-1)
+        if self.tp_size > 1:
+            with self._record_mpi("tp_broadcast_int64",
+                                  "tp",
+                                  payload=buf,
+                                  root=root):
+                buf = self._broadcast_int64_comm(self.tp_comm, buf, root)
+        if self.cp_size > 1:
+            with self._record_mpi("cp_broadcast_int64",
+                                  "cp",
+                                  payload=buf,
+                                  root=root):
+                buf = self._broadcast_int64_comm(self.cp_comm, buf, root)
+        return buf
 
 
 class MultiHandleWrapper:
@@ -797,6 +1396,8 @@ class MultiHandleWrapper:
 
 class TorchDist(Distributed):
 
+    mapping: DeviceMeshTopology
+
     @property
     def rank(self):
         return torch.distributed.get_rank()
@@ -812,9 +1413,21 @@ class TorchDist(Distributed):
 
         self.cluster_info = None
 
+        # CUDA-tensor object-collective fast path (see _cuda_obj_pg).
+        self._cuda_obj_pgs = {}
+        self._cuda_obj_stream = None
+        # Per-group staging state of that transport (size tensors, pinned
+        # host buffers), guarded by one lock: one object collective at a
+        # time per process (see _cuda_obj_pg).
+        self._cuda_obj_lock = threading.Lock()
+        self._cuda_obj_staging = {}
+
         from tensorrt_llm._utils import set_torch_comm
         set_torch_comm(self)  # Set as global instance
-        mapping.build_mesh()
+        self.mapping.build_mesh()
+        # Resolve group names before Dynamo tracing.
+        self.mapping.tp_group_name
+        self.mapping.cp_group_name
 
         self.setup_local_comm()
         self.default_store = torch.distributed.distributed_c10d._get_default_store(
@@ -822,6 +1435,89 @@ class TorchDist(Distributed):
 
         init_pg(torch.distributed.group.WORLD, self.local_comm,
                 torch_pybind11_abi())
+
+        self._init_cuda_object_groups()
+
+    def _init_cuda_object_groups(self):
+        """Create dedicated NCCL groups for the CUDA object collectives.
+
+        These must NOT share process groups with the model: when MPI is
+        disabled the model's C++ collectives receive the mapping's groups
+        (ops.py boxes tp_group_pg / cp_group_pg into the allreduce /
+        allgather / reduce-scatter ops), and a process group owns exactly
+        one NCCL communicator, created lazily by its first collective -- so
+        any communicator tuning applied for the tiny vote payloads would
+        become the model's too.  NCCL additionally caches most env knobs
+        process-wide on first read (NCCL_PARAM), so per-communicator tuning
+        must go through ProcessGroupNCCL.Options, never scoped env vars.
+
+        Creating the groups eagerly also allocates their communicator GPU
+        buffers before KV-cache sizing probes free memory, and fails fast
+        on misconfiguration.
+        """
+        if not torch.cuda.is_available():
+            return
+        torch.cuda.init()
+
+        member_dims = {"world": tuple(range(self.mapping.world_size))}
+        if self.mapping.tp_size > 1:
+            member_dims["tp"] = tuple(self.mapping.tp_group)
+        if self.mapping.pp_size > 1:
+            member_dims["pp"] = tuple(self.mapping.pp_group)
+        if self.mapping.cp_size > 1:
+            member_dims["cp"] = tuple(self.mapping.cp_group)
+
+        # new_group is collective: every rank must create every subgroup of
+        # every dim, in the same order.  Gather the full partitions, and
+        # piggyback the kill switch so its value is a WORLD consensus: the
+        # failure the switch exists to dodge happens at communicator init /
+        # first collective (seen in production), so a disabled run must skip group
+        # creation entirely -- and ranks disagreeing on that would deadlock
+        # in new_group.  This gather rides the CPU (gloo) path and is safe
+        # either way.
+        local_enabled = os.environ.get("TLLM_CUDA_OBJECT_COLLECTIVES",
+                                       "1") != "0"
+        gathered = [None] * self.mapping.world_size
+        torch.distributed.all_gather_object(gathered,
+                                            (member_dims, local_enabled))
+        all_dims = [dims for dims, _ in gathered]
+        if not all(enabled for _, enabled in gathered):
+            logger.info(
+                "TorchDist: CUDA object collectives disabled "
+                "(TLLM_CUDA_OBJECT_COLLECTIVES=0); using CPU-backend object "
+                "collectives")
+            return
+
+        def _small_comm_options():
+            # Vote payloads are bytes-to-KB: a small CTA budget keeps these
+            # communicators' spin-waiting kernels off the model's SMs.
+            try:
+                options = dist.ProcessGroupNCCL.Options()
+                options.config.max_ctas = 4
+                return options
+            except (AttributeError, RuntimeError):
+                return None
+
+        rank = torch.distributed.get_rank()
+        created = {}
+        for dim in ("world", "tp", "pp", "cp"):
+            for ranks in sorted({d[dim] for d in all_dims if dim in d}):
+                pg = created.get(ranks)
+                if pg is None:
+                    pg = dist.new_group(ranks=list(ranks),
+                                        backend="nccl",
+                                        pg_options=_small_comm_options())
+                    created[ranks] = pg
+                if rank in ranks and dim not in self._cuda_obj_pgs:
+                    self._cuda_obj_pgs[dim] = pg
+        # First collective per communicator: allocates its GPU buffers now
+        # (before KV sizing) and validates the path end to end.
+        with monitor_startup.region(
+                monitor_names.REGION_TORCH_DISTRIBUTED_NCCL):
+            for pg in dict.fromkeys(self._cuda_obj_pgs.values()):
+                self._cuda_allgather_object(0, pg)
+        logger.info(f"TorchDist: CUDA object-collective groups ready for "
+                    f"{sorted(self._cuda_obj_pgs)} (max_ctas=4)")
 
     def setup_local_comm(self):
         self._get_cluster_info()
@@ -895,37 +1591,395 @@ class TorchDist(Distributed):
 
         return wrapper
 
-    @log_op
-    def broadcast(self, obj, root=0):
-        assert not (self.mapping.has_cp_ulysses() and self.mapping.has_tp()
-                    ), 'Unsupported mix of Ulysses CP and TP.'
+    # --- CUDA-tensor object collectives ------------------------------------
+    #
+    # torch's object collectives (all_gather_object and friends) stage the
+    # pickled payload through the process group's CPU backend whenever one is
+    # registered, even if the group also has NCCL.  Outside MPI that CPU
+    # backend is gloo over TCP: a 16-rank object allgather costs milliseconds,
+    # and several of these collectives sit on the executor hot loop (the
+    # attention-DP can_queue / cuda-graph / disagg-error votes and response
+    # gather fire every iteration), where the MPI path costs microseconds.
+    # Staging the pickle through CUDA tensors instead lets the payload ride
+    # NCCL.  A dedicated side stream keeps the collective from ordering
+    # behind model kernels already queued on the current stream (the NCCL
+    # input-readiness event is recorded on the calling stream).
+    # TLLM_CUDA_OBJECT_COLLECTIVES=0 restores the CPU path.
+    #
+    # Inside this transport every branch is decided by gathered or config
+    # data, never by rank-local state, so all ranks issue the same NCCL
+    # call sequence:
+    #   * empty-list sentinel: a ``[]`` payload is sent as size 0 (which
+    #     pickle.dumps never produces); when the gathered sizes are all 0
+    #     every rank skips the payload round and its host sync;
+    #   * gather semantics: the destination rank alone unpickles the
+    #     gathered payloads, other ranks return None (wire unchanged);
+    #   * staging: persistent per-group int64 size tensors and pinned host
+    #     buffers instead of pageable H2D copies of the size and of CPU
+    #     tensor payloads.
 
+    def _cuda_obj_pg(self, dim: str):
+        """Vote group for ``dim`` when the CUDA object path may be used.
+
+        Returns the dedicated NCCL group created by
+        ``_init_cuda_object_groups`` or None to fall back to the CPU path.
+        All checks are rank-consistent (the groups dict is built by WORLD
+        consensus at init -- including the TLLM_CUDA_OBJECT_COLLECTIVES
+        kill switch -- and graph-capture state follows lockstep code
+        paths), which matters: ranks disagreeing on the transport for the
+        same collective would deadlock.
+
+        Contract: one object collective at a time per process.  The side
+        stream and the staging buffers are shared by every group and are
+        not re-entrant; ``_cuda_obj_guard`` (``_cuda_obj_lock``) wraps
+        all-gather, gather, CPU-tensor all-gather, broadcast and scalar
+        all-reduce alike (uncontended on the executor thread).  Two
+        concurrent collectives on one NCCL group would be undefined on any
+        path, so the lock cannot introduce a new deadlock.
+        """
+        pg = self._cuda_obj_pgs.get(dim)
+        if pg is None:
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        return pg
+
+    def _cuda_obj_stream_ctx(self):
+        if self._cuda_obj_stream is None:
+            self._cuda_obj_stream = torch.cuda.Stream()
+        return torch.cuda.stream(self._cuda_obj_stream)
+
+    def _cuda_obj_guard(self):
+        # Taken by every CUDA object collective (all-gather, gather, CPU-
+        # tensor all-gather, broadcast, scalar all-reduce): they share the
+        # side stream and the staging buffers.
+        return self._cuda_obj_lock
+
+    def _cuda_obj_staging_for(self, pg) -> dict:
+        """Persistent staging state for ``pg`` (lock held).
+
+        ``size_in`` / ``size_out`` are the int64 CUDA tensors of the size
+        exchange, ``pinned_size`` the pinned host mirror of the local size,
+        and ``pinned`` one grown-on-demand pinned host buffer per dtype for
+        CPU-tensor payloads.  Allocated once per group; steady-state calls
+        (fixed RankState / packed-vote widths) never reallocate.
+        """
+        staging = self._cuda_obj_staging.get(pg)
+        if staging is None:
+            # The buffers outlive the call and are written in place on later
+            # calls, which may run outside inference mode: never allocate them
+            # as inference tensors (the first call can come from a forward).
+            with torch.inference_mode(False):
+                staging = self._new_cuda_obj_staging(pg)
+            self._cuda_obj_staging[pg] = staging
+        return staging
+
+    @staticmethod
+    def _new_cuda_obj_staging(pg) -> dict:
+        return {
+            "size_in":
+            torch.empty(1, dtype=torch.int64, device="cuda"),
+            "size_out":
+            torch.empty(pg.size(), dtype=torch.int64, device="cuda"),
+            "pinned_size":
+            torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned()),
+            "pinned": {},
+            # Broadcast staging (root side). Separate from the allgather
+            # buffers above: the root's copies out of these are
+            # asynchronous and only fenced by ``bcast_fence``, while the
+            # allgather mirrors are rewritten by the host immediately.
+            "bcast_size":
+            torch.empty(1, dtype=torch.int64, device="cuda"),
+            "bcast_pinned_size":
+            torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned()),
+            "bcast_pinned":
+            None,
+            "bcast_fence":
+            None,
+        }
+
+    @staticmethod
+    def _cuda_obj_pinned(staging: dict, numel: int,
+                         dtype: torch.dtype) -> torch.Tensor:
+        buf = staging["pinned"].get(dtype)
+        if buf is None or buf.numel() < numel:
+            with torch.inference_mode(False):
+                buf = torch.empty(max(numel, 1),
+                                  dtype=dtype,
+                                  pin_memory=prefer_pinned())
+            staging["pinned"][dtype] = buf
+        return buf[:numel]
+
+    def _cuda_allgather_object(self,
+                               obj,
+                               pg,
+                               decode: bool = True) -> Optional[list]:
+        """All-gather a pickled object through CUDA staging.
+
+        ``decode=False`` issues the very same collectives but returns None
+        without unpickling -- ``_cuda_gather_object`` uses it on
+        non-destination ranks.
+        """
+        group_size = pg.size()
+        if type(obj) is list and not obj:
+            # Empty-list sentinel: size 0 is unambiguous because pickle
+            # never yields 0 bytes.  Type-exact on purpose (an empty tuple
+            # still pickles); mixed []/() across ranks stays correct.
+            local = None
+            local_size = 0
+        else:
+            local = torch.frombuffer(bytearray(
+                pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)),
+                                     dtype=torch.uint8)
+            local_size = local.numel()
+        with self._cuda_obj_guard(), self._cuda_obj_stream_ctx():
+            staging = self._cuda_obj_staging_for(pg)
+            size_in = staging["size_in"]
+            size_out = staging["size_out"]
+            staging["pinned_size"][0] = local_size
+            size_in.copy_(staging["pinned_size"], non_blocking=True)
+            dist.all_gather_into_tensor(size_out, size_in, group=pg)
+            sizes = size_out.cpu()  # synchronizes the side stream
+            max_size = int(sizes.max())
+            if max_size == 0:
+                # Every rank sent the sentinel.  Decided by the gathered
+                # sizes, so the skipped payload round is rank-consistent.
+                return [[] for _ in range(group_size)] if decode else None
+            send = torch.empty(max_size, dtype=torch.uint8, device="cuda")
+            if local_size:
+                send[:local_size].copy_(local)
+            recv = torch.empty(group_size * max_size,
+                               dtype=torch.uint8,
+                               device="cuda")
+            dist.all_gather_into_tensor(recv, send, group=pg)
+            if not decode:
+                # Buffers are freed stream-ordered; no host sync needed.
+                return None
+            flat = recv.cpu()
+        return [
+            [] if int(sizes[i]) == 0 else pickle.loads(  # nosec B301
+                flat[i * max_size:i * max_size +
+                     int(sizes[i])].numpy().tobytes())
+            for i in range(group_size)
+        ]
+
+    def _cuda_gather_object(self, obj, pg, dst: int):
+        # Latency-equivalent to allgather at these payload sizes; reusing the
+        # allgather path keeps NCCL usage on one well-tested collective.
+        # Every rank still receives the bytes (wire protocol unchanged) but
+        # only the destination unpickles them.
+        is_dst = torch.distributed.get_rank() == dst
+        gathered = self._cuda_allgather_object(obj, pg, decode=is_dst)
+        return gathered if is_dst else None
+
+    def _cuda_allgather_cpu_tensor(self, tensor: torch.Tensor,
+                                   pg) -> List[torch.Tensor]:
+        """Stage a CPU-tensor allgather through CUDA so it rides NCCL.
+
+        Same contract as the direct tensor path (equal shapes on every rank,
+        CPU tensors returned); one NCCL round instead of a gloo round.
+        """
+        group_size = pg.size()
+        with self._cuda_obj_guard(), self._cuda_obj_stream_ctx():
+            # Pinned staging: a pageable .cuda() blocks the host for the
+            # whole copy; from pinned memory it is asynchronous on the side
+            # stream, and the .cpu() below fences it before the buffer can
+            # be reused (the lock is held until then).
+            staging = self._cuda_obj_staging_for(pg)
+            pinned = self._cuda_obj_pinned(staging, tensor.numel(),
+                                           tensor.dtype)
+            pinned.copy_(tensor.reshape(-1))
+            send = torch.empty(tuple(tensor.shape),
+                               dtype=tensor.dtype,
+                               device="cuda")
+            send.view(-1).copy_(pinned, non_blocking=True)
+            recv = torch.empty((group_size, ) + tuple(tensor.shape),
+                               dtype=tensor.dtype,
+                               device="cuda")
+            dist.all_gather_into_tensor(recv, send, group=pg)
+            host = recv.cpu()
+        return list(host.unbind(0))
+
+    def _cuda_broadcast_object(self,
+                               obj,
+                               pg,
+                               root: int,
+                               allow_none: bool = False,
+                               header: Optional[list[int]] = None):
+        """Broadcast a pickled object through CUDA staging.
+
+        The root does not wait for the current call: size and payload are
+        staged through pinned host buffers with non-blocking copies issued
+        BEFORE the two ``dist.broadcast`` calls, and the root never reads a
+        collective back. (The previous form read ``size.cpu()`` on the root
+        and used pageable H2D copies, each a stream sync: the request-fetch
+        root paid the full rank skew on every iteration.) The fence recorded
+        after the copies orders the next call's host rewrite of the pinned
+        buffers behind them. Those copies are queued on the side stream
+        behind the previous call's NCCL completion, so ``fence.synchronize()``
+        in call N+1 can block until every peer has joined call N-1: the root
+        runs at most one call ahead of the slowest peer (the executor issues
+        one such call per iteration, so in practice it never blocks), and it
+        is never held on the call it is issuing.
+
+        ``allow_none``: the root passes ``None`` to send the size-0 sentinel;
+        every rank then skips the payload round and returns ``None``.
+        Unambiguous because pickle never yields 0 bytes; without the flag
+        ``None`` pickles like any other object.
+
+        ``header``: int64 values (the root's; a same-length placeholder
+        elsewhere) sent in the size word's tensor; the call then returns
+        ``(root's header, object)``.
+        """
+        is_root = torch.distributed.get_rank() == root
+        with self._cuda_obj_guard(), self._cuda_obj_stream_ctx():
+            staging = self._cuda_obj_staging_for(pg)
+            size, pinned_size = self._cuda_bcast_size_buffers(
+                staging, 1 + (len(header) if header is not None else 0))
+            if is_root:
+                if allow_none and obj is None:
+                    data = b""
+                else:
+                    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+                nbytes = len(data)
+                fence = staging["bcast_fence"]
+                if fence is not None:
+                    # Previous call's copies out of the pinned buffers (and,
+                    # by stream order, the call before that's broadcast
+                    # kernels -- see the docstring).
+                    fence.synchronize()
+                pinned_size[0] = nbytes
+                if header is not None:
+                    pinned_size[1:].copy_(
+                        torch.as_tensor(header, dtype=torch.int64))
+                size.copy_(pinned_size, non_blocking=True)
+                buf = None
+                if nbytes:
+                    pinned = staging["bcast_pinned"]
+                    if pinned is None or pinned.numel() < nbytes:
+                        # Persistent like the staging buffers: never an
+                        # inference tensor (see _cuda_obj_staging_for).
+                        with torch.inference_mode(False):
+                            pinned = torch.empty(nbytes,
+                                                 dtype=torch.uint8,
+                                                 pin_memory=prefer_pinned())
+                        staging["bcast_pinned"] = pinned
+                    pinned[:nbytes].numpy()[:] = np.frombuffer(data,
+                                                               dtype=np.uint8)
+                    buf = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+                    buf.copy_(pinned[:nbytes], non_blocking=True)
+                fence = torch.cuda.Event()
+                fence.record()
+                staging["bcast_fence"] = fence
+                dist.broadcast(size, src=root, group=pg)
+                if buf is not None:
+                    dist.broadcast(buf, src=root, group=pg)
+                return obj if header is None else (list(header), obj)
+            dist.broadcast(size, src=root, group=pg)
+            received_size = size.cpu().tolist()
+            nbytes = received_size[0]
+            if nbytes == 0:
+                return None if header is None else (received_size[1:], None)
+            buf = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+            dist.broadcast(buf, src=root, group=pg)
+            data = buf.cpu()
+        received = pickle.loads(data.numpy().tobytes())  # nosec B301
+        return received if header is None else (received_size[1:], received)
+
+    @staticmethod
+    def _cuda_bcast_size_buffers(staging: dict, width: int):
+        """The CUDA size word of a broadcast and its pinned host mirror: the
+        single word, or ``width`` words when a header rides along."""
+        if width == 1:
+            return staging["bcast_size"], staging["bcast_pinned_size"]
+        key = ("bcast_header", width)
+        buffers = staging.get(key)
+        if buffers is None:
+            # Persistent like the staging buffers and rewritten by every later
+            # broadcast of this width: never inference tensors (see
+            # _cuda_obj_staging_for).
+            with torch.inference_mode(False):
+                buffers = (torch.empty(width, dtype=torch.int64, device="cuda"),
+                           torch.empty(width,
+                                       dtype=torch.int64,
+                                       pin_memory=prefer_pinned()))
+            staging[key] = buffers
+        return buffers
+
+    @log_op
+    def broadcast(self, obj, root=0, prefer_cpu=False):
         if mpi_disabled():
+            # prefer_cpu: a long-parking collective must not hold a spinning
+            # NCCL kernel on the GPU (see the base-class docstring) -- fall
+            # through to the gloo object path. Rank-consistency: callers must
+            # pass the same value on every rank (the idle flag they derive it
+            # from already is), or the transports diverge and deadlock.
+            vote_pg = None if prefer_cpu else self._cuda_obj_pg("world")
             if isinstance(obj, torch.Tensor):
                 dist.broadcast(obj, src=root)
                 return obj
+            elif vote_pg is not None:
+                return self._cuda_broadcast_object(obj, vote_pg, root)
             else:
                 obj_list = [obj]
                 dist.broadcast_object_list(obj_list, src=root)
                 return obj_list[0]
 
+        # Only the subgroup fallback must choose between CP and TP. The
+        # world broadcast above reaches every rank in a mixed layout.
         if self.mapping.has_cp_ulysses():
-            self.broadcast_cp(obj, root)
-        elif self.mapping.has_tp():
-            self.broadcast_tp(obj, root)
+            assert not self.mapping.has_tp(
+            ), 'Unsupported mix of Ulysses CP and TP.'
+            return self.cp_broadcast(obj, root)
+        if self.mapping.has_tp():
+            return self.tp_broadcast(obj, root)
+        return obj
+
+    @property
+    def supports_single_round_broadcast(self) -> bool:
+        # Rank-consistent: mpi_disabled is process-wide configuration and the
+        # group dict is built by WORLD consensus (graph-capture state is
+        # lockstep), so every rank sees the same value at the same call.
+        return mpi_disabled() and self._cuda_obj_pg("world") is not None
+
+    @log_op
+    def broadcast_or_none(self, obj, root=0):
+        vote_pg = self._cuda_obj_pg("world") if mpi_disabled() else None
+        if vote_pg is not None:
+            return self._cuda_broadcast_object(obj,
+                                               vote_pg,
+                                               root,
+                                               allow_none=True)
+        return super().broadcast_or_none(obj, root=root)
+
+    @log_op
+    def broadcast_or_none_with_header(self, obj, header: list[int], root=0):
+        vote_pg = self._cuda_obj_pg("world") if mpi_disabled() else None
+        if vote_pg is not None:
+            return self._cuda_broadcast_object(obj,
+                                               vote_pg,
+                                               root,
+                                               allow_none=True,
+                                               header=header)
+        return super().broadcast_or_none_with_header(obj, header, root=root)
 
     @log_op
     def allgather(self, obj):
-        if isinstance(obj, torch.Tensor):
-            output_list = [
-                torch.empty_like(obj) for _ in range(self.world_size)
-            ]
-            dist.all_gather(output_list, obj)
-            return output_list
-        else:
-            obj_list = [None] * self.world_size
-            dist.all_gather_object(obj_list, obj)
-            return obj_list
+        """Gather one object per rank over the world group.
+
+        Like MPIDist.allgather, every object, tensors included, goes through
+        the object collective (pickle, a size exchange and a byte gather), so
+        ranks may pass different kinds or shapes of payload. That costs more
+        than NCCL ``all_gather`` for a tensor; a hot path that gathers tensors
+        of one shape on every rank should call ``torch.distributed.all_gather``
+        on its process group instead.
+        """
+        vote_pg = self._cuda_obj_pg("world")
+        if vote_pg is not None:
+            return self._cuda_allgather_object(obj, vote_pg)
+        obj_list = [None] * self.world_size
+        dist.all_gather_object(obj_list, obj)
+        return obj_list
 
     @log_op
     def barrier(self):
@@ -948,10 +2002,20 @@ class TorchDist(Distributed):
 
     @log_op
     def recv(self, buf: np.ndarray, src, tag=0):
-        # in-place recv numpy buffer
-        tensor = torch.empty_like(torch.from_numpy(buf))
-        dist.recv(tensor, src=src, tag=tag)
-        return tensor.numpy()
+        """Receive into a writable NumPy buffer and return it."""
+        if not buf.flags.writeable:
+            raise ValueError("TorchDist.recv requires a writable NumPy buffer")
+
+        if buf.flags.c_contiguous:
+            # A contiguous singleton can still have a negative NumPy stride.
+            target = np.ndarray(buf.shape, dtype=buf.dtype, buffer=buf)
+        else:
+            target = np.empty(buf.shape, dtype=buf.dtype)
+
+        dist.recv(torch.from_numpy(target), src=src, tag=tag)
+        if not buf.flags.c_contiguous:
+            np.copyto(buf, target)
+        return buf
 
     @log_op
     def isend_tensor(self, tensor: torch.Tensor, dest, tag=0):
@@ -997,6 +2061,24 @@ class TorchDist(Distributed):
         works.append(torch.distributed.isend(input_tensor, dst=dest, tag=tag))
         return MultiHandleWrapper(works)
 
+    # NCCL has no bitwise reduce ops; those stay on the CPU path.
+    _CUDA_SCALAR_REDUCE_OPS = (ReduceOp.SUM, ReduceOp.PRODUCT, ReduceOp.MIN,
+                               ReduceOp.MAX)
+
+    def _cuda_allreduce_scalar(self, obj: int | float, op: ReduceOp, pg):
+        # The wire dtype must be rank-uniform even though callers may
+        # legitimately disagree on int vs float for the same reduction
+        # (e.g. min(config_int, computed_float) in KV-cache sizing), so
+        # reduce in float64 regardless of the local python type -- exact
+        # for ints up to 2**53, far beyond these scalar votes.
+        with self._cuda_obj_guard(), self._cuda_obj_stream_ctx():
+            reduced = torch.tensor([float(obj)],
+                                   dtype=torch.float64,
+                                   device="cuda")
+            dist.all_reduce(reduced, op=reduce_op_to_torch(op), group=pg)
+            result = reduced.cpu().item()
+        return int(result) if isinstance(obj, int) else result
+
     @log_op
     def allreduce(
         self,
@@ -1005,6 +2087,9 @@ class TorchDist(Distributed):
     ):
         is_base_type = isinstance(obj, int) or isinstance(obj, float)
         if is_base_type:
+            vote_pg = self._cuda_obj_pg("world")
+            if op in self._CUDA_SCALAR_REDUCE_OPS and vote_pg is not None:
+                return self._cuda_allreduce_scalar(obj, op, vote_pg)
             obj = torch.tensor(obj)
 
         dist.all_reduce(obj, op=reduce_op_to_torch(op))
@@ -1022,6 +2107,9 @@ class TorchDist(Distributed):
     ):
         is_base_type = isinstance(obj, int) or isinstance(obj, float)
         if is_base_type:
+            vote_pg = self._cuda_obj_pg("tp")
+            if op in self._CUDA_SCALAR_REDUCE_OPS and vote_pg is not None:
+                return self._cuda_allreduce_scalar(obj, op, vote_pg)
             obj = torch.tensor(obj)
 
         dist.all_reduce(obj,
@@ -1034,14 +2122,19 @@ class TorchDist(Distributed):
         return obj
 
     @log_op
-    def tp_allgather(self, obj):
+    def tp_allgather(self, obj, *, small_payload: bool = False):
+        vote_pg = self._cuda_obj_pg("tp")
         if isinstance(obj, torch.Tensor):
+            if not obj.is_cuda and vote_pg is not None:
+                return self._cuda_allgather_cpu_tensor(obj, vote_pg)
             output_list = [
                 torch.empty_like(obj)
                 for _ in range(self.mapping.tp_group_pg.size())
             ]
             dist.all_gather(output_list, obj, group=self.mapping.tp_group_pg)
             return output_list
+        elif vote_pg is not None:
+            return self._cuda_allgather_object(obj, vote_pg)
         else:
             output_list = [None] * self.mapping.tp_group_pg.size()
             dist.all_gather_object(output_list,
@@ -1049,64 +2142,96 @@ class TorchDist(Distributed):
                                    group=self.mapping.tp_group_pg)
             return output_list
 
+    def tp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        """Fixed-size int64 TP all-gather on the CUDA-staged CPU-tensor path.
+
+        The base implementation ships the vector as a pickled object, which on
+        this backend is the two-round object path (size exchange + payload:
+        two NCCL kernels and two host syncs per call). The vector is fixed
+        width by contract, so it can ride ``_cuda_allgather_cpu_tensor``
+        instead -- one kernel and one sync, the same transport as the
+        attention-DP RankState exchange. Falls back to the base path when the
+        object-collective groups are unavailable (kill switch, graph capture),
+        a rank-consistent condition (see ``_cuda_obj_pg``). ``prefer_cpu``
+        gathers the CPU tensor on the TP group's CPU backend instead, with no
+        CUDA work.
+        """
+        if prefer_cpu:
+            vote_pg = None
+        else:
+            vote_pg = self._cuda_obj_pg("tp")
+            if vote_pg is None:
+                return super().tp_allgather_int64(values)
+        vec = torch.from_numpy(
+            np.ascontiguousarray(
+                np.asarray(values, dtype=np.int64).reshape(-1)))
+        if vote_pg is None:
+            rows = [
+                torch.empty_like(vec)
+                for _ in range(self.mapping.tp_group_pg.size())
+            ]
+            dist.all_gather(rows, vec, group=self.mapping.tp_group_pg)
+        else:
+            rows = self._cuda_allgather_cpu_tensor(vec, vote_pg)
+        return torch.stack(rows).numpy().astype(np.int64, copy=False).reshape(
+            len(rows), -1)
+
+    def _subgroup_gather(self, obj, dim: str, dst: int):
+        # CUDA object helpers take a global rank. The public communicator
+        # and PyTorch's group_dst both take a rank within the subgroup.
+        if not isinstance(obj, torch.Tensor):
+            vote_pg = self._cuda_obj_pg(dim)
+            if vote_pg is not None:
+                return self._cuda_gather_object(
+                    obj, vote_pg, dist.get_global_rank(vote_pg, dst))
+
+        pg = getattr(self.mapping, f"{dim}_group_pg")
+        is_dst = dist.get_rank(pg) == dst
+        if isinstance(obj, torch.Tensor):
+            output = ([torch.empty_like(obj)
+                       for _ in range(pg.size())] if is_dst else None)
+            dist.gather(obj, output, group_dst=dst, group=pg)
+        else:
+            output = [None] * pg.size() if is_dst else None
+            dist.gather_object(obj, output, group_dst=dst, group=pg)
+        return output
+
+    def _subgroup_broadcast(self, obj, dim: str, root: int):
+        if not isinstance(obj, torch.Tensor):
+            vote_pg = self._cuda_obj_pg(dim)
+            if vote_pg is not None:
+                return self._cuda_broadcast_object(
+                    obj, vote_pg, dist.get_global_rank(vote_pg, root))
+
+        pg = getattr(self.mapping, f"{dim}_group_pg")
+        if isinstance(obj, torch.Tensor):
+            dist.broadcast(obj, group_src=root, group=pg)
+            return obj
+
+        items = [obj]
+        dist.broadcast_object_list(items,
+                                   group_src=root,
+                                   group=pg,
+                                   device=torch.device("cpu"))
+        return items[0]
+
     @log_op
     def tp_gather(self, obj, dst=0):
-        global_rank = torch.distributed.get_rank()
-        if isinstance(obj, torch.Tensor):
-            if global_rank == dst:
-                output_list = [
-                    torch.empty_like(obj)
-                    for _ in range(self.mapping.tp_group_pg.size())
-                ]
-            else:
-                output_list = None
-            dist.gather(obj,
-                        output_list,
-                        dst=dst,
-                        group=self.mapping.tp_group_pg)
-            return output_list
-        else:
-            output_list = [None] * self.mapping.tp_group_pg.size()
-            if global_rank == dst:
-                output_list = [None] * self.mapping.tp_group_pg.size()
-            else:
-                output_list = None
-            dist.gather_object(obj,
-                               output_list,
-                               dst=dst,
-                               group=self.mapping.tp_group_pg)
-            return output_list
+        return self._subgroup_gather(obj, "tp", dst)
 
     @log_op
     def tp_broadcast(self, obj, root=0, **kwargs):
-        if isinstance(obj, torch.Tensor):
-            dist.broadcast(obj, src=root, group=self.mapping.tp_group_pg)
-            return obj
-        else:
-            ret = [obj]
-            torch.distributed.broadcast_object_list(
-                ret,
-                src=root,
-                group=self.mapping.tp_group_pg,
-                device=torch.device("cpu"))
-            return ret[0]
+        return self._subgroup_broadcast(obj, "tp", root)
 
     @log_op
     def cp_broadcast(self, obj, root=0, **kwargs):
-        if isinstance(obj, torch.Tensor):
-            dist.broadcast(obj, src=root, group=self.mapping.cp_group_pg)
-            return obj
-        else:
-            ret = [obj]
-            torch.distributed.broadcast_object_list(
-                ret,
-                src=root,
-                group=self.mapping.cp_group_pg,
-                device=torch.device("cpu"))
-            return ret[0]
+        return self._subgroup_broadcast(obj, "cp", root)
 
     @log_op
-    def cp_allgather(self, obj):
+    def cp_allgather(self, obj, *, small_payload: bool = False):
         if isinstance(obj, torch.Tensor):
             output_list = [
                 torch.empty_like(obj)
@@ -1114,6 +2239,8 @@ class TorchDist(Distributed):
             ]
             dist.all_gather(output_list, obj, group=self.mapping.cp_group_pg)
             return output_list
+        elif (vote_pg := self._cuda_obj_pg("cp")) is not None:
+            return self._cuda_allgather_object(obj, vote_pg)
         else:
             output_list = [None] * self.mapping.cp_group_pg.size()
             dist.all_gather_object(output_list,
@@ -1130,6 +2257,8 @@ class TorchDist(Distributed):
             ]
             dist.all_gather(output_list, obj, group=self.mapping.pp_group_pg)
             return output_list
+        elif (vote_pg := self._cuda_obj_pg("pp")) is not None:
+            return self._cuda_allgather_object(obj, vote_pg)
         else:
             output_list = [None] * self.mapping.pp_group_pg.size()
             dist.all_gather_object(output_list,
@@ -1139,45 +2268,11 @@ class TorchDist(Distributed):
 
     @log_op
     def pp_gather(self, obj, dst=0):
-        global_rank = torch.distributed.get_rank()
-        if isinstance(obj, torch.Tensor):
-            if global_rank == dst:
-                output_list = [
-                    torch.empty_like(obj)
-                    for _ in range(self.mapping.pp_group_pg.size())
-                ]
-            else:
-                output_list = None
-            dist.gather(obj,
-                        output_list,
-                        dst=dst,
-                        group=self.mapping.pp_group_pg)
-            return output_list
-        else:
-            output_list = [None] * self.mapping.pp_group_pg.size()
-            if global_rank == dst:
-                output_list = [None] * self.mapping.pp_group_pg.size()
-            else:
-                output_list = None
-            dist.gather_object(obj,
-                               output_list,
-                               dst=dst,
-                               group=self.mapping.pp_group_pg)
-            return output_list
+        return self._subgroup_gather(obj, "pp", dst)
 
     @log_op
     def pp_broadcast(self, obj, root=0):
-        if isinstance(obj, torch.Tensor):
-            dist.broadcast(obj, src=root, group=self.mapping.pp_group_pg)
-            return obj
-        else:
-            ret = [obj]
-            torch.distributed.broadcast_object_list(
-                ret,
-                src=root,
-                group=self.mapping.pp_group_pg,
-                device=torch.device("cpu"))
-            return ret[0]
+        return self._subgroup_broadcast(obj, "pp", root)
 
 
 class PPCommNCCL:

@@ -28,14 +28,20 @@ from diffusers.models import AutoencoderKLHunyuanVideo15
 from diffusers.pipelines.hunyuan_video1_5.image_processor import HunyuanVideo15ImageProcessor
 from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils.torch_utils import randn_tensor
-from transformers import ByT5Tokenizer, Qwen2_5_VLTextModel, Qwen2Tokenizer, T5EncoderModel
+from transformers import (
+    BatchEncoding,
+    ByT5Tokenizer,
+    Qwen2_5_VLTextModel,
+    Qwen2Tokenizer,
+    T5EncoderModel,
+)
 
 from tensorrt_llm import logger
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
-from tensorrt_llm._torch.visual_gen.utils import postprocess_video_tensor
+from tensorrt_llm._torch.visual_gen.utils import make_noise_generator, postprocess_video_tensor
 
 from .transformer_hunyuan_video1_5 import HunyuanVideo15Transformer3DModel
 
@@ -171,7 +177,7 @@ class HunyuanVideo15Pipeline(BasePipeline):
 
         prompt = format_text_input(prompt, system_message)
 
-        text_inputs = tokenizer.apply_chat_template(
+        text_inputs: BatchEncoding = tokenizer.apply_chat_template(
             prompt,
             add_generation_prompt=True,
             tokenize=True,
@@ -548,7 +554,7 @@ class HunyuanVideo15Pipeline(BasePipeline):
 
     def infer(self, req):
         """Run inference from a DiffusionRequest (serve / high-level API path)."""
-        if req.params.image is not None:
+        if req.params.image_reference:
             raise ValueError(
                 "HunyuanVideo 1.5 currently supports text-to-video only; "
                 "image conditioning (I2V) is not supported."
@@ -613,7 +619,7 @@ class HunyuanVideo15Pipeline(BasePipeline):
                 f"(batch_size={batch_size}, num_videos_per_prompt={num_videos_per_prompt})."
             )
 
-        generator = torch.Generator(device=self.device).manual_seed(seed)
+        generator = make_noise_generator(seed, self.device)
 
         device = self.device
 

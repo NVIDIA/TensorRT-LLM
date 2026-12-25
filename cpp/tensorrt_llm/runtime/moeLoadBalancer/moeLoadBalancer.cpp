@@ -18,7 +18,7 @@
 #include "hostAccessibleDeviceAllocator.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
-#include "tensorrt_llm/kernels/moeLoadBalance/moeLoadBalanceKernels.h"
+#include "tensorrt_llm/kernels/moe/loadBalance/moeLoadBalanceKernels.h"
 #include "topologyDetector.h"
 #include <algorithm>
 #include <atomic>
@@ -535,13 +535,16 @@ void SingleLayerMoeLoadBalancer::startCpuNewIter(int64_t iterId, bool enableStat
     mUpdateWeightsDone = false;
 }
 
-void SingleLayerMoeLoadBalancer::setGpuStage()
+void SingleLayerMoeLoadBalancer::setGpuStage(bool needCpuStage)
 {
-    tensorrt_llm::kernels::moeSetSignalForGpuStageHost(mSingleLayerSignal, mIterId, mStatisticEnabled);
+    mExpectsCpuStage = needCpuStage;
+    tensorrt_llm::kernels::moeSetSignalForGpuStageHost(mSingleLayerSignal, mIterId, mStatisticEnabled, needCpuStage);
 }
 
 void SingleLayerMoeLoadBalancer::waitCpuStage()
 {
+    TLLM_CHECK_WITH_INFO(
+        mExpectsCpuStage, "waitCpuStage called for layer %d after release without CPU stage", mLayerId);
     tensorrt_llm::kernels::moeWaitSignalForCpuStageHost(mSingleLayerSignal);
 }
 
@@ -951,6 +954,7 @@ MoeLoadBalancer::MoeLoadBalancer(int epRank, int epSize, int layerUpdatesPerIter
     , mDeadRankMask(epSize, 0)
     , mLayerUpdatesPerIter{layerUpdatesPerIter}
 {
+    TLLM_CHECK_WITH_INFO(layerUpdatesPerIter >= 0, "layer_updates_per_iter must be non-negative");
     TLLM_CUDA_CHECK(cudaGetDevice(&mCudaDeviceId));
     // create a non-blocking stream for compute and update, not needed anymore for CPU copy engine.
     TLLM_CUDA_CHECK(cudaStreamCreateWithFlags(&mStream, cudaStreamNonBlocking));
@@ -968,9 +972,9 @@ MoeLoadBalancer::MoeLoadBalancer(int epRank, int epSize, int layerUpdatesPerIter
     std::string cpuArch = topologyDetector.getCpuArchitecture();
 
     int numCopyThreads = 8;
-    if (getenv("TLLM_LOAD_BALANCE_NUM_COPY_THREADS"))
+    if (char const* envVal = getenv("TLLM_LOAD_BALANCE_NUM_COPY_THREADS"))
     {
-        int numCopyThreadsFromEnv = atoi(getenv("TLLM_LOAD_BALANCE_NUM_COPY_THREADS"));
+        int numCopyThreadsFromEnv = atoi(envVal);
         if (numCopyThreadsFromEnv > 0)
         {
             TLLM_LOG_INFO(
@@ -978,17 +982,14 @@ MoeLoadBalancer::MoeLoadBalancer(int epRank, int epSize, int layerUpdatesPerIter
             numCopyThreads = numCopyThreadsFromEnv;
         }
     }
-    else
+    else if (cpuCountPerGpu > 0)
     {
-        if (cpuCountPerGpu > 0)
-        {
-            numCopyThreads = std::min(16, std::max(4, cpuCountPerGpu / 2));
-            TLLM_LOG_INFO("Auto-setting copy threads to %d based on NUMA topology (NUMA node %d, %d CPUs, arch: %s)",
-                numCopyThreads, currentGpuNumaId, numaCpuCount, cpuArch.c_str());
-        }
+        numCopyThreads = std::min(16, std::max(4, cpuCountPerGpu / 2));
+        TLLM_LOG_INFO("Auto-setting copy threads to %d based on NUMA topology (NUMA node %d, %d CPUs, arch: %s)",
+            numCopyThreads, currentGpuNumaId, numaCpuCount, cpuArch.c_str());
     }
 
-    mMultiThreadWorker.reset(new MultiThreadWorker(numCopyThreads, mCudaDeviceId));
+    mMultiThreadWorker = std::make_unique<MultiThreadWorker>(numCopyThreads, mCudaDeviceId);
 }
 
 MoeLoadBalancer::~MoeLoadBalancer()
@@ -1097,7 +1098,10 @@ void MoeLoadBalancer::shutdown()
 
         mWorkerThread->join();
         TLLM_LOG_INFO("MoeLoadBalancer shutdown.");
-        mMultiThreadWorker->stop();
+        if (mMultiThreadWorker)
+        {
+            mMultiThreadWorker->stop();
+        }
     }
 }
 
@@ -1144,6 +1148,7 @@ void MoeLoadBalancer::workerThread()
 {
     TLLM_CUDA_CHECK(cudaSetDevice(mCudaDeviceId));
     int64_t iterId = -1;
+    std::set<int> prevUpdatedLayers;
     while (true)
     {
         bool iterUpdateWeightsEnabled, iterStatisticEnabled;
@@ -1162,16 +1167,57 @@ void MoeLoadBalancer::workerThread()
             iterUpdateWeightsEnabled = iterInfo.updateWeightsEnabled;
             iterStatisticEnabled = iterInfo.statisticEnabled;
         }
-        for (int layerId = 0; static_cast<size_t>(layerId) < mLayers.size(); ++layerId)
+        int const numLayers = static_cast<int>(mLayers.size());
+        std::set<int> const updatedLayers = iterUpdateWeightsEnabled ? mUpdateLayerQueue.front() : std::set<int>{};
+        if (numLayers > 0)
         {
-            auto& layer = mLayers[layerId];
-            layer->waitLastUpdateDone();
-            bool enableLayerUpdate = iterUpdateWeightsEnabled && (mUpdateLayerQueue.front().count(layerId) > 0);
-            layer->startCpuNewIter(iterId, iterStatisticEnabled, enableLayerUpdate);
-            layer->setGpuStage();
-            layer->waitCpuStage();
-            layer->maybeStartUpdateWeights();
+            int const lastLayerId = numLayers - 1;
+            auto const handsBack = [&](int layerId)
+            { return layerId == 0 || layerId == lastLayerId || updatedLayers.count(layerId) > 0; };
+            auto const release = [&](int layerId)
+            {
+                bool const enableLayerUpdate = updatedLayers.count(layerId) > 0;
+                auto& layer = mLayers[layerId];
+                layer->startCpuNewIter(iterId, iterStatisticEnabled, enableLayerUpdate);
+                layer->setGpuStage(handsBack(layerId));
+            };
+            // Release non-updating layers 1..N-1 before layer 0.
+            // Their signals become visible once layer 0 passes its wait.
+            // Layers still updating from the previous iteration keep kCPU ownership until the loop below.
+            for (int layerId = 1; layerId < numLayers; ++layerId)
+            {
+                if (prevUpdatedLayers.count(layerId) > 0)
+                {
+                    continue;
+                }
+                release(layerId);
+            }
+            // Layer 0 always hands back to CPU.
+            // The next GPU iteration blocks at layer 0 until the worker prepares it.
+            mLayers[0]->waitLastUpdateDone();
+            release(0);
+            // Process previous-iteration updates and current-iteration hand-overs in ascending layer order.
+            // This keeps each layer's wait and weight copy overlapped with GPU execution.
+            std::set<int> pendingLayers = prevUpdatedLayers;
+            pendingLayers.insert(updatedLayers.begin(), updatedLayers.end());
+            pendingLayers.insert(0);
+            pendingLayers.insert(lastLayerId);
+            for (int layerId : pendingLayers)
+            {
+                auto& layer = mLayers[layerId];
+                if (layerId > 0 && prevUpdatedLayers.count(layerId) > 0)
+                {
+                    layer->waitLastUpdateDone();
+                    release(layerId);
+                }
+                if (handsBack(layerId))
+                {
+                    layer->waitCpuStage();
+                    layer->maybeStartUpdateWeights();
+                }
+            }
         }
+        prevUpdatedLayers = updatedLayers;
         if (iterUpdateWeightsEnabled)
         {
             auto currentUpdatedLayers = mUpdateLayerQueue.front();

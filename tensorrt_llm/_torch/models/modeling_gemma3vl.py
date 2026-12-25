@@ -1,6 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import copy
 import dataclasses
-from typing import Any, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
 import torch
 from transformers import (AutoProcessor, AutoTokenizer, Gemma3Config,
@@ -17,15 +20,26 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        register_input_processor)
 from ...logger import logger
 from ...sampling_params import SamplingParams
-from ..attention_backend import AttentionMetadata
+from ..attention.backends import AttentionMetadata
 from ..model_config import ModelConfig
 from ..modules.linear import Linear
 from ..modules.rms_norm import RMSNorm
+from ..peft.lora.ownership import DecoderLoraOwner
 from .modeling_gemma3 import Gemma3ForCausalLM
 from .modeling_multimodal_utils import (_MULTIMODAL_ENV_NAME, _is_mm_disagg,
                                         fuse_input_embeds)
 from .modeling_siglip import SiglipVisionModel
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
+
+if TYPE_CHECKING:
+    from transformers.models.gemma3.image_processing_gemma3 import \
+        Gemma3ImageProcessor
+    from transformers.models.gemma3.processing_gemma3 import Gemma3Processor
+
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    class _Gemma3Processor(Gemma3Processor):
+        image_processor: Gemma3ImageProcessor
 
 
 class Gemma3InputProcessor(BaseMultimodalInputProcessor,
@@ -64,7 +78,7 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_Gemma3Processor":
         return self._processor
 
     @property
@@ -177,6 +191,21 @@ class Gemma3MultiModalProjector(torch.nn.Module):
     ))
 class Gemma3VLM(PreTrainedModel):
 
+    # The native vision path does not apply encoder overrides.
+    supported_encoder_attention_backends = {"vision": frozenset()}
+
+    lora_owner = DecoderLoraOwner(module_path="language_model")
+
+    @classmethod
+    def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
+        """Use FlashInfer and no block reuse: image prefills cannot start from cached KV."""
+        return {
+            "attn_backend": "FLASHINFER",
+            "kv_cache_config": {
+                "enable_block_reuse": False
+            },
+        }
+
     @classmethod
     def get_preferred_kv_cache_manager_version(cls,
                                                pretrained_config: Any = None
@@ -199,6 +228,11 @@ class Gemma3VLM(PreTrainedModel):
                 "Gemma3VLM does not support disaggregated inference yet. Please unset "
                 f"the {_MULTIMODAL_ENV_NAME} environment variable, or set it to '0'."
             )
+        if model_config.attn_backend.upper() != "FLASHINFER":
+            raise ValueError(
+                "Gemma3ForConditionalGeneration requires "
+                "attn_backend='FLASHINFER' (the default for this model), got "
+                f"{model_config.attn_backend!r}.")
 
         config = model_config.pretrained_config
         super().__init__(config)
@@ -271,6 +305,10 @@ class Gemma3VLM(PreTrainedModel):
     def post_config(self):
         self.config = self.llm.config
         self.model_config.pretrained_config = self.llm.config
+
+    @property
+    def language_model(self) -> torch.nn.Module:
+        return self.llm
 
     @property
     def vocab_size_padded(self) -> int:

@@ -16,10 +16,13 @@ import concurrent.futures
 import copy
 import json
 import os
+import sys
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from types import ModuleType
+from typing import (Any, Callable, Dict, Iterable, Iterator, List, Optional,
+                    Tuple)
 
 import click
 import numpy as np
@@ -34,14 +37,18 @@ try:
 except ImportError:
     TemplateLM = object
 
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+
 from .. import LLM as PyTorchLLM
 from ..inputs import (ConversationMessage, MultimodalDataTracker,
                       add_multimodal_placeholders, convert_image_mode)
 from ..inputs.content_format import ContentFormat
+from ..inputs.model_config import resolve_top_level_model_type
 from ..inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from ..inputs.utils import _resolve_content_format
 from ..inputs.utils import apply_chat_template as trtllm_apply_chat_template
-from ..inputs.utils import interleave_mm_placeholders, resolve_hf_chat_template
+from ..inputs.utils import (interleave_mm_placeholders,
+                            renders_from_loaded_media, resolve_hf_chat_template)
 from ..llmapi import RequestOutput
 from ..logger import logger
 from ..sampling_params import SamplingParams
@@ -69,6 +76,31 @@ MAX_IN_FLIGHT_ENV_VAR = "TLLM_EVAL_MAX_IN_FLIGHT"
 # this flag also opts requests into return_perf_metrics (see
 # _get_sampling_params).
 SPEC_STATS_ENV_VAR = "TLLM_EVAL_SPEC_STATS"
+
+
+@contextmanager
+def _replace_fuzzywuzzy_with_rapidfuzz() -> Iterator[None]:
+    """Provide RapidFuzz under the import name expected by LongBench.
+
+    lm-evaluation-harness and THUDM/LongBench import ``fuzzywuzzy.fuzz``
+    directly, although they only use its ``ratio`` function. Keep that import
+    working while loading their metrics without installing FuzzyWuzzy.
+    """
+    from rapidfuzz import fuzz
+
+    module_name = "fuzzywuzzy"
+    missing = object()
+    original_module = sys.modules.get(module_name, missing)
+    compatibility_module = ModuleType(module_name)
+    compatibility_module.fuzz = fuzz
+    sys.modules[module_name] = compatibility_module
+    try:
+        yield
+    finally:
+        if original_module is missing:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = original_module
 
 
 class _RunningScoreTracker:
@@ -166,6 +198,31 @@ def _parse_partial_scores_env() -> Optional[int]:
     return value if value > 0 else None
 
 
+def _renders_chat_token_ids(tokenizer) -> bool:
+    """Whether chats rendered by ``tokenizer`` must reach the engine as token ids.
+
+    mistral-common renders control tokens that the text encoding of the same
+    tokenizer does not read back, so its rendered text cannot stand in for them.
+    """
+    from .._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer
+    return isinstance(tokenizer, MistralTokenizer)
+
+
+# lm-eval caches contexts as strings. Keep native control IDs in a lossless,
+# versioned envelope rather than decoding them to text and encoding again.
+_NATIVE_CHAT_TOKENS_PREFIX = "__trtllm_native_chat_tokens_v1__:"
+
+
+def _continue_final_message_kwargs(add_generation_prompt: bool) -> dict:
+    """``continue_final_message`` only when a chat ends with the turn to continue.
+
+    False is every renderer's default, and a renderer that is not a Jinja
+    template (a tokenizer's own ``apply_chat_template``) may reject the
+    argument, so it is passed only when true.
+    """
+    return {} if add_generation_prompt else {"continue_final_message": True}
+
+
 class LmEvalWrapper(TemplateLM):
 
     def __init__(self,
@@ -179,9 +236,14 @@ class LmEvalWrapper(TemplateLM):
                  sampling_override: bool = False,
                  preserve_caller_max_tokens: bool = False,
                  partial_scores_every: Optional[int] = None,
-                 partial_scoring_task_dict: Optional[dict] = None):
+                 partial_scoring_task_dict: Optional[dict] = None,
+                 reasoning_parser: Optional[str] = None):
         super().__init__()
         self.llm = llm
+        self._native_chat_tokens = _renders_chat_token_ids(llm.tokenizer)
+        # When set, outputs are scored on the content this reasoning parser
+        # separates from the reasoning, as a trtllm-serve chat client reads it.
+        self.reasoning_parser = reasoning_parser
         self.sampling_params = sampling_params
         self.streaming = streaming
         self.chat_template_kwargs = chat_template_kwargs
@@ -224,16 +286,25 @@ class LmEvalWrapper(TemplateLM):
     def apply_chat_template(self,
                             chat_history: List[Dict[str, str]],
                             add_generation_prompt: bool = True) -> str:
-        """
-        Method to apply a chat template to a list of chat history between user and model.
+        """Method to apply a chat template to a list of chat history between user and model.
         """
         chat_template_kwargs = get_chat_template_kwargs(
             self.llm.tokenizer, self.chat_template_kwargs)
+        if self._native_chat_tokens:
+            token_ids = self.llm.tokenizer.apply_chat_template(
+                chat_history,
+                tokenize=True,
+                return_dict=False,
+                add_generation_prompt=add_generation_prompt,
+                **_continue_final_message_kwargs(add_generation_prompt),
+                **chat_template_kwargs,
+            )
+            return _NATIVE_CHAT_TOKENS_PREFIX + json.dumps(token_ids)
         return self.llm.tokenizer.apply_chat_template(
             chat_history,
             tokenize=False,
             add_generation_prompt=add_generation_prompt,
-            continue_final_message=not add_generation_prompt,
+            **_continue_final_message_kwargs(add_generation_prompt),
             **chat_template_kwargs,
         )
 
@@ -241,8 +312,17 @@ class LmEvalWrapper(TemplateLM):
     def tokenizer_name(self) -> str:
         return self.llm.tokenizer.name_or_path.replace("/", "__")
 
+    def _prepare_prompt(self, prompt):
+        if (self._native_chat_tokens and isinstance(prompt, str)
+                and prompt.startswith(_NATIVE_CHAT_TOKENS_PREFIX)):
+            return json.loads(prompt[len(_NATIVE_CHAT_TOKENS_PREFIX):])
+        return prompt
+
     def tok_encode(self, string: str, **kwargs) -> List[int]:
-        return self.llm.tokenizer.encode(string, **kwargs)
+        prompt = self._prepare_prompt(string)
+        if isinstance(prompt, list):
+            return prompt
+        return self.llm.tokenizer.encode(prompt, **kwargs)
 
     def _loglikelihood_tokens(self, requests,
                               **kwargs) -> List[Tuple[float, bool]]:
@@ -267,6 +347,15 @@ class LmEvalWrapper(TemplateLM):
         #   temperature <- gen_kwargs.get("temperature", 0)
         #   stop <- gen_kwargs.get("until", ...)
         # See: https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/models/openai_completions.py
+
+        # lm-eval passes the same gen_kwargs dict for every repeat of a
+        # request and logs it with the samples, so leave it untouched.
+        gen_kwargs = dict(gen_kwargs)
+        # As in lm-eval's HF and vLLM backends (normalize_gen_kwargs),
+        # do_sample=False means greedy decoding whatever the temperature:
+        # the LongBench tasks set temperature 1 with do_sample False.
+        if gen_kwargs.pop("do_sample", None) is False:
+            gen_kwargs["temperature"] = 0.0
 
         if self.sampling_params is None:
             sampling_params = SamplingParams(
@@ -301,7 +390,29 @@ class LmEvalWrapper(TemplateLM):
             # populated when perf metrics are requested. Small per-request
             # overhead, opted into together with the stats themselves.
             sampling_params.return_perf_metrics = True
+        if (self.reasoning_parser is not None
+                and ReasoningParserFactory.needs_raw_special_tokens(
+                    self.reasoning_parser)):
+            # The reasoning delimiters are special tokens: keep them in the
+            # text for _response_text, as trtllm-serve does for this parser.
+            sampling_params.skip_special_tokens = False
+            if ReasoningParserFactory.omits_chat_eos(self.reasoning_parser):
+                sampling_params._omit_chat_eos = True
         return sampling_params
+
+    def _response_text(self, output: RequestOutput) -> str:
+        """The text lm-eval scores for one output.
+
+        With ``reasoning_parser`` set, the content that parser separates from
+        the reasoning, the response a trtllm-serve chat client reads; otherwise
+        the whole text.
+        """
+        text = output.outputs[0].text
+        if self.reasoning_parser is None:
+            return text
+        return ReasoningParserFactory.create_reasoning_parser(
+            self.reasoning_parser,
+            chat_template_kwargs=self.chat_template_kwargs).parse(text).content
 
     def _log_spec_stats(self, outputs: List[RequestOutput]) -> None:
         """Log corpus-aggregate speculative-decoding stats (TLLM_EVAL_SPEC_STATS=1).
@@ -399,7 +510,7 @@ class LmEvalWrapper(TemplateLM):
             next_idx += 1
             prompt, gen_kwargs = requests[idx].args
             sampling_params = self._get_sampling_params(gen_kwargs)
-            output = self.llm.generate_async(prompt,
+            output = self.llm.generate_async(self._prepare_prompt(prompt),
                                              sampling_params=sampling_params,
                                              streaming=self.streaming)
             return pool.submit(lambda: (idx, output.result()))
@@ -428,7 +539,8 @@ class LmEvalWrapper(TemplateLM):
                     done_count += 1
                     pbar.update(1)
                     if scorer is not None:
-                        scorer.update(requests[idx], output.outputs[0].text)
+                        scorer.update(requests[idx],
+                                      self._response_text(output))
                         scorer.maybe_log(done_count, total)
                     if next_idx < total:
                         pending.add(_submit_next(pool))
@@ -472,7 +584,7 @@ class LmEvalWrapper(TemplateLM):
                 prompt, gen_kwargs = request.args
                 sampling_params = self._get_sampling_params(gen_kwargs)
                 output = self.llm.generate_async(
-                    prompt,
+                    self._prepare_prompt(prompt),
                     sampling_params=sampling_params,
                     streaming=self.streaming)
                 results.append(output)
@@ -484,7 +596,7 @@ class LmEvalWrapper(TemplateLM):
                          disable=disable_tqdm), requests):
                 outputs.append(output.result())
                 if scorer is not None:
-                    scorer.update(request, outputs[-1].outputs[0].text)
+                    scorer.update(request, self._response_text(outputs[-1]))
                     scorer.maybe_log(len(outputs), len(requests))
 
         if self.output_dir:
@@ -499,12 +611,11 @@ class LmEvalWrapper(TemplateLM):
         logger.info(f"TRTLLM execution time: {elapsed_time:.3f} seconds.")
         profiler.reset("trtllm exec")
 
-        return [output.outputs[0].text for output in outputs]
+        return [self._response_text(output) for output in outputs]
 
 
 class MultimodalLmEvalWrapper(LmEvalWrapper):
-    """
-    Multimodal wrapper for lm-evaluation-harness that handles vision-language models.
+    """Multimodal wrapper for lm-evaluation-harness that handles vision-language models.
 
     This wrapper extends the base LmEvalWrapper to support multimodal inputs,
     particularly for tasks that require both text and image processing.
@@ -523,9 +634,9 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
                  preserve_caller_max_tokens: bool = False,
                  post_process_fn: Optional[Callable[[str], str]] = None,
                  partial_scores_every: Optional[int] = None,
-                 partial_scoring_task_dict: Optional[dict] = None):
-        """
-        Initialize the multimodal wrapper.
+                 partial_scoring_task_dict: Optional[dict] = None,
+                 reasoning_parser: Optional[str] = None):
+        """Initialize the multimodal wrapper.
 
         Args:
             llm: The language model instance (either TensorRT or PyTorch)
@@ -547,6 +658,8 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
                 path scores the post-processed text (the same string lm-eval
                 itself scores).
             partial_scoring_task_dict: See partial_scores_every.
+            reasoning_parser: Same as LmEvalWrapper; ``post_process_fn``
+                applies to the content it separates.
         """
         super().__init__(
             llm,
@@ -560,6 +673,7 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
             preserve_caller_max_tokens=preserve_caller_max_tokens,
             partial_scores_every=partial_scores_every,
             partial_scoring_task_dict=partial_scoring_task_dict,
+            reasoning_parser=reasoning_parser,
         )
 
         # NOTE: Required by lm_eval to identify this as a multimodal model
@@ -585,7 +699,19 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
             self.model_type)
 
     def _get_model_type(self, llm: PyTorchLLM) -> str:
-        """Extract model type from the model configuration."""
+        """The model type of the loaded model.
+
+        Read from the configuration the input processor was loaded with, which
+        follows the checkpoint format: a Mistral-native checkpoint is
+        ``mistral_common`` whether or not it ships a Hugging Face config.json.
+        The checkpoint's config.json otherwise.
+        """
+        processor_config = getattr(getattr(llm, "input_processor", None),
+                                   "config", None)
+        if processor_config is not None:
+            model_type = resolve_top_level_model_type(processor_config)
+            if model_type:
+                return model_type
         config_path = os.path.join(llm._hf_model_dir, 'config.json')
 
         if not os.path.exists(config_path):
@@ -609,14 +735,22 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
     def apply_chat_template(self,
                             chat_history: List[Dict[str, str]],
                             add_generation_prompt: bool = True) -> str:
-        """
-        Apply chat template to multimodal conversation history.
+        """Apply chat template to multimodal conversation history.
 
         Converts text with image placeholders into structured format expected by
         the multimodal processor.
 
         Adapted from: https://github.com/EleutherAI/lm-evaluation-harness/blob/7f04db12d2f8e7a99a0830d99eb78130e1ba2122/lm_eval/models/hf_vlms.py#L225
         """
+        if renders_from_loaded_media(self.model_type):
+            # lm-eval supplies image pixels only in generate_until, and
+            # mistral-common sizes each image's tokens from its pixels. Its
+            # cached context is a string, so keep the structured chat there
+            # and render it once the images are loaded.
+            return json.dumps({
+                "conversation": chat_history,
+                "add_generation_prompt": add_generation_prompt
+            })
         # Resolve content format once to decide whether to pre-insert
         # placeholders. OPENAI templates handle media natively, so we must
         # NOT pre-insert or the template will produce duplicates.
@@ -705,14 +839,69 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
                 getattr(self.llm.input_processor, 'processor', None)
                 or self.llm.tokenizer, {
                     **(self.chat_template_kwargs or {}),
-                    "continue_final_message":
-                    not add_generation_prompt,
+                    **_continue_final_message_kwargs(add_generation_prompt),
                 }))
         return output
 
-    def generate_until(self, requests, disable_tqdm: bool = False) -> List[str]:
+    def _render_native_mistral_chat(self, prompt: str, images) -> List[int]:
+        """Render a deferred chat with mistral-common, its images where the text has them.
+
+        The image placeholders take the images in order, across the conversation;
+        placeholders past the last image (``is_force_single_image``) are dropped,
+        and images past the last placeholder follow the last user message's text.
         """
-        Generate text responses for multimodal requests.
+        deferred = json.loads(prompt)
+        conversation, counts = [], []
+        placed = 0
+        for message in deferred["conversation"]:
+            parts = message["content"].split(LM_EVAL_DEFAULT_IMAGE_PLACEHOLDER)
+            content_parts = []
+            for index, text in enumerate(parts):
+                if text:
+                    content_parts.append(text)
+                if index < len(parts) - 1 and placed < len(images):
+                    content_parts.append({
+                        "type": "image",
+                        "media_index": placed
+                    })
+                    placed += 1
+            conversation.append(
+                ConversationMessage(role=message.get("role", "user"),
+                                    content="".join(parts),
+                                    content_parts=content_parts))
+            counts.append(sum(isinstance(part, dict) for part in content_parts))
+        if conversation and placed < len(images):
+            # mistral-common takes images in user messages only, so they do
+            # not join an assistant generation prefix.
+            target = next((index for index in reversed(range(len(conversation)))
+                           if conversation[index]["role"] == "user"),
+                          len(conversation) - 1)
+            for index in range(placed, len(images)):
+                conversation[target]["content_parts"].append({
+                    "type":
+                    "image",
+                    "media_index":
+                    index
+                })
+            counts[target] += len(images) - placed
+        return trtllm_apply_chat_template(
+            model_type=self.model_type,
+            tokenizer=self.llm.tokenizer,
+            processor=None,
+            conversation=conversation,
+            add_generation_prompt=deferred["add_generation_prompt"],
+            mm_placeholder_counts=[{
+                "[IMG]": count
+            } if count else {} for count in counts],
+            mm_data={"image": images},
+            chat_template_kwargs={
+                **(self.chat_template_kwargs or {}),
+                # A gen_prefix ends the chat with the assistant turn to continue.
+                **_continue_final_message_kwargs(deferred["add_generation_prompt"]),
+            })
+
+    def generate_until(self, requests, disable_tqdm: bool = False) -> List[str]:
+        """Generate text responses for multimodal requests.
 
         This method processes multimodal requests that include both text prompts
         and visual data (images).
@@ -736,7 +925,6 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
 
             # NOTE: For now, only this part is different from the original generate_until
             prompt, gen_kwargs, media_data = request.args
-            prompt = prompt_inputs(prompt)
 
             # NOTE: Convert RGBA format to RGB format
             if self.is_force_single_image:
@@ -747,6 +935,9 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
                     convert_image_mode(img, "RGB")
                     for img in media_data["visual"]
                 ]
+            if renders_from_loaded_media(self.model_type):
+                prompt = self._render_native_mistral_chat(prompt, images)
+            prompt = prompt_inputs(prompt)
             prompt["multi_modal_data"] = {"image": images}
 
             sampling_params = self._get_sampling_params(gen_kwargs)
@@ -765,7 +956,7 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
             # Kimi K2.5 passes strip_thinking_and_extract_mmmu_answer to
             # recover answers from <think>...</think>-wrapped outputs that
             # lm-eval's default extractor cannot parse.
-            raw = outputs[-1].outputs[0].text
+            raw = self._response_text(outputs[-1])
             text = self.post_process_fn(
                 raw) if self.post_process_fn is not None else raw
             results_text.append(text)
@@ -790,6 +981,32 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
         return results_text
 
 
+def _override_stop_strings(task_obj, stop_strings: List[str]) -> None:
+    """Replace a task's stop strings (``generation_kwargs["until"]``).
+
+    A task yaml's ``until`` list is otherwise unreachable from the CLI, and
+    some of its entries are few-shot delimiters rather than end-of-answer
+    markers: gsm8k stops on ``"Question:"``. A chat-templated 0-shot run of a
+    model that restates the question before answering then stops within the
+    first few generated tokens and scores zero, so the list has to be
+    overridable per run without editing the task yaml.
+
+    Other keys in ``generation_kwargs`` are preserved.
+    """
+    generation_kwargs = dict(task_obj.config.generation_kwargs or {})
+    generation_kwargs["until"] = list(stop_strings)
+    task_obj.set_config(key="generation_kwargs", value=generation_kwargs)
+    logger.info(
+        f"generation_kwargs['until'] overridden to {list(stop_strings)}")
+
+
+def _evaluated_samples(results: dict) -> Optional[int]:
+    """Count examples scored across all tasks after each task's sample limit."""
+    counts = results.get("n-samples")
+    return sum(count["effective"]
+               for count in counts.values()) if counts else None
+
+
 class LmEvalEvaluator(Evaluator):
 
     def __init__(self,
@@ -806,7 +1023,12 @@ class LmEvalEvaluator(Evaluator):
                  output_path: Optional[str] = None,
                  output_dir: Optional[str] = None,
                  post_process_fn: Optional[Callable[[str], str]] = None,
-                 preserve_caller_max_tokens: bool = False):
+                 preserve_caller_max_tokens: bool = False,
+                 num_fewshot: Optional[int] = None,
+                 stop_strings: Optional[List[str]] = None,
+                 shuffle_dataset: bool = True,
+                 fewshot_random_seed: Optional[int] = None,
+                 reasoning_parser: Optional[str] = None):
         try:
             import lm_eval
         except ImportError as e:
@@ -840,6 +1062,14 @@ class LmEvalEvaluator(Evaluator):
         # larger than the lm-eval task's max_gen_toks. Used by thinking
         # models (e.g. Kimi K2.5) whose CoT output exceeds the task default.
         self.preserve_caller_max_tokens = preserve_caller_max_tokens
+        # Opt-in: score outputs on the content this reasoning parser separates
+        # from the reasoning (see LmEvalWrapper).
+        self.reasoning_parser = reasoning_parser
+        # shuffle_dataset=False and fewshot_random_seed reproduce the lm-eval
+        # CLI's exemplar selection (unshuffled data, few-shot sampler seed).
+        self.shuffle_dataset = shuffle_dataset
+        self.fewshot_random_seed = (random_seed if fewshot_random_seed is None
+                                    else fewshot_random_seed)
 
         task_manager = TaskManager(
             include_path=f"{os.path.dirname(__file__)}/lm_eval_tasks")
@@ -860,13 +1090,26 @@ class LmEvalEvaluator(Evaluator):
                     }
                 else:
                     # NOTE: Few-shot random seed
-                    task_obj.set_fewshot_seed(seed=random_seed)
+                    task_obj.set_fewshot_seed(seed=self.fewshot_random_seed)
+                    # Caller override of the task yaml's shot count, the same
+                    # call lm-eval's own simple_evaluate makes. Without it a
+                    # 0-shot chat evaluation of a task whose yaml pins 5 shots
+                    # is unreachable, which is the regime a chat-distilled
+                    # speculative drafter has to be measured in.
+                    if num_fewshot is not None:
+                        task_obj.set_config(key="num_fewshot",
+                                            value=num_fewshot)
+                        logger.info(f"num_fewshot overridden to {num_fewshot}")
+                    # Caller override of the task yaml's stop strings.
+                    if stop_strings is not None:
+                        _override_stop_strings(task_obj, stop_strings)
                     adjusted_task_dict[task_name] = task_obj
 
                     # NOTE: Shuffle dataset
-                    data = adjusted_task_dict[task_name].dataset
-                    for split in data.keys():
-                        data[split] = data[split].shuffle(random_seed)
+                    if self.shuffle_dataset:
+                        data = adjusted_task_dict[task_name].dataset
+                        for split in data.keys():
+                            data[split] = data[split].shuffle(random_seed)
 
             return adjusted_task_dict
 
@@ -959,6 +1202,7 @@ class LmEvalEvaluator(Evaluator):
             partial_scores_every=partial_scores_every,
             partial_scoring_task_dict=self.task_dict
             if partial_scores_every else None,
+            reasoning_parser=self.reasoning_parser,
         )
         # post_process_fn / preserve_caller_max_tokens only consumed by multimodal.
         if self.MULTIMODAL:
@@ -998,10 +1242,11 @@ class LmEvalEvaluator(Evaluator):
                 [acc for m, acc in scores.items() if "_stderr" not in m])
             logger.info(
                 f"lm-eval {self.task_name} average accuracy: {result_acc:.2f}")
+        self.evaluated_samples = _evaluated_samples(results)
         return result_acc
 
     @classmethod
-    def command_harness(cls, ctx, **kwargs):
+    def command_harness(cls, ctx, **kwargs) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
 
         # Resolve the post-processor: accept a callable (already-bound) or a
@@ -1020,12 +1265,16 @@ class LmEvalEvaluator(Evaluator):
                     f"Unknown --post_process_fn={post_process_fn!r}; expected "
                     "'strip_thinking_mmmu' or 'kimi_k3_mmmu'.")
 
+        # Each CLI subclass supplies task_name in its constructor.
+        # pyrefly: ignore [missing-argument]
         evaluator = cls(
             dataset_path=kwargs.pop("dataset_path", None),
             num_samples=kwargs.pop("num_samples", None),
             random_seed=kwargs.pop("random_seed", 0),
             apply_chat_template=kwargs.pop("apply_chat_template", False),
             fewshot_as_multiturn=kwargs.pop("fewshot_as_multiturn", False),
+            num_fewshot=kwargs.pop("num_fewshot", None),
+            stop_strings=kwargs.pop("stop_strings", None),
             system_prompt=kwargs.pop("system_prompt", None),
             is_multimodal=kwargs.pop("is_multimodal", False),
             chat_template_kwargs=kwargs.pop("chat_template_kwargs", None),
@@ -1059,10 +1308,32 @@ class LmEvalEvaluator(Evaluator):
             truncate_prompt_tokens=kwargs.pop("max_input_length"),
             stop=kwargs.pop("stop", None),
             **sp_kwargs)
-        evaluator.evaluate(llm,
-                           sampling_params,
-                           sampling_override=sampling_override)
+        score = evaluator.evaluate(llm,
+                                   sampling_params,
+                                   sampling_override=sampling_override)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples
+
+
+def _parse_stop_strings(ctx, param, value):
+    """Parse the ``--stop_strings`` CLI value into a list of strings.
+
+    The value must be a JSON list whose members are all strings, e.g.
+    ``'["</s>", "<|im_end|>"]'``. Anything else (a JSON string, object, or a
+    list with a non-string member) is rejected so the evaluator never stops on
+    individual characters.
+    """
+    if not value:
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as e:
+        raise click.BadParameter(f"must be valid JSON: {e}")
+    if not isinstance(parsed, list) or not all(
+            isinstance(s, str) for s in parsed):
+        raise click.BadParameter("must be a JSON list of strings, e.g. "
+                                 '\'["</s>", "<|im_end|>"]\'')
+    return parsed
 
 
 class GSM8K(LmEvalEvaluator):
@@ -1101,6 +1372,12 @@ class GSM8K(LmEvalEvaluator):
                   is_flag=True,
                   default=False,
                   help="Apply fewshot as multiturn.")
+    @click.option("--num_fewshot",
+                  type=int,
+                  default=None,
+                  help="Override the task yaml's shot count. Use 0 with "
+                  "--apply_chat_template for a single-question chat "
+                  "evaluation.")
     @click.option("--system_prompt",
                   type=str,
                   default=None,
@@ -1130,6 +1407,16 @@ class GSM8K(LmEvalEvaluator):
                   type=int,
                   default=None,
                   help="Random seed for generation sampling.")
+    @click.option(
+        "--stop_strings",
+        type=str,
+        default=None,
+        callback=_parse_stop_strings,
+        help='Replace the task yaml\'s stop strings, as a JSON list, e.g. '
+        '\'["</s>", "<|im_end|>"]\'. GSM8K\'s yaml stops on "Question:", a '
+        'few-shot delimiter; in a chat-templated 0-shot run a model that '
+        'restates the question before answering stops within the first few '
+        'tokens and scores zero.')
     @click.option("--log_samples",
                   is_flag=True,
                   default=False,
@@ -1144,12 +1431,132 @@ class GSM8K(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        GSM8K.command_harness(ctx, **kwargs)
+        return GSM8K.command_harness(ctx, **kwargs)
+
+
+class GSM8KInferenceX(LmEvalEvaluator):
+    """GSM8K under the InferenceX (formerly InferenceMAX) protocol.
+
+    Mirrors SemiAnalysisAI/InferenceX (infx/evals/gsm8k.yaml + run_lm_eval):
+    chat template with the 5 exemplars in the single user turn (InferenceX
+    passes --apply_chat_template but not --fewshot_as_multiturn), the
+    documented 12288-token eval-only generation budget, strict "#### N"
+    extraction, and lm-eval's default exemplar selection (unshuffled data,
+    few-shot seed 1234), so scores are comparable to
+    inferencex.semianalysis.com/evaluation. Thinking mode follows the chat
+    template default unless chat_template_kwargs sets it; InferenceX serves
+    with thinking enabled where the framework offers a server-side default.
+    The answer filter sees the raw generation, whereas a served InferenceX
+    run scores the reasoning-parsed content; this only matters if a model
+    writes "#### N" inside its thinking.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("apply_chat_template", True)
+        kwargs.setdefault("fewshot_as_multiturn", False)
+        kwargs.setdefault("shuffle_dataset", False)
+        kwargs.setdefault("fewshot_random_seed", 1234)
+        super().__init__("gsm8k_inferencex", **kwargs)
+
+    @click.command("gsm8k_inferencex")
+    @click.option("--dataset_path",
+                  type=str,
+                  default=None,
+                  help="The path to GSM8K dataset. "
+                  "If unspecified, the dataset is downloaded from HF hub.")
+    @click.option(
+        "--num_samples",
+        type=int,
+        default=None,
+        help="Number of samples to run the evaluation; None means full dataset."
+    )
+    @click.option("--random_seed",
+                  type=int,
+                  default=0,
+                  help="Random seed; data order is fixed under this protocol.")
+    @click.option("--apply_chat_template",
+                  type=click.BOOL,
+                  default=True,
+                  help="Whether to apply chat template.")
+    @click.option(
+        "--chat_template_kwargs",
+        type=str,
+        default=None,
+        callback=lambda ctx, param, value: json.loads(value) if value else None,
+        help=
+        'Chat template kwargs as JSON string, e.g., \'{"thinking_budget": 0}\'')
+    @click.option("--fewshot_as_multiturn",
+                  type=click.BOOL,
+                  default=False,
+                  help="Apply fewshot as multiturn. InferenceX keeps the "
+                  "exemplars in the single user turn.")
+    @click.option("--num_fewshot",
+                  type=int,
+                  default=None,
+                  help="Override the task yaml's shot count. Use 0 with "
+                  "--apply_chat_template for a single-question chat "
+                  "evaluation.")
+    @click.option("--system_prompt",
+                  type=str,
+                  default=None,
+                  help="System prompt.")
+    @click.option("--max_input_length",
+                  type=int,
+                  default=4096,
+                  help="Maximum prompt length.")
+    @click.option("--max_output_length",
+                  type=int,
+                  default=12288,
+                  help="Maximum generation length.")
+    @click.option("--temperature",
+                  type=float,
+                  default=None,
+                  help="Sampling temperature. Overrides task yaml gen_kwargs.")
+    @click.option(
+        "--top_p",
+        type=float,
+        default=None,
+        help="Nucleus sampling top_p. Overrides task yaml gen_kwargs.")
+    @click.option("--top_k",
+                  type=int,
+                  default=None,
+                  help="Top-k sampling. Overrides task yaml gen_kwargs.")
+    @click.option("--sampling_seed",
+                  type=int,
+                  default=None,
+                  help="Random seed for generation sampling.")
+    @click.option(
+        "--stop_strings",
+        type=str,
+        default=None,
+        callback=_parse_stop_strings,
+        help='Replace the task yaml\'s stop strings, as a JSON list, e.g. '
+        '\'["</s>", "<|im_end|>"]\'.')
+    @click.option("--log_samples",
+                  is_flag=True,
+                  default=False,
+                  help="Log sample outputs for debugging.")
+    @click.option("--output_path",
+                  type=str,
+                  default=None,
+                  help="Path to save evaluation results.")
+    @click.option("--output_dir",
+                  type=str,
+                  default=None,
+                  help="Directory to save the task infos.")
+    @click.pass_context
+    @staticmethod
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        if kwargs.get("fewshot_as_multiturn", False):
+            assert kwargs.get(
+                "apply_chat_template", False
+            ), "apply_chat_template must be True when fewshot_as_multiturn is True"
+        return GSM8KInferenceX.command_harness(ctx, **kwargs)
 
 
 class GPQADiamond(LmEvalEvaluator):
@@ -1228,8 +1635,8 @@ class GPQADiamond(LmEvalEvaluator):
                   "(per-request; does not affect dataset order).")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
-        GPQADiamond.command_harness(ctx, **kwargs)
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        return GPQADiamond.command_harness(ctx, **kwargs)
 
 
 class GPQAMain(LmEvalEvaluator):
@@ -1308,8 +1715,8 @@ class GPQAMain(LmEvalEvaluator):
                   "(per-request; does not affect dataset order).")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
-        GPQAMain.command_harness(ctx, **kwargs)
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        return GPQAMain.command_harness(ctx, **kwargs)
 
 
 class GPQAExtended(LmEvalEvaluator):
@@ -1388,8 +1795,8 @@ class GPQAExtended(LmEvalEvaluator):
                   "(per-request; does not affect dataset order).")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
-        GPQAExtended.command_harness(ctx, **kwargs)
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        return GPQAExtended.command_harness(ctx, **kwargs)
 
 
 class MMMUPro(LmEvalEvaluator):
@@ -1495,14 +1902,14 @@ class MMMUPro(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         kwargs["is_multimodal"] = True
         kwargs["apply_chat_template"] = True
         kwargs["stop"] = "<|endoftext|>"
-        MMMUPro.command_harness(ctx, **kwargs)
+        return MMMUPro.command_harness(ctx, **kwargs)
 
     @classmethod
-    def command_harness(cls, ctx, **kwargs):
+    def command_harness(cls, ctx, **kwargs) -> tuple[float, Optional[int]]:
         llm = ctx.obj
         subset = kwargs.pop("subset", "standard_10")
 
@@ -1540,10 +1947,11 @@ class MMMUPro(LmEvalEvaluator):
             truncate_prompt_tokens=kwargs.pop("max_input_length"),
             stop=kwargs.pop("stop", None),
             **sp_kwargs)
-        evaluator.evaluate(llm,
-                           sampling_params,
-                           sampling_override=sampling_override)
+        score = evaluator.evaluate(llm,
+                                   sampling_params,
+                                   sampling_override=sampling_override)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples
 
 
 class MMMU(LmEvalEvaluator):
@@ -1629,18 +2037,17 @@ class MMMU(LmEvalEvaluator):
         "strip_thinking cascade when no channel is present.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         # NOTE: MMMU is a multimodal task, so we need to set the is_multimodal and apply_chat_template flags to True
         kwargs["is_multimodal"] = True
         kwargs["apply_chat_template"] = True
         kwargs[
             "stop"] = "<|endoftext|>"  # NOTE: https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/mmmu/_template_yaml#L10
-        MMMU.command_harness(ctx, **kwargs)
+        return MMMU.command_harness(ctx, **kwargs)
 
 
 class LongBenchV1(LmEvalEvaluator):
-    """
-    LongBench v1 evaluation via lm-evaluation-harness.
+    """LongBench v1 evaluation via lm-evaluation-harness.
 
     Notes:
       - In lm-eval, `longbench` is typically a *group task* that expands into many
@@ -1650,7 +2057,8 @@ class LongBenchV1(LmEvalEvaluator):
     """
 
     def __init__(self, **kwargs):
-        super().__init__("longbench", **kwargs)
+        with _replace_fuzzywuzzy_with_rapidfuzz():
+            super().__init__("longbench", **kwargs)
 
     @staticmethod
     def _flatten_task_dict(task_dict: dict) -> List[str]:
@@ -1666,8 +2074,7 @@ class LongBenchV1(LmEvalEvaluator):
     def _get_group_score(metrics: Dict[str, Any],
                          *,
                          preferred_filter: str = "none") -> Optional[float]:
-        """
-        lm-eval stores group metrics as "<metric>,<filter>" (e.g., "score,none").
+        """lm-eval stores group metrics as "<metric>,<filter>" (e.g., "score,none").
         Prefer "score,none" (matches printed table), otherwise accept any
         "score,<filter>" key.
         """
@@ -1740,6 +2147,7 @@ class LongBenchV1(LmEvalEvaluator):
         logger.info(
             f"lm-eval {self.task_name} average 'score' across {len(subgroup_scores)} subgroups: {result_acc:.2f}"
         )
+        self.evaluated_samples = _evaluated_samples(results)
         return result_acc
 
     @click.command("longbench_v1")
@@ -1790,7 +2198,7 @@ class LongBenchV1(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
 
         evaluator = LongBenchV1(
@@ -1807,8 +2215,9 @@ class LongBenchV1(LmEvalEvaluator):
         # Let lm-eval task configs control sampling via gen_kwargs.
         sampling_params = None
 
-        evaluator.evaluate(llm, sampling_params)
+        score = evaluator.evaluate(llm, sampling_params)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples
 
 
 class AIME2026(LmEvalEvaluator):
@@ -1926,12 +2335,12 @@ class AIME2026(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        AIME2026.command_harness(ctx, **kwargs)
+        return AIME2026.command_harness(ctx, **kwargs)
 
 
 class AIME2025(LmEvalEvaluator):
@@ -2043,9 +2452,9 @@ class AIME2025(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        AIME2025.command_harness(ctx, **kwargs)
+        return AIME2025.command_harness(ctx, **kwargs)

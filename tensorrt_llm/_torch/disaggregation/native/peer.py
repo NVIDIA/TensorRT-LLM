@@ -15,7 +15,7 @@
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple, Union, overload
 
 import numpy as np
 
@@ -24,21 +24,36 @@ from tensorrt_llm._torch.disaggregation.base.region import RegionMapperBase
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxTransferLayout
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
-from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import (
-    AttentionLayerGroup,
+    CacheKind,
+    KVCachePageTable,
     MapperKind,
     PoolView,
 )
 from tensorrt_llm._torch.disaggregation.resource.utils import (
+    find_rank_overlap,
+    get_global_layer_ids,
     get_layer_byte_ranges,
     get_layer_to_layer_group,
     get_pool_view_global_layer_ids,
+    is_standalone_draft_group,
 )
 
 # Type alias for (lg_idx, pool_idx) pair
 LGPoolKey = Tuple[int, int]
+
+
+def _standalone_draft_layer_ids(table: KVCachePageTable | None) -> set[int]:
+    if table is None:
+        return set()
+    return {
+        layer_id
+        for group in table.layer_groups
+        if is_standalone_draft_group(group)
+        for layer_id in get_global_layer_ids(group)
+    }
 
 
 @dataclass
@@ -49,19 +64,44 @@ class PeerOverlap:
     duplicate_head_factor: int = 1
     peer_duplicate_head_factor: int = 1
     ranks: List[int] = field(default_factory=list)
+    # Duplication factors of the matched head-sharded view pairs whose factors
+    # differ from the rank-wide ones above, keyed by (self layer group, self
+    # pool view). Views without an entry use the rank-wide factors.
+    view_duplicate_head_factors: Dict["LGPoolKey", Tuple[int, int]] = field(default_factory=dict)
+
+    def duplicate_head_factors_for(self, pool_key: "LGPoolKey") -> Tuple[int, int]:
+        """(self, peer) duplication factors of one view pair."""
+        return self.view_duplicate_head_factors.get(
+            pool_key, (self.duplicate_head_factor, self.peer_duplicate_head_factor)
+        )
 
 
 class PeerRegistrar:
-    def __init__(self, self_rank_info: RankInfo, self_extractor: KVRegionExtractorV1):
+    # Registry: CacheKind -> PolicyClass. Add new layer types here. The
+    # policy owns every mapper kind of its life cycle and picks the mapper
+    # per view in build_mapper.
+    _POLICY_CLASSES = {
+        CacheKind.PAGED: AttentionPolicy,
+        CacheKind.STATE: MambaPolicy,
+    }
+
+    def __init__(
+        self,
+        self_rank_info: RankInfo,
+        self_extractor: KVRegionExtractorV1,
+        *,
+        requires_embedded_dspark_kv_match: bool = False,
+    ) -> None:
         self._ri = self_rank_info
-        self._attention_policy = AttentionPolicy(self_rank_info)
+        self._requires_embedded_dspark_kv_match = requires_embedded_dspark_kv_match
+        self._policies: Dict[CacheKind, Union[AttentionPolicy, MambaPolicy]] = {}
         self._peer_ri_cache: Dict[str, RankInfo] = {}
         self._kv_map_cache: Dict[
             tuple, RegionMapperBase
         ] = {}  # key: (peer_key, self_lg_pool_key, peer_lg_pool_key)
         self._self_ext_cache = self_extractor
         self._peer_ext_cache: Dict[str, KVRegionExtractorV1] = {}
-        self._overlap_cache: Dict[str, PeerOverlap] = {}
+        self._overlap_cache: dict[tuple[str, int, int], PeerOverlap] = {}
         self._aux_transfer_layout_cache: Dict[str, AuxTransferLayout] = {}
         self._lg_pool_mapping_cache: Dict[
             str, Dict[LGPoolKey, LGPoolKey]
@@ -80,32 +120,35 @@ class PeerRegistrar:
         extractor = KVRegionExtractorV1(peer_ri.page_table)
         self._peer_ext_cache[key] = extractor
 
-        head_match, _ = self._attention_policy.head_match(peer_ri)
-        if not head_match:
-            self_page_table = self._self_ext_cache.page_table
-            nhd_fragments_per_token = sum(
-                len(
-                    self_page_table.layer_groups[layer_group_id].pool_views[pool_idx].buffer_entries
-                )
-                for layer_group_id, pool_idx in self.get_pool_mapping(peer_ri)
-                if self_page_table.layer_groups[layer_group_id].pool_views[pool_idx].mapper_kind
-                == MapperKind.NHD
+        policy = self._get_policy(CacheKind.PAGED)
+        self_page_table = self._self_ext_cache.page_table
+        nhd_fragments_per_token = 0
+        nhd_heads: set[tuple[int, int]] = set()
+        for (layer_group_id, pool_idx), (peer_lg, peer_pi) in self.get_pool_mapping(
+            peer_ri
+        ).items():
+            self_pv = self_page_table.layer_groups[layer_group_id].pool_views[pool_idx]
+            if self_pv.mapper_kind != MapperKind.NHD:
+                continue
+            peer_pv = peer_ri.page_table.layer_groups[peer_lg].pool_views[peer_pi]
+            if policy.head_match(peer_ri, self_pv, peer_pv)[0]:
+                continue
+            nhd_fragments_per_token += len(self_pv.buffer_entries)
+            nhd_heads.add((policy.view_kv_heads(self_pv), policy.view_kv_heads(peer_pv)))
+        if nhd_fragments_per_token:
+            heads_text = ", ".join(
+                f"local_kv_heads={local}, peer_kv_heads={peer}" for local, peer in sorted(nhd_heads)
             )
-            if nhd_fragments_per_token:
-                local_heads = self._ri.attention.kv_heads_per_rank
-                peer_heads = peer_ri.attention.kv_heads_per_rank
-                logger.warning_once(
-                    "NHD head-mismatched disaggregated KV transfer has no "
-                    "contiguous staging path and will emit approximately "
-                    f"{nhd_fragments_per_token} NIXL descriptors per transferred "
-                    "token per peer, excluding block-level replicated pools "
-                    f"(local_kv_heads={local_heads}, peer_kv_heads={peer_heads}). "
-                    "Long-context TEP/DEP transfers may have high latency.",
-                    key=(
-                        "native-nhd-head-mismatch-"
-                        f"{local_heads}-{peer_heads}-{nhd_fragments_per_token}"
-                    ),
-                )
+            heads_key = "_".join(f"{local}-{peer}" for local, peer in sorted(nhd_heads))
+            logger.warning_once(
+                "NHD head-mismatched disaggregated KV transfer has no "
+                "contiguous staging path and will emit approximately "
+                f"{nhd_fragments_per_token} NIXL descriptors per transferred "
+                "token per peer, excluding block-level replicated pools "
+                f"({heads_text}). "
+                "Long-context TEP/DEP transfers may have high latency.",
+                key=f"native-nhd-head-mismatch-{heads_key}-{nhd_fragments_per_token}",
+            )
 
     def peer_extractor(self, peer_name: str, peer_rank: int) -> KVRegionExtractorV1:
         return self._peer_ext_cache[self._unique_key(peer_name, peer_rank)]
@@ -149,19 +192,98 @@ class PeerRegistrar:
     def _unique_key(self, name: str, rank: int) -> str:
         return name + str(rank)
 
+    def validate_bounded_replay_compatible(self, peer_ri: RankInfo) -> None:
+        """Require the same generation replay mode on both peers."""
+        if self._ri.bounded_replay_on_generation != peer_ri.bounded_replay_on_generation:
+            raise ValueError(
+                "PeerRegistrar: bounded_replay_on_generation must match between peers "
+                f"(local={self._ri.bounded_replay_on_generation}, "
+                f"peer={peer_ri.bounded_replay_on_generation})."
+            )
+
+    def validate_swa_scale_compatible(self, peer_ri: RankInfo) -> None:
+        """Require the same storage scale for CSA2 swa_fp8 SWA rows on both peers.
+
+        Those rows hold E4M3(x / 2**e) at one process-wide exponent (``TRTLLM_CSA2_SWA_FP8_AMAX``)
+        and carry no scale, so rows sent at another exponent have the right size but decode to
+        wrong values. A peer with scaled SWA records instead (another ``kv_cache_config.dtype``)
+        has rows of another size, which ``validate_replicated_region_sizes`` rejects.
+        """
+        local, peer = self._ri.swa_fp8_scale_exponent, peer_ri.swa_fp8_scale_exponent
+        if local is None or peer is None or local == peer:
+            return
+        raise ValueError(
+            "PeerRegistrar: CSA2 swa_fp8 SWA rows use storage-scale exponent "
+            f"local={local}, peer={peer}; set TRTLLM_CSA2_SWA_FP8_AMAX identically on every worker"
+        )
+
+    def validate_draft_layers_compatible(self, peer_ri: RankInfo) -> None:
+        """Raise ValueError when the peers' shared draft KV layouts disagree.
+
+        Both sides run it: the sender when it registers a receiver, and the
+        receiver before it registers with a sender, so a mismatch fails the
+        receiver's requests instead of leaving them waiting for KV.
+        """
+        if self._ri.num_draft_layers != peer_ri.num_draft_layers:
+            # The layer-count tolerance in _check_peer_compatible would transfer
+            # only the target layers and leave the drafter's prompt KV unset on
+            # the receiver.
+            mismatch = (
+                "PeerRegistrar: unified draft KV layer count differs "
+                f"(local={self._ri.num_draft_layers}, peer={peer_ri.num_draft_layers}). "
+            )
+            if self._requires_embedded_dspark_kv_match:
+                raise ValueError(
+                    mismatch
+                    + "DeepSeek-V4.1 keeps embedded DSpark KV in the target's KV cache manager. "
+                    "Enable the same DSpark configuration on both workers or disable it on both. "
+                    "Run the same TensorRT-LLM release on every worker."
+                )
+            raise ValueError(
+                mismatch + "Both peers must use the same speculative decoding KV cache layout: "
+                "give both workers the same speculative_config and set "
+                "TRTLLM_DISAGG_SHARED_DRAFT_KV identically on both "
+                "(TRTLLM_DISAGG_SHARED_DRAFT_KV=0 on every worker keeps a separate draft "
+                "KV cache); if the 'auto' setting resolved differently on the two "
+                "workers, check the shared-draft-KV decision logged at startup."
+            )
+        if self._ri.num_draft_layers and self._ri.draft_kv_dtype != peer_ri.draft_kv_dtype:
+            # The drafter declares its pool dtype (draft_kv_dtype); bytes of
+            # one dtype read as another are garbage, not a transfer error.
+            raise ValueError(
+                "PeerRegistrar: unified draft KV dtype differs "
+                f"(local={self._ri.draft_kv_dtype}, peer={peer_ri.draft_kv_dtype}); "
+                "both peers must load the same drafter."
+            )
+        # Appended draft layers carry the target's KV heads per rank, so they
+        # move with the target's head mapping only when both sides shard heads
+        # alike. A K-only (MLA) cache keeps the whole latent on every rank, and
+        # a manager hosting draft layers reshards them by their own views.
+        if (
+            self._ri.num_draft_layers
+            and not (self._ri.attention.is_mla and peer_ri.attention.is_mla)
+            and not (
+                self._ri.draft_layers_reshard_across_tp and peer_ri.draft_layers_reshard_across_tp
+            )
+            and self._ri.tp_size_per_dp_group != peer_ri.tp_size_per_dp_group
+        ):
+            raise ValueError(
+                "PeerRegistrar: a shared draft KV cache needs the same attention TP size "
+                f"(local={self._ri.tp_size_per_dp_group}, peer={peer_ri.tp_size_per_dp_group}); "
+                "unset TRTLLM_DISAGG_SHARED_DRAFT_KV or shard attention alike on both workers."
+            )
+
     def _check_peer_compatible(self, peer_ri: RankInfo) -> bool:
-        if not self._attention_policy.check_peer_compatible(peer_ri):
+        # Wire-format gate first: a peer on another protocol version cannot be
+        # trusted on any other field. Raises ValueError naming both versions.
+        validate_protocol_version(peer_ri)
+        self.validate_dkv_topology(peer_ri)
+        self.validate_bounded_replay_compatible(peer_ri)
+        self.validate_swa_scale_compatible(peer_ri)
+        if not self._get_policy(CacheKind.PAGED).check_peer_compatible(peer_ri):
             return False
 
-        # Recurrent-state (Mamba/KDA) layout gate. Raises ValueError with a
-        # field-level diagnostic instead of returning False, so the precise
-        # mismatch reaches the caller of register().
-        MambaPolicy.validate_peer_compatible(
-            self._ri,
-            peer_ri,
-            self._self_ext_cache.page_table if self._self_ext_cache is not None else None,
-            peer_ri.page_table,
-        )
+        self.validate_cache_layout(peer_ri)
 
         self_layers = sum(self._ri.layer_num_per_pp)
         peer_layers = sum(peer_ri.layer_num_per_pp)
@@ -176,6 +298,114 @@ class PeerRegistrar:
             )
 
         return True
+
+    def validate_cache_layout(self, peer_ri: RankInfo) -> None:
+        """Check the cache layout at both ends of the registration handshake."""
+        # The head mappers split each larger shard into a whole number of smaller shards.
+        local_tp = self._ri.tp_size_per_dp_group
+        peer_tp = peer_ri.tp_size_per_dp_group
+        if max(local_tp, peer_tp) % min(local_tp, peer_tp):
+            raise ValueError(
+                f"Transfer TP group sizes must divide one another (local={local_tp}, peer={peer_tp})"
+            )
+        self_page_table = (
+            self._self_ext_cache.page_table if self._self_ext_cache is not None else None
+        )
+        MambaPolicy.validate_peer_compatible(
+            self._ri,
+            peer_ri,
+            self_page_table,
+            peer_ri.page_table,
+        )
+        # Draft views describe physical pages; a Helix ledger block spans several of them.
+        AttentionPolicy.validate_peer_compatible(
+            self_page_table,
+            peer_ri.page_table,
+            getattr(self._ri.attention, "tokens_per_block", None),
+            getattr(peer_ri.attention, "tokens_per_block", None),
+        )
+        self.validate_draft_layers_compatible(peer_ri)
+        # Only single-stage peers expose the complete set of draft layers on each rank.
+        if self._ri.pp_size == peer_ri.pp_size == 1:
+            local_ids = _standalone_draft_layer_ids(self_page_table)
+            peer_ids = _standalone_draft_layer_ids(peer_ri.page_table)
+            if local_ids != peer_ids:
+                raise ValueError(
+                    "Standalone draft layer IDs differ "
+                    f"(local={sorted(local_ids)}, peer={sorted(peer_ids)})"
+                )
+        self.validate_view_head_geometry(peer_ri)
+        self.validate_replicated_region_sizes(peer_ri)
+
+    def validate_replicated_region_sizes(self, peer_ri: RankInfo) -> None:
+        """Require each replicated paged view to hold the same layer regions on both sides.
+
+        A ring view may size its ring differently but not its slots; any other replicated
+        view is copied region for region (``ReplicatedMapper``), so a peer whose regions
+        differ, such as one with another KV cache dtype, could never transfer them and is
+        rejected here instead of on its first transfer.
+        """
+        self_page_table = self._self_ext_cache.page_table
+        peer_page_table = peer_ri.page_table
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+            layer_group = self_page_table.layer_groups[self_lg]
+            self_pv = layer_group.pool_views[self_pi]
+            if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind != MapperKind.REPLICATED:
+                continue
+            peer_pv = peer_page_table.layer_groups[peer_lg].pool_views[peer_pi]
+            self_ring = getattr(self_pv, "ring_slot_bytes", None)
+            peer_ring = getattr(peer_pv, "ring_slot_bytes", None)
+            if self_ring or peer_ring:
+                what, local, peer = "ring slot bytes", self_ring, peer_ring
+            else:
+                what = "bytes per layer"
+                local = get_layer_byte_ranges(self_pv)[1]
+                peer = get_layer_byte_ranges(peer_pv)[1]
+            if local != peer:
+                raise ValueError(
+                    f"PeerRegistrar: replicated view {sorted(self_pv.pool_role)} holds {local} "
+                    f"{what} locally and {peer} on the peer; both workers need the same cache "
+                    "layout (for example the same kv_cache_config.dtype)"
+                )
+
+    def validate_view_head_geometry(self, peer_ri: RankInfo) -> None:
+        """Require matching per-view head geometry before registering the peer."""
+        self_page_table = self._self_ext_cache.page_table
+        peer_page_table = peer_ri.page_table
+        policy = self._get_policy(CacheKind.PAGED)
+        assert isinstance(policy, AttentionPolicy)
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+            layer_group = self_page_table.layer_groups[self_lg]
+            self_pv = layer_group.pool_views[self_pi]
+            if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:
+                continue
+            peer_group = peer_page_table.layer_groups[peer_lg]
+            peer_pv = peer_group.pool_views[peer_pi]
+            policy.validate_view_head_range(peer_ri, layer_group, peer_group, self_pv, peer_pv)
+            if is_standalone_draft_group(layer_group):
+                # Draft compatibility compares bytes per physical token across ledger sizes.
+                continue
+            bytes_per_head = []
+            for side, lg_idx, pi, pool_view in (
+                ("local", self_lg, self_pi, self_pv),
+                ("peer", peer_lg, peer_pi, peer_pv),
+            ):
+                heads = policy.view_kv_heads(pool_view)
+                buffers = self._get_buffers_per_layer(pool_view, layer_group_id=lg_idx, pool_idx=pi)
+                layer_bytes = get_layer_byte_ranges(pool_view)[1]
+                if heads <= 0 or layer_bytes % (buffers * heads) != 0:
+                    raise ValueError(
+                        f"PeerRegistrar: the {side} view {sorted(pool_view.pool_role)} holds "
+                        f"{layer_bytes} bytes per layer, not a multiple of {buffers} buffers x "
+                        f"{heads} KV heads"
+                    )
+                bytes_per_head.append(layer_bytes // (buffers * heads))
+            if bytes_per_head[0] != bytes_per_head[1]:
+                raise ValueError(
+                    "PeerRegistrar: bytes per KV head differ for view "
+                    f"{sorted(self_pv.pool_role)} (local={bytes_per_head[0]}, "
+                    f"peer={bytes_per_head[1]})"
+                )
 
     def get_pool_mapping(self, peer_ri: RankInfo) -> Dict[LGPoolKey, LGPoolKey]:
         """Get mapping from (self_lg_idx, self_pool_idx) -> (peer_lg_idx, peer_pool_idx).
@@ -212,10 +442,19 @@ class PeerRegistrar:
             self._lg_pool_mapping_cache[key] = mapping
             return mapping
 
-        peer_layer_to_group = get_layer_to_layer_group(peer_pt)
+        # Build kind-specific peer layer-to-group mappings lazily. In hybrid
+        # models (e.g. Qwen3Next) a global_layer_id may appear in both a
+        # PAGED and a STATE layer group, so the lookup must be scoped to
+        # the same CacheKind as self's layer group.
+        _peer_l2g_cache: Dict[CacheKind, Dict[int, int]] = {}
+
+        def _peer_l2g(kind: CacheKind) -> Dict[int, int]:
+            if kind not in _peer_l2g_cache:
+                _peer_l2g_cache[kind] = get_layer_to_layer_group(peer_pt, kind)
+            return _peer_l2g_cache[kind]
 
         for self_lg_idx, self_lg in enumerate(self_pt.layer_groups):
-            if not isinstance(self_lg, AttentionLayerGroup):
+            if self_lg.kind not in (CacheKind.PAGED, CacheKind.STATE):
                 continue
             for self_pi, self_pv in enumerate(self_lg.pool_views):
                 # Every view carries buffer_entries, so a view's exact layer
@@ -239,6 +478,7 @@ class PeerRegistrar:
                 # multi-LG hit therefore means the two peers group layers
                 # differently (unsupported topology), and we fail loudly instead
                 # of silently transferring only the first LG's overlap.
+                peer_layer_to_group = _peer_l2g(self_lg.kind)
                 peer_lg_indices = {
                     peer_layer_to_group[g] for g in pv_global_ids if g in peer_layer_to_group
                 }
@@ -268,7 +508,7 @@ class PeerRegistrar:
                 # overlapping layer set; other same-role peer pools cover
                 # disjoint layers and fall out via the overlap filter.
                 self_layer_set = set(pv_global_ids)
-                matched_peer_pi = None
+                candidates = []
                 for peer_pi, peer_pv in enumerate(peer_lg.pool_views):
                     if peer_pv.pool_role != self_pv.pool_role:
                         continue
@@ -282,14 +522,70 @@ class PeerRegistrar:
                             f"(local={self_pv.mapper_kind.name}, "
                             f"peer={peer_pv.mapper_kind.name}, peer_pool={peer_pi})"
                         )
-                    matched_peer_pi = peer_pi
-                    break
+                    candidates.append((peer_pi, set(peer_global_ids)))
 
-                if matched_peer_pi is not None:
-                    mapping[(self_lg_idx, self_pi)] = (peer_lg_idx, matched_peer_pi)
+                if not candidates:
+                    unmatched = [
+                        sorted(peer_pv.pool_role)
+                        for peer_pv in peer_lg.pool_views
+                        if self_layer_set & set(get_pool_view_global_layer_ids(peer_pv, peer_lg))
+                    ]
+                    if unmatched:
+                        raise ValueError(
+                            "PeerRegistrar.get_pool_mapping: pool view "
+                            f"(lg={self_lg_idx}, pool={self_pi}, role={sorted(self_pv.pool_role)}) "
+                            f"has no peer view with the same roles; the peer holds those layers "
+                            f"as {unmatched}"
+                        )
+                    continue
+                # The pairing must be exact: one view per side carrying the
+                # same layers of the role. A self view split over several peer
+                # views (or the reverse) means the peers partition their
+                # layers differently, e.g. target and draft layers pooled
+                # together on one side only; matching the first candidate would
+                # silently drop the rest of the layers.
+                if len(candidates) > 1:
+                    raise ValueError(
+                        "PeerRegistrar.get_pool_mapping: pool view "
+                        f"(lg={self_lg_idx}, pool={self_pi}, role={sorted(self_pv.pool_role)}) "
+                        f"overlaps several peer views {[pi for pi, _ in candidates]}; "
+                        "the peers split their layers into views differently"
+                    )
+                matched_peer_pi, peer_layer_set = candidates[0]
+                self_other_layers = {
+                    gid
+                    for other_pi, other_pv in enumerate(self_lg.pool_views)
+                    if other_pi != self_pi and other_pv.pool_role == self_pv.pool_role
+                    for gid in get_pool_view_global_layer_ids(other_pv, self_lg)
+                }
+                misplaced = (peer_layer_set & self_other_layers) - self_layer_set
+                if misplaced:
+                    raise ValueError(
+                        "PeerRegistrar.get_pool_mapping: peer view "
+                        f"(lg={peer_lg_idx}, pool={matched_peer_pi}) also holds layers "
+                        f"{sorted(misplaced)} that this rank keeps in another view of role "
+                        f"{sorted(self_pv.pool_role)}; the peers split their layers into "
+                        "views differently"
+                    )
+                mapping[(self_lg_idx, self_pi)] = (peer_lg_idx, matched_peer_pi)
 
         self._lg_pool_mapping_cache[key] = mapping
         return mapping
+
+    @overload
+    def _get_policy(self, kind: Literal[CacheKind.PAGED]) -> AttentionPolicy: ...
+
+    @overload
+    def _get_policy(self, kind: Literal[CacheKind.STATE]) -> MambaPolicy: ...
+
+    @overload
+    def _get_policy(self, kind: CacheKind) -> Union[AttentionPolicy, MambaPolicy]: ...
+
+    def _get_policy(self, kind: CacheKind) -> Union[AttentionPolicy, MambaPolicy]:
+        """Return the policy for a CacheKind (lazily instantiated)."""
+        if kind not in self._policies:
+            self._policies[kind] = self._POLICY_CLASSES[kind](self._ri)
+        return self._policies[kind]
 
     def get_kv_map(
         self,
@@ -320,7 +616,6 @@ class PeerRegistrar:
         self_pv = self_lg.pool_views[self_pi]
         peer_pv = peer_lg.pool_views[peer_pi]
 
-        assert self._ri.attention is not None
         if self_pv.mapper_kind != peer_pv.mapper_kind:
             raise ValueError(
                 "PeerRegistrar.get_kv_map: incompatible mapper kinds "
@@ -367,7 +662,30 @@ class PeerRegistrar:
             pool_idx=peer_pi,
         )
 
-        mapper = self._attention_policy.build_kv_mapper(
+        # Polymorphic dispatch: attention vs mamba policy
+        policy = self._get_policy(self_lg.kind)
+
+        # For mamba, compute ptr-array layer offsets for partial PP overlap.
+        # extract_slot returns ptrs for ALL local_layer_ids in sorted order;
+        # the mapper must slice only the overlapping subset.
+        extra_kwargs = {}
+        if self_lg.kind == CacheKind.STATE:
+            # Positions index the ptr array ``extract_slot`` builds, which is
+            # ordered by view offset.
+            self_gid_to_pos = {gid: i for i, gid in enumerate(self_global_ids)}
+            peer_gid_to_pos = {gid: i for i, gid in enumerate(peer_global_ids)}
+            self_overlap_positions = [self_gid_to_pos[gid] for gid in overlapping_layers]
+            peer_overlap_positions = [peer_gid_to_pos[gid] for gid in overlapping_layers]
+            # Under contiguous PP partitioning, overlapping layers form a
+            # contiguous block in the ptrs array.
+            extra_kwargs["src_layer_off"] = (
+                self_overlap_positions[0] if self_overlap_positions else 0
+            )
+            extra_kwargs["dst_layer_off"] = (
+                peer_overlap_positions[0] if peer_overlap_positions else 0
+            )
+
+        mapper = policy.build_mapper(
             peer_ri=peer_ri,
             mapper_kind=self_pv.mapper_kind,
             self_layer_offsets=self_layer_offsets,
@@ -376,6 +694,11 @@ class PeerRegistrar:
             peer_bytes_per_layer=peer_bytes_per_layer,
             self_buffers_per_layer=self_buffers_per_layer,
             peer_buffers_per_layer=peer_buffers_per_layer,
+            self_lg=self_lg,
+            peer_lg=peer_lg,
+            self_pv=self_pv,
+            peer_pv=peer_pv,
+            **extra_kwargs,
         )
 
         self._kv_map_cache[cache_key] = mapper
@@ -410,23 +733,10 @@ class PeerRegistrar:
             )
         return distinct.pop()
 
-    @staticmethod
-    def _find_overlap(self_val, peer_val, self_rank, peer_rank=None):
-        if self_val <= peer_val:
-            overlap = peer_val // self_val
-            start = self_rank * overlap + (peer_rank * peer_val if peer_rank is not None else 0)
-            end = start + overlap
-        else:
-            ratio = self_val // peer_val
-            start = (self_rank // ratio) + (peer_rank * peer_val if peer_rank is not None else 0)
-            overlap = 1
-            end = start + overlap
-
-        return overlap, start, end
-
     def get_peer_overlap(self, peer_rank_info: RankInfo, peer_dp_rank: int) -> PeerOverlap:
         peer_ri = peer_rank_info
-        key = self._unique_key(peer_ri.instance_name, peer_dp_rank)
+        # Per-view duplication factors depend on the specific peer rank's page table.
+        key = (peer_ri.instance_name, peer_ri.instance_rank, peer_dp_rank)
         if key in self._overlap_cache:
             return self._overlap_cache[key]
 
@@ -456,20 +766,26 @@ class PeerRegistrar:
         peer_tp_per_dp = peer_ri.tp_size_per_dp_group
         self_tp_rank_in_dp = self._ri.tp_rank % self_tp_per_dp
 
-        overlap_tp_size, peer_start_tp, peer_end_tp = self._find_overlap(
+        overlap_tp_size, peer_start_tp, peer_end_tp = find_rank_overlap(
             self_tp_per_dp, peer_tp_per_dp, self_tp_rank_in_dp, peer_dp_rank
         )
-        overlap_cp_size, peer_start_cp, peer_end_cp = self._find_overlap(
+        overlap_cp_size, peer_start_cp, peer_end_cp = find_rank_overlap(
             self._ri.cp_size, peer_ri.cp_size, self._ri.cp_rank
         )
 
         ranks: List[int] = []
         for pp in range(peer_start_pp, peer_end_pp):
-            for cp in range(peer_start_cp, peer_end_cp):
-                for tp in range(peer_start_tp, peer_end_tp):
-                    ranks.append(pp * peer_ri.tp_size * peer_ri.cp_size + cp * peer_ri.tp_size + tp)
+            for tp in range(peer_start_tp, peer_end_tp):
+                for cp in range(peer_start_cp, peer_end_cp):
+                    # CP-minor flat rank (ppRank*(TP*CP) + tpRank*CP +
+                    # cpRank), matching Mapping and the C++ transceiver; a
+                    # TP-minor formula mis-routes when tp > 1 and cp > 1.
+                    # Loop nesting mirrors the layout so ranks come out in
+                    # ascending order.
+                    ranks.append(pp * peer_ri.tp_size * peer_ri.cp_size + tp * peer_ri.cp_size + cp)
 
-        dup_head, peer_dup_head = self._attention_policy.duplicate_head_factors(peer_ri)
+        dup_head, peer_dup_head = self._get_policy(CacheKind.PAGED).duplicate_head_factors(peer_ri)
+        view_dup_factors = self._view_duplicate_head_factors(peer_ri, (dup_head, peer_dup_head))
 
         targets = PeerOverlap(
             overlap_pp_size=overlap_pp_size,
@@ -478,17 +794,66 @@ class PeerRegistrar:
             duplicate_head_factor=dup_head,
             peer_duplicate_head_factor=peer_dup_head,
             ranks=ranks,
+            view_duplicate_head_factors=view_dup_factors,
         )
         self._overlap_cache[key] = targets
         return targets
 
-    def should_send_kv(self, peer_overlap: PeerOverlap, peer_rank_info: RankInfo) -> bool:
-        dup_head_factor = peer_overlap.duplicate_head_factor
-        if dup_head_factor <= 1:
-            return True
-        self_tp_rank_in_dp_group = self._ri.tp_rank % self._ri.tp_size_per_dp_group
-        return (peer_rank_info.dp_rank % dup_head_factor) == (
-            self_tp_rank_in_dp_group % dup_head_factor
+    def _view_duplicate_head_factors(
+        self, peer_ri: RankInfo, rank_wide: Tuple[int, int]
+    ) -> Dict[LGPoolKey, Tuple[int, int]]:
+        """Head duplication factors of the matched view pairs that differ from ``rank_wide``.
+
+        Each pair uses the head counts of its own two views, so views of one
+        rank that shard or replicate heads differently (target and draft
+        layers) get their own factor.
+        """
+        policy = self._get_policy(CacheKind.PAGED)
+        self_page_table = self._self_ext_cache.page_table
+        peer_page_table = peer_ri.page_table
+        factors: Dict[LGPoolKey, Tuple[int, int]] = {}
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+            layer_group = self_page_table.layer_groups[self_lg]
+            self_pv = layer_group.pool_views[self_pi]
+            if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:
+                continue
+            peer_pv = peer_page_table.layer_groups[peer_lg].pool_views[peer_pi]
+            pair = policy.duplicate_head_factors(peer_ri, self_pv, peer_pv)
+            if pair != rank_wide:
+                factors[(self_lg, self_pi)] = pair
+        return factors
+
+    def validate_dkv_topology(self, peer_rank_info: RankInfo) -> None:
+        """Check the DKV sender and its attention-DP or Helix receiver on registration."""
+        local = self._ri
+        if local.dkv_size <= 1 and peer_rank_info.dkv_size <= 1:
+            return
+        dkv, other = (local, peer_rank_info) if local.dkv_size > 1 else (peer_rank_info, local)
+        size, cp = dkv.dkv_size, other.cp_size
+        if (
+            other.dkv_size <= 1
+            and dkv.tp_size == size
+            and dkv.cp_size == 1
+            and dkv.pp_size == other.pp_size == 1
+            and dkv.attention is not None
+            and dkv.attention.is_mla
+            and not dkv.attention.enable_attention_dp
+            and other.attention is not None
+            and other.attention.is_mla
+            and dkv.attention.tokens_per_block == other.attention.tokens_per_block
+            and cp >= 1
+            and max(size, cp) % min(size, cp) == 0
+        ):
+            if other.attention.enable_attention_dp:
+                # Each selected DP group owns a whole request across its CP ranks.
+                if other.tp_size_per_dp_group == 1:
+                    return
+            elif cp > 1 and other.tp_size == 1:
+                return
+        raise ValueError(
+            f"DKV group of {dkv.dkv_size} ranks requires an MLA receiver with matching page size "
+            f"and attention DP or Helix CP. Helix CP must be a multiple or a divisor of "
+            f"{dkv.dkv_size} (receiver TP={other.tp_size}, CP={other.cp_size}, PP={other.pp_size})."
         )
 
     def _owns_tp_fan_in(self, peer_rank_info: RankInfo) -> bool:
@@ -501,12 +866,10 @@ class PeerRegistrar:
         traffic spreads across local ranks instead of always landing on the
         first rank of each fan-in group.
         """
-        ratio = max(
-            1,
-            self._ri.tp_size_per_dp_group // peer_rank_info.tp_size_per_dp_group,
-        )
-        self_tp_rank = self._ri.tp_rank % self._ri.tp_size_per_dp_group
-        return self_tp_rank % ratio == peer_rank_info.dp_rank % ratio
+        local_tp = self._ri.tp_size_per_dp_group
+        peer_tp = peer_rank_info.tp_size_per_dp_group
+        count, start, _ = find_rank_overlap(peer_tp, local_tp, peer_rank_info.tp_rank % peer_tp)
+        return self._ri.tp_rank % local_tp == start + peer_rank_info.dp_rank % count
 
     def should_send_pool(
         self,
@@ -517,21 +880,29 @@ class PeerRegistrar:
     ) -> bool:
         """Return whether this rank owns the transfer of one view pair.
 
-        ``pool_idx`` indexes the layer group's ``pool_views`` list (one view
-        per role class; several views may share a physical pool). Each view
-        is kind-homogeneous, so ownership is a single per-view decision:
-        replicated views use one sender per fan-in group, sharded views
-        retain head-duplication routing.
+        Each DKV sender owns its target pages. The destination CP rank must also own them.
+        A standalone drafter sends the full window for each overlapping head.
+        Recurrent state follows its own shard group. Other views use the policy for their cache kind.
+        Replicated views elect one sender for each destination.
         """
         layer_group = self._self_ext_cache.page_table.layer_groups[layer_group_id]
         pool_view = layer_group.pool_views[pool_idx]
-        if pool_view.mapper_kind == MapperKind.REPLICATED:
-            return self._owns_tp_fan_in(peer_rank_info)
-        return self.should_send_kv(peer_overlap, peer_rank_info)
+        # Delegate to the policy's should_send. None means fan-in election.
+        policy = self._get_policy(layer_group.kind)
+        kwargs = {}
+        if layer_group.kind == CacheKind.PAGED:
+            kwargs["layer_group"] = layer_group
+            # The sending-side duplication factor of this view pair, not one
+            # factor for the whole rank.
+            kwargs["duplicate_head_factor"] = peer_overlap.duplicate_head_factors_for(
+                (layer_group_id, pool_idx)
+            )[0]
+        result = policy.should_send(
+            peer_overlap, peer_rank_info, mapper_kind=pool_view.mapper_kind, **kwargs
+        )
+        return self._owns_tp_fan_in(peer_rank_info) if result is None else result
 
     def should_send_aux(self, peer_rank_info: RankInfo) -> bool:
-        # to ensure the transfer aux is not duplicated
-
         # TP: only the first rank in each peer-TP-sized group sends aux
         ratio = max(1, self._ri.tp_size_per_dp_group // peer_rank_info.tp_size_per_dp_group)
         self_tp_rank_in_dp_group = self._ri.tp_rank % self._ri.tp_size_per_dp_group

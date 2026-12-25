@@ -32,6 +32,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -52,7 +53,7 @@ struct Block;
 struct ReuseScope
 {
     std::optional<LoraTaskIdType> loraId;
-    std::optional<std::uint64_t> salt;
+    std::optional<std::string> salt;
 
     bool operator==(ReuseScope const& other) const noexcept
     {
@@ -66,15 +67,18 @@ struct ReuseScope
 //
 // SECURITY INVARIANT: the block hash MUST remain cryptographically
 // collision-resistant and >= 256-bit. The radix tree is a globally shared,
-// cross-request/cross-tenant cache index, prefix matching is decided purely by
-// digest equality with NO re-verification of the underlying tokens, and the
-// hashed input (tokens, the user-supplied cache_salt in ReuseScope, multimodal
-// content bytes) is attacker-influenceable. A hash collision therefore silently
-// reuses another request's KV blocks (cross-request corruption / data leak),
-// and tenant isolation via cache_salt relies entirely on this hash's collision
-// resistance. Do NOT substitute a non-cryptographic hash (xxHash, HighwayHash,
-// City, ...) or truncate below 256 bits without first adding a token-content
-// equality check on match.
+// cross-request/cross-tenant cache index. A match finds its root by the reuse
+// scope's digest, and each block by digest equality with NO re-verification of
+// the underlying tokens; only a digest-free query at a node with at most
+// kTokenScanMaxChildren (8) children compares the children's tokens instead
+// (matchTokenPath, blockRadixTree.cpp). The hashed input
+// (tokens, the salt string in ReuseScope, multimodal content bytes) is
+// attacker-influenceable. A hash collision therefore silently reuses another
+// request's KV blocks (cross-request corruption / data leak), and tenant
+// isolation via cache_salt relies entirely on this hash's collision resistance.
+// Do NOT substitute a non-cryptographic hash (xxHash, HighwayHash, City, ...)
+// or truncate below 256 bits without first adding a scope and token-content
+// equality check to every digest match.
 // ---------------------------------------------------------------------------
 using BlockKey = Digest;
 static_assert(kDIGEST_LEN == CSHA256::OUTPUT_SIZE); // 32 bytes
@@ -122,8 +126,9 @@ struct BlockchainKeyStep
 // the first call yields the root (reuseScope digest, empty [0,0) range), then one
 // step per tokensPerBlock chunk chained on the previous digest. Mirrors Python's
 // sequence_to_blockchain_keys(). Lazy so a caller that stops early (e.g. on the
-// first mismatch) skips the remaining hashing. Inline so both the tree
-// (matchTokenPath) and the nanobind layer drive the same generator.
+// first mismatch) skips the remaining hashing. Inline so the nanobind key iterator
+// holds the closure type directly. matchTokenPath does not use it: it derives each
+// block's key with Block::makeKey only where it needs a keyed lookup.
 // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
 // ---------------------------------------------------------------------------
 inline auto sequenceToBlockchainKeys(
@@ -160,8 +165,8 @@ inline auto sequenceToBlockchainKeys(
 }
 
 // Generate multi-modal token IDs (mirrors gen_multimodal_cache_key_tokens in Python).
-std::vector<TokenIdExt> genMultimodalCacheKeyTokens(
-    int idOffset, std::vector<uint8_t> const& multiModalDataDigest, int numTokens, int tokenOffset = 0);
+std::vector<TokenIdExt> genMultimodalCacheKeyTokens(int idOffset, std::vector<uint8_t> const& multiModalDataDigest,
+    int numTokens, int tokenOffset = 0, std::optional<std::string> uuid = std::nullopt);
 
 // ---------------------------------------------------------------------------
 // NodeBase — common base for RootBlock and Block (nodes in the radix tree).
@@ -244,6 +249,8 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
     // Previous node in the chain (RootBlock or Block). Null after detaching from the tree.
     // Raw non-owning pointer: while attached, the prev node's `next` map owns us via shared_ptr.
     NodeBase* prev{nullptr};
+    //! Non-owning scope access while attached; cleared together with prev on detachment.
+    RootBlock* root{nullptr};
 
     TypedVec<LifeCycleId, CommittedPage*> storage;
 
@@ -271,6 +278,12 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
     LifeCycleId numLifeCycles() const noexcept override
     {
         return storage.size();
+    }
+
+    //! Latest multimodal item context in this block's prefix, when requested by the event sink.
+    std::shared_ptr<MmItemContext const> const& getLastMmItemContext() const noexcept
+    {
+        return mLastMmItemContext;
     }
 
     bool isFull() const noexcept
@@ -326,6 +339,10 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
     static std::vector<SharedPtr<Block>> clearStaleBlocksAfterPageUnlink(
         Block& block, LifeCycleId lcIdx, LifeCycle const& lc);
 
+    // Whether unlinking a page of life cycle `lc` from `block` removes the block's subtree in
+    // clearStaleBlocksAfterPageUnlink(): the page covers a prefix its descendants need.
+    static bool unlinkRemovesSubtree(Block const& block, LifeCycle const& lc);
+
     // Reclaim every page held by this block: null each page's back-pointer and, for
     // DROPPABLE pages still scheduled for eviction, remove them from the eviction
     // controller (releasing their storage slots). Idempotent. Cleanup is normally
@@ -336,6 +353,9 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
 
 private:
     BlockOrdinal mOrdinal;
+    // Share an immutable value through descendants without retaining any ancestor block.
+    // Unlike prev, this context remains valid while the block is detached from the tree.
+    std::shared_ptr<MmItemContext const> mLastMmItemContext;
 };
 
 // ---------------------------------------------------------------------------
@@ -373,14 +393,26 @@ public:
         // shortens it. Equal to numTokens when the model has no SSM life
         // cycle. Separates "attention prefix matched N tokens" from
         // "recurrent-snapshot pruning cut it to M".
-        int numTokensBeforeHybridPruning;
+        int numReusableTokensBeforeHybridPruning;
+        // Raw token-path walk depth, before any pruning. Locates where this
+        // request's content diverges from the tree, independent of page
+        // residency. Equal to numLookupTokens when there is no fork.
+        int numReusableTokensBeforePruning;
+        // The prefix the same pruning supports without `alignment`. Minus numTokens,
+        // it is the local reuse alignment gives up; equal to numTokens when alignment is 1.
+        int numReusableTokensBeforeAlignment;
+        // Coalesced half-open ranges of valid OPTIONAL endpoints.
+        TypedVec<LifeCycleId, std::vector<HalfOpenRange<int>>> optionalEndpointRanges;
     };
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Takes a non-owning TokenSpan so a zero-copy int32 token buffer can be matched without
     // allocating/copying (the hot path). Callers holding a std::vector pass toSpan(vec).
+    // backoff: tokens trimmed off the tail of the match (see KVCacheManagerConfig::reuseMatchBackoff).
+    // collectOptionalMatches: also report the valid OPTIONAL endpoints (ReuseMatch::optionalEndpointRanges).
+    // alignment: see KVCacheManagerConfig::reuseMatchAlignment.
     ReuseMatch match(ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest = false,
-        bool enablePartialMatch = false) const;
+        bool enablePartialMatch = false, int backoff = 0, bool collectOptionalMatches = false, int alignment = 1) const;
 
     // Detach all cached blocks. ~Block() releases pages when the last owner drops a block.
     void clear();
@@ -409,7 +441,7 @@ public:
     }
 
     // Propose removal of an empty root block. Deferred to avoid destroying
-    // objects during destructor chains. Drained at safe points (addOrGetExisting, match).
+    // objects during destructor chains. Drained by addOrGetExisting() and clear() only.
     void proposeToEraseEmptyRoot(BlockKey const& key)
     {
         mPendingRootErases.push_back(key);
@@ -417,12 +449,13 @@ public:
 
 private:
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
-    std::vector<MatchResult> matchTokenPath(
-        ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, bool enablePartialMatch) const;
+    std::vector<MatchResult> matchTokenPath(ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest,
+        bool enablePartialMatch, TypedVec<LifeCycleId, std::vector<HalfOpenRange<int>>>* optionalEndpointRanges) const;
     // Shorten `matched` to the prefix that is actually reusable. Passing
     // std::nullopt for `ssmLcId` skips the recurrent-snapshot constraint and
-    // yields the attention-only prefix (used for numTokensBeforeHybridPruning).
-    std::vector<MatchResult> pruneMatch(std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId) const;
+    // yields the attention-only prefix (used for numReusableTokensBeforeHybridPruning).
+    std::vector<MatchResult> pruneMatch(
+        std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId, int alignment) const;
 
     // Erase any pending empty root blocks from mRoots.
     // Const-qualified: deferred cleanup is not a logical mutation.
@@ -441,13 +474,28 @@ private:
 // ---------------------------------------------------------------------------
 
 // Add a block to prev's `next` map, or return the existing one on collision.
-// Throws UselessBlockError (with the sibling block) if the block's tokens are a
-// prefix of an existing sibling — mirrors Python's UselessBlockError.
+// A partial block whose tokens are a prefix of an existing sibling returns that longer
+// sibling instead of inserting a redundant node.
 // If isNew is non-null, *isNew is set to true if a new block was created, false
 // if an existing block was returned.
 // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
 SharedPtr<Block> addOrGetExistingBlock(
     NodeBase* prev, std::vector<TokenIdExt> tokens, bool knownNoDigest, bool* isNew = nullptr);
+
+// Query: the block already in the tree that supersedes inserting `key`/`tokens` under
+// `prev` -- an exact-key match, or a longer sibling covering these tokens -- else nullptr.
+// Pure; lets callers avoid building a block they would discard.
+SharedPtr<Block> getExistingBlock(NodeBase* prev, BlockKey const& key, TokenIdExt const* tokens, size_t numTokens);
+
+// Mutation: link `block` under `prev` and absorb any covered shorter sibling.
+// Precondition (debug-asserted): getExistingBlock() returns nullptr for it.
+void attachBlock(NodeBase* prev, SharedPtr<Block> const& block);
+
+// The above two composed, for a caller that already holds a Block. Returns the block now
+// in the tree, which may be a pre-existing one; `attached` reports whether `block` itself
+// went in. Used by KvCache::_reattachOrphanTreeBlocks() to re-insert a block the tail-prune
+// walk detached while the request still held it -- see https://nvbugs/6625710.
+SharedPtr<Block> attachOrGetExistingBlock(NodeBase* prev, SharedPtr<Block> block, bool* attached = nullptr);
 
 // Post-order traversal: remove a subtree rooted at `root` from its parent's
 // next map. ~Block() handles page cleanup. Mirrors Python's remove_subtree().

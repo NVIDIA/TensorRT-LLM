@@ -15,11 +15,11 @@
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Callable, Optional, cast
 
 from transformers import PretrainedConfig
 
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
 
 if TYPE_CHECKING:
@@ -40,7 +40,7 @@ def uses_harmony_tokenization(
     model_type: Optional[str] = None,
     model_type_resolver: Optional[Callable[[], Optional[str]]] = None,
 ) -> bool:
-    if os.getenv("DISABLE_HARMONY_ADAPTER", "0") == "1":
+    if envs.DISABLE_HARMONY_ADAPTER:
         return False
     if use_harmony is not None:
         return use_harmony
@@ -84,60 +84,6 @@ def tokenize_harmony_chat_request(
         ),
         tool_choice=request.tool_choice,
     )
-    if set_prompt_token_ids:
-        request.prompt_token_ids = result
-    return result
-
-
-def render_chat_request_for_tokenizer(
-    request: ChatCompletionRequest, tokenizer: object
-) -> str | list[int]:
-    chat_template_kwargs = (
-        dict(request.chat_template_kwargs) if getattr(request, "chat_template_kwargs", None) else {}
-    )
-    chat_template_kwargs["tools"] = get_chat_completion_tool_dicts(request)
-    chat_template_kwargs["documents"] = request.documents
-    if request.chat_template is not None:
-        chat_template_kwargs["chat_template"] = request.chat_template
-    rendered = tokenizer.apply_chat_template(
-        [msg if isinstance(msg, dict) else dict(msg) for msg in request.messages],
-        add_generation_prompt=request.add_generation_prompt,
-        tokenize=False,
-        return_dict=False,
-        **chat_template_kwargs,
-    )
-    if isinstance(rendered, str):
-        return rendered
-    return list(rendered)
-
-
-def tokenize_chat_request_for_serving(
-    request: ChatCompletionRequest,
-    tokenizer_factory: Callable[[], object],
-    encode_rendered: Callable[[str, object], list[int]],
-    use_harmony: Optional[bool] = None,
-    model_type: Optional[str] = None,
-    model_type_resolver: Optional[Callable[[], Optional[str]]] = None,
-    harmony_adapter: Optional["HarmonyAdapter"] = None,
-    set_prompt_token_ids: bool = True,
-) -> list[int]:
-    if request.prompt_token_ids is not None:
-        return request.prompt_token_ids
-
-    if uses_harmony_tokenization(
-        use_harmony=use_harmony,
-        model_type=model_type,
-        model_type_resolver=model_type_resolver,
-    ):
-        return tokenize_harmony_chat_request(
-            request,
-            harmony_adapter=harmony_adapter,
-            set_prompt_token_ids=set_prompt_token_ids,
-        )
-
-    tokenizer = tokenizer_factory()
-    rendered = render_chat_request_for_tokenizer(request, tokenizer)
-    result = encode_rendered(rendered, tokenizer) if isinstance(rendered, str) else rendered
     if set_prompt_token_ids:
         request.prompt_token_ids = result
     return result

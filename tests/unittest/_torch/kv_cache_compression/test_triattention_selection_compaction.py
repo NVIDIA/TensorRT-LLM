@@ -1,15 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import make_cute_buffers as _make_cute_buffers
-from conftest import make_eviction_request as _make_eviction_request
-from conftest import make_ramp_pools as _make_ramp_pools
-from conftest import make_request as _make_request
-from conftest import make_staging_manager as _make_staging_manager
-from conftest import rect_to_score_scratch as _rect_to_score_scratch
 
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
@@ -17,6 +12,11 @@ from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_kernels import (
     reduce_per_head_scores,
 )
+
+from .conftest import make_cute_buffers as _make_cute_buffers
+from .conftest import make_ramp_pools as _make_ramp_pools
+from .conftest import make_request as _make_request
+from .conftest import rect_to_score_scratch as _rect_to_score_scratch
 
 
 def _require_cute_topk_op() -> None:
@@ -54,7 +54,9 @@ def _make_selection_buffers(
     tri._num_layers = num_layers
     tri._num_q_heads = num_query_heads
     tri._num_kv_heads = num_kv_heads
-    tri._prompt_lengths_device = torch.zeros(max_requests, dtype=torch.int32, device=device)
+    tri.compaction = SimpleNamespace(
+        prefix_lengths=torch.zeros(max_requests, dtype=torch.int32, device=device)
+    )
     tri._allocate_selection_buffers(device, tp_size=1)
     return tri
 
@@ -77,7 +79,7 @@ def _select_per_head(tri, scores, *, normalize_scores):
         per_layer=tri.eviction_mode == "per_layer_perhead",
         normalize_scores=normalize_scores,
     )
-    tri._select_kept_ordinals(tri._request_capacity)
+    tri._select_kept_ordinals(request_count)
 
 
 def _stable_topk(row: torch.Tensor, width: int, keep_count: int) -> torch.Tensor:
@@ -199,11 +201,11 @@ def test_union_eager_cuda_resolves_heavy_ties_and_ragged_lengths(keep_count, wid
         max_requests=request_count,
     )
     tri._decode_lengths_device.copy_(torch.tensor(decode_lengths, dtype=torch.int32, device=device))
-    tri._prompt_lengths_device[:request_count].copy_(
+    tri.compaction.prefix_lengths[:request_count].copy_(
         torch.tensor([prompt_len] * request_count, dtype=torch.int32, device=device)
     )
     tri._selection_scores_rows.copy_(scores.amax(dim=1))
-    tri._select_kept_ordinals(tri._request_capacity)
+    tri._select_kept_ordinals(request_count)
     actual = tri._kept_ordinal_rows.cpu()
 
     combined = scores.amax(dim=1).cpu()
@@ -349,16 +351,17 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
         normalize_scores=False,
     )
     # No SWA in this layout: no window, no rebase row for the phase gather.
-    assert tri._swa_window is None
-    assert tri._swa_destination_bases is None
+    assert not tri.compaction.swa_windows
     # Native V2 staging contract: [pool, request, K/V, block] int32 pair with
     # a 4-aligned block width (PackedInt copy ABI) and a pinned host snapshot.
-    assert tri._block_offsets_host.shape == tri._block_offsets_device.shape
-    assert tri._block_offsets_host.shape[:3] == (2, 1, 2)
-    assert tri._block_offsets_host.shape[-1] % 4 == 0
-    assert tri._block_offsets_host.dtype == tri._block_offsets_device.dtype == torch.int32
-    assert tri._block_offsets_host.is_contiguous() and tri._block_offsets_device.is_contiguous()
-    assert tri._block_offsets_host.is_pinned()
+    table = tri.compaction.page_tables[0]
+    host, offsets = table.host_rows, table.block_offsets
+    assert host.shape == offsets.shape
+    assert host.shape[:3] == (2, 1, 2)
+    assert host.shape[-1] % 4 == 0
+    assert host.dtype == tri.compaction.block_offsets.dtype == torch.int32
+    assert host.is_contiguous() and tri.compaction.block_offsets.is_contiguous()
+    assert host.is_pinned()
 
     # Stage through the round executor: the gather double writes both
     # page-table slots' K page ids and the bulk copy encodes the K/V rows;
@@ -370,15 +373,16 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
         source[0, 0, 0, :2].copy_(page_tables[0][0].cpu())
         source[1, 0, 0, :2].copy_(page_tables[1][0].cpu())
 
-    manager = _make_staging_manager(
-        torch.zeros(2, 1, 2, 8, dtype=torch.int32),
-        gather_k_block_offsets,
-        torch.cuda.Stream(device=device),
-        num_slots=2,
+    manager = tri.kv_cache_manager
+    manager.index_mapper = SimpleNamespace(gather_k_block_offsets=gather_k_block_offsets)
+    manager._stream = torch.cuda.Stream(device=device)
+    manager.kv_cache_map[7] = SimpleNamespace(
+        is_active=True,
+        capacity=seq_len,
+        history_length=0,
+        resize=lambda size, _: size == keep_count,
     )
-    eviction_requests = [_make_eviction_request(request_id=7, source_length=seq_len)]
-    tri.kv_cache_manager = manager
-    tri._execute_eviction_round(eviction_requests)
+    tri.evict([_make_request(7)])
     assert torch.equal(tri._kept_ordinal_rows.view_as(expected_keep), expected_keep)
     torch.cuda.synchronize(device)
 
@@ -395,15 +399,24 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
 
 
 @requires_sm100
-def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
+@pytest.mark.parametrize("page_table", ["auto", "1"], ids=["native", "device"])
+def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse(monkeypatch, page_table):
     """Preserve bytes, tails, and V2 page reuse across two real eviction rounds."""
     pytest.importorskip("cutlass")
+    from torch.utils._python_dispatch import TorchDispatchMode
+
     import tensorrt_llm
     import tensorrt_llm.bindings
-    from tensorrt_llm._torch.pyexecutor.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import EvictionRequest
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
+    class NoTorchOps(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            pytest.fail(f"Unexpected operator preparing compaction inputs: {func}")
+
+    monkeypatch.setenv("TLLM_KVCM_V2_DEVICE_PAGE_TABLE", page_table)
     device = torch.device("cuda", torch.cuda.current_device())
     request_id = 7
     prompt_len = 2
@@ -501,10 +514,12 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
         mlr_coef[..., 0] = 1
         freq_scale_sq = torch.zeros(num_freqs, dtype=torch.float32, device=device)
         freq_scale_sq[0] = 1
+        # Only the evicted request has a pending generation reservation.
+        manager._generation_kv_capacity_headroom = protected_tail
         tri = _make_cute_buffers(
             eviction_mode="union",
             layer_pools=[pool],
-            max_requests=1,
+            max_requests=manager.max_batch_size,
             seq_len=seq_len,
             num_q_heads=num_q_heads,
             q_real=q_real,
@@ -515,27 +530,25 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
             offsets=torch.zeros(1, dtype=torch.float32, device=device),
             decode_width=seq_len - prompt_len,
             keep_count=keep_count,
-            protected_tail_capacity=protected_tail,
+            target=manager,
         )
-        tri.kv_cache_manager = manager
+
+        request = _make_request(request_id, py_prompt_len=prompt_len)
+        item = EvictionRequest(request, cache, None, seq_len, protected_tail)
+        with NoTorchOps():
+            tri.compaction.prepare_inputs(
+                [item],
+                torch.cuda.current_stream(device),
+                [range(prompt_len, prompt_len + keep_count)],
+            )
 
         def evict_once() -> tuple[torch.Tensor, torch.Tensor]:
             before = snapshot(seq_len + protected_tail)
-            eviction_requests = [
-                _make_eviction_request(
-                    request=_make_request(request_id, py_prompt_len=prompt_len),
-                    source_length=seq_len,
-                    target_tail_length=protected_tail,
-                )
-            ]
-            # THE union path (fused pipeline) through the one round executor;
-            # the derived move offsets stage keep_count + protected_tail
-            # moves. Z-normalization is monotonic per row, so the raw-score
-            # keep set is unchanged.
-            tri._execute_eviction_round(eviction_requests)
+            tri.evict(
+                [_make_request(request_id, py_prompt_len=prompt_len)], reserved_ids={request_id}
+            )
             selected = tri._kept_ordinal_rows[0].clone().to(torch.long)
             torch.cuda.synchronize(device)
-            assert cache.resize(compacted_capacity, None)
             after = snapshot(compacted_capacity)
             source = torch.cat(
                 (

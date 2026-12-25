@@ -22,7 +22,10 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import PIL
 import torch
-from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, SchedulerMixin
+from diffusers import AutoencoderKL
+from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
 from diffusers.utils.torch_utils import randn_tensor
 from transformers import (
     ByT5Tokenizer,
@@ -30,12 +33,14 @@ from transformers import (
     GlmImageProcessor,
     T5EncoderModel,
 )
+from transformers.feature_extraction_utils import BatchFeature
 
 from tensorrt_llm import logger
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
+from tensorrt_llm._torch.visual_gen.utils import make_noise_generator
 
 from .transformer_glm_image import GlmImageTransformer2DModel
 
@@ -45,7 +50,7 @@ from .transformer_glm_image import GlmImageTransformer2DModel
 # ------------------------------------------------------------------
 # Copied from diffusers.pipelines.cogview4.pipeline_cogview4.retrieve_timesteps
 def retrieve_timesteps(
-    scheduler: SchedulerMixin,
+    scheduler: FlowMatchEulerDiscreteScheduler,
     num_inference_steps: Optional[int] = None,
     device: Optional[Union[str, torch.device]] = None,
     timesteps: Optional[List[int]] = None,
@@ -57,7 +62,7 @@ def retrieve_timesteps(
     custom timesteps. Any kwargs will be supplied to `scheduler.set_timesteps`.
 
     Args:
-        scheduler (`SchedulerMixin`):
+        scheduler (`FlowMatchEulerDiscreteScheduler`):
             The scheduler to get timesteps from.
         num_inference_steps (`int`):
             The number of diffusion steps used when generating samples with a pre-trained model. If used, `timesteps`
@@ -87,6 +92,15 @@ def retrieve_timesteps(
                 f" timestep or sigma schedules. Please check whether you are using the correct scheduler."
             )
         scheduler.set_timesteps(timesteps=timesteps, sigmas=sigmas, device=device, **kwargs)
+        # Diffusers 0.40 recomputes timestep labels from shifted sigmas, changing
+        # GLM's transformer conditioning. Restore pre-0.40 labels for backward
+        # compatibility, not as a claim of better quality; keep shifted sigmas.
+        # TODO: On a Diffusers upgrade, check the upstream GLM resolution in
+        # https://github.com/huggingface/diffusers/issues/14461 and compare its
+        # timestep/sigma schedules. Before removing this override, rerun GLM
+        # scheduler parity and T2I/I2I quality tests against the aligned reference;
+        # update regression expectations and goldens only for an accepted change.
+        scheduler.timesteps = torch.as_tensor(timesteps, dtype=torch.float32, device=device)
         timesteps = scheduler.timesteps
         num_inference_steps = len(timesteps)
     elif timesteps is not None and sigmas is None:
@@ -165,7 +179,7 @@ class GlmImagePipeline(BasePipeline):
             [{"role": "user", "content": [{"type": "text", "text": p}]}] for p in prompt_list
         ]
         # Process with the processor (supports batch with left padding)
-        inputs = self.processor.apply_chat_template(
+        inputs: BatchFeature = self.processor.apply_chat_template(
             all_messages,
             tokenize=True,
             padding=True if batch_size > 1 else False,
@@ -173,9 +187,10 @@ class GlmImagePipeline(BasePipeline):
             target_w=width,
             return_dict=True,
             return_tensors="pt",
-        ).to(device)
+        )
+        inputs = inputs.to(device)
 
-        image_grid_thw = inputs.get("image_grid_thw")
+        image_grid_thw = inputs["image_grid_thw"]
         images_per_sample = inputs.get("images_per_sample")
 
         if images_per_sample is not None:
@@ -548,7 +563,7 @@ class GlmImagePipeline(BasePipeline):
             )
         generator = None
         if params.seed is not None:
-            generator = torch.Generator(device=self.device).manual_seed(params.seed)
+            generator = make_noise_generator(params.seed, self.device)
         return self.forward(
             prompt=req.prompt,
             height=params.height,
@@ -567,7 +582,7 @@ class GlmImagePipeline(BasePipeline):
                 height=height,
                 width=width,
                 num_inference_steps=steps,
-                generator=torch.Generator(device=self.device).manual_seed(42),
+                generator=make_noise_generator(42, self.device),
             )
 
     @torch.inference_mode()
@@ -695,26 +710,28 @@ class GlmImagePipeline(BasePipeline):
         # 4. Prepare additional timestep conditions
         target_size = (height, width)
         target_size = torch.tensor([target_size], dtype=prompt_embeds.dtype, device=device)
-        crops_coords_top_left = torch.tensor(
+        crop_coords = torch.tensor(
             [crops_coords_top_left], dtype=prompt_embeds.dtype, device=device
         )
 
         target_size = target_size.repeat(batch_size * num_images_per_prompt, 1)
-        crops_coords_top_left = crops_coords_top_left.repeat(batch_size * num_images_per_prompt, 1)
+        crop_coords = crop_coords.repeat(batch_size * num_images_per_prompt, 1)
 
         # Prepare timesteps
         image_seq_len = ((height // self.vae_scale_factor) * (width // self.vae_scale_factor)) // (
             self.transformer.config.patch_size**2
         )
-        timesteps = (
+        schedule_steps = (
             np.linspace(self.scheduler.config.num_train_timesteps, 1.0, num_inference_steps + 1)[
                 :-1
             ]
             if timesteps is None
             else np.array(timesteps)
         )
-        timesteps = timesteps.astype(np.int64).astype(np.float32)
-        sigmas = timesteps / self.scheduler.config.num_train_timesteps if sigmas is None else sigmas
+        schedule_steps = schedule_steps.astype(np.int64).astype(np.float32)
+        sigmas = (
+            schedule_steps / self.scheduler.config.num_train_timesteps if sigmas is None else sigmas
+        )
         mu = calculate_shift(
             image_seq_len,
             self.scheduler.config.get("base_image_seq_len", 256),
@@ -722,7 +739,7 @@ class GlmImagePipeline(BasePipeline):
             self.scheduler.config.get("max_shift", 0.75),
         )
         timesteps, num_inference_steps = retrieve_timesteps(
-            self.scheduler, num_inference_steps, device, timesteps, sigmas, mu=mu
+            self.scheduler, num_inference_steps, device, schedule_steps, sigmas, mu=mu
         )
         self._num_timesteps = len(timesteps)
 
@@ -772,7 +789,7 @@ class GlmImagePipeline(BasePipeline):
             "prior_token_id": (prior_token_ids, prior_token_ids),
             "prior_token_drop": (prior_token_drop_cond, prior_token_drop_uncond),
             "target_size": (target_size, target_size),
-            "crop_coords": (crops_coords_top_left, crops_coords_top_left),
+            "crop_coords": (crop_coords, crop_coords),
         }
         if text_attention_mask is not None:
             extra_cfg_tensors["attention_mask"] = (text_attention_mask, neg_text_attention_mask)

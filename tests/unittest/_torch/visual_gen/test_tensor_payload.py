@@ -10,6 +10,7 @@ across both supported tokens (``"safetensors"`` and ``"pt"``).
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import pytest
 import torch
@@ -54,6 +55,12 @@ def _make_video_output(batch: int = 1, t: int = 2, h: int = 4, w: int = 4) -> Vi
     )
 
 
+def _make_action_output(batch: int = 1, t: int = 4, action_dim: int = 7) -> VisualGenOutput:
+    """Action uses ``(B, T, action_dim)``: batched at rank 3, unbatched at rank 2."""
+    action = torch.arange(batch * t * action_dim, dtype=torch.float32).reshape(batch, t, action_dim)
+    return VisualGenOutput(request_id=3, action=action)
+
+
 class TestIsTensorFormat:
     def test_accepts_supported_tokens(self):
         for token in TENSOR_FORMATS:
@@ -95,9 +102,63 @@ class TestInferBatchSize:
         with pytest.raises(ValueError, match="Inconsistent batch sizes"):
             infer_batch_size(output)
 
+    def test_action_rank_3_is_batched(self):
+        output = _make_action_output(batch=2)
+        assert infer_batch_size(output) == 2
+
+    def test_action_rank_2_is_unbatched(self):
+        """An unbatched action tensor has shape ``(T, action_dim)``; the
+        timestep axis must not be confused with a batch dimension."""
+        output = VisualGenOutput(request_id=1, action=torch.zeros(4, 7))
+        assert infer_batch_size(output) == 1
+
+    def test_action_only_output_infers_batch(self):
+        """Action counts as a media tensor, so an action-only output
+        (no image/video/audio) reports a batch size instead of raising."""
+        assert infer_batch_size(_make_action_output(batch=3)) == 3
+
     def test_no_media_raises(self):
         with pytest.raises(ValueError, match="carries no media"):
             infer_batch_size(VisualGenOutput(request_id=1))
+
+
+@pytest.mark.parametrize("fmt", ["safetensors", "pt"])
+class TestActionRoundTrip:
+    """The ``action`` tensor must round-trip through both payload formats
+    alongside the other media modalities (regression: it was silently
+    dropped by :func:`serialize_visual_gen_output`)."""
+
+    def _load(self, data: bytes, fmt: str) -> dict:
+        return _safetensors_load(data) if fmt == "safetensors" else _pt_load(data)
+
+    def test_action_serialized_full(self, fmt):
+        output = _make_action_output(batch=2)
+        loaded = self._load(serialize_visual_gen_output(output, fmt), fmt)
+        assert "action" in loaded
+        assert torch.equal(loaded["action"], output.action)
+
+    def test_action_sliced_drops_batch_axis(self, fmt):
+        output = _make_action_output(batch=3)
+        data = serialize_visual_gen_output(output, fmt, batch_index=1)
+        loaded = self._load(data, fmt)
+        assert loaded["action"].shape == (4, 7)
+        assert torch.equal(loaded["action"], output.action[1])
+
+    def test_unbatched_action_passthrough(self, fmt):
+        output = VisualGenOutput(request_id=1, action=torch.randn(4, 7))
+        # batch_index set, but rank-2 action has no batch axis to slice.
+        loaded = self._load(serialize_visual_gen_output(output, fmt, batch_index=0), fmt)
+        assert loaded["action"].shape == (4, 7)
+        assert torch.equal(loaded["action"], output.action)
+
+    def test_action_carries_no_request_metadata(self, fmt):
+        """The trajectory's own shape states its DOF, and the mode and
+        embodiment are the caller's request. The payload stays model-agnostic:
+        media tensors plus rates, nothing Cosmos3-shaped."""
+        output = _make_action_output(batch=1, t=4, action_dim=7)
+        loaded = self._load(serialize_visual_gen_output(output, fmt, batch_index=0), fmt)
+        assert loaded["action"].shape == (4, 7)
+        assert set(loaded) == {"action"}
 
 
 @pytest.mark.parametrize("fmt", ["safetensors", "pt"])
@@ -111,6 +172,7 @@ class TestSingleSavePath:
         output = VisualGenOutput(request_id=1, image=img)
         target = tmp_path / "img"
         saved = output.save(target, format=fmt)
+        assert isinstance(saved, Path)
         loaded = (_safetensors_load if fmt == "safetensors" else _pt_load)(saved.read_bytes())
         assert loaded["image"].shape == (8, 8, 3)
         assert torch.equal(loaded["image"], img)
@@ -130,6 +192,7 @@ class TestSingleSavePath:
     def test_path_suffix_is_normalized(self, fmt, tmp_path):
         output = _make_image_output(batch=1)
         saved = output.save(tmp_path / "no_ext", format=fmt)
+        assert isinstance(saved, Path)
         assert saved.suffix == f".{fmt}"
 
 
@@ -235,6 +298,7 @@ class TestSaveMetadataOverrides:
         output = VisualGenOutput(request_id=1, video=video, audio=audio)
         target = tmp_path / "out"
         saved = output.save(target, format=fmt, frame_rate=24.0, audio_sample_rate=16000)
+        assert isinstance(saved, Path)
         loaded = self._load(fmt, saved.read_bytes())
         # Both serializers expose scalar metadata through the
         # canonical ``load`` path: pt as native Python values, safetensors
@@ -267,6 +331,7 @@ class TestSaveMetadataOverrides:
         )
         target = tmp_path / "out"
         saved = output.save(target, format=fmt, frame_rate=60.0, audio_sample_rate=48000)
+        assert isinstance(saved, Path)
         loaded = self._load(fmt, saved.read_bytes())
         assert loaded["frame_rate"] == 60.0
         assert loaded["audio_sample_rate"] == 48000
@@ -290,6 +355,7 @@ class TestSaveFormatInference:
     def test_safetensors_suffix_dispatches_to_tensor_path(self, tmp_path):
         output = _make_image_output(batch=1)
         saved = output.save(tmp_path / "out.safetensors")
+        assert isinstance(saved, Path)
         assert saved.suffix == ".safetensors"
         loaded = _safetensors_load(saved.read_bytes())
         # Reaching the tensor path means the image lives under the
@@ -300,6 +366,7 @@ class TestSaveFormatInference:
     def test_pt_suffix_dispatches_to_tensor_path(self, tmp_path):
         output = _make_image_output(batch=1)
         saved = output.save(tmp_path / "out.pt")
+        assert isinstance(saved, Path)
         assert saved.suffix == ".pt"
         loaded = _pt_load(saved.read_bytes())
         assert loaded["image"].shape == (8, 8, 3)
@@ -328,6 +395,7 @@ class TestSaveFormatInference:
         encoder path (regression guard for the inference logic)."""
         output = _make_image_output(batch=1)
         saved = output.save(tmp_path / "out.png")
+        assert isinstance(saved, Path)
         assert saved.suffix == ".png"
         # PNG magic bytes confirm the encoder path ran.
         assert saved.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")

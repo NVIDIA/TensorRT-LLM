@@ -3,10 +3,12 @@
 
 import contextlib
 import functools
+import math
 import os
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, auto
 from typing import Dict, List, Optional
 
 import torch
@@ -21,32 +23,77 @@ from tensorrt_llm.quantization.utils import fp4_utils
 is_torch_compiling_flag = False
 is_piecewise_running_flag = False
 
-aux_stream_name_list = [
-    'Attention',
-    'MoeShared',
-    'MoeChunkingOverlap',
-    'MoeBalancer',
-    'MoeOutputMemset',
-    'MoeFc2Alpha',
-    'EngramPrecompute',
-    'MlaIndexer',
-    'MlaIndexerAux',
-    'MlaCompressor',
-]
-AuxStreamType = Enum(
-    'AuxStreamType',
-    aux_stream_name_list,
-)
-EventType = Enum(
-    'EventType',
-    ['Main', *aux_stream_name_list],
-    start=0,
-)
+
+class AuxStreamType(Enum):
+    Attention = auto()
+    MoeShared = auto()
+    MoeChunkingOverlap = auto()
+    MoeBalancer = auto()
+    MoeOutputMemset = auto()
+    MoeFc2Alpha = auto()
+    EngramPrecompute = auto()
+    MlaIndexer = auto()
+    MlaIndexerAux = auto()
+    MlaCompressor = auto()
+    MoeSharedGate = auto()
+    MoeExpertPrefetch = auto()
+    MhcCoefficients = auto()
+
+
+aux_stream_name_list = list(AuxStreamType.__members__)
+
+
+class EventType(Enum):
+    Main = 0
+    Attention = AuxStreamType.Attention.value
+    MoeShared = AuxStreamType.MoeShared.value
+    MoeChunkingOverlap = AuxStreamType.MoeChunkingOverlap.value
+    MoeBalancer = AuxStreamType.MoeBalancer.value
+    MoeOutputMemset = AuxStreamType.MoeOutputMemset.value
+    MoeFc2Alpha = AuxStreamType.MoeFc2Alpha.value
+    EngramPrecompute = AuxStreamType.EngramPrecompute.value
+    MlaIndexer = AuxStreamType.MlaIndexer.value
+    MlaIndexerAux = AuxStreamType.MlaIndexerAux.value
+    MlaCompressor = AuxStreamType.MlaCompressor.value
+    MoeSharedGate = AuxStreamType.MoeSharedGate.value
+    MoeExpertPrefetch = AuxStreamType.MoeExpertPrefetch.value
+    MhcCoefficients = AuxStreamType.MhcCoefficients.value
 
 
 def is_gdn_replay_enabled() -> bool:
     """Return whether GDN replay is enabled (default: enabled)."""
     return os.environ.get("TRTLLM_USE_GDN_REPLAY", "1") == "1"
+
+
+def is_kda_mtp_replay_enabled() -> bool:
+    """Return whether KDA may verify drafts with the KDA MTP replay (default: enabled).
+
+    ``TRTLLM_USE_KDA_MTP_REPLAY=0`` keeps the fused KDA verify.
+    """
+    return os.environ.get("TRTLLM_USE_KDA_MTP_REPLAY", "1") == "1"
+
+
+def is_gdn_flashinfer_replay_enabled() -> bool:
+    """Return whether GDN replay may use the FlashInfer ring kernel (default: disabled)."""
+    return os.environ.get("TRTLLM_USE_GDN_FLASHINFER_REPLAY",
+                          "0") in ("1", "force")
+
+
+def is_gdn_flashinfer_replay_required() -> bool:
+    """Return whether ineligible FlashInfer GDN replay must raise instead of falling back."""
+    return os.environ.get("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "0") == "force"
+
+
+# Engines of at most this many tokens per step and rank capture decode CUDA graphs at the highest of
+# PyTorch's stream priorities; captured kernels keep it, so the model stream goes ahead of the auxiliary
+# streams. Larger steps fill the GPU, and there the high priority starves the auxiliary streams.
+_DECODE_STREAM_PRIORITY_MAX_TOKENS = 256
+
+
+def decode_stream_priority(max_num_tokens: int) -> int:
+    """The stream priority of decode CUDA graphs (and DeepSeek-V4's shared expert) for an engine of
+    ``max_num_tokens`` per rank: PyTorch's highest, -3, or its default, 0."""
+    return -3 if max_num_tokens <= _DECODE_STREAM_PRIORITY_MAX_TOKENS else 0
 
 
 # IMPORTANT: Keep the same order of activation functions in this enum and the enum in
@@ -61,14 +108,13 @@ class ActivationType(IntEnum):
     Geglu = 6
     SwigluBias = 7
     Relu2 = 8
+    SiTu = 9
 
 
 # TRTLLM-Gen-local activation encoding, kept separate from the shared
-# ActivationType above ON PURPOSE: ActivationType mirrors the cutlass enum in
-# common.h and drives cutlass MoE kernels, whereas SiTu exists only in the
-# trtllm-gen batched-GEMM kernels. Adding SiTu to the shared ActivationType
-# would force a matching cutlass enum member that no cutlass kernel implements.
-# So SiTu stays here (TRTLLM-15177 item 1.2(a): decided keep-backend-local).
+# ActivationType above: ActivationType mirrors the CUTLASS enum in common.h,
+# while ActType_TrtllmGen mirrors the independent batched-GEMM encoding below.
+# SiTu is supported by both backends, but its numeric value is backend-local.
 # Keep this in sync with the ActType enum in
 # cpp/tensorrt_llm/kernels/trtllmGenKernels/batchedGemm/KernelRunner.h
 class ActType_TrtllmGen(IntEnum):
@@ -85,10 +131,11 @@ class ActType_TrtllmGen(IntEnum):
 
 
 # IMPORTANT: when adding a new activation type, please update this function.
-# And make sure it aligned with cpp/tensorrt_llm/kernels/cutlass_kernels/include/moe_gemm_kernels.h::isGatedActivation function.
+# And make sure it aligned with cpp/tensorrt_llm/kernels/moe/cutlass/include/moe_gemm_kernels.h::isGatedActivation function.
 def is_gated_activation(activation_type: ActivationType) -> bool:
     return activation_type in [
-        ActivationType.Swiglu, ActivationType.SwigluBias, ActivationType.Geglu
+        ActivationType.Swiglu, ActivationType.SwigluBias, ActivationType.Geglu,
+        ActivationType.SiTu
     ]
 
 
@@ -98,8 +145,30 @@ def set_torch_compiling(enable: bool):
 
 
 def is_torch_compiling() -> bool:
+    """Return the runtime compile-dispatch policy, not Dynamo tracing state.
+
+    Prefill-only models scope this process-global flag to each full forward:
+    eligible prefill/mixed batches use True, original eager fallbacks False.
+    Other compiled models retain the engine-wide value.
+    """
     global is_torch_compiling_flag
     return is_torch_compiling_flag
+
+
+@contextlib.contextmanager
+def torch_compiling(enable: bool):
+    """Scope `is_torch_compiling()` to a region, restoring the prior value.
+
+    The flag is a plain module global, not thread- or context-local, so it
+    outlives the engine that set it. Code running a model region outside an
+    engine forward must establish the value rather than inherit it.
+    """
+    prev_enable = is_torch_compiling()
+    set_torch_compiling(enable)
+    try:
+        yield
+    finally:
+        set_torch_compiling(prev_enable)
 
 
 def set_piecewise_running(enable: bool):
@@ -124,6 +193,16 @@ _model_extra_attrs = threading.local()
 
 def get_model_extra_attrs():
     return getattr(_model_extra_attrs, 'attrs', None)
+
+
+MOE_TRIM_GRAPH_PADDING = os.environ.get("TLLM_MOE_TRIM_GRAPH_PADDING",
+                                        "1") == "1"
+
+
+def get_moe_graph_padding() -> Optional[torch.Tensor]:
+    """Return the live device padding mask shared by BCG MoE layers."""
+    attrs = get_model_extra_attrs()
+    return attrs.get("moe_graph_padding") if attrs is not None else None
 
 
 def is_nvfp4_marlin_supported_sm(sm_version: int | None = None) -> bool:
@@ -195,10 +274,33 @@ class Fp4QuantizedTensor:
     # needing the un-quantized form (e.g. DSv3.2's DSA indexer at
     # sparse/dsa.py:pre_indexer_proj) can use it without dequantizing FP4.
     unquantized_hidden_states: Optional[torch.Tensor] = None
+    # Reciprocal activation scale (max_raw / 448.0) carried from deferred
+    # dynamic NVFP4 producers for consumer GEMM alpha derivation:
+    # alpha = reciprocal_scale * weight_scale_2.
+    reciprocal_scale: Optional[torch.Tensor] = None
+    # The same activation as fp8_quantize_1x128_packed_ue8m0(x, False) returns it, when its
+    # producer wrote that too (E4M3 values, packed UE8M0 scales).
+    fp8_1x128: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
     @property
     def shape(self):
         return self.fp4_tensor.shape
+
+
+@dataclass
+class Fp8PerTokenQuantizedTensor:
+    """FP8 E4M3 activation with an FP32 scale per token.
+
+    ``unquantized_hidden_states`` optionally keeps the BF16/FP16 source for
+    non-FP8 consumers of the same input.
+    """
+    fp8_tensor: torch.Tensor
+    per_token_scale: torch.Tensor  # [num_tokens, 1], fp32
+    unquantized_hidden_states: Optional[torch.Tensor] = None
+
+    @property
+    def shape(self):
+        return self.fp8_tensor.shape
 
 
 @dataclass
@@ -400,21 +502,71 @@ def deep_gemm_gen_tuning_buckets(x: int):
     return buckets
 
 
-def fp4_scale_infer_shape(input_shapes: List[List[int]]):
-    """Calculate the dimensions of the fp4 scale tensor.
+def deep_gemm_jit_warmup_buckets(max_m: int):
+    """M grid for the DeepGemm runners that exist only to drive JIT warmup.
+
+    DeepGemm picks its tile layout from a heuristic over M and compiles one
+    kernel per selected layout. A layout no bucket selects gets compiled
+    mid-inference instead, inside that rank's forward, so that compile stalls
+    every rank of the attention-DP group.
+
+    Step 16 is exactly the right spacing, and it is needed over the whole
+    range. In ``deepgemm/csrc/jit_kernels/heuristics/sm100.hpp`` the selection
+    depends on M only through ``ceil_div(m, block_m)``, and every candidate
+    ``block_m`` is a multiple of 16, so the choice is constant on each window
+    ``[16j + 1, 16j + 16]``: one sample per window misses nothing, and anything
+    coarser skips whole windows.
+
+    A coarse high-M band is *not* safe -- ``compare`` tie-breaks on
+    ``last_wave_util = num_blocks % num_sms``, which keeps oscillating. At
+    148 SMs and ``n=128, k=512``, ``M in [2305, 2368]`` selects a layout of its
+    own (``block_m=16``: one wave, best last-wave utilization) that a step-128
+    grid steps over, sampling 2304 and 2432.
     """
-    out_shape, scale_shape = fp4_utils.get_fp4_shape(input_shapes[0],
-                                                     sf_vec_size=16)
-    return scale_shape * 2
+    # A worker whose M never leaves the low band -- a disagg GEN worker runs at
+    # batch x MTP tokens -- must not be pulled up to the 4096 floor. Measured
+    # cost of doing so: +283 s of GEN autotune, +1096 tuning-cache entries.
+    if max_m < 128:
+        return tuple(range(8, 128, 8))
+    max_m = max(min(max_m, 8192), 4096)
+    low = range(8, 128, 8)
+    dense = range(128, max_m, 16)
+    return tuple(low) + tuple(dense) + (max_m, )
 
 
-def fp4_unswizzled_scale_infer_shape(input_shapes: List[List[int]]):
-    """Calculate the dimensions of the fp4 scale tensor.
-    """
-    out_shape, scale_shape = fp4_utils.get_fp4_shape(input_shapes[0],
-                                                     sf_vec_size=16,
-                                                     is_swizzled_layout=False)
-    return scale_shape * 2
+def fp4_scale_infer_shape(input_shapes: List[List[int]],
+                          sf_vec_size: int = 16) -> int:
+    """Calculate the swizzled scale size for a packed FP4 input tensor."""
+    unpacked_shape = list(input_shapes[0])
+    unpacked_shape[-1] *= 2
+    _, scale_shape = fp4_utils.get_fp4_shape(unpacked_shape,
+                                             sf_vec_size=sf_vec_size)
+    return scale_shape
+
+
+def mxfp8_scale_infer_shape(input_shapes: List[List[int]]) -> int:
+    """Calculate the number of bytes in an R128c4 MXFP8 scale tensor."""
+    input_shape = input_shapes[0]
+    m = math.prod(input_shape[:-1])
+    k = input_shape[-1]
+    return pad_up(m, 128) * pad_up(ceil_div(k, 32), 4)
+
+
+def fp4_unswizzled_scale_infer_shape(input_shapes: List[List[int]]) -> int:
+    """Calculate the linear scale size for a packed FP4 input tensor."""
+    unpacked_shape = list(input_shapes[0])
+    unpacked_shape[-1] *= 2
+    _, scale_shape = fp4_utils.get_fp4_shape(
+        unpacked_shape,
+        sf_vec_size=16,
+        is_swizzled_layout=False,
+    )
+    return scale_shape
+
+
+def infer_output_m_shape(input_shapes: List[List[int]]) -> int:
+    """Infer the M dimension of the output tensor from the first input tensor."""
+    return input_shapes[0][0]
 
 
 def fp8_scale_infer_shape(input_shapes: List[List[int]]):
@@ -491,8 +643,8 @@ def get_device_uuid(device_idx: int) -> str:
     """Get the UUID of a CUDA device using torch cuda api"""
 
     property = torch.cuda.get_device_properties(device_idx)
-    uuid = "GPU-" + str(property.uuid)
-    return uuid
+    uuid = str(property.uuid)
+    return uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid
 
 
 def maybe_compile(func=None, **compile_kwargs):
@@ -543,7 +695,32 @@ def split(x: torch.Tensor,
     return torch.split(x, split_size, dim=dim)[idx]
 
 
+@functools.lru_cache(maxsize=1)
+def _fused_relu2_impl() -> (tuple[Callable[[torch.Tensor], torch.Tensor],
+                                  Callable[[torch.Tensor], bool]] | None):
+    """Resolve the fused relu2 kernel once, or None if it is unavailable.
+
+    Kept lazy so importing this module does not pull in Triton, and so a build
+    without a working Triton falls back instead of failing at import time.
+    """
+    if os.environ.get("TRTLLM_FUSED_RELU2", "1") != "1":
+        return None
+    try:
+        from .fused_relu2_triton import fused_relu2, is_eligible
+        return fused_relu2, is_eligible
+    except ImportError:
+        return None
+
+
 def relu2(x: torch.Tensor) -> torch.Tensor:
+    # Fusing the two elementwise passes halves the activation's memory traffic.
+    # Bit-identical to the eager form: both round once from the same fp32
+    # product -- the kernel squares in fp32 before the store, and PyTorch's
+    # eager mul on half types computes in fp32 opmath before rounding.
+    # Set TRTLLM_FUSED_RELU2=0 to disable.
+    impl = _fused_relu2_impl()
+    if impl is not None and impl[1](x):
+        return impl[0](x)
     return torch.square(F.relu(x))
 
 
@@ -727,3 +904,49 @@ def torch_multi_arange(
     seq = seq.repeat_interleave(seq_repeats, output_size=output_length_arg)
     seq = seq.cumsum(0, dtype=ends.dtype)
     return seq
+
+
+# ---------------------------------------------------------------------------
+# Helix CP round-robin ledger
+# ---------------------------------------------------------------------------
+# THE rule, stated once. Under helix context parallelism the KV ledger is a
+# round-robin over CP ranks at page granularity: ledger page b lives on rank
+# b % cp_size, so one "ledger block" spans tokens_per_block * cp_size global
+# token positions and contributes exactly tokens_per_block of them to each
+# rank. For a global prefix of length ``global_len`` this rank therefore owns
+#
+#     full, rem = divmod(global_len, tokens_per_block * cp_size)
+#     full * tokens_per_block + clamp(rem - cp_rank * tokens_per_block,
+#                                     0, tokens_per_block)
+#
+# tokens: every complete ledger block gives it a whole page, and the trailing
+# partial block gives it however much of its own page the remainder reaches.
+# Summed over all ranks this is exactly ``global_len``.
+#
+# Both forms below are that expression and nothing else. Keep them that way:
+# a drift between the scalar host-side packing and the tensor form used to
+# derive the device write slots puts KV on the wrong rank, and only shows up
+# on groups that straddle a page boundary.
+
+
+def helix_local_len(global_len: int, tokens_per_block: int, cp_size: int,
+                    cp_rank: int) -> int:
+    """Scalar form: tokens of the first ``global_len`` owned by ``cp_rank``."""
+    ledger = tokens_per_block * cp_size
+    full, rem = divmod(global_len, ledger)
+    return full * tokens_per_block + min(
+        max(rem - cp_rank * tokens_per_block, 0), tokens_per_block)
+
+
+def helix_local_len_tensor(global_lens: torch.Tensor, tokens_per_block: int,
+                           cp_size: int, cp_rank: int) -> torch.Tensor:
+    """Tensor form of :func:`helix_local_len`, applied elementwise.
+
+    Kept allocation-minimal: this runs on the CUDA-graph capture path, and the
+    ``clamp_`` is in place on the temporary the subtraction just produced.
+    """
+    ledger = tokens_per_block * cp_size
+    full = torch.div(global_lens, ledger, rounding_mode='floor')
+    rem = global_lens - full * ledger
+    return full * tokens_per_block + (rem - cp_rank * tokens_per_block).clamp_(
+        0, tokens_per_block)

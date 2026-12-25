@@ -1,0 +1,21 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+## The decision file
+
+Write the decision YAML at the exact path in this turn's dispatch. Do not
+construct the filename from the role or task ID. This is a separate file from
+any graph, report or code. Required keys:
+
+```yaml
+summary: |
+  What you did, in a few lines. Numbers verbatim from tool output.
+decision: <exactly one of the decisions listed above>
+```
+{% if extra %}
+This role also carries these keys when they apply:
+
+```yaml
+{% for key in extra %}  {{ key }}: ...
+{% endfor %}```
+{% endif %}
+Any other value, or no file, is a turn that produced no decision.

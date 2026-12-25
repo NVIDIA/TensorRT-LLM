@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # Plan for phi4-mm model support.
 # (done) step 1: support legacy inference pipeline for phi4-mm model.
 # (done) step 2: refactor the inference pipeline to use AGGREGATE mode (https://github.com/NVIDIA/TensorRT-LLM/pull/5522).
@@ -15,7 +18,8 @@ import os
 import sys
 from pathlib import Path
 from types import MethodType
-from typing import Dict, List, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Callable, Dict, List, Optional, Protocol,
+                    Tuple, Union)
 
 import torch
 import torchvision
@@ -38,14 +42,37 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        register_input_processor)
 from ...logger import logger
 from ...sampling_params import SamplingParams
-from ..attention_backend import AttentionMetadata
+from ..attention.backends import AttentionMetadata
 from ..model_config import ModelConfig
 from ..peft.lora.config import LoraConfig
+from ..peft.lora.ownership import DecoderLoraOwner
 from .modeling_auto import AutoModelForCausalLM
 from .modeling_multimodal_utils import (_is_mm_disagg, find_input_mm_embeds,
                                         fuse_input_embeds,
                                         get_multimodal_embeddings)
 from .modeling_utils import register_auto_model
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
+
+    class _Phi4ImageProcessor(Protocol):
+        dynamic_hd: int
+        dynamic_preprocess: MethodType
+        preprocess: MethodType
+
+        def __call__(self, images: ImageInput, *,
+                     return_tensors: str) -> BatchFeature:
+            ...
+
+    class _Phi4Processor(Protocol):
+        image_processor: _Phi4ImageProcessor
+        audio_processor: Callable[..., BatchFeature]
+
+        def _convert_images_audios_text_to_inputs(
+                self, image_inputs: BatchFeature, audio_inputs: BatchFeature,
+                texts: List[str]) -> BatchFeature:
+            ...
+
 
 # Special token ids from the original Phi-4-multimodal-instruct implementation
 # Hardcoded in https://huggingface.co/microsoft/Phi-4-multimodal-instruct/blob/main/processing_phi4mm.py#L44.
@@ -454,7 +481,8 @@ def image_preprocess(
     ]
     base_resolution = _BASE_RESOLUTION
     if is_pil_image(images[0]):
-        images = [image.convert('RGB') for image in images]
+        pil_images: list['Image'] = images
+        images = [image.convert('RGB') for image in pil_images]
     mask_resolution = _MASK_RESOLUTION
     elems, image_attention_masks = [], []
     for im in images:
@@ -763,7 +791,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: transformers.PretrainedConfig,
-                 tokenizer: transformers.AutoTokenizer,
+                 tokenizer: transformers.PreTrainedTokenizerBase | None,
                  trust_remote_code: bool = True,
                  **kwargs):
         super().__init__(model_path=model_path,
@@ -801,7 +829,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         return self._config
 
     @property
-    def tokenizer(self) -> transformers.AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -809,7 +837,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> transformers.AutoProcessor:
+    def processor(self) -> "_Phi4Processor":
         return self._processor
 
     @property
@@ -912,9 +940,11 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
 
         # Processing for multimodal data.
         image_inputs = self.processor.image_processor(
-            images, return_tensors='pt') if images is not None else {}
+            images,
+            return_tensors='pt') if images is not None else BatchFeature()
         audio_inputs = self.processor.audio_processor(
-            audios, return_tensors='pt') if audios is not None else {}
+            audios,
+            return_tensors='pt') if audios is not None else BatchFeature()
 
         # Postprocessing for multimodal data.
         inputs = self._post_process(image_inputs, audio_inputs, text_prompt)
@@ -951,7 +981,11 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
     ))
 class Phi4MMForCausalLM(transformers.PreTrainedModel):
 
+    # Both encoders use Hugging Face implementations.
+    supported_encoder_attention_backends = {"vision": frozenset(), "audio": frozenset()}  # yapf: disable
+
     _supports_flash_attn = True
+    lora_owner = DecoderLoraOwner(module_path="language_model")
 
     def __init__(self, model_config: ModelConfig):
         if _is_mm_disagg():
@@ -983,6 +1017,10 @@ class Phi4MMForCausalLM(transformers.PreTrainedModel):
         self.model_dtype = getattr(config, "torch_dtype", torch.float16)
         self.post_config()
         self.is_loaded = True
+
+    @property
+    def language_model(self) -> torch.nn.Module:
+        return self.llm
 
     def load_weights(self, weights):
         # Load weights into HFPhi4MultimodalEncoder.

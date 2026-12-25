@@ -17,8 +17,10 @@
 #pragma once
 
 #include "tensorrt_llm/common/config.h"
-#include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/workspace.h"
+
+#include <cuda_fp8.h>
+#include <vector_types.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -65,8 +67,36 @@ struct AttentionContextWorkspaceSizes
     size_t sageQScale{};
     size_t sageKScale{};
     size_t sageVScale{};
-    size_t cpWorkspace{};
+    size_t sageKMean{};
+    size_t sageKMeanSum{};
     size_t fmhaMultiCtasKvScratch{};
+};
+
+//! Scalar geometry and resolved backend choices for MHA context workspace sizing.
+struct AttentionContextWorkspaceParams
+{
+    size_t elementSize{};
+    size_t batchSize{};
+    size_t querySequenceLength{};
+    size_t kvSequenceLength{};
+    size_t crossKvLength{}; //!< Encoder sequence extent; zero for self-attention.
+    size_t packedTokenCount{};
+    int numQueryHeads{};
+    int numAttnKvHeads{};
+    int headSize{};
+    size_t totalKvTokenCount{}; //!< Packed K/V tokens, including cached context, for Sage staging and scales.
+    int rotaryEmbeddingDim{};
+    bool enableContextFmha{};
+    bool fp8ContextFmha{};
+    bool separateQAndKvInput{};
+    bool sageAttention{};
+    bool hopperSage{};
+    bool sageSmoothK{};
+    int sageQBlockSize{}; //!< Zero disables Q scales; positive values select the quantizer's scale geometry.
+    int sageKBlockSize{};
+    int sageVBlockSize{};
+    bool sparseFmha{};
+    int multiProcessorCount{}; //!< Device SM count used by sparse FMHA scratch sizing.
 };
 
 struct AttentionContextWorkspaceLayout
@@ -96,7 +126,8 @@ struct AttentionContextWorkspaceLayout
     WorkspaceSlice sageQScale{};
     WorkspaceSlice sageKScale{};
     WorkspaceSlice sageVScale{};
-    WorkspaceSlice cpWorkspace{};
+    WorkspaceSlice sageKMean{};
+    WorkspaceSlice sageKMeanSum{};
     WorkspaceSlice fmhaMultiCtasKvScratch{};
     size_t totalSize{};
 };
@@ -129,15 +160,13 @@ struct AttentionContextWorkspaceViews
     float* sageQScale{};
     float* sageKScale{};
     float* sageVScale{};
-    T* gatherInBuffer{};
-    T* gatherOutBuffer{};
-    int* cuCpPartialSeqlens{};
+    float* sageKMean{};
+    int64_t* sageKMeanSum{};
     void* fmhaMultiCtasKvScratch{};
 };
 
 struct AttentionGenerationWorkspaceSizes
 {
-    size_t cpWorkspace{};
     size_t partialOut{};
     size_t partialSum{};
     size_t partialMax{};
@@ -152,7 +181,6 @@ struct AttentionGenerationWorkspaceSizes
 
 struct AttentionGenerationWorkspaceLayout
 {
-    WorkspaceSlice cpWorkspace{};
     WorkspaceSlice partialOut{};
     WorkspaceSlice partialSum{};
     WorkspaceSlice partialMax{};
@@ -166,8 +194,6 @@ struct AttentionGenerationWorkspaceLayout
 template <typename T>
 struct AttentionGenerationWorkspaceViews
 {
-    T* mhaOutput{};
-    T* mhaInput{};
     T* partialOut{};
     float* partialSum{};
     float* partialMax{};
@@ -224,6 +250,12 @@ struct AttentionXqaWorkspaceLayout
 class AttentionWorkspaceManager
 {
 public:
+    //! Size all MHA context buffers from geometry and resolved backend choices.
+    //! Unfused Q/K/V and score buffers use padded counts because padding removal can make the packed token count
+    //! smaller than batch size times the maximum context query length.
+    [[nodiscard]] static AttentionContextWorkspaceSizes buildContextSizes(
+        AttentionContextWorkspaceParams const& params) noexcept;
+
     static AttentionContextWorkspaceLayout buildContextLayout(
         AttentionContextWorkspaceSizes const& sizes, uintptr_t alignment = common::kCudaMemAlign)
     {
@@ -254,16 +286,16 @@ public:
         layout.sageQScale = nextSlice(offset, sizes.sageQScale, alignment);
         layout.sageKScale = nextSlice(offset, sizes.sageKScale, alignment);
         layout.sageVScale = nextSlice(offset, sizes.sageVScale, alignment);
-        layout.cpWorkspace = nextSlice(offset, sizes.cpWorkspace, alignment);
+        layout.sageKMean = nextSlice(offset, sizes.sageKMean, alignment);
+        layout.sageKMeanSum = nextSlice(offset, sizes.sageKMeanSum, alignment);
         layout.fmhaMultiCtasKvScratch = nextSlice(offset, sizes.fmhaMultiCtasKvScratch, alignment);
         layout.totalSize = offset;
         return layout;
     }
 
     template <typename T>
-    static AttentionContextWorkspaceViews<T> materializeContext(void* workspace,
-        AttentionContextWorkspaceLayout const& layout, size_t cpMaxPaddedSequenceLength, int headSize, int numHeads,
-        int numKvHeads)
+    static AttentionContextWorkspaceViews<T> materializeContext(
+        void* workspace, AttentionContextWorkspaceLayout const& layout)
     {
         AttentionContextWorkspaceViews<T> views{};
         views.cublasWorkspace = ptr<void>(workspace, layout.cublasWorkspace);
@@ -291,15 +323,8 @@ public:
         views.sageQScale = ptr<float>(workspace, layout.sageQScale);
         views.sageKScale = ptr<float>(workspace, layout.sageKScale);
         views.sageVScale = ptr<float>(workspace, layout.sageVScale);
-
-        views.gatherInBuffer = ptr<T>(workspace, layout.cpWorkspace);
-        if (views.gatherInBuffer != nullptr)
-        {
-            auto const cpBufferElements
-                = cpMaxPaddedSequenceLength * static_cast<size_t>(headSize) * (numHeads + 2 * numKvHeads);
-            views.gatherOutBuffer = views.gatherInBuffer + cpBufferElements;
-            views.cuCpPartialSeqlens = reinterpret_cast<int*>(views.gatherOutBuffer + cpBufferElements);
-        }
+        views.sageKMean = ptr<float>(workspace, layout.sageKMean);
+        views.sageKMeanSum = ptr<int64_t>(workspace, layout.sageKMeanSum);
         views.fmhaMultiCtasKvScratch = ptr<void>(workspace, layout.fmhaMultiCtasKvScratch);
         return views;
     }
@@ -309,7 +334,6 @@ public:
     {
         AttentionGenerationWorkspaceLayout layout{};
         size_t offset = 0;
-        layout.cpWorkspace = nextSlice(offset, sizes.cpWorkspace, alignment);
         layout.partialOut = nextSlice(offset, sizes.partialOut, alignment);
         layout.partialSum = nextSlice(offset, sizes.partialSum, alignment);
         layout.partialMax = nextSlice(offset, sizes.partialMax, alignment);
@@ -322,18 +346,10 @@ public:
     }
 
     template <typename T>
-    static AttentionGenerationWorkspaceViews<T> materializeGeneration(void* workspace,
-        AttentionGenerationWorkspaceLayout const& layout, size_t cpMaxPaddedSequenceLength, int numHeads,
-        int numKvHeads, int headSize)
+    static AttentionGenerationWorkspaceViews<T> materializeGeneration(
+        void* workspace, AttentionGenerationWorkspaceLayout const& layout)
     {
         AttentionGenerationWorkspaceViews<T> views{};
-        views.mhaOutput = ptr<T>(workspace, layout.cpWorkspace);
-        if (views.mhaOutput != nullptr)
-        {
-            auto const cpBufferElements
-                = cpMaxPaddedSequenceLength * (numHeads + 2 * numKvHeads) * static_cast<size_t>(headSize);
-            views.mhaInput = views.mhaOutput + cpBufferElements;
-        }
         views.partialOut = ptr<T>(workspace, layout.partialOut);
         views.partialSum = ptr<float>(workspace, layout.partialSum);
         views.partialMax = ptr<float>(workspace, layout.partialMax);

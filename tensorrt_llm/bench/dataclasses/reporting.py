@@ -14,7 +14,6 @@
 # limitations under the License.
 from __future__ import annotations
 
-import json
 import os
 from collections import defaultdict
 from typing import Any, Dict, List, NamedTuple, Optional
@@ -26,14 +25,13 @@ try:
 except ImportError:
     pynvml = None
 
-from tensorrt_llm._torch.pyexecutor.model_loader import \
-    validate_and_set_kv_cache_quant
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
 from tensorrt_llm.bench.dataclasses.general import DatasetMetadata
 from tensorrt_llm.bench.dataclasses.statistics import (BenchmarkStatistics,
                                                        PercentileStats,
                                                        RequestRecord)
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import (CapacitySchedulerPolicy, KvCacheConfig,
+                                 SchedulerConfig)
 from tensorrt_llm.logger import Logger
 from tensorrt_llm.models.modeling_utils import SpeculativeDecodingMode
 
@@ -213,6 +211,10 @@ class StatsKeeper:
         global_acceptance_length = sum(
             output_tokens) / total_decoding_iterations
         queue_time_total = last_queue_time - start_time
+        # Requests issued per nanosecond: N requests issued between the first
+        # and the last start timestamp span N - 1 inter-issue intervals.
+        issue_rate_ns = ((num_requests - 1) /
+                         queue_time_total if queue_time_total > 0 else 0.0)
 
         num_draft_tokens_percentiles = PercentileStats.from_iterable(
             num_draft_tokens) if num_draft_tokens else None
@@ -256,7 +258,7 @@ class StatsKeeper:
             generation_latency_percentiles=PercentileStats.from_iterable(
                 generation_latencies),
             token_percentiles=PercentileStats.from_iterable(output_tokens),
-            issue_rate_ns=queue_time_total / num_requests,
+            issue_rate_ns=issue_rate_ns,
             acceptance_length=global_acceptance_length,
             num_draft_tokens_percentiles=num_draft_tokens_percentiles,
             num_accepted_draft_tokens_percentiles=
@@ -284,8 +286,11 @@ class ReportUtility:
                 metric_name = f"{prefix}.{name}" if prefix else name
                 if isinstance(value, dict):
                     lines.append(format_metrics(value, metric_name))
-                else:
+                elif isinstance(value,
+                                (int, float)) and not isinstance(value, bool):
                     lines.append(f"{metric_name}: {value:.4f}\n")
+                else:
+                    lines.append(f"{metric_name}: {value}\n")
             return "".join(lines)
 
         metric_lines = format_metrics(startup_metrics)
@@ -301,7 +306,8 @@ class ReportUtility:
                  logger: Logger,
                  kwargs: Dict[str, Any],
                  streaming: bool = False,
-                 startup_metrics: Optional[Dict[str, Any]] = None) -> None:
+                 startup_metrics: Optional[Dict[str, Any]] = None,
+                 engine_config: Optional[Dict[str, Any]] = None) -> None:
         """Initialize the ReportingController.
 
         Args:
@@ -312,6 +318,8 @@ class ReportUtility:
             streaming (bool, optional): Streaming benchmark used. Defaults to False.
             startup_metrics (Dict[str, Any], optional): Metrics captured while
                 initializing the model.
+            engine_config (Dict[str, Any], optional): Resolved model and
+                KV-cache dtype metadata from the runtime.
         """
         self.dataset_metadata = dataset_metadata
         self.rt_cfg = rt_cfg
@@ -323,6 +331,7 @@ class ReportUtility:
             self.rt_cfg.settings_config.max_batch_size)
         self.streaming = streaming
         self.startup_metrics = startup_metrics
+        self.engine_config = engine_config
 
     def _query_gpu_info(self) -> Dict[str, Any]:
         """Query first GPU info (all GPUs must be identical for TRT-LLM)."""
@@ -438,7 +447,6 @@ class ReportUtility:
             "engine": {
                 "model": self.rt_cfg.model,
                 "model_path": str(self.rt_cfg.model_path),
-                "engine_dir": str(self.rt_cfg.engine_dir),
                 "revision": self.rt_cfg.revision,
                 "version": self.rt_cfg.sw_version,
             },
@@ -452,10 +460,8 @@ class ReportUtility:
         # Retrieve KV cache information.
         kv_cache_config = self.kwargs.get("kv_cache_config", KvCacheConfig())
         if isinstance(kv_cache_config, KvCacheConfig):
-            kv_cache_dtype = kv_cache_config.dtype
             kv_cache_mem_percent = kv_cache_config.free_gpu_memory_fraction
         elif isinstance(kv_cache_config, dict):
-            kv_cache_dtype = kv_cache_config.get("dtype", "auto")
             kv_cache_mem_percent = kv_cache_config.get(
                 "free_gpu_memory_fraction")
         else:
@@ -464,51 +470,47 @@ class ReportUtility:
 
         kv_cache_mem_percent = kv_cache_mem_percent \
             if kv_cache_mem_percent is not None else None
+        use_kv_cache_manager_v2 = (
+            kv_cache_config.use_kv_cache_manager_v2 if
+            isinstance(kv_cache_config, KvCacheConfig) else kv_cache_config.get(
+                "use_kv_cache_manager_v2",
+                KvCacheConfig.model_fields["use_kv_cache_manager_v2"].default))
+        # The merged scheduler config is what the LLM ran with: a YAML
+        # scheduler_config block replaces the one built from the command line.
+        # An explicitly set policy runs as given; an unset one runs as
+        # MAX_UTILIZATION on V2 and the default on V1.
+        scheduler_config = self.kwargs.get("scheduler_config")
+        if scheduler_config is None:
+            scheduler_config = self.rt_cfg.settings_config.get_scheduler_config(
+            )
+        scheduling_policy = None
+        if isinstance(scheduler_config, SchedulerConfig):
+            if "capacity_scheduler_policy" in scheduler_config.model_fields_set:
+                scheduling_policy = scheduler_config.capacity_scheduler_policy
+        elif isinstance(scheduler_config, dict):
+            if "capacity_scheduler_policy" in scheduler_config:
+                # Parsed as the LLM parsed it; the report must not fail after
+                # the benchmark ran, so an unparsed value is shown as given.
+                try:
+                    scheduling_policy = SchedulerConfig.model_validate(
+                        scheduler_config).capacity_scheduler_policy
+                except ValueError:
+                    scheduling_policy = scheduler_config[
+                        "capacity_scheduler_policy"]
+        if scheduling_policy is None and use_kv_cache_manager_v2 is True:
+            scheduling_policy = CapacitySchedulerPolicy.MAX_UTILIZATION
+        elif scheduling_policy is None:
+            scheduling_policy = SchedulerConfig.model_fields[
+                "capacity_scheduler_policy"].default
 
         # Engine/Backend details
-        if self.rt_cfg.backend not in ('pytorch', '_autodeploy'):
-            config_path = self.rt_cfg.engine_dir / "config.json"
-            with open(config_path, "r") as config:
-                engine_config = json.load(config)
-            build_cfg = engine_config["build_config"]
-            pretrain_cfg = engine_config["pretrained_config"]
-
-            stats_dict["engine"] |= {
-                "backend":
-                "TRT",
-                "dtype":
-                pretrain_cfg["dtype"],
-                "kv_cache_dtype":
-                pretrain_cfg["quantization"]["kv_cache_quant_algo"],
-                "quantization":
-                pretrain_cfg["quantization"]["quant_algo"],
-                "max_input_length":
-                build_cfg["max_input_len"],
-                "max_sequence_length":
-                build_cfg["max_seq_len"]
-            }
-        else:
-            from tensorrt_llm._torch.model_config import ModelConfig
-            from tensorrt_llm._utils import torch_dtype_to_str
-
-            model = self.rt_cfg.model_path or self.rt_cfg.model
-            model_config = ModelConfig.from_pretrained(model,
-                                                       trust_remote_code=True)
-
-            validate_and_set_kv_cache_quant(model_config, kv_cache_dtype)
-
-            stats_dict["engine"] |= {
-                "backend":
-                "Pytorch",
-                "dtype":
-                torch_dtype_to_str(model_config.torch_dtype
-                                   or model_config.pretrained_config.
-                                   get_text_config().torch_dtype),
-                "kv_cache_dtype":
-                model_config.quant_config.kv_cache_quant_algo,
-                "quantization":
-                model_config.quant_config.quant_algo
-            }
+        engine_config = self.engine_config or {}
+        stats_dict["engine"] |= {
+            "backend": "Pytorch",
+            "dtype": engine_config.get("dtype"),
+            "kv_cache_dtype": engine_config.get("kv_cache_dtype"),
+            "quantization": engine_config.get("quantization"),
+        }
 
         # World and runtime info
         stats_dict["world_info"] = {
@@ -518,7 +520,7 @@ class ReportUtility:
             "world_size": self.rt_cfg.mapping["world_size"],
             "max_batch_size": self.rt_cfg.settings_config.max_batch_size,
             "max_num_tokens": self.rt_cfg.settings_config.max_num_tokens,
-            "scheduling_policy": self.rt_cfg.settings_config.scheduler_policy,
+            "scheduling_policy": scheduling_policy,
             "kv_cache_percentage": kv_cache_mem_percent,
             "issue_rate": self.convert_rate_to_s(self.statistics.issue_rate_ns)
         }
@@ -627,7 +629,7 @@ class ReportUtility:
                 != SpeculativeDecodingMode.NONE):
             # cpp decoding
             spec_decoding = True
-            decoding_mode = self.rt_cfg.decoding_config.decoding_mode.values[1]
+            decoding_mode = self.rt_cfg.decoding_config.decoding_mode.name
         elif ("speculative_config" in self.kwargs
               and self.kwargs["speculative_config"] is not None):
             # pytorch speculative decoding
@@ -682,45 +684,18 @@ class ReportUtility:
         startup_metrics_info = self._format_startup_metrics(
             stats_dict.get("startup_metrics"))
 
-        backend_info = ""
-        if self.rt_cfg.backend not in ('pytorch', '_autodeploy'):
-            config_path = self.rt_cfg.engine_dir / "config.json"
-            with open(config_path, "r") as config:
-                engine_config = json.load(config)
-            build_cfg = engine_config["build_config"]
-            pretrain_cfg = engine_config["pretrained_config"]
-
-            backend_info = (
-                "\n\n===========================================================\n"
-                "= ENGINE DETAILS\n"
-                "===========================================================\n"
-                f"Model:\t\t\t{engine['model']}\n"
-                f"Model Path:\t\t{engine['model_path']}\n"
-                f"Revision:\t\t{engine['revision'] or 'N/A'}\n"
-                f"Engine Directory:\t{engine['engine_dir']}\n"
-                f"TensorRT LLM Version:\t{engine['version']}\n"
-                f"Dtype:\t\t\t{pretrain_cfg['dtype']}\n"
-                f"KV Cache Dtype:\t\t{pretrain_cfg['quantization']['kv_cache_quant_algo']}\n"
-                f"Quantization:\t\t{pretrain_cfg['quantization']['quant_algo']}\n"
-                f"Max Input Length:\t{build_cfg['max_input_len']}\n"
-                f"Max Sequence Length:\t{build_cfg['max_seq_len']}\n"
-                f"\n")
-        else:
-            backend_info = (
-                "\n\n===========================================================\n"
-                f"= {self.rt_cfg.backend.upper()} BACKEND\n"
-                "===========================================================\n"
-                f"Model:\t\t\t{engine['model']}\n"
-                f"Model Path:\t\t{engine['model_path']}\n"
-                f"Revision:\t\t{engine['revision'] or 'N/A'}\n"
-                f"TensorRT LLM Version:\t{engine['version']}\n"
-                f"Dtype:\t\t\t{engine['dtype']}\n"
-                f"KV Cache Dtype:\t\t{engine['kv_cache_dtype']}\n"
-                f"Quantization:\t\t{engine['quantization']}\n"
-                # TODO
-                # f"Max Input Length:\t{build_cfg['max_input_len']}\n"
-                # f"Max Sequence Length:\t{build_cfg['max_seq_len']}\n"
-                f"\n")
+        backend_info = (
+            "\n\n===========================================================\n"
+            f"= {self.rt_cfg.backend.upper()} BACKEND\n"
+            "===========================================================\n"
+            f"Model:\t\t\t{engine['model']}\n"
+            f"Model Path:\t\t{engine['model_path']}\n"
+            f"Revision:\t\t{engine['revision'] or 'N/A'}\n"
+            f"TensorRT LLM Version:\t{engine['version']}\n"
+            f"Dtype:\t\t\t{engine['dtype']}\n"
+            f"KV Cache Dtype:\t\t{engine['kv_cache_dtype']}\n"
+            f"Quantization:\t\t{engine['quantization']}\n"
+            f"\n")
 
         kv_cache_percentage = world_info.get("kv_cache_percentage", None)
         if kv_cache_percentage is not None:
@@ -751,7 +726,7 @@ class ReportUtility:
             f"Max Runtime Tokens:     {world_info['max_num_tokens']}\n"
             f"Scheduling Policy:      {world_info['scheduling_policy']}\n"
             f"KV Memory Percentage:   {kv_cache_percentage}\n"
-            f"Issue Rate (req/sec):   {world_info['issue_rate']:.4E}\n"
+            f"Issue Rate (req/sec):   {world_info['issue_rate']:.4f}\n"
             f"\n")
 
         req_lat_info = "\n".join(

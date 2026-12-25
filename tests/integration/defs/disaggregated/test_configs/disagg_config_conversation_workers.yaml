@@ -1,4 +1,6 @@
-model: TinyLlama/TinyLlama-1.1B-Chat-v1.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+model: Qwen3/Qwen3-0.6B
 hostname: localhost
 backend: pytorch
 cuda_graph_config: null
@@ -19,6 +21,7 @@ context_servers:
     enable_partial_reuse: false
     event_buffer_max_size: 1024
     free_gpu_memory_fraction: 0.1
+    max_tokens: 4096
   cache_transceiver_config:
     backend: DEFAULT
 generation_servers:
@@ -32,3 +35,4 @@ generation_servers:
     backend: DEFAULT
   kv_cache_config:
     free_gpu_memory_fraction: 0.1
+    max_tokens: 4096

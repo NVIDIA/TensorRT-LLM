@@ -96,9 +96,11 @@ class LoraConfig(StrictBaseModel):
         "(e.g., {'attn_q': 'q_proj'}). If empty, uses default mappings.")
     max_loras: Optional[int] = Field(
         default=None,
-        description=
-        "Maximum number of LoRA adapters that can be loaded simultaneously in GPU memory. "
-        "Controls device-side LoRA cache size.")
+        description="Sizes the device-side LoRA cache for this many adapters at "
+        "max_lora_rank, taking precedence over "
+        "peft_cache_config.device_cache_percent when positive. Also sets "
+        "the number of adapter slots in LoRA CUDA graphs (8 when unset). "
+        "See the CUDA Graph Adapter Capacity section of the LoRA guide.")
     max_cpu_loras: Optional[int] = Field(
         default=None,
         description=
@@ -111,6 +113,18 @@ class LoraConfig(StrictBaseModel):
         "Whether to swap gate/up projection order in fused gate_up_proj LoRA B weights. "
         "Set to False for models like Phi-4-MM that use a different weight order."
     )
+    overlap_lora_and_base: bool = Field(
+        default=False,
+        description=
+        "Whether to place LoRA operations on a secondary CUDA stream and overlap them "
+        "with base model computations. Improves latency in memory-bound regimes."
+    )
+    cuda_graph_specialize_lora: bool = Field(
+        default=False,
+        description=
+        "Whether to capture separate CUDA graphs for batches with and without "
+        "active LoRA adapters. Reduces overhead for batches without LoRA at "
+        "the cost of increased warmup time and CUDA graph metadata.")
 
     @property
     def missing_qkv_modules(self) -> List[str]:

@@ -12,12 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Transformer-only WAN parallel correctness harness.
+"""Wan transformer and parallel VAE correctness tests.
 
 Compares distributed WanTransformer3DModel forward passes against a single-GPU
 reference using the same input and randomly-initialized (stabilized) weights —
-no real checkpoint is loaded. Also includes a forward-only distributed sanity
-test.
+no real checkpoint is loaded.
 
 Run with:
     pytest tests/unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -v -s
@@ -33,35 +32,22 @@ os.environ["TLLM_DISABLE_MPI"] = "1"
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
+
+from tensorrt_llm._torch.visual_gen.config import (
+    AttentionConfig,
+    DiffusionModelConfig,
+    TorchCompileConfig,
+)
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+
+from ._worker_pool import run_distributed
+from .tp_shard_utils import copy_tp_parameter
 
 try:
-    import sys
-    from pathlib import Path
-
-    from tensorrt_llm._torch.visual_gen.config import (
-        AttentionConfig,
-        DiffusionModelConfig,
-        TorchCompileConfig,
-    )
-    from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
-
-    # Spawn distributed workers via a helper that retries with a fresh master
-    # port when the c10d rendezvous TCPStore loses the bind race (EADDRINUSE).
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from _visual_gen_dist_utils import spawn_with_retry
-
-    from .tp_shard_utils import copy_tp_parameter
-
-    MODULES_AVAILABLE = True
-except ImportError:
-    MODULES_AVAILABLE = False
-
-try:
-    from tensorrt_llm._torch.visual_gen.attention_backend.flash_attn4 import (
+    from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
         _flash_attn_fwd as _fa4_fwd,
     )
-    from tensorrt_llm._torch.visual_gen.attention_backend.parallel import (
+    from tensorrt_llm._torch.visual_gen.attention.backends.parallel import (
         _flash_attn_combine as _fa_combine,
     )
 
@@ -83,44 +69,15 @@ def _cleanup_mpi_env():
 # =============================================================================
 
 
-def init_distributed_worker(rank: int, world_size: int, backend: str = "nccl", port: int = 29500):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    os.environ["RANK"] = str(rank)
-    os.environ["WORLD_SIZE"] = str(world_size)
-    torch.cuda.set_device(rank % torch.cuda.device_count())
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
-
-
-def cleanup_distributed():
-    if dist.is_initialized():
-        dist.destroy_process_group()
-
-
-def _distributed_worker(rank, world_size, backend, test_fn, port, kwargs):
-    try:
-        init_distributed_worker(rank, world_size, backend, port)
-        test_fn(rank, world_size, **kwargs)
-    except Exception as e:
-        print(f"Rank {rank} failed with error: {e}")
-        raise
-    finally:
-        cleanup_distributed()
-
-
 def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool = True, **kwargs):
-    if not MODULES_AVAILABLE:
-        pytest.skip("Required modules not available")
     if use_cuda and torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
-    backend = "nccl" if use_cuda else "gloo"
-    spawn_with_retry(
-        lambda port: mp.spawn(
-            _distributed_worker,
-            args=(world_size, backend, test_fn, port, kwargs),
-            nprocs=world_size,
-            join=True,
-        )
+    run_distributed(
+        world_size,
+        test_fn,
+        dist_backend="nccl" if use_cuda else "gloo",
+        preload=("tensorrt_llm",),
+        **kwargs,
     )
 
 
@@ -184,7 +141,7 @@ _WAN_8GPU_PARALLEL_COMBINATIONS = [
 ]
 
 
-def _stabilize_model_weights(model):
+def _stabilize_model_weights(model, *, gain: float = 0.02):
     """Reinitialize model weights for a stable BF16 forward pass.
 
     Random default init (std~1.0) overflows BF16 through multiple transformer
@@ -195,7 +152,7 @@ def _stabilize_model_weights(model):
         for _, p in model.named_parameters():
             if p.ndim >= 2:
                 fan_in = p.shape[1]
-                std = 0.02 / max(1.0, fan_in**0.5)
+                std = gain / max(1.0, fan_in**0.5)
                 p.data.uniform_(-std, std)
             else:
                 p.data.uniform_(-0.01, 0.01)
@@ -208,6 +165,7 @@ def _make_model_config(
     tp_size=1,
     ulysses_size=1,
     ring_size=1,
+    parallel_vae_size=1,
     attn2d_row_size=1,
     attn2d_col_size=1,
     backend="FA4",
@@ -245,6 +203,7 @@ def _make_model_config(
         tp_size=tp_size,
         ulysses_size=ulysses_size,
         ring_size=ring_size,
+        parallel_vae_size=parallel_vae_size,
         attn2d_row_size=attn2d_row_size,
         attn2d_col_size=attn2d_col_size,
     )
@@ -316,10 +275,7 @@ def _logic_wan_transformer_parallel_vs_single_gpu(
 
     torch.manual_seed(SEED_WEIGHTS)
     dist_config = _make_model_config(pretrained_cfg, backend="FA4", **parallel_cfg_kwargs)
-    try:
-        dist_model = WanTransformer3DModel(dist_config).to(device).to(dtype)
-    except (ImportError, ValueError, NotImplementedError) as e:
-        pytest.skip(f"[{label}] Parallel backend unavailable: {e}")
+    dist_model = WanTransformer3DModel(dist_config).to(device).to(dtype)
 
     if dist_config.visual_gen_mapping.tp_size > 1:
         _copy_ref_weights_to_tp(ref_model, dist_model, pretrained_cfg)
@@ -343,6 +299,11 @@ def _logic_wan_transformer_parallel_vs_single_gpu(
             encoder_hidden_states=encoder_hidden_states,
         )
 
+    assert dist_output.shape == (B, C, T, H, W), (
+        f"[{label}] Rank {rank}: expected shape {(B, C, T, H, W)}, got {tuple(dist_output.shape)}"
+    )
+    assert torch.isfinite(dist_output).all(), f"[{label}] Rank {rank}: non-finite output"
+
     abs_diff = (dist_output.float() - ref_output.float()).abs()
     max_abs_diff = abs_diff.max().item()
     mean_abs_diff = abs_diff.mean().item()
@@ -364,50 +325,119 @@ def _logic_wan_transformer_parallel_vs_single_gpu(
     _free(ref_model, dist_model, ref_output, dist_output)
 
 
-def _logic_wan_transformer_parallel_forward_sanity(
-    rank: int,
-    world_size: int,
-    *,
-    parallel_cfg_kwargs: dict,
-    label: str,
-):
-    """Distributed forward sanity: shape + finite checks only."""
+def _assert_wan_parity(label: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    x, y = actual.float().flatten(), expected.float().flatten()
+    assert y.norm() > 0, f"{label}: zero reference"
+    stats = {
+        "component": label,
+        "dtype": actual.dtype,
+        "shape": tuple(actual.shape),
+        "relative_l2": ((x - y).norm() / y.norm()).item(),
+        "cosine": torch.nn.functional.cosine_similarity(x, y, dim=0).item(),
+        "max_abs": (x - y).abs().max().item(),
+    }
+    assert stats["relative_l2"] <= 1e-2 and stats["cosine"] >= 0.9999, stats
+
+
+@torch.no_grad()
+def _logic_cfg2_ulysses2_vae_subgroup(rank: int, world_size: int) -> None:
+    """T1 parity for one synchronous CFG/Ulysses step and a width-sharded Wan VAE decode.
+
+    Compare the guided noise and decoded pixels separately with the same local
+    weights and inputs. Only the two conditional ranks own the VAE decode.
+    """
+    from tensorrt_llm._torch.visual_gen.attention.backends import UlyssesAttention
+    from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+    from tensorrt_llm._torch.visual_gen.models.wan.parallel_vae import ParallelVAE_TrtllmWan
     from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+    from tensorrt_llm.visual_gen.args import ParallelConfig
 
-    device = torch.device(f"cuda:{rank}")
-    dtype = torch.bfloat16
+    from .test_parallel_vae import _broadcast_params, _create_small_trtllm_vae
 
-    pretrained_cfg = _WAN_TEST_CONFIG
-    B, C, T, H, W = (1, int(pretrained_cfg["in_channels"]), _VIDEO_T, _VIDEO_H, _VIDEO_W)
-    text_dim = int(pretrained_cfg["text_dim"])
-
+    assert world_size == 4
+    device = torch.device("cuda", rank)
     torch.manual_seed(SEED_WEIGHTS)
-    config = _make_model_config(pretrained_cfg, backend="FA4", **parallel_cfg_kwargs)
-    try:
-        model = WanTransformer3DModel(config).to(device).to(dtype)
-    except (ImportError, ValueError, NotImplementedError) as e:
-        pytest.skip(f"[{label}] Parallel backend unavailable: {e}")
-    _stabilize_model_weights(model)
-
-    torch.manual_seed(SEED_INPUT)
-    hidden_states = torch.randn((B, C, T, H, W), device=device, dtype=dtype) * 0.1
-    encoder_hidden_states = torch.randn(B, _TEXT_SEQ, text_dim, device=device, dtype=dtype) * 0.1
-    timestep = torch.tensor([_TIMESTEP], device=device, dtype=dtype)
-
-    with torch.no_grad():
-        output = model(
-            hidden_states=hidden_states,
-            timestep=timestep,
-            encoder_hidden_states=encoder_hidden_states,
-        )
-
-    assert output.shape == (B, C, T, H, W), (
-        f"[{label}] Rank {rank}: expected shape {(B, C, T, H, W)}, got {tuple(output.shape)}"
+    ref_config = _make_model_config(_WAN_TEST_CONFIG, backend="VANILLA")
+    ref = WanTransformer3DModel(ref_config).to(device, torch.bfloat16).eval()
+    # The smaller default makes the two CFG branches indistinguishable in BF16.
+    _stabilize_model_weights(ref, gain=0.4)
+    _broadcast_params(ref)
+    config = _make_model_config(
+        _WAN_TEST_CONFIG, backend="VANILLA", cfg_size=2, ulysses_size=2, parallel_vae_size=2
     )
-    assert not torch.isnan(output).any(), f"[{label}] Rank {rank}: NaN in output"
-    assert not torch.isinf(output).any(), f"[{label}] Rank {rank}: Inf in output"
+    config.parallel = ParallelConfig(
+        cfg_size=2, ulysses_size=2, parallel_vae_size=2, parallel_vae_split_dim="width"
+    )
+    model = WanTransformer3DModel(config).to(device, torch.bfloat16).eval()
+    model.load_state_dict(ref.state_dict())
+    assert isinstance(model.blocks[0].attn1.attn, UlyssesAttention)
+    assert not model.blocks[0]._use_async_ulysses
 
-    _free(model, output)
+    pipeline = BasePipeline.__new__(BasePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = DiffusionPipelineConfig(
+        parallel=config.parallel, visual_gen_mapping=config.visual_gen_mapping
+    )
+    torch.manual_seed(SEED_INPUT)
+    shape = (1, _WAN_TEST_CONFIG["in_channels"], _VIDEO_T, _VIDEO_H, _VIDEO_W)
+    latent = torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.1
+    embeds = torch.randn(
+        2, _TEXT_SEQ, _WAN_TEST_CONFIG["text_dim"], device=device, dtype=torch.bfloat16
+    )
+    dist.broadcast(latent, src=0)
+    dist.broadcast(embeds, src=0)
+    timestep = torch.tensor([_TIMESTEP], device=device, dtype=torch.bfloat16)
+    pos, neg = embeds.chunk(2)
+    scale = 5.0
+    cfg = pipeline._setup_cfg_config(scale, pos, neg)
+    assert cfg["enabled"] and cfg["seq_parallel_size"] == 2
+    torch.testing.assert_close(cfg["local_embeds"], pos if rank < 2 else neg)
+
+    def forward(
+        x: torch.Tensor,
+        extra_latents: dict[str, torch.Tensor],
+        step_index: int,
+        t: torch.Tensor,
+        local: torch.Tensor,
+        extras: dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        return model(hidden_states=x, timestep=t, encoder_hidden_states=local)
+
+    guided = pipeline._denoise_step_cfg_parallel(
+        latents=latent,
+        extra_stream_latents={},
+        step_index=0,
+        timestep=timestep,
+        local_embeds=cfg["local_embeds"],
+        forward_fn=forward,
+        guidance_scale=scale,
+        guidance_rescale=0.0,
+        seq_parallel_size=cfg["seq_parallel_size"],
+        local_extras=cfg["local_extras"],
+    )[0]
+    cond = ref(hidden_states=latent, timestep=timestep, encoder_hidden_states=pos)
+    uncond = ref(hidden_states=latent, timestep=timestep, encoder_hidden_states=neg)
+    reference = uncond + scale * (cond - uncond)
+    # Omitting guidance must change the output by more than the parity tolerance.
+    assert (reference - cond).float().norm() > 1e-2 * reference.float().norm()
+    _assert_wan_parity("CFG2 / Ulysses2", guided, reference)
+
+    pipeline.vae = _create_small_trtllm_vae(device)
+    _broadcast_params(pipeline.vae)
+    z = torch.randn(1, 4, 3, 16, 16, device=device)
+    dist.broadcast(z, src=0)
+    expected = pipeline.vae.decode(z, return_dict=False)[0].clone() if rank < 2 else None
+    pipeline.setup_parallel_vae()
+    assert pipeline.decodes_latents() == (rank < 2)
+    assert isinstance(pipeline.vae, ParallelVAE_TrtllmWan) == (rank < 2)
+    pixels = pipeline.decode_latents(z, lambda x: pipeline.vae.decode(x, return_dict=False)[0])
+    if rank < 2:
+        _assert_wan_parity("VAE subgroup", pixels, expected)
+    else:
+        assert pixels is None
+    dist.barrier()
 
 
 # =============================================================================
@@ -418,13 +448,15 @@ def _logic_wan_transformer_parallel_forward_sanity(
 @pytest.mark.integration
 @pytest.mark.wan_t2v
 class TestWanTransformerParallel:
-    """Transformer-only WAN correctness across parallel topologies."""
+    """Wan component correctness across parallel topologies."""
 
-    def _skip_if_unavailable(self):
-        if not MODULES_AVAILABLE:
-            pytest.skip("Required modules not available")
-        if not _flash_attn4_available:
-            pytest.skip("FlashAttn4 JIT kernels not available")
+    def test_cfg2_ulysses2_vae_subgroup_4gpu(self) -> None:
+        run_test_in_distributed(world_size=4, test_fn=_logic_cfg2_ulysses2_vae_subgroup)
+
+    def _require_flash_attn4(self) -> None:
+        assert _flash_attn4_available, (
+            "FlashAttn4 JIT kernels not available; expected on the Blackwell CI runner"
+        )
 
     @pytest.mark.parametrize(
         "label,parallel_cfg_kwargs",
@@ -432,7 +464,7 @@ class TestWanTransformerParallel:
         ids=[name for name, _ in _WAN_8GPU_PARALLEL_COMBINATIONS],
     )
     def test_parallel_all_combinations_vs_single_gpu_8gpu(self, label, parallel_cfg_kwargs):
-        self._skip_if_unavailable()
+        self._require_flash_attn4()
         run_test_in_distributed(
             world_size=8,
             test_fn=_logic_wan_transformer_parallel_vs_single_gpu,
@@ -440,17 +472,8 @@ class TestWanTransformerParallel:
             label=label,
         )
 
-    def test_parallel_attn2d_2x2_forward_sanity_4gpu(self):
-        self._skip_if_unavailable()
-        run_test_in_distributed(
-            world_size=4,
-            test_fn=_logic_wan_transformer_parallel_forward_sanity,
-            parallel_cfg_kwargs=dict(dit_attn2d_row_size=2, dit_attn2d_col_size=2),
-            label="attn2d(2x2)-forward-sanity",
-        )
-
     def test_parallel_attn2d_2x2_vs_single_gpu_4gpu(self):
-        self._skip_if_unavailable()
+        self._require_flash_attn4()
         run_test_in_distributed(
             world_size=4,
             test_fn=_logic_wan_transformer_parallel_vs_single_gpu,
@@ -460,9 +483,10 @@ class TestWanTransformerParallel:
 
     def test_parallel_attn2d_2x2_ulysses2_vs_single_gpu_8gpu(self):
         """world=8, attn2d=2×2, ulysses=2 vs single-GPU FA4 reference."""
-        self._skip_if_unavailable()
-        if not _attn2d_available:
-            pytest.skip("FA4 / flash_attn_combine JIT kernels not available")
+        self._require_flash_attn4()
+        assert _attn2d_available, (
+            "FA4 / flash_attn_combine JIT kernels not available; expected on the Blackwell CI runner"
+        )
         run_test_in_distributed(
             world_size=8,
             test_fn=_logic_wan_transformer_parallel_vs_single_gpu,
@@ -475,7 +499,7 @@ class TestWanTransformerParallel:
         )
 
     def test_parallel_ring4_vs_single_gpu_4gpu(self):
-        self._skip_if_unavailable()
+        self._require_flash_attn4()
         run_test_in_distributed(
             world_size=4,
             test_fn=_logic_wan_transformer_parallel_vs_single_gpu,
@@ -484,7 +508,7 @@ class TestWanTransformerParallel:
         )
 
     def test_parallel_ring2_ul2_vs_single_gpu_4gpu(self):
-        self._skip_if_unavailable()
+        self._require_flash_attn4()
         run_test_in_distributed(
             world_size=4,
             test_fn=_logic_wan_transformer_parallel_vs_single_gpu,

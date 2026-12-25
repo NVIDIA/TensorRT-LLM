@@ -11,145 +11,99 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""Sampler orchestration: the entry points the executor drives each step.
 
-import enum
+Holds the :class:`Sampler` ABC and its ``SampleState`` types, and
+:class:`TorchSampler` -- the PyTorch sampling path. ``TorchSampler`` owns no sampling logic of its own beyond
+batching and orchestration: each feature (beam search, penalties, token bans,
+top-p decay, finish reasons, log-probs, seeds) lives in its own module and is
+held here as a handler, driven through ``setup_sampler_step`` /
+``sample_async`` / ``update_requests``.
+"""
+
 import sys
 from abc import ABC, abstractmethod
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from concurrent import futures
-from contextlib import contextmanager
+from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
-from itertools import repeat
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    Dict,
-    Final,
-    Generic,
-    List,
-    Optional,
-    Type,
-    TypeAlias,
-    TypeVar,
-    cast,
-)
+from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar, cast
 
-import numpy as np
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
-from tensorrt_llm._torch.pyexecutor.make_decoding_batch_input_output import (
-    MakeDecodingBatchInputOutput,
-)
-from tensorrt_llm._utils import (
-    maybe_pin_memory,
-    mpi_disabled,
-    nvtx_range,
-    prefer_pinned,
-    torch_dtype_to_binding,
-)
-from tensorrt_llm.bindings import (
-    CudaStream,
-    DataType,
-    ModelConfig,
-    SamplingConfigVector,
-    WorldConfig,
-    make_sampling_config,
-)
-from tensorrt_llm.bindings.executor import DecodingConfig, DecodingMode, FinishReason
-from tensorrt_llm.bindings.internal.algorithms import CreateNewDecoderRequests
-from tensorrt_llm.bindings.internal.batch_manager import (
-    DecoderInputBuffers,
-    add_new_tokens_to_requests,
-    make_decoding_batch_input,
-)
-from tensorrt_llm.bindings.internal.runtime import (
-    BufferManager,
-    CudaEvent,
-    DecoderState,
-    GptDecoderBatched,
-)
-from tensorrt_llm.executor.result import Logprob
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm._utils import nvtx_range, prefer_pinned
+from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.internal.batch_manager import add_new_tokens_to_requests
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.sampling_params import (
-    MAX_TOP_LOGPROBS,
-    LogprobMode,
-    SamplingParams,
-    check_logprobs_limit,
-)
 
 from ...utils import torch_multi_arange
-from ..finish_reason import FinishedState
-from ..llm_request import LlmRequest, LlmRequestState, get_draft_token_length
-from ..resource_manager import ResourceManager, ResourceManagerType
-from ..scheduler import ScheduledRequests
-from .beam_search import BeamHistoryBuilder, BeamSearchHandler, finalize_beam, prepare_beam_search
-from .finish_reasons import FinishReasonsHandler
-from .logprobs import (
-    LogProbsState,
-    LogProbsStateList,
-    LogProbsStore,
-    store_logprobs_list_to_request,
+from ..llm_request import (
+    LlmRequest,
+    LlmRequestState,
+    get_draft_token_length,
+    get_effective_draft_token_length,
 )
+from ..resource_manager import ResourceManager
+from ..scheduler import ScheduledRequests
+from .beam_search import (
+    BeamHistory,
+    BeamHistoryBuilder,
+    BeamSearchHandler,
+    BeamSearchParams,
+    BeamSearchRelayState,
+    BeamSearchStep,
+    BeamSearchStore,
+    PendingBeamHistories,
+    finalize_beam,
+    prepare_beam_search,
+)
+from .finish_reasons import FinishReasonsHandler
+from .logprobs import LogProbsHandler, LogProbsState, LogProbsStateList, LogProbsStore
+from .ops.custom import fused_sample_from_logits, fused_sample_from_logits_with_probs
+from .ops.vanilla import greedy_search_sampling_batch
 from .penalties import PenaltyHandler, has_occurrence_penalty
 from .sampler_common import (
     DEFAULT_BEAM_IDX,
     DEFAULT_STEP_IDX,
+    SUPPORTED_LOGIT_DTYPES,
     FinishReasonsList,
+    SampleType,
+    _BatchedSamplingResult,
     _get_beam_width_out,
-    _get_max_beam_width,
-    _request_get_sampling_params,
     add_token,
     int_tensor,
-    request_random_seed,
+    validate_logits_dtype,
 )
-from .sampler_strategy import (
-    GREEDY,
-    BeamHistory,
-    BeamSearchMetadata,
-    BeamSearchStore,
-    CBAState,
-    FlashInferGroupedStrategySampler,
-    Fusions,
-    GenericStrategyKeyType,
-    RequestSeeds,
-    Strategy,
-    StrategyMetadata,
-    TopPDecayMetadata,
-    _request_strategy,
-    get_rejected_indices,
-    sample,
-    sample_rejected,
+from .sampler_features import (
+    AsyncWorkerMixin,
+    EmbeddingBiasCache,
+    SamplerEvent,
+    _PackedStepIndexer,
+    _UnpackedStepIndexer,
+    check_stop_words_length,
+    fast_greedy_sample_kernel,
+    meet_stop_token_criteria,
+    nonfinite_logit_rows,
+    scatter_new_tokens,
 )
+from .sampling_resolution import SamplingMode, SlotSamplingParams, request_row_params
+from .seed_manager import DEFAULT_SAMPLING_SEED, _SeedManager
 from .token_ban import OverlappedTokenBanHandler, SynchronousTokenBanHandler, TokenBanHandler
 from .top_p_decay import TopPDecayHandler
+from .watermark import WatermarkHandler
+
+if TYPE_CHECKING:
+    from tensorrt_llm.watermark.config import WatermarkConfig
 
 if sys.version_info[:2] >= (3, 12):
     from typing import override
 else:
     from typing_extensions import override
 
-if TYPE_CHECKING:
-    from transformers import PretrainedConfig
-
-    from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-
-    # Type-only: importing the speculative package at module level would
-    # re-create the import cycle sampler.sampler -> speculative ->
-    # (draft_target/mtp) -> pyexecutor.sampler that this package's lazy
-    # __init__ exists to avoid. The cycle only resolves when speculative is
-    # imported first; a process whose first touch is sampler.sampler (e.g. a
-    # test module, with the top-level package now lazy) would break.
-    from tensorrt_llm._torch.speculative.spec_tree_manager import SpecTreeManager
-
-    _ModelType = TypeVar("_ModelType", bound=DecoderModel)
-    _ConfigType = TypeVar("_ConfigType", bound=PretrainedConfig)
-
 T = TypeVar("T")
+
+# Seed of every unseeded request, the same on every rank.
+_GLOBAL_SEED = DEFAULT_SAMPLING_SEED
 
 
 @dataclass(kw_only=True)
@@ -165,36 +119,170 @@ GenericSampleStateTensorsDevice = TypeVar(
 
 
 @dataclass(kw_only=True)
-class SamplerEvent:
-    cuda_event: torch.cuda.Event
-    # Side-stream D2H completion, synced host-side without gating the main stream.
-    side_stream_event: Optional[torch.cuda.Event] = None
-    worker_futures: Optional[list[futures.Future[Any]]] = None
-
-    def synchronize(self) -> None:
-        if self.worker_futures:
-            futures.wait(self.worker_futures)
-        self.cuda_event.synchronize()
-        if self.side_stream_event is not None:
-            self.side_stream_event.synchronize()
-
-
-@dataclass(kw_only=True)
 class SampleState(Generic[GenericSampleStateTensorsHost, GenericSampleStateTensorsDevice]):
     requests: list[LlmRequest]
     device: Optional[GenericSampleStateTensorsDevice] = None
     host: Optional[GenericSampleStateTensorsHost] = None
     sampler_event: Optional[SamplerEvent] = None
     runtime_draft_len: Optional[int] = None
+    nonfinite_requests: list[LlmRequest] = field(default_factory=list)
+    """Requests ``update_requests`` stopped because their logits held NaN or
+    +inf, or (speculative decoding) their verified hidden rows held NaN or
+    +-inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
+
+
+NONFINITE_LOGITS_ERROR = (
+    "The model produced non-finite values (NaN or inf) in this request's logits or final hidden "
+    "states, or every token was masked, so it was stopped. This usually means the request's "
+    "inputs, such as client-supplied embeddings, overflowed the model's dtype."
+)
+
+
+@dataclass(kw_only=True)
+class NonfiniteLogitRows:
+    """Host copy of the per-row non-finite logits flags of one sampling step."""
+
+    flags: torch.Tensor
+    """One bool per logits row, in request order."""
+    rows_per_request: torch.Tensor | None = None
+    """Logits rows of each request; ``None`` when every request has one row."""
+
+    def request_indices(self) -> list[int]:
+        """Indices of the requests with a flagged row; read after the step's sampler event."""
+        if not bool(self.flags.any()):
+            return []
+        if self.rows_per_request is None:
+            return self.flags.nonzero().flatten().tolist()
+        owners = torch.repeat_interleave(
+            torch.arange(self.rows_per_request.numel()), self.rows_per_request
+        )
+        return owners[self.flags[: owners.numel()]].unique().tolist()
 
 
 # Generic bounds not supported, https://github.com/python/typing/issues/548
 GenericSampleState = TypeVar("GenericSampleState", bound=SampleState)  # type: ignore
 
+# Model output keys of a forward that samples greedily in place of its LM head: per-row greedy token ids, and the
+# head's input rows so the logits can still be computed for a batch that needs them. Such a forward returns no
+# logits.
+GREEDY_TOKENS_KEY = "greedy_tokens"
+GREEDY_HIDDEN_STATES_KEY = "greedy_hidden_states"
+
+
+def greedy_tokens_usable(request: LlmRequest) -> bool:
+    """Whether a generation request is served by the forward's greedy token alone, without logits.
+
+    The request conditions of TorchSampler's stable greedy path, plus every other reader of the logits. A dummy
+    request is not usable: the stable greedy path takes no batch that carries one.
+    """
+    return not request.is_dummy and (
+        get_draft_token_length(request) == 0
+        and request.py_embedding_bias is None
+        and not getattr(request, "py_bad_words", None)
+        and not getattr(request, "py_no_repeat_ngram_size", None)
+        and not has_occurrence_penalty(request)
+        and not request.py_min_length
+        and not request.py_return_log_probs
+        and not request.py_return_generation_logits
+        and not request.py_logits_post_processors
+        and request.py_guided_decoding_params is None
+        and not check_stop_words_length(request)
+        and request_row_params(request).mode is SamplingMode.GREEDY
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class _FusedRowParamsBuffers:
+    """Per-row fused-kernel params the in-graph fast tier samples from.
+
+    A captured graph holds these addresses, so they are allocated once for the
+    widest batch and only their leading rows are written. ``floats`` stacks
+    temperature, top_p and min_p, in the layout of ``SlotSamplingParams.floats``.
+    """
+
+    floats: torch.Tensor
+    top_k: torch.Tensor
+    seed: torch.Tensor
+    offset: torch.Tensor
+    nonfinite: torch.Tensor
+    """Rows whose logits held NaN or +inf, written by the in-graph sampling."""
+
+    @classmethod
+    def allocate(cls, capacity: int, device: torch.device) -> "_FusedRowParamsBuffers":
+        """Initial values are neutral (temperature 1, top_k 0 = keep all, top_p 1,
+        min_p 0), so rows past the staged batch filter nothing even if a replay
+        reads them."""
+        floats = torch.zeros((3, capacity), dtype=torch.float32, device=device)
+        floats[:2] = 1.0
+        return cls(
+            floats=floats,
+            top_k=torch.zeros(capacity, dtype=torch.int32, device=device),
+            seed=torch.zeros(capacity, dtype=torch.int64, device=device),
+            offset=torch.zeros(capacity, dtype=torch.int64, device=device),
+            nonfinite=torch.zeros(capacity, dtype=torch.bool, device=device),
+        )
+
+    @property
+    def capacity(self) -> int:
+        return self.top_k.numel()
+
+    @property
+    def temperature(self) -> torch.Tensor:
+        return self.floats[0]
+
+    @property
+    def top_p(self) -> torch.Tensor:
+        return self.floats[1]
+
+    @property
+    def min_p(self) -> torch.Tensor:
+        return self.floats[2]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _StagedBatch:
+    """What ``stage_in_graph_sampling`` staged for a batch.
+
+    Kept after the step so that the same batch on the next step costs neither
+    restaging nor re-deriving what ``_process_requests`` needs to read the
+    in-graph samples back.
+    """
+
+    # (tier, request ids, slots) of every staged row, padding included.
+    key: tuple[Any, ...]
+    # The staged rows, padding included, and their live (non-dummy) prefix.
+    requests: list[LlmRequest]
+    live_requests: list[LlmRequest]
+    live_request_ids: list[int]
+    # No live request needs the finish-reason kernel, so stopping reduces to the
+    # host-side per-token checks of _update_requests_single_beam_single_step.
+    single_step_greedy: bool
+    live_seq_slots_host: torch.Tensor
+
+
+@dataclass(kw_only=True)
+class _SamplingGroup:
+    """Requests of one batch sampled together, by ``TorchSampler._group_requests``."""
+
+    mode: SamplingMode
+    needs_probs: bool
+    req_indices: list[int] = field(default_factory=list)
+    """Indices into the batch's requests, ascending."""
+    beam_params: list[BeamSearchParams] = field(default_factory=list)
+    """Per request of a beam-search group; empty otherwise."""
+
 
 class Sampler(ABC, Generic[GenericSampleState]):
+    # Whether requests whose logits hold NaN or +inf are failed. Off while the
+    # model runs on load_format="dummy" weights, whose logits say nothing about
+    # a request's inputs.
+    fail_nonfinite_logits: bool = True
+
     def setup_sampler_step(self, scheduled_requests: ScheduledRequests) -> None:
         pass
+
+    def release_request(self, request: LlmRequest) -> None:
+        """Release sampler-owned state before the request's slot is returned."""
 
     def get_cache_indirection(self) -> torch.Tensor | None:
         return None
@@ -209,6 +297,29 @@ class Sampler(ABC, Generic[GenericSampleState]):
     ) -> GenericSampleState:
         raise NotImplementedError
 
+    def sample_in_graph(
+        self,
+        model_outputs: dict[str, Any],
+        sample_type: SampleType,
+    ) -> None:
+        """Sample inside the model-forward CUDA graph.
+
+        Called while the forward graph is being captured/replayed, after the
+        model has written its logits, so that sampling for graph-capturable
+        tiers is recorded as the tail of that graph instead of costing a
+        separate launch.
+
+        Implementations must stay capture-safe: device work only, no host
+        synchronization, no allocation, and no dependence on tensor shapes that
+        vary across replays. Any host-side preparation (index computation,
+        parameter staging) belongs outside the graph, staged into persistent
+        buffers that this method reads.
+
+        The base implementation is a no-op, which keeps samplers that do not
+        opt in unaffected: they leave the graph without sampling, and
+        ``sample_async`` performs the whole sampling step eagerly as before.
+        """
+
     @abstractmethod
     def update_requests(
         self,
@@ -217,15 +328,26 @@ class Sampler(ABC, Generic[GenericSampleState]):
     ) -> None:
         raise NotImplementedError
 
+    def prepare_pp_relay(self, state: GenericSampleState) -> None:
+        """Complete ``state.host`` before it is handed to the other pipeline-parallel ranks.
+
+        Called on the last pipeline-parallel rank, which is the only one that
+        samples, after ``state.sampler_event`` has completed and before the
+        state reaches any ``update_requests``. Those ranks only receive
+        ``state.host``.
+
+        This hook may run on the PP relay thread. The executor propagates
+        preparation errors to every pipeline rank.
+
+        Args:
+            state: A state this sampler's ``sample_async`` returned.
+        """
+
     @staticmethod
     def beam_width(requests: Iterable[LlmRequest]) -> int:
         for req in requests:
             return req.py_beam_width
         return 0
-
-    @abstractmethod
-    def is_generation_model(self) -> bool:
-        raise NotImplementedError
 
     def validate_request(self, request: LlmRequest) -> None:
         """Validate that the request can be processed by the sampler.
@@ -242,912 +364,6 @@ class Sampler(ABC, Generic[GenericSampleState]):
         Raises:
             Appropriate exception if request is not supported by sampler.
         """
-
-    def should_provide_draft_probs(self, request: LlmRequest) -> bool:
-        """Check if sampler wants to receive draft token probabilities."""
-        return True  # conservative default
-
-
-class EarlyStopSampler(Sampler[SampleState[SampleStateTensors, SampleStateTensors]]):
-    """
-    Use for skipping decoding step for non generation model,
-    such as encoder-only model (e.g., BERT) or reward models that only need context phase.
-    """
-
-    SampleState: TypeAlias = SampleState[SampleStateTensors, SampleStateTensors]
-
-    @override
-    def sample_async(
-        self,
-        scheduled_requests: ScheduledRequests,
-        model_outputs: dict[str, Any],
-        num_context_logits_prefix_sum: list[int],
-        resource_manager: Optional[ResourceManager] = None,
-    ) -> SampleState:
-        host = SampleStateTensors(new_tokens=torch.empty(0))
-        assert not scheduled_requests.generation_requests
-        return self.SampleState(requests=scheduled_requests.context_requests, host=host)
-
-    @override
-    def update_requests(
-        self,
-        state: SampleState,
-        resource_manager: Optional[ResourceManager] = None,
-    ) -> None:
-        assert isinstance(state, SampleState)
-        requests = state.requests
-        for idx, request in enumerate(requests):
-            request.state = LlmRequestState.GENERATION_COMPLETE
-            # NOTE: This is a hack: set finish reason manually and set the beam 0
-            request.set_finished_reason(FinishReason.LENGTH, 0)
-
-    @override
-    def is_generation_model(self) -> bool:
-        return False
-
-
-@dataclass(kw_only=True)
-class MultimodalResult:
-    mm_embeddings: List[torch.Tensor]
-    # needed to torch.split the mm_embeddings into item-wise chunks
-    mm_embedding_lengths: List[List[int]]
-    # needed when requests mix text-only and multimodal ones
-    mm_embedding_request_indices: List[int]
-    # number of context requests in the batch
-    num_context_requests: int
-    # Can be used to include e.g. `mrope_position_ids`, etc.
-    extra_data: Optional[Dict[str, Any]] = None
-
-    def __post_init__(self) -> None:
-        num_embeddings = len(self.mm_embeddings)
-        num_lengths = len(self.mm_embedding_lengths)
-        if num_lengths != num_embeddings:
-            raise ValueError(
-                "mm_embedding_lengths batch size does not match mm_embeddings: "
-                f"{num_lengths} != {num_embeddings}"
-            )
-        num_request_indices = len(self.mm_embedding_request_indices)
-        if num_request_indices != num_embeddings:
-            raise ValueError(
-                "mm_embedding_request_indices batch size does not match "
-                f"mm_embeddings: {num_request_indices} != {num_embeddings}"
-            )
-        for result_index, (mm_embedding, mm_embedding_lengths) in enumerate(
-            zip(self.mm_embeddings, self.mm_embedding_lengths, strict=True)
-        ):
-            actual_rows = len(mm_embedding)
-            expected_rows = sum(mm_embedding_lengths)
-            if actual_rows != expected_rows:
-                raise ValueError(
-                    f"mm_embedding shape mismatch for result {result_index}: "
-                    f"{actual_rows} != {expected_rows}"
-                )
-        for request_index in self.mm_embedding_request_indices:
-            if request_index < 0 or request_index >= self.num_context_requests:
-                raise ValueError(
-                    "mm_embedding_request_indices contains an invalid request "
-                    f"index: {request_index} not in [0, {self.num_context_requests})"
-                )
-
-    @classmethod
-    def from_model_outputs(
-        cls, model_outputs: Dict[str, Any], num_context_requests: int
-    ) -> "MultimodalResult":
-        result_keys = {
-            "mm_embeddings",
-            "mm_embedding_lengths",
-            "mm_embedding_request_indices",
-        }
-        return cls(
-            mm_embeddings=model_outputs["mm_embeddings"],
-            mm_embedding_lengths=model_outputs["mm_embedding_lengths"],
-            mm_embedding_request_indices=model_outputs["mm_embedding_request_indices"],
-            num_context_requests=num_context_requests,
-            extra_data={
-                key: value for key, value in model_outputs.items() if key not in result_keys
-            },
-        )
-
-
-@dataclass(kw_only=True)
-class SampleStateWithMMResult(SampleState[SampleStateTensors, SampleStateTensors]):
-    data: MultimodalResult
-
-
-@dataclass(kw_only=True, frozen=True, slots=True)
-class RequestGroupKey(Generic[GenericStrategyKeyType]):
-    strategy_key: GenericStrategyKeyType
-    needs_probs: bool
-
-
-@dataclass(kw_only=True, frozen=True)
-class RequestGroupValue:
-    indices: torch.Tensor
-    strategies: list[Strategy]
-    speculation_needs_probs_indices: torch.Tensor
-    need_processed_logprobs: torch.Tensor
-
-
-@dataclass(kw_only=True, frozen=True)
-class RequestGroupValueWithMetadata(RequestGroupValue):
-    metadata: StrategyMetadata | None
-
-
-class EarlyStopWithMMResult(Sampler[SampleStateWithMMResult]):
-    """
-    Use for skipping decoding step for non generation model, and return the batch_output (such as mm_embeddings)
-    """
-
-    SampleState: TypeAlias = SampleStateWithMMResult
-
-    @override
-    def sample_async(
-        self,
-        scheduled_requests: ScheduledRequests,
-        model_outputs: dict[str, Any],
-        num_context_logits_prefix_sum: list[int],
-        resource_manager: Optional[ResourceManager] = None,
-    ) -> SampleState:
-        # from model_outputs to MultimodalResult
-        assert not scheduled_requests.generation_requests
-        data = MultimodalResult.from_model_outputs(
-            model_outputs, scheduled_requests.num_context_requests
-        )
-        return self.SampleState(requests=scheduled_requests.context_requests, data=data)
-
-    @override
-    def update_requests(
-        self,
-        state: SampleState,
-        resource_manager: Optional[ResourceManager] = None,
-    ) -> None:
-        # resource_manager will not be used in this function, just for interface consistency.
-        assert isinstance(state, SampleState)
-        requests = state.requests
-        mm_embeddings = state.data.mm_embeddings
-        extra_data = state.data.extra_data or {}
-        mrope_position_ids = extra_data.get("mrope_position_ids", None)
-        mrope_position_deltas = extra_data.get("mrope_position_deltas", None)
-        for request in requests:
-            request.state = LlmRequestState.GENERATION_COMPLETE
-            # NOTE: This is a hack: set finish reason manually and set the beam 0
-            request.set_finished_reason(FinishReason.LENGTH, 0)
-
-        request_indices = state.data.mm_embedding_request_indices
-        for result_index, (request_index, mm_embedding) in enumerate(
-            zip(request_indices, mm_embeddings, strict=True)
-        ):
-            request = requests[request_index]
-            mm_embedding_lengths = state.data.mm_embedding_lengths[result_index]
-
-            request.py_result.append_mm_embeddings(mm_embedding, mm_embedding_lengths)
-
-            # Store mrope data if available
-            if mrope_position_ids is not None and mrope_position_deltas is not None:
-                mrope_index = (
-                    request_index if len(mrope_position_ids) == len(requests) else result_index
-                )
-                request.py_result.set_mrope_position(
-                    mrope_position_ids[mrope_index],
-                    mrope_position_deltas[mrope_index],
-                )
-
-    @override
-    def is_generation_model(self) -> bool:
-        return False
-
-
-class _CachingRequestGrouper(Generic[GenericStrategyKeyType]):
-    """Efficiently groups requests for batched sampling."""
-
-    @dataclass(kw_only=True)
-    class _Store:
-        """Auxiliary data structures used for efficiently grouping requests for batched sampling."""
-
-        slots_needing_recompute: set[int]
-        """Slots where strategy needs (re)computation. Populated in setup_sampler_step."""
-        non_greedy_slots: set[int]
-        """Slots with non-greedy strategies. Used to limit draft-token checks."""
-        need_processed_logprobs: list[bool]
-        """Length: max_num_sequences. True if logprob mode is PROCESSED and return_log_probs is set."""
-        need_raw_logprobs: list[bool]
-        """Length: max_num_sequences. True if logprob mode is RAW and return_log_probs is set."""
-        speculation_needs_probs: list[bool]
-        """Length: max_num_sequences. True if request has draft tokens and non-greedy sampling."""
-        needs_probs: list[bool]
-        """Length: max_num_sequences. True if speculation_needs_probs or need_processed_logprobs."""
-        strategies: list[Strategy | None]
-        """Length: max_num_sequences. Stores cached Strategy tuple for each seq_slot."""
-        uses_beam_search: list[bool]
-        """Length: max_num_sequences. True if max_beam_width > 1 for this slot."""
-
-    def __init__(self, max_num_sequences: int):
-        # Use Python lists instead of tensors to avoid .item() overhead in hot loops
-        speculation_needs_probs = [False] * max_num_sequences
-        need_processed_logprobs = [False] * max_num_sequences
-        need_raw_logprobs = [False] * max_num_sequences
-        needs_probs = [False] * max_num_sequences
-        strategies: list[Strategy | None] = [None] * max_num_sequences
-        uses_beam_search = [False] * max_num_sequences
-        slots_needing_recompute: set[int] = set()
-        non_greedy_slots: set[int] = set()
-
-        self._store = self._Store(
-            speculation_needs_probs=speculation_needs_probs,
-            need_processed_logprobs=need_processed_logprobs,
-            need_raw_logprobs=need_raw_logprobs,
-            needs_probs=needs_probs,
-            strategies=strategies,
-            uses_beam_search=uses_beam_search,
-            slots_needing_recompute=slots_needing_recompute,
-            non_greedy_slots=non_greedy_slots,
-        )
-
-    def prepare_for_new_request(self, request: LlmRequest, slot: int) -> None:
-        store = self._store
-        # Initialize cached data for this slot (prevents stale data from previous request)
-        store.strategies[slot] = None
-        store.uses_beam_search[slot] = _get_max_beam_width(request) > 1
-        # Mark slot for strategy recomputation in _group_requests_by_strategy_key
-        store.slots_needing_recompute.add(slot)
-        store.non_greedy_slots.discard(slot)  # reset until strategy is computed
-
-    def group_requests_by_strategy_key(
-        self,
-        requests: Iterable[LlmRequest],
-        *,
-        strategy_to_key: Callable[[Strategy], GenericStrategyKeyType],
-        pin_memory: bool = False,
-        seq_slots: torch.Tensor,
-        vocab_size: int,
-    ) -> tuple[dict[RequestGroupKey[GenericStrategyKeyType], RequestGroupValue], torch.Tensor]:
-        """
-        Optimized implementation with vectorized boolean operations and efficient grouping.
-
-        NB: Client code relies on request indices in returned torch.Tensor being sorted.
-
-        Returns tuple with:
-          - Grouped requests
-          - Boolean mask host tensor indicating which requests require raw logprobs
-        """
-        store = self._store
-
-        # Convert to list for efficient indexing
-        requests_list = list(requests) if not isinstance(requests, list) else requests
-        num_requests = len(requests_list)
-
-        if num_requests == 0:
-            return {}, torch.empty((0,), dtype=torch.bool)
-
-        assert not seq_slots.is_cuda, "seq_slots is expected to be a host tensor"
-        seq_slots_list = seq_slots.tolist()
-
-        # Get strategies from cache, only recomputing for slots that need it.
-        # Recompute is needed for:
-        #   - Uncached slots (strategy is None) — recorded in store.slots_needing_recompute
-        #   - Beam search (beam_width_in changes) — kept in slots_needing_recompute permanently
-        #   - Speculative decoding (draft_tokens can change) — checked for non-greedy slots only
-
-        # Build strategies from cache in one shot (C-level list comprehension, ~50ns/elem)
-        s_strategies = store.strategies
-        batch_strategies = [s_strategies[slot] for slot in seq_slots_list]
-
-        # Build slot→request_index mapping for targeted access
-        slot_to_idx = {slot: i for i, slot in enumerate(seq_slots_list)}
-        active_slots = set(slot_to_idx)
-
-        # 1) Slots pre-recorded for recompute (context-phase or beam search)
-        recompute_batch_slots = store.slots_needing_recompute & active_slots
-
-        # 2) Non-greedy slots where draft-token status may have changed
-        #    (For greedy: current_has_draft is always False, matching cached, so never stale)
-        draft_check_slots = (store.non_greedy_slots & active_slots) - recompute_batch_slots
-        for slot in draft_check_slots:
-            batch_index = slot_to_idx[slot]
-            has_draft = bool(requests_list[batch_index].py_draft_tokens)
-            if store.speculation_needs_probs[slot] != has_draft:
-                # Draft-token status changed — only update the affected flags.
-                # The strategy itself doesn't depend on draft tokens (only on sampling params).
-                store.speculation_needs_probs[slot] = has_draft
-                store.needs_probs[slot] = has_draft or store.need_processed_logprobs[slot]
-
-        # 3) Full recompute for the pre-recorded slots.
-        #    Every slot with a None strategy must already be in slots_needing_recompute
-        #    (populated by setup_sampler_step when a new request arrives).
-        assert None not in batch_strategies or all(
-            seq_slots_list[batch_index] in recompute_batch_slots
-            for batch_index in range(num_requests)
-            if batch_strategies[batch_index] is None
-        ), (
-            "Found slots with uncached strategies not registered in slots_needing_recompute. "
-            "Ensure setup_sampler_step is called before sample_async for new requests."
-        )
-
-        for slot in recompute_batch_slots:
-            batch_index = slot_to_idx[slot]
-            request = requests_list[batch_index]
-            has_draft_tokens = bool(request.py_draft_tokens)
-
-            strategy = _request_strategy(request, vocab_size=vocab_size)
-            store.strategies[slot] = strategy
-            batch_strategies[batch_index] = strategy
-
-            is_greedy = strategy == GREEDY
-            current_speculation_needs_probs = has_draft_tokens and not is_greedy
-            store.speculation_needs_probs[slot] = current_speculation_needs_probs
-            current_need_processed_logprobs = (
-                request.py_logprobs_mode == LogprobMode.PROCESSED and request.return_log_probs
-            )
-            store.need_processed_logprobs[slot] = current_need_processed_logprobs
-            store.need_raw_logprobs[slot] = (
-                request.py_logprobs_mode == LogprobMode.RAW and request.return_log_probs
-            )
-            store.needs_probs[slot] = (
-                current_speculation_needs_probs or current_need_processed_logprobs
-            )
-
-            # Track non-greedy slots for future draft-token checks
-            if is_greedy:
-                store.non_greedy_slots.discard(slot)
-            else:
-                store.non_greedy_slots.add(slot)
-
-            # Keep beam-search slots in the recompute set (they always need it);
-            # remove everything else (strategy is now cached).
-            if not store.uses_beam_search[slot]:
-                store.slots_needing_recompute.discard(slot)
-
-        # Gather flags using list comprehension (faster than append in loop)
-        needs_probs = torch.tensor(
-            [store.needs_probs[slot] for slot in seq_slots_list], dtype=torch.bool, device="cpu"
-        )
-        speculation_needs_probs = torch.tensor(
-            [store.speculation_needs_probs[slot] for slot in seq_slots_list],
-            dtype=torch.bool,
-            device="cpu",
-        )
-        need_processed_logprobs = torch.tensor(
-            [store.need_processed_logprobs[slot] for slot in seq_slots_list],
-            dtype=torch.bool,
-            device="cpu",
-        )
-        need_raw_logprobs = torch.tensor(
-            [store.need_raw_logprobs[slot] for slot in seq_slots_list],
-            dtype=torch.bool,
-            device="cpu",
-        )
-        # Build strategy ID mapping for vectorized comparison (all on CPU).
-        # NB: set() does not preserve insertion order, so we use dict.fromkeys() to deduplicate while preserving order.
-        unique_strategies = list(dict.fromkeys(batch_strategies))
-        strategy_to_id = {s: idx for idx, s in enumerate(unique_strategies)}
-        strategy_ids = torch.tensor(
-            [strategy_to_id[s] for s in batch_strategies], dtype=torch.int32, device="cpu"
-        )
-
-        # Pre-allocate group_ids array
-        group_ids = torch.empty(num_requests, dtype=torch.int32, device="cpu")
-
-        _next_gid = 0
-
-        def _provision_gid() -> int:
-            nonlocal _next_gid
-            gid = _next_gid
-            _next_gid += 1
-            return gid
-
-        unique_keys: defaultdict[tuple[GenericStrategyKeyType, bool], int] = defaultdict(
-            _provision_gid
-        )
-
-        # Vectorized assignment: loop over unique combinations instead of all requests
-        for sid, strategy in enumerate(unique_strategies):
-            strat_mask = strategy_ids == sid
-
-            for needs_probs_val in (False, True):
-                # Vectorized mask for this (strategy, needs_probs) group
-                mask = strat_mask & (needs_probs if needs_probs_val else ~needs_probs)
-
-                if torch.any(mask):
-                    strategy_key = strategy_to_key(strategy)  # Called once per group!
-                    key = (strategy_key, needs_probs_val)
-                    group_ids[mask] = unique_keys[key]  # Vectorized assignment
-
-        # Efficient grouping using sort
-        sorted_group_ids, sorted_order = torch.sort(group_ids, stable=True)
-        # Use prepend to detect a "change" at position 0, giving us group_starts directly
-        group_starts = torch.nonzero(
-            torch.diff(sorted_group_ids, prepend=torch.tensor([-1], device="cpu")) != 0
-        ).squeeze(1)
-        group_ends = torch.cat([group_starts[1:], torch.tensor([num_requests], device="cpu")])
-        # Since groups are assigned in request order, gid → key is just list indexing
-        id_to_key = list(unique_keys)
-
-        # Build result dictionary efficiently
-        result: dict[RequestGroupKey[GenericStrategyKeyType], RequestGroupValue] = {}
-
-        for gid, (start, end) in enumerate(zip(group_starts.tolist(), group_ends.tolist())):
-            group_sorted_indices = sorted_order[start:end]
-            strategy_key, needs_probs_bool = id_to_key[gid]
-
-            indices_arr = group_sorted_indices.to(torch.int32)
-            # Convert to list for Python list indexing
-            group_sorted_indices_list = group_sorted_indices.tolist()
-            group_strategies = [
-                batch_strategies[batch_index] for batch_index in group_sorted_indices_list
-            ]
-            spec_mask = speculation_needs_probs[group_sorted_indices]
-            spec_indices = indices_arr[spec_mask]
-            processed_flags = need_processed_logprobs[group_sorted_indices]
-
-            if pin_memory:
-                indices_tensor = maybe_pin_memory(indices_arr)
-                spec_tensor = maybe_pin_memory(spec_indices)
-                processed_tensor = maybe_pin_memory(processed_flags)
-            else:
-                indices_tensor = indices_arr
-                spec_tensor = spec_indices
-                processed_tensor = processed_flags
-
-            result[RequestGroupKey(strategy_key=strategy_key, needs_probs=needs_probs_bool)] = (
-                RequestGroupValue(
-                    indices=indices_tensor,
-                    strategies=group_strategies,
-                    speculation_needs_probs_indices=spec_tensor,
-                    need_processed_logprobs=processed_tensor,
-                )
-            )
-
-        return result, need_raw_logprobs
-
-
-class _SeedManager:
-    """Per-sequence-slot RNG state implementing ``SamplingParams.seed``.
-
-    A seeded request must produce the same tokens regardless of which other
-    requests share its batch, so its RNG stream cannot come from a single
-    batch-wide ``torch.Generator`` whose state advances by the batch's total
-    draw count. Instead each row is sampled with an explicit Philox
-    ``(seed, offset)`` pair: ``seed`` is the user's seed and ``offset`` is that
-    request's own running draw count, both indexed by sequence slot.
-
-    Requests without a seed fall back to ``global_seed`` and share the same
-    per-slot offset counter, which keeps them deterministic per slot but
-    intentionally does not reproduce the pre-existing batch-wide generator
-    stream token-for-token.
-
-    .. warning::
-       This plumbing is complete but **not yet effective for batched requests**.
-       The pinned ``flashinfer-python`` (0.6.15) reads only ``seed[0]`` and
-       ``offset[0]`` from the tensors it is handed and separates rows by
-       ``blockIdx.x`` instead, so every row of a grouped sampling call draws
-       from the first row's seed. A seeded request is reproducible only when it
-       is the first row of its strategy group. ``observe`` emits a one-time
-       warning when a seeded request is seen. The per-row state is kept here so
-       that honoring ``SamplingParams.seed`` becomes a FlashInfer version bump
-       rather than a redesign. ``TRTLLMSampler`` is unaffected -- its C++
-       ``curandBatchInitialize`` seeds each slot's state individually.
-
-       Upstream fix in progress: https://github.com/flashinfer-ai/flashinfer/pull/2345
-       ("add per-request generator support for sampling kernels"), which also
-       switches ``curand_init`` to ``subsequence=0`` for per-request RNG. Note
-       that it exposes the feature as ``generator=(seed_arr, offset_arr)``
-       rather than the current ``seed=``/``offset=`` arguments, and advances
-       ``offset_arr`` in-kernel -- so adopting it means passing the tuple and
-       dropping ``advance`` below, not just bumping the pin.
-    """
-
-    # Philox offset units reserved per row per sampling call.
-    #
-    # An offset must advance by at least the number of random values the kernel
-    # consumed, or the next call replays part of the same stream. That count is
-    # not uniform: flashinfer sizes its offset allocation as ``batch_size`` for
-    # categorical/min-p sampling but ``batch_size * 32`` for the top-k/top-p
-    # rejection samplers, whose per-row consumption is data-dependent and only
-    # bounded by that reserve.
-    #
-    # Rather than mirror flashinfer's per-op arithmetic here -- a detail that
-    # can change upstream without any signal to this code -- every row advances
-    # by the largest reserve. Offsets are int64, so spending 32 units where 1
-    # would do costs nothing observable, and the stream stays non-overlapping
-    # for every strategy.
-    OFFSET_STRIDE = 32
-
-    def __init__(self, *, max_num_sequences: int, global_seed: int):
-        self._global_seed = global_seed
-        # Indexed by py_seq_slot. Host-side int64; copied to device per step.
-        self._seeds = torch.full((max_num_sequences,), global_seed, dtype=torch.int64)
-        self._offsets = torch.zeros((max_num_sequences,), dtype=torch.int64)
-        # Request id currently owning each slot, so that slot reuse by a new
-        # request re-seeds instead of inheriting the previous occupant's stream.
-        self._slot_owner: list[Optional[int]] = [None] * max_num_sequences
-        # Per-slot flag: does the request currently occupying this slot carry a
-        # user seed? Recomputed per step from the scheduled requests rather than
-        # accumulated, so a finished seeded request stops forcing the per-row
-        # path (and its cost) onto later unseeded requests.
-        self._slot_seeded: list[bool] = [False] * max_num_sequences
-        # Whether the batch observed in the current step contains a seeded
-        # request. While false, the sampler keeps using the plain generator
-        # path and pays nothing.
-        self._any_seeded = False
-        # Whether the batch observed in the current step is a draft batch.
-        self._batch_is_draft = False
-
-    @property
-    def any_seeded(self) -> bool:
-        """Whether per-row seeds apply to the batch observed this step.
-
-        False for draft batches: their slot numbers come from a different
-        ``SeqSlotManager`` and would index the wrong requests' RNG state, so
-        draft sampling stays on the shared generator.
-        """
-        return self._any_seeded and not self._batch_is_draft
-
-    def observe(self, requests: list[LlmRequest]) -> None:
-        """Seed any slot whose occupant changed, and recompute ``any_seeded``.
-
-        Called at the top of each sampling step rather than at slot-allocation
-        time, which keeps this state owned entirely by the sampler. Resetting
-        the offset on ownership change is what makes a seeded request start at
-        the beginning of its stream instead of wherever the slot's previous
-        occupant left off.
-
-        ``any_seeded`` reflects only the requests passed in, so it falls back to
-        False once no scheduled request carries a seed.
-
-        Draft batches are ignored. ``ModelDrafter`` allocates draft slots from
-        its own ``SeqSlotManager`` over the same numeric range, so a draft
-        request can occupy a slot number that a live target request owns here.
-        Observing it would look like a change of occupant and reset that
-        target's offset, making it replay a stretch of its Philox stream. Draft
-        sampling keeps using the shared generator.
-        """
-        # Batches are homogeneous (see TorchSampler._is_draft_batch), so the
-        # first request decides for the whole batch.
-        self._batch_is_draft = bool(requests) and requests[0].py_is_draft
-        if self._batch_is_draft:
-            return
-
-        any_seeded = False
-        for request in requests:
-            seq_slot = request.py_seq_slot
-            if seq_slot is None:
-                continue
-            request_id = request.py_request_id
-            if self._slot_owner[seq_slot] != request_id:
-                self._slot_owner[seq_slot] = request_id
-                seed = request_random_seed(request)
-                self._seeds[seq_slot] = self._global_seed if seed is None else seed
-                self._offsets[seq_slot] = 0
-                self._slot_seeded[seq_slot] = seed is not None
-                if seed is not None:
-                    logger.warning_once(
-                        "SamplingParams.seed is only partially effective with the "
-                        "TorchSampler: the pinned FlashInfer reads a single "
-                        "seed/offset per sampling call and distinguishes rows "
-                        "internally, so when several requests are sampled together "
-                        "only the first row's seed applies. Seeded requests are "
-                        "therefore not yet reproducible unless sampled alone. Use "
-                        "the TRTLLM sampler for fully per-request seeding; "
-                        "TorchSampler support will land once FlashInfer honors "
-                        "per-row seeds (tracked in "
-                        "https://github.com/flashinfer-ai/flashinfer/pull/2345).",
-                        key="torch_sampler_per_request_seed_unsupported",
-                    )
-            any_seeded = any_seeded or self._slot_seeded[seq_slot]
-        # Derived from this step's requests only; a seeded request that has
-        # since finished no longer keeps the per-row path enabled.
-        self._any_seeded = any_seeded
-
-    def make_row_seeds(
-        self,
-        slots_per_row: list[int],
-        *,
-        device: torch.device,
-    ) -> RequestSeeds:
-        """Build the per-row ``(seed, offset)`` for one grouped sampling call.
-
-        ``slots_per_row`` gives the sequence slot of each logits row, already
-        expanded per step (a request drawing N tokens this iteration occupies N
-        consecutive rows). Rows of the same request are spaced ``OFFSET_STRIDE``
-        apart so each draw consumes a distinct stretch of the request's stream.
-        """
-        slots = torch.tensor(slots_per_row, dtype=torch.int64)
-        seeds = self._seeds[slots]
-        # Within-call, per-request draw index, scaled by the stride so rows of
-        # the same request occupy disjoint stretches: 0, 32, 64, ...
-        seen: dict[int, int] = {}
-        within_list: list[int] = []
-        for slot in slots_per_row:
-            draw = seen.get(slot, 0)
-            within_list.append(draw * self.OFFSET_STRIDE)
-            seen[slot] = draw + 1
-        within = torch.tensor(within_list, dtype=torch.int64)
-        offsets = self._offsets[slots] + within
-        return RequestSeeds(
-            seed=seeds.to(device=device, non_blocking=True),
-            offset=offsets.to(device=device, non_blocking=True),
-        )
-
-    def advance(self, slots_per_row: list[int]) -> None:
-        """Advance each slot past the stream its rows consumed this step."""
-        for slot in slots_per_row:
-            self._offsets[slot] += self.OFFSET_STRIDE
-
-
-@dataclass(kw_only=True, frozen=True)
-class _BatchedSamplingResult:
-    # Original request indices for all requests (permuted due to batching by strategy):
-    req_indices: torch.Tensor
-    # Next tokens for all requests:
-    next_tokens_cuda_int: torch.Tensor
-
-    # Processed and raw logprobs buffer. The tensor is sized to accommodate logprobs for all requests currently being
-    # processed by the sampler and slice(0, processed_logprobs_end) contains processed logprobs, ordered consistently
-    # with processed_logprobs_reqs_indices. Excludes beam search requests, which have a separate path for logprobs
-    # handling.
-    logprobs_cuda: torch.Tensor | None = None
-
-    # Requests requesting processed logprobs (incl. beam-search requests), same ordering as req_indices.
-    processed_logprobs_reqs_indices: list[int] = field(default_factory=list)
-    # Index of first unused row of logprobs_cuda
-    processed_logprobs_end: int = 0
-
-    # Requests requesting raw logprobs (incl. beam-search requests), ordered consistently with original
-    # (unpermuted) requests
-    raw_logprobs_reqs_indices: list[int] = field(default_factory=list)
-    # Indices into logits tensor, ordered consistently with raw_logprobs_reqs_indices.
-    # Excludes beam search requests, which have a separate path for logprobs handling.
-    raw_logprobs_logit_indices_cuda: torch.Tensor | None = None
-
-
-# Helper class for _PackedStepIndexer and _UnpackedStepIndexer, facilitating the
-# selection of memory locations of tokens associated with given sets of requests.
-class _StepIndexTranslator(ABC):
-    def __init__(
-        self,
-        *,
-        num_steps: torch.Tensor,
-        req_offsets: Optional[torch.Tensor] = None,
-        max_steps: Optional[int] = None,
-        index_dtype: Optional[torch.dtype] = None,
-    ):
-        """Build the index.
-
-        Arguments:
-            index_dtype: torch.dtype to use for indices (defaults to torch.int32).
-            num_steps (index_dtype): Number of steps/tokens for each request
-            req_offsets (index_dtype): Index offset at which the data for each request starts.
-                                       If not provided, it is computed using calculate_request_offsets(),
-                                       which assumes dense packing.
-            max_steps (int): The largest value allowed to occur in num_steps.
-                             If not provided, it is computed from num_steps.
-        """
-        if req_offsets is None:
-            req_offsets, _ = self.calculate_request_offsets(num_steps)
-        if max_steps is None:
-            max_steps = cast(int, num_steps.max().item())
-        self._index_map, self._index_mask = self._build_index(
-            req_offsets=req_offsets,
-            num_steps=num_steps,
-            max_steps=max_steps,
-            index_dtype=(index_dtype or torch.int32),
-        )
-
-    @staticmethod
-    def calculate_request_offsets(
-        req_num_steps: torch.Tensor,
-        pin_memory: bool = False,
-    ) -> tuple[torch.Tensor, int]:
-        if req_num_steps.numel():
-            req_offsets = torch.cumsum(req_num_steps, 0)
-            sum_steps = int(req_offsets[-1].item())
-            req_offsets_rolled = torch.empty_like(req_offsets, pin_memory=pin_memory)
-            req_offsets_rolled[1:] = req_offsets[:-1]
-            req_offsets_rolled[0] = 0
-            req_offsets = req_offsets_rolled
-        else:
-            req_offsets = torch.empty_like(req_num_steps, pin_memory=pin_memory)
-            sum_steps = 0
-        return req_offsets, sum_steps
-
-    def _build_index(
-        self,
-        req_offsets: torch.Tensor,
-        num_steps: torch.Tensor,
-        max_steps: int,
-        index_dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        steps_dim = torch.arange(max_steps, device=num_steps.device, dtype=index_dtype)
-        valid_mask = steps_dim.unsqueeze(0) < num_steps.unsqueeze(-1)
-        indices = self._compute_index_map(
-            index_dtype=index_dtype,
-            steps_dim=steps_dim,
-            req_offsets=req_offsets,
-        )
-        # NB: steps_dim and req_offsets may have been overwritten by this point.
-        return indices, valid_mask
-
-    @abstractmethod
-    def _compute_index_map(
-        self,
-        index_dtype: torch.dtype,
-        steps_dim: torch.Tensor,
-        req_offsets: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute full tensor index map.
-
-        Should return a tensor of shape (len(num_steps), max_steps) containing the linear
-        token index (index_dtype) corresponding to a given request and decoding step.
-        Each row corresponds to a request (same ordering as 'req_offsets' and 'num_steps'),
-        and the columns correspond to decoding steps 0, ..., num_steps[i]. Entries corresponding
-        to decoding steps which are invalid for the given request are masked elsewhere within
-        _StepIndexTranslator.
-
-        This method is allowed to repurpose/overwrite 'steps_dim' and 'req_offsets'.
-
-        Arguments:
-            num_steps (index_dtype): Number of steps/tokens for each request
-            req_offsets (index_dtype): Index offset at which the data for each request starts.
-            steps_dim (index_dtype): arange(max_steps)
-            index_dtype: torch.dtype to use for indices
-        """
-
-    def __getitem__(self, req_indices: Any) -> torch.Tensor:
-        """Gather indices for a given set of requests.
-
-        Arguments:
-            req_indices: Any 1d torch-compatible indexing expression to select requests, corresponds
-                         to the linear indices of the entries in 'num_steps' and 'req_offsets' (cf. __init__).
-        Returns:
-            Array of linear indices (index_dtype) selecting the tokens/steps associated
-            with the requests identified by req_indices, in the same order as
-            req_indices.
-        """
-        indices = self._index_map[req_indices].view(-1)
-        mask = self._index_mask[req_indices].view(-1)
-        # NB: Return value has dynamic shape (depends on mask nnz), which
-        #     implies stream sync if CUDA is used.
-        return indices[mask]
-
-
-# Helper class for _PackedStepIndexer and _UnpackedStepIndexer, facilitating the
-# selection of memory locations of tokens associated with given sets of requests,
-# for memory layouts that can be parametrized via request offsets and step stride.
-class _StridedStepIndexTranslator(_StepIndexTranslator):
-    def __init__(
-        self,
-        *,
-        num_steps: torch.Tensor,
-        req_offsets: Optional[torch.Tensor] = None,
-        max_steps: Optional[int] = None,
-        index_dtype: Optional[torch.dtype] = None,
-        step_stride: Optional[int] = None,
-    ):
-        """Build the index.
-
-        Allows to specify a custom stride for steps dimension.
-
-        Arguments:
-            index_dtype: torch.dtype to use for indices (defaults to torch.int32).
-            num_steps (index_dtype): Number of steps/tokens for each request
-            req_offsets (index_dtype): Index offset at which the data for each request starts.
-                                       If not provided, it is computed using calculate_request_offsets(),
-                                       assuming dense packing of tokens (grouped by request). Overriding
-                                       this also allows for "request major" indexing into rectangular
-                                       tensors.
-            max_steps (int): The largest value allowed to occur in num_steps.
-                             If not provided, it is computed from 'num_steps'.
-            step_stride: Additional stride to multiply 'steps_dim' with (defaults to 1). Allows,
-                         e.g., "step major" indexing into rectangular tensors.
-        """
-        self._step_stride = step_stride
-        super().__init__(
-            num_steps=num_steps,
-            req_offsets=req_offsets,
-            max_steps=max_steps,
-            index_dtype=index_dtype,
-        )
-
-    @override
-    def _compute_index_map(
-        self,
-        index_dtype: torch.dtype,
-        steps_dim: torch.Tensor,
-        req_offsets: torch.Tensor,
-    ) -> torch.Tensor:
-        if self._step_stride is not None:
-            steps_dim *= self._step_stride  # in-place OK
-        return req_offsets.unsqueeze(-1) + steps_dim.unsqueeze(0)
-
-
-# In sample_async(), each request contains a different number of output positions
-# (a.k.a. 'steps') and 'logits_cuda' (and other tensors derived from it) packs those
-# tokens into a single contiguous array, with the 'step' axis being the rapidly
-# changing one.
-#
-# The class below builds an index to simplify selecting the linear indices of the
-# tokens associated with a given set of requests.
-#
-# NB: Consider switching to torch.nested (cf. https://github.com/pytorch/pytorch/issues/80577)
-class _PackedStepIndexer(_StridedStepIndexTranslator):
-    def __init__(
-        self,
-        *,
-        num_steps: torch.Tensor,
-        req_offsets: Optional[torch.Tensor] = None,
-        max_steps: Optional[int] = None,
-        index_dtype: Optional[torch.dtype] = None,
-    ):
-        """Build the index.
-
-        Arguments:
-            index_dtype: torch.dtype to use for indices (defaults to torch.int32).
-            num_steps (index_dtype): Number of steps/tokens for each request
-            req_offsets (index_dtype): Index offset at which the data for each request starts.
-                                       If not provided, it is computed using calculate_request_offsets().
-            max_steps (int): The largest value allowed to occur in num_steps.
-                             If not provided, it is computed from 'num_steps'.
-        """
-        super().__init__(
-            num_steps=num_steps,
-            req_offsets=req_offsets,
-            max_steps=max_steps,
-            index_dtype=index_dtype,
-        )
-
-
-# After gathering results with _PackedStepIndexer in TorchSampler._sample_batched_by_strategy,
-# they need to be scattered into result buffers in TorchSampler._unbatch_sampling_results.
-# This helper class provides the translation from linear packed request + step/token indices
-# to unpacked / rectangular-tensor (but still linearized) request + step/token indices.
-#
-# NB: Consider switching to torch.nested (cf. https://github.com/pytorch/pytorch/issues/80577)
-class _UnpackedStepIndexer(_StridedStepIndexTranslator):
-    class DimOrder(enum.Enum):
-        SLOT_MAJOR = enum.auto()
-        STEP_MAJOR = enum.auto()
-
-    def __init__(
-        self,
-        *,
-        seq_slots: torch.Tensor,
-        num_steps: torch.Tensor,
-        dim_order: DimOrder = DimOrder.SLOT_MAJOR,
-        steps_dim_size: int,
-        slots_dim_size: Optional[int] = None,
-        index_dtype: Optional[torch.dtype] = None,
-    ):
-        """Build the index.
-
-        Arguments:
-            index_dtype: torch.dtype to use for indices (defaults to torch.int32).
-            seq_slots (index_dtype): Request indices in unpacked tensor, enumerated in packed tensor
-                                     request order.
-            num_steps (index_dtype): Number of steps/tokens for each request
-            dim_order: Memory layout of indexed tensor.
-            steps_dim_size (int): The extent of the step dimension in the unpacked tensor.
-            slots_dim_size (int): The extent of the slot dimension in the unpacked tensor.
-                                  Required if dim_order is DimOrder.STEP_MAJOR.
-        """
-        if dim_order is self.DimOrder.SLOT_MAJOR:
-            super().__init__(
-                num_steps=num_steps,
-                req_offsets=(steps_dim_size * seq_slots),
-                max_steps=steps_dim_size,
-                index_dtype=index_dtype,
-            )
-        elif dim_order is self.DimOrder.STEP_MAJOR:
-            if slots_dim_size is None:
-                raise ValueError("slots_dim_size required for step-major order")
-            super().__init__(
-                num_steps=num_steps,
-                req_offsets=seq_slots,  # no need for stride here
-                max_steps=steps_dim_size,
-                index_dtype=index_dtype,
-                step_stride=slots_dim_size,
-            )
-        else:
-            raise ValueError(f"Invalid dim_order: {dim_order}")
 
 
 @dataclass(kw_only=True)
@@ -1173,12 +389,17 @@ class SampleStateTensorsHostTorch(SampleStateTensors):
     finish_reasons: torch.Tensor | None
     first_finish_reasons: torch.Tensor | None
     logprobs_state: LogProbsState | None = None
+    nonfinite_rows: NonfiniteLogitRows | None = None
     single_step_greedy: bool = False
     """Whether `new_tokens` uses the compact `(num_requests,)` layout instead of
     `[step, slot, beam]`. Describes these host tensors, so it must live here rather
     than on `SampleStateTorch`: under pipeline parallelism only this object crosses
-    the ring hand-off, and a receiving rank would otherwise pair the compact buffer
+    the PP relay, and a receiving rank would otherwise pair the compact buffer
     with an outer flag left at its default."""
+    beam_relay: BeamSearchRelayState | None = None
+    """Beam-search state for the pipeline-parallel ranks that do not sample;
+    None without beam search or pipeline parallelism. Lives here because this
+    object is what the PP relay carries to them."""
 
     def finish_reasons_list(self) -> FinishReasonsList:
         """`(num_seq_slots, num_steps)`"""
@@ -1193,197 +414,38 @@ class SampleStateTensorsHostTorch(SampleStateTensors):
 @dataclass(kw_only=True)
 class SampleStateTorch(SampleState[SampleStateTensorsHostTorch, SampleStateTensors]):
     beam_history_builders: list[BeamHistoryBuilder | None] | None = None
+    beam_histories_deferred: bool = False
+    """The step skipped its snapshot; the PP relay can copy its finishing rows together."""
+    sample_type: SampleType = SampleType.FULL
+    """Tier this batch was sampled at.
 
-
-class _SideStreamCopier:
-    """Batch non-blocking D2H copies onto a private side stream.
-
-    Inside the `with` block, stage_copy_to_host(src) stages a copy and
-    returns a pinned-CPU destination. commit() then issues all staged
-    copies on the side stream in a single stream-context and records
-    (and returns) an event after them, or None when nothing was staged.
-
-    Caller contract: src must not be mutated on the main stream, and
-    the returned host tensor must not be read, until the event has
-    been synced host-side. Each copier is single-use.
+    Carried on the state rather than passed through ``sample_async`` /
+    ``update_requests`` so the base-class signatures -- and therefore every
+    other Sampler implementation -- stay untouched. ``TorchSampler`` decides it
+    from the batch and is the only reader.
     """
-
-    def __init__(
-        self,
-        side_stream: torch.cuda.Stream,
-        side_stream_ctx: torch.cuda.StreamContext,
-    ) -> None:
-        self._side_stream = side_stream
-        self._side_stream_ctx = side_stream_ctx
-        self._tasks: list[tuple[torch.Tensor, torch.Tensor]] = []
-        self.event: torch.cuda.Event | None = None
-
-    def stage_copy_to_host(self, src: torch.Tensor) -> torch.Tensor:
-        """Stage a non-blocking D2H copy of src and return its pinned-CPU dst.
-
-        The copy is not issued until `commit()` runs; the returned host
-        tensor is only valid after the resulting event has been synced.
-        """
-        dst = torch.empty_like(src, device="cpu", pin_memory=prefer_pinned())
-        self._tasks.append((dst, src))
-        return dst
-
-    def commit(self) -> torch.cuda.Event | None:
-        """Issue all staged copies and record (and return) an event after them, or None if none were staged."""
-        if not self._tasks:
-            self.event = None
-            return None
-        self._side_stream.wait_stream(torch.cuda.current_stream())
-        with self._side_stream_ctx:
-            for dst, src in self._tasks:
-                dst.copy_(src, non_blocking=True)
-        self._tasks.clear()
-        event = torch.cuda.Event()
-        event.record(self._side_stream)
-        self.event = event
-        return event
-
-
-class AsyncWorkerMixin:
-    """
-    Mixin that adds the ability to fork off operations to run on a worker
-    thread (particularly D2H copies). If the async worker isn't active,
-    operations will seamlessly run on the main thread.
-
-    Also owns a lazily-allocated private D2H side stream, handed out via
-    _make_side_stream_copier for batched non-blocking D2H copies.
-    """
-
-    MAX_WORKERS = 1
-
-    def _async_worker_active(self) -> bool:
-        return getattr(self, "_async_worker", None) is not None
-
-    def _async_worker_init(self, enable_async_worker: bool) -> None:
-        self._enable_async_worker = enable_async_worker
-        self._async_worker: futures.ThreadPoolExecutor | None = None
-        self._async_worker_futures: list[futures.Future[Any]] = []
-        # Private D2H side stream + cached stream context shared by all
-        # speculative beam-history copiers.
-        self._d2h_side_stream: torch.cuda.Stream = torch.cuda.Stream()
-        self._d2h_side_stream_ctx: torch.cuda.StreamContext = torch.cuda.stream(
-            self._d2h_side_stream
-        )
-
-    def async_worker_enabled(self) -> bool:
-        return getattr(self, "_enable_async_worker", False)
-
-    def async_worker_start(self) -> None:
-        assert self.async_worker_enabled()
-        if not self._async_worker_active():
-
-            def _async_worker_initializer(device_id: int) -> None:
-                # The current device is set per thread, so we need to set it
-                # again here
-                torch.cuda.set_device(device_id)
-                # Submit the host copies in a separate stream to prevent the
-                # blocking copies from gating subsequent async work
-                torch.cuda.set_stream(torch.cuda.Stream())
-
-            self._async_worker = futures.ThreadPoolExecutor(
-                max_workers=self.MAX_WORKERS,
-                initializer=_async_worker_initializer,
-                initargs=(torch.cuda.current_device(),),
-            )
-
-    def async_worker_stop(self) -> None:
-        assert self.async_worker_enabled()
-        if self._async_worker_active():
-            assert self._async_worker is not None
-            self._async_worker.shutdown(wait=True)
-            self._async_worker = None
-
-    @torch.inference_mode()
-    def _async_copy_to_host(
-        self, copy_ready: torch.cuda.Event, dest: torch.Tensor, src: torch.Tensor
-    ) -> None:
-        # Make sure the async work takes place after all prior operations on
-        # the primary stream. synchronize() is intentionally chosen instead of
-        # wait() here; otherwise, blocking copies will stall subsequent CUDA
-        # API calls on the main stream/thread
-        copy_ready.synchronize()
-
-        # Note that the omission of non_blocking=True here is intentional; Work
-        # submitted to the async worker is expected to block at the end,
-        # consistent with the semantics of futures
-        dest.copy_(src)
-
-    def _copy_to_host(self, src: torch.Tensor) -> torch.Tensor:
-        dest = torch.empty_like(src, device="cpu", pin_memory=prefer_pinned())
-        if self._async_worker_active():
-            # Create a snapshot of the source on the main stream, so as to
-            # guarantee that the tensor data hasn't been modified before the
-            # copy. This precaution is only needed because the copy will
-            # execute on a side stream and thus there is no guarantee that
-            # future operations on the main stream won't race to modify the
-            # tensor data before we copy it.
-            src_snapshot = src.clone()
-
-            # Record an event on the main thread/stream that we will
-            # synchronize with on the worker thread/stream
-            copy_ready = torch.cuda.Event()
-            copy_ready.record()
-
-            # Submit the copy to the async worker thread
-            assert self._async_worker is not None
-            result = self._async_worker.submit(
-                self._async_copy_to_host, copy_ready, dest, src_snapshot
-            )
-
-            # Save the future, so that we can await it later
-            self._async_worker_futures.append(result)
-        else:
-            # If the async worker is not in use, just copy as usual
-            dest.copy_(src, non_blocking=True)
-        return dest
-
-    @contextmanager
-    def _make_side_stream_copier(self) -> Iterator[_SideStreamCopier]:
-        """Yield a fresh copier bound to the shared D2H side stream.
-
-        Staged copies are committed on normal exit; the resulting event
-        is exposed as `copier.event` (`None` if nothing was staged or if
-        the `with` body raised).
-        """
-        copier = _SideStreamCopier(self._d2h_side_stream, self._d2h_side_stream_ctx)
-        yield copier
-        copier.commit()
-
-    def _record_sampler_event(
-        self, side_stream_event: torch.cuda.Event | None = None
-    ) -> SamplerEvent:
-        """Record a SamplerEvent on the main stream.
-
-        side_stream_event, if given, is forwarded so SamplerEvent.synchronize
-        also awaits the side-stream copies host-side.
-        """
-        cuda_event = torch.cuda.Event()
-        cuda_event.record()
-
-        # Transfer ownership to worker_futures and re-initialize
-        if self._async_worker_active():
-            worker_futures = self._async_worker_futures
-            self._async_worker_futures = []
-        else:
-            worker_futures = None
-
-        return SamplerEvent(
-            cuda_event=cuda_event,
-            side_stream_event=side_stream_event,
-            worker_futures=worker_futures,
-        )
 
 
 class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
-    DEFAULT_MAX_STOP_WORD_LENGTH: Final[int] = 20
-    DEFAULT_MAX_STOP_WORDS: Final[int] = 10
+    """PyTorch-backed token sampler for ``PyExecutor``.
+
+    Dtype contract:
+        * Input ``logits`` must use one of :data:`SUPPORTED_LOGIT_DTYPES`
+          (``float32``, ``bfloat16``, or ``float16``).
+        * In-place logit modifiers (embedding bias, occurrence penalties,
+          token bans) compute in ``float32`` and store back in the input dtype.
+        * All sampling math, probabilities, logprobs, and beam-search state
+          are computed and stored in ``float32``.
+    """
 
     SampleState = SampleStateTorch
+
+    # Text-watermark state; set by __init__ when the engine configures a watermark.
+    _watermark: WatermarkHandler | None = None
+    # Created by _process_requests on the first biased request.
+    _embedding_bias_cache: EmbeddingBiasCache | None = None
+    # True on the rank that samples (last PP rank); non-last PP ranks leave CBA unallocated.
+    _is_sampling_rank: bool = True
 
     @override
     def get_cache_indirection(self) -> torch.Tensor | None:
@@ -1391,9 +453,13 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             return beam_search_store.cache_indirection
         return None
 
-    @override
-    def is_generation_model(self) -> bool:
-        return True
+    def start_beam_histories(self, requests: list[LlmRequest]) -> PendingBeamHistories:
+        """Start copying the generated tokens of each live beam of each beam-search request.
+
+        See ``BeamSearchHandler.start_beam_histories``; used by the model engine
+        to give logits post-processors each beam's real hypothesis.
+        """
+        return self._beam_search.start_beam_histories(requests)
 
     @dataclass(kw_only=True)
     @dataclass(kw_only=True)
@@ -1401,7 +467,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         new_tokens: torch.Tensor
         """Device tensor containing latest sampled tokens.
 
-        Shape: See cpp DecoderState.getAllNewTokens().
+        Shape: ``NEW_TOKENS_SHAPE`` -- (max_tokens, max_num_sequences + 1, max_beam_width);
+        the trailing row is ``dummy_slot_row`` scratch, not a sequence slot.
         """
         beam_search_store: "BeamSearchStore | None" = None
         """Holds data related to beam search."""
@@ -1420,8 +487,12 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         )
         sampled_log_prob_ranks = torch.empty(self.LOGPROBS_SHAPE, device="cuda", dtype=torch.int32)
         # These are 0 sized tensors, if topk-logprobs are not used
-        topk_indices = torch.empty(self.TOPK_LOGPROBS_SHAPE, device="cuda", dtype=torch.int32)
-        topk_vals = torch.empty(self.TOPK_LOGPROBS_SHAPE, device="cuda", dtype=torch.float32)
+        topk_indices = torch.empty(
+            self._log_probs.TOPK_LOGPROBS_SHAPE, device="cuda", dtype=torch.int32
+        )
+        topk_vals = torch.empty(
+            self._log_probs.TOPK_LOGPROBS_SHAPE, device="cuda", dtype=torch.float32
+        )
         log_probs_store = LogProbsStore(
             sampled_log_prob_indices=sampled_log_prob_indices,
             sampled_log_probs=sampled_log_probs,
@@ -1437,6 +508,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 max_num_sequences=self.max_num_sequences,
                 max_beam_width=self.max_beam_width,
             )
+            if self._is_sampling_rank:
+                beam_search_store.ensure_cba()
         return self.Store(
             new_tokens=new_tokens,
             log_probs_store=log_probs_store,
@@ -1453,6 +526,13 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         disable_overlap_scheduler: bool = False
         enable_async_worker: bool = False
         enable_speculative_beam_history_d2h: bool = False
+        watermark_config: "Optional[WatermarkConfig]" = None
+        share_beam_search_state: bool = False
+        """Whether other pipeline-parallel ranks consume this sampler's
+        beam-search state (``SampleStateTensorsHostTorch.beam_relay``)."""
+        is_sampling_rank: bool = True
+        """Whether this rank runs sampling (the last pipeline-parallel rank).
+        Only the sampling rank allocates beam-search CBA tensors."""
 
     def __init__(self, args: Args):
         self.max_seq_len = args.max_seq_len
@@ -1461,12 +541,14 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # Snapshot of `not self._use_beam_search` so the update_requests
         # fast-path avoids a property call per iteration.
         self._batch_fastpath_eligible: bool = self.max_beam_width == 1
-        # The current maximum number of topk logprobs which can be stored in the sampler's store
-        self.max_topk_logprobs = MAX_TOP_LOGPROBS
-        # The maximum number of topk logprobs for the current batch of requests
-        self.batch_max_topk_logprobs = 0
         if args.max_total_draft_tokens > 0 and args.max_beam_width > 1:
             raise ValueError("TorchSampler does not support beam search with speculative decoding")
+        if args.watermark_config is not None and args.max_total_draft_tokens > 0:
+            raise ValueError(
+                "watermark_config is not supported with speculative decoding that verifies "
+                "draft tokens in TorchSampler (NGram or user-provided drafts). Disable "
+                "speculative decoding or remove watermark_config."
+            )
         self.max_num_sequences = args.max_num_sequences
         # With the overlap scheduler, sample_async for step i runs before
         # update_requests for step i-1, so the host-side token lists lag the
@@ -1475,14 +557,29 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # to decide whether the newest token must be read device-side.
         self._track_pending_steps = not args.disable_overlap_scheduler
         self._pending_steps = [0] * self.max_num_sequences
-        self.NEW_TOKENS_SHAPE = (self.max_tokens, self.max_num_sequences, self.max_beam_width)
+        # One row past the real sequence slots. CUDA graph padding rows own no
+        # slot, but the captured graph scatters a token for every row it
+        # replays, so they need a destination that belongs to nobody: every
+        # index in range(max_num_sequences) is owned by some request, and the
+        # overlap scheduler reads a slot's row back as that request's next input
+        # token. Mirrors the spec path's dummy_slot_row.
+        self.dummy_slot_row = self.max_num_sequences
+        self.NEW_TOKENS_SHAPE = (
+            self.max_tokens,
+            self.max_num_sequences + 1,
+            self.max_beam_width,
+        )
         self.CACHE_INDIRECTION_SHAPE = (
             self.max_num_sequences,
             self.max_beam_width,
             self.max_seq_len,
         )
         self.LOGPROBS_SHAPE = (self.max_num_sequences, self.max_beam_width, self.max_tokens)
-        self.TOPK_LOGPROBS_SHAPE = (self.max_num_sequences, self.max_tokens, self.max_topk_logprobs)
+        # Owns max_topk_logprobs / batch_max_topk_logprobs / TOPK_LOGPROBS_SHAPE;
+        # constructed before _create_store, which reads the shape.
+        self._log_probs = LogProbsHandler(self)
+
+        self._embedding_bias_cache: EmbeddingBiasCache | None = None
 
         # The Torch sampler hard-depends on flashinfer. Enforce it once here, at
         # construction, so the check stays out of the CUDA-graph-captured
@@ -1492,8 +589,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 "flashinfer is not available, please install the version pinned "
                 "in requirements.txt."
             )
-        self._grouped_sampler_cls = FlashInferGroupedStrategySampler
-        # Per-slot Top-P Decay runtime state (FlashInfer path). Allocated for all
+        # Per-slot Top-P Decay runtime state. Allocated for all
         # sampler instances; only decay-admitted slots are ever read.
         self._top_p_decay = TopPDecayHandler(self.max_num_sequences)
 
@@ -1506,47 +602,83 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             else SynchronousTokenBanHandler()
         )
 
-        # AutoDeploy build creates the sampler in inference mode,
-        # which would disallow in-place mutating of new_tokens.
-        # So, we temporarily exit inference mode.
+        # State the in-graph step reads, staged by the host before the forward.
+        # Every buffer below is allocated once, sized for the widest batch, and
+        # updated in place: a captured graph bakes in the ADDRESSES it reads and
+        # scatters through, so a fresh tensor each step would leave it pointing
+        # at freed memory. _in_graph_staged is False when no in-graph step is
+        # prepared, which keeps sample_in_graph a no-op.
+        self._in_graph_dest_indices: torch.Tensor | None = None
+        self._in_graph_staged: bool = False
+        self._in_graph_rows: int = 0
+        # Tier resolved for the batch being staged, read back by the in-graph
+        # callback (which the engine invokes without the batch).
+        self._current_sample_type: SampleType = SampleType.FULL
+        self._in_graph_request_ids: list[int] = []
+        self._in_graph_live_rows: int = 0
+        # Per-row sampling params for the fast tier.
+        self._fast_params: _FusedRowParamsBuffers | None = None
+        # Per-row "carries a watermark" flags the fast tier reads (see _fast_sample_in_graph).
+        self._fast_watermark_enabled: torch.Tensor | None = None
+        self._fast_watermark_flags: tuple[bool, ...] | None = None
+        # What was staged for the batch the buffers above hold, so a repeated
+        # batch is not restaged; see stage_in_graph_sampling.
+        self._staged_batch: _StagedBatch | None = None
+        self._is_sampling_rank: bool = args.is_sampling_rank
+
+        # The sampler can be created in inference mode, which disallows
+        # in-place mutation of new_tokens. Temporarily exit inference mode.
         with torch.inference_mode(False):
             self.store = self._create_store()
-            self._request_grouper: _CachingRequestGrouper[Any] = _CachingRequestGrouper(
-                self.max_num_sequences
+            # One row per sequence slot plus the scratch row (dummy_slot_row).
+            self._slot_params = SlotSamplingParams(self.max_num_sequences + 1, device="cuda")
+            self._watermark: WatermarkHandler | None = (
+                WatermarkHandler(
+                    args.watermark_config,
+                    max_num_sequences=self.max_num_sequences,
+                    max_seq_len=self.max_seq_len,
+                    device="cuda",
+                )
+                if args.watermark_config is not None
+                else None
             )
             self._finish_reasons_handler = FinishReasonsHandler(
-                max_stop_word_length=self.DEFAULT_MAX_STOP_WORD_LENGTH,
-                max_num_stop_words=self.DEFAULT_MAX_STOP_WORDS,
                 max_num_sequences=self.max_num_sequences,
                 max_beam_width=self.max_beam_width,
                 max_tokens=self.max_tokens,
                 max_seq_len=self.max_seq_len,
             )
+            # Both are indexed by sequence slot, so they must agree on every
+            # dimension except that new_tokens carries one extra slot row as
+            # scratch for CUDA graph padding (see dummy_slot_row). Nothing
+            # indexes either buffer by that row.
+            new_tokens_shape = self.store.new_tokens.shape
+            finish_reasons_shape = self._finish_reasons_handler.store.finish_reasons_cuda.shape
             assert (
-                self.store.new_tokens.shape
-                == self._finish_reasons_handler.store.finish_reasons_cuda.shape
-            )
+                new_tokens_shape[0] == finish_reasons_shape[0]
+                and new_tokens_shape[1] == finish_reasons_shape[1] + 1
+                and new_tokens_shape[2] == finish_reasons_shape[2]
+            ), f"{new_tokens_shape} is not {finish_reasons_shape} plus a scratch slot row"
+
             self._penalty_handler = PenaltyHandler(
                 max_num_sequences=self.max_num_sequences,
                 max_beam_width=self.max_beam_width,
                 device="cuda",
             )
 
-        # Initialize seed for multi-GPU consistency
-        self._global_seed = 42
-        self._generator: torch.Generator | None = None
-
         # Per-request RNG state backing SamplingParams.seed. Kept per sequence
-        # slot so a seeded request's stream depends only on its own step count,
-        # not on batch composition.
+        # slot so a seeded request's stream depends only on its seed and the
+        # sequence positions it samples, not on batch composition. The global
+        # seed (for unseeded requests) is fixed for multi-GPU consistency.
         self._seed_manager = _SeedManager(
             max_num_sequences=self.max_num_sequences,
-            global_seed=self._global_seed,
+            global_seed=_GLOBAL_SEED,
         )
 
         # Force number of accepted tokens for speculative decoding testing.
         # Imported here (not at module level) to keep sampler.sampler off the
-        # speculative import cycle; see the TYPE_CHECKING note above.
+        # import cycle sampler.sampler -> speculative -> (draft_target/mtp) ->
+        # pyexecutor.sampler that this package's lazy __init__ exists to avoid.
         from ...speculative.interface import get_force_num_accepted_tokens
 
         self._force_num_accepted_tokens = get_force_num_accepted_tokens()
@@ -1572,6 +704,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         self._stable_greedy_seq_slots_host: Optional[torch.Tensor] = None
         self._stable_greedy_seq_slots_cuda: Optional[torch.Tensor] = None
 
+        self._share_beam_search_state: bool = args.share_beam_search_state
+
         # BeamSearchHandler owns the lagged first_finish_reasons snapshots the
         # speculative predictor reads, so no separate host mirror is kept here.
         self._beam_search = BeamSearchHandler(
@@ -1579,58 +713,496 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             max_seq_len=self.max_seq_len,
             max_num_sequences=self.max_num_sequences,
             use_speculative_d2h=self._use_speculative_beam_history_d2h,
-            has_multi_token_stop_words=self._check_stop_words_length,
+            has_multi_token_stop_words=check_stop_words_length,
             copy_to_host=self._copy_to_host,
             make_side_stream_copier=self._make_side_stream_copier,
         )
 
-    @staticmethod
-    def _is_draft_batch(requests: list[LlmRequest]) -> bool:
-        """Whether this batch belongs to the draft model.
+        # Register weak-reference runtime attribution so lazily allocated
+        # serving-time buffers (PenaltyStore, EmbeddingBiasCache) report under
+        # Category.SAMPLER instead of unattributed live memory.
+        from ...memory.monitor.claims import claim_sampler_runtime
 
-        Batches are homogeneous by construction: ModelDrafter builds all-draft
-        batches for its sample_async/update_requests calls on this shared
-        sampler, and PyExecutor's batches are all-target. The pending-steps
-        accounting relies on this to skip draft batches wholesale; assert it so
-        a mixed batch fails loudly instead of silently corrupting the counters.
-        """
-        is_draft: bool = requests[0].py_is_draft
-        assert all(r.py_is_draft == is_draft for r in requests), (
-            "sampler batch must be homogeneous (all-draft or all-target)"
-        )
-        return is_draft
-
-    def get_generator(self, device: torch.device) -> torch.Generator:
-        """Get a deterministic generator for the specified device.
-
-        Args:
-            device: The device to create the generator on
-
-        Returns:
-            A torch.Generator with the global seed set
-        """
-        if self._generator is None:
-            # Fallback to a default seed if not set
-            self._generator = torch.Generator(device=device)
-            self._generator.manual_seed(self._global_seed)
-        assert self._generator.device == device
-        return self._generator
-
-    def get_spec_tree_manager(
-        self, resource_manager: Optional[ResourceManager]
-    ) -> Optional["SpecTreeManager"]:
-        if resource_manager is None:
-            return None
-        spec_resource_manager = resource_manager.get_resource_manager(
-            ResourceManagerType.SPEC_RESOURCE_MANAGER
-        )
-        if spec_resource_manager is None or not hasattr(spec_resource_manager, "spec_tree_manager"):
-            return None
-        return spec_resource_manager.spec_tree_manager  # type: ignore
+        claim_sampler_runtime(self)
 
     @property
     def _use_beam_search(self) -> bool:
         return self.max_beam_width > 1
+
+    @staticmethod
+    def _request_rewrites_logits(request: LlmRequest) -> bool:
+        """Whether a feature rewrites the logits before sampling.
+
+        These have to run before the token is picked, and none of them run
+        in-graph, so a request using one cannot be sampled there at all.
+        """
+        return (
+            request.py_embedding_bias is not None
+            or bool(getattr(request, "py_bad_words", None))
+            or bool(getattr(request, "py_no_repeat_ngram_size", None))
+            or has_occurrence_penalty(request)
+            # min_length is enforced prospectively, by banning end_id out of the
+            # logits until the request is long enough (see
+            # TokenBanHandler._add_min_length_bans), not by a finish-reason
+            # check. Sampling in-graph would skip that ban and let EOS through.
+            or bool(request.py_min_length)
+        )
+
+    @staticmethod
+    def _request_needs_finish_reason_kernel(request: LlmRequest) -> bool:
+        """Whether stopping needs the finish-reason kernel rather than host checks.
+
+        Min length compares against a running count the host path does not
+        track, and a multi-token stop word needs history matching. Everything
+        else reduces to the per-token checks
+        ``_update_requests_single_beam_single_step`` performs.
+        """
+        return bool(request.py_min_length) or check_stop_words_length(request)
+
+    def _watermark_row_is_neutral(self, request: LlmRequest) -> bool:
+        """Whether the request filters nothing but its temperature (see WatermarkHandler)."""
+        slot = request.py_seq_slot
+        if slot is not None and self._top_p_decay.uses_decay(slot):
+            return False
+        # A request's sampling params never change, and this is asked for every request on
+        # every step by the fast-path check: resolve them once.
+        neutral = getattr(request, "py_watermark_neutral", None)
+        if neutral is None:
+            params = request_row_params(request)
+            neutral = (
+                params.mode is SamplingMode.SAMPLING
+                and params.top_k == 0
+                and params.top_p >= 1.0
+                and params.min_p <= 0.0
+            )
+            request.py_watermark_neutral = neutral
+        return neutral
+
+    def _request_fast_path_ok(self, req: LlmRequest) -> bool:
+        """Whether one request is plain temperature / top_k / top_p / min_p sampling."""
+        slot = req.py_seq_slot
+        assert slot is not None
+        self._slot_params.assert_admitted(req, slot)
+        # Greedy is left out on purpose: greedy batches stay on the eager
+        # path. Capturing argmax saves about as much launch overhead as
+        # staging for it costs (on Qwen2-0.5B the two cancelled out), the
+        # eager stable-greedy path already handles them, and expressing
+        # greedy rows as top_k=1 would drag them onto the seeded sampling
+        # path for no gain.
+        if self._slot_params.modes[slot] is not SamplingMode.SAMPLING:
+            return False
+        if self._top_p_decay.uses_decay(slot):
+            return False
+        # The fast tier emits tokens only and samples the raw logits, so
+        # anything that rewrites them first is excluded. Stop words are
+        # allowed: they only decide when a request finishes, which still
+        # runs after the forward.
+        return not (req.py_return_log_probs or self._request_rewrites_logits(req))
+
+    def _can_use_fast_path(self, requests: list[LlmRequest]) -> bool:
+        """Whether every request is plain temperature / top_k / top_p / min_p sampling.
+
+        Rejects anything the fast-tier kernel cannot express per row: beam search,
+        top-p decay (its top_p is per-step state, not a fixed per-row value),
+        and the feature handlers that rewrite logits or need extra outputs --
+        penalties, token bans, embedding bias, logprobs and speculation, none of
+        which the fast path runs.
+
+        The answer is fixed for a request's lifetime (its sampling parameters, slot
+        and features do not change), so it is computed once per request and kept on
+        it; a batch then costs one attribute read per request.
+        """
+        if self._use_beam_search:
+            return False
+        for req in requests:
+            ok = getattr(req, "py_fast_path_ok", None)
+            if ok is None:
+                ok = req.py_fast_path_ok = self._request_fast_path_ok(req)
+            if not ok:
+                return False
+            # In-graph the keyed draw runs on the raw logits, which only a row that filters
+            # nothing but its temperature can do.
+            if (
+                self._watermark is not None
+                and self._watermark.requested(req)
+                and not self._watermark_row_is_neutral(req)
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _request_bypasses_in_graph_sampling(request: LlmRequest) -> bool:
+        """Whether sampling this request in-graph would skip work it depends on.
+
+        The hook runs at the tail of the forward, before anything the executor
+        does to the logits afterwards: the guided-decoding bitmask applied by
+        ``guided_decoder.execute()``, and the user's own logits processors run
+        by ``_execute_logit_post_processors``. Both happen once
+        ``_forward_step`` has returned, so sampling in-graph would read unmasked
+        logits and emit a token they were meant to forbid, while their output is
+        discarded. Any future post-forward logits mutator belongs here too.
+        """
+        return request.py_guided_decoding_params is not None or bool(
+            getattr(request, "py_logits_post_processors", None)
+        )
+
+    def get_sample_type(self, requests: list[LlmRequest]) -> SampleType:
+        """Pick the simplest tier that satisfies every request in the batch.
+
+        A batch runs at the capability of its most demanding request, so a tier
+        is chosen only when *every* request in the batch fits it.
+        """
+        if any(self._request_bypasses_in_graph_sampling(request) for request in requests):
+            return SampleType.FULL
+        if self._can_use_fast_path(requests):
+            return SampleType.FAST
+        return SampleType.FULL
+
+    @property
+    def current_sample_type(self) -> SampleType:
+        """Tier staged for the current batch; FULL when nothing was staged."""
+        return self._current_sample_type
+
+    def invalidate_in_graph_sampling(self) -> None:
+        """Drop any staged in-graph sampling state."""
+        self._consume_in_graph_staging()
+        self._current_sample_type = SampleType.FULL
+
+    def _consume_in_graph_staging(self) -> None:
+        """Drop the staged buffers, keeping the tier this step ran at.
+
+        Used once the staged tokens have been read: the buffers must not be
+        matched against another batch, but ``current_sample_type`` still
+        describes the step in progress and is recorded on its SampleState.
+        """
+        self._in_graph_staged = False
+        self._in_graph_request_ids = []
+        self._in_graph_live_rows = 0
+
+    def resolve_in_graph_sample_type(
+        self,
+        scheduled_requests: ScheduledRequests,
+        pinned_sample_type: SampleType | None = None,
+    ) -> SampleType:
+        """Pick the tier for this batch, without staging anything.
+
+        Runs while the CUDA graph key is being built, so the tier can become
+        part of that key. Staging is deliberately left to
+        ``stage_in_graph_sampling``, which runs once the engine has committed to
+        a batch -- see its docstring.
+
+        Restricted to the plain generation-only step the graphs are captured
+        for: one token per request, beam width 1, no context requests, no
+        drafts.
+        """
+        if scheduled_requests.num_context_requests != 0 or self.max_beam_width != 1:
+            return SampleType.FULL
+        requests = scheduled_requests.generation_requests
+        if not requests:
+            return SampleType.FULL
+        live_requests = []
+        dummy_seen = False
+        for request in requests:
+            if get_draft_token_length(request) != 0:
+                return SampleType.FULL
+            if request.is_dummy:
+                dummy_seen = True
+            elif dummy_seen:
+                # Dummies are expected to be a trailing run; the live rows are taken
+                # to be the leading prefix when the results are read back.
+                return SampleType.FULL
+            else:
+                live_requests.append(request)
+        if not live_requests:
+            # An all-dummy batch is a capture pass: the pinned tier decides,
+            # since the warmup requests carry no sampling params of their own.
+            return pinned_sample_type or SampleType.FULL
+        return pinned_sample_type or self.get_sample_type(live_requests)
+
+    def stage_in_graph_sampling(
+        self,
+        scheduled_requests: ScheduledRequests,
+        sample_type: SampleType,
+    ) -> None:
+        """Stage the buffers ``sample_in_graph`` reads for this batch.
+
+        Called after the engine has settled which batch the forward runs on, so
+        the staged width matches the width the graph replays at. Staging while
+        the key is built would instead capture the padded batch even on steps
+        that then fall back to eager on the unpadded one, leaving the scatter
+        indices wider than the logits.
+
+        FULL is a no-op: it covers both "this batch needs the eager sampler" and
+        "the engine dropped the graph for this step".
+        """
+        self.invalidate_in_graph_sampling()
+        if sample_type is SampleType.FULL:
+            return
+
+        requests = scheduled_requests.generation_requests
+        if not requests:
+            return
+
+        # The graph samples and scatters every padded row on every replay, so
+        # stage the whole padded batch to keep the staged width equal to the
+        # width the graph runs at. Padding rows own no sequence slot, so they go
+        # to the scratch row, which no request reads back.
+        seq_slots = [
+            cast(int, request.py_seq_slot)
+            if request.py_seq_slot is not None
+            else self.dummy_slot_row
+            for request in requests
+        ]
+        request_ids = [request.py_request_id for request in requests]
+        num_rows = len(seq_slots)
+
+        # In a steady decode batch every step restages the same requests on the
+        # same slots. Their destinations and sampling params cannot have
+        # changed (a slot gets new params only when a new request is admitted
+        # to it, which changes the ids), and the buffers still hold them
+        # because only the staging calls below write the buffers. Only the
+        # seeds, which advance every step, need to be written again.
+        batch_key = (sample_type, request_ids, seq_slots)
+        staged = self._staged_batch
+        if staged is not None and staged.key == batch_key:
+            if sample_type is SampleType.FAST:
+                self._stage_fast_sampling_seeds(seq_slots[: len(staged.live_requests)])
+        else:
+            self._staged_batch = None
+            live_requests = [request for request in requests if not request.is_dummy]
+            live_rows = len(live_requests)
+
+            # Write through the persistent buffer: a captured graph scatters
+            # through a fixed address, so this is sized once for the widest
+            # batch and only its leading rows are used.
+            device = self.store.new_tokens.device
+            if (
+                self._in_graph_dest_indices is None
+                or self._in_graph_dest_indices.numel() < num_rows
+            ):
+                self._in_graph_dest_indices = torch.zeros(
+                    max(num_rows, self.max_num_sequences), dtype=torch.int64, device=device
+                )
+            seq_slots_host = torch.tensor(seq_slots, dtype=torch.int64, pin_memory=prefer_pinned())
+            self._in_graph_dest_indices[:num_rows].copy_(seq_slots_host, non_blocking=True)
+
+            if sample_type is SampleType.FAST:
+                self.stage_fast_sampling_params(
+                    requests,
+                    slots_per_row=seq_slots,
+                    live_rows=live_rows,
+                )
+            staged = self._staged_batch = _StagedBatch(
+                key=batch_key,
+                requests=list(requests),
+                live_requests=live_requests,
+                live_request_ids=[request.py_request_id for request in live_requests],
+                single_step_greedy=not any(
+                    self._request_needs_finish_reason_kernel(request) for request in live_requests
+                ),
+                live_seq_slots_host=torch.tensor(
+                    [cast(int, request.py_seq_slot) for request in live_requests],
+                    dtype=torch.int32,
+                    pin_memory=prefer_pinned(),
+                ),
+            )
+
+        live_rows = len(staged.live_requests)
+        self._in_graph_live_rows = live_rows
+        self._in_graph_rows = num_rows
+        self._in_graph_request_ids = staged.live_request_ids
+        self._in_graph_staged = True
+        self._current_sample_type = sample_type
+
+    def _ensure_fast_buffers(self, num_rows: int) -> _FusedRowParamsBuffers:
+        """The fast-tier per-row param buffers, allocated once for the widest batch.
+
+        Never reallocated for a batch that already fits, since a captured graph
+        holds these addresses.
+        """
+        if self._fast_params is None or self._fast_params.capacity < num_rows:
+            self._fast_params = _FusedRowParamsBuffers.allocate(
+                max(num_rows, self.max_num_sequences * self.max_tokens),
+                self.store.new_tokens.device,
+            )
+        return self._fast_params
+
+    def stage_fast_sampling_params(
+        self,
+        requests: list[LlmRequest],
+        slots_per_row: list[int],
+        live_rows: int,
+    ) -> None:
+        """Stage this batch's per-row sampling params for the in-graph fast-tier step.
+
+        Runs *before* the forward graph, because picking each row's params and
+        seeds is host work that cannot happen during capture. ``requests`` owns
+        one logits row each, and ``slots_per_row`` gives the sequence slot of
+        each row; the first ``live_rows`` rows are live, the rest padding.
+        """
+        num_rows = len(slots_per_row)
+        # The buffers are about to hold a batch that stage_in_graph_sampling
+        # may not know about.
+        self._staged_batch = None
+        params = self._ensure_fast_buffers(num_rows)
+
+        # Live rows read their slot's params. Padding rows are sampled only to
+        # be discarded, so they read the scratch row's neutral params.
+        param_slots = slots_per_row[:live_rows] + [self.dummy_slot_row] * (num_rows - live_rows)
+        param_slots_cuda = torch.tensor(
+            param_slots, dtype=torch.int64, pin_memory=prefer_pinned()
+        ).to(params.floats.device, non_blocking=True)
+        slot_params = self._slot_params
+        params.floats[:, :num_rows].copy_(slot_params.floats.index_select(1, param_slots_cuda))
+        params.top_k[:num_rows].copy_(slot_params.top_k.index_select(0, param_slots_cuda))
+
+        # Philox (seed, offset) per row, from the sampler's own seed manager so
+        # a request's stream stays tied to the sequence positions it samples.
+        self._seed_manager.observe(requests)
+        self._stage_fast_sampling_seeds(slots_per_row[:live_rows])
+
+        watermark = self._watermark
+        if watermark is not None:
+            watermark.observe(
+                [request for request in requests if not request.is_dummy],
+                is_neutral=self._watermark_row_is_neutral,
+            )
+            flags = [watermark.is_enabled(slot) for slot in slots_per_row[:live_rows]]
+            flags += [False] * (num_rows - live_rows)
+            if (
+                self._fast_watermark_enabled is None
+                or self._fast_watermark_enabled.numel() < num_rows
+            ):
+                self._fast_watermark_flags = None
+                self._fast_watermark_enabled = torch.zeros(
+                    max(num_rows, self.max_num_sequences * self.max_tokens),
+                    dtype=torch.bool,
+                    device=params.seed.device,
+                )
+            # A steady decode batch repeats its flags step after step: copy them only on change.
+            flags_key = tuple(flags)
+            if flags_key != self._fast_watermark_flags:
+                self._fast_watermark_flags = flags_key
+                self._fast_watermark_enabled[:num_rows].copy_(
+                    torch.tensor(flags, dtype=torch.bool, pin_memory=prefer_pinned()),
+                    non_blocking=True,
+                )
+
+    def _stage_fast_sampling_seeds(self, live_slots_per_row: list[int]) -> None:
+        """Write the live rows' next Philox (seed, offset) into the staged buffers.
+
+        _SeedManager is indexed by sequence slot and has no entry for the
+        scratch row, so only the live rows are staged. The padded rows keep
+        whatever the buffers already hold; their tokens are discarded.
+        Only the live rows consume RNG stream. Padding rows borrow a slot that
+        may belong to an active request this batch simply did not schedule;
+        advancing it would move that request's Philox offset by an amount that
+        depends on concurrent load, breaking the guarantee _SeedManager exists
+        for -- that a seeded request's stream depends only on its own draws.
+        """
+        params = self._fast_params
+        assert params is not None
+        row_seeds = self._seed_manager.take_row_seeds(live_slots_per_row, device=params.seed.device)
+        live_rows = len(live_slots_per_row)
+        params.seed[:live_rows].copy_(row_seeds.seed, non_blocking=True)
+        params.offset[:live_rows].copy_(row_seeds.offset, non_blocking=True)
+
+    @override
+    def sample_in_graph(
+        self,
+        model_outputs: dict[str, Any],
+        sample_type: SampleType,
+    ) -> None:
+        """Sample the fast tier as the tail of the forward graph.
+
+        ``FULL`` is eager by definition and a no-op here; those batches are
+        sampled by ``sample_async`` after the forward instead.
+
+        The destination indices are not computed here -- they depend on batch
+        composition, which is host state unreadable during capture -- but staged
+        into ``_in_graph_dest_indices`` before the graph is launched.
+        """
+        if sample_type is SampleType.FULL:
+            return
+
+        dest_indices = self._in_graph_dest_indices
+        if not self._in_graph_staged or dest_indices is None:
+            # Nothing staged: leave sampling to sample_async rather than
+            # sampling against stale buffers.
+            return
+
+        logits_cuda = model_outputs["logits"]
+        if logits_cuda.dtype not in SUPPORTED_LOGIT_DTYPES:
+            self.invalidate_in_graph_sampling()
+            validate_logits_dtype(logits_cuda)
+
+        # Staging runs after the batch is settled, so the staged width has to
+        # equal the rows the forward produced. A mismatch means an unexpected
+        # path reached here; skipping silently would be the worst outcome,
+        # because the staged state stays valid and every later replay of this
+        # key would report new_tokens rows nothing ever wrote. Drop the staged
+        # state first so the eager path takes over even when assertions are
+        # compiled out, then fail loudly.
+        if logits_cuda.shape[0] != self._in_graph_rows:
+            staged_rows = self._in_graph_rows
+            self.invalidate_in_graph_sampling()
+            raise AssertionError(
+                f"in-graph sampling staged {staged_rows} rows but the forward "
+                f"produced {logits_cuda.shape[0]}"
+            )
+        dest_indices = dest_indices[: self._in_graph_rows]
+
+        self._fast_sample_in_graph(logits_cuda, dest_indices)
+
+    def _fast_sample_in_graph(
+        self,
+        logits_cuda: torch.Tensor,
+        dest_indices: torch.Tensor,
+    ) -> None:
+        """Sample the fast tier from the staged per-row params.
+
+        Uses the fused kernel the one-model speculation path uses: per-row
+        temperature / top_k / top_p with explicit Philox (seed, offset) and no
+        host synchronization, so it is capture-safe. The row index is kept out
+        of the RNG so a row's draws depend only on its own (seed, offset).
+        """
+        params = self._fast_params
+        assert params is not None, (
+            "fast-tier sampling params were not staged; call stage_fast_sampling_params"
+        )
+        # Rows staged for this batch, padding included; the buffers are wider.
+        num_rows = dest_indices.shape[0]
+        logits_cuda = logits_cuda[:num_rows]
+        # Flag the NaN / +inf rows for update_requests to stop, and zero them so
+        # the kernel still draws an in-range token.
+        nonfinite = params.nonfinite[:num_rows]
+        nonfinite.copy_(nonfinite_logit_rows(logits_cuda))
+        logits_cuda.masked_fill_(nonfinite.unsqueeze(-1), 0.0)
+        sampling_args = (
+            logits_cuda,
+            params.temperature[:num_rows],
+            params.top_k[:num_rows],
+            params.top_p[:num_rows],
+            params.min_p[:num_rows],
+        )
+        watermark = self._watermark
+        next_tokens = fused_sample_from_logits(
+            *sampling_args, seed=params.seed[:num_rows], offset=params.offset[:num_rows]
+        )
+        if watermark is not None:
+            # Rows that carry a watermark take the keyed draw over the raw logits and advance
+            # their slot, in one launch. The rows' slots are the scatter destinations; padding
+            # rows use the scratch slot and are not flagged, so they leave every slot alone.
+            assert self._fast_watermark_enabled is not None
+            next_tokens = watermark.sample_step(
+                logits_cuda,
+                params.temperature[:num_rows],
+                dest_indices,
+                self._fast_watermark_enabled[:num_rows],
+                next_tokens,
+                from_probs=False,
+            )
+        scatter_new_tokens(next_tokens, self.store.new_tokens, dest_indices, self.max_beam_width)
 
     def _can_use_fast_greedy_path(self, requests: list[LlmRequest]) -> bool:
         """
@@ -1638,81 +1210,15 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         """
         # Check if all requests use greedy sampling and don't require features
         # that the fast path skips
+        modes = self._slot_params.modes
         for req in requests:
-            # vocab_size doesn't affect greediness check
-            if _request_strategy(req, vocab_size=2**31) != GREEDY:
+            if modes[cast(int, req.py_seq_slot)] is not SamplingMode.GREEDY:
                 return False
 
             # Fast path skips logprobs handling
             if req.py_return_log_probs:
                 return False
         return True
-
-    @staticmethod
-    def _meet_max_token_stop_criteria(
-        request: LlmRequest, max_seq_len: int, beam_idx: int = DEFAULT_BEAM_IDX
-    ) -> bool:
-        num_tokens = request.get_num_tokens(beam_idx)
-        # Wrap in bool(): the operands come from C++ bindings (get_num_tokens,
-        # py_orig_prompt_len, py_max_new_tokens) and are Any-typed, so the
-        # comparison expression is inferred as Any rather than bool.
-        return bool(
-            (num_tokens - request.py_orig_prompt_len >= request.py_max_new_tokens)
-            or (num_tokens >= max_seq_len)
-        )
-
-    @staticmethod
-    def _meet_stop_token_criteria(
-        request: LlmRequest, new_token: int, beam_idx: int = DEFAULT_BEAM_IDX
-    ) -> bool:
-        if request.py_stop_words_list:
-            assert isinstance(request.py_stop_words_list, list), (
-                "request.py_stop_words_list should be a list"
-            )
-            stop_words_list, prefix_sum = request.py_stop_words_list
-
-            # Determine max stop word length to decide optimization path
-            max_stop_word_length = prefix_sum[0] if prefix_sum else 0
-            for i in range(1, len(prefix_sum)):
-                word_length = prefix_sum[i] - prefix_sum[i - 1]
-                max_stop_word_length = max(max_stop_word_length, word_length)
-
-            # Fast path: all stop words are single tokens
-            if max_stop_word_length == 1:
-                return new_token in stop_words_list
-
-            # Slow path: at least one multi-token stop word exists
-            tokens = request.get_tokens(beam_idx)
-            offset = 0
-            for i, offset_end in enumerate(prefix_sum):
-                if i > 0:
-                    offset = prefix_sum[i - 1]
-                stop_word = stop_words_list[offset:offset_end]
-                if len(stop_word) > len(tokens):
-                    continue
-                if tokens[-len(stop_word) :] == stop_word:
-                    return True
-        return False
-
-    @classmethod
-    def _handle_stop_criteria(
-        cls, request: LlmRequest, new_token: int, *, max_seq_len: int, beam_idx: int
-    ) -> bool:
-        """Handle stop criteria and set appropriate finish reasons and state.
-        Returns True if generation should stop."""
-        if new_token == request.py_end_id:
-            request.finish_by(FinishReason.END_ID, beam_idx)
-            return True
-
-        if cls._meet_max_token_stop_criteria(request, max_seq_len, beam_idx):
-            request.finish_by(FinishReason.LENGTH, beam_idx)
-            return True
-
-        if cls._meet_stop_token_criteria(request, new_token, beam_idx):
-            request.finish_by(FinishReason.STOP_WORDS, beam_idx)
-            return True
-
-        return False
 
     @staticmethod
     def _finished_beam_prefix_lengths(finish_reasons: torch.Tensor) -> list[int]:
@@ -1740,6 +1246,29 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # prefix length directly, and needs no special case for a fully finished
         # row (every position counts) or a row finishing at beam 0 (none do).
         return (unfinished.cumsum(dim=1) == 0).sum(dim=1).tolist()
+
+    @staticmethod
+    def _finalizes_beam_history(
+        request: LlmRequest, finished_beam_prefix_lengths: list[int]
+    ) -> bool:
+        """Whether the step finalizes ``request``, a beam-search request.
+
+        It does once all of its beams have finished, except for a context-only
+        (disaggregated prefill) request, which migrates to the generation server
+        instead.
+
+        Args:
+            request: The request.
+            finished_beam_prefix_lengths: The step's ``_finished_beam_prefix_lengths``.
+        """
+        assert request.py_seq_slot is not None
+        return (
+            request.state != LlmRequestState.GENERATION_COMPLETE
+            and request.py_beam_width > 1
+            and not request.is_context_only_request
+            and bool(finished_beam_prefix_lengths)
+            and finished_beam_prefix_lengths[request.py_seq_slot] >= request.py_beam_width
+        )
 
     def _handle_first_finish_reasons(
         self,
@@ -1788,28 +1317,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         )
         original_tokens[seq_slots, :, seq_lens] = new_tokens[0, seq_slots, :]
 
-    def handle_logprobs(
-        self,
-        request: LlmRequest,
-        logprobs_state_list: LogProbsStateList | None,
-        *,
-        count: int,
-    ) -> None:
-        if request.py_return_log_probs:
-            beam_width = request.py_beam_width
-            assert request.py_num_logprobs is not None, "request.py_num_logprobs must be provided"
-            assert logprobs_state_list is not None, "logprobs_state_list must be provided"
-            assert request.py_seq_slot is not None
-            token_log_probs = store_logprobs_list_to_request(
-                logprobs_state_list,
-                request.py_seq_slot,
-                beam_width,
-                count,
-                request.py_num_logprobs,
-                simple_format=request.py_logprobs_simple_format,
-            )
-            request.py_result.append_log_probs(token_log_probs)
-
     def finish_if_reason(
         self, request: LlmRequest, finish_reasons: FinishReasonsList, *, step: int, beam_idx: int
     ) -> bool:
@@ -1821,143 +1328,47 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             return True
         return False
 
-    def _process_draft_tokens_greedy(
+    def _process_draft_tokens(
         self,
         request: LlmRequest,
-        new_tokens: list[list[list[int]]],
-        finish_reasons: FinishReasonsList,
-    ) -> int:
-        new_token = add_token(request, new_tokens, beam_idx=DEFAULT_BEAM_IDX)
-        stop = self.finish_if_reason(request, finish_reasons, step=0, beam_idx=DEFAULT_BEAM_IDX)
-        if stop or get_draft_token_length(request) == 0:
-            return 0
-        num_accepted = 0
-
-        if self._force_num_accepted_tokens != 0:
-            # Force acceptance of up to force_num_accepted_tokens draft tokens
-            force_limit = min(self._force_num_accepted_tokens, len(request.py_draft_tokens))
-            for _ in request.py_draft_tokens[:force_limit]:
-                num_accepted += 1
-                new_token = add_token(
-                    request, new_tokens, beam_idx=DEFAULT_BEAM_IDX, step=num_accepted
-                )
-                if self.finish_if_reason(
-                    request, finish_reasons, step=num_accepted, beam_idx=DEFAULT_BEAM_IDX
-                ):
-                    break
-        else:
-            for draft_token in request.py_draft_tokens:
-                if draft_token != new_token:
-                    # Reject.
-                    break
-
-                num_accepted += 1
-                new_token = add_token(
-                    request, new_tokens, beam_idx=DEFAULT_BEAM_IDX, step=num_accepted
-                )
-                if self.finish_if_reason(
-                    request, finish_reasons, step=num_accepted, beam_idx=DEFAULT_BEAM_IDX
-                ):
-                    break
-        return num_accepted
-
-    def _process_draft_tokens_tree(
-        self,
-        request: LlmRequest,
-        new_tokens_tensor: torch.Tensor,
         new_tokens_list: list[list[list[int]]],
         finish_reasons: FinishReasonsList,
-        spec_tree_manager: "SpecTreeManager",
     ) -> int:
-        """Tree verification for draft token tree based speculative decoding.
+        """Add the target's tokens up to the first rejected draft token.
 
-        This function will only be called for the target model.
+        Only drafter-based speculation (NGram, user-provided) attaches draft tokens
+        to requests sampled here; a draft token is accepted while it matches the
+        token the target sampled at the same position. When
+        TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS is set, up to that many draft
+        tokens are accepted without comparing them.
 
-        Verification logic:
-            Find the longest prefix match. Since each node in the tree has a related path,
-            we can find the longest match by comparing all the paths.
-        Args:
-            request: LlmRequest. The request with draft tokens.
-            new_tokens: torch.Tensor. [max_total_draft_tokens + 1, max_num_sequences, max_beam_width], host buffer.
-                        The tokens generated by the target model
-                        The relationship between [max_total_draft_tokens + 1] and the draft token tree:
-                        If the current node is accepted, what is the NEXT token_id that the target model will generate?
-                        For example, new_tokens[0, req_idx, 1] indicates the NEXT token_id sampled from the root
-                        node in the draft token tree if it is accepted.
-                        We know that the root node in the draft token tree is always accepted. Therefore,
-                        new_tokens[0, req_idx, 1] indicates the token_id following the root node,
-                        corresponding to the first layer in the draft token tree (the root node is the 0th layer).
-                        Similarly, new_tokens[1, req_idx, 1] represents the NEXT token_id if the first token in the
-                        first layer of the draft tokens tree is accepted.
-            spec_tree_manager: SpecTreeManager. which contains the tree structure and other meta information
-                               of the tree.
+        Returns the number of accepted draft tokens.
         """
-        # handle the target model request
-        # For the target model, we will do the tree verification logic.
-        seq_slot = request.py_seq_slot
-        assert seq_slot is not None
-        eagle_paths = spec_tree_manager.get_eagle_paths(seq_slot)
-
-        all_draft_tokens = torch.tensor(request.py_draft_tokens)  # [max_total_draft_tokens]
-        all_target_tokens = new_tokens_tensor[:, seq_slot, :].squeeze(
-            -1
-        )  # [max_total_draft_tokens]
-        assert all_target_tokens.shape[0] == spec_tree_manager.max_total_draft_tokens + 1
-
-        longest_accepted_len = 0
-        longest_match_path_idx = -1
-
-        for path_idx, path in enumerate(eagle_paths):
-            path_exclude_root = (
-                path[1:] - 1
-            )  # [max_draft_len], '[1:]' since the new_tokens does not contain the root node.
-            # '-1' is the index shift after exclude the root node.
-            draft_tokens_indices = path_exclude_root[path_exclude_root >= 0]  # [max_draft_len]
-            target_tokens_indices = path[path >= 0]  # [max_draft_len + 1]
-
-            assert len(draft_tokens_indices) == len(target_tokens_indices) - 1
-
-            cur_draft_tokens = all_draft_tokens[draft_tokens_indices]
-            cur_target_tokens = all_target_tokens[target_tokens_indices]
-
-            cur_accepted_len = cast(
-                int,
-                torch.cumprod((cur_draft_tokens == cur_target_tokens[:-1]).int(), dim=-1)
-                .sum()
-                .item(),
+        new_token = add_token(request, new_tokens_list, beam_idx=DEFAULT_BEAM_IDX)
+        if (
+            self.finish_if_reason(request, finish_reasons, step=0, beam_idx=DEFAULT_BEAM_IDX)
+            or get_draft_token_length(request) == 0
+        ):
+            return 0
+        force_accept = self._force_num_accepted_tokens != 0
+        draft_tokens = (
+            request.py_draft_tokens[: self._force_num_accepted_tokens]
+            if force_accept
+            else request.py_draft_tokens
+        )
+        num_accepted = 0
+        for draft_token in draft_tokens:
+            if not force_accept and draft_token != new_token:
+                break
+            num_accepted += 1
+            new_token = add_token(
+                request, new_tokens_list, beam_idx=DEFAULT_BEAM_IDX, step=num_accepted
             )
-
-            # Accepted one more token from the target model.
-            cur_accepted_len += 1
-
-            if cur_accepted_len > longest_accepted_len:
-                longest_accepted_len = cur_accepted_len
-                longest_match_path_idx = path_idx
-
-        assert longest_accepted_len >= 1
-        if longest_accepted_len == 1:
-            assert longest_match_path_idx == 0
-
-        # Take the longest accepted path as the next new token.
-        num_accepted_draft_tokens = 0
-        for idx in eagle_paths[longest_match_path_idx][:longest_accepted_len]:
-            step = cast(int, idx.item())
-            add_token(request, new_tokens_list, beam_idx=DEFAULT_BEAM_IDX, step=step)
-            num_accepted_draft_tokens += 1
             if self.finish_if_reason(
-                request,
-                finish_reasons,
-                step=step,
-                beam_idx=DEFAULT_BEAM_IDX,
+                request, finish_reasons, step=num_accepted, beam_idx=DEFAULT_BEAM_IDX
             ):
                 break
-
-        assert num_accepted_draft_tokens <= longest_accepted_len
-
-        tree_node_indices = eagle_paths[longest_match_path_idx][1:num_accepted_draft_tokens]
-        request.py_num_accepted_draft_tokens_indices = (tree_node_indices - 1).tolist()
-
-        return num_accepted_draft_tokens - 1
+        return num_accepted
 
     @classmethod
     def _collect_new_requests_for_setup(
@@ -1969,7 +1380,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         context_new_requests = [
             request
             for request in scheduled_requests.context_requests_last_chunk
-            if not request.is_finished and not request.py_is_draft
+            if not request.is_finished
         ]
         adp_dummy_generation_requests = [
             request
@@ -2001,6 +1412,18 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             # the done verdict computed there.
 
     @override
+    def release_request(self, request: LlmRequest) -> None:
+        self._finish_reasons_handler.release_request(request)
+        if self._embedding_bias_cache is not None:
+            self._embedding_bias_cache.release_request(request)
+        # The staged batch is reused only by the same requests on a later step, which a released
+        # request never joins again; dropping it keeps it from holding the request (and the
+        # outputs it owns, such as generation logits) after its output was returned.
+        staged = self._staged_batch
+        if staged is not None and request.py_request_id in staged.live_request_ids:
+            self._staged_batch = None
+
+    @override
     @nvtx_range("setup_sampler_step")
     def setup_sampler_step(self, scheduled_requests: ScheduledRequests) -> None:
         """Setup the sampler step for the requests
@@ -2008,6 +1431,13 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         Args:
             scheduled_requests: The scheduled requests to set up the sampler step for.
         """
+        if self._track_pending_steps:
+            # A reused slot can have an unapplied step if its previous request failed.
+            # Disaggregated generation also admits slots here, before its first sample.
+            for request in scheduled_requests.context_requests:
+                assert request.py_seq_slot is not None
+                self._pending_steps[request.py_seq_slot] = 0
+
         new_requests = self._collect_new_requests_for_setup(scheduled_requests)
 
         if not new_requests:
@@ -2036,7 +1466,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     # Drop stale predictor state from any prior occupant of this slot.
                     self._beam_search.clear_slot(slot)
 
-            self._request_grouper.prepare_for_new_request(request, slot)
             self._penalty_handler.prepare_for_new_request(request, slot)
 
         max_lens = self._finish_reasons_handler.new_max_lens
@@ -2065,8 +1494,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             max_lengths_cuda=max_lens_tensor_cuda,
             end_ids_cuda=end_ids_tensor_cuda,
             seq_slots_host=seq_slots_tensor_host,
-            all_sampling_requests=new_requests + scheduled_requests.generation_requests,
         )
+
+        self._slot_params.admit(new_requests, seq_slots_tensor_cuda_long)
 
         self._top_p_decay.setup_for_new_requests(
             new_requests, new_seq_slots_cuda_long=seq_slots_tensor_cuda_long
@@ -2079,9 +1509,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         if self._use_beam_search:
             beam_search_store = self.store.beam_search_store
             assert beam_search_store is not None
-            # Allocate the CBA tensors on the first beam-search request: every
-            # early_stopping mode runs on that path.
-            beam_search_store.ensure_cba()
             prepare_beam_search(
                 beam_search_store,
                 self.store.log_probs_store,
@@ -2091,254 +1518,51 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 beam_caps_cuda=beam_caps_tensor_cuda,
             )
 
+    @override
+    @nvtx_range("prepare_pp_relay")
     @torch.inference_mode()
-    def _process_draft_tokens_rejection_sampling(
-        self,
-        request: LlmRequest,
-        new_tokens_list: list[list[list[int]]],
-        new_tokens_tensor: torch.Tensor,
-    ) -> int:
-        """We cannot use finish_if_reason in _process_draft_tokens_rejection_sampling because it *writes to new_tokens*,
-        rendering the finish reason calculation in sample_async stale (incorrect) for this batch"""
-        assert request.py_draft_logits is not None
-        # FIXME: Passing a dummy vocab_size could result in unnecessary
-        #        filtering of vocab_size logits, out of vocab_size in
-        #        total. The 'sample' below should generally be avoided
-        #        by retaining the draft_probs during drafting (TRTLLM-7772).
-        draft_sampling_strategy = (
-            GREEDY
-            if request.py_draft_use_greedy_sampling
-            else _request_strategy(request, vocab_size=2**31)
-        )
-        generator = self.get_generator(request.py_draft_logits.device)
-        _, draft_probs, _ = sample(
-            draft_sampling_strategy,
-            request.py_draft_logits,
-            generator=generator,
-        )
-        assert draft_probs is not None
-        target_probs = request.py_target_probs
-        assert target_probs is not None
-        d2t = getattr(request, "d2t", None)
-        if d2t is not None:
-            vocab_d = draft_probs.shape[-1]
-            vocab_t = target_probs.shape[-1]
-            assert d2t.numel() == vocab_d, f"d2t size mismatch: {d2t.numel()} != {vocab_d}"
-            assert d2t.device == draft_probs.device, (
-                f"d2t device mismatch: {d2t.device} != {draft_probs.device}"
-            )
-            aligned_draft_probs = torch.zeros(
-                (*draft_probs.shape[:-1], vocab_t),
-                device=draft_probs.device,
-                dtype=draft_probs.dtype,
-            )
-            source_indices = torch.arange(vocab_d, device=draft_probs.device)
-            target_indices = (source_indices + d2t) % vocab_t
-            aligned_draft_probs[..., target_indices] = draft_probs
-            draft_probs = aligned_draft_probs
-        rejected_indices = get_rejected_indices(
-            draft_probs,
-            target_probs,
-            generator,
-            request.py_draft_tokens,
-        )
-        sample_last = True
-        if rejected_indices.numel() == 0:
-            num_initially_accepted = get_draft_token_length(request)
-            sample_last = False
-        else:
-            num_initially_accepted = cast(int, rejected_indices[0].item())
-        num_accepted = num_initially_accepted
-        for i in range(num_accepted):
-            new_token = request.py_draft_tokens[i]
-            new_tokens_tensor[i, request.seq_slot, DEFAULT_BEAM_IDX] = new_token
-            request.add_new_token(new_token, DEFAULT_BEAM_IDX)
-            if self._handle_stop_criteria(
-                request, new_token, beam_idx=DEFAULT_BEAM_IDX, max_seq_len=self.max_seq_len
-            ):
-                num_accepted = i + 1
-                return num_accepted
-        if sample_last:
-            new_token = sample_rejected(draft_probs, target_probs, generator, num_accepted)
-            new_tokens_tensor[num_accepted, request.seq_slot, DEFAULT_BEAM_IDX] = new_token
-            request.add_new_token(new_token, DEFAULT_BEAM_IDX)
-        else:
-            new_token = add_token(
-                request, new_tokens_list, beam_idx=DEFAULT_BEAM_IDX, step=num_accepted
-            )
-        self._handle_stop_criteria(
-            request, new_token, beam_idx=DEFAULT_BEAM_IDX, max_seq_len=self.max_seq_len
-        )
+    def prepare_pp_relay(self, state: SampleStateTorch) -> None:
+        """Build the final beams of the requests the step finishes for the PP relay.
 
-        return num_accepted
-
-    @staticmethod
-    def _speculation_could_use_rejection_sampling(
-        request: LlmRequest, strategy: Optional[Strategy] = None
-    ) -> bool:
-        if strategy is None:
-            strategy = _request_strategy(
-                request,
-                vocab_size=2**31,  # vocab_size does not affect greediness
+        The builders stay on this rank, so the ranks that do not sample finalize
+        those requests from the beams built here. ``update_requests`` uses them
+        on this rank too, so every rank finalizes from the same beams.
+        """
+        host = state.host
+        beam_history_builders = state.beam_history_builders
+        if host is None or host.beam_relay is None or beam_history_builders is None:
+            return
+        beam_histories: dict[int, BeamHistory] = {}
+        first_finish_reasons_host = host.first_finish_reasons
+        assert first_finish_reasons_host is not None, (
+            "Beam-search relay requires first finish reasons"
+        )
+        finished_beam_prefix_lengths = self._finished_beam_prefix_lengths(first_finish_reasons_host)
+        finishing = [
+            (req_idx, req)
+            for req_idx, req in enumerate(state.requests)
+            if self._finalizes_beam_history(req, finished_beam_prefix_lengths)
+        ]
+        batched_histories = None
+        if state.beam_histories_deferred and len(finishing) > 1:
+            batched_histories = self._beam_search.build_deferred_beam_histories(
+                [req for _, req in finishing]
             )
-        return strategy != GREEDY and get_draft_token_length(request) > 0
-
-    def process_draft_tokens(
-        self,
-        request: LlmRequest,
-        new_tokens_tensor: torch.Tensor,
-        new_tokens_list: list[list[list[int]]],
-        finish_reasons: FinishReasonsList,
-        resource_manager: Optional[ResourceManager] = None,
-    ) -> int:
-        if not (
-            self._speculation_could_use_rejection_sampling(request)
-            # NB: '_speculation_could_use_rejection_sampling' is called in sample_async, which precludes
-            #     inspection of .py_draft_logits, because it is not set yet when the overlap path
-            #     is used.
-            #
-            #     OTOH, some drafters (e.g. NGram) do not provide draft logits, precluding rejection
-            #     sampling. The current solution accepts that .py_target_probs may sometimes be
-            #     computed, even though .py_draft_logits may never be set and the target probs
-            #     may ultimately not be required.
-            and request.py_draft_logits is not None
-        ):
-            spec_tree_manager = self.get_spec_tree_manager(resource_manager)
-            if spec_tree_manager is not None:
-                num_accepted = self._process_draft_tokens_tree(
-                    request,
-                    new_tokens_tensor=new_tokens_tensor,
-                    new_tokens_list=new_tokens_list,
-                    finish_reasons=finish_reasons,
-                    spec_tree_manager=spec_tree_manager,
-                )
+        for row, (req_idx, req) in enumerate(finishing):
+            if batched_histories is not None:
+                beam_history = batched_histories[row]
             else:
-                num_accepted = self._process_draft_tokens_greedy(
-                    request, new_tokens=new_tokens_list, finish_reasons=finish_reasons
+                beam_history_builder = beam_history_builders[req_idx]
+                beam_history = beam_history_builder() if beam_history_builder is not None else None
+            if beam_history is None:
+                # Cancellation can finish the request while a deferred builder waits for copies.
+                if req.state == LlmRequestState.GENERATION_COMPLETE:
+                    continue
+                raise RuntimeError(
+                    f"Final beam builder returned no history for request {req.py_request_id}"
                 )
-            return num_accepted
-        else:
-            return self._process_draft_tokens_rejection_sampling(
-                request, new_tokens_list=new_tokens_list, new_tokens_tensor=new_tokens_tensor
-            )
-
-    def _add_metadata_to_grouped_requests(
-        self,
-        requests: list[LlmRequest],
-        grouped_requests: dict[RequestGroupKey[GenericStrategyKeyType], RequestGroupValue],
-        seq_slots: torch.Tensor,
-        seq_lens: torch.Tensor | None,
-        get_metadata_type_for_group_fn: Callable[
-            [GenericStrategyKeyType], Type[StrategyMetadata] | None
-        ],
-        *,
-        seq_slots_cuda: torch.Tensor,
-        seq_lens_cuda: torch.Tensor,
-        req_num_steps: torch.Tensor,
-    ) -> dict[RequestGroupKey[GenericStrategyKeyType], RequestGroupValueWithMetadata]:
-        grouped_requests_with_metadata: dict[
-            RequestGroupKey[GenericStrategyKeyType], RequestGroupValueWithMetadata
-        ] = {}
-        beam_search_store = self.store.beam_search_store
-        log_probs_store = self.store.log_probs_store
-        num_requests = len(requests)
-        for key, value in grouped_requests.items():
-            metadata_type = get_metadata_type_for_group_fn(key.strategy_key)
-            metadata: StrategyMetadata | None
-            if metadata_type is BeamSearchMetadata:
-                assert beam_search_store is not None
-                assert seq_lens is not None, "seq_lens is required for beam search"
-                # Reuse the precomputed CUDA tensors when the strategy group
-                # covers the full batch (typical single-strategy case);
-                # otherwise fall back to a per-group H2D for the subset.
-                if value.indices.size(0) == num_requests:
-                    group_seq_slots_cuda = seq_slots_cuda
-                    group_seq_lens_cuda = seq_lens_cuda
-                else:
-                    group_seq_slots_cuda = seq_slots[value.indices].to(
-                        device="cuda", dtype=torch.int64, non_blocking=True
-                    )  # Should be on device for beam search, need long for index_copy_
-                    group_seq_lens_cuda = seq_lens[value.indices].to(
-                        device="cuda", non_blocking=True
-                    )  # Should be on device for beam search
-                # Context-only requests already carry the masked end id in the
-                # store -- FinishReasonsHandler.prepare_for_new_request writes
-                # the sentinel for them once, at setup -- so the CBA op reads
-                # it from here with no per-step work.
-                cba_end_ids = self._finish_reasons_handler.store.end_ids_cuda
-                metadata = BeamSearchMetadata(
-                    cache_indirection=beam_search_store.cache_indirection,
-                    cache_indirection_buffer=beam_search_store.cache_indirection_buffer,
-                    cum_log_probs=beam_search_store.cum_log_probs,
-                    new_log_probs=log_probs_store.sampled_log_probs[..., DEFAULT_STEP_IDX],
-                    seq_slots=group_seq_slots_cuda,
-                    seq_lens=group_seq_lens_cuda,
-                    finished_beams=beam_search_store.first_finish_reasons,
-                    pending_harvest=beam_search_store.pending_harvest,
-                    predecessor_beams=beam_search_store.predecessor_beams,
-                    beam_idx_arange=beam_search_store.beam_idx_arange,
-                    stop_past_tokens=self._finish_reasons_handler.store.past_tokens_cuda,
-                    # None unless a beam-search request has been
-                    # admitted; the CBA tensors are not allocated before that.
-                    cba=None
-                    if beam_search_store.cba is None
-                    else CBAState(
-                        end_ids=cba_end_ids,
-                        prompt_lens=beam_search_store.prompt_lens,
-                        original_tokens=beam_search_store.original_tokens,
-                        batch_dones=beam_search_store.batch_dones,
-                        cba_tokens=beam_search_store.cba.cba_tokens,
-                        cba_cum_log_probs=beam_search_store.cba.cba_cum_log_probs,
-                        cba_normed_scores=beam_search_store.cba.cba_normed_scores,
-                        cba_lengths=beam_search_store.cba.cba_lengths,
-                        original_log_probs=beam_search_store.cba.original_log_probs,
-                        cba_log_probs=beam_search_store.cba.cba_log_probs,
-                        cba_caps=beam_search_store.cba.cba_caps,
-                        max_seq_len=self.max_seq_len,
-                        max_gen_len=max(
-                            (
-                                requests[i].max_beam_num_tokens + 2 - requests[i].py_prompt_len
-                                for i in value.indices.tolist()
-                            ),
-                            default=0,
-                        ),
-                    ),
-                )
-            elif metadata_type is TopPDecayMetadata:
-                metadata = self._top_p_decay.build_metadata(
-                    group_req_indices=value.indices,
-                    req_num_steps=req_num_steps,
-                    seq_slots=seq_slots,
-                    seq_slots_cuda=seq_slots_cuda,
-                )
-            elif metadata_type is None:
-                metadata = None
-            else:
-                raise ValueError(f"Unsupported metadata type: {metadata_type}")
-            grouped_requests_with_metadata[key] = RequestGroupValueWithMetadata(
-                indices=value.indices,
-                strategies=value.strategies,
-                speculation_needs_probs_indices=value.speculation_needs_probs_indices,
-                need_processed_logprobs=value.need_processed_logprobs,
-                metadata=metadata,
-            )
-        return grouped_requests_with_metadata
-
-    @staticmethod
-    def _check_stop_words_length(request: LlmRequest) -> bool:
-        """Check if the stop words length is greater than 1"""
-        # TODO: cache this on the request (e.g. as `request._py_has_multi_token_stop_words`)
-        # so we don't recompute it per step from `py_stop_words_list`.
-        if request.py_stop_words_list is not None:
-            _, cumsum = request.py_stop_words_list
-            if -1 in cumsum:
-                cumsum = cumsum[: cumsum.index(-1)]
-            cumsum_arr = np.asarray(cumsum, dtype=np.int32)
-            longest_stop_word_len = cast(
-                int, np.max(np.diff(cumsum_arr, prepend=0), initial=0).item()
-            )
-            return longest_stop_word_len > 1
-        return False
+            beam_histories[req.py_request_id] = beam_history
+        host.beam_relay.beam_histories = beam_histories
 
     @override
     @nvtx_range("update_requests")
@@ -2354,12 +1578,24 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         if not state.requests:
             return
 
-        if self._track_pending_steps and not self._is_draft_batch(state.requests):
+        if self._track_pending_steps:
             for req in state.requests:
                 slot = req.py_seq_slot
                 if slot is not None and self._pending_steps[slot] > 0:
                     self._pending_steps[slot] -= 1
 
+        # Flagged requests read as complete only while this step is applied, so
+        # the update skips their tokens; the executor's failure of them then
+        # decides their state (it may park the failure behind a KV transfer).
+        held_states = self._hold_nonfinite_requests(state)
+        try:
+            self._apply_sampled_step(state)
+        finally:
+            for request, prior_state in held_states:
+                request.state = prior_state
+
+    def _apply_sampled_step(self, state: SampleStateTorch) -> None:
+        """Apply one synchronized step's tokens, finish reasons and logprobs."""
         assert state.host is not None
         # Reuse sample_async's qualification instead of rechecking every
         # request after the asynchronous sample completes.
@@ -2368,7 +1604,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             return
 
         new_tokens = state.host.new_tokens
-        finish_reasons = state.host.finish_reasons_list()
         first_finish_reasons_host = state.host.first_finish_reasons
         if first_finish_reasons_host is not None:
             first_finish_reasons = first_finish_reasons_host.tolist()
@@ -2387,10 +1622,38 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         if state.host.logprobs_state is not None:
             logprobs_state_list = LogProbsStateList.from_logprobs_state(state.host.logprobs_state)
 
-        beam_history_builders = state.beam_history_builders
-        assert (beam_history_builders is not None) == self._use_beam_search
+        # Beam-search requests read their finish reasons from
+        # first_finish_reasons; only single-beam requests (and the batched
+        # fast path below) consume the per-step finish_reasons list, whose
+        # conversion scales with max_num_sequences x max_beam_width.
+        finish_reasons: FinishReasonsList = []
+        if (self._batch_fastpath_eligible and logprobs_state_list is None) or any(
+            req.py_beam_width == 1 for req in state.requests
+        ):
+            finish_reasons = state.host.finish_reasons_list()
 
-        def _maybe_build_beam_history(req_idx: int) -> BeamHistory | None:
+        beam_history_builders = state.beam_history_builders
+        beam_relay = state.host.beam_relay
+        # Only the last pipeline-parallel rank samples and has the builders. The
+        # other ranks update their requests from its host state, which hands
+        # them the step's beam-search state instead.
+        is_relay_receiver = beam_history_builders is None and beam_relay is not None
+        assert (beam_history_builders is not None or is_relay_receiver) == self._use_beam_search
+        beam_histories: dict[int, BeamHistory] | None = None
+        if beam_relay is not None:
+            beam_histories = beam_relay.beam_histories
+            if is_relay_receiver:
+                assert beam_histories is not None, "PP relay state is missing final beam histories"
+                self._beam_search.apply_relay(state.requests, beam_relay)
+
+        def _maybe_build_beam_history(req_idx: int, req: LlmRequest) -> BeamHistory | None:
+            if beam_histories is not None:
+                beam_history = beam_histories.get(req.py_request_id)
+                if beam_history is None:
+                    raise RuntimeError(
+                        f"Missing relayed final beam history for request {req.py_request_id}"
+                    )
+                return beam_history
             if (
                 beam_history_builders is not None
                 and (beam_history_builder := beam_history_builders[req_idx]) is not None
@@ -2401,15 +1664,11 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
         finalized_token_updates: list[tuple[int, list[int]]] = []
         # Fast-path (batched pybind): when the batch is greedy with no beam
-        # search, no logprobs, no draft tokens, no stop-words, and no
-        # speculative tree, collapse per-request pybind chatter into one
-        # batched add_new_tokens_to_requests call. Single-pass eligibility
-        # check with early-break; falls through when any invariant breaks.
-        if (
-            self._batch_fastpath_eligible
-            and logprobs_state_list is None
-            and self.get_spec_tree_manager(resource_manager) is None
-        ):
+        # search, no logprobs, no draft tokens and no stop-words, collapse
+        # per-request pybind chatter into one batched
+        # add_new_tokens_to_requests call. Single-pass eligibility check with
+        # early-break; falls through when any invariant breaks.
+        if self._batch_fastpath_eligible and logprobs_state_list is None:
             alive_reqs: list[LlmRequest] = []
             tokens_flat: list[int] = []
             fastpath_ok = True
@@ -2462,9 +1721,12 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 # server the prompt tail instead of that beam's token. Append
                 # this step's tokens instead and let the generation side own
                 # finalization.
+                # The builder only produces a history when every beam has
+                # finished, checking it here first keeps the builder off
+                # for every step that does not end the request.
                 if (
-                    not req.is_context_only_request
-                    and (beam_history := _maybe_build_beam_history(req_idx)) is not None
+                    self._finalizes_beam_history(req, finished_beam_prefix_lengths)
+                    and (beam_history := _maybe_build_beam_history(req_idx, req)) is not None
                 ):
                     finalize_beam(req, beam_history)
                 else:
@@ -2475,10 +1737,19 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     # visible to streaming consumers and to anything reading
                     # get_tokens() mid-flight (e.g. the token-ban suffix
                     # matching) even though finalization later rewrites it.
-                    for beam_idx in range(_get_beam_width_out(req)):
-                        # Beam search does not support speculative decoding.
-                        add_token(req, new_tokens_list, beam_idx=beam_idx)
-                    self.handle_logprobs(req, logprobs_state_list=logprobs_state_list, count=1)
+                    beam_width_out = _get_beam_width_out(req)
+                    if beam_width_out == req.py_beam_width:
+                        # One binding call appends this step's token to every
+                        # beam; the C++ side requires exactly beam_width tokens.
+                        assert req.py_seq_slot is not None
+                        req.add_new_tokens(new_tokens_list[0][req.py_seq_slot][:beam_width_out])
+                    else:
+                        for beam_idx in range(beam_width_out):
+                            # Beam search does not support speculative decoding.
+                            add_token(req, new_tokens_list, beam_idx=beam_idx)
+                    self._log_probs.handle_logprobs(
+                        req, logprobs_state_list=logprobs_state_list, count=1
+                    )
                 assert first_finish_reasons_host is not None
                 self._handle_first_finish_reasons(
                     req, finished_beam_prefix_lengths, first_finish_reasons
@@ -2494,16 +1765,22 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     assert beam_search_store is not None
                     assert req.py_seq_slot is not None
                     beam_width = req.py_beam_width
-                    first_gen_scores = (
-                        beam_search_store.cum_log_probs[req.py_seq_slot, :beam_width]
-                        .detach()
-                        .cpu()
-                        .tolist()
-                    )
+                    if beam_relay is not None:
+                        first_gen_scores = beam_relay.cum_log_probs[req_idx, :beam_width].tolist()
+                    else:
+                        first_gen_scores = (
+                            beam_search_store.cum_log_probs[req.py_seq_slot, :beam_width]
+                            .detach()
+                            .cpu()
+                            .tolist()
+                        )
                     first_gen_tokens = [
-                        new_tokens_list[0][req.py_seq_slot][beam_idx]
-                        for beam_idx in range(beam_width)
+                        req.get_tokens(beam_idx)[-1] for beam_idx in range(beam_width)
                     ]
+                    active_beam_width = _get_beam_width_out(req)
+                    first_gen_scores[active_beam_width:] = [float("-inf")] * (
+                        beam_width - active_beam_width
+                    )
                     first_gen_log_probs = [
                         {token_id: Logprob(logprob=log_prob, rank=None)}
                         for token_id, log_prob in zip(first_gen_tokens, first_gen_scores)
@@ -2515,12 +1792,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             else:
                 processed = 1
                 num_tokens_before = req.get_num_tokens(DEFAULT_BEAM_IDX)
-                num_accepted = self.process_draft_tokens(
+                num_accepted = self._process_draft_tokens(
                     req,
-                    new_tokens_tensor=new_tokens,
                     new_tokens_list=new_tokens_list,
                     finish_reasons=finish_reasons,
-                    resource_manager=resource_manager,
                 )
                 if (actual_draft_len := get_draft_token_length(req)) > 0:
                     req.py_num_accepted_draft_tokens = num_accepted
@@ -2529,11 +1804,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     # static max for CUDA graphs, so use the pre-padding
                     # length the drafter recorded. py_rewind_len keeps the
                     # padded length (padding occupies KV cache).
-                    effective_len = req.py_draft_tokens_effective_len
-                    req.py_num_draft_tokens_verified = (
-                        min(effective_len, actual_draft_len)
-                        if effective_len is not None
-                        else actual_draft_len
+                    req.py_num_draft_tokens_verified = get_effective_draft_token_length(
+                        req, actual_draft_len
                     )
                     req.py_rewind_len = actual_draft_len - num_accepted
                 else:
@@ -2547,7 +1819,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                         assert req.py_seq_slot is not None
                         confirmed_tokens = req.get_tokens(DEFAULT_BEAM_IDX)[-num_new_tokens:]
                         finalized_token_updates.append((req.py_seq_slot, confirmed_tokens))
-                self.handle_logprobs(req, logprobs_state_list=logprobs_state_list, count=processed)
+                self._log_probs.handle_logprobs(
+                    req, logprobs_state_list=logprobs_state_list, count=processed
+                )
             req.py_decoding_iter += 1
             # Check None or empty list
             if req.py_stop_words_list:
@@ -2556,12 +1830,66 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 ] = req.py_num_accepted_draft_tokens
             # req.state can become GENERATION_COMPLETE within this loop iteration
             # (e.g. process_draft_tokens -> _handle_stop_criteria -> finish_by),
-            # so the comparison is valid at runtime; mypy narrowed it away via the
+            # so the comparison is valid at runtime; the type checker narrowed it away via the
             # `continue` at the top of the loop and cannot see the mutating calls.
             if req.state == LlmRequestState.GENERATION_COMPLETE:  # type: ignore[comparison-overlap]
                 self._top_p_decay.retire_slot(req)
 
         self._penalty_handler.update_token_counts(finalized_token_updates)
+
+    def _hold_nonfinite_requests(
+        self,
+        state: SampleStateTorch,
+    ) -> list[tuple[LlmRequest, LlmRequestState]]:
+        """List the requests whose logits held NaN or +inf in ``state.nonfinite_requests``.
+
+        Marks them complete and returns their prior states for the caller to
+        restore. Dummy requests are padding with no client and are left alone.
+        """
+        assert state.host is not None
+        nonfinite_rows = state.host.nonfinite_rows
+        if nonfinite_rows is None or not self.fail_nonfinite_logits:
+            return []
+        held_states = []
+        for req_idx in nonfinite_rows.request_indices():
+            request = state.requests[req_idx]
+            if request.is_dummy or request.state == LlmRequestState.GENERATION_COMPLETE:
+                continue
+            held_states.append((request, request.state))
+            request.state = LlmRequestState.GENERATION_COMPLETE
+            state.nonfinite_requests.append(request)
+        return held_states
+
+    @staticmethod
+    def _live_beam_rows(
+        requests: list[LlmRequest], req_num_beams: torch.Tensor, req_num_steps: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Host mask of the logits rows holding a beam this iteration scores.
+
+        Rows are laid out at each request's static beam width; under a variable
+        beam width only the first ``get_beam_width_by_iter`` beams of each step
+        are scored, and the rows above them are padding. ``None`` when every
+        row is live.
+        """
+        static_widths = req_num_beams.tolist()
+        live_widths = [
+            request.get_beam_width_by_iter(for_next_iteration=False) if num_beams > 1 else 1
+            for request, num_beams in zip(requests, static_widths)
+        ]
+        if live_widths == static_widths:
+            return None
+        return torch.tensor(
+            [
+                beam < live_width
+                for live_width, num_beams, num_steps in zip(
+                    live_widths, static_widths, req_num_steps.tolist()
+                )
+                for _ in range(num_steps)
+                for beam in range(num_beams)
+            ],
+            dtype=torch.bool,
+            pin_memory=prefer_pinned(),
+        )
 
     @nvtx_range("_update_requests_single_beam_single_step")
     def _update_requests_single_beam_single_step(self, state: SampleStateTorch) -> None:
@@ -2590,9 +1918,11 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # this qualified path; completion is derived from compact host tokens.
         assert state.host.finish_reasons is None
         for request, new_token in zip(requests, new_tokens):
-            # The stable greedy path excludes stop words. Keep EOS ahead of the
-            # length check so a terminal EOS at the token limit is reported as
-            # END_ID, matching _handle_stop_criteria.
+            # Only single-token stop words reach this path (multi-token ones
+            # need history matching, so they take the finish-reason kernel).
+            # Order matches handle_stop_criteria: END_ID, then LENGTH, then
+            # STOP_WORDS, so a terminal EOS at the token limit is reported as
+            # END_ID.
             if new_token == request.py_end_id:
                 request.finish_by(FinishReason.END_ID, DEFAULT_BEAM_IDX)
             elif (
@@ -2601,29 +1931,11 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 or request.max_beam_num_tokens >= self.max_seq_len
             ):
                 request.finish_by(FinishReason.LENGTH, DEFAULT_BEAM_IDX)
+            elif meet_stop_token_criteria(request, new_token, DEFAULT_BEAM_IDX):
+                request.finish_by(FinishReason.STOP_WORDS, DEFAULT_BEAM_IDX)
             request.py_num_accepted_draft_tokens = 0
             request.py_rewind_len = 0
             request.py_decoding_iter += 1
-
-    def _return_log_probs(self, requests: list[LlmRequest]) -> bool:
-        return any(req.py_return_log_probs for req in requests)
-
-    def _prepare_log_probs(self, requests: list[LlmRequest]) -> None:
-        self.batch_max_topk_logprobs = max(
-            (req.py_num_logprobs or 0 for req in requests),
-            default=0,
-        )
-        check_logprobs_limit("batch_max_logprobs", self.batch_max_topk_logprobs, MAX_TOP_LOGPROBS)
-        if self.max_topk_logprobs < self.batch_max_topk_logprobs:
-            self.max_topk_logprobs = self.batch_max_topk_logprobs
-            self.TOPK_LOGPROBS_SHAPE = (
-                self.max_num_sequences,
-                self.max_tokens,
-                self.max_topk_logprobs,
-            )
-            log_probs_store = self.store.log_probs_store
-            log_probs_store.topk_vals.resize_(self.TOPK_LOGPROBS_SHAPE)
-            log_probs_store.topk_indices.resize_(self.TOPK_LOGPROBS_SHAPE)
 
     @override
     @torch.inference_mode()
@@ -2635,23 +1947,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         num_context_logits_prefix_sum: list[int],
         resource_manager: Optional[ResourceManager] = None,
     ) -> SampleStateTorch:
-        # NB: The sampler is either called directly by PyExecutor, for the target model,
-        #     or by ModelDrafter.prepare_draft_tokens(), for the draft model. In the former
-        #     case there are 1 + get_draft_token_length(request) tokens per request. In the
-        #     latter case, there is always only 1 token per request because draft
-        #     tokens are sampled one-by-one.
+        # NB: There are 1 + get_draft_token_length(request) tokens per request.
         self.setup_sampler_step(scheduled_requests)
         new_tokens = self.store.new_tokens
-
-        if self._track_pending_steps:
-            # A context request claims a (possibly reused) slot: clear any
-            # counter leaked by a prior occupant that never got its final
-            # update_requests. Must happen before _process_requests, which
-            # reads the counters for bad-words staleness.
-            for r in scheduled_requests.context_requests:
-                if not r.py_is_draft:
-                    assert r.py_seq_slot is not None
-                    self._pending_steps[r.py_seq_slot] = 0
 
         # seq_slots_cuda / seq_lens_cuda are cast once inside
         # _process_requests and shared with the beam-search metadata builder.
@@ -2663,6 +1961,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             seq_lens_cuda,
             new_tokens_host,
             single_step_greedy,
+            nonfinite_rows,
         ) = self._process_requests(
             scheduled_requests,
             model_outputs,
@@ -2670,7 +1969,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             num_context_logits_prefix_sum,
         )
 
-        if self._track_pending_steps and requests and not self._is_draft_batch(requests):
+        if self._track_pending_steps and requests:
             for r in requests:
                 assert r.py_seq_slot is not None
                 self._pending_steps[r.py_seq_slot] += 1
@@ -2678,23 +1977,19 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         finish_reasons_host: torch.Tensor | None = None
         first_finish_reasons_host: torch.Tensor | None = None
         beam_history_builders: list[BeamHistoryBuilder | None] | None = None
+        beam_histories_deferred = False
+        beam_relay: BeamSearchRelayState | None = None
         # Forwarded to _record_sampler_event so SamplerEvent.synchronize
         # awaits any side-stream D2H copies host-side.
         side_stream_event: torch.cuda.Event | None = None
         if requests:
             beam_search_store = self.store.beam_search_store
             assert self._use_beam_search == (beam_search_store is not None)
-            # Prepare stop word handling
-            # Draft requests need to be ignored for stop word handling as they never set up
-            # their buffers in the store.
-            # Assume that either all requests are drafts or none are drafts
-            is_draft_batch = requests[0].py_is_draft
             if not single_step_greedy:
                 assert seq_lens_host is not None
                 assert seq_lens_cuda is not None
                 finish_reasons_device = self._finish_reasons_handler.write_finish_reasons(
                     seq_slots_host=seq_slots_host,
-                    is_draft_batch=is_draft_batch,
                     seq_slots_cuda=seq_slots_cuda,
                     seq_lens_cuda=seq_lens_cuda,
                     new_tokens_cuda=new_tokens,
@@ -2711,25 +2006,35 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
             if self._use_beam_search:
                 assert beam_search_store is not None
+                assert seq_lens_host is not None
                 assert seq_lens_cuda is not None
                 first_finish_reasons = beam_search_store.first_finish_reasons
                 first_finish_reasons_host = self._copy_to_host(first_finish_reasons)
                 self._update_original_tokens(
                     beam_search_store.original_tokens, seq_slots_cuda, seq_lens_cuda, new_tokens
                 )
-                beam_history_builders, side_stream_event = self._beam_search.prepare_beam_histories(
-                    requests, finish_reasons=first_finish_reasons
+                beam_history_builders, side_stream_event, beam_histories_deferred = (
+                    self._beam_search.prepare_beam_histories(
+                        requests, finish_reasons=first_finish_reasons
+                    )
                 )
+                if self._share_beam_search_state:
+                    beam_relay = self._beam_search.start_relay(
+                        requests,
+                        seq_slots_cuda,
+                        seq_lens_host,
+                        len(scheduled_requests.context_requests_last_chunk),
+                    )
 
         # copy logprobs to host
         logprobs_state: LogProbsState | None = None
-        if self._return_log_probs(requests):
+        if self._log_probs._return_log_probs(requests):
             log_probs_store = self.store.log_probs_store
             host_topk_vals = self._copy_to_host(
-                log_probs_store.topk_vals[..., : self.batch_max_topk_logprobs]
+                log_probs_store.topk_vals[..., : self._log_probs.batch_max_topk_logprobs]
             )
             host_topk_indices = self._copy_to_host(
-                log_probs_store.topk_indices[..., : self.batch_max_topk_logprobs]
+                log_probs_store.topk_indices[..., : self._log_probs.batch_max_topk_logprobs]
             )
             host_sampled_vals = self._copy_to_host(log_probs_store.sampled_log_probs)
             host_sampled_indices = self._copy_to_host(log_probs_store.sampled_log_prob_indices)
@@ -2751,135 +2056,110 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 finish_reasons=finish_reasons_host,
                 first_finish_reasons=first_finish_reasons_host,
                 logprobs_state=logprobs_state,
+                nonfinite_rows=nonfinite_rows,
                 single_step_greedy=single_step_greedy,
+                beam_relay=beam_relay,
             ),
             sampler_event=sampler_event,
             beam_history_builders=beam_history_builders,
+            beam_histories_deferred=beam_histories_deferred,
+            sample_type=self._current_sample_type,
         )
 
-    @staticmethod
-    def _apply_d2t(tokens: torch.Tensor, model_outputs: dict[str, Any]) -> None:
-        """Applies draft-to-target token translation table.
+    def _group_requests(
+        self, requests: list[LlmRequest], seq_slots: list[int]
+    ) -> list[_SamplingGroup]:
+        """Split the batch into the groups sampled by one call each.
 
-        Modifies tokens in-place.
+        Requests are grouped by sampling mode and by whether they need probs.
+        Beam-search requests are further split by what one beam-search step
+        must share (``BeamSearchParams.group_key``). Request indices within a
+        group are ascending.
         """
-        if "d2t" in model_outputs:
-            d2t = model_outputs["d2t"][tokens]
-            tokens += d2t
+        slot_params = self._slot_params
+        modes = slot_params.modes
+        need_processed_logprobs = slot_params.need_processed_logprobs
+        groups: dict[Hashable, _SamplingGroup] = {}
+        for req_idx, (request, slot) in enumerate(zip(requests, seq_slots)):
+            slot_params.assert_admitted(request, slot)
+            mode = modes[slot]
+            needs_probs = need_processed_logprobs[slot]
+            beam_params = None
+            key: Hashable
+            if mode is SamplingMode.BEAM:
+                beam_params = BeamSearchParams.from_request(request)
+                key = (mode, needs_probs, beam_params.group_key)
+            else:
+                key = (mode, needs_probs)
+            group = groups.get(key)
+            if group is None:
+                group = groups[key] = _SamplingGroup(mode=mode, needs_probs=needs_probs)
+            group.req_indices.append(req_idx)
+            if beam_params is not None:
+                group.beam_params.append(beam_params)
+        return list(groups.values())
 
-    @staticmethod
-    @nvtx_range("fast_greedy_sample_kernel")
-    def _fast_greedy_sample_kernel(
+    def _sample_fused(
+        self,
         logits_cuda: torch.Tensor,
-        new_tokens_cuda: torch.Tensor,
-        batch_dest_indices: torch.Tensor,
-        max_beam_width: int,
-        d2t: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """Applies fast greedy sampling to the logits.
+        slots_per_row: list[int],
+        *,
+        return_probs: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Sample rows with the fused kernel, from their slots' params and seeds.
 
-        Performs argmax, applies d2t translation if present, and scatters
-        tokens into the output buffer. All operations are in-place.
+        Returns the tokens, the probs when ``return_probs``, and the per-row
+        temperature.
         """
-        # Simple argmax for greedy sampling
-        next_tokens = torch.argmax(logits_cuda, dim=-1).to(dtype=new_tokens_cuda.dtype)
-
-        # Apply draft-to-target token translation if present (for Eagle3)
-        if d2t is not None:
-            next_tokens += d2t[next_tokens]
-
-        # Scatter tokens into output buffer
-        batch_dest_indices_expanded = batch_dest_indices.unsqueeze(1).expand(-1, max_beam_width)
-        next_tokens_expanded = next_tokens.unsqueeze(1).expand(-1, max_beam_width)
-        new_tokens_cuda.view(-1, *new_tokens_cuda.shape[2:]).scatter_(
-            0, batch_dest_indices_expanded, next_tokens_expanded
+        device = logits_cuda.device
+        seeds = self._seed_manager.take_row_seeds(slots_per_row, device=device)
+        slots_cuda = torch.tensor(slots_per_row, dtype=torch.int64, pin_memory=prefer_pinned()).to(
+            device, non_blocking=True
         )
-        return next_tokens
-
-    @staticmethod
-    def _apply_embedding_bias(
-        logits: torch.Tensor,
-        requests: list[LlmRequest],
-        request_steps: torch.Tensor,
-    ) -> None:
-        """Apply embedding bias (aka logit bias) to logits.
-
-        Arguments:
-          request_steps: Number of steps/tokens for each request.
-
-        Modifies logits in-place.
-        """
-        # NB: Unfortunately, Torch provides no combination of torch.index_select (similar to
-        #     torch.Tensor.gather -- allows one-to-many mapping) and addition, analogous to how
-        #     torch.Tensor.scatter_add_ (and its variant torch.Tensor.index_add_ -- allows
-        #     many-to-one mapping) combine addition with torch.Tensor.scatter_.
-        #
-        #     Notwithstanding the previous point, there are two options:
-        #         (i)  materialize a permuted bias tensor with repeated consecutive rows via
-        #              torch.repeat_interleave and then use torch.Tensor.index_add_ (poor write
-        #              locality / risk of false sharing)
-        #        (ii)  materialize the correctly ordered bias tensor via torch.index_select and then
-        #              perform a masked addition (poor read locality for request batches randomly
-        #              mixing uniform and heterogeneous bias tensors, i.e., mixing slices with high
-        #              and low reuse).
-        #     Since read-caching is expected to help in typical cases, option (ii) is implemented here.
-
-        # Track which logits require logit bias application
-        request_steps_list = request_steps.tolist()
-        logits_bias_masks = [False] * logits.size(0)
-        _next_bias_index = 0
-
-        def provision_bias_index() -> int:
-            nonlocal _next_bias_index
-            bias_index = _next_bias_index
-            _next_bias_index += 1
-            return bias_index
-
-        # Indices of unique bias tensors
-        #
-        # NB: hash(torch.Tensor) is equivalent to id(torch.Tensor), and does not
-        #     depend on tensor contents, cf. https://github.com/pytorch/pytorch/issues/2569
-        bias_to_index: dict[torch.Tensor, int] = defaultdict(provision_bias_index)
-
-        # Source indices for bias application
-        bias_gather_indices: list[int] = []
-
-        # Collect bias information
-        req_bias = None
-        for i, (req, steps) in enumerate(zip(requests, request_steps_list)):
-            req_bias = req._py_embedding_bias_1d
-            if req_bias is not None:
-                for j in range(i, i + steps):
-                    logits_bias_masks[j] = True
-                req_bias_index = bias_to_index[req_bias]
-                bias_gather_indices.extend(repeat(req_bias_index, steps))
-
-        if not bias_to_index:
-            return
-        assert req_bias is not None  # otherwise bias_to_index is empty
-
-        bias_gather_indices_cuda = torch.tensor(
-            bias_gather_indices, pin_memory=prefer_pinned(), dtype=torch.int32
-        ).to(logits.device, non_blocking=True)
-        logits_bias_mask_cuda = torch.tensor(
-            logits_bias_masks, pin_memory=prefer_pinned(), dtype=torch.bool
-        ).to(logits.device, non_blocking=True)
-        biases_tensor = torch.empty(
-            (len(bias_to_index), *req_bias.shape), pin_memory=prefer_pinned()
+        temperature, top_k, top_p, min_p = self._slot_params.gather(slots_cuda)
+        top_p = self._top_p_decay.override_top_p(top_p, slots_cuda)
+        params = (logits_cuda, temperature, top_k, top_p, min_p)
+        watermark = self._watermark
+        step = watermark.step_inputs(slots_per_row) if watermark is not None else None
+        if watermark is not None and step is not None:
+            # Rows that carry a watermark replace the uniform draw by the keyed Gumbel-max
+            # draw over the same filtered distribution; the rest keep their ordinary draw.
+            wm_slots, wm_enabled, all_enabled, all_neutral = step
+            if all_neutral and not return_probs:
+                # No filter beyond the temperature: draw on the logits, no probabilities needed.
+                fallback = None
+                if not all_enabled or watermark.needs_fallback_token:
+                    fallback = fused_sample_from_logits(
+                        *params, seed=seeds.seed, offset=seeds.offset
+                    )
+                tokens = watermark.sample_step(
+                    logits_cuda, temperature, wm_slots, wm_enabled, fallback, from_probs=False
+                )
+                return tokens, None, temperature
+            tokens, probs = fused_sample_from_logits_with_probs(
+                *params, seed=seeds.seed, offset=seeds.offset
+            )
+            if not return_probs and not all_enabled:
+                # Opted-out rows keep the native tokens-only draw. Marked rows
+                # retain the with-probs token as their repeated-context fallback.
+                stock_tokens = fused_sample_from_logits(
+                    *params, seed=seeds.seed, offset=seeds.offset
+                )
+                tokens = torch.where(wm_enabled, tokens, stock_tokens)
+            tokens = watermark.sample_step(
+                probs, None, wm_slots, wm_enabled, tokens, from_probs=True
+            )
+            return tokens, (probs if return_probs else None), temperature
+        if return_probs:
+            tokens, probs = fused_sample_from_logits_with_probs(
+                *params, seed=seeds.seed, offset=seeds.offset
+            )
+            return tokens, probs, temperature
+        return (
+            fused_sample_from_logits(*params, seed=seeds.seed, offset=seeds.offset),
+            None,
+            temperature,
         )
-        biases_tensor = torch.stack(
-            tuple(bias_to_index.keys()),
-            out=biases_tensor,
-        )
-        biases_tensor_cuda = biases_tensor.to(logits.device, non_blocking=True)
-
-        biases_tensor_cuda = torch.index_select(biases_tensor_cuda, 0, bias_gather_indices_cuda)
-        # NB: Avoiding logits[bias_scatter_indices] += biases_tensor (and torch.Tensor.scatter_add_), because it
-        #     is unclear if this allows for repeated indices, cf.
-        #         https://docs.pytorch.org/docs/2.8/generated/torch.Tensor.index_put_.html#torch-tensor-index-put
-        #     and thus introduces read-after-write dependencies (including possible false
-        #     sharing).
-        logits[logits_bias_mask_cuda] += biases_tensor_cuda
 
     @nvtx_range("sample_batched_by_strategy")
     @torch.inference_mode()
@@ -2887,7 +2167,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         self,
         logits_cuda: torch.Tensor,
         requests: list[LlmRequest],
-        model_outputs: dict[str, Any],
         *,
         logits_cuda_indexer: _PackedStepIndexer,
         req_num_generated_tokens: torch.Tensor,
@@ -2903,46 +2182,39 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         cuda_device = logits_cuda.device
 
         self._seed_manager.observe(requests)
+        if self._watermark is not None:
+            self._watermark.observe(requests, is_neutral=self._watermark_row_is_neutral)
 
-        grouped_requests, need_raw_logprobs = self._request_grouper.group_requests_by_strategy_key(
-            requests,
-            pin_memory=prefer_pinned(),
-            strategy_to_key=self._grouped_sampler_cls.strategy_grouping_key,
-            seq_slots=seq_slots,
-            vocab_size=logits_cuda.size(1),  # Dummy value; strategy should already be cached
-        )
-        grouped_requests_with_metadata = self._add_metadata_to_grouped_requests(
-            requests,
-            grouped_requests,
-            seq_slots,
-            seq_lens,
-            get_metadata_type_for_group_fn=self._grouped_sampler_cls.get_metadata_type_for_group,
-            seq_slots_cuda=seq_slots_cuda,
-            seq_lens_cuda=seq_lens_cuda,
-            req_num_steps=req_num_steps,
-        )
-        generator_cuda = self.get_generator(cuda_device)
-
-        # NB: Currently, "d2t" is applied to draft tokens, but not to draft logits,
-        #     breaking _process_draft_tokens_rejection_sampling.
-        needs_d2t = "d2t" in model_outputs
-        if needs_d2t and (
-            len(grouped_requests_with_metadata) > 1
-            or (
-                grouped_requests_with_metadata
-                and next(iter(grouped_requests_with_metadata.values())).strategies[0] != GREEDY
-            )
-        ):
-            raise ValueError("d2t does not yet support non-greedy sampling")
+        seq_slots_list = seq_slots.tolist()
+        groups = self._group_requests(requests, seq_slots_list)
 
         # Tensors for collecting sampling results (in batch ordering)
         batch_req_indices = torch.empty((len(requests),), dtype=torch.int32)
         batch_next_tokens_cuda_int = torch.empty(
             (logits_cuda.size(0), self.max_beam_width), device=cuda_device, dtype=token_dtype
         )
+        # Only processed logprobs need a full-vocabulary buffer. Raw logprobs
+        # are selected directly from logits; beam search uses its own history.
+        reqs_indices_needing_raw_logprobs: list[int] = []
+        reqs_indices_needing_raw_logits: list[int] = []
+        num_logprobs_rows = 0
+        if return_log_probs:
+            need_raw_logprobs = self._slot_params.need_raw_logprobs
+            need_processed_logprobs = self._slot_params.need_processed_logprobs
+            for req_idx, (request, slot, num_generated_tokens) in enumerate(
+                zip(requests, seq_slots_list, req_num_generated_tokens.tolist())
+            ):
+                if need_raw_logprobs[slot]:
+                    reqs_indices_needing_raw_logprobs.append(req_idx)
+                if self._use_beam_search and request.py_beam_width != 1:
+                    continue
+                if need_raw_logprobs[slot]:
+                    reqs_indices_needing_raw_logits.append(req_idx)
+                if need_processed_logprobs[slot]:
+                    num_logprobs_rows += num_generated_tokens
         batch_processed_logprobs_cuda = (
-            torch.empty(  # NB: overprovisioning buffer for simplicity and later reuse in _process_logprobs
-                (logits_cuda.size(0), logits_cuda.size(1)), device=cuda_device, dtype=torch.float32
+            torch.empty(
+                (num_logprobs_rows, logits_cuda.size(1)), device=cuda_device, dtype=torch.float32
             )
             if return_log_probs
             else None
@@ -2951,81 +2223,77 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         batch_processed_logprobs_offset = 0
         batch_req_idx_offset_start = 0
         batch_next_tokens_offset_start = 0
-        for group_key, group_val_with_metadata in grouped_requests_with_metadata.items():
-            strategy_key = group_key.strategy_key
-            needs_probs = group_key.needs_probs
-            group_req_indices = group_val_with_metadata.indices
-            group_strategies = group_val_with_metadata.strategies
-            group_speculation_needs_probs_indices = (
-                group_val_with_metadata.speculation_needs_probs_indices
-            )
-            group_need_processed_logprobs = group_val_with_metadata.need_processed_logprobs
-            group_metadata = group_val_with_metadata.metadata
-
-            # group_req_indices: Indices of 'requests' entries having the same sampling
-            # strategy, ordered ascending.
-            batch_req_idx_offset_end = batch_req_idx_offset_start + group_req_indices.size(0)
+        for group in groups:
+            group_req_indices = torch.tensor(group.req_indices, dtype=torch.int32)
+            batch_req_idx_offset_end = batch_req_idx_offset_start + len(group.req_indices)
             batch_req_indices[batch_req_idx_offset_start:batch_req_idx_offset_end] = (
                 group_req_indices
             )
 
-            # NB: Assuming that group_req_indices are sorted
-            group_req_1st_index = cast(int, group_req_indices[0].item())
-            group_req_last_index = cast(int, group_req_indices[-1].item())
-            group_logits_cuda_indices_cuda: torch.Tensor | slice
-            logit_indices_for_sampler: Optional[torch.Tensor]
-            if group_req_last_index - group_req_1st_index + 1 == len(group_req_indices):
+            # The group's logits rows, one per step of each request.
+            group_req_1st_index = group.req_indices[0]
+            group_req_last_index = group.req_indices[-1]
+            if group_req_last_index - group_req_1st_index + 1 == len(group.req_indices):
                 # Avoid data movement if indices are contiguous
-                group_logits_cuda_indices_cuda = slice(
-                    req_offsets[group_req_1st_index],
-                    req_offsets[group_req_last_index]
-                    + req_num_generated_tokens[group_req_last_index],
-                )
-                group_logits_cuda = logits_cuda[group_logits_cuda_indices_cuda]
-                logit_indices_for_sampler = None
+                group_logits_cuda = logits_cuda[
+                    req_offsets[group_req_1st_index] : req_offsets[group_req_last_index]
+                    + req_num_generated_tokens[group_req_last_index]
+                ]
             else:
-                group_logits_cuda_indices = logits_cuda_indexer[group_req_indices]
-                group_logits_cuda_indices_cuda = group_logits_cuda_indices.to(
-                    device=logits_cuda.device, non_blocking=True
+                group_logits_cuda = logits_cuda.index_select(
+                    0,
+                    logits_cuda_indexer[group_req_indices].to(
+                        device=cuda_device, non_blocking=True
+                    ),
                 )
-                group_logits_cuda = logits_cuda
-                logit_indices_for_sampler = group_logits_cuda_indices_cuda
 
-            group_steps_per_request = req_num_steps[group_req_indices].tolist()
-            group_strategies_per_step = [  # convert from per-request to per-step
-                strat
-                for strat, steps in zip(group_strategies, group_steps_per_request)
-                for _ in range(steps)
-            ]
-
-            # Per-request seeds only when some live request actually asked for
-            # one; otherwise the shared generator keeps the previous behavior.
-            group_seeds: Optional[RequestSeeds] = None
-            if self._seed_manager.any_seeded:
+            group_temperature_cuda: torch.Tensor | None = None
+            if group.mode is SamplingMode.GREEDY:
+                group_next_tokens_cuda, group_softmax_cuda = greedy_search_sampling_batch(
+                    group_logits_cuda, return_probs=group.needs_probs
+                )
+            elif group.mode is SamplingMode.SAMPLING:
                 group_slots_per_step = [
-                    slot
-                    for slot, steps in zip(
-                        seq_slots[group_req_indices].tolist(), group_steps_per_request
+                    seq_slots_list[req_idx]
+                    for req_idx, steps in zip(
+                        group.req_indices, req_num_steps[group_req_indices].tolist()
                     )
                     for _ in range(steps)
                 ]
-                group_seeds = self._seed_manager.make_row_seeds(
-                    group_slots_per_step, device=cuda_device
+                group_next_tokens_cuda, group_softmax_cuda, group_temperature_cuda = (
+                    self._sample_fused(
+                        group_logits_cuda, group_slots_per_step, return_probs=group.needs_probs
+                    )
                 )
-                self._seed_manager.advance(group_slots_per_step)
-
-            group_next_tokens_cuda, group_softmax_cuda, group_temperature_cuda = (
-                self._grouped_sampler_cls.sample_grouped_strategies(
-                    strategy_key,
-                    group_strategies_per_step,
+            else:
+                stop_words_metadata_cuda: torch.Tensor | None = None
+                if self._finish_reasons_handler.has_stop_word_history:
+                    self._finish_reasons_handler.record_stop_word_stream()
+                    stop_words_metadata_cuda = (
+                        self._finish_reasons_handler.store.stop_words_metadata_cuda
+                    )
+                beam_step = BeamSearchStep.from_params(
+                    group.beam_params, cuda_device, return_probs=group.needs_probs
+                )
+                group_next_tokens_cuda, group_softmax_cuda = beam_step.sample(
                     group_logits_cuda,
-                    generator=generator_cuda,
-                    return_probs=needs_probs,
-                    group_logit_indices=logit_indices_for_sampler,
-                    group_metadata=group_metadata,
-                    seeds=group_seeds,
+                    metadata=self._beam_search.build_metadata(
+                        requests=requests,
+                        group_req_indices=group_req_indices,
+                        seq_slots=seq_slots,
+                        seq_lens=seq_lens,
+                        seq_slots_cuda=seq_slots_cuda,
+                        seq_lens_cuda=seq_lens_cuda,
+                        num_requests=len(requests),
+                        new_log_probs=self.store.log_probs_store.sampled_log_probs[
+                            ..., DEFAULT_STEP_IDX
+                        ],
+                        end_ids_cuda=self._finish_reasons_handler.store.end_ids_cuda,
+                        stop_words_metadata_cuda=stop_words_metadata_cuda,
+                    ),
                 )
-            )
+                group_temperature_cuda = beam_step.temperature
+
             batch_next_tokens_offset_end = (
                 batch_next_tokens_offset_start + group_next_tokens_cuda.size(0)
             )
@@ -3036,239 +2304,112 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 batch_next_tokens_offset_start:batch_next_tokens_offset_end
             ].copy_(group_next_tokens_cuda, non_blocking=True)
 
-            # --- Prepare data for logprobs ---
-            if return_log_probs:
+            # --- Processed logprobs: every request of a group with needs_probs wants them ---
+            if group.needs_probs:
                 assert batch_processed_logprobs_cuda is not None
-                if logits_cuda.dtype != batch_processed_logprobs_cuda.dtype:
-                    # NB: tensorrt_llm._torch.modules.logits_processor.LogitsProcessor forces logits
-                    #     to float32, so this warning is not expected to get triggered. To support, e.g.,
-                    #     bfloat16, unittest/_torch/sampler/test_logits_logprobs.py::TestLogsprobsInBatchedSampling
-                    #     should be parametrized accordingly and dtype handling in TorchSampler needs
-                    #     to be cleaned up to ensure consistent dtypes for logits, temperature, softmax, etc.
-                    logger.warning_once(
-                        "Processed logprobs calculation is only tested with float32 logits. Results for lower "
-                        "precision logits may be inaccurate.",
-                        key="WARN_INACCURATE_PROCESSED_LOGPROBS",
-                    )
-                need_processed_logprobs_req_indices = group_req_indices[
-                    group_need_processed_logprobs
-                ]
-                group_num_requests_needing_processed_logprobs = (
-                    need_processed_logprobs_req_indices.size(0)
-                )
-                if group_num_requests_needing_processed_logprobs > 0:
-                    need_processed_logprobs_req_indices_list = (
-                        need_processed_logprobs_req_indices.tolist()
-                    )
-                    reqs_indices_needing_processed_logprobs += (
-                        need_processed_logprobs_req_indices_list
-                    )
-
-                    # Gather logprobs only for non-beam search requests
-                    if self._use_beam_search:
-                        skip_processed_logprobs_group_req_indices_list = [
-                            grp_idx
-                            for grp_idx, req_idx in enumerate(
-                                need_processed_logprobs_req_indices_list
-                            )
-                            if requests[req_idx].py_beam_width != 1
-                        ]
-
-                        # repurpose group_need_processed_logprobs
-                        group_gather_processed_logprobs = group_need_processed_logprobs
-                        del group_need_processed_logprobs
-                        skip_processed_logprobs_group_req_indices = torch.tensor(
-                            skip_processed_logprobs_group_req_indices_list,
-                            dtype=need_processed_logprobs_req_indices.dtype,
-                        )
-                        group_gather_processed_logprobs[
-                            skip_processed_logprobs_group_req_indices
-                        ] = False
-                        num_gather_processed_logprobs_req_indices = len(
-                            need_processed_logprobs_req_indices_list
-                        ) - len(skip_processed_logprobs_group_req_indices_list)
-                    else:
-                        # repurpose group_need_processed_logprobs
-                        group_gather_processed_logprobs = group_need_processed_logprobs
-                        del group_need_processed_logprobs
-                        num_gather_processed_logprobs_req_indices = len(
-                            need_processed_logprobs_req_indices_list
-                        )
-
-                    # Gather relevant logits and probs; using prefix 'proc_lp' for subset of
-                    # requests in current sampling requests group which require processed logprobs.
-                    assert group_softmax_cuda is not None
-                    if num_gather_processed_logprobs_req_indices == group_req_indices.size(0):
-                        if logit_indices_for_sampler is None:
-                            proc_lp_logits_cuda = group_logits_cuda
-                        else:
-                            proc_lp_logits_cuda = group_logits_cuda[logit_indices_for_sampler]
-                        proc_lp_softmax_cuda = group_softmax_cuda
-                        proc_lp_temperature_cuda = group_temperature_cuda
-                        if isinstance(proc_lp_temperature_cuda, torch.Tensor):
-                            proc_lp_temperature_cuda = proc_lp_temperature_cuda.unsqueeze(-1)
-                    else:
-                        proc_lp_group_steps = req_num_generated_tokens[group_req_indices]
-                        proc_lp_step_mask_cuda = torch.repeat_interleave(
-                            group_gather_processed_logprobs.to(
-                                device=logits_cuda.device, non_blocking=True
-                            ),
-                            proc_lp_group_steps.to(device=logits_cuda.device, non_blocking=True),
-                            output_size=cast(int, proc_lp_group_steps.sum().item()),
-                        ).unsqueeze(-1)
-                        proc_lp_steps_num_selected = cast(
-                            int,
-                            (
-                                group_gather_processed_logprobs.to(dtype=proc_lp_group_steps.dtype)
-                                * proc_lp_group_steps
-                            )
-                            .sum()
-                            .item(),
-                        )
-                        if logit_indices_for_sampler is None:
-                            proc_lp_logits_cuda = group_logits_cuda.new_empty(
-                                (proc_lp_steps_num_selected, *group_logits_cuda.shape[1:]),
-                            )
-                            torch.masked_select(
-                                group_logits_cuda,
-                                proc_lp_step_mask_cuda,
-                                out=proc_lp_logits_cuda.view(-1),
-                            )
-                        else:
-                            logit_indices_for_sampler_cuda = logit_indices_for_sampler.to(
-                                device=logits_cuda.device, non_blocking=True
-                            )
-                            proc_lp_logits_indices_cuda = logit_indices_for_sampler_cuda.new_empty(
-                                (
-                                    proc_lp_steps_num_selected,
-                                    *logit_indices_for_sampler_cuda.shape[1:],
-                                ),
-                            )
-                            torch.masked_select(
-                                logit_indices_for_sampler_cuda,
-                                proc_lp_step_mask_cuda.squeeze(-1),
-                                out=proc_lp_logits_indices_cuda.view(-1),
-                            )
-                            proc_lp_logits_cuda = group_logits_cuda[proc_lp_logits_indices_cuda]
-                        proc_lp_softmax_cuda = group_softmax_cuda.new_empty(
-                            (proc_lp_steps_num_selected, *group_softmax_cuda.shape[1:]),
-                        )
-                        torch.masked_select(
-                            group_softmax_cuda,
-                            proc_lp_step_mask_cuda,
-                            out=proc_lp_softmax_cuda.view(-1),
-                        )
-                        if isinstance(group_temperature_cuda, torch.Tensor):
-                            proc_lp_temperature_cuda = group_temperature_cuda.new_empty(
-                                (proc_lp_steps_num_selected, *group_temperature_cuda.shape[1:]),
-                            )
-                            torch.masked_select(
-                                group_temperature_cuda,
-                                proc_lp_step_mask_cuda.squeeze(-1),
-                                out=proc_lp_temperature_cuda.view(-1),
-                            )
-                            proc_lp_temperature_cuda = proc_lp_temperature_cuda.unsqueeze(-1)
-                        else:
-                            proc_lp_temperature_cuda = group_temperature_cuda
-
-                    # Apply temperature
-                    if proc_lp_temperature_cuda is not None:
-                        if proc_lp_logits_cuda is group_logits_cuda:
-                            proc_lp_logits_cuda = proc_lp_logits_cuda / proc_lp_temperature_cuda
-                        else:
-                            proc_lp_logits_cuda /= proc_lp_temperature_cuda
-
-                    # Reconstruct processed logprobs from softmax and logits
-                    proc_lp_max_logits_cuda, proc_lp_max_logit_indices = proc_lp_logits_cuda.max(
-                        dim=-1
-                    )
-                    # NB: The operations below could be fused using torch.compile (cf. Fusions) for performance.
-                    proc_lp_renorm_offset_cuda = (
-                        proc_lp_softmax_cuda.gather(
-                            dim=1, index=proc_lp_max_logit_indices.unsqueeze(-1)
-                        )
-                        .log()
-                        .squeeze(-1)
-                        - proc_lp_max_logits_cuda
-                    )
-
-                    batch_processed_logprobs_offset_next = (
-                        batch_processed_logprobs_offset + proc_lp_max_logits_cuda.size(0)
-                    )
-                    proc_lp_dest_cuda_view = batch_processed_logprobs_cuda[
-                        batch_processed_logprobs_offset:batch_processed_logprobs_offset_next
-                    ]
-                    batch_processed_logprobs_offset = batch_processed_logprobs_offset_next
-                    torch.add(
-                        proc_lp_logits_cuda,
-                        proc_lp_renorm_offset_cuda.unsqueeze(-1),
-                        out=proc_lp_dest_cuda_view,
-                    )
-                    # NB: In principle. copying and masking whole-vocab tensors could be avoided by storing:
-                    #        -  the number of unmasked tokens 'nu'
-                    #        -  r := log(max(probs)) - max(logits)
-                    #   Later, processed logprobs can be reconstructed from logits _after_ applying
-                    #   top-k: Add 'r' and mask smallest entries so that only min(k, nu) tokens remain.
-                    #   Currently, this approach is not viable because various tie-breaking behaviors are
-                    #   unspecified for several of the kernels involved.
-                    proc_lp_dest_cuda_view.masked_fill_(proc_lp_softmax_cuda == 0, float("-inf"))
-
-            # Set LlmRequest.py_target_probs
-            if group_speculation_needs_probs_indices.size(0) > 0:
                 assert group_softmax_cuda is not None
-                current_offset = 0
-                for req_idx, steps in zip(
-                    group_speculation_needs_probs_indices.tolist(),
-                    req_num_steps[group_speculation_needs_probs_indices].tolist(),
-                ):
-                    next_offset = current_offset + steps
-                    # using view avoids copy
-                    requests[req_idx].py_target_probs = group_softmax_cuda[
-                        current_offset:next_offset
-                    ]
-                    current_offset = next_offset
+                assert group_softmax_cuda.dtype == torch.float32
+                reqs_indices_needing_processed_logprobs += group.req_indices
+
+                # Beam-search requests get theirs from the beam history instead,
+                # so gather logprobs only for the single-beam ones.
+                gather_processed_logprobs = (
+                    [requests[req_idx].py_beam_width == 1 for req_idx in group.req_indices]
+                    if self._use_beam_search
+                    else None
+                )
+                proc_lp_temperature_cuda: torch.Tensor | None
+                if gather_processed_logprobs is None or all(gather_processed_logprobs):
+                    proc_lp_logits_cuda = group_logits_cuda
+                    proc_lp_softmax_cuda = group_softmax_cuda
+                    proc_lp_temperature_cuda = group_temperature_cuda
+                    if proc_lp_temperature_cuda is not None:
+                        proc_lp_temperature_cuda = proc_lp_temperature_cuda.unsqueeze(-1)
+                else:
+                    # Masked with an output size computed on the host, so that
+                    # selecting the rows does not sync with the device.
+                    proc_lp_group_steps = req_num_generated_tokens[group_req_indices]
+                    proc_lp_req_mask = torch.tensor(gather_processed_logprobs, dtype=torch.bool)
+                    proc_lp_step_mask_cuda = torch.repeat_interleave(
+                        proc_lp_req_mask.to(device=cuda_device, non_blocking=True),
+                        proc_lp_group_steps.to(device=cuda_device, non_blocking=True),
+                        output_size=cast(int, proc_lp_group_steps.sum().item()),
+                    ).unsqueeze(-1)
+                    proc_lp_steps_num_selected = cast(
+                        int,
+                        (proc_lp_req_mask.to(dtype=proc_lp_group_steps.dtype) * proc_lp_group_steps)
+                        .sum()
+                        .item(),
+                    )
+
+                    def _select_steps(t: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                        selected = t.new_empty((proc_lp_steps_num_selected, *t.shape[1:]))
+                        torch.masked_select(t, mask, out=selected.view(-1))
+                        return selected
+
+                    proc_lp_logits_cuda = _select_steps(group_logits_cuda, proc_lp_step_mask_cuda)
+                    proc_lp_softmax_cuda = _select_steps(group_softmax_cuda, proc_lp_step_mask_cuda)
+                    proc_lp_temperature_cuda = None
+                    if group_temperature_cuda is not None:
+                        proc_lp_temperature_cuda = _select_steps(
+                            group_temperature_cuda, proc_lp_step_mask_cuda.squeeze(-1)
+                        ).unsqueeze(-1)
+
+                # Apply temperature and compute reconstruction in float32.
+                if proc_lp_temperature_cuda is not None:
+                    if (
+                        proc_lp_logits_cuda is group_logits_cuda
+                        or proc_lp_logits_cuda.dtype != torch.float32
+                    ):
+                        proc_lp_logits_cuda = proc_lp_logits_cuda / proc_lp_temperature_cuda
+                    else:
+                        proc_lp_logits_cuda /= proc_lp_temperature_cuda
+                elif proc_lp_logits_cuda.dtype != torch.float32:
+                    proc_lp_logits_cuda = proc_lp_logits_cuda.to(torch.float32)
+
+                # Reconstruct processed logprobs from softmax and logits
+                proc_lp_max_logits_cuda, proc_lp_max_logit_indices = proc_lp_logits_cuda.max(dim=-1)
+                # NB: The operations below could be fused using torch.compile (cf. Fusions) for performance.
+                proc_lp_renorm_offset_cuda = (
+                    proc_lp_softmax_cuda.gather(
+                        dim=1, index=proc_lp_max_logit_indices.unsqueeze(-1)
+                    )
+                    .log()
+                    .squeeze(-1)
+                    - proc_lp_max_logits_cuda
+                )
+
+                batch_processed_logprobs_offset_next = (
+                    batch_processed_logprobs_offset + proc_lp_max_logits_cuda.size(0)
+                )
+                proc_lp_dest_cuda_view = batch_processed_logprobs_cuda[
+                    batch_processed_logprobs_offset:batch_processed_logprobs_offset_next
+                ]
+                batch_processed_logprobs_offset = batch_processed_logprobs_offset_next
+                torch.add(
+                    proc_lp_logits_cuda,
+                    proc_lp_renorm_offset_cuda.unsqueeze(-1),
+                    out=proc_lp_dest_cuda_view,
+                )
+                # NB: In principle. copying and masking whole-vocab tensors could be avoided by storing:
+                #        -  the number of unmasked tokens 'nu'
+                #        -  r := log(max(probs)) - max(logits)
+                #   Later, processed logprobs can be reconstructed from logits _after_ applying
+                #   top-k: Add 'r' and mask smallest entries so that only min(k, nu) tokens remain.
+                #   Currently, this approach is not viable because various tie-breaking behaviors are
+                #   unspecified for several of the kernels involved.
+                proc_lp_dest_cuda_view.masked_fill_(proc_lp_softmax_cuda == 0, float("-inf"))
 
             batch_next_tokens_offset_start = batch_next_tokens_offset_end
             batch_req_idx_offset_start = batch_req_idx_offset_end
 
-        # Prepare logit indices for raw logprobs
-        reqs_indices_needing_raw_logprobs = []
+        # Prepare logit indices for raw logprobs; beam-search requests get theirs
+        # from the beam history instead.
         batch_raw_logprob_indices_cuda = None
-        if return_log_probs:
-            reqs_indices_needing_raw_logprobs_tensor = torch.nonzero(need_raw_logprobs).view(-1)
-            num_requests_needing_raw_logprobs = reqs_indices_needing_raw_logprobs_tensor.size(0)
-            if num_requests_needing_raw_logprobs > 0:
-                # Gather logprobs only for non-beam search requests
-                if self._use_beam_search:
-                    gather_raw_logprobs_req_indices_list = [
-                        idx
-                        for idx in reqs_indices_needing_raw_logprobs_tensor.tolist()
-                        if requests[idx].py_beam_width == 1
-                    ]
-                    gather_raw_logprobs_req_indices_tensor = torch.tensor(
-                        gather_raw_logprobs_req_indices_list,
-                        dtype=reqs_indices_needing_raw_logprobs_tensor.dtype,
-                    )
-                else:
-                    gather_raw_logprobs_req_indices_tensor = (
-                        reqs_indices_needing_raw_logprobs_tensor
-                    )
-                    gather_raw_logprobs_req_indices_list = (
-                        gather_raw_logprobs_req_indices_tensor.tolist()
-                    )
-
-                batch_raw_logprob_indices_cuda = logits_cuda_indexer[
-                    gather_raw_logprobs_req_indices_tensor
-                ].to(device=logits_cuda.device, non_blocking=True)
-                reqs_indices_needing_raw_logprobs = gather_raw_logprobs_req_indices_list
-
-        # NB: 'd2t' contains offsets for transforming draft vocab token IDs into
-        #     the target vocab. This is used by Eagle3ForCausalLM, whose input domain
-        #     is the target vocab, whereas the output logits correspond to the draft
-        #     vocab. Since the inputs/outputs are linked by TorchSampler.update_requests,
-        #     they currently need to be handled within TorchSampler.
-        if needs_d2t:
-            self._apply_d2t(batch_next_tokens_cuda_int, model_outputs)
+        if reqs_indices_needing_raw_logits:
+            batch_raw_logprob_indices_cuda = logits_cuda_indexer[
+                torch.tensor(reqs_indices_needing_raw_logits, dtype=torch.int64)
+            ].to(device=cuda_device, non_blocking=True)
 
         return _BatchedSamplingResult(
             req_indices=batch_req_indices,
@@ -3292,35 +2433,49 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         batch_req_indices = batched_sampling_result.req_indices
         batch_next_tokens_cuda_int = batched_sampling_result.next_tokens_cuda_int
 
-        def _dims_canonically_ordered(t: torch.Tensor) -> bool:
-            return len(t.dim_order(ambiguity_check=[torch.contiguous_format])) == t.ndim
-
         # Assert destination tensor dimensions are canonically ordered ("row"-major); this
         # matters for element ordering in the .view(...).scatter_(...) calls below.
-        assert _dims_canonically_ordered(new_tokens_cuda)
+        assert new_tokens_cuda.is_contiguous()
 
-        # Construct index mapping from slice indices of computed tensors
-        # (packed request_idx and step dimensions) to linearized indices
-        # in (steps, seq_slot).
-        batch_destination_cuda_indexer = _UnpackedStepIndexer(
-            seq_slots=seq_slots[batch_req_indices],
-            num_steps=req_num_generated_tokens[batch_req_indices],
-            steps_dim_size=new_tokens_cuda.size(0),
-            slots_dim_size=new_tokens_cuda.size(1),
-            dim_order=_UnpackedStepIndexer.DimOrder.STEP_MAJOR,
-            index_dtype=torch.int64,  # enforced by Tensor.scatter_
-        )
+        # Fast path for single-step batches (e.g. beam search or non-spec decode):
+        # all requests have 1 step and each group writes one row per request in [0, N),
+        # so index_copy_ on dim 0 avoids building _UnpackedStepIndexer + expand + scatter_.
+        num_reqs = batch_req_indices.size(0)
+        if new_tokens_cuda.size(0) == 1 and batch_next_tokens_cuda_int.size(0) >= num_reqs:
+            if num_reqs == seq_slots_cuda.size(0) and batch_req_indices.equal(
+                torch.arange(num_reqs, dtype=batch_req_indices.dtype)
+            ):
+                dest_slots_cuda = seq_slots_cuda
+            else:
+                dest_slots_cuda = seq_slots[batch_req_indices].to(
+                    device=new_tokens_cuda.device, dtype=torch.int64, non_blocking=True
+                )
+            new_tokens_cuda[0].index_copy_(
+                0, dest_slots_cuda, batch_next_tokens_cuda_int[:num_reqs]
+            )
+        else:
+            # Construct index mapping from slice indices of computed tensors
+            # (packed request_idx and step dimensions) to linearized indices
+            # in (steps, seq_slot).
+            batch_destination_cuda_indexer = _UnpackedStepIndexer(
+                seq_slots=seq_slots[batch_req_indices],
+                num_steps=req_num_generated_tokens[batch_req_indices],
+                steps_dim_size=new_tokens_cuda.size(0),
+                slots_dim_size=new_tokens_cuda.size(1),
+                dim_order=_UnpackedStepIndexer.DimOrder.STEP_MAJOR,
+                index_dtype=torch.int64,  # enforced by Tensor.scatter_
+            )
 
-        # Batch update output tensors
-        batch_dest_indices_1d_cuda = (
-            batch_destination_cuda_indexer[:]
-            .to(new_tokens_cuda.device, non_blocking=True)
-            .unsqueeze(1)
-            .expand(-1, self.max_beam_width)
-        )
-        new_tokens_cuda.view(-1, *new_tokens_cuda.shape[2:]).scatter_(
-            0, batch_dest_indices_1d_cuda, batch_next_tokens_cuda_int
-        )
+            # Batch update output tensors
+            batch_dest_indices_1d_cuda = (
+                batch_destination_cuda_indexer[:]
+                .to(new_tokens_cuda.device, non_blocking=True)
+                .unsqueeze(1)
+                .expand(-1, self.max_beam_width)
+            )
+            new_tokens_cuda.view(-1, *new_tokens_cuda.shape[2:]).scatter_(
+                0, batch_dest_indices_1d_cuda, batch_next_tokens_cuda_int
+            )
         # Post-sample: decay the runtime top-p for any decay-active slots that were
         # sampled this iteration (must run after tokens land in new_tokens_cuda).
         # batch_req_indices is a permutation of all sampled requests, so the set of
@@ -3342,10 +2497,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         Length-based bans (min_length) add it back to recover the real generated
         length. Unlike the suffix-rule staleness this needs no device-side
         lookup, so it is not restricted to the single-step / single-beam case.
-        Returns None when the overlap scheduler is off, on a draft batch, or
-        when nothing is pending, so callers can skip the correction entirely.
+        Returns None when the overlap scheduler is off or when nothing is
+        pending, so callers can skip the correction entirely.
         """
-        if not self._track_pending_steps or self._is_draft_batch(requests):
+        if not self._track_pending_steps:
             return None
         pending = [
             self._pending_steps[r.py_seq_slot] if r.py_seq_slot is not None else 0 for r in requests
@@ -3362,9 +2517,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         speculative decoding or beam search the missing history cannot be
         recovered, so bans are matched against the lagging host history and may
         be enforced one step late (warned once). Returns None when the overlap
-        scheduler is off, on a draft batch, or when nothing is pending.
+        scheduler is off or when nothing is pending.
         """
-        if not self._track_pending_steps or self._is_draft_batch(requests):
+        if not self._track_pending_steps:
             return None
         pending = [
             self._pending_steps[r.py_seq_slot] if r.py_seq_slot is not None else 0 for r in requests
@@ -3420,8 +2575,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # another request's rows. logits.view() succeeds for any shape whose
         # element count divides, so that is silent corruption rather than an
         # error. Match the layout here and slice down to the per-iteration
-        # width where the beams are actually consumed. TRTLLMSampler already
-        # offsets by the static width for the same reason.
+        # width where the beams are actually consumed.
         # NB: context requests do not have multiple beams yet, hence the 1s.
         req_num_beams_list = [1] * len(finished_context_requests) + [
             req.py_beam_width for req in scheduled_requests.generation_requests
@@ -3504,213 +2658,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
         return sampling_requests, sampling_requests_metadata, logits_cuda
 
-    @nvtx_range("_process_logprobs")
-    def _process_logprobs(
-        self,
-        batched_sampling_result: _BatchedSamplingResult,
-        *,
-        logits_cuda: torch.Tensor,
-        new_tokens_cuda: torch.Tensor,
-        seq_slots: torch.Tensor,
-        requests: list[LlmRequest],
-        req_num_generated_tokens: torch.Tensor,
-    ) -> None:
-        logprobs_cuda = batched_sampling_result.logprobs_cuda
-        assert logprobs_cuda is not None  # _process_logprobs call is gated by return_log_probs
-
-        raw_logprobs_reqs_indices = batched_sampling_result.raw_logprobs_reqs_indices
-        if raw_logprobs_reqs_indices:
-            # Insert raw logprobs into logprobs_cuda.
-            #
-            # NB: Cannot reuse softmax from _sample_batched_by_strategy, because raw logprobs are specified
-            #     to correspond to temperature=1.
-            raw_logprobs_logit_indices_cuda = (
-                batched_sampling_result.raw_logprobs_logit_indices_cuda
-            )
-            assert raw_logprobs_logit_indices_cuda is not None
-            raw_logprobs_start = batched_sampling_result.processed_logprobs_end
-            raw_logprobs_end = raw_logprobs_start + raw_logprobs_logit_indices_cuda.size(0)
-            # NB: There is no separate code path resolving contiguous ranges to 'slice', because the performance
-            #     impact after kernel fusion is anticipated to be small (raw_logprobs_logit_indices_cuda is sorted).
-            Fusions.gather_log_softmax_with_output(
-                logits_cuda,
-                raw_logprobs_logit_indices_cuda,
-                out=logprobs_cuda[raw_logprobs_start:raw_logprobs_end],
-            )
-            logprobs_end = raw_logprobs_end
-        else:
-            logprobs_end = batched_sampling_result.processed_logprobs_end
-
-        # Process raw and processed logprobs jointly from here on
-        logprobs_reqs_indices = (
-            batched_sampling_result.processed_logprobs_reqs_indices + raw_logprobs_reqs_indices
-        )
-        logprobs_cuda = logprobs_cuda[:logprobs_end]
-
-        # NB: The amount of data copied into logprobs_cuda could be reduced by performing the
-        #     sampled-token / top-k selection earlier, since most logprobs are discarded when
-        #     returning only sampled-token logprobs / top-k logprobs.
-
-        log_probs_store = self.store.log_probs_store
-
-        if logprobs_reqs_indices:
-            logprobs_reqs_indices_1_beam = []
-            logprobs_reqs_indices_n_beam = []
-            for req_idx in logprobs_reqs_indices:
-                if requests[req_idx].py_beam_width == 1:
-                    logprobs_reqs_indices_1_beam.append(req_idx)
-                else:
-                    logprobs_reqs_indices_n_beam.append(req_idx)
-
-            slot_and_step_size = new_tokens_cuda.size(0) * new_tokens_cuda.size(1)
-
-            def _gather_src_dst_indices(
-                reqs_indices_tensor: torch.Tensor,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                # Gather indices for new_tokens_cuda
-                # NB: Not reusing indexer from _unbatch_sampling_results in order to not add work
-                #     in case logprobs are not requested.
-                seq_slots_selection = seq_slots[reqs_indices_tensor]
-                req_num_generated_tokens_selection = req_num_generated_tokens[reqs_indices_tensor]
-                src_indices_cuda = _UnpackedStepIndexer(
-                    seq_slots=seq_slots_selection,
-                    num_steps=req_num_generated_tokens_selection,
-                    steps_dim_size=new_tokens_cuda.size(0),
-                    slots_dim_size=new_tokens_cuda.size(1),
-                    dim_order=_UnpackedStepIndexer.DimOrder.STEP_MAJOR,
-                )[:].to(
-                    device=logits_cuda.device,
-                    non_blocking=True,
-                )
-                # Scatter indices for logprobs storage
-                # NB: Would not be necessary if new_tokens_cuda and logprobs storage tensors shared
-                #     a common layout.
-                dst_indices_cuda = _UnpackedStepIndexer(
-                    seq_slots=seq_slots_selection,
-                    num_steps=req_num_generated_tokens_selection,
-                    steps_dim_size=new_tokens_cuda.size(0),
-                    slots_dim_size=new_tokens_cuda.size(1),
-                    dim_order=_UnpackedStepIndexer.DimOrder.SLOT_MAJOR,
-                    index_dtype=torch.int64,  # enforced by Tensor.scatter_
-                )[:].to(
-                    device=logits_cuda.device,
-                    non_blocking=True,
-                )
-                return src_indices_cuda, dst_indices_cuda
-
-            if logprobs_reqs_indices_1_beam:
-                logprobs_reqs_indices_1_beam_tensor = torch.tensor(
-                    logprobs_reqs_indices_1_beam, dtype=torch.int32
-                )
-
-                src_indices_cuda, dst_indices_cuda = _gather_src_dst_indices(
-                    logprobs_reqs_indices_1_beam_tensor
-                )
-
-                # Squash beams dimension
-                sampled_log_prob_indices = log_probs_store.sampled_log_prob_indices[:, 0, :]
-                sampled_log_prob_ranks = log_probs_store.sampled_log_prob_ranks[:, 0, :]
-                sampled_log_probs = log_probs_store.sampled_log_probs[:, 0, :]
-                new_tokens_cuda_1_beam = new_tokens_cuda[..., 0]
-
-                assert sampled_log_probs.transpose(0, 1).shape == new_tokens_cuda_1_beam.shape
-                assert (
-                    sampled_log_prob_indices.transpose(0, 1).shape == new_tokens_cuda_1_beam.shape
-                )
-                assert sampled_log_prob_ranks.transpose(0, 1).shape == new_tokens_cuda_1_beam.shape
-
-                # Gather sampled tokens / logprobs indices
-                sampled_indices_cuda = new_tokens_cuda_1_beam.view(slot_and_step_size).gather(
-                    dim=0, index=src_indices_cuda
-                )
-
-                # Get the sampled logprobs
-                # NB: logprobs_cuda contains logprobs only for the single-beam requests, since beam search handles
-                #     logprobs elsewhere.
-                sampled_vals_cuda = torch.gather(
-                    logprobs_cuda, dim=1, index=sampled_indices_cuda.unsqueeze(-1)
-                ).squeeze(-1)  # flattened (step, slot)
-
-                # sampled_rank_cuda contains the 0-based rank, it will be corrected to 1-based in handle_logprobs
-                # NB: Computation of sampled rank could be lowered into FlashInferGroupedStrategySampler, s.t., e.g.,
-                #     for greedy sampling, logits management and log_softmax could be completely skipped (sampled rank
-                #     computation is trivial in this case).
-                sampled_rank_cuda = Fusions.determine_sampled_rank(
-                    logprobs_cuda,
-                    sampled_vals_cuda.unsqueeze(-1),
-                )
-
-                sampled_log_prob_indices.view(slot_and_step_size).scatter_(
-                    dim=0, index=dst_indices_cuda, src=sampled_indices_cuda
-                )
-                sampled_log_probs.view(slot_and_step_size).scatter_(
-                    dim=0, index=dst_indices_cuda, src=sampled_vals_cuda
-                )
-                sampled_log_prob_ranks.view(slot_and_step_size).scatter_(
-                    dim=0, index=dst_indices_cuda, src=sampled_rank_cuda
-                )
-
-                # Process the topk logprobs
-                if self.batch_max_topk_logprobs > 0:
-                    # Get the topk logprobs
-                    topk_vals_cuda, topk_indices_cuda = torch.topk(
-                        logprobs_cuda,
-                        k=self.batch_max_topk_logprobs,
-                        dim=-1,
-                    )
-
-                    topk_expanded_indices_cuda = dst_indices_cuda.view(-1, 1).expand(
-                        -1, topk_vals_cuda.size(-1)
-                    )
-                    log_probs_store.topk_vals[..., : self.batch_max_topk_logprobs].view(
-                        self.max_num_sequences * self.max_tokens, self.batch_max_topk_logprobs
-                    ).scatter_(dim=0, index=topk_expanded_indices_cuda, src=topk_vals_cuda)
-                    log_probs_store.topk_indices[..., : self.batch_max_topk_logprobs].view(
-                        self.max_num_sequences * self.max_tokens, self.batch_max_topk_logprobs
-                    ).scatter_(
-                        dim=0,
-                        index=topk_expanded_indices_cuda,
-                        src=topk_indices_cuda.to(torch.int32),
-                    )
-
-            # Because req_num_generated_tokens may differ from the number of sampled tokens in
-            # beam search, the sampled rank computation would entail extra complexity to resolve
-            # the relationships between incoming and outgoing beams. For the sampled logprobs, this
-            # matching happens in beam_search_sampling_batch_cba() which updates
-            # log_probs_store.sampled_log_probs. Therefore, neither sampled ranks nor sampled logprobs
-            # are handled here.
-            if logprobs_reqs_indices_n_beam:
-                logprobs_reqs_indices_n_beam_tensor = torch.tensor(
-                    logprobs_reqs_indices_n_beam, dtype=torch.int32
-                )
-
-                src_indices_cuda, dst_indices_cuda = _gather_src_dst_indices(
-                    logprobs_reqs_indices_n_beam_tensor
-                )
-
-                # NB: The transpose only works (yields contiguous tensors) if self.max_tokens=1 and would
-                #     not be necessary, if the code was refactored such that
-                #     LOGPROBS_SHAPE = (self.max_num_sequences, self.max_tokens, self.max_beam_width)
-                sampled_log_prob_indices = log_probs_store.sampled_log_prob_indices.transpose(1, 2)
-                assert sampled_log_prob_indices.transpose(0, 1).shape == new_tokens_cuda.shape
-
-                logprobs_inout_indices_cuda_size = src_indices_cuda.size(0)
-
-                # Gather sampled tokens / logprobs indices
-                beam_expanded_src_indices_cuda = src_indices_cuda.unsqueeze(-1).expand(
-                    logprobs_inout_indices_cuda_size, self.max_beam_width
-                )
-                sampled_indices_cuda = new_tokens_cuda.view(
-                    slot_and_step_size, self.max_beam_width
-                ).gather(dim=0, index=beam_expanded_src_indices_cuda)
-
-                beam_expanded_dst_indices_cuda = dst_indices_cuda.unsqueeze(-1).expand(
-                    logprobs_inout_indices_cuda_size, self.max_beam_width
-                )
-                sampled_log_prob_indices.view(slot_and_step_size, self.max_beam_width).scatter_(
-                    dim=0, index=beam_expanded_dst_indices_cuda, src=sampled_indices_cuda
-                )
-
     @nvtx_range("_process_requests")
     def _process_requests(
         self,
@@ -3726,8 +2673,23 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         Optional[torch.Tensor],
         torch.Tensor,
         bool,
+        NonfiniteLogitRows | None,
     ]:
-        raw_logits_cuda = model_outputs["logits"]
+        """Sample the scheduled requests into ``new_tokens_cuda``.
+
+        The last element flags the logits rows holding NaN or +inf. It is
+        ``None`` for a forward that sampled greedily in place of its LM head,
+        which returns no logits to check.
+        """
+        # A forward that sampled greedy tokens in place of the logits (GREEDY_TOKENS_KEY) may return no logits.
+        raw_logits_cuda: Optional[torch.Tensor] = model_outputs.get("logits")
+        greedy_tokens: Optional[torch.Tensor] = model_outputs.get(GREEDY_TOKENS_KEY)
+        if greedy_tokens is not None:
+            rows_cuda = greedy_tokens
+        elif raw_logits_cuda is not None:
+            rows_cuda = raw_logits_cuda
+        else:
+            raise RuntimeError("the forward returned neither logits nor greedy tokens")
 
         generation_requests = scheduled_requests.generation_requests
         request_ids = [request.py_request_id for request in generation_requests]
@@ -3740,8 +2702,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             bool(generation_requests)
             and self.max_beam_width == 1
             and scheduled_requests.num_context_requests == 0
-            and len(generation_requests) <= raw_logits_cuda.shape[0]
-            and model_outputs.get("d2t") is None
+            and len(generation_requests) <= rows_cuda.shape[0]
             and all(
                 not request.is_dummy and get_draft_token_length(request) == 0
                 for request in generation_requests
@@ -3749,18 +2710,135 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             and (
                 has_stable_greedy_batch
                 or all(
-                    request._py_embedding_bias_1d is None
+                    request.py_embedding_bias is None
                     and not getattr(request, "py_bad_words", None)
                     and not getattr(request, "py_no_repeat_ngram_size", None)
                     and not has_occurrence_penalty(request)
                     and not request.py_min_length
                     and not request.py_return_log_probs
-                    and not request.py_stop_words_list
-                    and _request_strategy(request, vocab_size=2**31) == GREEDY
+                    # Single-token stop words are checked on the host by
+                    # _update_requests_single_beam_single_step, like py_end_id;
+                    # only multi-token ones need the finish-reason kernel.
+                    and not check_stop_words_length(request)
+                    and self._slot_params.modes[cast(int, request.py_seq_slot)]
+                    is SamplingMode.GREEDY
                     for request in generation_requests
                 )
             )
         )
+        # Sampled inside the forward graph: the tokens are already in
+        # new_tokens_cuda and only the D2H copy update_requests reads is left.
+        # Re-sampling would waste a launch and, for the fast tier, draw different
+        # tokens (this step's Philox offsets were already consumed).
+        #
+        # Staging happened before the forward, so verify the staged buffers
+        # really describe this batch: a forward that was skipped, repeated or
+        # replaced (context-only steps, eager fallbacks) would
+        # otherwise be sampled against another batch's destinations.
+        seq_slots_host = None
+        if self._current_sample_type is not SampleType.FULL:
+            staged = self._staged_batch
+            single_step_greedy = False
+            if (
+                staged is not None
+                and self._in_graph_staged
+                # A forward that sampled greedily in place of its LM head skipped the
+                # in-graph sampling, so the staged buffers were never written.
+                and greedy_tokens is None
+                and self._in_graph_dest_indices is not None
+                and (
+                    generation_requests == staged.requests
+                    or generation_requests == staged.live_requests
+                )
+            ):
+                # Exactly the rows staging saw: what it derived for them holds.
+                live_requests = list(staged.live_requests)
+                staged_matches_batch = True
+                seq_slots_host = staged.live_seq_slots_host
+                single_step_greedy = staged.single_step_greedy
+            else:
+                live_requests = [request for request in generation_requests if not request.is_dummy]
+                staged_matches_batch = bool(
+                    self._in_graph_staged
+                    and greedy_tokens is None
+                    and self._in_graph_dest_indices is not None
+                    and [request.py_request_id for request in live_requests]
+                    == self._in_graph_request_ids
+                )
+                if staged_matches_batch:
+                    seq_slots_host = torch.tensor(
+                        [cast(int, request.py_seq_slot) for request in live_requests],
+                        dtype=torch.int32,
+                        pin_memory=prefer_pinned(),
+                    )
+                    single_step_greedy = not any(
+                        self._request_needs_finish_reason_kernel(request)
+                        for request in live_requests
+                    )
+            if staged_matches_batch:
+                # The staged destinations span the padded batch the graph runs
+                # at; only the leading live rows are reported back, the padded
+                # ones scattered into the scratch row and are dropped here.
+                assert self._in_graph_dest_indices is not None
+                seq_slots_cuda = self._in_graph_dest_indices[: self._in_graph_live_rows]
+                # Stopping still has to be decided after the forward. It reduces
+                # to the per-token EOS and length checks
+                # _update_requests_single_beam_single_step runs on the host only
+                # when no request needs the finish-reason kernel; otherwise the
+                # caller must take the regular path and compute finish reasons,
+                # or a stop word would never be detected.
+                if not single_step_greedy:
+                    # write_finish_reasons shifts stop-word history by the
+                    # accepted-draft count, which update_requests only refreshes
+                    # after this step. Nothing was speculated here -- the tier
+                    # requires zero draft tokens -- so a count left over from an
+                    # earlier speculative step would shift the comparison and
+                    # could miss the stop word.
+                    accepted = self._finish_reasons_handler.store.num_accepted_draft_tokens_host
+                    for request in live_requests:
+                        if request.py_stop_words_list:
+                            accepted[request.py_seq_slot] = 0
+                seq_lens_host: torch.Tensor | None = None
+                seq_lens_cuda: torch.Tensor | None = None
+                if not single_step_greedy:
+                    # write_finish_reasons needs the per-request lengths the
+                    # regular path would have built for it.
+                    seq_lens_host = torch.tensor(
+                        [request.max_beam_num_tokens for request in live_requests],
+                        dtype=torch.int32,
+                        pin_memory=prefer_pinned(),
+                    )
+                    seq_lens_cuda = seq_lens_host.to(device="cuda", non_blocking=True)
+                # The two consumers want different layouts:
+                # _update_requests_single_beam_single_step zips a flat
+                # per-request tensor against the requests, while the regular
+                # path indexes the whole (steps, slots, beams) store by slot.
+                new_tokens_host = self._copy_to_host(
+                    new_tokens_cuda[DEFAULT_STEP_IDX, seq_slots_cuda, DEFAULT_BEAM_IDX]
+                    if single_step_greedy
+                    else new_tokens_cuda
+                )
+                assert self._fast_params is not None
+                nonfinite_rows = NonfiniteLogitRows(
+                    flags=self._copy_to_host(
+                        self._fast_params.nonfinite[: self._in_graph_live_rows]
+                    )
+                )
+                # Consumption is one-shot; the next forward restages.
+                self._consume_in_graph_staging()
+                return (
+                    live_requests,
+                    seq_slots_host,
+                    seq_lens_host,
+                    seq_slots_cuda,
+                    seq_lens_cuda,
+                    new_tokens_host,
+                    single_step_greedy,
+                    nonfinite_rows,
+                )
+            # Staged for a different batch: fall through and sample eagerly.
+            self.invalidate_in_graph_sampling()
+
         if can_use_stable_greedy_path:
             if has_stable_greedy_batch:
                 assert self._stable_greedy_seq_slots_host is not None
@@ -3781,13 +2859,23 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 self._stable_greedy_seq_slots_host = seq_slots_host
                 self._stable_greedy_seq_slots_cuda = seq_slots_cuda
 
-            next_tokens = self._fast_greedy_sample_kernel(
-                raw_logits_cuda[: len(generation_requests)],
-                new_tokens_cuda,
-                seq_slots_cuda,
-                self.max_beam_width,
-                None,
-            )
+            nonfinite_rows: NonfiniteLogitRows | None = None
+            if greedy_tokens is not None:
+                next_tokens = greedy_tokens[: len(generation_requests)].to(new_tokens_cuda.dtype)
+                scatter_new_tokens(
+                    next_tokens, new_tokens_cuda, seq_slots_cuda, self.max_beam_width
+                )
+            else:
+                # Without greedy tokens, rows_cuda is the logits.
+                assert raw_logits_cuda is not None
+                validate_logits_dtype(raw_logits_cuda)
+                next_tokens, nonfinite_flags = fast_greedy_sample_kernel(
+                    raw_logits_cuda[: len(generation_requests)],
+                    new_tokens_cuda,
+                    seq_slots_cuda,
+                    self.max_beam_width,
+                )
+                nonfinite_rows = NonfiniteLogitRows(flags=self._copy_to_host(nonfinite_flags))
             new_tokens_host = self._copy_to_host(next_tokens)
             return (
                 generation_requests,
@@ -3797,19 +2885,51 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 None,
                 new_tokens_host,
                 True,
+                nonfinite_rows,
             )
 
         self._stable_greedy_request_ids = []
         self._stable_greedy_seq_slots = []
 
+        if raw_logits_cuda is None:
+            raise RuntimeError(
+                "the forward returned greedy tokens without logits for a batch that needs logits"
+            )
+        validate_logits_dtype(raw_logits_cuda)
         sampling_requests, sampling_requests_metadata, logits_cuda = self._select_generated_logits(
             scheduled_requests,
             raw_logits_cuda,
             num_context_logits_prefix_sum=num_context_logits_prefix_sum,
         )
-        return_log_probs = self._return_log_probs(sampling_requests)
+        return_log_probs = self._log_probs._return_log_probs(sampling_requests)
         if return_log_probs:
-            self._prepare_log_probs(sampling_requests)
+            self._log_probs._prepare_log_probs(sampling_requests)
+        # Raw logprobs come from the model's logits, but the embedding bias,
+        # penalties and token bans below rewrite logits_cuda in place. Keep a
+        # copy of the rows of the requests that ask for raw logprobs and use one
+        # of them, and put those rows back before the logprobs are read.
+        # Multi-beam requests are skipped, as in the raw-logit extraction of
+        # _sample_batched_by_strategy: their logprobs come from the beam history.
+        raw_rows_index_cuda: Optional[torch.Tensor] = None
+        raw_rows_cuda: Optional[torch.Tensor] = None
+        if return_log_probs:
+            raw_rows = [
+                row
+                for request, offset, num_tokens in zip(
+                    sampling_requests,
+                    sampling_requests_metadata.req_offsets.tolist(),
+                    sampling_requests_metadata.req_num_generated_tokens.tolist(),
+                )
+                if self._slot_params.need_raw_logprobs[cast(int, request.py_seq_slot)]
+                and not (self._use_beam_search and request.py_beam_width != 1)
+                and self._request_rewrites_logits(request)
+                for row in range(offset, offset + num_tokens)
+            ]
+            if raw_rows:
+                raw_rows_index_cuda = torch.tensor(
+                    raw_rows, dtype=torch.int64, pin_memory=prefer_pinned()
+                ).to(logits_cuda.device, non_blocking=True)
+                raw_rows_cuda = logits_cuda.index_select(0, raw_rows_index_cuda)
 
         seq_slots_host = torch.tensor(
             [r.py_seq_slot for r in sampling_requests],
@@ -3831,10 +2951,19 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         seq_slots_cuda = seq_slots_host.to(device="cuda", dtype=torch.int64, non_blocking=True)
         seq_lens_cuda = seq_lens_host.to(device="cuda", non_blocking=True)
 
-        # Handle embedding bias
-        self._apply_embedding_bias(
-            logits_cuda, sampling_requests, sampling_requests_metadata.req_num_steps
-        )
+        # Handle embedding bias (instantiated lazily on the first biased request;
+        # each distinct active bias tuple allocates count * 8 bytes outside the KV budget).
+        if any(req.py_embedding_bias for req in sampling_requests):
+            if self._embedding_bias_cache is None:
+                self._embedding_bias_cache = EmbeddingBiasCache(
+                    vocab_size=logits_cuda.size(-1),
+                    device=logits_cuda.device,
+                )
+            self._embedding_bias_cache.apply_bias(
+                logits_cuda,
+                sampling_requests,
+                sampling_requests_metadata.req_num_generated_tokens,
+            )
 
         # Apply repetition/presence/frequency penalties in place, before the greedy fast
         # path, so both greedy and grouped-sampling logits are penalized. With beam search
@@ -3852,9 +2981,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             predecessor_beams=(
                 beam_search_store.predecessor_beams if beam_search_store is not None else None
             ),
-            # _is_draft_batch reads requests[0]; an empty batch has no penalties to apply
-            # anyway, so short-circuit rather than index into it.
-            is_draft_batch=bool(sampling_requests) and self._is_draft_batch(sampling_requests),
         )
 
         has_min_length = any(getattr(r, "py_min_length", None) for r in sampling_requests)
@@ -3910,16 +3036,12 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 new_tokens_cuda.device, non_blocking=True
             )
 
-            # Get d2t tensor if present
-            d2t = model_outputs.get("d2t", None)
-
-            # Run compiled kernel for argmax, d2t application, and scatter
-            self._fast_greedy_sample_kernel(
+            # Run compiled kernel for argmax and scatter
+            _, nonfinite_flags = fast_greedy_sample_kernel(
                 logits_cuda,
                 new_tokens_cuda,
                 batch_dest_indices_cuda,
                 self.max_beam_width,
-                d2t,
             )
 
             new_tokens_host = self._copy_to_host(new_tokens_cuda)
@@ -3931,6 +3053,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 seq_lens_cuda,
                 new_tokens_host,
                 False,
+                NonfiniteLogitRows(
+                    flags=self._copy_to_host(nonfinite_flags),
+                    rows_per_request=sampling_requests_metadata.req_num_generated_tokens,
+                ),
             )
 
         # Indexer for accessing tokens in 'logits_cuda', corresponding to the
@@ -3942,11 +3068,29 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             req_offsets=sampling_requests_metadata.req_offsets,
         )
 
+        # Checked after the bias, penalties and bans, which rewrite the rows the
+        # groups below sample from. Flagged rows belong to requests
+        # update_requests stops; zeroing them lets every group, beam search
+        # included, still draw in-range tokens.
+        nonfinite_cuda = nonfinite_logit_rows(logits_cuda)
+        if self._use_beam_search:
+            live_rows = self._live_beam_rows(
+                sampling_requests,
+                sampling_requests_metadata.req_num_beams,
+                sampling_requests_metadata.req_num_steps,
+            )
+            if live_rows is not None:
+                nonfinite_cuda &= live_rows.to(device=nonfinite_cuda.device, non_blocking=True)
+        logits_cuda.masked_fill_(nonfinite_cuda.unsqueeze(-1), 0.0)
+        nonfinite_rows = NonfiniteLogitRows(
+            flags=self._copy_to_host(nonfinite_cuda),
+            rows_per_request=sampling_requests_metadata.req_num_generated_tokens,
+        )
+
         # Perform sampling in batches
         batched_sampling_result = self._sample_batched_by_strategy(
             logits_cuda,
             sampling_requests,
-            model_outputs,
             logits_cuda_indexer=logits_cuda_indexer,
             req_offsets=sampling_requests_metadata.req_offsets,
             seq_slots=seq_slots_host,
@@ -3969,10 +3113,17 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         )
 
         if return_log_probs:
-            self._process_logprobs(
+            if raw_rows_cuda is not None:
+                logits_cuda.index_copy_(0, raw_rows_index_cuda, raw_rows_cuda)
+            self._log_probs._process_logprobs(
                 batched_sampling_result,
                 logits_cuda=logits_cuda,
-                new_tokens_cuda=new_tokens_cuda,
+                # Drop the trailing scratch slot row (see dummy_slot_row): it
+                # belongs to no request, and the logprobs stores are sized by
+                # max_num_sequences, which also sets the flat gather stride
+                # there. contiguous() because slicing the slot dimension leaves
+                # a strided view and _process_logprobs calls view() on it.
+                new_tokens_cuda=new_tokens_cuda[:, : self.max_num_sequences].contiguous(),
                 seq_slots=seq_slots_host,
                 requests=sampling_requests,
                 req_num_generated_tokens=sampling_requests_metadata.req_num_generated_tokens_output,
@@ -3987,587 +3138,5 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             seq_lens_cuda,
             new_tokens_host,
             False,
+            nonfinite_rows,
         )
-
-    @override
-    def should_provide_draft_probs(self, request: LlmRequest) -> bool:
-        params = _request_get_sampling_params(request)
-        temperature = params.temperature
-        top_p = params.top_p
-        top_k = params.top_k
-        min_p = params.min_p
-
-        # Do not request draft probs when sampling is greedy.
-        return not SamplingParams.params_imply_greedy_decoding(
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            use_beam_search=self._use_beam_search,
-            min_p=min_p,
-        )
-
-
-class Algorithms:
-    def defined_algorithms(self) -> list[str]:
-        return [attr for attr in dir(self) if not attr.startswith("__")]
-
-    def __repr__(self) -> str:
-        algs = self.defined_algorithms()
-        return f"Algs({', '.join(algs)})"
-
-
-@dataclass(kw_only=True)
-class SampleStateTensorsHostTRTLLM(SampleStateTensors):
-    finished_sum: torch.Tensor
-    finish_reasons: torch.Tensor
-    sequence_lengths: torch.Tensor
-    cum_log_probs: torch.Tensor | None = None
-    gathered_ids: torch.Tensor | None = None
-
-
-@dataclass(kw_only=True)
-class SampleStateTRTLLM(SampleState[SampleStateTensorsHostTRTLLM, SampleStateTensors]):
-    finalize_events: dict[int, CudaEvent] | None = None
-    """`Optional` to accommodate `_forward_step_inter_pp` which creates a `SampleState` without `finalize_events`"""
-
-
-class TRTLLMSampler(Sampler[SampleStateTRTLLM], AsyncWorkerMixin):
-    MAX_DECODING_TOKENS = 1  # It must be 1 when not in speculative decoding
-    SampleState = SampleStateTRTLLM
-
-    @override
-    def is_generation_model(self) -> bool:
-        return True
-
-    def __init__(
-        self,
-        model: "DecoderModelForCausalLM[_ModelType, _ConfigType]",
-        model_dtype: torch.dtype,
-        mapping: Mapping,
-        decoding_mode: DecodingMode,
-        disable_overlap_scheduler: bool,
-        max_seq_len: int,
-        max_batch_size: int,
-        max_beam_width: int,
-        decoding_config: Optional[DecodingConfig] = None,
-        kv_cache_config: Optional[KvCacheConfig] = None,
-        enable_async_worker: bool = False,
-        max_num_sequences: Optional[int] = None,
-    ):
-        assert model.config is not None
-        vocab_size = model.config.vocab_size
-        num_hidden_layers = model.config.num_hidden_layers
-        hidden_size = model.config.hidden_size
-        num_heads = model.config.num_attention_heads
-
-        self.model_datatype = torch_dtype_to_binding(model_dtype)
-        self.logits_datatype = DataType.FLOAT
-        self.decoding_mode = decoding_mode
-        self.decoding_config = decoding_config if decoding_config else DecodingConfig(decoding_mode)
-        max_attn_window = kv_cache_config.max_attention_window  # type: ignore
-        self.max_seq_len = max_seq_len
-        self.max_attention_window = (
-            max(max_attn_window) if max_attn_window is not None else max_seq_len
-        )
-        self.max_batch_size = max_batch_size
-        self.max_beam_width = max_beam_width
-        self.max_seq_idle_microseconds = 180 * 1000 * 1000
-        self.is_trt_overlap = not disable_overlap_scheduler
-        self.num_micro_batches = (
-            mapping.pp_size if mapping.pp_size > 1 else (2 if self.is_trt_overlap else 1)
-        )
-        # Decoder state is indexed by sequence slot and must match the
-        # executor's SeqSlotManager. The fallback preserves the established
-        # sizing for direct callers outside the PyExecutor creator.
-        self.max_num_sequences = (
-            max_num_sequences if max_num_sequences is not None else mapping.pp_size * max_batch_size
-        )
-        self.micro_batch_idx = 0
-
-        if mpi_disabled():
-            self.world_config = WorldConfig(
-                mapping.tp_size,
-                mapping.pp_size,
-                mapping.cp_size,
-                rank=mapping.rank,
-                gpus_per_node=mapping.gpus_per_node,
-            )
-        else:
-            self.world_config = WorldConfig.mpi(
-                mapping.gpus_per_node, mapping.tp_size, mapping.pp_size
-            )
-        self.model_config = ModelConfig(
-            vocab_size,
-            num_hidden_layers,
-            num_hidden_layers,
-            0,
-            num_heads,
-            hidden_size,
-            self.model_datatype,
-        )
-
-        self._initialize_store()
-        self._instantiate_algorithms()
-
-        self._async_worker_init(enable_async_worker)
-
-    def _initialize_store(self) -> None:
-        torch_stream = torch.cuda.current_stream().cuda_stream
-        cuda_stream = CudaStream(torch_stream)
-        buffer_manager = BufferManager(stream=torch_stream)
-
-        self.store = {
-            "torch_stream": torch_stream,
-            "cuda_stream": cuda_stream,
-            "buffer_manager": buffer_manager,
-            "decoder_input_buffers": [
-                DecoderInputBuffers(self.max_batch_size, self.MAX_DECODING_TOKENS, buffer_manager)
-                for _ in range(self.num_micro_batches)
-            ],
-            "sequence_lengths_host": torch.empty(
-                (
-                    self.max_num_sequences,
-                    self.max_beam_width,
-                ),
-                dtype=torch.int,
-            ),
-            "decoder_state": DecoderState(),
-        }
-
-        cast(DecoderState, self.store["decoder_state"]).setup(
-            max_num_sequences=self.max_num_sequences,
-            max_beam_width=self.max_beam_width,
-            max_attention_window=self.max_attention_window,
-            sink_token_length=0,
-            max_sequence_length=self.max_seq_len,
-            dtype=self.logits_datatype,
-            model_config=self.model_config,
-            world_config=self.world_config,
-            buffer_manager=buffer_manager,
-        )
-
-    def _instantiate_algorithms(self) -> None:
-        self.algs = Algorithms()
-        self.algs.decoder = GptDecoderBatched(stream=self.store["torch_stream"])  # type: ignore
-        self.algs.decoder.setup(  # type: ignore
-            mode=self.decoding_mode,
-            max_num_sequences=self.max_num_sequences,
-            max_beam_width=self.max_beam_width,
-            dtype=self.logits_datatype,
-            model_config=self.model_config,
-            world_config=self.world_config,
-        )
-        self.algs.create_new_decoder_requests = CreateNewDecoderRequests(  # type: ignore
-            speculative_decoding_fast_logits=False,
-            is_leader_in_orch_mode=False,
-            is_normalize_log_probs=False,
-        )
-        self.algs.make_decoding_batch_input_output = MakeDecodingBatchInputOutput()  # type: ignore
-
-    @torch.inference_mode()
-    @nvtx_range("setup_sampler_step")
-    def setup_sampler_step(self, scheduled_requests: ScheduledRequests) -> None:
-        batch_slots, sampling_configs, lookahead_prompt, lookahead_algo_configs = (
-            self.algs.create_new_decoder_requests(  # type: ignore
-                self.model_config,
-                self.world_config,
-                self.decoding_config,
-                scheduled_requests.context_requests,
-                self.logits_datatype,
-                self.store["decoder_input_buffers"][self.micro_batch_idx],  # type: ignore
-                self.store["decoder_state"],
-                self.store["cuda_stream"],
-                self.algs.decoder.decoder_stream,  # type: ignore
-                self.max_seq_len,
-                self.beam_width(scheduled_requests.context_requests),
-            )
-        )
-
-        local_batch_size = len(batch_slots)
-        if local_batch_size > 0:
-            sampling_config = make_sampling_config(sampling_configs)
-            self.algs.decoder.underlying_decoder().setup(  # type: ignore
-                sampling_config,
-                local_batch_size,
-                batch_slots,
-                self.store["decoder_state"].joint_decoding_output,  # type: ignore
-                self.model_config.data_type,
-                lookahead_prompt,
-                lookahead_algo_configs,
-            )
-
-        adp = [r for r in scheduled_requests.generation_requests if r.is_attention_dp_dummy]
-        batch_size = len(adp)
-        if batch_size == 0:
-            return
-        config = make_sampling_config(cast(SamplingConfigVector, [r.sampling_config for r in adp]))
-        slots = torch.tensor([r.py_seq_slot for r in adp], dtype=torch.int32)
-        self.algs.decoder.underlying_decoder().setup(config, batch_size, slots)  # type: ignore
-
-    def get_cache_indirection(self) -> torch.Tensor | None:
-        return self.store["decoder_state"].cache_indirection_output  # type: ignore
-
-    def _update_cache_indirection_buffer(self, scheduled_requests: ScheduledRequests) -> None:
-        # Copy cache indirection output to input
-        for request in scheduled_requests.generation_requests:
-            self.store["decoder_state"].cache_indirection_input[request.py_seq_slot].copy_(  # type: ignore
-                self.store["decoder_state"].cache_indirection_output[request.py_seq_slot],  # type: ignore
-                non_blocking=True,
-            )
-
-    @override
-    def validate_request(self, request: LlmRequest) -> None:
-        if (
-            self.max_batch_size > 1
-            and self.beam_width([request]) > 1
-            and request.py_return_log_probs
-        ):
-            raise ValueError("Beam search only supports logprobs when batch size is 1")
-
-    @torch.inference_mode()
-    @nvtx_range("sample_async")
-    @override
-    def sample_async(
-        self,
-        scheduled_requests: ScheduledRequests,
-        model_outputs: dict[str, Any],
-        num_context_logits_prefix_sum: list[int],
-        resource_manager: Optional[ResourceManager] = None,
-    ) -> SampleStateTRTLLM:
-        batch_size = scheduled_requests.batch_size
-        beam_width = self.beam_width(scheduled_requests.all_requests())
-        assert not (
-            batch_size > 1
-            and beam_width > 1
-            and any(request.py_return_log_probs for request in scheduled_requests.all_requests())
-        ), "Beam search only supports logprobs when batch size is 1"
-
-        self.setup_sampler_step(scheduled_requests)
-
-        # For beam search, cache indirection needs to be updated
-        if beam_width > 1:
-            self._update_cache_indirection_buffer(scheduled_requests)
-
-        decoder_input_buffers = self.store["decoder_input_buffers"][self.micro_batch_idx]  # type: ignore
-        decoder_state = self.store["decoder_state"]
-
-        make_decoding_batch_input(
-            decoder_input_buffers,
-            decoder_state,
-            scheduled_requests.context_requests,
-            scheduled_requests.generation_requests,
-            model_outputs["logits"],
-            beam_width,
-            num_context_logits_prefix_sum,
-            self.store["buffer_manager"],
-        )
-
-        self.algs.decoder.forward_async(  # type: ignore
-            decoder_state,
-            self.store["decoder_input_buffers"][self.micro_batch_idx],  # type: ignore
-        )
-
-        sampling_requests = (
-            scheduled_requests.context_requests_last_chunk + scheduled_requests.generation_requests
-        )
-
-        finalize_events = {}
-        gathered_ids = None
-        if beam_width > 1:
-            finished_sum_device = decoder_state.finished_sum  # type: ignore[attr-defined]
-
-            for request in sampling_requests:
-                if request.is_context_init_state:
-                    continue
-                if finished_sum_device[request.seq_slot] == beam_width:
-                    finalize_events[request.request_id] = self._finalize_request(request, False)
-                elif request.streaming:
-                    finalize_events[request.request_id] = self._finalize_request(request, True)
-            gathered_ids = self._copy_to_host(decoder_state.gathered_ids)  # type: ignore[attr-defined]
-        new_output_tokens = self._copy_to_host(decoder_state.all_new_tokens)  # type: ignore[attr-defined]
-        finished_sum = self._copy_to_host(decoder_state.finished_sum)  # type: ignore[attr-defined]
-        finish_reasons = self._copy_to_host(decoder_state.finish_reasons)  # type: ignore[attr-defined]
-        sequence_lengths = self._copy_to_host(decoder_state.sequence_lengths)  # type: ignore[attr-defined]
-
-        log_probs = None
-        cum_log_probs = None
-        if any(request.py_return_log_probs for request in sampling_requests):
-            log_probs = self._copy_to_host(decoder_state.log_probs)  # type: ignore[attr-defined]
-            cum_log_probs = self._copy_to_host(decoder_state.cum_log_probs)  # type: ignore[attr-defined]
-
-        device = SampleStateTensors(new_tokens=decoder_state.all_new_tokens)  # type: ignore[attr-defined]
-
-        host = SampleStateTensorsHostTRTLLM(
-            new_tokens=new_output_tokens,
-            finished_sum=finished_sum,
-            finish_reasons=finish_reasons,
-            sequence_lengths=sequence_lengths,
-            log_probs=log_probs,
-            cum_log_probs=cum_log_probs,
-            gathered_ids=gathered_ids,
-        )
-
-        sampler_event = self._record_sampler_event()
-
-        self.micro_batch_idx = (self.micro_batch_idx + 1) % self.num_micro_batches
-
-        return SampleStateTRTLLM(
-            requests=sampling_requests,
-            device=device,
-            host=host,
-            sampler_event=sampler_event,
-            finalize_events=finalize_events,
-        )
-
-    @torch.inference_mode()
-    @override
-    def update_requests(
-        self,
-        state: SampleStateTRTLLM,
-        resource_manager: Optional[ResourceManager] = None,
-    ) -> None:
-        # resource_manager will not be used in this function, just for interface consistency.
-        assert isinstance(state, SampleStateTRTLLM)
-
-        if state.sampler_event:
-            state.sampler_event.synchronize()
-
-        if not state.requests:
-            return
-
-        beam_width = self.beam_width(state.requests)
-
-        if beam_width == 1 and self.MAX_DECODING_TOKENS == 1:
-            self.update_requests_single_beam_single_step(state)
-        else:
-            self.update_requests_multiple_beams_or_drafting(state, beam_width)
-
-    @torch.inference_mode()
-    @nvtx_range("update_requests_single_beam_single_step")
-    def update_requests_single_beam_single_step(self, state: SampleStateTRTLLM) -> None:
-        """Specialization of update_requests for single beam and single step"""
-        assert state.host is not None
-        sequence_lengths_host_data = state.host.sequence_lengths.flatten().tolist()
-        finish_reasons = state.host.finish_reasons.flatten().tolist()
-
-        reqs = [r for r in state.requests if not r.is_generation_complete_state]
-
-        # NB: To ensure good performance, we must
-        #  1. Avoid accessing torch.Tensor object inside the for-each-request loops
-        #  2. Convert only necessary data to Python list
-
-        # Add new tokens
-        reqs_with_new_tokens = []
-        seq_slots = []
-        seq_slots_need_log_probs = []
-        for request in reqs:
-            assert request.py_seq_slot is not None
-            if sequence_lengths_host_data[request.py_seq_slot] <= request.get_num_tokens(0):
-                continue
-
-            reqs_with_new_tokens.append(request)
-            seq_slots.append(request.py_seq_slot)
-
-            if request.py_return_log_probs:
-                seq_slots_need_log_probs.append(request.py_seq_slot)
-
-        # [maxTokensPerStep, batchSize, maxBeamWidth]
-        new_tokens = state.host.new_tokens[0, seq_slots, 0].tolist()
-        add_new_tokens_to_requests(reqs_with_new_tokens, new_tokens, 0)
-
-        # Log probs
-        assert state.host is not None
-        if state.host.log_probs is not None:
-            # [batchSize, maxBeamWidth]
-            seq_last_idx = state.host.sequence_lengths[seq_slots_need_log_probs, 0] - 1
-            # [batchSize, maxBeamWidth, maxSequenceLength]
-            log_probs_host = state.host.log_probs[
-                seq_slots_need_log_probs, 0, seq_last_idx
-            ].tolist()
-            # [batchSize, maxBeamWidth]
-            assert state.host.cum_log_probs is not None
-            cum_log_probs_host = state.host.cum_log_probs[seq_slots_need_log_probs, 0].tolist()
-
-            log_probs_idx = 0
-            for request, new_token in zip(reqs_with_new_tokens, new_tokens):
-                if request.py_return_log_probs:
-                    log_probs = [
-                        {
-                            new_token: Logprob(
-                                logprob=log_probs_host[log_probs_idx],
-                                rank=1,
-                            )
-                        }
-                    ]
-                    cum_log_probs = [cum_log_probs_host[log_probs_idx]]
-                    request.py_result.append_log_probs([log_probs], cum_log_probs)
-                    log_probs_idx += 1
-
-        for request in reqs:
-            request.py_decoding_iter += 1
-            assert request.py_seq_slot is not None
-            finished_state = FinishedState(finish_reasons[request.py_seq_slot])
-            if finished_state.is_finished:
-                request.state = LlmRequestState.GENERATION_COMPLETE
-                finish_reason = finished_state.to_finish_reason()
-                request.set_finished_reason(finish_reason, 0)
-
-    @torch.inference_mode()
-    @nvtx_range("update_requests_multiple_beams_or_drafting")
-    def update_requests_multiple_beams_or_drafting(
-        self,
-        state: SampleStateTRTLLM,
-        beam_width: int,
-    ) -> None:
-        assert state.host is not None
-        new_tokens_host = state.host.new_tokens.tolist()
-        finished_sum_host = state.host.finished_sum.tolist()
-        finish_reasons = state.host.finish_reasons.flatten().tolist()
-        sequence_lengths_host_data = state.host.sequence_lengths.flatten().tolist()
-        cum_log_probs_host = (
-            state.host.cum_log_probs.tolist() if state.host.cum_log_probs is not None else None
-        )
-        log_probs_host = state.host.log_probs.tolist() if state.host.log_probs is not None else None
-        finalize_events = state.finalize_events
-
-        reqs = [r for r in state.requests if not r.is_generation_complete_state]
-
-        for request in reqs:
-            seq_slot = request.py_seq_slot
-            assert seq_slot is not None
-            num_generated_tokens = request.num_draft_tokens + 1
-            current_num_of_tokens = request.max_beam_num_tokens
-            num_new_tokens = [0] * beam_width
-
-            log_probs: list[list[dict[int, Logprob]]] = [[] for _ in range(beam_width)]
-            cum_log_probs = []
-
-            for beam_idx in range(beam_width):
-                seq_len = sequence_lengths_host_data[seq_slot * beam_width + beam_idx]
-                num_new_tokens[beam_idx] = min(
-                    num_generated_tokens, seq_len - request.get_num_tokens(beam_idx)
-                )
-
-                for step in range(num_new_tokens[beam_idx]):
-                    new_token = add_token(request, new_tokens_host, beam_idx=beam_idx, step=step)
-
-                    if request.py_return_log_probs:
-                        assert state.host.log_probs is not None
-                        assert log_probs_host is not None
-                        # NOTE: Log probs with drafting has not been tested yet.
-                        begin_log_probs_offset = (
-                            request.prompt_len if request.py_beam_width == 1 else 0
-                        )
-                        current_token = (
-                            seq_len - request.prompt_len - num_new_tokens[beam_idx] + step
-                        )
-                        log_probs[beam_idx].append(
-                            {
-                                new_token: Logprob(
-                                    logprob=log_probs_host[seq_slot][beam_idx][
-                                        begin_log_probs_offset + current_token
-                                    ],
-                                    rank=1,
-                                )
-                            }
-                        )
-
-                if request.py_return_log_probs:
-                    assert cum_log_probs_host is not None
-                    cum_log_probs.append(cum_log_probs_host[seq_slot][beam_idx])
-
-                finished_state = FinishedState(finish_reasons[seq_slot * beam_width + beam_idx])
-                if finished_state.is_finished:
-                    finish_reason = finished_state.to_finish_reason()
-                    request.set_finished_reason(finish_reason, beam_idx)
-
-            if request.py_return_log_probs:
-                request.py_result.append_log_probs(log_probs, cum_log_probs)
-
-            # Set number of tokens predicted per runtime iteration. Will be > 1 for speculative decoding.
-            request.update_num_tokens_per_iteration(
-                request.max_beam_num_tokens - current_num_of_tokens, self.model_config
-            )
-
-            # Increment the decoding iteration counter
-            if request.state != LlmRequestState.GENERATION_COMPLETE:
-                request.py_decoding_iter += 1
-
-            if finished_sum_host[seq_slot] == beam_width:
-                request.state = LlmRequestState.GENERATION_COMPLETE
-        for request in reqs:
-            if finalize_events is not None and request.request_id in finalize_events:
-                self._post_process_request(request, state)
-
-    def _finalize_request(
-        self,
-        request: LlmRequest,
-        streaming: bool,
-    ) -> CudaEvent:
-        """Finalizes the request. This is necessary for beam search."""
-        seq_slot = request.py_seq_slot
-        event = cast(
-            CudaEvent,
-            self.algs.decoder.finalize(  # type: ignore
-                self.store["decoder_state"], seq_slot, request.sampling_config, streaming
-            ),
-        )
-        return event
-
-    def _post_process_request(self, request: LlmRequest, state: SampleStateTRTLLM) -> None:
-        """Post Process the request. Updates the sequence according to the beam search results.
-        request: LlmRequest which shall be post processed
-        finalize_event: CudaEvent to wait for the finalize step to finish
-        """
-        assert state.host is not None
-        seq_slot = request.py_seq_slot
-        beam_width = request.py_beam_width
-        # synchronize on the finalize event before continuing the post processing.
-        # should be unnecessary, as already wait for the sampler event in update_requests
-        assert state.finalize_events is not None
-        state.finalize_events[request.request_id].synchronize()
-
-        # Get these values again, as they might have changed during the finalize step
-        output_ids_host = state.host.gathered_ids
-        assert output_ids_host is not None
-        sequence_lengths_host = state.host.sequence_lengths
-
-        if request.py_return_log_probs:
-            log_probs_host = state.host.log_probs
-            cum_log_probs_host = state.host.cum_log_probs
-        else:
-            log_probs_host = None
-            cum_log_probs_host = None
-
-        generated_tokens = [[0]] * beam_width
-        log_probs: list[list[dict[int, Logprob]]] = [[] for _ in range(beam_width)]
-        cum_log_probs = []
-
-        for beam_idx in range(beam_width):
-            # get the correct generated tokens for beam search
-            begin = request.py_prompt_len
-            end = cast(int, sequence_lengths_host[seq_slot, beam_idx].item())
-            generated_tokens[beam_idx] = output_ids_host[seq_slot, beam_idx][begin:end].tolist()
-
-            # get the correct log probs for beam search
-            if request.py_return_log_probs:
-                assert log_probs_host is not None
-                assert cum_log_probs_host is not None
-                cum_log_probs.append(cum_log_probs_host[seq_slot, beam_idx].item())
-
-                begin_log_probs_offset = request.prompt_len if request.py_beam_width == 1 else 0
-                for current_token, token in enumerate(generated_tokens[beam_idx]):
-                    log_probs[beam_idx].append(
-                        {
-                            token: Logprob(
-                                logprob=log_probs_host[seq_slot, beam_idx][
-                                    begin_log_probs_offset + current_token
-                                ].item(),
-                                rank=1,
-                            )
-                        }
-                    )
-        if request.py_return_log_probs:
-            request.py_result.set_log_probs(log_probs, cum_log_probs)
-
-        request.set_generated_tokens(generated_tokens)

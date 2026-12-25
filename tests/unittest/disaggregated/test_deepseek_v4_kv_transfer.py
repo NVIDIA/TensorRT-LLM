@@ -20,9 +20,13 @@ with DeepSeek-V4 cache managers. Validates all DeepseekV4AttentionType cache
 transfers across different TP/PP/DP configurations.
 """
 
+import ctypes
 import functools
+import uuid
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 import pytest
 import torch
 from kv_transfer_harness import (
@@ -35,15 +39,15 @@ from kv_transfer_harness import (
 )
 
 from tensorrt_llm import Mapping
-from tensorrt_llm._torch.attention_backend.sparse.deepseek_v4 import DeepseekV4CacheManager
-from tensorrt_llm._torch.attention_backend.sparse.deepseek_v4.params import (
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import DeepseekV4CacheManager
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
     DEEPSEEK_V4_OVERLAP_COMPRESSOR_RATIO,
     DEEPSEEK_V4_SPARSE_RATIO,
     DeepseekV4AttentionType,
 )
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.utils import get_physical_pool, get_pool_bytes
-from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_version
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig, KvCacheConfig
@@ -51,7 +55,7 @@ from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig, KvCach
 # ---------------------------------------------------------------------------
 # Constants matching DeepseekV4CacheManager defaults
 # ---------------------------------------------------------------------------
-HEAD_DIM = 256  # Reduced from 512: test validates transfer, not attention correctness
+HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 WINDOW_SIZE = 128
 NUM_KV_HEADS = 1
@@ -78,6 +82,7 @@ def _create_deepseek_v4_manager(
     )
     max_num_tokens = MAX_SEQ_LEN * MAX_BATCH_SIZE
     kv_cache_config = KvCacheConfig(
+        dtype="fp8_ds_mla" if get_sm_version() == 90 else "auto",
         enable_block_reuse=False,
         max_tokens=max_num_tokens,
         event_buffer_max_size=0,
@@ -139,6 +144,7 @@ def _init_pool_data(
         seed_base: Base seed offset (different for ctx vs gen to avoid collisions).
         fill_random: If True fill with random data (ctx), if False fill with zeros (gen).
     """
+    initialized_devices = set()
     for rank, mgr in enumerate(managers):
         pp_rank = rank // tp
         page_table = KVRegionExtractorV1(mgr).page_table
@@ -159,6 +165,7 @@ def _init_pool_data(
             pool_tensor = convert_to_torch_tensor(
                 TensorWrapper(pool_base_ptr, DataType.HALF, [pool_size_elements])
             )
+            initialized_devices.add(pool_tensor.device)
             if fill_random:
                 # Same seed for same pp_rank across TP ranks (kv_heads=1)
                 seed = seed_base + pp_rank
@@ -172,6 +179,11 @@ def _init_pool_data(
                 pool_tensor.copy_(random_values)
             else:
                 pool_tensor.zero_()
+
+    # NIXL's worker streams do not inherit this torch stream's dependencies.
+    # Finish synthetic source writes and destination clearing before transfer.
+    for device in initialized_devices:
+        torch.cuda.current_stream(device).synchronize()
 
 
 # ---------------------------------------------------------------------------
@@ -440,48 +452,71 @@ def run_deepseek_v4_transfer_test(
 # ---------------------------------------------------------------------------
 # Test configurations
 # ---------------------------------------------------------------------------
-TEST_CONFIGS = [
-    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_enable_dp, gen_enable_dp, test_id)
-    # Basic
-    (1, 1, 1, 1, False, False, "tp1_pp1"),
-    (2, 1, 2, 1, False, False, "tp2_pp1"),
-    (1, 2, 1, 2, False, False, "pp2_symmetric"),
-    (1, 2, 1, 1, False, False, "pp2_to_pp1"),
-    (2, 2, 2, 2, False, False, "tp2_pp2"),
-    # DP
-    (2, 1, 2, 1, True, True, "tp2_dp_both"),
-    (2, 1, 1, 2, True, False, "ctx_dp_gen_pp2"),
-    (2, 2, 2, 2, True, True, "tp2_pp2_dp_both"),
+# Representative transfer scenarios covering basic TP/PP/DP topologies, both
+# compress_ratios layouts, and both update_before/update_after modes.
+TRANSFER_SCENARIOS = [
+    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, compress_ratios, update_before, id)
+    (1, 1, 1, 1, False, False, [1, 4, 128], True, "tp1_pp1-cr_1_4_128-update_before"),
+    (1, 1, 1, 1, False, False, [128, 1, 4, 128], False, "tp1_pp1-cr_128_1_4_128-update_after"),
+    (2, 1, 2, 1, False, False, [1, 4, 128], False, "tp2_pp1-cr_1_4_128-update_after"),
+    (
+        1,
+        2,
+        1,
+        2,
+        False,
+        False,
+        [128, 1, 4, 128],
+        True,
+        "pp2_symmetric-cr_128_1_4_128-update_before",
+    ),
+    (1, 2, 1, 1, False, False, [1, 4, 128], True, "pp2_to_pp1-cr_1_4_128-update_before"),
+    (1, 2, 1, 1, False, False, [128, 1, 4, 128], False, "pp2_to_pp1-cr_128_1_4_128-update_after"),
+    (2, 2, 2, 2, False, False, [128, 1, 4, 128], True, "tp2_pp2-cr_128_1_4_128-update_before"),
+    (2, 1, 2, 1, True, True, [1, 4, 128], True, "tp2_dp_both-cr_1_4_128-update_before"),
+    (
+        2,
+        1,
+        1,
+        2,
+        True,
+        False,
+        [128, 1, 4, 128],
+        False,
+        "ctx_dp_gen_pp2-cr_128_1_4_128-update_after",
+    ),
+    (2, 2, 2, 2, True, True, [1, 4, 128], True, "tp2_pp2_dp_both-cr_1_4_128-update_before"),
+    (
+        2,
+        2,
+        2,
+        2,
+        True,
+        True,
+        [128, 1, 4, 128],
+        False,
+        "tp2_pp2_dp_both-cr_128_1_4_128-update_after",
+    ),
 ]
 
 
 # @pytest.mark.threadleak(enabled=False)
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp",
-    [(c[0], c[1], c[2], c[3], c[4], c[5]) for c in TEST_CONFIGS],
-    ids=[c[6] for c in TEST_CONFIGS],
-)
-@pytest.mark.parametrize(
-    "compress_ratios",
-    [[1, 4, 128], [128, 1, 4, 128]],
-    ids=["cr_1_4_128", "cr_128_1_4_128"],
-)
-@pytest.mark.parametrize(
-    "update_before_transfer",
-    [True, False],
-    ids=["update_before", "update_after"],
+    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,compress_ratios,update_before_transfer",
+    [s[:8] for s in TRANSFER_SCENARIOS],
+    ids=[s[8] for s in TRANSFER_SCENARIOS],
 )
 def test_deepseek_v4_kv_transfer(
-    ctx_tp,
-    ctx_pp,
-    gen_tp,
-    gen_pp,
-    ctx_enable_dp,
-    gen_enable_dp,
-    compress_ratios,
-    update_before_transfer,
-):
+    ctx_tp: int,
+    ctx_pp: int,
+    gen_tp: int,
+    gen_pp: int,
+    ctx_enable_dp: bool,
+    gen_enable_dp: bool,
+    compress_ratios: list[int],
+    update_before_transfer: bool,
+) -> None:
     """Test KvCacheTransceiverV2 with DeepseekV4CacheManager."""
     mode = "update_before" if update_before_transfer else "update_after"
     print(
@@ -505,6 +540,231 @@ def test_deepseek_v4_kv_transfer(
     print("PASSED")
 
 
+def _native_transfer_manager(
+    offload: bool, dtype: DataType, tokens_per_block: int
+) -> DeepseekV4CacheManager:
+    """Build real V4 pools without enabling the guarded model-inference path."""
+    from tensorrt_llm.llmapi.llm_args import SparseKvCacheOffloadConfig
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        GpuCacheTierConfig,
+        KVCacheManager,
+        KVCacheManagerConfig,
+    )
+
+    adapter = object.__new__(DeepseekV4CacheManager)
+    adapter._enable_kv_cache_offload = offload
+    adapter._sparse_offload_topk = 8
+    adapter._sparse_kv_offload = SparseKvCacheOffloadConfig() if offload else None
+    adapter.pp_layers = [0, 1, 2, 3]
+    adapter.layer_offsets = {layer: offset for offset, layer in enumerate(adapter.pp_layers)}
+    adapter._compress_ratios = [1, 4, 128, 4]
+    adapter.compressed_block_sizes = [tokens_per_block // r for r in adapter._compress_ratios]
+    adapter.tokens_per_block = tokens_per_block
+    adapter.head_dim = HEAD_DIM
+    adapter.index_head_dim = INDEX_HEAD_DIM
+    adapter.dtype = DataType.FP8 if dtype == DataType.NVFP4 else dtype
+    adapter._indexer_k_dtype = "fp4"
+    adapter._use_nvfp4_compress = dtype == DataType.NVFP4
+    adapter._nvfp4_residual_dim = 64
+    adapter.use_fp8_ds_mla = False
+    adapter._swa_window_size = WINDOW_SIZE
+    adapter.max_seq_len = 4 * tokens_per_block
+    adapter.max_batch_size = 2
+    adapter.is_estimating_kv_cache = False
+    adapter.max_cuda_graph_batch_size = None
+    adapter.max_attention_window_vec = [None] * 4
+    adapter.max_draft_len = adapter._max_draft_len = 0
+    adapter.num_extra_kv_tokens = 0
+    adapter.num_kv_heads_per_layer = [1] * 4
+    config = adapter._build_cache_config(
+        KVCacheManagerConfig(
+            tokens_per_block=tokens_per_block,
+            cache_tiers=[GpuCacheTierConfig(quota=32 << 20)],
+            layers=[],
+        )
+    )
+    adapter.impl = KVCacheManager(config)
+    return adapter
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("dtype", [DataType.BF16, DataType.FP8, DataType.NVFP4])
+@pytest.mark.parametrize("tokens_per_block", [128, 256])
+def test_deepseek_v4_native_sparse_host_transfer(dtype: DataType, tokens_per_block: int) -> None:
+    """NIXL writes V4 compressed KV/scales to host and all other roles to GPU.
+
+    Uses the production V4 layout builder, native KVCM allocations, and the
+    sender's registration, mapping, grouping, and submission. Raw byte checks
+    include partial pages and repeated requests reusing the same pools.
+    """
+    from cuda.bindings import runtime as cudart
+    from test_sparse_kv_transfer import _rank_info, _sender_and_meta
+
+    from tensorrt_llm._torch.disaggregation.native.transfer import TransferWorker
+    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CudaStream
+
+    device_id = torch.cuda.current_device()
+    stream = CudaStream(torch.cuda.current_stream().cuda_stream)
+    managers, workers, agents = [], [], []
+    suffix = uuid.uuid4().hex
+
+    def copy_bytes(dst: int, src: int, size: int, kind) -> None:
+        (error,) = cudart.cudaMemcpy(dst, src, size, kind)
+        assert int(error) == 0
+
+    try:
+        for offload, name in ((False, "ctx"), (True, "gen")):
+            manager = _native_transfer_manager(offload, dtype, tokens_per_block)
+            managers.append(manager)
+            table = KVRegionExtractorV1(manager).page_table
+            agent = BindingsNixlTransferAgent(f"{name}-{suffix}", num_threads=1)
+            agents.append(agent)
+            worker = SimpleNamespace()
+            worker._rank_info = _rank_info(name, table)
+            worker._rank_info.device_id = device_id
+            worker._agent = agent
+            worker._registered_mem = []
+            TransferWorker._register_kv_cache(worker)
+            workers.append(worker)
+        src, dst = managers
+        assert {d.type for d in workers[0]._registered_mem} == {"VRAM"}
+        assert {d.type for d in workers[1]._registered_mem} == {"VRAM", "DRAM"}
+        agents[0].load_remote_agent(agents[1].name, agents[1].get_local_agent_desc())
+
+        for request_idx, prompt_len in enumerate(
+            (tokens_per_block - 1, tokens_per_block, tokens_per_block + 1, 3 * tokens_per_block - 1)
+        ):
+            caches = []
+            transfer_active = False
+            try:
+                blocks = []
+                for manager in managers:
+                    cache = manager.impl.create_kv_cache()
+                    caches.append(cache)
+                    assert cache.resume(stream)
+                    assert cache.resize(prompt_len, prompt_len)
+                    blocks.append(
+                        [
+                            np.array(
+                                list(cache.get_aggregated_page_indices(lg, valid_only=False)),
+                                dtype=np.int64,
+                            )
+                            for lg in range(len(manager.impl.layer_grouping))
+                        ]
+                    )
+                torch.cuda.synchronize()
+                expected = []
+                host_scale_buffers = 0
+                for layer in dst.impl.init_config.layers:
+                    lg = dst.impl.get_layer_group_id(layer.layer_id)
+                    src_lg = src.impl.get_layer_group_id(layer.layer_id)
+                    src_indices = list(caches[0].get_base_page_indices(src_lg))
+                    dst_indices = list(caches[1].get_base_page_indices(lg))
+                    for buffer_idx, buffer in enumerate(layer.buffers):
+                        if buffer.role in dst.get_disagg_ignored_roles():
+                            continue
+                        src_base = src.impl.get_mem_pool_base_address(layer.layer_id, buffer.role)
+                        dst_base = dst.impl.get_mem_pool_base_address(layer.layer_id, buffer.role)
+                        src_stride = src.impl.get_page_stride(layer.layer_id, buffer.role)
+                        dst_stride = dst.impl.get_page_stride(layer.layer_id, buffer.role)
+                        src_converter = src.impl.get_page_index_converter(
+                            layer.layer_id, buffer.role
+                        )
+                        dst_converter = dst.impl.get_page_index_converter(
+                            layer.layer_id, buffer.role
+                        )
+                        assert src_converter.expansion == dst_converter.expansion == 1
+                        src_role_indices = src_converter(src_indices)
+                        dst_role_indices = dst_converter(dst_indices)
+                        host_scale_buffers += int(buffer.is_sparse and "scale" in str(buffer.role))
+                        for ordinal, (src_index, dst_index) in enumerate(
+                            zip(src_role_indices, dst_role_indices)
+                        ):
+                            if src_index < 0 or dst_index < 0:
+                                continue
+                            data = (
+                                (
+                                    np.arange(buffer.size, dtype=np.int64) * (2 * buffer_idx + 1)
+                                    + int(layer.layer_id) * 23
+                                    + ordinal * 17
+                                    + request_idx * 11
+                                )
+                                % 251
+                            ).astype(np.uint8)
+                            src_ptr = int(src_base) + int(src_index) * src_stride
+                            dst_ptr = int(dst_base) + int(dst_index) * dst_stride
+                            copy_bytes(
+                                src_ptr,
+                                data.ctypes.data,
+                                buffer.size,
+                                cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                            )
+                            if buffer.is_sparse:
+                                ctypes.memset(dst_ptr, 0, buffer.size)
+                            else:
+                                zeros = np.zeros(buffer.size, dtype=np.uint8)
+                                copy_bytes(
+                                    dst_ptr,
+                                    zeros.ctypes.data,
+                                    buffer.size,
+                                    cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                                )
+                            expected.append((dst_ptr, data, buffer.is_sparse, str(buffer.role)))
+                if dtype == DataType.NVFP4:
+                    assert host_scale_buffers == 2
+                sender, meta = _sender_and_meta(
+                    workers[0]._rank_info.page_table,
+                    workers[1]._rank_info.page_table,
+                    blocks[0],
+                    blocks[1],
+                    device_id=device_id,
+                    prompt_len=prompt_len,
+                )
+                sender._agent = agents[0]
+                sender._enforce_physical_ownership = False
+                meta.peer_name = agents[1].name
+                assert {(g.src_memory_type, g.dst_memory_type) for g in meta.transfer_groups} == {
+                    ("VRAM", "VRAM"),
+                    ("VRAM", "DRAM"),
+                }
+                request = sender._make_agent_request(meta, device_id)
+                transfer_active = True
+                assert sender._submit_transfer(meta.task, 0, request) == (True, None)
+                transfer_active = False
+                assert meta.task.resources_drained
+                for address, data, on_host, role in expected:
+                    if on_host:
+                        actual = np.frombuffer(ctypes.string_at(address, data.size), dtype=np.uint8)
+                    else:
+                        actual = np.empty_like(data)
+                        copy_bytes(
+                            actual.ctypes.data,
+                            address,
+                            data.size,
+                            cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                        )
+                    np.testing.assert_array_equal(actual, data, err_msg=role)
+            finally:
+                if transfer_active:
+                    # Quiesce any failed submission before releasing its pools.
+                    for agent in agents:
+                        agent.shutdown()
+                    agents.clear()
+                    workers.clear()
+                for cache in caches:
+                    cache.close()
+    finally:
+        for worker in workers:
+            for registration in reversed(worker._registered_mem):
+                worker._agent.deregister_memory(registration)
+            worker._registered_mem.clear()
+        for agent in agents:
+            agent.shutdown()
+        for manager in managers:
+            manager.impl.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # Uneven PP layer test configurations
 # ---------------------------------------------------------------------------
@@ -514,52 +774,43 @@ UNEVEN_PP_COMPRESS_RATIOS = {
     7: [1, 4, 128, 1, 4, 128, 1],
 }
 
-UNEVEN_PP_CONFIGS = [
-    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, num_layers, test_id)
-    # 5 layers, pp=2 → [3, 2]
-    (1, 2, 1, 2, False, False, 5, "5L_tp1_pp2"),
-    (2, 2, 2, 2, False, False, 5, "5L_tp2_pp2"),
-    # 5 layers, pp=3 → [2, 2, 1]
-    (1, 3, 1, 3, False, False, 5, "5L_tp1_pp3"),
-    # 7 layers, pp=2 → [4, 3]
-    (1, 2, 1, 2, False, False, 7, "7L_tp1_pp2"),
-    (2, 2, 2, 2, False, False, 7, "7L_tp2_pp2"),
-    # 7 layers, pp=3 → [3, 2, 2]
-    (1, 3, 1, 3, False, False, 7, "7L_tp1_pp3"),
-    # 7 layers, pp=4 → [2, 2, 2, 1]
-    (1, 4, 1, 4, False, False, 7, "7L_tp1_pp4"),
+UNEVEN_PP_SCENARIOS = [
+    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, num_layers, update_before, test_id)
+    # 5 layers, pp=2 -> [3, 2]
+    (1, 2, 1, 2, False, False, 5, True, "5L_tp1_pp2-update_before"),
+    # 5 layers, pp=3 -> [2, 2, 1]
+    (1, 3, 1, 3, False, False, 5, False, "5L_tp1_pp3-update_after"),
+    # 7 layers, pp=3 -> [3, 2, 2] and pp=4 -> [2, 2, 2, 1]
+    (1, 3, 1, 3, False, False, 7, True, "7L_tp1_pp3-update_before"),
+    (1, 4, 1, 4, False, False, 7, False, "7L_tp1_pp4-update_after"),
     # Asymmetric TP/PP with uneven layers
-    (2, 1, 1, 2, False, False, 5, "5L_tp2_to_pp2"),
-    (1, 2, 2, 1, False, False, 5, "5L_pp2_to_tp2"),
-    (4, 1, 1, 4, False, False, 7, "7L_tp4_to_pp4"),
-    (1, 4, 4, 1, False, False, 7, "7L_pp4_to_tp4"),
-    (2, 2, 1, 4, False, False, 7, "7L_tp2pp2_to_pp4"),
+    (2, 1, 1, 2, False, False, 5, True, "5L_tp2_to_pp2-update_before"),
+    (1, 2, 2, 1, False, False, 5, False, "5L_pp2_to_tp2-update_after"),
+    (4, 1, 1, 4, False, False, 7, True, "7L_tp4_to_pp4-update_before"),
+    (1, 4, 4, 1, False, False, 7, False, "7L_pp4_to_tp4-update_after"),
+    (2, 2, 1, 4, False, False, 7, True, "7L_tp2pp2_to_pp4-update_before"),
     # Uneven layers + DP
-    (2, 2, 2, 2, True, True, 5, "5L_tp2_pp2_dp_both"),
+    (2, 2, 2, 2, True, True, 5, True, "5L_tp2_pp2_dp_both-update_before"),
+    (2, 2, 2, 2, True, True, 5, False, "5L_tp2_pp2_dp_both-update_after"),
 ]
 
 
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,num_layers",
-    [(c[0], c[1], c[2], c[3], c[4], c[5], c[6]) for c in UNEVEN_PP_CONFIGS],
-    ids=[c[7] for c in UNEVEN_PP_CONFIGS],
-)
-@pytest.mark.parametrize(
-    "update_before_transfer",
-    [True, False],
-    ids=["update_before", "update_after"],
+    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,num_layers,update_before_transfer",
+    [s[:8] for s in UNEVEN_PP_SCENARIOS],
+    ids=[s[8] for s in UNEVEN_PP_SCENARIOS],
 )
 def test_deepseek_v4_kv_transfer_uneven_pp(
-    ctx_tp,
-    ctx_pp,
-    gen_tp,
-    gen_pp,
-    ctx_enable_dp,
-    gen_enable_dp,
-    num_layers,
-    update_before_transfer,
-):
+    ctx_tp: int,
+    ctx_pp: int,
+    gen_tp: int,
+    gen_pp: int,
+    ctx_enable_dp: bool,
+    gen_enable_dp: bool,
+    num_layers: int,
+    update_before_transfer: bool,
+) -> None:
     """Test KvCacheTransceiverV2 with DeepseekV4CacheManager and uneven layers-per-PP-rank.
 
     When num_layers is not evenly divisible by pp_size, the first

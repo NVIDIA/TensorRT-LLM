@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Sequence
 from typing import Any, List, Optional
 
 import torch
@@ -136,6 +137,27 @@ class _ChainedLogitsProcessor(LogitsProcessor):
             processor(req_id, logits, token_ids, stream_ptr, client_id)
 
 
+def split_thinking_budget_processor(
+    processors: LogitsProcessor | Sequence[LogitsProcessor] | None,
+) -> tuple[ThinkingBudgetLogitsProcessor | None, list[LogitsProcessor]]:
+    """Extract the built-in budget from a callback list or legacy chain."""
+    if isinstance(processors, _ChainedLogitsProcessor):
+        processors = processors.processors
+    items = processors if isinstance(processors, (list, tuple)) else [processors]
+    budget = None
+    remaining = []
+    for processor in items:
+        if type(processor) is ThinkingBudgetLogitsProcessor:
+            if budget is not None:
+                raise ValueError(
+                    "At most one ThinkingBudgetLogitsProcessor may be configured per request"
+                )
+            budget = processor
+        elif processor is not None:
+            remaining.append(processor)
+    return budget, remaining
+
+
 def add_thinking_budget_logits_processor(
     sampling_params: SamplingParams,
     *,
@@ -146,6 +168,19 @@ def add_thinking_budget_logits_processor(
     """Attach a thinking-budget logits processor to ``sampling_params``."""
     if sampling_params.thinking_token_budget is None:
         return
+
+    from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+
+    # Reused sampling parameters may already carry a processor for a different parser.
+    parser = (
+        ReasoningParserFactory.create_reasoning_parser(reasoning_parser, chat_template_kwargs)
+        if reasoning_parser is not None
+        else None
+    )
+    if parser is not None and not getattr(parser, "supports_thinking_budget", True):
+        raise ValueError(
+            f"thinking_token_budget is not supported with the {reasoning_parser} reasoning parser"
+        )
     existing = sampling_params.logits_processor
     if isinstance(existing, ThinkingBudgetLogitsProcessor):
         return
@@ -157,14 +192,11 @@ def add_thinking_budget_logits_processor(
         isinstance(p, ThinkingBudgetLogitsProcessor) for p in existing
     ):
         return
-    if reasoning_parser is None:
+    if parser is None:
         raise ValueError("thinking_token_budget requires a configured reasoning_parser")
     if tokenizer is None:
         raise ValueError("thinking_token_budget requires a tokenizer")
 
-    from .reasoning_parser import ReasoningParserFactory
-
-    parser = ReasoningParserFactory.create_reasoning_parser(reasoning_parser, chat_template_kwargs)
     reasoning_start = _get_reasoning_boundary(parser, "start")
     reasoning_end = _get_reasoning_boundary(parser, "end")
     processor = ThinkingBudgetLogitsProcessor(
@@ -176,9 +208,9 @@ def add_thinking_budget_logits_processor(
     if existing is None:
         sampling_params.logits_processor = processor
     elif isinstance(existing, list):
-        existing.append(processor)
+        sampling_params.logits_processor = [*existing, processor]
     else:
-        sampling_params.logits_processor = _ChainedLogitsProcessor([existing, processor])
+        sampling_params.logits_processor = [existing, processor]
 
 
 def _get_reasoning_boundary(parser: Any, boundary: str) -> str:

@@ -17,6 +17,7 @@
 #pragma once
 
 #include "tensorrt_llm/common/assert.h"
+#include "tensorrt_llm/common/logger.h"
 #include <fcntl.h>
 #include <map>
 #include <memory>
@@ -224,8 +225,9 @@ struct VmmDescSplitter
     /// output desc stays within a single registered memory region. Merging requires region
     /// metadata: a piece whose address misses the region map on either side is never merged,
     /// because two unknown regions are indistinguishable and a merge could cross a chunk or
-    /// registration boundary. With no region metadata the result is split-only. Non-kVRAM descs
-    /// pass through unchanged (no region info is available to bound the merge).
+    /// registration boundary. With no region metadata the result is split-only. For kDRAM pairs,
+    /// coalescing engages when enableCoalesce is true and both region maps are non-empty; other
+    /// non-kVRAM descs (or kDRAM without region metadata) pass through unchanged.
     /// @param enableCoalesce When false, only split at chunk boundaries without merging pieces.
     [[nodiscard]] static std::pair<MemoryDescs, MemoryDescs> splitAndCoalesceTransferDescs(MemoryDescs const& srcDescs,
         MemoryDescs const& dstDescs, VramRegionMap const& localRegionMap, VramRegionMap const& remoteRegionMap,
@@ -251,9 +253,8 @@ struct VramRegionMeta
     size_t chunkSize; ///< 0 = cudaMalloc (no split), >0 = VMM chunk size
 };
 
-// `AgentDesc` represents the unique identifier for reading and writing to the agent.
-// By accessing this identifier, the backend can establish the correct connection.
-// It also carries VMM region metadata so that remote agents can split at chunk boundaries.
+// `AgentDesc` carries the backend metadata needed to connect to an agent, plus optional
+// backend-independent metadata used by higher-level transfer paths.
 class AgentDesc final
 {
 public:
@@ -262,9 +263,12 @@ public:
     {
     }
 
-    AgentDesc(std::string backendAgentDesc, std::vector<VramRegionMeta> vramRegions)
+    AgentDesc(std::string backendAgentDesc, std::vector<VramRegionMeta> vramRegions, std::string bounceHandshake = {},
+        std::vector<VramRegionMeta> dramRegions = {})
         : mBackendAgentDesc{std::move(backendAgentDesc)}
         , mVramRegions{std::move(vramRegions)}
+        , mBounceHandshake{std::move(bounceHandshake)}
+        , mDramRegions{std::move(dramRegions)}
     {
     }
 
@@ -278,7 +282,32 @@ public:
         return mVramRegions;
     }
 
-    /// Serialize the entire AgentDesc (backend blob + VMM regions) into an opaque string.
+    /// Optional registered DRAM regions advertised by this agent for safe contiguous DRAM coalescing.
+    /// This table is a point-in-time snapshot captured at getLocalAgentDesc(): registered host DRAM
+    /// layouts must remain stable for the lifetime of an exchanged AgentDesc. If host memory is
+    /// re-registered (especially at the same address/length with a new registration key, where NIXL
+    /// rejects an in-place loadRemoteMD() with NIXL_ERR_NOT_ALLOWED), callers must drain in-flight
+    /// transfers to that peer, call invalidateRemoteAgent(), and then call loadRemoteAgent() with
+    /// the freshly exchanged AgentDesc.
+    [[nodiscard]] std::vector<VramRegionMeta> const& getDramRegions() const noexcept
+    {
+        return mDramRegions;
+    }
+
+    /// Optional NIXL-bounce capability handshake advertised by this agent.
+    /// An opaque blob encoded/decoded by bounce::encodeHandshake/decodeHandshake: wire version,
+    /// control-channel kind, endpoint and receive token, and effective region-size limits. Every
+    /// bounce message that asks this agent to receive data must carry the receive token, so, like the
+    /// NIXL metadata, the blob lets its holder write this agent's registered memory. It is empty when
+    /// bounce is disabled. A caller must exchange the complete serialized AgentDesc, rather than only
+    /// getBackendAgentDesc(), for the peer to receive this handshake.
+    [[nodiscard]] std::string const& getBounceHandshake() const noexcept
+    {
+        return mBounceHandshake;
+    }
+
+    /// Serialize the entire AgentDesc (backend blob + VMM regions + bounce handshake + optional DRAM regions)
+    /// into an opaque string.
     [[nodiscard]] std::string serialize() const;
 
     /// Deserialize an opaque string back into an AgentDesc.
@@ -287,6 +316,8 @@ public:
 private:
     std::string mBackendAgentDesc;
     std::vector<VramRegionMeta> mVramRegions;
+    std::string mBounceHandshake;
+    std::vector<VramRegionMeta> mDramRegions;
 };
 
 // `TransferOp` is an enumeration that represents the types of transfer operations.
@@ -362,6 +393,9 @@ class TransferStatus
 {
 public:
     virtual ~TransferStatus() = default;
+    /// NIXL and bounce statuses return true only on success; backends that cannot distinguish
+    /// failure from completion (mooncake) return true on any terminal state — use
+    /// wait()/getLastStatus for the outcome.
     [[nodiscard]] virtual bool isCompleted() const = 0;
     virtual TransferState wait(int64_t timeout_ms = -1) const = 0;
 
@@ -370,6 +404,19 @@ public:
     [[nodiscard]] virtual bool release()
     {
         return false;
+    }
+
+    /// Human-readable detail for the most recent terminal state (empty when unavailable). Backends
+    /// override this so a kFAILURE from wait() can carry its cause to the caller.
+    [[nodiscard]] virtual std::string getLastStatusStr() const
+    {
+        return {};
+    }
+
+    /// Confirm that a terminal write has no outstanding bounce scatter into the destination.
+    [[nodiscard]] virtual bool waitForBounceScatterDrain(int64_t /*timeoutMs*/) const
+    {
+        return true;
     }
 };
 
@@ -383,6 +430,40 @@ struct BaseAgentConfig
     std::unordered_map<std::string, std::string> backendParams;
     std::optional<int> rank;
     std::optional<int> worldSize;
+    /// Size in MiB of the agent's staging (bounce) buffer, currently implemented by the
+    /// NIXL agent. 0 (default) disables the fast path; >0 enables it at that capacity.
+    /// Ignored by agents without bounce support (e.g. mooncake). Routing is decided per request
+    /// by the agent from descriptor shape and peer capability; callers cannot request the bounce
+    /// path per transfer.
+    size_t agentBufferSizeMb{0};
+    /// Expert tuning knobs for the bounce pipeline, keyed by the TRTLLM_NIXL_BOUNCE_*
+    /// environment-variable names without the prefix and the trailing _BYTES, lowercased (e.g.
+    /// TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES -> "max_chunk_size").
+    /// Kept SEPARATE from backendParams on purpose: backendParams is forwarded verbatim to the
+    /// backend plugin (e.g. NIXL createBackend), so bounce keys must not leak into it.
+    /// Precedence: this map > environment variable > built-in default. Ignored when
+    /// agentBufferSizeMb == 0.
+    std::unordered_map<std::string, std::string> bounceParams;
+    /// Progress thread event-wait timeout in microseconds (NIXL nixlAgentConfig::pthrDelay).
+    /// 0 (default) keeps NIXL's zero-timeout polling (e.g. latency-sensitive remote-KV cache);
+    /// a positive value lets the UCX progress thread wait in poll() for ceil(delay_us / 1000) ms
+    /// on armed worker event fds (note: LIBFABRIC sleeps for this duration after each idle pass).
+    /// Must be <= INT_MAX because NIXL's UCX progress thread casts it to int before poll().
+    uint64_t progressThreadDelayUs{0};
+    /// Total number of UCX workers passed to the UCX plugin's init1["num_workers"] parameter
+    /// (NIXL's nixlAgentConfig ignores its num_workers field). 0 (default) defers to
+    /// backendParams["num_workers"] if set, otherwise leaves the backend default unchanged.
+    /// Ignored with a one-time warning on backends without a num_workers parameter (e.g. LIBFABRIC).
+    uint32_t numWorkers{0};
+    /// Pin NIXL agent/backend initialization (and therefore spawned progress, listener, and UCX
+    /// threads) to the host NUMA node local to the active CUDA device, intersected with the calling
+    /// thread's current CPU affinity mask. Defaults to false so direct C++ callers and
+    /// worker-managed affinity policies (TLLM_NUMA_AWARE_WORKER_AFFINITY) keep control of thread
+    /// placement unless explicitly opted in.
+    bool enableNumaAffinity{false};
+    /// Optional explicit host NUMA node override when enableNumaAffinity is true. When unset, the
+    /// agent auto-detects the host NUMA node closest to the active CUDA device.
+    std::optional<int> numaNode{std::nullopt};
 };
 
 class BaseTransferAgent
@@ -416,8 +497,8 @@ public:
     /// @return The descriptor of the local agent.
     virtual AgentDesc getLocalAgentDesc() = 0;
 
-    /// @brief Fetch the descriptor of the local agent.
-    /// @return The descriptor of the local agent.
+    /// @brief Fetch the backend-specific connection information for the local agent.
+    /// @return The local connection information. Optional AgentDesc metadata is not included.
     virtual ConnectionInfoType getLocalConnectionInfo() = 0;
 
     /// @brief Initiate the transfer by submitting the request.
@@ -470,6 +551,14 @@ public:
         return reinterpret_cast<FunctionT>(funcPtr);
     }
 
+    template <typename FunctionT>
+    [[nodiscard]] FunctionT tryGetFunctionPointer(std::string const& libName, std::string const& funcName)
+    {
+        void* handle = getHandle(libName);
+        void* funcPtr = dlSym(handle, funcName.c_str());
+        return reinterpret_cast<FunctionT>(funcPtr);
+    }
+
     ~DynLibLoader();
 
     DynLibLoader() = default;
@@ -517,6 +606,27 @@ template <typename... Args>
         return func(std::forward<Args>(args)...);
     }
     TLLM_THROW("Unknown backend name.");
+}
+
+using InitThreadLoggerWithoutCudaFn = bool (*)(int level, int rank) noexcept;
+
+/// @brief Resolve the optional C-ABI helper exported by transfer-agent wrapper DSOs to initialize their
+/// thread-local common::Logger on a helper thread without invoking CUDA APIs. Uses dlsym rather than a
+/// BaseTransferAgent virtual method so older dlopen wrapper plugins remain ABI-compatible.
+[[nodiscard]] inline InitThreadLoggerWithoutCudaFn tryGetTransferAgentHelperLoggerInit(std::string const& backend)
+{
+    auto& loader = DynLibLoader::getInstance();
+    if (backend == "nixl")
+    {
+        return loader.tryGetFunctionPointer<InitThreadLoggerWithoutCudaFn>(
+            "libtensorrt_llm_nixl_wrapper.so", "initNixlWrapperThreadLoggerWithoutCuda");
+    }
+    if (backend == "mooncake")
+    {
+        return loader.tryGetFunctionPointer<InitThreadLoggerWithoutCudaFn>(
+            "libtensorrt_llm_mooncake_wrapper.so", "initMooncakeWrapperThreadLoggerWithoutCuda");
+    }
+    return nullptr;
 }
 
 } // namespace tensorrt_llm::executor::kv_cache

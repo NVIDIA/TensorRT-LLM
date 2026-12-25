@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import copy
 from abc import ABC
 from enum import Enum
@@ -6,11 +8,13 @@ from typing import Any, Generator, List, Mapping, Optional, Sequence, Tuple
 import torch
 from torch.nn import functional as F
 
-from tensorrt_llm.executor.result import GenerationResult
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.logger import logger
 from tensorrt_llm.scaffolding.math_utils import get_digit_majority_vote_result
-from tensorrt_llm.scaffolding.task import (AssistantMessage, ChatTask,
-                                           GenerationTask, MCPCallTask, Task,
+from tensorrt_llm.scaffolding.task import (REQUEST_METADATA_FIELDS,
+                                           AssistantMessage, ChatTask,
+                                           GenerationTask, MCPCallTask,
+                                           StreamGenerationTask, Task,
                                            ToolMessage)
 
 
@@ -34,12 +38,19 @@ class Controller(ABC):
 
 
 class ParallelProcess:
+    """Stream branch outputs by default.
+
+    Set publish_output=False for candidates that require selection.
+    """
 
     def __init__(self,
                  controllers: List[Controller],
                  tasks_list: List[List[Task]],
                  kwargs_list: List[Mapping[str, Any]],
-                 branch_paths: Optional[Sequence[Sequence[int]]] = None):
+                 branch_paths: Optional[Sequence[Sequence[int]]] = None,
+                 *,
+                 publish_output: bool = True) -> None:
+        self.publish_output = publish_output
         self.sub_gens = []
         for controller, tasks, kwargs in zip(controllers, tasks_list,
                                              kwargs_list):
@@ -54,8 +65,11 @@ class ParallelProcess:
         cls,
         sub_gens: Sequence[Generator],
         branch_paths: Optional[Sequence[Sequence[int]]] = None,
+        *,
+        publish_output: bool = True,
     ) -> "ParallelProcess":
         obj = cls.__new__(cls)
+        obj.publish_output = publish_output
         obj.sub_gens = list(sub_gens)
         obj.branch_paths = cls._normalize_branch_paths(branch_paths)
         obj._validate_branch_paths()
@@ -87,7 +101,7 @@ class NativeGenerationController(Controller):
         if sampling_params is None:
             sampling_params = {}
         for key, value in list(sampling_params.items()):
-            if key not in GenerationTask.__annotations__:
+            if key not in GenerationTask.__annotations__ or key in REQUEST_METADATA_FIELDS:
                 logger.warning(
                     f"{key} is not a supported field for GenerationTask")
                 sampling_params.pop(key)
@@ -98,6 +112,10 @@ class NativeGenerationController(Controller):
     def process(self, tasks: List[Task], **kwargs):
         for task in tasks:
             task.worker_tag = self.WorkerTag.GENERATION
+            if isinstance(task, GenerationTask) and not (
+                    isinstance(task, StreamGenerationTask)
+                    and task.request_handle is not None):
+                task.clear_request_metadata()
             for key, value in self.sampling_params.items():
                 if getattr(task, key) is None:
                     setattr(task, key, value)
@@ -112,7 +130,7 @@ class NativeChatController(NativeGenerationController):
     def __init__(self, sampling_params: dict = None, streaming: bool = False):
         super().__init__(sampling_params, streaming)
 
-    def process(self, tasks: List[Task], **kwargs):
+    def process(self, tasks: list[GenerationTask], **kwargs):
         chat_tasks = [
             ChatTask.create_from_prompt(task.input_str) for task in tasks
         ]
@@ -180,7 +198,7 @@ class PRMController(NativeRewardController):
         score = probs[-1, 1].item()
         return score
 
-    def process(self, tasks: List[Task], **kwargs):
+    def process(self, tasks: list[GenerationTask], **kwargs):
         reward_tasks = []
         for task in tasks:
             if self.split_steps:
@@ -269,7 +287,7 @@ class ChatWithMCPController(Controller):
         return chat_task.create_scaffolding_output()
 
     # [ChatTask] -> [ChatTask]
-    def process(self, tasks: List[Task], **kwargs):
+    def process(self, tasks: list[ChatTask], **kwargs):
         assert len(tasks) == 1, "ChatWithMCPController only supports one task"
         chat_task = tasks[0]
         for _ in range(self.max_iterations):
@@ -327,7 +345,7 @@ class MajorityVoteController(Controller):
                                       self.default_sample_num)
 
     def process(self,
-                tasks: List[Task],
+                tasks: list[GenerationTask],
                 sample_num: int = 1,
                 generation_kwargs: dict = {},
                 majority_vote_kwargs: dict = {}):
@@ -335,22 +353,30 @@ class MajorityVoteController(Controller):
         generation_controllers = [
             self.generation_controller.clone() for _ in range(sample_num)
         ]
-        tasks_list = [copy.deepcopy(tasks) for _ in range(sample_num)]
+        tasks_list = [[task.copy_for_generation() for task in tasks]
+                      for _ in range(sample_num)]
         generation_kwargs_list = [
             copy.deepcopy(generation_kwargs) for _ in range(sample_num)
         ]
 
-        yield ParallelProcess(generation_controllers, tasks_list,
-                              generation_kwargs_list)
+        yield ParallelProcess(generation_controllers,
+                              tasks_list,
+                              generation_kwargs_list,
+                              publish_output=False)
 
+        tasks_list = [
+            batch for batch in tasks_list
+            if not batch[0].worker_failed and batch[0].output_str is not None
+        ]
+        if not tasks_list:
+            raise RuntimeError("No generation succeeded for majority voting.")
         majority_index, majority_answer = self.majority_vote(
             tasks_list, **majority_vote_kwargs)
 
         assert isinstance(majority_answer, str), "majority_vote failed"
-        # The task returned by majority vote does not have output_tokens and logits.
-        tasks[0].output_str = tasks_list[majority_index][0].output_str
+        tasks[0].copy_output_from(tasks_list[majority_index][0])
 
-    def majority_vote(self, candidates_tasks: List[List[Task]],
+    def majority_vote(self, candidates_tasks: list[list[GenerationTask]],
                       **kwargs) -> Tuple[int, str]:
         candidates = [tasks[0].output_str for tasks in candidates_tasks]
         return get_digit_majority_vote_result(candidates)
@@ -361,7 +387,7 @@ class BestOfNController(Controller):
 
     def __init__(self,
                  generation_controller: Controller,
-                 reward_controller: Controller,
+                 reward_controller: NativeRewardController,
                  default_sample_num: int = 4):
         super().__init__()
         self.generation_controller = generation_controller
@@ -375,7 +401,7 @@ class BestOfNController(Controller):
                                  self.default_sample_num)
 
     def process(self,
-                tasks: List[Task],
+                tasks: list[GenerationTask],
                 sample_num: int = 4,
                 generation_kwargs: dict = {},
                 reward_kwargs: dict = {},
@@ -388,12 +414,21 @@ class BestOfNController(Controller):
             self.generation_controller for _ in range(sample_num)
         ]
         generation_kwargs_list = [generation_kwargs for _ in range(sample_num)]
-        generation_tasks = [copy.deepcopy(task) for _ in range(sample_num)]
+        generation_tasks = [
+            task.copy_for_generation() for _ in range(sample_num)
+        ]
 
         yield ParallelProcess(generation_controllers,
                               [[t] for t in generation_tasks],
-                              generation_kwargs_list)
+                              generation_kwargs_list,
+                              publish_output=False)
 
+        generation_tasks = [
+            candidate for candidate in generation_tasks
+            if not candidate.worker_failed and candidate.output_str is not None
+        ]
+        if not generation_tasks:
+            raise RuntimeError("No generation succeeded for scoring.")
         yield from self.reward_controller.process(generation_tasks,
                                                   **reward_kwargs)
 
@@ -407,8 +442,9 @@ class BestOfNController(Controller):
 
         best_task, best_idx = self.select_best(generation_tasks, reward_values,
                                                **select_best_kwargs)
-        task.result = best_task.result
+        task.copy_output_from(best_task)
 
-    def select_best(self, tasks: List[Task], reward_values, **kwargs) -> Task:
+    def select_best(self, tasks: list[GenerationTask], reward_values,
+                    **kwargs) -> tuple[GenerationTask, int]:
         max_index = torch.argmax(torch.tensor(reward_values)).item()
         return tasks[max_index], max_index

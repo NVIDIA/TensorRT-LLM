@@ -17,8 +17,9 @@
 #include <gtest/gtest.h>
 
 #include "tensorrt_llm/common/cudaUtils.h"
-#include "tensorrt_llm/kernels/moeLoadBalance/moeLoadBalanceKernels.h"
+#include "tensorrt_llm/kernels/moe/loadBalance/moeLoadBalanceKernels.h"
 #include "tensorrt_llm/runtime/moeLoadBalancer/moeLoadBalancer.h"
+#include <algorithm>
 #include <cstdlib>
 
 using namespace tensorrt_llm::runtime;
@@ -810,9 +811,19 @@ protected:
         // Verify according to expectations
         if (shouldBeUpdated)
         {
-            // In some cases (e.g., optimal allocation didn't change), weights might not change; this is just a weak
-            // check EXPECT_TRUE(hasChanged) << "Layer " << layerId << ", Slot " << slotId << " weights should have been
-            // updated but weren't at iter " << iterId;
+            auto const& oldRankExpertIds = mLayers[layerId]->getPlacementCpuInfo()->oldRankExpertIds;
+            ASSERT_LT(GetParam().epRank, static_cast<int>(oldRankExpertIds.size()));
+            ASSERT_LT(slotId, static_cast<int>(oldRankExpertIds[GetParam().epRank].size()));
+            int const assignedExpertId = oldRankExpertIds[GetParam().epRank][slotId];
+            ASSERT_GE(assignedExpertId, 0)
+                << "Layer " << layerId << ", Slot " << slotId << " has invalid assigned expert at iter " << iterId;
+            ASSERT_LT(assignedExpertId, GetParam().expertCount)
+                << "Layer " << layerId << ", Slot " << slotId << " has out-of-range assigned expert at iter " << iterId;
+            float const* expectedHostWeight
+                = static_cast<float const*>(mAllHostWeights[layerId][assignedExpertId].mWeightPtr);
+            EXPECT_TRUE(std::equal(currentWeight.begin(), currentWeight.end(), expectedHostWeight))
+                << "Layer " << layerId << ", Slot " << slotId << " weights do not match assigned expert "
+                << assignedExpertId << " at iter " << iterId;
         }
         else
         {
@@ -856,13 +867,23 @@ protected:
             moeWaitSignalForGpuStageForTest(signal, &statisticEnabled);
 
             // Get current iteration ID from the signal
-            int64_t gpuIterId = signal->stepAndOwner >> 2;
+            int64_t gpuIterId
+                = (signal->stepAndOwner & tensorrt_llm::kernels::MoeLoadBalanceSingleLayerSignal::kStepMask) >> 2;
 
             // 2. Verify the obtained signal values
             EXPECT_EQ(gpuIterId, iterId) << "Layer " << layerId << " has wrong iterId: " << gpuIterId << " vs expected "
                                          << iterId;
             EXPECT_EQ(statisticEnabled != 0, expectedStatisticEnabled)
                 << "Layer " << layerId << " statistic enabled mismatch at iteration " << iterId;
+            int const lastLayerId = static_cast<int>(mLayers.size()) - 1;
+            bool const expectedHandsBack = layerId == 0 || layerId == lastLayerId
+                || (expectedUpdateWeightsEnabled
+                    && std::find(expectedUpdatedLayers.begin(), expectedUpdatedLayers.end(), layerId)
+                        != expectedUpdatedLayers.end());
+            bool const actualHandsBack
+                = (signal->stepAndOwner & tensorrt_llm::kernels::MoeLoadBalanceSingleLayerSignal::kSkipCpuStage) == 0;
+            EXPECT_EQ(actualHandsBack, expectedHandsBack)
+                << "Layer " << layerId << " kSkipCpuStage mismatch at iteration " << iterId;
 
             // If not the first iteration, verify the current layer's weight updates from the previous iteration
             if (mLastIterId >= 0)
@@ -1033,11 +1054,11 @@ TEST_P(MoeLoadBalancerTest, MultiLayerTest)
         cudaDeviceSynchronize();
     }
 
+    // Normal shutdown of the load balancer so pending last-iteration updates finish before final verification
+    mLoadBalancer->shutdown();
+
     // At the end of the test, verify load balancing
     verifyLastIterationWeightUpdates(param);
-
-    // Normal shutdown of the load balancer
-    mLoadBalancer->shutdown();
 
     mLoadBalancer.reset();
 }
@@ -1130,4 +1151,26 @@ INSTANTIATE_TEST_SUITE_P(MoeLoadBalancerTests, MoeLoadBalancerTest,
                 {true, true},   // Iteration 19: Enable statistics and updates
                 {true, true},   // Iteration 20: Enable statistics and updates
                 {true, true}    // Iteration 21: Enable statistics and updates
+            }},
+
+        // Scenario 5: Four-layer model, lupi=1 wrapping across multiple full cycles
+        MoeLoadBalancerTestParam{16, // expertCount
+            2,                       // topK
+            0,                       // epRank
+            4,                       // epSize
+            4,                       // slotCountPerRank
+            4,                       // numLayers
+            1,                       // layerUpdatesPerIter
+            0,                       // warmUpIters
+            {
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
             }}));

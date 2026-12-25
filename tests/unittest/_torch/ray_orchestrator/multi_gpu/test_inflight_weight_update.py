@@ -31,6 +31,7 @@ entries whose KV cache has just been freed -- by asserting that:
 """
 
 import asyncio
+import threading
 from typing import List, Optional, Tuple
 
 import pytest
@@ -45,6 +46,8 @@ from utils.torch_ref import RefHFModel
 from utils.util import skip_pre_hopper
 
 from tensorrt_llm import AsyncLLM
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.executor.ray.utils import control_action_decorator
 from tensorrt_llm.llmapi import KvCacheConfig, SamplingParams
 from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
@@ -65,14 +68,65 @@ class InflightUpdateWorkerExtension(WorkerExtension):
     soon as a fetched batch contains the control sentinel, instead of waiting for
     the engine to drain. The body is inherited unchanged from
     ``WorkerExtension.update_weights``.
+
+    Also exposes a worker-side readiness signal and scheduling hold so the test
+    proves at least one generation request stays open across both the weight
+    reload and the finalize prefix-cache reset rather than relying on sleep.
     """
 
+    def arm_inflight_hold(self) -> None:
+        self._inflight_ready = threading.Event()
+        self._orig_schedule = self.engine._schedule
+
+        def _gated_schedule():
+            kv_mgr = self.engine.kv_cache_manager
+            has_open_gen = any(
+                req.state == LlmRequestState.GENERATION_IN_PROGRESS
+                and req.py_request_id in kv_mgr.kv_cache_map
+                for req in self.engine.active_requests
+            )
+            if has_open_gen:
+                self._inflight_ready.set()
+                return ScheduledRequests(), [], 0
+            return self._orig_schedule()
+
+        self.engine._schedule = _gated_schedule
+
+    def wait_for_inflight_ready(self, timeout: float = 30.0) -> int:
+        if not self._inflight_ready.wait(timeout=timeout):
+            raise TimeoutError(
+                f"Timed out after {timeout}s waiting for in-flight requests to enter generation"
+            )
+        return len(self.engine.kv_cache_manager.kv_cache_map)
+
+    def release_inflight_hold(self) -> None:
+        orig_schedule = getattr(self, "_orig_schedule", None)
+        if orig_schedule is not None:
+            self.engine._schedule = orig_schedule
+            del self._orig_schedule
+
     @control_action_decorator(drain=False)
-    def update_weights(self, ipc_handles: Optional[dict] = None):
+    def update_weights(self, ipc_handles: Optional[dict] = None) -> int:
         # Call the raw, undecorated body of the base implementation. Invoking
         # ``super().update_weights(...)`` directly would re-enter the drain=True
         # control_action context manager and nest control actions.
-        return WorkerExtension.update_weights.__wrapped__(self, ipc_handles)
+        kv_mgr = self.engine.kv_cache_manager
+        open_caches_before = len(kv_mgr.kv_cache_map)
+        assert open_caches_before > 0, (
+            "Expected at least one open KV cache when non-draining update_weights runs"
+        )
+        try:
+            WorkerExtension.update_weights.__wrapped__(self, ipc_handles)
+        finally:
+            if ipc_handles is None:
+                self.release_inflight_hold()
+        if ipc_handles is None:
+            open_caches_after = len(kv_mgr.kv_cache_map)
+            assert open_caches_after == open_caches_before, (
+                f"Expected open KV caches to survive prefix cache reset "
+                f"({open_caches_before} before, {open_caches_after} after)"
+            )
+        return open_caches_before
 
 
 async def _run_generate_async(
@@ -98,7 +152,7 @@ async def _run_generate_async(
 @pytest.mark.asyncio
 @skip_pre_hopper
 async def test_inflight_weight_update():
-    model_dir = str(llm_models_root() / "llama-models-v2/TinyLlama-1.1B-Chat-v1.0")
+    model_dir = str(llm_models_root() / "Qwen3/Qwen3-0.6B")
     num_hidden_layers = 1
 
     # Reference HF model providing the "new" weights via CUDA IPC handles.
@@ -114,27 +168,18 @@ async def test_inflight_weight_update():
     prompts = [tokenizer.encode(p) for p in prompts_texts]
     del tokenizer
 
-    # Block reuse MUST stay disabled here, otherwise Phase D reuses KV blocks
-    # that were computed under the old (dummy) weights and the logits check
-    # fails. The reason is *when* blocks are registered into the reuse pool --
-    # there are two registration points, and one of them happens AFTER the
-    # post-update reset_prefix_cache():
-    #
-    #   1. When prefill finishes, store_context_blocks() registers the prompt's
-    #      KV blocks (computed under the old weights at t~0). The finalize step
-    #      update_weights(None) -> reset_prefix_cache() clears these.
-    #   2. When a request COMPLETES, free_resources() -> removeSequence() calls
-    #      releaseBlocks(seq, llmRequest) (because reuse is on) and re-registers
-    #      the whole sequence -- including those old-weight prompt blocks -- back
-    #      into the reuse pool.
-    #
-    # The in-flight requests only complete in Phase C, i.e. AFTER the Phase B
-    # reset, so registration point (2) re-poisons the pool with old-weight
-    # blocks that reset_prefix_cache() can no longer catch. Phase D reuses the
-    # same prompts, hits those stale blocks, and reads dummy-weight KV.
-    # With reuse disabled, removeSequence() calls releaseBlocks(seq, nullopt)
-    # -- blocks are freed but never registered -- so Phase D recomputes cleanly.
-    kv_cache_config = KvCacheConfig(enable_block_reuse=False, free_gpu_memory_fraction=0.1)
+    # Exercise KVCM V2 with block reuse enabled across an in-flight weight
+    # update. Phase B's finalize step (update_weights(None) ->
+    # reset_prefix_cache() -> clear_reusable_blocks()) clears the radix tree
+    # while Phase A's requests are still open and transitions those open caches
+    # to VIRTUAL_STOP so their subsequent commits / completion in Phase C
+    # cannot re-publish pre-refit blocks into the tree. Phase D then recomputes
+    # fresh KV under the new weights and matches the HF reference.
+    kv_cache_config = KvCacheConfig(
+        enable_block_reuse=True,
+        use_kv_cache_manager_v2=True,
+        free_gpu_memory_fraction=0.1,
+    )
 
     async with AsyncLLM(
         model=model_dir,
@@ -145,30 +190,47 @@ async def test_inflight_weight_update():
         kv_cache_config=kv_cache_config,
         model_kwargs={"num_hidden_layers": num_hidden_layers},
     ) as llm:
-        # Phase A: launch long-running generations and keep them in flight
-        # (large max_tokens so they are still GENERATION_IN_PROGRESS when the
-        # weight update fires). Do NOT await yet.
-        inflight_params = SamplingParams(temperature=0, max_tokens=512)
+        # Phase A: arm the worker-side hold, launch generations that cannot exit
+        # early on EOS, and wait for workers to signal that at least one request
+        # has entered GENERATION_IN_PROGRESS with an open KV cache.
+        await llm.collective_rpc("arm_inflight_hold")
+        inflight_max_tokens = 64
+        inflight_params = SamplingParams(
+            temperature=0, max_tokens=inflight_max_tokens, ignore_eos=True
+        )
         inflight_tasks = [
             asyncio.ensure_future(llm.generate_async(p, inflight_params)) for p in prompts
         ]
-        # Give prefill a moment to start so the control sentinel lands behind
-        # in-flight requests rather than an empty engine.
-        await asyncio.sleep(1.0)
+        try:
+            ready_counts = await llm.collective_rpc("wait_for_inflight_ready", args=(30.0,))
+            assert all(count > 0 for count in ready_counts), (
+                f"Expected open KV caches on every worker before refit, got {ready_counts}"
+            )
 
-        # Phase B: update weights while requests are in flight. drain=False, so
-        # the action fires at the next step boundary without draining.
-        ipc_handles = hf_model.get_weight_ipc_handles_serialized([0, 1])
-        await llm.collective_rpc("update_weights", args=(ipc_handles,))
-        # Finalize (process_weights_after_loading + prefix cache reset).
-        await llm.collective_rpc("update_weights", args=(None,))
+            # Phase B: update weights while requests are held open in flight.
+            # drain=False, so each action fires at the next step boundary
+            # without draining; finalize releases the hold only after
+            # reset_prefix_cache() runs with open caches still alive.
+            ipc_handles = hf_model.get_weight_ipc_handles_serialized([0, 1])
+            open_during_load = await llm.collective_rpc("update_weights", args=(ipc_handles,))
+            assert all(count > 0 for count in open_during_load), (
+                f"Expected open KV caches during weight load, got {open_during_load}"
+            )
+            # Finalize (process_weights_after_loading + prefix cache reset).
+            open_during_reset = await llm.collective_rpc("update_weights", args=(None,))
+            assert all(count > 0 for count in open_during_reset), (
+                f"Expected open KV caches during prefix cache reset, got {open_during_reset}"
+            )
+        finally:
+            await llm.collective_rpc("release_inflight_hold")
 
         # Phase C: the in-flight requests must finish without error despite the
         # mid-flight pause/refit. This is the KV-already-freed race guard.
         inflight_outputs = await asyncio.gather(*inflight_tasks)
         for out in inflight_outputs:
-            assert out.outputs[0].token_ids, (
-                "In-flight request returned no tokens after a non-draining weight update"
+            assert len(out.outputs[0].token_ids) == inflight_max_tokens, (
+                "In-flight request did not finish full generation after a non-draining "
+                "weight update"
             )
 
         # Phase D: a fresh generation after the update must match the HF

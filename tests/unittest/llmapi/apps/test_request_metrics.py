@@ -12,10 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
+from unittest.mock import MagicMock
 
 import pytest
+from starlette.responses import StreamingResponse
+from test_common.serve.logging_utils import capture_trtllm_logs
 
+from tensorrt_llm.metrics.perf_utils import _input_processing_observer
+from tensorrt_llm.serve import perf_metrics as perf_metrics_module
+from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
 from tensorrt_llm.serve.perf_metrics import (
     CTX_CHUNK_METRICS_HEADER,
     RETURN_METRICS_HEADER,
@@ -24,13 +31,91 @@ from tensorrt_llm.serve.perf_metrics import (
     START_END_TIME_HEADER,
     STEP_METRICS_HEADER,
     PerfMetricsJsonlWriter,
-    PerfMetricsMiddleware,
     _jsonl_record,
     build_metrics_headers,
     build_metrics_record_from_headers,
     combine_disagg_metrics,
 )
 from tensorrt_llm.serve.scripts.time_breakdown import RequestDataParser
+
+pytestmark = pytest.mark.cpu_only
+
+
+def test_input_metrics_survive_headers_disagg_and_jsonl():
+    record = _record()
+    inputs = {
+        "total": 0.15,
+        "media_load": 0.1,
+        "processor": 0.04,
+        "media_download_image": 0.08,
+        "media_decode_image": 0.02,
+    }
+    record["phases"]["server"]["input_processing_metrics"] = inputs
+    headers = build_metrics_headers([record])
+    assert "server_input_total;dur=150.000000" in headers[SERVER_TIMING_HEADER]
+    ctx = build_metrics_record_from_headers(headers, "ctx", request_id="42")
+    assert ctx["phases"]["ctx"]["input_processing_metrics"] == pytest.approx(inputs)
+    assert _jsonl_record(record)["perf_metrics"]["input_processing_metrics"] == inputs
+    combined = combine_disagg_metrics("1", {"timing_metrics": {}}, ctx, None)
+    assert combined["phases"]["ctx"]["input_processing_metrics"] == pytest.approx(inputs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/health_generate"])
+async def test_input_metrics_are_request_local_and_exported(stream, path):
+    async def app(scope, receive, send):
+        await asyncio.sleep(0)
+        observer = _input_processing_observer.get()
+        await asyncio.to_thread(observer, "decode", scope["seconds"], "image")
+        record = _record()
+        record["phases"]["server"]["input_processing_metrics"] = dict(
+            scope["state"]["input_processing_metrics"]
+        )
+        scope["state"]["perf_metrics_records"].append(record)
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"text/event-stream" if stream else b"application/json")
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"data: [DONE]\n\n" if stream else b"{}"})
+
+    collector = MagicMock()
+    middleware = PerfMetricsMiddleware(
+        app, expose_headers=True, input_processing_observer=collector
+    )
+
+    async def request(seconds):
+        messages = []
+
+        async def capture(message):
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "path": path,
+            "headers": [(RETURN_METRICS_HEADER.encode(), b"1")],
+            "seconds": seconds,
+        }
+        await middleware(scope, None, capture)
+        assert scope["state"]["input_processing_metrics"] == {"media_decode_image": seconds}
+        if stream:
+            data = messages[-1]["body"].split(b"data: ")[-1].strip()
+            headers = json.loads(data)
+        else:
+            headers = {key.decode(): value.decode() for key, value in messages[0]["headers"]}
+        assert (
+            f"server_input_media_decode_image;dur={seconds * 1000:.6f}"
+            in headers[SERVER_TIMING_HEADER]
+        )
+
+    await asyncio.gather(request(0.1), request(0.2))
+    assert collector.call_count == (0 if path == "/health_generate" else 2)
+    assert _input_processing_observer.get() is None
 
 
 def _record(status="complete"):
@@ -74,6 +159,35 @@ def _record(status="complete"):
             }
         },
     }
+
+
+def _record_with_kv_transfer():
+    # _record() carries None for both KV timestamps, which every revision drops, so
+    # it cannot tell a working KV-transfer span from a zeroed one.
+    record = _record()
+    timing = record["phases"]["server"]["timing_metrics"]
+    timing["kv_cache_transfer_start"] = 1.011
+    timing["kv_cache_transfer_end"] = 1.013
+    return record
+
+
+def _disagg_record_from_headers(worker_record):
+    headers = build_metrics_headers([worker_record])
+    return headers, combine_disagg_metrics(
+        "42",
+        {
+            "ctx_server": "ctx:8000",
+            "gen_server": "gen:8000",
+            "timing_metrics": {
+                "server_arrival_time": 0.99,
+                "ctx_dispatch_time": 1.0,
+                "server_first_token_time": 1.03,
+            },
+        },
+        build_metrics_record_from_headers(headers, "ctx", request_id="42"),
+        build_metrics_record_from_headers(headers, "gen", request_id="42"),
+        disagg_request_id=42,
+    )
 
 
 def test_metrics_headers_use_metric_list_syntax():
@@ -156,6 +270,34 @@ def test_time_breakdown_parser_accepts_header_derived_disagg_record():
     assert parsed["disagg_server_arrival_time"] == pytest.approx(0.99)
     assert combined_headers[START_END_TIME_HEADER].count("ctx-start;") == 1
     assert combined_headers[SERVER_TIMING_HEADER].count("ctx_queue;") == 1
+
+
+def test_header_derived_record_keeps_kv_transfer_without_kv_cache_size():
+    # kv_cache_size is worker-local and has no Server-Timing header, so a record
+    # reconstructed from headers never carries it. Gating the KV-transfer timestamps
+    # on kv_cache_size therefore discarded them for every disaggregated request,
+    # zeroing that span; they must be gated on the timestamps themselves.
+    headers, record = _disagg_record_from_headers(_record_with_kv_transfer())
+    assert "server-kv-start;" in headers[START_END_TIME_HEADER]
+
+    gen_timing = record["phases"]["gen"]["timing_metrics"]
+    assert gen_timing["kv_cache_transfer_start"] == pytest.approx(1.011)
+    assert "kv_cache_size" not in gen_timing
+
+    timing = _jsonl_record(record)["gen_perf_metrics"]["perf_metrics"]["timing_metrics"]
+    assert timing["kv_cache_transfer_start"] == pytest.approx(1.011)
+    assert timing["kv_cache_transfer_end"] == pytest.approx(1.013)
+    assert "kv_cache_size" not in timing
+
+
+def test_unpopulated_kv_transfer_timestamps_stay_absent():
+    # The other half of the same gate: an unpopulated timestamp must not be written
+    # as 0.0, or a consumer testing presence reads a zero-width transfer as real.
+    _, record = _disagg_record_from_headers(_record())
+
+    timing = _jsonl_record(record)["gen_perf_metrics"]["perf_metrics"]["timing_metrics"]
+    assert "kv_cache_transfer_start" not in timing
+    assert "kv_cache_transfer_end" not in timing
 
 
 @pytest.mark.asyncio
@@ -342,6 +484,82 @@ async def test_disconnect_after_done_is_ignored():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "propagate_cancellation",
+    [False, True],
+    ids=["starlette_absorbed", "propagated"],
+)
+async def test_record_is_submitted_when_stream_is_cancelled_before_final_body(
+    propagate_cancellation,
+):
+    # Starlette absorbs the cancellation, so the middleware can see the app return
+    # without a final body. It must also preserve a propagated CancelledError.
+    writer = MagicMock(spec=PerfMetricsJsonlWriter)
+    record = _record()
+
+    async def app(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        scope["state"]["perf_metrics_records"].append(record)
+        await send(
+            {
+                "type": "http.response.body",
+                "body": b"data: [DONE]\n\n",
+                "more_body": True,
+            }
+        )
+        if propagate_cancellation:
+            raise asyncio.CancelledError()
+
+    async def discard(message):
+        pass
+
+    middleware = PerfMetricsMiddleware(app, expose_headers=False, writer=writer)
+    if propagate_cancellation:
+        with pytest.raises(asyncio.CancelledError):
+            await middleware({"type": "http", "headers": [], "state": {}}, None, discard)
+    else:
+        await middleware({"type": "http", "headers": [], "state": {}}, None, discard)
+
+    writer.submit.assert_called_once_with(record)
+
+
+@pytest.mark.asyncio
+async def test_record_is_submitted_when_client_disconnects_at_done():
+    writer = MagicMock(spec=PerfMetricsJsonlWriter)
+    record = _record()
+    done_sent = asyncio.Event()
+
+    async def app(scope, receive, send):
+        async def body():
+            yield b'data: "tok"\n\n'
+            scope["state"]["perf_metrics_records"].append(record)
+            yield b"data: [DONE]\n\n"
+            await asyncio.sleep(5)  # Cover the trailer read cancelled by the disconnect.
+
+        await StreamingResponse(body(), media_type="text/event-stream")(scope, receive, send)
+
+    async def receive():
+        await done_sent.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if b"[DONE]" in message.get("body", b""):
+            done_sent.set()
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.3"}, "headers": [], "state": {}}
+    await asyncio.wait_for(
+        PerfMetricsMiddleware(app, expose_headers=False, writer=writer)(scope, receive, send), 2
+    )
+    writer.submit.assert_called_once_with(record)
+
+
+@pytest.mark.asyncio
 async def test_file_middleware_intercepts_detail_headers(tmp_path):
     writer = PerfMetricsJsonlWriter(str(tmp_path), "test")
     await writer.start()
@@ -386,15 +604,83 @@ async def test_file_middleware_intercepts_detail_headers(tmp_path):
     assert saved[0]["time_breakdown_metrics"]["ctx_chunk_metrics"]
 
 
+@pytest.fixture()
+def logged(monkeypatch):
+    """Capture warnings and errors emitted by the TRT-LLM logger."""
+    with capture_trtllm_logs(monkeypatch) as messages:
+        yield messages
+
+
 @pytest.mark.asyncio
-async def test_jsonl_writer_drops_only_malformed_record(tmp_path):
+async def test_jsonl_writer_drops_only_malformed_record(tmp_path, logged):
     writer = PerfMetricsJsonlWriter(str(tmp_path), "test")
     await writer.start()
-    writer.submit({"phases": {}})
+    writer.submit({"phases": {}})  # _jsonl_record raises KeyError('server')
     writer.submit(_record())
     await writer.close()
 
-    output_file = next(tmp_path.glob("perf_metrics-test-*.jsonl"))
-    records = [json.loads(line) for line in output_file.read_text().splitlines()]
     assert writer.dropped_records == 1
-    assert records[0]["request_id"] == 42
+    assert _written_request_ids(tmp_path) == [42]
+    assert [level for level, _ in logged] == ["WARNING"], (
+        "a record the schema cannot shape is malformed: a warning, not an error with a traceback"
+    )
+    assert "Dropped malformed performance metrics record: 'server'" in logged[0][1]
+
+
+def _written_request_ids(tmp_path):
+    output_file = next(tmp_path.glob("perf_metrics-test-*.jsonl"))
+    return [json.loads(line)["request_id"] for line in output_file.read_text().splitlines()]
+
+
+class TestJsonlWriterSurvival:
+    """An unexpected perf-metrics serialization failure drops the record, never the writer task."""
+
+    @pytest.mark.asyncio
+    async def test_a_record_failing_unexpectedly_is_dropped_not_fatal(self, tmp_path, logged):
+        writer = PerfMetricsJsonlWriter(str(tmp_path), "test")
+        await writer.start()
+        # A phase that is not a mapping makes serialization raise AttributeError.
+        writer.submit(
+            {
+                "schema_version": 1,
+                "request_id": "1",
+                "status": "complete",
+                "phases": {"server": "not-a-mapping"},
+            }
+        )
+        writer.submit(_record())
+        await writer.close()
+
+        assert _written_request_ids(tmp_path) == [42], (
+            "a record that fails to serialize must be dropped alone; the records after it "
+            "must still be written"
+        )
+        assert writer.dropped_records == 1
+        assert any(level == "ERROR" and "AttributeError" in message for level, message in logged)
+
+
+class TestPerfMetricsJsonlWriterConfiguration:
+    """PerfMetricsJsonlWriter is a configuration of the shared JSONL record writer.
+
+    These pin the queue and batch sizes it hands the shared writer.
+    """
+
+    @pytest.mark.asyncio
+    async def test_sixty_four_records_are_appended_per_write(self, tmp_path, monkeypatch):
+        writer = PerfMetricsJsonlWriter(str(tmp_path), "test")
+        assert writer._queue.maxsize == perf_metrics_module._WRITER_QUEUE_SIZE
+        await writer.start()
+        appends = []
+        real_write = writer._write
+
+        def counting_write(data):
+            appends.append(data.count("\n"))
+            real_write(data)
+
+        monkeypatch.setattr(writer, "_write", counting_write)
+        for _ in range(65):  # all queued before the drain task first runs: 64 + 1
+            writer.submit(_record())
+        await writer.close()
+
+        assert appends == [64, 1]
+        assert _written_request_ids(tmp_path) == [42] * 65

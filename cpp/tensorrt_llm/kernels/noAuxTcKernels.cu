@@ -18,12 +18,15 @@
 #include "moeTopKFuncs.cuh"
 #include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/cudaTypeUtils.cuh"
+#include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/noAuxTcKernels.h"
 #include "tensorrt_llm/kernels/quantization.cuh"
 #include <cmath>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#include <cstdlib>
+#include <type_traits>
 
 namespace cg = cooperative_groups;
 using namespace tensorrt_llm::common;
@@ -46,8 +49,147 @@ static __device__ inline float sigmoid_accurate(float x)
     return 0.5f * tanhf(0.5f * x) + 0.5f;
 }
 
+// Warp-wide max of a 32-bit unsigned value: one redux.sync on SM100+, shuffle tree elsewhere.
+static __device__ __forceinline__ uint32_t warpMaxU32(cg::thread_block_tile<WARP_SIZE> const& warp, uint32_t v)
+{
+    if constexpr (reduce_topk::kTLLM_GEN_HAS_FAST_REDUX)
+    {
+        uint32_t r;
+        asm("redux.sync.max.u32 %0, %1, 0xffffffff;\n" : "=r"(r) : "r"(v));
+        return r;
+    }
+    else
+    {
+        return cg::reduce(warp, v, cg::greater<uint32_t>{});
+    }
+}
+
+// One arg-max round over the warp's key slots (keys as produced by TopKRedType<float>::makeCmpVal:
+// high word = order-preserving value bits, low 16 bits = 65535 - expert index, so "larger key" means
+// "larger value, then smaller index" — the same total order the iterated reduceTopK used). The winner
+// is removed from the slot that held it (slot := 0, below every real key). Two 32-bit warp maxima
+// replace the previous 64-bit shuffle reduction.
+template <int N>
+static __device__ __forceinline__ uint64_t warpArgMaxRound(
+    cg::thread_block_tile<WARP_SIZE> const& warp, uint64_t (&slot)[N])
+{
+    uint64_t best = slot[0];
+#pragma unroll
+    for (int ii = 1; ii < N; ++ii)
+    {
+        best = slot[ii] > best ? slot[ii] : best;
+    }
+    uint32_t const bestHi = static_cast<uint32_t>(best >> 32);
+    uint32_t const hi = warpMaxU32(warp, bestHi);
+    uint32_t const lo = warpMaxU32(warp, bestHi == hi ? static_cast<uint32_t>(best & 0xFFFFu) : 0u);
+    uint64_t const winner = (static_cast<uint64_t>(hi) << 32) | lo;
+#pragma unroll
+    for (int ii = 0; ii < N; ++ii)
+    {
+        slot[ii] = slot[ii] == winner ? uint64_t{0} : slot[ii];
+    }
+    return winner;
+}
+
+// The routed scaling factor as a float when it is a float with at most 20 significant bits (the low 4 mantissa bits
+// zero) between 2^-20 and 2^20. Decided from the bits of the double, so no FP64 instruction runs.
+static __device__ __forceinline__ bool scalingFactorAsShortFloat(double factor, float& factorFloat)
+{
+    uint64_t const bits = static_cast<uint64_t>(__double_as_longlong(factor));
+    int const exponent = static_cast<int>((bits >> 52) & 0x7FFU) - 1023;
+    uint64_t const mantissa = bits & ((uint64_t{1} << 52) - 1);
+    factorFloat
+        = __uint_as_float((static_cast<uint32_t>(exponent + 127) << 23) | static_cast<uint32_t>(mantissa >> 29));
+    bool const shortMantissa = (mantissa & ((uint64_t{1} << 33) - 1)) == 0;
+    bool const inRange = exponent >= -20 && (exponent < 20 || (exponent == 20 && mantissa == 0));
+    return (bits >> 63) == 0 && shortMantissa && inRange;
+}
+
+// The routing weight static_cast<float>(s * c / (S + 1e-20)) evaluated in double, with s the expert's sigmoid score,
+// S the sum of the selected scores and c the routed scaling factor.
+static __device__ __noinline__ float noAuxTcRoutingWeightFp64(float s, float S, double c)
+{
+    return static_cast<float>(s * c / (S + 1e-20));
+}
+
+// noAuxTcRoutingWeightFp64 without FP64 instructions on the common path: on Rubin an FP64 instruction drops the SM
+// clock of its GPC to about 1 GHz, recovering over tens of microseconds, which slows the kernels that follow. When c
+// is a float with at most 20 significant bits, S >= 2^-13 and s * c >= 2^-60, the double expression is the float
+// rounding of the exact quotient s * c / S: s * c is exact in double, S + 1e-20 rounds to S, and a quotient of these
+// operands that is not itself a float rounding boundary lies at least 2^-49 relative from one, farther than rounding to
+// double can move it. The quotient comes from an exact two-float product, a correctly rounded division and its exact
+// remainder (no intermediate is subnormal); it is returned when it lies more than 2^-20 ulp inside its rounding
+// interval and is not a power of two. Otherwise the FP64 expression runs, out of line.
+static __device__ __forceinline__ float noAuxTcRoutingWeight(float s, float S, double c)
+{
+    float cFloat;
+    if (scalingFactorAsShortFloat(c, cFloat) && S >= 0x1p-13f)
+    {
+        float const pHi = __fmul_rn(s, cFloat);
+        if (pHi >= 0x1p-60f)
+        {
+            float const pLo = __fmaf_rn(s, cFloat, -pHi);
+            float const q = __fdiv_rn(pHi, S);
+            float const r = __fmaf_rn(-q, S, pHi);
+            float const e = __fdiv_rn(__fadd_rn(r, pLo), S);
+            float const y = __fadd_rn(q, e);
+            uint32_t const bits = __float_as_uint(y);
+            if ((bits & 0x7FFFFFU) != 0 && (bits & 0x7F800000U) != 0x7F800000U)
+            {
+                float const ulp = __uint_as_float(bits & 0x7F800000U) * 0x1p-23f;
+                float const g = __fsub_rn(e, __fsub_rn(y, q));
+                if (fabsf(g) < 0.5F * ulp - 0x1p-20f * ulp)
+                {
+                    return y;
+                }
+            }
+        }
+    }
+    return noAuxTcRoutingWeightFp64(s, S, c);
+}
+
+// Whether invokeNoAuxTc picks the noAuxTcRoutingWeight kernels for float weights: on SM107 only, where the FP64
+// clock drop applies; TRTLLM_DISABLE_NOAUX_TC_FP32_WEIGHT=1 keeps the FP64 expression there too.
+static bool noAuxTcFp32WeightEnabled()
+{
+    static bool const enabled
+        = tensorrt_llm::common::getSMVersion() == 107 && !getBoolEnv("TRTLLM_DISABLE_NOAUX_TC_FP32_WEIGHT");
+    return enabled;
+}
+
+// Stores lane laneIdx's routing weight and expert index when laneIdx < topk. Fp32Weight forms the weight with
+// noAuxTcRoutingWeight; only the storing lanes form one, since a zero score would take the FP64 path.
+template <bool Fp32Weight, typename OutputT, typename IdxT>
+__device__ __forceinline__ void storeTopkWeight(int32_t laneIdx, int64_t topk, int32_t expertIdx, float scoreNorm,
+    float redNorm, double routedScalingFactor, OutputT* topkValues, IdxT* topkIndices)
+{
+    if constexpr (Fp32Weight)
+    {
+        if (laneIdx < topk)
+        {
+            topkValues[laneIdx] = noAuxTcRoutingWeight(scoreNorm, redNorm, routedScalingFactor);
+            topkIndices[laneIdx] = expertIdx;
+        }
+    }
+    else
+    {
+        auto finalScore = static_cast<OutputT>(scoreNorm * routedScalingFactor / (redNorm + 1e-20));
+        if (laneIdx < topk)
+        {
+            topkValues[laneIdx] = static_cast<OutputT>(finalScore);
+            topkIndices[laneIdx] = expertIdx;
+        }
+    }
+}
+
+// SmallBatch selects the ungrouped implementation: true = two-level parallel top-k (all warps, redux.sync)
+// that minimizes per-CTA latency for decode batches; false = the original single-warp iterated
+// reduceTopK, which issues fewer instructions and wins once thousands of CTAs saturate the GPU
+// (prefill). Both produce bit-identical results; invokeNoAuxTc picks by token count.
+// Fp32Weight forms the routing weights with noAuxTcRoutingWeight (the same weights bit for bit; OutputT float only).
 template <typename InputT, typename BiasT, typename OutputT, typename IdxT, int MaxNumExperts, bool UseGroups,
-    int MaxNumTopExperts = DefaultMaxNumTopExperts, int MaxNumTopGroups = DefaultMaxNumTopGroups>
+    int MaxNumTopExperts = DefaultMaxNumTopExperts, int MaxNumTopGroups = DefaultMaxNumTopGroups,
+    bool SmallBatch = true, bool Fp32Weight = false>
 __device__ __forceinline__ void deepseek_v3_topk_block(InputT* scores, OutputT* topkValues, IdxT* topkIndices,
     BiasT* routingBias, int64_t const numTokens, int64_t const numGroup, int64_t const topkGroup, int64_t const topk,
     int64_t const numExperts, int64_t const numExpertsPerGroup, double const routedScalingFactor, int64_t tokenIdx)
@@ -137,8 +279,9 @@ __device__ __forceinline__ void deepseek_v3_topk_block(InputT* scores, OutputT* 
             }
         }
     }
-    else
+    else if constexpr (!SmallBatch)
     {
+        // Original ungrouped implementation (throughput regime): warp 0 runs the iterated reduceTopK.
         for (int e = threadIdx.x; e < numExperts; e += blockDim.x)
         {
             auto scoreIdx = tokenIdx * static_cast<int64_t>(numExperts) + e;
@@ -172,18 +315,135 @@ __device__ __forceinline__ void deepseek_v3_topk_block(InputT* scores, OutputT* 
             int32_t expertIdx = laneIdx < topk ? topExperts[laneIdx] : MaxNumExperts - 1;
             float scoreNorm = laneIdx < topk ? smemScoreSigmoid[expertIdx] : 0.F;
             auto redNorm = cg::reduce(warp, scoreNorm, cg::plus<float>{});
-            auto finalScore = static_cast<OutputT>(scoreNorm * routedScalingFactor / (redNorm + 1e-20));
+            storeTopkWeight<Fp32Weight>(
+                laneIdx, topk, expertIdx, scoreNorm, redNorm, routedScalingFactor, topkValues, topkIndices);
+        }
+    }
+    else
+    {
+        // Ungrouped (n_group == 1, e.g. Kimi K3: 896 experts / top-16): two-level parallel top-k.
+        //
+        // The previous implementation had warp 0 alone run Sort<MaxNumExperts/32> per lane followed by
+        // `topk` serial 64-bit shuffle reductions while the other warps idled, and its phase 1 issued
+        // the per-thread global loads one dependent iteration at a time -- ~6.8 us per CTA for the
+        // 1024-expert tier on B200; with one CTA per token that latency is fully exposed at small
+        // decode batches. Here:
+        //   phase 1: every thread prefetches all its scores/bias (one round of load latency), then
+        //            writes the sigmoid and the packed (value, index) key of reduce_topk (a strict total
+        //            order: higher value first, then lower index);
+        //   phase 2: each 128-expert batch is handled by one warp: `topk` arg-max rounds, each two
+        //            32-bit redux.sync maxima (value word, then index word) instead of a 64-bit shuffle
+        //            tree -- all warps work in parallel;
+        //   phase 3: warp 0 runs the same rounds over the NumBatches*topk candidates.
+        // Every round removes exactly the maximum key under the same total order the old iterated
+        // reduceTopK used, so the selected experts and their order are identical (bit-exact).
+        using RedType = reduce_topk::TopKRedType<float>;
+        using KeyT = typename RedType::TypeCmp;
+        static_assert(std::is_same_v<KeyT, uint64_t>, "float keys are 64-bit");
+        static constexpr int ChunksPerBatch = 4;
+        static constexpr int BatchSize = ChunksPerBatch * WARP_SIZE; // 128 experts per batch
+        static_assert(MaxNumExperts % BatchSize == 0, "MaxNumExperts must be a multiple of 128");
+        static_assert(BatchSize >= MaxNumTopExperts, "a batch must hold at least topk experts");
+        static constexpr int NumBatches = MaxNumExperts / BatchSize;
+        static constexpr int MaxCandPerLane = (NumBatches * MaxNumTopExperts + WARP_SIZE - 1) / WARP_SIZE;
+        // All launchers use blockDim >= 128 (128/256 threads, 448 in the K3 fused kernel).
+        static constexpr int MinBlockDim = 128;
+        static constexpr int MaxItersPhase1 = MaxNumExperts / MinBlockDim;
+        __shared__ KeyT __attribute((aligned(128))) smemKey[MaxNumExperts];
+        __shared__ KeyT __attribute((aligned(128))) smemCand[NumBatches * MaxNumTopExperts];
+
+        int32_t const numWarps = blockDim.x / WARP_SIZE;
+
+        // Phase 1: prefetch, then sigmoid + bias packed into a sortable key. Padding experts get -inf
+        // (never selected unless numExperts < topk, matching the previous behaviour).
+        float scoreArr[MaxItersPhase1];
+        float biasArr[MaxItersPhase1];
+#pragma unroll
+        for (int ii = 0; ii < MaxItersPhase1; ++ii)
+        {
+            int const e = threadIdx.x + ii * blockDim.x;
+            if (e < numExperts)
+            {
+                scoreArr[ii] = static_cast<float>(scores[tokenIdx * static_cast<int64_t>(numExperts) + e]);
+                biasArr[ii] = static_cast<float>(routingBias[e]);
+            }
+        }
+#pragma unroll
+        for (int ii = 0; ii < MaxItersPhase1; ++ii)
+        {
+            int const e = threadIdx.x + ii * blockDim.x;
+            if (e < MaxNumExperts)
+            {
+                float scoreBias = invalidScoreFloat;
+                float scoreSigmoid = 0.F;
+                if (e < numExperts)
+                {
+                    scoreSigmoid = sigmoid_accurate(scoreArr[ii]);
+                    scoreBias = scoreSigmoid + biasArr[ii];
+                }
+                smemScoreSigmoid[e] = scoreSigmoid;
+                smemKey[e] = RedType::makeCmpVal(scoreBias, e);
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: per-batch top-k candidates (one warp per batch, warps loop over batches).
+        for (int b = warpIdx; b < NumBatches; b += numWarps)
+        {
+            KeyT slot[ChunksPerBatch];
+#pragma unroll
+            for (int ii = 0; ii < ChunksPerBatch; ++ii)
+            {
+                slot[ii] = smemKey[b * BatchSize + ii * WARP_SIZE + laneIdx];
+            }
+            for (int kk = 0; kk < topk; ++kk)
+            {
+                KeyT const winner = warpArgMaxRound(warp, slot);
+                if (laneIdx == kk)
+                {
+                    smemCand[b * topk + kk] = winner;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Phase 3 + finalize (warp 0): top-k over the NumBatches * topk candidates; lane kk keeps the
+        // kk-th largest expert, then the normalization is the same arithmetic as before.
+        if (warpIdx == 0)
+        {
+            int32_t const numCand = NumBatches * static_cast<int32_t>(topk);
+            KeyT slot[MaxCandPerLane];
+#pragma unroll
+            for (int ii = 0; ii < MaxCandPerLane; ++ii)
+            {
+                int const c = ii * WARP_SIZE + laneIdx;
+                slot[ii] = c < numCand ? smemCand[c] : KeyT{0};
+            }
+            KeyT myOut = 0;
+            for (int kk = 0; kk < topk; ++kk)
+            {
+                KeyT const winner = warpArgMaxRound(warp, slot);
+                myOut = laneIdx == kk ? winner : myOut;
+            }
+
+            int32_t expertIdx = MaxNumExperts - 1;
+            float scoreNorm = 0.F;
             if (laneIdx < topk)
             {
-                topkValues[laneIdx] = static_cast<OutputT>(finalScore);
-                topkIndices[laneIdx] = expertIdx;
+                float unusedScore;
+                RedType::unpack(unusedScore, expertIdx, myOut);
+                scoreNorm = smemScoreSigmoid[expertIdx];
             }
+            auto redNorm = cg::reduce(warp, scoreNorm, cg::plus<float>{});
+            storeTopkWeight<Fp32Weight>(
+                laneIdx, topk, expertIdx, scoreNorm, redNorm, routedScalingFactor, topkValues, topkIndices);
         }
     }
 }
 
 template <typename InputT, typename BiasT, typename OutputT, typename IdxT, int MaxNumExperts, bool UseGroups,
-    int MaxNumTopExperts = DefaultMaxNumTopExperts, int MaxNumTopGroups = DefaultMaxNumTopGroups>
+    int MaxNumTopExperts = DefaultMaxNumTopExperts, int MaxNumTopGroups = DefaultMaxNumTopGroups,
+    bool SmallBatch = true>
 __global__ void deepseek_v3_topk_kernel(InputT* scores, OutputT* topkValues, IdxT* topkIndices, BiasT* routingBias,
     int64_t const numTokens, int64_t const numGroup, int64_t const topkGroup, int64_t const topk,
     int64_t const numExperts, int64_t const numExpertsPerGroup, double const routedScalingFactor)
@@ -198,12 +458,54 @@ __global__ void deepseek_v3_topk_kernel(InputT* scores, OutputT* topkValues, Idx
             return;
         }
     }
-    deepseek_v3_topk_block<InputT, BiasT, OutputT, IdxT, MaxNumExperts, UseGroups, MaxNumTopExperts, MaxNumTopGroups>(
-        scores, topkValues, topkIndices, routingBias, numTokens, numGroup, topkGroup, topk, numExperts,
+    deepseek_v3_topk_block<InputT, BiasT, OutputT, IdxT, MaxNumExperts, UseGroups, MaxNumTopExperts, MaxNumTopGroups,
+        SmallBatch>(scores, topkValues, topkIndices, routingBias, numTokens, numGroup, topkGroup, topk, numExperts,
         numExpertsPerGroup, routedScalingFactor, blockIdx.x);
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
+}
+
+// deepseek_v3_topk_kernel with the routing weights formed by noAuxTcRoutingWeight: the same outputs, without FP64
+// instructions on the common path.
+template <typename InputT, typename BiasT, typename OutputT, typename IdxT, int MaxNumExperts, bool UseGroups,
+    int MaxNumTopExperts = DefaultMaxNumTopExperts, int MaxNumTopGroups = DefaultMaxNumTopGroups,
+    bool SmallBatch = true>
+__global__ void deepseek_v3_topk_fp32_weight_kernel(InputT* scores, OutputT* topkValues, IdxT* topkIndices,
+    BiasT* routingBias, int64_t const numTokens, int64_t const numGroup, int64_t const topkGroup, int64_t const topk,
+    int64_t const numExperts, int64_t const numExpertsPerGroup, double const routedScalingFactor)
+{
+    static_assert(std::is_same_v<OutputT, float>, "the FP32 routing weight reproduces float weights only");
+    static_assert(!UseGroups, "the FP32 routing weight covers the ungrouped kernels only");
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaGridDependencySynchronize();
+#endif
+    deepseek_v3_topk_block<InputT, BiasT, OutputT, IdxT, MaxNumExperts, UseGroups, MaxNumTopExperts, MaxNumTopGroups,
+        SmallBatch, true>(scores, topkValues, topkIndices, routingBias, numTokens, numGroup, topkGroup, topk,
+        numExperts, numExpertsPerGroup, routedScalingFactor, blockIdx.x);
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+// The top-k kernel of one configuration; with fp32Weight and float weights, the variant whose routing weights avoid
+// FP64 instructions.
+template <typename InputT, typename BiasT, typename OutputT, typename IdxT, int MaxNumExperts, bool UseGroups,
+    int MaxNumTopExperts = DefaultMaxNumTopExperts, int MaxNumTopGroups = DefaultMaxNumTopGroups,
+    bool SmallBatch = true>
+auto selectTopkKernel(bool fp32Weight)
+{
+    auto kernel = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, MaxNumExperts, UseGroups, MaxNumTopExperts,
+        MaxNumTopGroups, SmallBatch>;
+    if constexpr (std::is_same_v<OutputT, float>)
+    {
+        if (fp32Weight)
+        {
+            kernel = &deepseek_v3_topk_fp32_weight_kernel<InputT, BiasT, OutputT, IdxT, MaxNumExperts, UseGroups,
+                MaxNumTopExperts, MaxNumTopGroups, SmallBatch>;
+        }
+    }
+    return kernel;
 }
 
 // K3 decode specialization: CTAs [0, M) route 896 experts to top-16, while
@@ -289,6 +591,13 @@ void invokeNoAuxTc(InputT* scores, BiasT* bias, OutputT* topk_values, IdxT* topk
 
     if (is_single_group || is_multi_group)
     {
+
+        if (num_tokens == 0)
+        {
+            return;
+        }
+
+        bool const fp32Weight = noAuxTcFp32WeightEnabled();
         cudaLaunchConfig_t config;
         auto* kernel_instance = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true>;
         int num_threads = NumDeepseekExperts;
@@ -308,28 +617,48 @@ void invokeNoAuxTc(InputT* scores, BiasT* bias, OutputT* topk_values, IdxT* topk
         }
         else if (is_single_group)
         {
+            // Small batches (decode) use the latency-optimized two-level top-k; large batches keep the
+            // original single-warp implementation (fewer instructions once the GPU is saturated).
+            // Measured on B200 (148 SMs), 896 experts / top-16, kernel-only old -> new: 8 tok 6.84 -> 5.12 us,
+            // 128 tok 8.23 -> 5.70, 192-256 tok -3 %, 384 tok +9 %, 512 tok 10.9 -> 12.3, 8192 tok 94 -> 109.
+            // The break is where CTAs start sharing SMs, so the default crossover is 256 tokens.
+            // TLLM_NOAUX_TC_SMALL_BATCH_MAX_TOKENS overrides it (0 = always the original path).
+            static int const smallBatchMaxTokens = []
+            {
+                char const* env = std::getenv("TLLM_NOAUX_TC_SMALL_BATCH_MAX_TOKENS");
+                return env != nullptr ? std::atoi(env) : 256;
+            }();
+            bool const smallBatch = num_tokens <= smallBatchMaxTokens;
             if (num_experts <= 128)
             {
-                kernel_instance
-                    = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, 128, false, MaxSupportedTopExperts>;
+                kernel_instance = smallBatch ? selectTopkKernel<InputT, BiasT, OutputT, IdxT, 128, false,
+                                      MaxSupportedTopExperts, DefaultMaxNumTopGroups, true>(fp32Weight)
+                                             : selectTopkKernel<InputT, BiasT, OutputT, IdxT, 128, false,
+                                                 MaxSupportedTopExperts, DefaultMaxNumTopGroups, false>(fp32Weight);
                 num_threads = 128;
             }
             else if (num_experts <= 256)
             {
-                kernel_instance
-                    = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, 256, false, MaxSupportedTopExperts>;
+                kernel_instance = smallBatch ? selectTopkKernel<InputT, BiasT, OutputT, IdxT, 256, false,
+                                      MaxSupportedTopExperts, DefaultMaxNumTopGroups, true>(fp32Weight)
+                                             : selectTopkKernel<InputT, BiasT, OutputT, IdxT, 256, false,
+                                                 MaxSupportedTopExperts, DefaultMaxNumTopGroups, false>(fp32Weight);
                 num_threads = 256;
             }
             else if (num_experts <= 512)
             {
-                kernel_instance
-                    = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, 512, false, MaxSupportedTopExperts>;
+                kernel_instance = smallBatch ? selectTopkKernel<InputT, BiasT, OutputT, IdxT, 512, false,
+                                      MaxSupportedTopExperts, DefaultMaxNumTopGroups, true>(fp32Weight)
+                                             : selectTopkKernel<InputT, BiasT, OutputT, IdxT, 512, false,
+                                                 MaxSupportedTopExperts, DefaultMaxNumTopGroups, false>(fp32Weight);
                 num_threads = 256;
             }
             else
             {
-                kernel_instance
-                    = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, 1024, false, MaxSupportedTopExperts>;
+                kernel_instance = smallBatch ? selectTopkKernel<InputT, BiasT, OutputT, IdxT, 1024, false,
+                                      MaxSupportedTopExperts, DefaultMaxNumTopGroups, true>(fp32Weight)
+                                             : selectTopkKernel<InputT, BiasT, OutputT, IdxT, 1024, false,
+                                                 MaxSupportedTopExperts, DefaultMaxNumTopGroups, false>(fp32Weight);
                 num_threads = 256;
             }
         }
@@ -344,8 +673,8 @@ void invokeNoAuxTc(InputT* scores, BiasT* bias, OutputT* topk_values, IdxT* topk
         config.numAttrs = 1;
         config.attrs = attrs;
 
-        cudaLaunchKernelEx(&config, kernel_instance, scores, topk_values, topk_indices, bias, num_tokens, n_group,
-            topk_group, topk, num_experts, num_experts / n_group, routed_scaling_factor);
+        TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel_instance, scores, topk_values, topk_indices, bias,
+            num_tokens, n_group, topk_group, topk, num_experts, num_experts / n_group, routed_scaling_factor));
         sync_check_cuda_error(stream);
     }
     else

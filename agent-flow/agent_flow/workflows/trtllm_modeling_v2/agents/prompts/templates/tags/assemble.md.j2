@@ -1,0 +1,12 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+## Tag `assemble`: target, weights and routing
+
+Account for the checkpoint tensors used by this task and explain deliberate omissions.
+Route only supported deployments to this target; decline unsupported ones with `NoTarget`.
+Size buffers from the engine's limits, not a test workload. Captured paths must not
+synchronize with the host or branch in Python on device data.
+
+Validate with `modeling_v2="require"`. Keep requested switches, score references and
+tolerances intact. If blocked, report the evidence and the missing prerequisite;
+a working call outside its certified shapes is `uncertified`, not a missing entry.

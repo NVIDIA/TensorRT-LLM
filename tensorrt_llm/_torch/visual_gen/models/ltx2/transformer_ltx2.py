@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025–2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 
 # Architecture ported from LTX-2,
 # with compute-heavy components replaced by TRT-LLM optimized modules:
 #   - Linear projections  → tensorrt_llm._torch.modules.linear.Linear
 #   - RMSNorm (QK norm)   → tensorrt_llm._torch.modules.rms_norm.RMSNorm
 #   - FeedForward (MLP)    → tensorrt_llm._torch.modules.mlp.MLP
-#   - Attention backend    → tensorrt_llm._torch.visual_gen.attention_backend
+#   - Attention backend    → tensorrt_llm._torch.visual_gen.attention.backends
 #
 # Architecture-specific components (RoPE, AdaLN, timestep/text embeddings,
 # modality dataclass, transformer args) are ported from LTX-2 and live
@@ -32,14 +32,11 @@ from tqdm import tqdm
 from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod, WeightMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, gelu_tanh
-from tensorrt_llm._torch.visual_gen.attention_backend.parallel import (
-    UlyssesAttention,
-    wrap_parallel_attention,
-)
-from tensorrt_llm._torch.visual_gen.attention_backend.utils import create_attention
+from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
+from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
-from tensorrt_llm._torch.visual_gen.modules.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
+from tensorrt_llm._torch.visual_gen.utils import Modality as TokenModality
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -109,6 +106,9 @@ class LTX2Attention(Attention):
         enable_sequence_parallel: bool = False,
         async_ulysses: bool = False,
         stage2_ulysses_group: Optional["torch_dist.ProcessGroup"] = None,
+        *,
+        modality: TokenModality,
+        kv_modality: TokenModality | None = None,
     ):
         from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 
@@ -119,6 +119,9 @@ class LTX2Attention(Attention):
         self._context_dim = context_dim if context_dim is not None else query_dim
         self.rope_type = rope_type
         self._is_cross_attn = context_dim is not None
+        self._tag_kwargs = {"token_tags": modality}
+        if kv_modality is not None:
+            self._tag_kwargs["kv_token_tags"] = kv_modality
 
         # Async-Ulysses opt-in: interleaves the Q/K/V GEMMs with the all-to-all on a side
         # stream. Gated on enable_sequence_parallel + async_ulysses + ulysses_size > 1.
@@ -195,8 +198,10 @@ class LTX2Attention(Attention):
         # fresh cp wrapper over the SAME cp group (a shared wrapper would carry the
         # wrong head-count metadata and reallocate its shape-keyed buffers across
         # CUDA-graphed topologies).
-        self._attn_default = self.attn
+        self._attn_default = self._attn
+        self._bf16_attn_default = self._bf16_attn
         self._attn_stage2 = self._attn_default
+        self._bf16_attn_stage2 = self._bf16_attn_default
         if stage2_ulysses_group is not None and enable_sp:
             # Inner backend sized like the default stack (local head counts
             # divided by the ulysses group size).
@@ -209,21 +214,10 @@ class LTX2Attention(Attention):
                     f"num_key_value_heads ({H_kv}) divisible by the stage-2 "
                     f"ulysses group size ({s2})"
                 )
-            inner = create_attention(
-                backend=self.attn_backend,
-                layer_idx=self.layer_idx,
+            self._attn_stage2, self._bf16_attn_stage2 = self._create_attention_backends(
+                config,
                 num_heads=H // s2,
-                head_dim=self.head_dim,
                 num_kv_heads=H_kv // s2,
-                quant_config=self.quant_config,
-                dtype=self.dtype,
-                attention_config=config.attention,
-                attention_metadata_state=config.attention_metadata_state,
-                sparse_params=self.sparse_params,
-            )
-            self._attn_stage2 = wrap_parallel_attention(
-                inner,
-                visual_gen_mapping=vgm,
                 enable_sequence_parallel=enable_sp,
                 use_ulysses=True,
                 async_ulysses=self._use_async_ulysses,
@@ -250,8 +244,8 @@ class LTX2Attention(Attention):
         Called only via ``LTXModel.set_ulysses_topology``. A no-op when the two
         stacks alias one instance (no stage2 group, or cfg_size == 1).
         """
-        self._modules.pop("attn", None)
-        self.attn = self._attn_stage2 if is_stage2 else self._attn_default
+        self._attn = self._attn_stage2 if is_stage2 else self._attn_default
+        self._bf16_attn = self._bf16_attn_stage2 if is_stage2 else self._bf16_attn_default
         self.is_ulysses = isinstance(self.attn, UlyssesAttention)
 
     def _init_qkv_proj(self):
@@ -445,7 +439,10 @@ class LTX2Attention(Attention):
                         q = apply_rotary_emb(q, pe, self.rope_type)
                         k = apply_rotary_emb(k, pe, self.rope_type)
 
-        attn_kwargs = {}
+        else:
+            raise ValueError(f"Unsupported QKV mode: {self.qkv_mode}")
+
+        attn_kwargs = dict(self._tag_kwargs)
         if key_padding_mask is not None:
             attn_kwargs["key_padding_mask"] = key_padding_mask
         out = self._attn_impl(q, k, v, timestep=timestep, **attn_kwargs)
@@ -552,8 +549,14 @@ class LTX2Attention(Attention):
             return self.to_v(kv_src).view(Bk, Sk, KV, D)
 
         issue_order = ("v", "q", "k") if self_attn else ("q", "k", "v")
-        out_4d = self.attn.forward_async(
-            compute_q, compute_k, compute_v, issue_order=issue_order, timestep=timestep
+        ulysses: UlyssesAttention = self.attn
+        out_4d = ulysses.forward_async(
+            compute_q,
+            compute_k,
+            compute_v,
+            issue_order=issue_order,
+            timestep=timestep,
+            **self._tag_kwargs,
         )
 
         # LTX-2 gated-attention scaling in 4D before to_out (gate on the Q input).
@@ -700,6 +703,7 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.attn1",
+            modality=TokenModality.VISUAL,
             enable_sequence_parallel=True,
             async_ulysses=_async_ulysses,
             stage2_ulysses_group=self._stage2_ulysses_group,
@@ -715,6 +719,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.attn2",
+            modality=TokenModality.VISUAL,
+            kv_modality=TokenModality.TEXT,
             enable_sequence_parallel=False,
         )
         self.ff = self._make_mlp(cfg, model_config, idx)
@@ -750,6 +756,7 @@ class BasicAVTransformerBlock(nn.Module):
             config=audio_self_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_attn1",
+            modality=TokenModality.AUDIO,
             enable_sequence_parallel=not _LTX2_AUDIO_CONDITIONAL_SHARD,
             stage2_ulysses_group=self._stage2_ulysses_group,
         )
@@ -764,6 +771,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_attn2",
+            modality=TokenModality.AUDIO,
+            kv_modality=TokenModality.TEXT,
             enable_sequence_parallel=False,
         )
         self.audio_ff = self._make_mlp(cfg, model_config, idx)
@@ -781,6 +790,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_to_video_attn",
+            modality=TokenModality.VISUAL,
+            kv_modality=TokenModality.AUDIO,
             enable_sequence_parallel=False,
         )
         self.video_to_audio_attn = LTX2Attention(
@@ -794,6 +805,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.video_to_audio_attn",
+            modality=TokenModality.AUDIO,
+            kv_modality=TokenModality.VISUAL,
             enable_sequence_parallel=True,
             async_ulysses=self._async_ulysses,
             stage2_ulysses_group=self._stage2_ulysses_group,
@@ -928,8 +941,17 @@ class BasicAVTransformerBlock(nn.Module):
         text_kv_video: tuple[torch.Tensor, torch.Tensor] | None = None,
         text_kv_audio: tuple[torch.Tensor, torch.Tensor] | None = None,
         step_index=None,
+        timestep: torch.Tensor | None = None,
     ) -> tuple[TransformerArgs | None, TransformerArgs | None]:
         """Forward with optional perturbation masking for STG.
+
+        ``timestep`` is the normalized scheduler time in ``[0, 1]`` (larger =
+        noisier) that the attention backends consume for timestep-dependent
+        decisions such as the sparse-attention dense prefix. It is deliberately
+        *not* ``video.timesteps`` / ``audio.timesteps``: those are the AdaLN
+        modulation outputs -- learned activations -- and were previously passed
+        to attention as if they were the scheduler time, so any
+        ``disabled_until_timestep`` cutoff was compared against noise.
 
         Args:
             perturbations: Optional ``BatchedPerturbationConfig`` that masks
@@ -991,9 +1013,7 @@ class BasicAVTransformerBlock(nn.Module):
                     self._fuse_adaln,
                     fp4_input_scale=get_nvfp4_self_attn_input_scale(self.attn1),
                 )
-                v_attn_raw = self.attn1(
-                    norm_vx, pe=video.positional_embeddings, timestep=video.timesteps
-                )
+                v_attn_raw = self.attn1(norm_vx, pe=video.positional_embeddings, timestep=timestep)
                 if has_perturbations and perturbations.any_in_batch(
                     PerturbationType.SKIP_VIDEO_SELF_ATTN, self.idx
                 ):
@@ -1018,7 +1038,7 @@ class BasicAVTransformerBlock(nn.Module):
                 attn2_q_input,
                 context=video.context,
                 pre_projected_kv=text_kv_video,
-                timestep=video.timesteps,
+                timestep=timestep,
             )
 
         # --- Audio self-attention + text cross-attention ---
@@ -1049,7 +1069,7 @@ class BasicAVTransformerBlock(nn.Module):
                     norm_ax,
                     pe=audio.positional_embeddings,
                     key_padding_mask=audio.audio_padding_mask,
-                    timestep=audio.timesteps,
+                    timestep=timestep,
                 )
                 if has_perturbations and perturbations.any_in_batch(
                     PerturbationType.SKIP_AUDIO_SELF_ATTN, self.idx
@@ -1074,7 +1094,7 @@ class BasicAVTransformerBlock(nn.Module):
                 audio_attn2_q_input,
                 context=audio.context,
                 pre_projected_kv=text_kv_audio,
-                timestep=audio.timesteps,
+                timestep=timestep,
             )
 
         # --- Bidirectional audio ↔ video cross-attention ---
@@ -1233,7 +1253,7 @@ class BasicAVTransformerBlock(nn.Module):
                     pre_projected_kv=(k_a2v, v_a2v),
                     pe=video.cross_positional_embeddings,
                     key_padding_mask=audio.audio_padding_mask,
-                    timestep=video.timesteps,
+                    timestep=timestep,
                 )
                 if has_perturbations and perturbations.any_in_batch(
                     PerturbationType.SKIP_A2V_CROSS_ATTN, self.idx
@@ -1267,7 +1287,7 @@ class BasicAVTransformerBlock(nn.Module):
                             freqs=a_cross_pe,
                             kv_input=vx_scaled_v2a,
                             kv_freqs=video.cross_positional_embeddings,
-                            timestep=audio.timesteps,
+                            timestep=timestep,
                         )
                     else:
                         k_v2a, v_v2a = self.video_to_audio_attn.project_kv(
@@ -1286,7 +1306,7 @@ class BasicAVTransformerBlock(nn.Module):
                             ax_v2a_local,
                             pre_projected_kv=(k_v2a, v_v2a),
                             pe=a_cross_pe,
-                            timestep=audio.timesteps,
+                            timestep=timestep,
                         )
                     v2a_attn_raw = self._sp_all_gather(out_local, dim=1)
                 elif self._async_ulysses and self.video_to_audio_attn.is_ulysses:
@@ -1299,7 +1319,7 @@ class BasicAVTransformerBlock(nn.Module):
                         freqs=audio.cross_positional_embeddings,
                         kv_input=vx_scaled_v2a,
                         kv_freqs=video.cross_positional_embeddings,
-                        timestep=audio.timesteps,
+                        timestep=timestep,
                     )
                 else:
                     # v2a sync: with a Ulysses wrapper, K/V (video) stay seq-sharded
@@ -1320,7 +1340,7 @@ class BasicAVTransformerBlock(nn.Module):
                         ax_scaled_v2a,
                         pre_projected_kv=(k_v2a, v_v2a),
                         pe=audio.cross_positional_embeddings,
-                        timestep=audio.timesteps,
+                        timestep=timestep,
                     )
                 if has_perturbations and perturbations.any_in_batch(
                     PerturbationType.SKIP_V2A_CROSS_ATTN, self.idx
@@ -1514,6 +1534,9 @@ class LTXModel(BaseDiffusionModel):
     The architecture-specific wiring (RoPE, AdaLN, dual-stream blocks, etc.)
     follows the Lightricks reference implementation.
     """
+
+    _transformer_block_class = BasicAVTransformerBlock
+    _cache_text_kv = True
 
     def __init__(
         self,
@@ -1908,7 +1931,7 @@ class LTXModel(BaseDiffusionModel):
             else None
         )
         blocks: list[nn.Module] = [
-            BasicAVTransformerBlock(
+            self._transformer_block_class(
                 idx=idx,
                 video=video_config,
                 audio=audio_config,
@@ -2172,13 +2195,15 @@ class LTXModel(BaseDiffusionModel):
             v_ctx, v_mask, v_pe, v_cross_pe = self.video_args_preprocessor.prepare_text_cache(
                 video_context, video_context_mask, video_positions, dtype
             )
-            v_kv = [block.attn2.project_kv(v_ctx) for block in self.transformer_blocks]
+            if self._cache_text_kv:
+                v_kv = [block.attn2.project_kv(v_ctx) for block in self.transformer_blocks]
 
         if audio_context is not None:
             a_ctx, a_mask, a_pe, a_cross_pe = self.audio_args_preprocessor.prepare_text_cache(
                 audio_context, audio_context_mask, audio_positions, dtype
             )
-            a_kv = [block.audio_attn2.project_kv(a_ctx) for block in self.transformer_blocks]
+            if self._cache_text_kv:
+                a_kv = [block.audio_attn2.project_kv(a_ctx) for block in self.transformer_blocks]
             # cos/sin are token-major: token axis is dim 1 for both SPLIT and
             # INTERLEAVED rope, matching `_make_pe_local`'s `cos[:, s:e]` shard.
             if self._audio_pad > 0:
@@ -2235,9 +2260,10 @@ class LTXModel(BaseDiffusionModel):
             text_cache: Pre-computed step-invariant outputs from ``prepare_text_cache()``.
                 Always required — callers must invoke ``prepare_text_cache()`` first.
             timestep: Normalized denoising-time coordinate in ``[0, 1]``.
-                May be ``None`` for LTX-2 paths that rely only on per-modality
-                timestep values and do not need timestep-based CUDA graph
-                partitioning.
+                Threaded to every attention call; sparse-attention dense
+                prefixes (``disabled_until_timestep``) and the CUDA-graph phase
+                key both read it, so pipelines must pass the scheduler sigma
+                here. May be ``None`` only when neither is configured.
                 LTX-2 also carries per-modality timestep values in
                 ``video.timesteps`` / ``audio.timesteps`` for the reference
                 time-embedding path.
@@ -2333,6 +2359,7 @@ class LTXModel(BaseDiffusionModel):
                     ax,
                     perturbations=perturbations,
                     step_index=step_index,
+                    timestep=timestep,
                 )
                 if video_args is not None and vx is not None:
                     video_args = replace(video_args, x=vx)
@@ -2347,6 +2374,7 @@ class LTXModel(BaseDiffusionModel):
                     text_kv_video=v_kv[i] if v_kv else None,
                     text_kv_audio=a_kv[i] if a_kv else None,
                     step_index=step_index,
+                    timestep=timestep,
                 )
 
         # Gather sequences back to full length for output processing.

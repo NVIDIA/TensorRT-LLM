@@ -52,7 +52,7 @@ make -C docker devel_run LOCAL_USER=1 EXTRA_VOLUMES="-v /pathA:/pathA -v /pathB:
 Specific CUDA architectures supported by the `wheel` can be specified with `CUDA_ARCHS`:
 
 ```bash
-make -C docker release_build CUDA_ARCHS="80-real;90-real"
+make -C docker release_build CUDA_ARCHS="80;90"
 ```
 
 The `run` action maps the locally checked out source code into the `/code/tensorrt_llm` directory within the container.
@@ -113,7 +113,7 @@ image](#ngc-integration) or [build an image locally](#building-docker-images-wit
 One may also build a release image based on the Jenkins development image:
 
 ```bash
-make -C docker trtllm_build CUDA_ARCHS="80-real;90-real"
+make -C docker trtllm_build CUDA_ARCHS="80;90"
 ```
 
 Note that the above requires access to the Jenkins development image from the
@@ -150,13 +150,13 @@ make -C docker jenkins-aarch64_build \
 #
 # check jenkins/BuildDockerImage.groovy for current Python versions
 make -C docker jenkins-rockylinux8_build PYTHON_VERSION=3.12.3
-make -C docker jenkins-rockylinux8_build PYTHON_VERSION=3.10.12
+make -C docker jenkins-rockylinux8_build PYTHON_VERSION=3.14.10
 ```
 
 The resulting images then need to be pushed:
 
 ```bash
-sh -c '. jenkins/current_image_tags.properties && echo $LLM_DOCKER_IMAGE $LLM_SBSA_DOCKER_IMAGE $LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE $LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE' | tr ' ' '\n' | xargs -I{} docker push {}
+sh -c '. jenkins/current_image_tags.properties && echo $LLM_DOCKER_IMAGE $LLM_SBSA_DOCKER_IMAGE $LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE $LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE' | tr ' ' '\n' | xargs -I{} docker push {}
 ```
 
 Alternatively, it is possible to trigger the image build by opening a new pull request and commenting
@@ -179,3 +179,40 @@ Since Docker rootless mode remaps the UID/GID and the remapped UIDs and GIDs
  (typically configured in `/etc/subuid` and `/etc/subgid`) generally do not coincide
 with the local UID/GID, both IDs need to be translated using a tool like `bindfs` in order to be able to smoothly share a local working directory with any containers
 started with `LOCAL_USER=1`. In this case, the `SOURCE_DIR` and `HOME_DIR` Makefile variables need to be set to the locations of the translated versions of the TensorRT LLM working copy and the user home directory, respectively.
+
+### Reproduce a BOLT'd build from source
+
+Published TensorRT-LLM images ship with the merged [LLVM BOLT](https://github.com/llvm/llvm-project/tree/main/bolt)
+profile bundle baked in, so you can reproduce a BOLT-optimized build from source
+offline (no internal artifact access required). The bundle is added as a thin
+overlay layer (see [`Dockerfile.bolt`](./Dockerfile.bolt)) by the image-build
+pipeline; it does not change the image otherwise.
+
+- **Location:** the profiles live at `$TRTLLM_BOLT_PROFILES`
+  (`/opt/tensorrt_llm/bolt/profiles`), containing per-library `<lib>.yaml` /
+  `<lib>.fdata` and a `manifest.json`.
+- **Provenance:** the commit the profiles were generated from is recorded in the
+  image label `com.nvidia.trtllm.bolt-profiles-ref`
+  (`docker inspect --format '{{ index .Config.Labels "com.nvidia.trtllm.bolt-profiles-ref" }}' <image>`).
+  Because the bundle is the latest *promoted* bundle, it may come from a slightly
+  different commit than the image; the `.yaml` profiles are function-name-keyed and
+  applied with `-infer-stale-profile`, so they remain applicable across nearby
+  commits.
+
+To produce a BOLT'd build:
+
+1. Build (or install) TensorRT-LLM with `ENABLE_BOLT_COMPATIBLE=ON` so the ELFs
+   carry the relocations BOLT needs (see `scripts/build_wheel.py`).
+2. Install `llvm-bolt` — it is **not** shipped in the image; install it the same
+   way CI does via `scripts/bolt/setup_env.sh`.
+3. Apply the profiles (no recompile):
+
+```bash
+python3 scripts/bolt/apply_bolt.py \
+    --tarball <BOLT-compatible tarball> \
+    --profiles "$TRTLLM_BOLT_PROFILES" \
+    --manifest "$TRTLLM_BOLT_PROFILES/manifest.json" \
+    --output bolt-<tarball>
+```
+
+See `scripts/bolt/` for the full toolkit.

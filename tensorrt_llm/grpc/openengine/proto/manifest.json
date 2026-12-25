@@ -1,0 +1,25 @@
+{
+  "schema_revision": 1,
+  "minimum_client_revision": 1,
+  "bsr": {
+    "module": "buf.build/openengine/openengine",
+    "release": "b7001e32713d4b8abc70d49dd1be6113"
+  },
+  "generator": {
+    "grpcio": "1.67.1",
+    "grpcio_tools": "1.67.1",
+    "protobuf": "5.27.2",
+    "setuptools": "84.0.0",
+    "protobuf_gencode": "5.27.2",
+    "grpc_gencode": "1.67.1"
+  },
+  "runtime_floors": {
+    "protobuf": "6.33.6",
+    "grpcio": "1.73.1"
+  },
+  "source": {
+    "url": "https://github.com/ai-dynamo/openengine.git",
+    "tag": "v0.2.0",
+    "commit": "475dcf2e332c4f9975dcdf7f65838cbabd5acc31"
+  }
+}

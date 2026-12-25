@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/runtime/cudaEvent.h"
+#include "tensorrt_llm/runtime/cudaStream.h"
 #include "tensorrt_llm/runtime/iBuffer.h"
 #include "tensorrt_llm/runtime/memoryCounters.h"
 
@@ -86,6 +87,18 @@ public:
         // is being destructed.
         virtual void setup(CUmemGenericAllocationHandle handle) = 0;
         virtual void teardown(CUmemGenericAllocationHandle handle, bool destructing) = 0;
+
+        //! Finish pending restoration and transfer ownership of any host backup.
+        virtual IBuffer::UniquePtr detachHostBackup()
+        {
+            return nullptr;
+        }
+
+        //! Host backup bytes currently retained by this configurator.
+        [[nodiscard]] virtual size_t hostBackupBytes() const noexcept
+        {
+            return 0;
+        }
     };
 
     using ConfiguratorPtr = std::unique_ptr<Configurator>;
@@ -130,6 +143,9 @@ public:
      */
     void materialize();
 
+    //! Append detached host backups after their restoration copies complete. Requires MATERIALIZED status.
+    void detachHostBackups(std::vector<IBuffer::UniquePtr>& backups);
+
     /**
      * Release this CUDAVirtualMemoryChunk.
      * Shall be called only when status() == MATERIALIZED, or materialize() throws.
@@ -143,6 +159,17 @@ public:
     void release()
     {
         _release(false);
+    }
+
+    //! Host backup bytes retained across all configurators, not GPU mapping bytes.
+    [[nodiscard]] size_t hostBackupBytes() const noexcept
+    {
+        size_t bytes = 0;
+        for (auto const& configurator : mConfigurators)
+        {
+            bytes += configurator->hostBackupBytes();
+        }
+        return bytes;
     }
 
     CUDAVirtualMemoryChunk(CUDAVirtualMemoryChunk const&) = delete;
@@ -339,6 +366,12 @@ struct OffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
 
     void setup(CUmemGenericAllocationHandle handle) override;
     void teardown(CUmemGenericAllocationHandle handle, bool destructing) override;
+    IBuffer::UniquePtr detachHostBackup() override;
+
+    size_t hostBackupBytes() const noexcept override
+    {
+        return mBackedStorage ? mSize : 0;
+    }
 
     CUdeviceptr mAddress;
     size_t mSize;
@@ -417,6 +450,17 @@ public:
      * Call `retrieveBadHandles` to retrieve handles of all CUDAVirtualMemoryChunk that got removed due to exception.
      */
     size_t materializeWithTag(std::string const& tag);
+
+    /**
+     * Discard host backups of materialized allocations with the given tag.
+     * Waits for restoration copies before detaching buffers. The caller must serialize
+     * this operation with release/materialize. Sleeping allocations are rejected without
+     * discarding any backups. Host buffers are detached under the manager lock, then freed
+     * outside it. Unlike per-allocation on-demand restoration, this keeps asynchronous
+     * restore copies and avoids holding the shared lock during host deallocation.
+     * @return Number of host buffers freed.
+     */
+    size_t releaseHostBackupsWithTag(std::string const& tag);
 
     /**
      * Retrieve handles of all CUDAVirtualMemoryChunk that got removed due to exception and reset the list.
