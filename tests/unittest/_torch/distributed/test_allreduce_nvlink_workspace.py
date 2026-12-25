@@ -153,6 +153,7 @@ def test_allreduce_runner_omits_custom_tactics_without_workspace(
     "gathered,expected",
     [
         ([False, True], False),
+        ([True, False], False),
         ([True, True], True),
         ([False, False], False),
     ],
@@ -181,6 +182,33 @@ def test_tp_group_supports_nvlink_coordinates_across_ranks(
     assert ops._tp_group_supports_nvlink(tp2) is expected
     assert ops._tp_group_supports_nvlink(tp2) is expected
     assert gather_calls == [gathered[0]]
+
+
+def test_agree_tp_nvlink_support_suspends_meta_init_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.distributed import communicator
+    from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
+
+    tp2 = Mapping(world_size=2, rank=0, gpus_per_node=2, tp_size=2)
+    staging_devices: list[str] = []
+
+    class _FakeDist:
+        def tp_allgather(self, obj, *, small_payload: bool = False):
+            assert small_payload is True
+            buf = torch.empty((1,), dtype=torch.int64, device="cpu")
+            buf[0] = int(bool(obj))
+            staging_devices.append(buf.device.type)
+            return [bool(obj), False]
+
+    monkeypatch.setattr(ops, "mpi_disabled", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(communicator.Distributed, "get", staticmethod(lambda _m: _FakeDist()))
+
+    with MetaInitMode():
+        assert ops._agree_tp_nvlink_support(tp2, True) is False
+    assert staging_devices == ["cpu"]
 
 
 @pytest.mark.parametrize(

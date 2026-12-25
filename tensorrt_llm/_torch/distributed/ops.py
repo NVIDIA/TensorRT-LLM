@@ -23,6 +23,7 @@ from typing import (Dict, List, Optional, Protocol, Tuple, TypedDict, Union,
 
 import torch
 from torch import nn
+from torch.utils._python_dispatch import _disable_current_modes
 
 from tensorrt_llm._torch.distributed.allreduce_helper import \
     CustomAllReduceHelper
@@ -214,8 +215,12 @@ def _agree_tp_nvlink_support(mapping: Mapping, local_support: bool) -> bool:
     elif mpi_world_size() < mapping.world_size:
         return local_support
     from tensorrt_llm._torch.distributed.communicator import Distributed
-    gathered = Distributed.get(mapping).tp_allgather(local_support,
-                                                     small_payload=True)
+
+    # Model construction can run under MetaInitMode; suspend active dispatch
+    # modes so TorchDist staging tensors do not become meta tensors.
+    with _disable_current_modes():
+        gathered = Distributed.get(mapping).tp_allgather(local_support,
+                                                         small_payload=True)
     return all(bool(flag) for flag in gathered)
 
 
