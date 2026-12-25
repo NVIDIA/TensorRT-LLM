@@ -646,6 +646,60 @@ class ErgoMxfp4Experts(OpWrapper):
                 local_routes=(1, 0, 0),
             ),
         ),
+        # The DEP8 context worker's native exchange: rank r of eight sends `exchange_rows[r]` rows.
+        # Skewed routes give every route to the experts of ranks 2 and 3 and none to the others.
+        Cell(
+            why="every DEP8 context rank sends a full step, all of it to two ranks' experts",
+            spec=dict(
+                exchange_rows=(8192,) * 8,
+                routes="skewed",
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                append=False,
+            ),
+        ),
+        Cell(
+            why="every DEP8 context rank sends a full step over all experts",
+            spec=dict(
+                exchange_rows=(8192,) * 8,
+                routes="uniform",
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                append=False,
+            ),
+        ),
+        Cell(
+            why="uneven DEP8 context ranks: partial M blocks and an idle rank's one dummy row",
+            spec=dict(
+                exchange_rows=(8192, 8192, 6000, 8192, 1, 8192, 4097, 8192),
+                routes="skewed",
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                append=False,
+            ),
+        ),
+        Cell(
+            why="uneven DEP8 context ranks over all experts: a partial last M block per expert",
+            spec=dict(
+                exchange_rows=(8192, 8192, 6000, 8192, 1, 8192, 4097, 8192),
+                routes="uniform",
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                append=False,
+            ),
+        ),
     )
 
     note = """
@@ -666,6 +720,10 @@ class ErgoMxfp4Experts(OpWrapper):
 
     `enable_pdl` is whether the quantize and the MoE kernel launch with programmatic dependent
     launch: the `TRTLLM_ENABLE_PDL` switch, which a ModelCore reads once at load.
+
+    The cells with `exchange_rows` run on eight ranks over two GB300 trays. No CI stage launches
+    one process per rank across trays, so `ops/moe/_ergo_packed_norm_context_experts_rank_job.py`
+    runs them by hand under srun. The single-GPU test runs the other cells.
     """
 
     def __call__(

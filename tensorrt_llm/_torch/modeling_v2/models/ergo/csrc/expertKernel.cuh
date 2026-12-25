@@ -22,7 +22,7 @@
         }                                                                                                              \
     } while (0)
 #endif
-#include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
+#include "ergo/csrc/contextMegaMoe.cuh"
 
 TRTLLM_MV2_NAMESPACE_BEGIN
 
@@ -33,15 +33,15 @@ namespace layout = deep_gemm::layout;
 using Workspace = layout::MegaMoEBuffer;
 using U64 = cuuint64_t;
 
-template <int Ranks>
+template <int Ranks, int Variant = 0>
 struct Schedule;
 
 namespace
 {
-template <int Ranks, int MaxRows>
+template <int Ranks, int MaxRows, int Variant>
 struct Launch
 {
-    using Config = Schedule<Ranks>;
+    using Config = Schedule<Ranks, Variant>;
     using PeerMap = layout::SymBuffer<Ranks>;
     static constexpr int kRanks = Ranks;
     static constexpr int kMaxRows = MaxRows;
@@ -66,14 +66,36 @@ struct Launch
     static constexpr int kSfRing = layout::get_num_sf_ring_tokens(kRing, kBlockM);
     // Each expert sends a partial squared norm per output tile, alongside its weighted BF16 rows.
     static constexpr int64_t kNormBytes = kTopK * kMaxRows * (kHidden / kTile) * sizeof(float);
+    // The context kernel keeps the partials per pool row, with one counter per pool block, and sends one sum.
+    static constexpr int64_t kPoolTokens
+        = layout::get_num_max_pool_tokens<int64_t>(kRanks, kMaxRows, kTopK, kExpertsPerRank);
+    static constexpr int64_t kPartialBytes = Variant == 0
+        ? 0
+        : kPoolTokens * (kHidden / kTile) * sizeof(float) + (kPoolTokens / kBlockM + 1) * sizeof(uint32_t);
 
-    static constexpr auto kKernel = &dg::sm100_fp8_fp4_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kExperts,
-        /*kNumSharedExperts=*/0, kTopK, kBlockM, kTile, kTile, kStoreM, /*SF_BLOCK_M=*/kScaleRows, kTile, kRing,
-        kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128, /*kNumNonEpilogueThreads=*/128,
-        /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
-        /*kActivationClamp=*/1.F, /*kFastMath=*/true, /*kUseSiTU=*/false, /*kSiTUBeta=*/0.F,
-        /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kZeroSkip=*/false, /*kHasShared=*/false,
-        /*kRelu2=*/true, /*kTrtllmWeights=*/true>;
+    static constexpr auto kKernel = []
+    {
+        if constexpr (Variant == 0)
+        {
+            return &dg::sm100_fp8_fp4_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kExperts,
+                /*kNumSharedExperts=*/0, kTopK, kBlockM, kTile, kTile, kStoreM, /*SF_BLOCK_M=*/kScaleRows, kTile, kRing,
+                kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128, /*kNumNonEpilogueThreads=*/128,
+                /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
+                /*kActivationClamp=*/1.F, /*kFastMath=*/true, /*kUseSiTU=*/false, /*kSiTUBeta=*/0.F,
+                /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kZeroSkip=*/false,
+                /*kHasShared=*/false, /*kRelu2=*/true, /*kTrtllmWeights=*/true>;
+        }
+        else
+        {
+            return &dg::sm100_fp8_fp4_context_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kExperts,
+                /*kNumSharedExperts=*/0, kTopK, kBlockM, kTile, kTile, kStoreM, /*SF_BLOCK_M=*/kScaleRows, kTile, kRing,
+                kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128, /*kNumNonEpilogueThreads=*/128,
+                /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
+                /*kActivationClamp=*/1.F, /*kFastMath=*/true, /*kUseSiTU=*/false, /*kSiTUBeta=*/0.F,
+                /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kZeroSkip=*/false,
+                /*kHasShared=*/false, /*kRelu2=*/true, /*kTrtllmWeights=*/true>;
+        }
+    }();
 
     static Workspace workspace(void* ptr)
     {
@@ -172,7 +194,8 @@ struct Launch
     static ExpertLayout getLayout()
     {
         auto const arena = workspace(nullptr);
-        return {arena.get_num_bytes() + kNormBytes, reinterpret_cast<int64_t>(arena.input_token_buffer.base),
+        return {arena.get_num_bytes() + kNormBytes + kPartialBytes,
+            reinterpret_cast<int64_t>(arena.input_token_buffer.base),
             reinterpret_cast<int64_t>(arena.input_sf_buffer.base),
             reinterpret_cast<int64_t>(arena.input_topk_idx_buffer.base),
             reinterpret_cast<int64_t>(arena.input_topk_weights_buffer.base)};
@@ -255,24 +278,24 @@ struct Launch
 };
 } // namespace
 
-template <int Ranks, int MaxRows>
-ExpertLayout ExpertGroup<Ranks, MaxRows>::layout()
+template <int Ranks, int MaxRows, int Variant>
+ExpertLayout ExpertGroup<Ranks, MaxRows, Variant>::layout()
 {
-    return Launch<Ranks, MaxRows>::getLayout();
+    return Launch<Ranks, MaxRows, Variant>::getLayout();
 }
 
-template <int Ranks, int MaxRows>
-bool ExpertGroup<Ranks, MaxRows>::supported(void* scratch)
+template <int Ranks, int MaxRows, int Variant>
+bool ExpertGroup<Ranks, MaxRows, Variant>::supported(void* scratch)
 {
-    return Launch<Ranks, MaxRows>::supports(scratch);
+    return Launch<Ranks, MaxRows, Variant>::supports(scratch);
 }
 
-template <int Ranks, int MaxRows>
-cudaError_t ExpertGroup<Ranks, MaxRows>::launch(Peers const& addresses, int rank, void const* fc1,
+template <int Ranks, int MaxRows, int Variant>
+cudaError_t ExpertGroup<Ranks, MaxRows, Variant>::launch(Peers const& addresses, int rank, void const* fc1,
     void const* fc1Scales, void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon,
     unsigned timeoutSeconds, void* output, cudaStream_t stream)
 {
-    return Launch<Ranks, MaxRows>::run(
+    return Launch<Ranks, MaxRows, Variant>::run(
         addresses, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, epsilon, timeoutSeconds, output, stream);
 }
 } // namespace kernels

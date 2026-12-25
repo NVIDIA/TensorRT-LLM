@@ -23,3 +23,21 @@ foreach(layout dep8 dep16)
               "${deepgemm_SOURCE_DIR}/third-party/cutlass/include")
   endif()
 endforeach()
+
+# The DEP8 kernels instantiate contextMegaMoe.cuh, a modified copy of this
+# DeepGEMM kernel. A changed upstream header needs those changes again.
+if(TARGET th_modeling_v2_ergo_ergo_mxfp4_sm_103_dep8_kernels)
+  set(upstream
+      "${deepgemm_SOURCE_DIR}/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh"
+  )
+  file(SHA256 "${upstream}" upstream_sha256)
+  if(NOT upstream_sha256 STREQUAL
+     "d6e0eefcaa8fc62c6917f5c681906bb83667f181c598143e28d019e30e36c2c7")
+    message(
+      FATAL_ERROR
+        "${upstream} has sha256 ${upstream_sha256}. "
+        "ergo/csrc/contextMegaMoe.cuh is a modified copy of its kernel: apply "
+        "the changes that the file lists to the new kernel, then update the "
+        "hash in both files.")
+  endif()
+endif()

@@ -75,9 +75,9 @@ def main() -> None:
         enable_attention_dp=True,
         gpus_per_node=4,
     )
-    layout = native_ops.context_expert_layout()
+    layout = native_ops.packed_norm_context_expert_layout()
     set_moe_comm_warmup(True)
-    plan = ContextExperts.prepare(mapping, lambda: (layout, native_ops.context_experts))
+    plan = ContextExperts.prepare(mapping, lambda: (layout, native_ops.packed_norm_context_experts))
     set_moe_comm_warmup(False)
     assert plan is not None
     # Decoder layer 0 is dense; the routed layers follow it.

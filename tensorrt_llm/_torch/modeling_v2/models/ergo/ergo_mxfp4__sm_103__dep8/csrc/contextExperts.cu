@@ -19,6 +19,14 @@ struct Schedule<8>
 };
 
 template struct ExpertGroup<ContextExperts::kRanks, ContextExperts::kMaxRows>;
+
+template <>
+struct Schedule<8, 1> : Schedule<8>
+{
+};
+
+template struct ExpertGroup<PackedNormContextExperts::kRanks, PackedNormContextExperts::kMaxRows,
+    PackedNormContextExperts::kVariant>;
 } // namespace kernels
 
 TRTLLM_MV2_NAMESPACE_END

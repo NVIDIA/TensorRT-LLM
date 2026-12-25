@@ -107,12 +107,13 @@ class ContextDecoder(StagedDecoder):
             or d.replica_offset is not None
         ):
             return None
-        layout = native_ops.context_expert_layout()
+        # This kernel sends each route row's squared norm once, not once per output tile.
+        layout = native_ops.packed_norm_context_expert_layout()
         if not ContextExperts.eligible(
             mapping, device, self._prefill._layers, self.checkpoint.rms_norm_eps, layout
         ):
             return None
-        return layout, native_ops.context_experts
+        return layout, native_ops.packed_norm_context_experts
 
     def _context_exchange(
         self, md: TrtllmAttentionMetadata, rows: int, sizes: list[int] | None

@@ -27,12 +27,13 @@ struct ExpertLayout
     int64_t weights;    //!< Routing weight offset.
 };
 
-//! The CUDA translation unit instantiates this interface for its own expert group.
-template <int Ranks, int MaxRows>
+//! The CUDA translation unit instantiates this interface for its own expert group and kernel variant.
+template <int Ranks, int MaxRows, int Variant = 0>
 struct ExpertGroup
 {
     static constexpr int kRanks = Ranks;
     static constexpr int kMaxRows = MaxRows;
+    static constexpr int kVariant = Variant;
     static constexpr int kExpertsPerRank = kExperts / kRanks;
     using Peers = std::array<int64_t, kRanks>;
 

@@ -73,6 +73,9 @@ E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 # The model's shape on an EP4 rank, as the entry's first cell carries it.
 MODEL = {k: op.CELLS[0].spec[k] for k in ("hidden", "intermediate", "experts", "local", "top_k")}
 
+# The exchange cells need eight ranks: `_ergo_packed_norm_context_experts_rank_job.py` runs them.
+LOCAL_CELLS = tuple(c for c in op.CELLS if "exchange_rows" not in c.spec)
+
 
 def _seed(text: str) -> int:
     return zlib.crc32(text.encode()) % 2**31
@@ -225,7 +228,7 @@ def expert_plans() -> Callable[[int, int | None, int], DecodeExpertPlan]:
     return plan
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
+@pytest.mark.parametrize("cell", LOCAL_CELLS, ids=[c.why[:48] for c in LOCAL_CELLS])
 def test_certified_cells(
     cell: Cell,
     certifying: Callable[[OpWrapper], None],  # noqa: F811
