@@ -189,6 +189,8 @@ class MixedKvAppend(OpWrapper):
         result = pages.clone()
         hkv = pages.size(1)
         for r, item in enumerate(_rows(plan, lengths)):
+            if item.kv_length == 0:
+                continue
             first = item.kv_length - item.count
             for pos in range(first, item.kv_length):
                 row = item.start + pos - first
