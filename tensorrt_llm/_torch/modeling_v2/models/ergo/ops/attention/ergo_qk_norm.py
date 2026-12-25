@@ -20,6 +20,8 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ..residual.ergo_gated_residual import _start_row
+
 # Warps per program. Each row reduces one head independently.
 _HEAD_WARPS = 4
 
@@ -38,8 +40,10 @@ def _qk_norm_kernel(
     HEADS_Q: tl.constexpr,
     HEADS: tl.constexpr,  # q heads + k heads
     HEAD_DIM: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Normalize the same head across a row tile. The reduction order can differ by tile size."""
+    _start_row(USE_PDL)
     pid = tl.program_id(0)
     # 64-bit after the 32-bit division: `row * row_stride` passes 2**31 elements on a long
     # prefill step.
@@ -124,6 +128,12 @@ class ErgoQkNorm(OpWrapper):
             spec=dict(tokens=9, heads_q=8, heads_k=1, heads_v=1, head_dim=128),
         ),
         Cell(
+            why="a captured TP8 local layer launched after its projection with PDL",
+            spec=dict(
+                tokens=36, heads_q=8, heads_k=1, heads_v=1, head_dim=128, rotate=True, pdl=True
+            ),
+        ),
+        Cell(
             why="a partial four-row tile in DEP16 verification",
             spec=dict(
                 tokens=45,
@@ -154,6 +164,7 @@ class ErgoQkNorm(OpWrapper):
         position_ids: torch.Tensor | None = None,
         base: float = 1_000_000.0,
         group_rows: bool = False,
+        enable_pdl: bool = False,
     ) -> torch.Tensor:
         heads = heads_q + heads_k
         tile = 4 if group_rows else 1
@@ -170,6 +181,8 @@ class ErgoQkNorm(OpWrapper):
             HEADS_Q=heads_q,
             HEADS=heads,
             HEAD_DIM=head_dim,
+            USE_PDL=enable_pdl,
+            launch_pdl=enable_pdl,
             num_warps=_HEAD_WARPS,
         )
         return qkv
@@ -186,6 +199,7 @@ class ErgoQkNorm(OpWrapper):
         position_ids: torch.Tensor | None = None,
         base: float = 1_000_000.0,
         group_rows: bool = False,
+        enable_pdl: bool = False,
     ) -> torch.Tensor:
         """Normalize each Q and K head in FP64, then round to the input dtype.
 
@@ -228,6 +242,7 @@ class ErgoQkNorm(OpWrapper):
         position_ids: torch.Tensor | None = None,
         base: float = 1_000_000.0,
         group_rows: bool = False,
+        enable_pdl: bool = False,
     ) -> None:
         assert qkv.dim() == 2 and qkv.stride(1) == 1, "qkv is [T, row] with dense rows"
         assert qkv.shape[0] <= 1 or qkv.stride(0) >= qkv.shape[1], (

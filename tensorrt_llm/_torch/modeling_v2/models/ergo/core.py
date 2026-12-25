@@ -744,6 +744,8 @@ class LayerTarget:
     _fold_short_joins = False
     # Short collective joins launch with programmatic dependent launch.
     _pdl_short_joins = False
+    # Captured Q/K norms launch with programmatic dependent launch.
+    _pdl_qk_norm = False
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
@@ -1188,6 +1190,7 @@ class LayerTarget:
                         position_ids=pos if L.is_local and fuse_local_rope else None,
                         base=core.theta,
                         group_rows=group_qk_rows,
+                        enable_pdl=captured and pdl and self._pdl_qk_norm,
                     )
                     if L.is_local and not fuse_local_rope:
                         qkv = fused_qk_norm_rope(
