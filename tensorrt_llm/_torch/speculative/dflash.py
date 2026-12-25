@@ -759,6 +759,12 @@ class DFlashSpecMetadata(SpecMetadata):
     # The first draft position's Markov anchors and bias, made from its previous tokens (source) on
     # a side stream during the draft logits exchange; None when none were made.
     markov_first_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
+    # This step's draft block table (source), which a worker decoded on a side stream during the
+    # verification (_refresh_step_block_tables); its drafter inputs wait for it.
+    draft_table_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
+    # This step's non-finite verify-row flags, which a worker made from the hidden states (source)
+    # on a side stream (SpecWorkerBase._nonfinite_flags); the step waits for them before it ends.
+    nonfinite_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
     # Host: IDs of this step's context-only requests whose chunk ends their prompt.
     context_only_last_chunk_ids: frozenset[int] = field(
         default_factory=frozenset, init=False, repr=False
@@ -1739,6 +1745,11 @@ class DFlashWorker(SpecWorkerBase):
             block_offset=self._ctx_block_offset,
         )
         return True
+
+    def _refresh_step_block_tables(self, attn_metadata, spec_metadata, num_seqs: int) -> None:
+        """Decode this step's draft block table (_refresh_ctx_block_tables). A worker may decode it on a side stream
+        if the current stream waits for that stream before prepare_1st_drafter_inputs reads the table."""
+        self._refresh_ctx_block_tables(attn_metadata, num_seqs)
 
     def _reads_shared_manager_offsets(self, draft_kv_cache_manager, attn_metadata) -> bool:
         """Whether the drafter's context layers live in the target's KV cache manager and are
@@ -3129,9 +3140,9 @@ class DFlashWorker(SpecWorkerBase):
             # New buffers clear request slots; seed them before generation.
             spec_metadata.prepare()
         # Before any store: prefill and decode both address pages through it.
-        # Returning False here means an empty batch -- the missing-offsets case
-        # raises inside, with the metadata type in the message.
-        self._refresh_ctx_block_tables(attn_metadata, batch_size)
+        # An empty batch fills no table -- the missing-offsets case raises
+        # inside, with the metadata type in the message.
+        self._refresh_step_block_tables(attn_metadata, spec_metadata, batch_size)
 
         # Save context lengths so both warmup and a failed forward can roll
         # back the in-place _ctx_len updates made during drafting.

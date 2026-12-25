@@ -62,12 +62,13 @@ def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 @dataclass(frozen=True)
 class _ExchangeOverlap:
-    """Side stream and context-row offsets of the drafter work that does not read the acceptance:
-    DEP16's ``processor`` issues it; otherwise the TP8 sharded verification does."""
+    """Side streams and context-row offsets of the drafter work that does not read the acceptance:
+    DEP16's ``processor`` issues it; TP8 sharded steps also check verify rows on ``check``."""
 
     stream: torch.cuda.ExternalStream
     offsets: torch.Tensor
     processor: AttentionDPLogitsProcessor | None = None
+    check: torch.cuda.ExternalStream | None = None
 
 
 @contextmanager
@@ -132,10 +133,12 @@ class ErgoDSparkWorker(DSparkWorker):
     def enable_sharded_side_work(self) -> None:
         """Run a sharded TP8 step's drafter work that does not read the acceptance on side streams
         (load time, after enable_sharded_sampling)."""
-        self._bind_side_stream(None)
+        self._bind_side_stream(None, check=True)
 
-    def _bind_side_stream(self, processor: AttentionDPLogitsProcessor | None) -> None:
-        """Make the side stream and the context-row offsets, and take the rows projected there."""
+    def _bind_side_stream(
+        self, processor: AttentionDPLogitsProcessor | None, *, check: bool = False
+    ) -> None:
+        """Make the side streams and the context-row offsets, and take the rows projected there."""
         from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
 
         device = torch.device("cuda", torch.cuda.current_device())
@@ -144,6 +147,7 @@ class ErgoDSparkWorker(DSparkWorker):
             # Made at load: a tensor first made inside a graph capture is filled only by that graph.
             torch.arange(9, dtype=torch.long, device=device),
             processor,
+            private_stream(device.index, "ergo_nonfinite") if check else None,
         )
         self.enable_target_rows_projection(self._take_target_rows)
 
@@ -215,6 +219,89 @@ class ErgoDSparkWorker(DSparkWorker):
                 key="ergo_early_context",
             )
         return projected, (keys, values)
+
+    def _nonfinite_flags(
+        self,
+        hidden_states: torch.Tensor | None,
+        attn_metadata: AttentionMetadata | None,
+        spec_metadata: DFlashSpecMetadata | None,
+        mapping: Mapping | None,
+    ) -> torch.Tensor | None:
+        overlap = self._overlap
+        if (
+            overlap is None
+            or overlap.check is None
+            or spec_metadata is None
+            or not spec_metadata.sharded_target_logits
+            or not isinstance(hidden_states, torch.Tensor)
+        ):
+            return super()._nonfinite_flags(hidden_states, attn_metadata, spec_metadata, mapping)
+        # Every rank forks its all-gather at the same point, so the collectives keep one order
+        # across ranks. Its own stream: a peer that arrives late holds up no other side work.
+        with _side_fork(overlap.check):
+            flags = super()._nonfinite_flags(hidden_states, attn_metadata, spec_metadata, mapping)
+            done = torch.cuda.Event()
+            done.record(overlap.check)
+        spec_metadata.nonfinite_ahead = SideStreamResult(hidden_states, (flags,), done)
+        logger.info_once(
+            "Verify rows were checked for non-finite values beside the sharded verification",
+            key="ergo_sharded_nonfinite",
+        )
+        return flags
+
+    def _refresh_step_block_tables(
+        self,
+        attn_metadata: TrtllmAttentionMetadata,
+        spec_metadata: DFlashSpecMetadata,
+        num_seqs: int,
+    ) -> None:
+        overlap = self._overlap
+        if (
+            overlap is None
+            or not spec_metadata.sharded_target_logits
+            or self._ctx_block_tables is None
+        ):
+            super()._refresh_step_block_tables(attn_metadata, spec_metadata, num_seqs)
+            return
+        # Beside the verification: on a sharded step only the drafter inputs read the table.
+        with _side_fork(overlap.stream):
+            self._refresh_ctx_block_tables(attn_metadata, num_seqs)
+            done = torch.cuda.Event()
+            done.record(overlap.stream)
+        spec_metadata.draft_table_ahead = SideStreamResult(self._ctx_block_tables, (), done)
+
+    def prepare_1st_drafter_inputs(
+        self,
+        input_ids: torch.LongTensor,
+        position_ids: torch.LongTensor,
+        hidden_states: torch.Tensor,
+        accepted_tokens: torch.Tensor,
+        num_accepted_tokens: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        spec_metadata: DFlashSpecMetadata,
+        draft_model: nn.Module,
+        total_target_tokens: int = 0,
+    ):
+        table = spec_metadata.draft_table_ahead
+        if table is not None:
+            # The context store and advance read it.
+            spec_metadata.draft_table_ahead = None
+            table.join()
+            logger.info_once(
+                "The draft block table was decoded beside the sharded verification",
+                key="ergo_sharded_draft_table",
+            )
+        return super().prepare_1st_drafter_inputs(
+            input_ids,
+            position_ids,
+            hidden_states,
+            accepted_tokens,
+            num_accepted_tokens,
+            attn_metadata,
+            spec_metadata,
+            draft_model,
+            total_target_tokens,
+        )
 
     def _draws_markov_block(
         self, draft_model: nn.Module, spec_metadata: SpecMetadata, batch_size: int, num_gens: int
@@ -369,6 +456,7 @@ class ErgoDSparkWorker(DSparkWorker):
         if overlap is not None:
             # Set on every step: side-stream work that a failed step left is never taken or waited for.
             spec_metadata.target_rows_ahead = spec_metadata.markov_first_ahead = None
+            spec_metadata.draft_table_ahead = spec_metadata.nonfinite_ahead = None
         # Set on every step: a step whose target logits are this rank's columns also drafts on them.
         spec_metadata.sharded_target_logits = self._verifies_on_shards(attn_metadata, spec_metadata)
         if spec_metadata.sharded_target_logits:
@@ -479,8 +567,15 @@ class ErgoDSparkWorker(DSparkWorker):
             )
         finally:
             if self._overlap is not None:
-                pending = (spec_metadata.target_rows_ahead, spec_metadata.markov_first_ahead)
+                pending = (
+                    spec_metadata.target_rows_ahead,
+                    spec_metadata.markov_first_ahead,
+                    spec_metadata.draft_table_ahead,
+                    # The step's non-finite flags are read once this returns.
+                    spec_metadata.nonfinite_ahead,
+                )
                 spec_metadata.target_rows_ahead = spec_metadata.markov_first_ahead = None
+                spec_metadata.draft_table_ahead = spec_metadata.nonfinite_ahead = None
                 # No graph may end with side-stream work.
                 for ahead in pending:
                     if ahead is not None:

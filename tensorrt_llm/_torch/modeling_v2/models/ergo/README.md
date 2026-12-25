@@ -456,9 +456,11 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   per step, and generation-only steps verify the target rows in place.
   With CUDA graphs and a `max_batch_size` of at most 16, TP8 verifies and
   drafts batches of unseeded temperature-only requests on each rank's vocabulary
-  shard, with the same results as the replicated path. Once the verification's
-  exchange kernels are launched, a side stream projects the captured target
-  rows and their context K/V for the drafter. Other sampled batches
+  shard, with the same results as the replicated path. Beside the verification,
+  side streams check the verify rows for non-finite values and decode the draft
+  page table. Once the verification's exchange kernels are launched, a side
+  stream projects the captured target rows and their context K/V for the
+  drafter. Other sampled batches
   stay replicated and first gather their requests' proposal columns from every
   rank. Guided decoding, `watermark_config`, deterministic mode
   (`FORCE_DETERMINISTIC=1` or deterministic PyTorch algorithms) and a

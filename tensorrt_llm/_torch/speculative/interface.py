@@ -2869,8 +2869,8 @@ class SpecWorkerBase(nn.Module, ABC):
         # Not every worker has one (SAWorker); those run on the engine's.
         mapping = getattr(self, "mapping", None) or getattr(
             attn_metadata, "mapping", None)
-        nonfinite = _nonfinite_row_flags(hidden_states, attn_metadata,
-                                         spec_metadata, mapping)
+        nonfinite = self._nonfinite_flags(hidden_states, attn_metadata,
+                                          spec_metadata, mapping)
         try:
             outputs = self._forward_impl(*args, **kwargs)
         finally:
@@ -2896,6 +2896,14 @@ class SpecWorkerBase(nn.Module, ABC):
                     outputs, nonfinite, spec_metadata, num_contexts,
                     self._verified_rows_per_request(spec_metadata))
         return outputs
+
+    def _nonfinite_flags(self, hidden_states: object, attn_metadata: object,
+                         spec_metadata: object,
+                         mapping: Optional[Mapping]) -> Optional[torch.Tensor]:
+        """This step's ``_nonfinite_row_flags``. A worker may make them on a side stream if the
+        current stream waits for that stream before ``_forward_impl`` returns."""
+        return _nonfinite_row_flags(hidden_states, attn_metadata, spec_metadata,
+                                    mapping)
 
     def _verified_rows_per_request(self,
                                    spec_metadata: object) -> Optional[int]:
