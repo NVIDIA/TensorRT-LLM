@@ -74,6 +74,7 @@ class ErgoCollectiveJoin(OpWrapper):
             spec=dict(tokens=36, quant=True),
         ),
         Cell(why="TP8 whole-row join with MXFP8 output", spec=dict(tokens=45, quant=True)),
+        Cell(why="TP8 whole-row join of ten verification blocks", spec=dict(tokens=90, quant=True)),
     )
 
     def __call__(

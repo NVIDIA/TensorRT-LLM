@@ -482,13 +482,16 @@ class ErgoCollectiveResidualKernel:
             Float32, cute.make_layout((self.nph * self.warps,)), byte_alignment=16
         )
         flags = smem.allocate_tensor(Int32, cute.make_layout((8 + ROW_THREADS,)), byte_alignment=16)
-        griddepcontrol_wait()
         # Every CTA toggles, even when its row is empty. Calls of either type use the same
         # two regions. Reaching call n+2 requires every peer to have pushed in n+1, after
-        # draining and clearing all its slots in n.
+        # draining and clearing all its slots in n. The kernel before each call releases it only
+        # after its own wait, and every kernel waits before it ends, so the previous call has
+        # completed when this grid launches: its phase word and the peer table load before the wait.
         word = ctl + Int64(bid) * Int64(STATE_STRIDE)
         if tid == Int32(0):
             flags[0] = _ld_cg_s32(word)
+        peer = _ld_s64(peers + Int64(bid % Int32(w)) * Int64(8))
+        griddepcontrol_wait()
         cute.arch.sync_threads()
         phase = flags[0]
         if tid == Int32(0):
@@ -496,7 +499,6 @@ class ErgoCollectiveResidualKernel:
         offset = Int64(phase) * Int64(self.region_bytes) + vec
         broadcast = offset + Int64(self.scatter_bytes)
         if bid < tokens:
-            peer = _ld_s64(peers + Int64(bid % Int32(w)) * Int64(8))
             idx = bid // Int32(w) * Int32(w) + rank
             rowe = Int64(bid) * Int64(HIDDEN) + col
             residual = ld8f(res + rowe * Int64(4))
