@@ -234,6 +234,30 @@ def ceil_div(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
+def mixed_draft_kv_reshards(mapping: Mapping, target_heads: object,
+                            draft_heads: object,
+                            layers: Sequence[KVCacheLayerSpec]) -> bool:
+    """Whether appended draft layers can move with the target's KV head mapping.
+
+    Each rank holds an equal share of the heads or one head replicated on consecutive ranks.
+    """
+    if mapping.pp_size != 1 or mapping.cp_size != 1:
+        return False
+    tp = config_utils.kv_cache_tp_size(mapping)
+    if (not isinstance(target_heads, int) or target_heads <= 0
+            or draft_heads != target_heads):
+        return False
+    if target_heads % tp == 0:
+        local_heads = target_heads // tp
+    elif tp % target_heads == 0:
+        local_heads = 1
+    else:
+        return False
+    return bool(layers) and all(
+        layer.num_kv_heads == local_heads and layer.kv_factor == 2
+        and layer.head_dim == layers[0].head_dim for layer in layers)
+
+
 def _get_initial_lora_data_type(
     configured_lora_data_type: Optional[torch.dtype],
 ) -> Optional[torch.dtype]:
@@ -1492,10 +1516,7 @@ class KvCacheCreator:
 
     def _can_reshard_mixed_draft_kv(
             self, layers: tuple[KVCacheLayerSpec, ...]) -> bool:
-        """Check that target and draft views split the same global heads without replication."""
-        mapping = self._mapping
-        if mapping.pp_size != 1 or mapping.cp_size != 1:
-            return False
+        """Check that target and draft views shard or replicate the same global heads alike."""
         model = self._model_engine.model
         if model is None:
             return False
@@ -1503,16 +1524,9 @@ class KvCacheCreator:
         draft = self._get_draft_kv_model_config().pretrained_config
         if target is None or draft is None:
             return False
-        heads = target.num_key_value_heads
-        tp = config_utils.kv_cache_tp_size(mapping)
-        if (not isinstance(heads, int) or heads <= 0 or heads % tp
-                or draft.num_key_value_heads != heads):
-            return False
-        # Local counts alone cannot distinguish a partition from replicated heads.
-        local_heads = heads // tp
-        return bool(layers) and all(
-            layer.num_kv_heads == local_heads and layer.kv_factor == 2
-            and layer.head_dim == layers[0].head_dim for layer in layers)
+        return mixed_draft_kv_reshards(self._mapping,
+                                       target.num_key_value_heads,
+                                       draft.num_key_value_heads, layers)
 
     def _reject_unused_v2_only_fields(self, mapping: Mapping,
                                       llm_args: TorchLlmArgs) -> None:
