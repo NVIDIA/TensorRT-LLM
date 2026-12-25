@@ -17,13 +17,16 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
 from llmapi.apps.render_helpers import LLAMA, real_tokenizer
 
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.inputs.registry import DefaultInputProcessor
 from tensorrt_llm.inputs.tokenization import TIKTOKEN_ALLOWED_SPECIAL_TOKENS, tokenize_prompt
+from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -36,6 +39,28 @@ def tokenizer():
 
 
 PROMPT = "hello world again hello world"
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+@pytest.mark.parametrize("limit", [None, 1, 2, 4, 5])
+def test_truncate_token_ids(as_dict: bool, limit: Optional[int]) -> None:
+    llm = SimpleNamespace(
+        _copy_prompt_inputs=BaseLLM._copy_prompt_inputs, _is_encoder_decoder_model=lambda: False
+    )
+    ids = [10, 20, 30, 40]
+    inputs = {"prompt_token_ids": ids} if as_dict else ids
+    params = SamplingParams(truncate_prompt_tokens=limit)
+    result, *_ = BaseLLM._preprocess(llm, inputs, params)
+    assert result == (ids[-limit:] if limit is not None else ids)
+    assert ids == [10, 20, 30, 40]
+
+
+def test_truncate_token_ids_preserves_generation_handoff() -> None:
+    llm = SimpleNamespace(_is_encoder_decoder_model=lambda: False)
+    params = SamplingParams(truncate_prompt_tokens=1)
+    handoff = DisaggregatedParams(request_type="generation_only")
+    result, *_ = BaseLLM._preprocess(llm, [10, 20], params, handoff)
+    assert result == [10, 20]
 
 
 class TestTokenizePrompt:

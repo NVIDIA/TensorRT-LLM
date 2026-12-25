@@ -1438,6 +1438,12 @@ class BaseLLM:
               and inputs.get("multi_modal_data") is None
               and inputs.get("multi_modal_embeddings") is None):
             prompt_token_ids = inputs['prompt_token_ids']
+            # Raw IDs bypass tokenization. Keep handoff and encoder IDs intact.
+            limit = sampling_params.truncate_prompt_tokens
+            if (limit is not None and len(prompt_token_ids) > limit
+                    and disaggregated_params is None
+                    and not self._is_encoder_decoder_model()):
+                prompt_token_ids = prompt_token_ids[-limit:]
             multimodal_data = {}
             # NOTE: when running in `generation_only` for disagg, this is the code path we expect to hit.
             if disaggregated_params is not None and disaggregated_params.mrope_position_ids_handle is not None:
