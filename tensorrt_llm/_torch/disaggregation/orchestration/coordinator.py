@@ -1566,6 +1566,11 @@ class DisaggTransferCoordinator:
         return self.has_local_retiring_gen_receives
 
     @property
+    def num_pending_timed_out_requests(self) -> int:
+        """Timed-out requests whose failure waits for the synced flush (``handle_timeouts_synced``)."""
+        return len(self._pending_timed_out_requests)
+
+    @property
     def has_local_retiring_gen_receives(self) -> bool:
         """Whether cancelled receives still retain resources on this rank."""
         return bool(self._retiring_gen_receives)

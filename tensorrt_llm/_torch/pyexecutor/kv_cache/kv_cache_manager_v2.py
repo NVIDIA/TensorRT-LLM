@@ -1701,39 +1701,35 @@ def _derive_request_windows_from_layer_types(
     return normalized
 
 
-# Exponent of the largest GPU physical piece (2 MiB << exponent) this process's managers map, or None for the native
-# default (32 MiB). Set by the executor creator from the model's RuntimeHooks.kv_gpu_phys_piece_max_mib before any
-# sizing (set_gpu_phys_piece_max_mib).
-_GPU_PHYS_PIECE_MAX_EXPONENT: Optional[int] = None
-
-
-def set_gpu_phys_piece_max_mib(mib: Optional[int]) -> None:
-    """Cap this process's GPU physical pieces at `mib` (a power of two from 2 to 512), or restore the native
-    default with None."""
-    global _GPU_PHYS_PIECE_MAX_EXPONENT
+def gpu_phys_piece_exponent(mib: Optional[int]) -> Optional[int]:
+    """`GpuCacheTierConfig.max_phys_piece_exponent` for a largest GPU physical piece of `mib` MiB (a power of two
+    from 2 to 512), or None for the native default (32 MiB)."""
     if mib is None:
-        _GPU_PHYS_PIECE_MAX_EXPONENT = None
-        return
-    if not (2 <= mib <= 512 and mib & (mib - 1) == 0):
+        return None
+    if (
+        isinstance(mib, bool)
+        or not isinstance(mib, int)
+        or not (2 <= mib <= 512 and mib & (mib - 1) == 0)
+    ):
         raise ValueError(
-            f"kv_gpu_phys_piece_max_mib must be a power of two from 2 to 512, got {mib}"
+            f"kv_gpu_phys_piece_max_mib must be a power of two from 2 to 512, got {mib!r}"
         )
-    _GPU_PHYS_PIECE_MAX_EXPONENT = mib.bit_length() - 2
+    return mib.bit_length() - 2
 
 
-def _gpu_tier_config(quota: int, **kwargs) -> GpuCacheTierConfig:
-    """`GpuCacheTierConfig(quota, **kwargs)` with this process's piece cap when one is set."""
-    if _GPU_PHYS_PIECE_MAX_EXPONENT is not None:
-        kwargs["max_phys_piece_exponent"] = _GPU_PHYS_PIECE_MAX_EXPONENT
+def _gpu_tier_config(
+    quota: int, piece_exponent: Optional[int] = None, **kwargs
+) -> GpuCacheTierConfig:
+    """`GpuCacheTierConfig(quota, **kwargs)`, with `piece_exponent` as its piece cap unless None (native default)."""
+    if piece_exponent is not None:
+        kwargs["max_phys_piece_exponent"] = piece_exponent
     return GpuCacheTierConfig(quota=quota, **kwargs)
 
 
-def _gpu_alloc_granularity(quota: int) -> int:
-    """Return the native GPU pool allocation unit for `quota` bytes, under this process's piece cap
-    (`set_gpu_phys_piece_max_mib`) when one is set."""
-    return _introspection.tier_allocation_granularity(
-        CacheTier.GPU_MEM, quota, _GPU_PHYS_PIECE_MAX_EXPONENT
-    )
+def _gpu_alloc_granularity(quota: int, piece_exponent: Optional[int] = None) -> int:
+    """Return the native GPU pool allocation unit for `quota` bytes under the piece cap `piece_exponent` (None: the
+    native default)."""
+    return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota, piece_exponent)
 
 
 def _get_static_cache_size_layer_components(
@@ -2912,6 +2908,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # The model's generation-init completion reservation opt-in
     # (RuntimeHooks.disagg_gen_completion_reservation, passed by the KV cache creator).
     gen_completion_reservation: bool = False
+    # Exponent of the GPU tier's largest physical piece (RuntimeHooks.kv_gpu_phys_piece_max_mib, passed by the KV
+    # cache creator); None keeps the native default.
+    _gpu_piece_exponent: Optional[int] = None
     # Active only inside a forward hot reload that keeps the prefix cache.
     _fhr_keep_cache_scope: Optional[_ForwardHotReloadKeepCacheScope] = None
     # Block keys carry prompt_embeds rows (_augment_tokens_for_block_reuse); managers
@@ -3223,6 +3222,7 @@ class KVCacheManagerV2(BaseResourceManager):
         is_disagg: bool = False,
         enable_stats: bool = False,
         enable_locality_domains: bool = False,
+        gpu_phys_piece_max_mib: Optional[int] = None,
         num_reserved_index_slots: int = 1,
         disable_overlap_scheduler: bool = False,
         kv_events_config: Optional[KVEventsConfig] = None,
@@ -3262,6 +3262,8 @@ class KVCacheManagerV2(BaseResourceManager):
             ):
                 self._planned_donation = remote_config
         self.mapping = mapping
+        # Cap of the GPU tier's physical pieces (RuntimeHooks.kv_gpu_phys_piece_max_mib); None keeps the native one.
+        self._gpu_piece_exponent = gpu_phys_piece_exponent(gpu_phys_piece_max_mib)
         if enable_dkv:
             if kv_cache_config.enable_kv_pool_rebalance:
                 raise ValueError("DKV requires fixed GPU pools. Disable KV pool rebalance.")
@@ -3988,7 +3990,11 @@ class KVCacheManagerV2(BaseResourceManager):
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
 
         cache_tiers: List[CacheTierConfig] = [
-            _gpu_tier_config(int(quota), enable_locality_domains=enable_locality_domains)
+            _gpu_tier_config(
+                int(quota),
+                self._gpu_piece_exponent,
+                enable_locality_domains=enable_locality_domains,
+            )
         ]
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
@@ -4305,7 +4311,7 @@ class KVCacheManagerV2(BaseResourceManager):
             config = replace(
                 config,
                 cache_tiers=[
-                    _gpu_tier_config(candidate.get_quota(GPU_LEVEL)),
+                    _gpu_tier_config(candidate.get_quota(GPU_LEVEL), self._gpu_piece_exponent),
                     *config.cache_tiers[1:],
                 ],
             )
@@ -6432,8 +6438,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
         gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
         initial_gpu_quota = self.kv_cache_manager_py_config.cache_tiers[0].quota
-        initial_granularity = _gpu_alloc_granularity(initial_gpu_quota)
-        final_granularity = _gpu_alloc_granularity(gpu_quota)
+        initial_granularity = _gpu_alloc_granularity(initial_gpu_quota, self._gpu_piece_exponent)
+        final_granularity = _gpu_alloc_granularity(gpu_quota, self._gpu_piece_exponent)
         can_resize_gpu = initial_granularity == final_granularity
         if self.mapping.world_size > 1:
             can_resize_gpu = bool(
@@ -6482,6 +6488,7 @@ class KVCacheManagerV2(BaseResourceManager):
         tiers = list(self.kv_cache_manager_py_config.cache_tiers)
         tiers[0] = _gpu_tier_config(
             final_gpu_quota,
+            self._gpu_piece_exponent,
             enable_locality_domains=getattr(tiers[0], "enable_locality_domains", False),
         )
 
@@ -6741,7 +6748,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # here per buffer). Without room for it the backend keeps its own split.
         chunk_blocks = -(-(self.max_num_tokens + self._kv_alloc_extra_tokens) // tokens_per_block)
         floor_slots = math.ceil(chunk_blocks / float(np.float32(max_util_for_resume)))
-        granularity = _gpu_alloc_granularity(gpu_quota)
+        granularity = _gpu_alloc_granularity(gpu_quota, self._gpu_piece_exponent)
         floor_bytes = sum(
             -(-floor_slots * buffer.size // granularity) * granularity
             for config in layer_configs
@@ -6850,7 +6857,7 @@ class KVCacheManagerV2(BaseResourceManager):
             config = self._build_manager_config(
                 kv_cache_config,
                 tokens_per_block=tokens_per_block,
-                cache_tiers=[_gpu_tier_config(sys.maxsize)],
+                cache_tiers=[_gpu_tier_config(sys.maxsize, self._gpu_piece_exponent)],
             )
             error: Optional[ValueError] = None
             try:
@@ -14638,6 +14645,7 @@ class KVCacheManagerV2(BaseResourceManager):
         shared_draft_block_width: Optional[int] = None,
         draft_kv_reserve_guard: bool = False,
         draft_pool_fixes: bool = False,
+        gpu_phys_piece_max_mib: Optional[int] = None,
         **kwargs,
     ) -> Optional[int]:
         """Allocator quota ONE max-length request makes this manager insist on.
@@ -14686,7 +14694,9 @@ class KVCacheManagerV2(BaseResourceManager):
             math.ceil((retained // tokens_per_block) / resume_util) * tokens_per_block * layer_size
             for layer_size, retained, _ in entries
         ]
-        granularity = _gpu_alloc_granularity(int(sum(layer_bytes)))
+        granularity = _gpu_alloc_granularity(
+            int(sum(layer_bytes)), gpu_phys_piece_exponent(gpu_phys_piece_max_mib)
+        )
         quota = sum(math.ceil(bytes_ / granularity) * granularity for bytes_ in layer_bytes)
         return quota if quota > 0 else None
 
