@@ -32,6 +32,7 @@ from tensorrt_llm._torch.speculative.dspark import DSparkWorker
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from . import DEP16_MAX_BATCH, TP_LINEAR_MAX_BATCH
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
 
     from .filtered_markov import FilteredMarkovSampler
+    from .sharded_chain import ShardedSampling
 
 
 def _tp_leader_rows(values: torch.Tensor, mapping: Mapping) -> torch.Tensor:
@@ -74,6 +76,7 @@ class ErgoDSparkWorker(DSparkWorker):
     _linear_commit: Callable[..., bool] | None = None
     _ancestral_sampler: "FilteredMarkovSampler | None" = None
     block_mlp: Callable | None = None
+    _sharded: "ShardedSampling | None" = None
 
     def _draft_block_forward(
         self, draft_model: nn.Module, attn_metadata: TrtllmAttentionMetadata, **block_inputs
@@ -125,6 +128,99 @@ class ErgoDSparkWorker(DSparkWorker):
         )
         return self._ancestral_sampler is not None
 
+    def enable_sharded_sampling(
+        self, draft_model: nn.Module, max_rows: int, eligible: bool
+    ) -> bool:
+        """Verify and draft temperature-only blocks of up to ``max_rows`` requests on vocabulary
+        shards if every TP rank is eligible; collective."""
+        from .sharded_chain import ShardedSampling
+
+        assert self.mapping is not None
+        self._sharded = ShardedSampling.create(
+            self.mapping,
+            draft_model.markov_w1,
+            draft_model.markov_w2,
+            max_rows,
+            # The sharded verifier reproduces the slot verifier.
+            eligible and self._slot_verifier is not None,
+        )
+        if self._sharded is not None:
+            logger.info(
+                f"Temperature-only steps of up to {max_rows} requests verify and draft on vocabulary shards"
+            )
+        return self._sharded is not None
+
+    @property
+    def samples_from_vocab_shards(self) -> bool:
+        """Temperature-only steps verify and draft on vocabulary shards; greedy steps stay replicated."""
+        return self._sharded is not None
+
+    def _verifies_on_shards(
+        self, attn_metadata: AttentionMetadata, spec_metadata: SpecMetadata
+    ) -> bool:
+        sharded = self._sharded
+        return (
+            sharded is not None
+            and spec_metadata.is_all_temperature_only
+            and attn_metadata.num_contexts == 0
+            and 1 <= attn_metadata.num_seqs <= sharded.max_rows
+            and spec_metadata.runtime_draft_len == 8
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+            and spec_metadata.enable_penalty
+            and spec_metadata.batch_slot_ids is not None
+            and spec_metadata.draft_probs is not None
+            and spec_metadata.penalty_state is not None
+            and spec_metadata.logit_edit_state is not None
+        )
+
+    def target_logits(
+        self, hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
+    ) -> torch.Tensor:
+        # Set on every step: a step whose target logits are this rank's columns also drafts on them.
+        spec_metadata.sharded_target_logits = self._verifies_on_shards(attn_metadata, spec_metadata)
+        if spec_metadata.sharded_target_logits:
+            return lm_head.local_logits(hidden_states).float()
+        return super().target_logits(
+            hidden_states, lm_head, logits_processor, attn_metadata, spec_metadata, draft_model
+        )
+
+    def sample_and_accept_draft_tokens(self, logits, attn_metadata, spec_metadata):
+        if not spec_metadata.sharded_target_logits:
+            return super().sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
+        assert self._sharded is not None
+        batch = attn_metadata.num_seqs
+        draft_tokens = self._reshape_draft_tokens_for_accept(spec_metadata, batch, logits.device)
+        seed, offset = self._rng_state_per_request(
+            spec_metadata, slot=spec_metadata.rng_accept_slot, end=batch
+        )
+        tokens, counts = self._sharded.verify(
+            logits,
+            draft_tokens,
+            spec_metadata,
+            seed,
+            offset,
+            self._block_emission_sampler(spec_metadata, seed, offset),
+        )
+        self._fill_forced_drafts(tokens, draft_tokens, spec_metadata)
+        counts = self._apply_force_accepted_tokens(
+            counts, 0, draft_tokens.shape[1], spec_metadata=spec_metadata
+        )
+        return self._commit_accepted_tokens((tokens, counts), batch, spec_metadata)
+
+    def _try_fused_draft_head_and_refine(
+        self, draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
+    ):
+        if not spec_metadata.sharded_target_logits:
+            return super()._try_fused_draft_head_and_refine(
+                draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
+            )
+        # This rank's columns without the Markov bias, which the sharded drafter adds.
+        local = draft_model.draft_lm_head.local_logits(hidden).float()
+        local = draft_model.apply_draft_logit_transform(local)
+        return local.reshape(num_gens, k, local.shape[-1])
+
     def enable_tp_sample_sync(self) -> None:
         """Share sampled blocks across ranks serving the same requests.
 
@@ -145,8 +241,10 @@ class ErgoDSparkWorker(DSparkWorker):
         spec_metadata: SpecMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # skip_drafting commits a single token for its side effects and returns the local sample.
+        # Sharded steps reach the same decision on every rank from the same exchanged values.
         if (
-            self._tp_sample_mapping is not None
+            not spec_metadata.sharded_target_logits
+            and self._tp_sample_mapping is not None
             and not spec_metadata.is_all_greedy_sample
             and accepted[0].shape[1] > 1
         ):
@@ -222,6 +320,18 @@ class ErgoDSparkWorker(DSparkWorker):
         batch_size: int,
         spec_metadata: SpecMetadata,
     ) -> torch.Tensor:
+        if (
+            self._sharded is not None
+            and batch_size > num_contexts
+            and draft_tokens.ndim == 2
+            and draft_tokens.shape[1] > 0
+            and spec_metadata.draft_probs is not None
+            and spec_metadata.batch_slot_ids is not None
+            and self._can_use_rejection_sampling(spec_metadata)
+        ):
+            # The previous step may have drafted on shards: verification reads every column.
+            assert self.mapping is not None
+            self._sharded.gather_proposals(spec_metadata, num_contexts, batch_size, self.mapping)
         edit = self._linear_edit
         if (
             edit is not None
@@ -315,6 +425,15 @@ class ErgoDSparkWorker(DSparkWorker):
         batch_size: int,
         logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
+        if spec_metadata.sharded_target_logits:
+            sharded = self._sharded
+            assert sharded is not None
+            temperatures = self._draft_sampling_params(spec_metadata, 0, batch_size)[0]
+            proposals = sharded.draft(
+                gen_logits, inputs["first_prev_tokens"], spec_metadata, temperatures
+            )
+            spec_metadata.draft_probs_last_dim = sharded.vocab
+            return proposals, sharded.vocab
         sampler = self._ancestral_sampler
         proposals = None
         if (

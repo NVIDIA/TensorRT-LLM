@@ -412,6 +412,14 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   In full sampling mode, TP8 can batch Markov draws for up to 10 requests
   and DP16 for up to 16 requests per rank. TP8 also splits the input
   projection of the drafter and can fuse its reductions with normalization.
+  With CUDA graphs and a `max_batch_size` of at most 16, TP8 verifies and
+  drafts batches of unseeded temperature-only requests on each rank's vocabulary
+  shard, with the same results as the replicated path. Other sampled batches
+  stay replicated and first gather their requests' proposal columns from every
+  rank. Guided decoding, `watermark_config`, deterministic mode
+  (`FORCE_DETERMINISTIC=1` or deterministic PyTorch algorithms) and a
+  `cuda_graph_config.sampling_variants` list without `temperature_only` keep
+  every TP8 step on the replicated path.
 * DP16 can shard projections for uniform captured batches with direct
   expert exchange. It splits the draft MLP within each tray for 1–10,
   14 or 16 requests per rank. For these batches with multiple requests,

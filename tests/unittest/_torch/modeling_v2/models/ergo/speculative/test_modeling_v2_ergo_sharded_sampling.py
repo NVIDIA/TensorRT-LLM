@@ -1,0 +1,292 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The TP8 vocabulary-sharded verify and draft chain against the replicated one, bit for bit: eight
+ranks on one GPU, each on its own stream and receive buffer."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+VOCAB = 262144
+RANKS = 8
+SHARD = VOCAB // RANKS
+SLOTS = 11
+DUMMY = SLOTS - 1
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="SM103 kernels",
+)
+
+
+def _worker():
+    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+
+    class Worker:
+        _compute_probs_from_logits = staticmethod(SpecWorkerBase._compute_probs_from_logits)
+        _sample_from_logits = staticmethod(SpecWorkerBase._sample_from_logits)
+        _unfiltered_sampling_params = staticmethod(SpecWorkerBase._unfiltered_sampling_params)
+
+        def _block_emission_sampler(self, metadata, seed, offset):
+            return SpecWorkerBase._block_emission_sampler(self, metadata, seed, offset)
+
+    return Worker()
+
+
+def _edit_tables(device, gen):
+    from tensorrt_llm._torch.speculative import logit_edits as E
+
+    rules, tail, biases = E.MAX_BAD_WORDS, E._TAIL_LEN, E.MAX_BIAS_TOKENS
+    counts = (torch.rand((SLOTS, VOCAB), generator=gen, device=device) < 0.002).int()
+    penalty = SimpleNamespace(
+        dummy_row=DUMMY,
+        counts=counts,
+        prompt_mask=torch.randint(
+            -(2**31),
+            2**31 - 1,
+            (SLOTS, VOCAB // 32),
+            generator=gen,
+            device=device,
+            dtype=torch.int32,
+        )
+        & torch.randint(
+            0, 2**31 - 1, (SLOTS, VOCAB // 32), generator=gen, device=device, dtype=torch.int32
+        ),
+        repetition=torch.full((SLOTS,), 1.1, device=device),
+        presence=torch.full((SLOTS,), 0.4, device=device),
+        frequency=torch.full((SLOTS,), 0.15, device=device),
+        active=torch.arange(SLOTS, device=device) % 2 == 1,
+    )
+    bias_ids = torch.zeros((SLOTS, biases), dtype=torch.int64, device=device)
+    bias_values = torch.zeros((SLOTS, biases), device=device)
+    bias_ids[:, :64] = torch.randint(0, VOCAB, (SLOTS, 64), generator=gen, device=device)
+    bias_values[:, :64] = torch.randn((SLOTS, 64), generator=gen, device=device) * 3
+    ban_tokens = torch.zeros((SLOTS, rules), dtype=torch.int64, device=device)
+    ban_valid = torch.zeros((SLOTS, rules), dtype=torch.bool, device=device)
+    ban_tokens[:, :32] = torch.randint(0, VOCAB, (SLOTS, 32), generator=gen, device=device)
+    ban_valid[:, :32] = True
+    prefixes = torch.full((SLOTS, rules, tail), E._ANY_TOKEN, dtype=torch.int32, device=device)
+    edits = SimpleNamespace(
+        vocab_size=VOCAB,
+        dummy_row=DUMMY,
+        bias_ids=bias_ids,
+        bias_values=bias_values,
+        ban_prefixes=prefixes,
+        ban_tokens=ban_tokens,
+        ban_valid=ban_valid,
+        tail=torch.full((SLOTS, tail), -2, dtype=torch.int32, device=device),
+        shift_rows=(torch.arange(SLOTS, device=device) % 3 == 0).view(SLOTS, 1),
+    )
+    return penalty, edits
+
+
+def _metadata(batch, slots, temps, gen, device, penalty, edits):
+    from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+
+    rows = 9 * batch
+    per_row = temps.repeat_interleave(9)
+    return SimpleNamespace(
+        advanced_sampling_mode=AdvancedSamplingMode.FULL,
+        batch_slot_ids=slots,
+        draft_probs=torch.zeros((SLOTS, 8, VOCAB), device=device),
+        draft_prob_lens=torch.full((batch,), 8, dtype=torch.int32, device=device),
+        dummy_slot_row=DUMMY,
+        draft_probs_last_dim=0,
+        penalty_state=penalty,
+        logit_edit_state=edits,
+        temperatures=per_row,
+        top_ks=torch.zeros((rows,), dtype=torch.int32, device=device),
+        top_ps=torch.ones((rows,), device=device),
+        min_ps=torch.zeros((rows,), device=device),
+        request_seeds=torch.randint(0, 2**62, (batch,), generator=gen, device=device),
+        request_offsets=torch.randint(0, 2**40, (batch,), generator=gen, device=device),
+        rng_draft_slot=lambda step: 3 + step,
+    )
+
+
+def _copy_meta(meta):
+    out = SimpleNamespace(**vars(meta))
+    out.draft_probs = meta.draft_probs.clone()
+    return out
+
+
+def _plans(device, w1, w2, cap):
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.sharded_chain import (
+        ShardedSampling,
+        packet_bytes,
+    )
+
+    buffers = [
+        torch.full((packet_bytes(cap) // 8,), -1, dtype=torch.int64, device=device)
+        for _ in range(RANKS)
+    ]
+    peers = [b.data_ptr() for b in buffers]
+    plans = [
+        ShardedSampling(r, peers, device, w1, w2, max_rows=cap, pdl=False, keepalive=buffers)
+        for r in range(RANKS)
+    ]
+    return plans
+
+
+def _warm(plans, worker, metadata, device):
+    """Load the non-exchange kernels once before ranks can wait on each other (lazy loading)."""
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.filtered_markov import (
+        _gather_anchor,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.linear_block_verify import (
+        _place,
+        draft_rng_offsets,
+        zero_padding_rows_inplace,
+    )
+
+    plan = plans[0]
+    zero_padding_rows_inplace(
+        torch.zeros((8, SHARD), device=device), metadata.batch_slot_ids[:1], DUMMY, 8
+    )
+    draft_rng_offsets(metadata.request_offsets, 0, 1, 8, 3, 32)
+    anchor = plan.anchor[0, :1]
+    _gather_anchor[(1,)](metadata.batch_slot_ids[:1], plan.w1, anchor, VOCAB, 256, num_warps=1)
+    for rows in range(1, 4):
+        torch.mm(plan.anchor[0, :rows], plan.w2_shard.t(), out=plan.bias[0, :rows])
+    tokens = torch.zeros((1, 8), dtype=torch.int32, device=device)
+    seed = torch.zeros((1,), dtype=torch.int64, device=device)
+    emitted = worker._block_emission_sampler(metadata, seed, seed)(
+        torch.ones((1, VOCAB), device=device)
+    )
+    _place[(1,)](tokens, emitted, plan.count[:1], tokens.new_empty((1, 9)), VOCAB, num_warps=1)
+    torch.cuda.synchronize()
+
+
+def _on_ranks(streams, fn):
+    """Run every rank's work from its own host thread and stream, as separate processes would."""
+    import threading
+
+    main = torch.cuda.current_stream()
+    out = [None] * len(streams)
+    errors = []
+
+    def run(r):
+        try:
+            with torch.cuda.stream(streams[r]):
+                out[r] = fn(r)
+            streams[r].synchronize()
+        except BaseException as exc:  # surfaced below
+            errors.append(exc)
+
+    for stream in streams:
+        stream.wait_stream(main)
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(len(streams))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    torch.cuda.synchronize()
+    return out
+
+
+# One GPU holds every rank's spinning programs at once, which bounds the batch here.
+@pytest.mark.parametrize("batch", [1, 2])
+def test_sharded_chain_matches_replicated(batch):
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.filtered_markov import (
+        FilteredMarkovSampler,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.fused_logit_edits import (
+        edit_linear_requests,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.linear_slot_verify import (
+        verify_linear_rejection,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(1234 + batch)
+    w1 = (torch.randn((VOCAB, 256), generator=gen, device=device) * 0.05).bfloat16()
+    w2 = (torch.randn((VOCAB, 256), generator=gen, device=device) * 0.05).bfloat16()
+    penalty, edits = _edit_tables(device, gen)
+    slots = torch.tensor([3, 6, 1, 9][:batch], dtype=torch.int64, device=device)
+    temps = torch.tensor([1.0, 0.7, 0.0, 1.3][:batch], device=device)
+    worker = _worker()
+    reference = _metadata(batch, slots, temps, gen, device, penalty, edits)
+    sampler = FilteredMarkovSampler(device, False, None, 0, max_rows=10)
+    plans = _plans(device, w1, w2, cap=4)
+    metas = [_copy_meta(reference) for _ in range(RANKS)]
+    streams = [torch.cuda.Stream(device) for _ in range(RANKS)]
+    _warm(plans, worker, reference, device)
+    filters = (
+        temps,
+        torch.full((batch,), 2**31 - 1, dtype=torch.int32, device=device),
+        torch.ones((batch,), device=device),
+        torch.zeros((batch,), device=device),
+    )
+    previous = torch.randint(0, VOCAB, (batch,), generator=gen, device=device)
+    for step in range(3):
+        # Draft: the replicated sampler and every rank's shard.
+        draft = torch.randn((batch, 8, VOCAB), generator=gen, device=device) * 3
+        expected = sampler.sample(draft.clone(), previous, w1, w2, reference, filters)
+        drawn = _on_ranks(
+            streams,
+            lambda r: plans[r]
+            .draft(draft[..., r * SHARD : (r + 1) * SHARD].clone(), previous, metas[r], temps)
+            .clone(),
+        )
+        for r in range(RANKS):
+            assert torch.equal(drawn[r], expected), f"step {step} rank {r} draft tokens"
+            cols = slice(r * SHARD, (r + 1) * SHARD)
+            assert torch.equal(
+                metas[r].draft_probs[slots][..., cols], reference.draft_probs[slots][..., cols]
+            ), f"step {step} rank {r} proposals"
+
+        # Verify those drafts against new target logits.
+        tokens = expected
+        target = torch.randn((9 * batch, VOCAB), generator=gen, device=device) * 4
+        # Favor each request's drafts up to a random depth so prefixes of every length occur.
+        depth = torch.randint(0, 10, (batch,), generator=gen, device=device)
+        rows = torch.arange(9 * batch, device=device)
+        position = rows % 9
+        favored = (position < 8) & (position < depth.repeat_interleave(9))
+        drafted = (
+            tokens.to(torch.int64)
+            .repeat_interleave(9, dim=0)
+            .gather(1, position.clamp(max=7).view(-1, 1))
+            .view(-1)
+        )
+        target[rows[favored], drafted[favored]] += 40.0
+        seed = torch.randint(0, 2**62, (batch,), generator=gen, device=device)
+        offset = torch.randint(0, 2**40, (batch,), generator=gen, device=device)
+        edited = edit_linear_requests(target, tokens, slots, penalty, edits)
+        want = verify_linear_rejection(
+            edited, tokens, reference, seed, offset, pdl=False, worker=worker
+        )
+        assert want is not None
+        got = _on_ranks(
+            streams,
+            lambda r: tuple(
+                t.clone()
+                for t in plans[r].verify(
+                    target[:, r * SHARD : (r + 1) * SHARD].clone(),
+                    tokens,
+                    metas[r],
+                    seed,
+                    offset,
+                    worker._block_emission_sampler(metas[r], seed, offset),
+                )
+            ),
+        )
+        for r in range(RANKS):
+            assert torch.equal(got[r][0], want[0]), f"step {step} rank {r} accepted tokens"
+            assert torch.equal(got[r][1], want[1]), f"step {step} rank {r} counts"
+        previous = want[0][torch.arange(batch, device=device), want[1] - 1].to(torch.int64)

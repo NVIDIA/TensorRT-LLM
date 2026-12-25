@@ -97,6 +97,20 @@ def _global_kv_dtype(args: TorchLlmArgs) -> str:
     return dtype
 
 
+def _shards_temperature_only_steps(args: TorchLlmArgs) -> bool:
+    """Whether temperature-only decode steps may run on vocabulary shards: they replay CUDA graphs
+    of their own, and no guided decoder or watermark reads the full-vocabulary logits."""
+    from tensorrt_llm.llmapi.llm_args import DecodeCudaGraphConfig
+
+    graphs = args.cuda_graph_config
+    return (
+        isinstance(graphs, DecodeCudaGraphConfig)
+        and (graphs.sampling_variants is None or "temperature_only" in graphs.sampling_variants)
+        and args.guided_decoding_backend is None
+        and args.watermark_config is None
+    )
+
+
 def _validate_paged_worker(
     config: ModelConfig, args: TorchLlmArgs, layout: _Layout, raw_role: str | None
 ) -> None:
@@ -741,6 +755,9 @@ def route(
                 ModelingV2ErgoMxfp4Sm103Paged as Tep8Generation,
             )
 
+            model_config.extra_attrs["ergo_sharded_sampling"] = _shards_temperature_only_steps(
+                llm_args
+            )
             return Tep8Generation
         if mixed_global:
             from .ergo_mxfp4__sm_103__tep8.modeling import (

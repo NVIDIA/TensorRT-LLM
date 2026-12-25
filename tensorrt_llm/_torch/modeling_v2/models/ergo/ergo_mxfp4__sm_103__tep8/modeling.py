@@ -257,6 +257,16 @@ class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
             and os.environ.get("FORCE_DETERMINISTIC") != "1"
             and self._can_bind_ancestral_sampler()
         )
-        if all(TpMnnvlMemory.get_comm(mapping).allgather(eligible)):
-            assert self.spec_worker is not None and self.draft_model is not None
-            self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
+        if not all(TpMnnvlMemory.get_comm(mapping).allgather(eligible)):
+            return
+        assert self.spec_worker is not None and self.draft_model is not None
+        ancestral = self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
+        config = self.model.model_config
+        # Routing records whether the deployment lets temperature-only steps run on vocabulary shards.
+        self.spec_worker.enable_sharded_sampling(
+            self.draft_model,
+            config.max_batch_size or 0,
+            ancestral
+            and config.extra_attrs.get("ergo_sharded_sampling") is True
+            and self.spec_config.enable_penalty,
+        )
