@@ -10,7 +10,8 @@
 // When that header changes, apply the changes below to its new kernel again and update the hash in both files.
 // DEP8 context variant of DeepGEMM's sm100_fp8_fp4_mega_moe_impl (installed header of the same name): each FC2
 // epilogue keeps its route rows' partial squared norms on this rank, and the M block's last FC2 epilogue sums each
-// row's 64 partials in the combine's order and sends one value per route instead of 64 four-byte NVLink writes.
+// row's 64 partials in the combine's order and sends one value per route instead of 64 four-byte NVLink writes, and
+// each FC2 epilogue loads its tile's expert-norm gamma once instead of once per row.
 // Every tile's math, the norms and the combine order are unchanged: outputs equal the DeepGEMM kernel's bit for bit.
 #pragma once
 
@@ -1453,6 +1454,16 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
                 DG_STATIC_ASSERT(STORE_BLOCK_M % 8 == 0, "Invalid store M");
                 constexpr uint32_t kNumRowsPerWarp = STORE_BLOCK_M / 8;
 
+                // Each lane scales the same eight columns of every row of this tile.
+                float2 gamma_cols[4];
+                {
+                    auto const g = reinterpret_cast<float2 const*>(
+                        stats_or_norm.gamma + task_info.local_expert_idx * kHidden + n_idx + (lane_idx % 16) * 8);
+#pragma unroll
+                    for (uint32_t z = 0; z < 4; ++z)
+                        gamma_cols[z] = g[z];
+                }
+
 // L2 BF16 epilogue: write GEMM output to remote combine buffer via NVLink
 #pragma unroll
                 for (uint32_t s = 0; s < WG_BLOCK_M / STORE_BLOCK_M; ++s)
@@ -1547,9 +1558,7 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
                         {
                             // One half-warp owns 128 columns of one unweighted BF16 FC2 row.
                             // Send the scaled payload but compute the norm before applying gamma.
-                            auto const col = n_idx + (lane_idx % 16) * 8;
-                            auto const gamma = reinterpret_cast<float2 const*>(
-                                stats_or_norm.gamma + task_info.local_expert_idx * kHidden + col);
+                            auto const& gamma = gamma_cols;
                             auto pairs = reinterpret_cast<nv_bfloat162*>(&packed);
                             float2 sum = {};
 #pragma unroll
