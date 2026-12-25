@@ -7,10 +7,9 @@ LLM configs, and any list or tuple attribute whose length equals the original la
 per-layer schedule such as ``layer_types``, also one level down in a dict attribute such as
 ``sparse_attention_config``) keeps entries ``[start:stop]``. The Nemotron-H string
 ``hybrid_override_pattern`` is sliced the same way. ``first_k_dense_replace`` shifts to
-``max(0, min(stop, k) - start)``. For prefix slices (``start == 0``), index lists
-(``full_attn_layers``) are left as is because models filter them against ``num_hidden_layers``; for
-middle windows (``start > 0``), ``full_attn_layers`` is shifted by ``-start`` and filtered to
-``[0, stop - start)``.
+``max(0, min(stop, k) - start)``. Prefix slices (``start == 0``) preserve the existing list handling.
+For middle windows, ``full_attn_layers`` and ``kda_layers`` contain layer indices, including inside
+nested dictionaries. Each index list is shifted by ``-start`` and filtered to ``[0, stop - start)``.
 
 Checkpoint and per-layer quantization keys ``[...model.]layers.{i}....``: kept for
 ``start <= i < stop`` (renumbered to ``i - start`` when ``start > 0``); layers stored past the
@@ -40,16 +39,19 @@ _LAYER_KEY = re.compile(rf"^({_DECODER_LAYER_PREFIX})(\d+)(\..*)$")
 _LAYER_NAME = re.compile(rf"^({_DECODER_LAYER_PREFIX})(\d+)(?=\.|$)")
 _LAYER_IN_PATTERN = re.compile(rf"^(\*?{_DECODER_LAYER_PREFIX})([^.]+)(.*)$")
 _NESTED = ("text_config", "llm_config", "language_config")
-_INDEX_LIST_ATTRS = ("full_attn_layers",)
+_INDEX_LIST_ATTRS = ("full_attn_layers", "kda_layers")
 
 
-def _cut(value: Any, stop: int, total: int, start: int = 0) -> Any:
+def _cut(value: Any, stop: int, total: int, start: int = 0, name: str = "") -> Any:
     """``value`` with its per-layer lists sliced to ``[start:stop]``, or ``value`` itself."""
+    if start > 0 and name in _INDEX_LIST_ATTRS and isinstance(value, (list, tuple)):
+        shifted = type(value)(i - start for i in value if isinstance(i, int) and start <= i < stop)
+        return shifted if shifted != value else value
     if isinstance(value, (list, tuple)) and len(value) == total:
         return type(value)(value[start:stop])
     if isinstance(value, dict):
         cut = {
-            k: _cut(v, stop, total, start) if isinstance(v, (list, tuple)) else v
+            k: _cut(v, stop, total, start, k) if isinstance(v, (list, tuple)) else v
             for k, v in value.items()
         }
         return cut if any(cut[k] is not value[k] for k in value) else value
@@ -74,18 +76,10 @@ def _truncate_one(config: Any, stop: int, start: int = 0) -> List[str]:
                 original[name] = value
                 setattr(config, name, adjusted)
             continue
-        if start > 0 and name in _INDEX_LIST_ATTRS and isinstance(value, (list, tuple)):
-            shifted = type(value)(
-                i - start for i in value if isinstance(i, int) and start <= i < stop
-            )
-            if shifted != value:
-                original[name] = value
-                setattr(config, name, shifted)
-            continue
         if name == "hybrid_override_pattern" and isinstance(value, str) and len(value) == total:
             cut = value[start:stop]
         else:
-            cut = _cut(value, stop, total, start)
+            cut = _cut(value, stop, total, start, name)
         if cut is not value:
             original[name] = value
             setattr(config, name, cut)
@@ -189,7 +183,7 @@ def renumber_layer_patterns(patterns: List[str], n: int, total: int, start: int 
                     index -= start
                 else:
                     continue
-                pattern = f"{match[1]}{index}{pattern[match.end():]}"
+                pattern = f"{match[1]}{index}{pattern[match.end() :]}"
             remapped.append(pattern)
             continue
         match = _LAYER_IN_PATTERN.match(pattern)

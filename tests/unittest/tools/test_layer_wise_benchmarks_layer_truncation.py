@@ -61,6 +61,29 @@ def test_cuts_per_layer_lists_inside_dicts_and_restores():
     assert cfg.sparse_attention_config == sliced
 
 
+@pytest.mark.parametrize("container", [list, tuple])
+def test_middle_window_shifts_nested_attention_indices(container: type) -> None:
+    attention = ["linear", "linear", "full", "linear", "full", "linear"]
+    original = {"kda_layers": container([0, 1, 3, 5]), "full_attn_layers": container([2, 4])}
+    cfg = _config(6, layer_types=attention, linear_attn_config=original)
+    lt.truncate_config(cfg, 5, start=1)
+    assert cfg.layer_types == attention[1:5]
+    for key, kind in (("kda_layers", "linear"), ("full_attn_layers", "full")):
+        expected = container(i for i, value in enumerate(cfg.layer_types) if value == kind)
+        assert cfg.linear_attn_config[key] == expected
+    with lt.untruncated(cfg):
+        assert cfg.linear_attn_config is original
+        assert cfg.layer_types is attention
+    assert cfg.linear_attn_config["kda_layers"] == container([0, 2])
+    assert original["kda_layers"] == container([0, 1, 3, 5])
+
+
+def test_middle_window_treats_full_length_index_lists_as_indices() -> None:
+    cfg = _config(4, linear_attn_config={"kda_layers": [0, 1, 2, 3], "full_attn_layers": []})
+    lt.truncate_config(cfg, 3, start=1)
+    assert cfg.linear_attn_config == {"kda_layers": [0, 1], "full_attn_layers": []}
+
+
 def test_renumber_layer_patterns() -> None:
     patterns = [
         "lm_head",
