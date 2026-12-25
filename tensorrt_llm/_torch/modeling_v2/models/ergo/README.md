@@ -452,6 +452,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   In full sampling mode, TP8 can batch Markov draws for up to 10 requests
   and DP16 for up to 16 requests per rank. TP8 also splits the input
   projection of the drafter and can fuse its reductions with normalization.
+  For up to 16 requests, its five draft layers share one expanded page table
+  per step, and generation-only steps verify the target rows in place.
   With CUDA graphs and a `max_batch_size` of at most 16, TP8 verifies and
   drafts batches of unseeded temperature-only requests on each rank's vocabulary
   shard, with the same results as the replicated path. Other sampled batches

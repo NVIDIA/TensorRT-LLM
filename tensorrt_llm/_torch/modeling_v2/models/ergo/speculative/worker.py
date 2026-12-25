@@ -747,14 +747,23 @@ class ErgoDSparkWorker(DSparkWorker):
         draft_model.set_draft_projection_binder(bind_projections)
         self.enable_attention_pdl(draft_model, get_env_enable_pdl())
 
+    def enable_tp8_draft_glue(self, draft_model: nn.Module) -> None:
+        """Share one page table per step over the TP8 drafter's layers and skip the copies whose
+        readers take strided views (load time)."""
+        from ..ops.spec.ergo_draft_decode_table import ergo_draft_decode_table
+
+        self.enable_decode_table(draft_model, ergo_draft_decode_table)
+        self.enable_lean_glue(draft_model)
+
     def enable_ergo_draft(self, draft_model: nn.Module) -> bool:
         """Bind the single-request TP16 Ergo drafter's generation operations at load time."""
         if not self._supports_ergo_draft(draft_model, 16):
             return False
-        from . import ergo_ctxkv, ergo_draft_book
+        from ..ops.spec.ergo_draft_decode_table import ergo_draft_decode_table
+        from . import ergo_draft_book
 
         self.bind_tp_draft(draft_model)
-        draft_model._dflash_decode_table = ergo_ctxkv.decode_table
+        self.enable_decode_table(draft_model, ergo_draft_decode_table)
         self.enable_fused_ar_norm(draft_model)
         self.enable_lean_glue(draft_model)
         self.enable_fused_drafter_inputs(ergo_draft_book.gen_prepare_a)

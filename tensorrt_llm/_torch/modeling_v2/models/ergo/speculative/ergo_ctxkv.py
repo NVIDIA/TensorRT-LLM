@@ -22,12 +22,10 @@ import torch
 import triton
 import triton.language as tl
 
-from . import DEP16_MAX_BATCH
 from .ergo_draft_book import _check
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
-    from tensorrt_llm._torch.speculative.dflash_attention import DFlashTrtllmGenOps
 
 
 @triton.jit
@@ -269,58 +267,3 @@ def block_store(
         num_warps=1 if heads == 1 else 4,
     )
     return True
-
-
-def decode_table(
-    ops: DFlashTrtllmGenOps,
-    query: torch.Tensor,
-    pools: list[torch.Tensor] | tuple[torch.Tensor, ...],
-    table: torch.Tensor,
-    lengths: torch.Tensor,
-) -> torch.Tensor:
-    """Expand this step's shared table once when all five native GQA layers use one layout."""
-    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
-        _expand_shared_gqa_block_table,
-        _gqa_pool_layout,
-        trtllm_gen_batch_decode_with_kv_cache,
-    )
-    from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
-
-    batch = lengths.numel()
-    if batch == 1 and query.shape == (8, 4, 128):
-        heads = 1
-    elif 1 <= batch <= DEP16_MAX_BATCH and query.shape == (8 * batch, 64, 128):
-        heads = 8
-    else:
-        return table
-    if (
-        ops.batch_decode_with_kv_cache is not trtllm_gen_batch_decode_with_kv_cache
-        or query.dtype != torch.bfloat16
-        or not isinstance(pools, (list, tuple))
-        or len(pools) != 5
-        or table.ndim != 2
-        or table.shape[0] != batch
-        or not table.shape[1]
-        or lengths.shape != (batch,)
-        or any(
-            t.device != query.device or t.dtype != torch.int32 or not t.is_contiguous()
-            for t in (table, lengths)
-        )
-    ):
-        return table
-    # Pool views may have different page counts and base pointers. The subpage strides must match.
-    layout = None
-    for pool in pools:
-        if pool.shape[1:] != (2, heads, 32, 128) or not pool.is_contiguous():
-            return table
-        try:
-            current = _gqa_pool_layout(query, pool)[1:]
-        except ValueError:
-            return table
-        if layout is not None and current != layout:
-            return table
-        layout = current
-    assert layout is not None
-    expanded = _expand_shared_gqa_block_table(table, layout[-2], layout[-1])
-    pdl_wait_barrier(expanded)
-    return expanded

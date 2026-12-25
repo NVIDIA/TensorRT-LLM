@@ -2531,6 +2531,12 @@ class DFlashWorker(SpecWorkerBase):
         draft_model._dflash_fused_indices = indices
         return indices is not None
 
+    def enable_decode_table(self, draft_model, table) -> bool:
+        """Install a target's page table for all layers of the draft model's windowed block decode (None, the default,
+        lets each layer expand the shared table); ``table`` returns ``block_tables`` for a layout it declines."""
+        draft_model._dflash_decode_table = table
+        return table is not None
+
     def enable_fused_qk_norm_rope(self, draft_model, fused) -> bool:
         """Install a target's one-launch q / k RMSNorm + RoPE for the draft model's flashinfer-RoPE branch (None, the
         default, keeps the stock lines).
