@@ -630,6 +630,53 @@ class ErgoMxfp4Experts(OpWrapper):
                 short_rows=27,
             ),
         ),
+        # A TEP16 decode rank claims expert units for one verification block, over its own
+        # experts or its static replica slots.
+        Cell(
+            why="one TEP16 verification block claims units on a rank's 16 experts",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=16,
+                top_k=8,
+                rank=6,
+                append=False,
+                fused=True,
+                short_rows=9,
+            ),
+        ),
+        Cell(
+            why="one TEP16 verification block claims units over 32 static replica slots",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                short_rows=9,
+            ),
+        ),
+        Cell(
+            why="a single-row TEP16 step keeps the fixed unit assignment on the short launcher",
+            spec=dict(
+                tokens=1,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=16,
+                top_k=8,
+                rank=13,
+                append=False,
+                fused=True,
+                short_rows=9,
+            ),
+        ),
         Cell(
             why="three local experts keep a short launch on the fixed unit assignment",
             spec=dict(

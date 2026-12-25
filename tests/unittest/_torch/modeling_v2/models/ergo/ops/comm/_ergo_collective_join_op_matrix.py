@@ -58,6 +58,8 @@ TRIALS = range(4)
 ONLINE = (6, 1, 7, 0, 4, 3, 5, 2, 31, 24, 29, 26, 27, 30, 25, 28)
 # The TP8 generation target's expert plans claim units for up to three verification blocks.
 SHORT_ROWS = 27
+# The TEP16 decode target's expert plans claim units for one verification block.
+TEP16_SHORT_ROWS = 9
 # The paired exchange's wait limit.
 WAIT_NS = 300 * 1_000_000_000
 
@@ -306,7 +308,7 @@ def check_rank(rank: int) -> None:
             check_experts(wide, True, enable_pdl)
         elif not replicas:
             check_projection(plan)
-        check_experts(plan, replicas, enable_pdl)
+        check_experts(plan, replicas, enable_pdl, short_rows=TEP16_SHORT_ROWS if ranks == 16 else 0)
         torch.cuda.synchronize()
         dist.barrier()
         if ranks == 16 and replicas and enable_pdl:

@@ -69,6 +69,9 @@ class PrefillTarget(StagedPrefillTarget):
 class DecodeTarget(StagedDecodeTarget):
     """Fuse the verification projections with normalized QKV and the paged KV append."""
 
+    # A verification block's expert units are few and unequal, so CTAs claim them dynamically.
+    _short_expert_rows = QUERY_ROWS
+
     def __init__(
         self,
         core: ErgoDecoder,

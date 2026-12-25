@@ -135,6 +135,10 @@ class ErgoCollectiveExperts(OpWrapper):
         Cell(why="one speculative block using replica slots", spec=dict(tokens=9, replicas=True)),
         Cell(why="four rows of owner-routed partials", spec=dict(tokens=4, replicas=False)),
         Cell(
+            why="one speculative block over each rank's own experts",
+            spec=dict(tokens=9, replicas=False),
+        ),
+        Cell(
             why="the shared expert runs on a second stream during TEP8 route reduction",
             spec=dict(tokens=36, replicas=False),
         ),
