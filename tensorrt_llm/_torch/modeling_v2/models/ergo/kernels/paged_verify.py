@@ -872,7 +872,7 @@ class PagedVerifyPlan:
 
     @classmethod
     def for_context_tiles(cls, values: torch.Tensor) -> "PagedVerifyPlan | None":
-        """Reuse the idle BF16 value scratch for one head and 128 causal tiles."""
+        """Plan one head and 128 causal tiles, with FP32 partials in the BF16 buffer `values`."""
         if (
             not values.is_cuda
             or values.dtype != torch.bfloat16

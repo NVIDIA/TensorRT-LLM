@@ -240,35 +240,36 @@ the least loaded rank with space. The subsequent pass uses
 `kv_cache_routing_fair_share_multiplier` and `kv_cache_routing_load_balance_weight`.
 
 On a two-tray DP8 context worker with MPI and multi-node NVLink,
-`max_num_tokens` up to 8,192 permits shared global attention.
-When the estimated savings justify the transfer, each rank processes one
-KV head for the selected requests. The scheduler first considers individual
-requests on the busiest ranks. It accounts for the number of causal
-query-key pairs, the pages to transfer and the available staging space.
-When every rank has at most one request, a long history can justify sharing
-a query as short as 256 tokens. With multiple requests on a rank, the
-batch needs at least 32,768 new tokens. The scheduler starts with queries
-of at least 2,048 tokens. It can then include queries of 1,024–2,047 tokens
-with at least 131,072 visible keys if the combined plan lowers the estimated
-cost by more than another 6.25%. If no individual request qualifies, the
-scheduler can share a whole staging group or leave all requests local.
+`max_num_tokens` up to 8,192 permits shared global attention. The
+scheduler moves whole KV heads of long requests from the ranks that would
+finish last to the ranks that would finish first. It takes the largest
+eligible request of the slowest rank that has one. It gives each KV head of
+that request to the rank that would then finish first. The owner can keep
+some heads. The estimate counts causal query-key pairs, page and row
+transfers, and a fixed cost for each request and each head. A step shares
+at most 16 requests. The scheduler leaves all requests local if the plan
+does not lower the estimated time of the slowest rank by at least 1/32.
 
-The owner finishes local attention before reusing its BF16 staging space
-to send E4M3 pages by head. Each rank receives one head at a time, so it
-can reuse one receive buffer for all senders. With a 1,048,576-token limit,
-each rank can send up to 61,440 pages across requests and receive up to
-32,768 pages per request. Queries and returned outputs stay BF16. The
-owner reassembles the heads before the output projection.
+Each rank attends its assigned heads before its local requests. A query of
+at most 3,072 tokens over at least 262,144 keys runs alone on 16-row tiles.
+The rank attends its other heads together, with one cuDNN call for each
+group that fits in its scratch buffers. A group of one short head also runs
+on the tiles. An owner stages the E4M3 pages of the heads that it sends at
+the top of its staging buffer. It stages its local requests in smaller
+groups below these pages. The scheduler shares a request only if the other
+local requests of the owner fit in one group.
+With a 1,048,576-token limit, each rank can send up to 61,440 pages across
+requests. Queries and returned outputs stay BF16. The owner reassembles the
+heads before the output projection.
 
 DP8 context workers reserve exchange buffers before sizing the KV cache,
 even if no batch uses them. With `max_num_tokens: 8192` and 512 MiB multicast
-alignment, shared attention adds about 608 MiB per rank over local staging
-at `max_seq_len: 131072` or 1,056 MiB at `max_seq_len: 1048576`.
+alignment, shared attention adds about 754 MiB per rank over local staging
+at `max_seq_len: 131072` or 1,202 MiB at `max_seq_len: 1048576`.
 
 DP8 context workers stage each global history as token-major BF16 rows and
-attend whole requests with one cuDNN call per run of adjacent requests, for
-local heads and for shared heads outside the 16-row tile kernel. The cuDNN
-graphs reserve 64 MiB per rank.
+attend whole local requests with one cuDNN call per run of adjacent requests.
+The cuDNN graphs reserve 64 MiB per rank.
 
 With programmatic dependent launch (PDL) on one NVLink fabric, DP8 context
 workers can send MXFP8 rows directly to expert owners. This requires

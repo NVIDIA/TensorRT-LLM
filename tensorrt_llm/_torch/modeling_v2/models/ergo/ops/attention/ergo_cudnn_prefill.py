@@ -32,6 +32,10 @@ class ErgoCudnnPrefill(OpWrapper):
             spec=dict(q=(260,), kv=(1000,), kv_heads=1),
         ),
         Cell(
+            why="shared KV heads of several requests in one call, as a rank attends its heads",
+            spec=dict(q=(17, 260), kv=(300, 1000), kv_heads=1),
+        ),
+        Cell(
             why="query rows read from packed QKV with a page-unaligned history",
             spec=dict(q=(5, 40), kv=(40, 97), kv_heads=8, packed=True),
         ),

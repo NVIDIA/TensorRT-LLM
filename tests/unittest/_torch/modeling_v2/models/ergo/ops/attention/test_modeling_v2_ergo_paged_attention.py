@@ -116,8 +116,17 @@ def _stage(cell: Cell, rng: torch.Generator) -> None:
     ).view(-1, 2, width)
     pool = torch.randn(table.numel(), h, 32, 128, device="cuda", generator=rng).to(E4M3)
     if s.get("packed"):
-        buf = torch.zeros((h, 2, sum(pages) + 2, 32, 128), device="cuda", dtype=E4M3)
-        k, v = buf[:, :, 1:].permute(1, 2, 0, 3, 4).unbind()
+        first = s.get("first_head", 0)
+        if s.get("pair"):
+            # A kept head gathers its pages into a separate K and V plane.
+            pool = pool[:, first : first + 1]
+            buf = torch.zeros((2, sum(pages) + 2, 32, 128), device="cuda", dtype=E4M3)
+            k, v = buf[:, 1:].unsqueeze(2).unbind()
+        else:
+            # An owner sends the heads from `first` on.
+            pool = pool[:, first:]
+            buf = torch.zeros((pool.size(1), 2, sum(pages) + 2, 32, 128), device="cuda", dtype=E4M3)
+            k, v = buf[:, :, 1:].permute(1, 2, 0, 3, 4).unbind()
     else:
         k = torch.full((sum(pages) + 1, h, 32, 128), -701.0, device="cuda", dtype=BF16)
         v = -k

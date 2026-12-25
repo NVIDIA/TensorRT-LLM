@@ -218,7 +218,8 @@ def stage_kv(
     compact: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> None:
     if k.dtype == torch.float8_e4m3fn:
-        _stage_heads_kernel[(max_pages, 8, groups)](
+        # One program per page and sent head; a pool view may start at a later head.
+        _stage_heads_kernel[(max_pages, k.size(1), groups)](
             pool.view(torch.uint8),
             tab,
             tab.stride(0),

@@ -12,9 +12,14 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from ...kernels.paged_kv import append_kv, stage_kv
 
 
-def _valid_pool(pool: torch.Tensor, table: torch.Tensor) -> None:
-    assert pool.is_cuda and pool.dtype == torch.float8_e4m3fn and pool.is_contiguous()
-    assert pool.ndim == 4 and pool.size(1) in (1, 2, 8) and pool.shape[2:] == (32, 128)
+def _valid_pool(pool: torch.Tensor, table: torch.Tensor, *, head_view: bool = False) -> None:
+    assert pool.is_cuda and pool.dtype == torch.float8_e4m3fn
+    assert pool.ndim == 4 and pool.shape[2:] == (32, 128)
+    if head_view:
+        # Consecutive heads of a pool with eight heads per page.
+        assert pool.stride() == (8 * 4096, 4096, 128, 1) and pool.size(1) <= 8
+    else:
+        assert pool.is_contiguous() and pool.size(1) in (1, 2, 8)
     assert table.device == pool.device and table.dtype == torch.int32
     assert table.ndim == 3 and table.size(1) == 2 and table.stride(2) == 1
 
@@ -163,6 +168,14 @@ class ErgoStageKV(OpWrapper):
             why="packed FP8 page runs for separate peer heads",
             spec=dict(pages=(3, 5), kv_heads=8, packed=True),
         ),
+        Cell(
+            why="FP8 page runs of the heads an owner sends, from a pool view at a later head",
+            spec=dict(pages=(3, 5), kv_heads=8, packed=True, first_head=5),
+        ),
+        Cell(
+            why="one kept head gathered into a separate K and V plane",
+            spec=dict(pages=(4,), kv_heads=8, packed=True, first_head=6, pair=True),
+        ),
         Cell(why="one short history without a shared K/V index", spec=dict(pages=(1,))),
         Cell(
             why="ragged histories across more than one group of eight pages",
@@ -220,7 +233,7 @@ class ErgoStageKV(OpWrapper):
         max_pages: int,
         compact: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
-        _valid_pool(pool, table)
+        _valid_pool(pool, table, head_view=k.dtype == pool.dtype)
         assert (
             requests.ndim == 1
             and requests.numel() > 0
@@ -233,9 +246,12 @@ class ErgoStageKV(OpWrapper):
         assert k.shape == v.shape and k.ndim == 4 and k.shape[1:] == pool.shape[1:]
         assert k.device == v.device == pool.device and k.dtype == v.dtype
         if k.dtype == pool.dtype:
-            assert compact is None and pool.size(1) == 8
+            assert compact is None
             assert k.stride() == v.stride() == (4096, k.stride(1), 128, 1)
-            assert k.size(0) * 4096 <= v.data_ptr() - k.data_ptr() <= k.stride(1) - k.size(0) * 4096
+            # Each head's V run lies between its own K run and the K run of the next head.
+            gap = v.data_ptr() - k.data_ptr()
+            assert k.size(0) * 4096 <= gap
+            assert k.size(1) == 1 or gap <= k.stride(1) - k.size(0) * 4096
         else:
             assert k.dtype == torch.bfloat16 and k.is_contiguous() and v.is_contiguous()
             assert k.untyped_storage().data_ptr() != v.untyped_storage().data_ptr()
