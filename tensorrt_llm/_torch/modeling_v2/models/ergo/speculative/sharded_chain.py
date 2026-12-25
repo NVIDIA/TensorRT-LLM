@@ -393,8 +393,10 @@ class ShardedSampling:
         seed: torch.Tensor,
         offset: torch.Tensor,
         sample_emitted: Callable[[torch.Tensor], torch.Tensor],
+        after_exchange: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Accepted tokens [batch, 9] and counts [batch] from this rank's target columns."""
+        """Accepted tokens [batch, 9] and counts [batch] from this rank's target columns.
+        ``after_exchange`` runs once the last kernel that waits on peers is launched."""
         batch = tokens.shape[0]
         rows = 9 * batch
         if not 1 <= batch <= self.max_rows or logits.shape != (rows, SHARD):
@@ -416,6 +418,8 @@ class ShardedSampling:
         )
         for kernel, grid, args, options in launches:
             kernel[grid](*args, **options)
+        if after_exchange is not None:
+            after_exchange()
         emitted = sample_emitted(self.weights[:batch])
         accepted = tokens.new_empty((batch, 9))
         count = self.count[:batch]

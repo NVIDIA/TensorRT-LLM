@@ -296,10 +296,11 @@ class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
         ancestral = self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
         config = self.model.model_config
         # Routing records whether the deployment lets temperature-only steps run on vocabulary shards.
-        self.spec_worker.enable_sharded_sampling(
+        if self.spec_worker.enable_sharded_sampling(
             self.draft_model,
             config.max_batch_size or 0,
             ancestral
             and config.extra_attrs.get("ergo_sharded_sampling") is True
             and self.spec_config.enable_penalty,
-        )
+        ):
+            self.spec_worker.enable_sharded_side_work()
