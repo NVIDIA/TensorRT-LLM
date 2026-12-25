@@ -2760,6 +2760,11 @@ class PyExecutor:
                 if accepts_lower_tiers:
                     self.kv_connector_manager.worker.bind_kv_cache_manager(
                         self.kv_cache_manager)
+                else:
+                    bind_mapping = getattr(self.kv_connector_manager.worker,
+                                           "_bind_mapping", None)
+                    if callable(bind_mapping):
+                        bind_mapping(self.dist.mapping)
                 layout = build_kv_cache_layout_v2(self.kv_cache_manager)
                 self.kv_connector_manager.reject_flat_only_scheduler(
                     len(layout.groups))
@@ -7191,8 +7196,11 @@ class PyExecutor:
                     try:
                         self._update_v2_context_resources(resource_batch)
                         self._update_v2_generation_resources(resource_batch)
-                    except CorruptedError:
-                        if self.dist.world_size > 1:
+                    except Exception as error:
+                        if self.dist.world_size > 1 and (isinstance(
+                                error, (CorruptedError, DiskPageFailedError))
+                                                         or poison_reason()
+                                                         is not None):
                             self._unaligned_disk_fatal = True
                         raise
                 if relay_error is None:
@@ -10500,34 +10508,45 @@ class PyExecutor:
             mgr.flush_deferred_closes()
 
         paused: List[LlmRequest] = []
-        for req in self.active_requests:
-            if mgr.is_request_active(req.py_request_id):
-                mgr.suspend_request(req)
-                paused.append(req)
-        paused_dummies = self._suspend_padding_dummies_for_rebalance(mgr)
-
         try:
-            mgr.impl.adjust()
-        except OutOfPagesError as e:
-            logger.warning(f"KV pool adjust() failed: {e!r}")
+            for req in self.active_requests:
+                if mgr.is_request_active(req.py_request_id):
+                    mgr.suspend_request(req)
+                    paused.append(req)
+            paused_dummies = self._suspend_padding_dummies_for_rebalance(mgr)
 
-        remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
-        if remote_tail_adp:
-            # Preserve the one execution-only row before real requests reclaim
-            # the resized pools. It is required even when a rank is at capacity.
-            self._resume_padding_dummies_after_rebalance(mgr, paused_dummies)
-            dummy = self.model_engine.cuda_graph_runner.padding_dummy_requests.get(
-                0)
-            reserved = dummy is not None and mgr.is_request_active(
-                dummy.py_request_id)
-            if not all(self.dist.tp_allgather(reserved)):
-                raise RuntimeError(
-                    "KV pool rebalance could not preserve the reserved "
-                    "conditional attention-DP execution row on every rank")
-        for req in paused:
-            mgr.resume_request(req)
-        if not remote_tail_adp:
-            self._resume_padding_dummies_after_rebalance(mgr, paused_dummies)
+            try:
+                mgr.impl.adjust()
+            except OutOfPagesError as e:
+                logger.warning(f"KV pool adjust() failed: {e!r}")
+            reason = poison_reason()
+            if reason is not None:
+                raise CorruptedError(reason)
+
+            remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
+            if remote_tail_adp:
+                # Preserve the one execution-only row before real requests reclaim
+                # the resized pools. It is required even when a rank is at capacity.
+                self._resume_padding_dummies_after_rebalance(
+                    mgr, paused_dummies)
+                dummy = self.model_engine.cuda_graph_runner.padding_dummy_requests.get(
+                    0)
+                reserved = dummy is not None and mgr.is_request_active(
+                    dummy.py_request_id)
+                if not all(self.dist.tp_allgather(reserved)):
+                    raise RuntimeError(
+                        "KV pool rebalance could not preserve the reserved "
+                        "conditional attention-DP execution row on every rank")
+            for req in paused:
+                mgr.resume_request(req)
+            if not remote_tail_adp:
+                self._resume_padding_dummies_after_rebalance(
+                    mgr, paused_dummies)
+        except Exception as error:
+            if (isinstance(error, (CorruptedError, DiskPageFailedError))
+                    or poison_reason() is not None):
+                self._unaligned_disk_fatal = True
+            raise
 
         # Rebalancing can change the number of primary blocks.
         self._kv_cache_capacity = self._read_kv_cache_capacity()

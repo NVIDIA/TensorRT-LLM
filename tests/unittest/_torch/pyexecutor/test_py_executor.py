@@ -3875,6 +3875,174 @@ def test_non_overlap_stage_disk_sync_defers_sampler_poison_to_post_update_vote(
             assert events_no[1] == ["sampler_update", "v2_ctx", "allgather:1"]
 
 
+def test_round7_pp_two_stage_finalizer_fatal_and_rebalance_poison(monkeypatch) -> None:
+    """PP two-stage V2 resource finalization and rebalance poison arm unaligned fatal exit."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_exec_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError, DiskPageFailedError
+
+    # 1. PP two-stage finalizer fault injection (I3-B6) through real V2 update_context_resources
+    #    -> _resize_context_history -> cache.resize() as well as generation resource updates.
+    for stage_kind, exc_to_raise, poison_msg in (
+        ("publish_stage_ctx", CorruptedError("pp ctx fatal"), None),
+        ("other_stage_ctx_failed_page", DiskPageFailedError(), None),
+        ("other_stage_gen_cuda_poison", RuntimeError("cuda fault"), "disk poisoned"),
+    ):
+        monkeypatch.setattr(py_exec_mod, "poison_reason", lambda m=poison_msg: m)
+        req = types.SimpleNamespace(
+            py_request_id=33,
+            context_remaining_length=0,
+            context_current_position=128,
+        )
+        page = types.SimpleNamespace(is_active=True, resize=Mock(return_value=True))
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.kv_cache_map = {33: page}
+        mgr._settle_alignment_forfeit = Mock()
+        mgr.kv_cache_type = 1
+        mgr.enable_block_reuse = False
+        mgr.block_reuse_policy = None
+        mgr._commit_branch_snapshots = False
+        mgr.try_commit_blocks = Mock()
+        mgr.conversation_manager = None
+        mgr.update_resources = Mock()
+
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._is_kv_manager_v2 = True
+        ex.enable_joint_kv_cache_reuse = False
+        ex.kv_cache_manager = mgr
+        ex._unaligned_disk_fatal = False
+        ex.dist = types.SimpleNamespace(tp_size=1, cp_size=1, pp_size=2, world_size=2, rank=0)
+        ex.max_beam_width = 1
+        ex.enable_attention_dp = False
+        ex.enable_iter_perf_stats = False
+        ex.speculation_gate = None
+        ex.kv_cache_transceiver = object()
+        ex._disagg_pp_termination_handler = None
+        ex.disagg = Mock()
+        ex.resource_manager = Mock()
+        ex.resource_manager.get_resource_manager.return_value = None
+        ex.model_engine = Mock()
+        ex._update_requests = Mock()
+        ex._handle_guided_decoder_errors = Mock()
+        ex._send_kv_async = Mock()
+        ex._flush_pending_transfer_responses = Mock()
+        ex._handle_nonfinite_logits = Mock()
+        ex._merge_pending_transfer_responses = Mock()
+        ex._handle_canceled_requests = Mock()
+        ex._remove_inflight_ids = Mock()
+        ex._commit_kv_cache_stats = Mock()
+        ex._flush_iter_stats_synced = Mock()
+        ex._handle_responses = Mock(return_value=[])
+        if stage_kind in ("publish_stage_ctx", "other_stage_ctx_failed_page"):
+            page.resize.side_effect = exc_to_raise
+            ex._update_v2_generation_resources = Mock()
+        else:
+            ex._update_v2_generation_resources = Mock(side_effect=exc_to_raise)
+        sched = types.SimpleNamespace(
+            context_requests=[req],
+            context_requests_last_chunk=[req],
+            added_inflight_req_ids=[],
+        )
+        exec_batch = types.SimpleNamespace(
+            disk_poison_error=None,
+            relay_error=None,
+            scheduled_requests=sched,
+            sample_state=types.SimpleNamespace(requests=[], sampler_event=None),
+            guided_decoder_failures=[],
+        )
+        with pytest.raises(type(exc_to_raise)):
+            ex._handle_executed_batch(exec_batch)
+        assert ex._unaligned_disk_fatal is True, stage_kind
+        ex._send_kv_async.assert_not_called()
+        ex._handle_responses.assert_not_called()
+        page.resize.assert_called_once_with(None, 128, complete_optional_recovery=True)
+
+    # 2. Online KV pool rebalance poison check (I4-B4): poison latched during adjust() raises
+    #    CorruptedError, arms _unaligned_disk_fatal, and never calls resume_request.
+    poison_state: list[str | None] = [None]
+    monkeypatch.setattr(py_exec_mod, "poison_reason", lambda: poison_state[0])
+    ex_rb = object.__new__(PyExecutor)
+    ex_rb._defer_generation_only_release = False
+    ex_rb._enable_remote_tail_adp = False
+    ex_rb._unaligned_disk_fatal = False
+    ex_rb.dist = types.SimpleNamespace(world_size=2)
+    req_rb = types.SimpleNamespace(py_request_id=7)
+    ex_rb.active_requests = [req_rb]
+    resumed = []
+    ex_rb._suspend_padding_dummies_for_rebalance = lambda _m: []
+    ex_rb._resume_padding_dummies_after_rebalance = lambda _m, _d: None
+
+    def _poison_adjust():
+        poison_state[0] = "rebalance shrink corrupted"
+
+    ex_rb.kv_cache_manager = types.SimpleNamespace(
+        is_request_active=lambda _rid: True,
+        suspend_request=lambda _r: None,
+        resume_request=lambda r: resumed.append(r),
+        impl=types.SimpleNamespace(adjust=_poison_adjust),
+    )
+    with pytest.raises(CorruptedError, match="rebalance shrink corrupted"):
+        ex_rb._rebalance_kv_pools_now()
+    assert ex_rb._unaligned_disk_fatal is True
+    assert resumed == []
+
+
+def test_round7_multistep_decode_disk_sync_offset_vote(monkeypatch) -> None:
+    """Multistep decode keeps 4-col wire format diskless and rejects offset divergence with disk."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor import multistep_decode as md_mod
+
+    monkeypatch.setattr(md_mod, "poison_reason", lambda: None)
+    monkeypatch.setattr(md_mod.MultistepDecode, "reserve", classmethod(lambda cls, _ex, _batch: 3))
+    monkeypatch.setattr(
+        md_mod.MultistepDecode, "release", classmethod(lambda cls, _ex, _req, _n: None)
+    )
+    for disk_sync in (False, True):
+        seen_rows: list[list[int]] = [[], []]
+        bar = threading.Barrier(2)
+
+        def _run_ms(rank: int, sync: bool = disk_sync):
+            ms = md_mod.MultistepDecode()
+            ms.retry_pending = True
+            req = types.SimpleNamespace(
+                py_request_id=42,
+                context_chunk_size=16,
+                context_current_position=0 if rank == 0 else 64,
+            )
+            batch = types.SimpleNamespace(
+                context_requests=[req],
+                generation_requests=[],
+                all_requests=lambda: [req],
+            )
+            ex_ms = types.SimpleNamespace(
+                _has_stage_disk_poison_sync=sync,
+                previous_batch=None,
+                dist=types.SimpleNamespace(
+                    tp_size=2,
+                    tp_allgather_int64=lambda row, prefer_cpu=False: (
+                        seen_rows.__setitem__(rank, list(row)),
+                        bar.wait(),
+                        np.array([list(r) for r in seen_rows], dtype=np.int64),
+                    )[2],
+                ),
+            )
+            return ms.admit(ex_ms, batch, can_queue=True)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ms_res = list(pool.map(_run_ms, range(2)))
+        if not disk_sync:
+            assert len(seen_rows[0]) == 4 and len(seen_rows[1]) == 4
+            assert all(aligned and reserved == 3 for aligned, reserved in ms_res)
+        else:
+            assert len(seen_rows[0]) == 5 and seen_rows[0][3] == 0 and seen_rows[1][3] == 64
+            assert all(not aligned and reserved == 0 for aligned, reserved in ms_res)
+
+
 # Memory profiling gathers every response; serving does not.
 @pytest.mark.parametrize("gather_all_responses", [False, True])
 def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather(

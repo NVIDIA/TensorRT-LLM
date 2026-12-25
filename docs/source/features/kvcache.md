@@ -516,6 +516,23 @@ value is ignored).
 Setting any of these options to a non-default value without `disk_cache_size` > 0, or with KV cache manager
 V1, is rejected, and `disk_write_through` without `disk_io_threads` > 0 is rejected.
 
+**Failure handling and container memory limits.** The disk tier separates recoverable preflight
+rejections from fatal storage corruption: reading a page already marked failed raises
+`DiskPageFailedError` without poisoning a healthy manager, whereas fatal invariant or I/O
+corruption latches a process-wide `CorruptedError`. Within a microbatch, `PyExecutor` uses its
+per-step TP/CP vote and PP poison relay to detect disk faults before publishing responses or
+starting disaggregated KV transfers. Failures detected later during finalization or request
+release still block unpublished responses, but cannot retract responses already delivered to
+callers (there is no cross-PP atomic publish guarantee). Symmetric ordinary forward errors follow
+the normal per-batch error path, while asymmetric rank-local fatal failures may terminate the
+worker (including watchdog hard-kill controlled by `TLLM_RANK_CRASH_HARD_KILL_GRACE` when peers
+diverge). In-flight disaggregated KV transfers are not guaranteed to return normal per-request
+errors if a peer fails and rely on transfer timeouts, watchdogs, or caller health checks. When
+`disk_write_behind_mib` > 0 runs inside a private cgroup namespace or bind-mounted cgroup view
+where parent limits are not directly visible, admission fails closed on any provably tighter or
+unreadable limit and otherwise enforces all visible cgroup and node headroom; the deployment is
+responsible for ensuring sufficient headroom in hidden ancestor cgroups.
+
 ```yaml
 kv_cache_config:
   use_kv_cache_manager_v2: true

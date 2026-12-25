@@ -2094,7 +2094,19 @@ def _create_py_executor(
                         # Expansion declined (for example GPU allocation
                         # granularity mismatch) or a tier resize was rejected;
                         # tear down and rebuild the final managers.
-                        kv_cache_creator.teardown_managers(resources)
+                        from .kv_cache.kv_cache_manager_v2 import \
+                            _raise_on_every_rank
+
+                        teardown_error: Optional[Exception] = None
+                        try:
+                            kv_cache_creator.teardown_managers(resources)
+                        except Exception as exc:
+                            teardown_error = exc
+                        _raise_on_every_rank(
+                            teardown_error,
+                            mapping,
+                            "KV cache manager teardown after expansion rollback",
+                        )
                         gc.collect()
                         torch.cuda.empty_cache()
                         kv_cache_creator._max_seq_len = model_engine_max_seq_len

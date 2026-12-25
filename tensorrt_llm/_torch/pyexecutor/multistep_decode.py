@@ -176,23 +176,26 @@ class MultistepDecode:
         context_tokens = (
             batch.context_requests[0].context_chunk_size if batch.context_requests else 0
         )
-        votes = executor.dist.tp_allgather_int64(
-            [
-                int(can_queue),
-                request.py_request_id if request is not None else -1,
-                context_tokens,
-                vote_reserved,
-            ],
-            prefer_cpu=True,
-        )
-        if bool((votes[:, 3] == -2).any()):
-            _raise_multistep_corrupted(votes[:, 3], -2, local_poison, local_corrupted_error)
-        aligned = bool((votes[:, :3] == votes[0, :3]).all())
+        vote_row = [
+            int(can_queue),
+            request.py_request_id if request is not None else -1,
+            context_tokens,
+        ]
+        if stage_disk_sync:
+            context_start_pos = (
+                batch.context_requests[0].context_current_position if batch.context_requests else 0
+            )
+            vote_row.append(context_start_pos)
+        vote_row.append(vote_reserved)
+        votes = executor.dist.tp_allgather_int64(vote_row, prefer_cpu=True)
+        if bool((votes[:, -1] == -2).any()):
+            _raise_multistep_corrupted(votes[:, -1], -2, local_poison, local_corrupted_error)
+        aligned = bool((votes[:, :-1] == votes[0, :-1]).all())
         # An ordinary idle pass after a completed request needs no retry.
         self.retry_pending = not aligned or (
             not can_queue and (previous is None or bool(previous.multistep_prefix))
         )
-        if aligned and reserved and bool((votes[:, 3] == reserved).all()):
+        if aligned and reserved and bool((votes[:, -1] == reserved).all()):
             logger.info_once(
                 "Multi-step graph reserved the full KV window", key="multistep_kv_window_reserved"
             )
@@ -207,7 +210,7 @@ class MultistepDecode:
                 "Multi-step graph could not reserve the full KV window",
                 key="multistep_kv_window_unavailable",
             )
-        if stage_disk_sync and bool((votes[:, 3] > 0).any()):
+        if stage_disk_sync and bool((votes[:, -1] > 0).any()):
             post_poison = poison_reason()
             post_fault = int(release_error is not None or post_poison is not None)
             post_votes = executor.dist.tp_allgather_int64([post_fault], prefer_cpu=True)
