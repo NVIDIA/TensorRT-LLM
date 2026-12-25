@@ -79,11 +79,11 @@ def _args(stream=False, n=1, raw_ids=False):
     args = CompletionPostprocArgs.from_request(request)
     args.prompt = request.prompt
     args.prompt_token_ids = PROMPT_TOKEN_IDS
-    args.num_prompt_tokens = len(PROMPT_TOKEN_IDS)
     if raw_ids:
         # The server snapshots the full list before the engine drops the first ID.
         args.prompt = [21] + PROMPT_TOKEN_IDS
         args.prompt_token_ids = list(args.prompt)
+    args.set_prompt_tokens(PROMPT_TOKEN_IDS, None)
     args.tokenizer = _Tokenizer()
     return args
 
@@ -94,7 +94,7 @@ def _rsp(output):
     )
 
 
-def _stream_logprobs(args, **output_fields):
+def _stream_choice(args, **output_fields):
     output = SimpleNamespace(
         index=0,
         finish_reason=None,
@@ -103,7 +103,11 @@ def _stream_logprobs(args, **output_fields):
         **output_fields,
     )
     (event,) = completion_stream_post_processor(_rsp(output), args)
-    return json.loads(event[len("data: ") :])["choices"][0]["logprobs"]
+    return json.loads(event[len("data: ") :])["choices"][0]
+
+
+def _stream_logprobs(args, **output_fields):
+    return _stream_choice(args, **output_fields)["logprobs"]
 
 
 @pytest.mark.parametrize(
@@ -216,10 +220,23 @@ def test_response_reports_prompt_then_generated_logprobs(raw_ids):
     assert sum(choice.logprobs.token_logprobs[context_length:-1]) == -0.5
 
 
+def test_echo_preserves_encoder_ids_with_a_shorter_decoder_prefix():
+    args = CompletionPostprocArgs(
+        echo=True,
+        prompt=PROMPT_TOKEN_IDS,
+        prompt_token_ids=PROMPT_TOKEN_IDS,
+        tokenizer=_Tokenizer(),
+    )
+    args.set_prompt_tokens([1], PROMPT_TOKEN_IDS)
+    assert args.echo_prompt() == "<s>The sky is"
+    assert args.num_prompt_tokens == 1
+    assert args.prompt_token_ids is None
+
+
 @pytest.mark.parametrize("raw_ids", [False, True])
 def test_stream_reports_prompt_logprobs_in_the_first_chunk_only(raw_ids):
     args = _args(stream=True, raw_ids=raw_ids)
-    first = _stream_logprobs(
+    first = _stream_choice(
         args,
         text_diff=" blue",
         token_ids_diff=[20],
@@ -227,7 +244,7 @@ def test_stream_reports_prompt_logprobs_in_the_first_chunk_only(raw_ids):
         _last_text_len=0,
         length=1,
     )
-    second = _stream_logprobs(
+    second = _stream_choice(
         args,
         text_diff=" green",
         token_ids_diff=[21],
@@ -236,6 +253,9 @@ def test_stream_reports_prompt_logprobs_in_the_first_chunk_only(raw_ids):
         length=2,
     )
 
+    assert first["text"] == ("<s>The sky is blue" if raw_ids else "The sky is blue")
+    assert second["text"] == " green"
+    first, second = first["logprobs"], second["logprobs"]
     assert first["tokens"] == ["<s>", "The", " sky", " is", " blue"]
     assert first["token_logprobs"] == [None, -2.0, -3.0, -0.5, -0.25]
     assert first["text_offset"] == [0, 3, 6, 10, 13]

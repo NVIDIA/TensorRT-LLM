@@ -1143,6 +1143,7 @@ class BaseLLM:
                      inputs,
                      sampling_params,
                      disaggregated_params,
+                     prompt_embeds,
                  )
                 if prompt_embeds is not None:
                     prompt_embeds = _place_prompt_embeds(
@@ -1210,8 +1211,8 @@ class BaseLLM:
                                   sampling_params,
                                   is_gen_only=is_gen_only)
             if _postproc_params:
-                _postproc_params.postproc_args.num_prompt_tokens = len(
-                    prompt_token_ids)
+                _postproc_params.postproc_args.set_prompt_tokens(
+                    prompt_token_ids, encoder_input_token_ids)
         except BaseException:
             _release_unsubmitted_exports(multimodal_params,
                                          disaggregated_params)
@@ -1316,6 +1317,7 @@ class BaseLLM:
         inputs: Optional[PromptInputs],
         sampling_params: SamplingParams,
         disaggregated_params: Optional[DisaggregatedParams] = None,
+        prompt_embeds: Optional[PromptEmbeds] = None,
     ) -> Tuple[List[int], Optional[str], Optional[MultimodalParams],
                Optional[List[int]]]:
         """Preprocess raw prompts into token IDs and multimodal params.
@@ -1438,10 +1440,10 @@ class BaseLLM:
               and inputs.get("multi_modal_data") is None
               and inputs.get("multi_modal_embeddings") is None):
             prompt_token_ids = inputs['prompt_token_ids']
-            # Raw IDs bypass tokenization. Keep handoff and encoder IDs intact.
+            # Embedding positions index the original IDs, even after splitting off the rows.
             limit = sampling_params.truncate_prompt_tokens
             if (limit is not None and len(prompt_token_ids) > limit
-                    and disaggregated_params is None
+                    and prompt_embeds is None and disaggregated_params is None
                     and not self._is_encoder_decoder_model()):
                 prompt_token_ids = prompt_token_ids[-limit:]
             multimodal_data = {}
@@ -1597,6 +1599,7 @@ class BaseLLM:
                  inputs,
                  sampling_params,
                  disaggregated_params,
+                 prompt_embeds,
              )
             if prompt_embeds is not None:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,

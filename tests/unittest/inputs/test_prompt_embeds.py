@@ -447,8 +447,15 @@ def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> 
 @pytest.mark.parametrize("entry", ["generate_async", "preprocess"])
 @pytest.mark.parametrize(
     "processed_ids",
-    [[10, 11, 12], [11, 12], [10, 99, 12], "in_place", "expanded_in_place"],
-    ids=["unchanged", "truncated", "replaced", "truncated_in_place", "expanded_in_place"],
+    [[10, 11, 12], [11, 12], [10, 99, 12], "in_place", "expanded_in_place", "raw_ids"],
+    ids=[
+        "unchanged",
+        "truncated",
+        "replaced",
+        "truncated_in_place",
+        "expanded_in_place",
+        "raw_ids",
+    ],
 )
 def test_rows_refused_when_processing_changes_the_ids(processed_ids: Any, entry: str) -> None:
     """Rows index the submitted ids; processing may move them only through multimodal expansion."""
@@ -494,6 +501,13 @@ def test_rows_refused_when_processing_changes_the_ids(processed_ids: Any, entry:
         "multi_modal_data": {},
     }
 
+    if processed_ids == "raw_ids":
+        # Exercise the real raw-ID path with a binding limit and rows at fixed positions.
+        del inputs["multi_modal_data"]
+        llm._is_encoder_decoder_model.return_value = False
+        llm._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
+        llm._preprocess.side_effect = BaseLLM._preprocess.__get__(llm)
+
     def submit() -> Any:
         if entry == "preprocess":
             return BaseLLM.preprocess(llm, inputs).prompt_embeds
@@ -504,7 +518,7 @@ def test_rows_refused_when_processing_changes_the_ids(processed_ids: Any, entry:
 
     if processed_ids == "expanded_in_place":
         assert submit().positions.tolist() == [4]
-    elif processed_ids == inputs["prompt_token_ids"]:
+    elif processed_ids == "raw_ids" or processed_ids == inputs["prompt_token_ids"]:
         assert submit().positions.tolist() == [2]
     else:
         with pytest.raises(ValueError, match="truncate_prompt_tokens"):

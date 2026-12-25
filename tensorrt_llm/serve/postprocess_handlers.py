@@ -928,17 +928,19 @@ class CompletionPostprocArgs(PostprocArgs):
     stream_created: Optional[int] = None
     finish_reason_sent: dict[int, bool] = field(default_factory=dict)
 
+    def set_prompt_tokens(self, token_ids: List[int],
+                          encoder_ids: Optional[List[int]]) -> None:
+        super().set_prompt_tokens(token_ids, encoder_ids)
+        if isinstance(self.prompt, list):
+            # Echo the actual input. Decoder scores cannot label encoder IDs.
+            self.prompt = encoder_ids if encoder_ids is not None else token_ids
+            if self.prompt_token_ids is not None:
+                self.prompt_token_ids = token_ids if encoder_ids is None else None
+
     def echo_prompt(self) -> str:
         if isinstance(self.prompt, list):
-            # Raw IDs can be left-truncated after the server snapshots them.
-            # Both postprocessing paths receive the submitted prompt length.
-            ids = self.prompt
-            if (self.num_prompt_tokens is not None
-                    and len(ids) > self.num_prompt_tokens):
-                ids = ids[-self.num_prompt_tokens:]
-            if self.prompt_token_ids is not None:
-                self.prompt_token_ids = ids
-            self.prompt = self.tokenizer.decode(ids) if self.detokenize else ""
+            self.prompt = self.tokenizer.decode(
+                self.prompt) if self.detokenize else ""
         return self.prompt or ""
 
     @classmethod
