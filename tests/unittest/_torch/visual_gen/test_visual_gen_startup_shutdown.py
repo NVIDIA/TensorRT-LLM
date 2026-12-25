@@ -134,6 +134,19 @@ def test_a_bad_x264_preset_variable_is_refused_before_the_model_loads(
         serve.launch_visual_gen_server("127.0.0.1", 0, "test-model")
 
 
+def test_a_bad_thp_variable_is_refused_before_the_model_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def load_model(*args, **kwargs) -> None:
+        raise AssertionError("the model was loaded")
+
+    monkeypatch.setenv("TRTLLM_VIDEO_ENCODING_THP", "never")
+    monkeypatch.setattr(visual_gen, "VisualGen", load_model)
+
+    with pytest.raises(ValueError, match="TRTLLM_VIDEO_ENCODING_THP"):
+        serve.launch_visual_gen_server("127.0.0.1", 0, "test-model")
+
+
 def test_metadata_server_config_is_refused_before_the_model_loads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
