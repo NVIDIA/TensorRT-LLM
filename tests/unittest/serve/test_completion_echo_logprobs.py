@@ -72,7 +72,7 @@ class _Tokenizer:
         return "".join(_TEXT[t] for t in ids)
 
 
-def _args(stream=False, n=1):
+def _args(stream=False, n=1, raw_ids=False):
     request = CompletionRequest(
         model="m", prompt="The sky is", echo=True, logprobs=1, max_tokens=2, stream=stream, n=n
     )
@@ -80,6 +80,10 @@ def _args(stream=False, n=1):
     args.prompt = request.prompt
     args.prompt_token_ids = PROMPT_TOKEN_IDS
     args.num_prompt_tokens = len(PROMPT_TOKEN_IDS)
+    if raw_ids:
+        # The server snapshots the full list before the engine drops the first ID.
+        args.prompt = [21] + PROMPT_TOKEN_IDS
+        args.prompt_token_ids = list(args.prompt)
     args.tokenizer = _Tokenizer()
     return args
 
@@ -186,7 +190,8 @@ def test_echo_with_logprobs_requests_prompt_logprobs_only_on_pytorch_backend(
     assert params.prompt_logprobs == expected_prompt_logprobs
 
 
-def test_response_reports_prompt_then_generated_logprobs():
+@pytest.mark.parametrize("raw_ids", [False, True])
+def test_response_reports_prompt_then_generated_logprobs(raw_ids):
     output = SimpleNamespace(
         index=0,
         text=" blue",
@@ -198,9 +203,10 @@ def test_response_reports_prompt_then_generated_logprobs():
         stop_reason=None,
         finish_reason="length",
     )
-    choice = completion_response_post_processor(_rsp(output), _args()).choices[0]
+    args = _args(raw_ids=raw_ids)
+    choice = completion_response_post_processor(_rsp(output), args).choices[0]
 
-    assert choice.text == "The sky is blue"
+    assert choice.text == ("<s>The sky is blue" if raw_ids else "The sky is blue")
     assert choice.logprobs.tokens == ["<s>", "The", " sky", " is", " blue"]
     assert choice.logprobs.token_logprobs == [None, -2.0, -3.0, -0.5, -0.25]
     assert choice.logprobs.top_logprobs[:3] == [None, {"The": -2.0}, {" cloud": -1.0, " sky": -3.0}]
@@ -210,8 +216,9 @@ def test_response_reports_prompt_then_generated_logprobs():
     assert sum(choice.logprobs.token_logprobs[context_length:-1]) == -0.5
 
 
-def test_stream_reports_prompt_logprobs_in_the_first_chunk_only():
-    args = _args(stream=True)
+@pytest.mark.parametrize("raw_ids", [False, True])
+def test_stream_reports_prompt_logprobs_in_the_first_chunk_only(raw_ids):
+    args = _args(stream=True, raw_ids=raw_ids)
     first = _stream_logprobs(
         args,
         text_diff=" blue",

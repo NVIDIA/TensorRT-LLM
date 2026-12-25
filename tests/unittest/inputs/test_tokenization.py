@@ -63,6 +63,19 @@ def test_truncate_token_ids_preserves_generation_handoff() -> None:
     assert result == [10, 20]
 
 
+def test_truncate_token_ids_preserves_encoder_input() -> None:
+    llm = SimpleNamespace(
+        _is_encoder_decoder_model=lambda: True,
+        input_processor=None,
+        _get_decoder_prompt_token_ids=lambda params: [42],
+    )
+    decoder, _, _, encoder = BaseLLM._preprocess(
+        llm, [10, 20], SamplingParams(truncate_prompt_tokens=1)
+    )
+    assert encoder == [10, 20]
+    assert decoder == [42]
+
+
 class TestTokenizePrompt:
     def test_special_tokens_follow_the_flag(self, tokenizer) -> None:
         without = tokenize_prompt(tokenizer, PROMPT, add_special_tokens=False)
