@@ -1091,6 +1091,8 @@ public:
     void delayBackground(std::chrono::steady_clock::duration delay) noexcept;
     void delayFlushes(std::chrono::steady_clock::duration delay) noexcept;
     void holdWrites(std::chrono::steady_clock::duration duration) noexcept;
+    bool waitForWriteHoldWaitersForTesting(size_t count, std::chrono::steady_clock::duration timeout) noexcept;
+    void setWriteHoldDeadlineForTesting(std::chrono::steady_clock::duration duration) noexcept;
     size_t setMaxWriters(size_t maxWriters) noexcept;
     [[nodiscard]] DiskIoWriteCapStats writeCapStats(bool reset) noexcept;
     void waitIdle() noexcept;
@@ -1215,6 +1217,7 @@ private:
     uint64_t mReadsPastCappedWrites = 0;
     uint64_t mExpiredWriteHolds = 0;
     uint64_t mWriteHoldGeneration = 0;
+    size_t mWriteHoldWaiters = 0;
     std::chrono::steady_clock::time_point mWriteHoldDeadline{};
     std::atomic<bool> mWriteHoldActive{false};
     bool mServedAgedPiece = false;

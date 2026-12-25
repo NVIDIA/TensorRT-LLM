@@ -4316,6 +4316,27 @@ void DiskIoPoolCore::holdWrites(std::chrono::steady_clock::duration duration) no
     mWriteHoldCv.notify_all();
 }
 
+bool DiskIoPoolCore::waitForWriteHoldWaitersForTesting(
+    size_t count, std::chrono::steady_clock::duration timeout) noexcept
+{
+    std::unique_lock<std::mutex> lock(mMutex);
+    return mWriteHoldCv.wait_for(lock, timeout, [this, count] { return mStopping || mWriteHoldWaiters >= count; })
+        && !mStopping;
+}
+
+void DiskIoPoolCore::setWriteHoldDeadlineForTesting(std::chrono::steady_clock::duration duration) noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (!mWriteHoldActive.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        mWriteHoldDeadline = std::chrono::steady_clock::now() + duration;
+    }
+    mWriteHoldCv.notify_all();
+}
+
 size_t DiskIoPoolCore::setMaxWriters(size_t maxWriters) noexcept
 {
     size_t previous = 0;
@@ -5057,14 +5078,20 @@ void DiskIoPoolCore::waitWriteHold() noexcept
         return;
     }
     uint64_t const generation = mWriteHoldGeneration;
-    auto const deadline = mWriteHoldDeadline;
-    bool const released = mWriteHoldCv.wait_until(
-        lock, deadline, [this, generation] { return mStopping || mWriteHoldGeneration != generation; });
-    if (!released && !mStopping && mWriteHoldGeneration == generation)
+    ++mWriteHoldWaiters;
+    mWriteHoldCv.notify_all();
+    while (!mStopping && mWriteHoldGeneration == generation)
     {
-        ++mExpiredWriteHolds;
-        mWriteHoldActive.store(false, std::memory_order_release);
+        auto const deadline = mWriteHoldDeadline;
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            ++mExpiredWriteHolds;
+            mWriteHoldActive.store(false, std::memory_order_release);
+            break;
+        }
+        mWriteHoldCv.wait_until(lock, deadline);
     }
+    --mWriteHoldWaiters;
 }
 
 void DiskIoPoolCore::acquireInlineWriter() noexcept

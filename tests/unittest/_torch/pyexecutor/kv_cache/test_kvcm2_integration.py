@@ -6470,7 +6470,9 @@ def _native_config_with_sparse_arena(
         tokens_per_block: int,
         offload_error: Exception | None = None,
     ) -> None:
-        del offload_error
+        kv_cache_v2_module._raise_on_every_rank(
+            offload_error, self.mapping, "Sizing sparse KV cache offload"
+        )
         # Settles the budget only; the manager divides the device quota against it.
         self._host_history_budget = host_history_budget
         self._host_pinnable_bytes = host_pinnable_bytes
@@ -6846,8 +6848,8 @@ def test_host_tier_keeps_its_size_when_a_rank_cannot_grow_it() -> None:
     manager = _host_tier_growth_manager(2 << 30, world_size=2)
     dist = Mock()
     # The ranks agree on capacity (64), no active write-behind (0), and the 6 GiB target;
-    # another rank fails to grow (0).
-    dist.allreduce.side_effect = [64, 0, 6 << 30, 0]
+    # another rank fails to grow (0), then every rank rolls back together (1).
+    dist.allreduce.side_effect = [64, 0, 6 << 30, 0, 1]
 
     with (
         patch.object(
@@ -6874,6 +6876,7 @@ def test_host_tier_keeps_its_size_when_a_rank_cannot_grow_it() -> None:
         call(64, op=ReduceOp.MIN),
         call(0, op=ReduceOp.MAX),
         call(6 << 30, op=ReduceOp.MIN),
+        call(1, op=ReduceOp.MIN),
         call(1, op=ReduceOp.MIN),
     ]
     # Every rank goes back to the tier the ranks agreed on at construction.

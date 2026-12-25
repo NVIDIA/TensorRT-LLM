@@ -21,6 +21,7 @@
 #include "kv_cache_manager_v2/utils/diskIoCore.h"
 
 #include <cuda.h>
+#include <functional>
 #include <memory>
 #include <sys/types.h>
 #include <vector>
@@ -182,5 +183,14 @@ CUresult copyHostToHost(std::vector<Task<MemAddress, MemAddress>> tasks, ssize_t
 CUresult copyHostToDevice(std::vector<Task<MemAddress, MemAddress>> const& tasks, ssize_t numBytes, CUstream stream);
 CUresult copyDeviceToHost(std::vector<Task<MemAddress, MemAddress>> const& tasks, ssize_t numBytes, CUstream stream);
 CUresult copyDeviceToDevice(std::vector<Task<MemAddress, MemAddress>> const& tasks, ssize_t numBytes, CUstream stream);
+
+namespace detail
+{
+
+CUresult copyHostToDiskWithWaitFallbackFailureForTesting(std::vector<Task<DiskAddress, MemAddress>> tasks,
+    ssize_t numBytes, CUstream stream, bool runSubmitImmediately,
+    std::function<void()>* deferredSubmitOut = nullptr) noexcept;
+
+} // namespace detail
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

@@ -12977,9 +12977,10 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
         first = None
         victim = None
         restore = None
+        main_exc: BaseException | None = None
         with self._deadlock_watchdog():
             try:
-                # Part A: shrink drains staged pages cleanly.
+                # Part A: shrink drains staged pages cleanly while flushes are delayed.
                 self.disk_tier_options = {
                     "num_io_threads": 4,
                     "write_behind_bytes": 64 << 20,
@@ -12990,14 +12991,19 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
                     self.manager.committed_bytes(CacheLevel(0))
                 with self.assertRaises(RuntimeError):
                     self.manager.committed_bytes(CacheLevel(2))
-                _introspection.delay_disk_write_behind_flushes_for_testing(60.0)
+                flush_delay_sec = 60.0
+                delay_started_at = time.monotonic()
+                _introspection.delay_disk_write_behind_flushes_for_testing(flush_delay_sec)
                 first = self.new_request(next(req_ids), None, 256, seq_len - 256)
                 self._run_and_close(first)
                 for _ in range(5):
                     self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
-                self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
-                # Shrink while flushes are still delayed to prove tail discard drains without blocking on delay.
+                staged_before_shrink = _introspection.disk_write_behind_pages_for_testing()
+                self.assertGreater(staged_before_shrink, 0)
+                # Shrink while flushes are still delayed to prove tail discard completes before
+                # the 60s flush gate opens (I15).
                 self.assertTrue(self.manager.resize(CacheLevel(2), 64 << 20))
+                self.assertLess(time.monotonic() - delay_started_at, flush_delay_sec)
                 self.assertLessEqual(self.manager.get_quota(CacheLevel(2)), 64 << 20)
                 _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
                 _introspection.wait_for_disk_io_for_testing()
@@ -13038,31 +13044,47 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
                     ],
                     1,
                 )
+            except BaseException as exc:  # noqa: BLE001
+                main_exc = exc
+                raise
             finally:
-                _introspection.inject_disk_write_failures_for_testing(0)
-                _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
-                _introspection.wait_for_disk_io_for_testing()
+                cleanup_errors: list[str] = []
+                for step_name, fn in (
+                    (
+                        "reset_write_failures",
+                        lambda: _introspection.inject_disk_write_failures_for_testing(0),
+                    ),
+                    (
+                        "reset_flush_delay",
+                        lambda: _introspection.delay_disk_write_behind_flushes_for_testing(0.0),
+                    ),
+                    ("wait_disk_io", _introspection.wait_for_disk_io_for_testing),
+                ):
+                    try:
+                        fn()
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"{step_name}: {type(exc).__name__}: {exc}")
                 if restore is not None:
                     try:
                         restore.kv_cache.close()
-                    except Exception:
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"restore.close: {type(exc).__name__}: {exc}")
                 first = None
                 victim = None
                 restore = None
                 if hasattr(self, "manager"):
                     try:
                         self.manager.shutdown()
-                    except Exception:
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"manager.shutdown: {type(exc).__name__}: {exc}")
                     del self.manager
                 gc.collect()
                 poison = poison_reason()
                 if poison is not None:
                     take_poison()
-                    self.fail(
-                        f"unexpected KVCM2 poison after disk write-behind rejection test: {poison}"
-                    )
+                    cleanup_errors.append(f"unexpected KVCM2 poison: {poison}")
+                if cleanup_errors and main_exc is None:
+                    self.fail("; ".join(cleanup_errors))
 
 
 class TestResizeQuotaDiskOptions(TestResizeQuota):

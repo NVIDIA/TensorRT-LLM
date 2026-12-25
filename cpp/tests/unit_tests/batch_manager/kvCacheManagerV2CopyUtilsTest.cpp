@@ -468,6 +468,11 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WaitForDiskFileIoDoesNotBlockOnSiblingFile
     setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes * 2));
     auto const resetWriteBehind = FuncGuard([]() { setDiskWriteBehindForTesting(0); });
 
+    std::vector<std::byte> dataA(static_cast<size_t>(kPageBytes));
+    std::vector<std::byte> dataB(static_cast<size_t>(kPageBytes));
+    fillPattern(dataA, 1, 501);
+    fillPattern(dataB, 1, 502);
+
     auto inst = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes * 2));
     auto hA = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), inst);
     auto hB = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), inst);
@@ -489,11 +494,6 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WaitForDiskFileIoDoesNotBlockOnSiblingFile
             }
             unregisterDiskWriteBehindInstance(std::move(inst));
         });
-
-    std::vector<std::byte> dataA(static_cast<size_t>(kPageBytes));
-    std::vector<std::byte> dataB(static_cast<size_t>(kPageBytes));
-    fillPattern(dataA, 1, 501);
-    fillPattern(dataB, 1, 502);
 
     delayDiskWriteBehindFlushesForTesting(5.0);
     ASSERT_EQ(copyHostToDisk(
@@ -535,6 +535,9 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, PrefixStagingTwoPagesUnderOnePageQuota)
     setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes));
     auto const resetWriteBehind = FuncGuard([]() { setDiskWriteBehindForTesting(0); });
 
+    std::vector<std::byte> payload(static_cast<size_t>(kPageBytes * 2));
+    fillPattern(payload, 2, 601);
+
     auto inst = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes));
     auto handle = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes * 2)), inst);
     auto const cleanup = FuncGuard(
@@ -552,9 +555,6 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, PrefixStagingTwoPagesUnderOnePageQuota)
             }
             unregisterDiskWriteBehindInstance(std::move(inst));
         });
-
-    std::vector<std::byte> payload(static_cast<size_t>(kPageBytes * 2));
-    fillPattern(payload, 2, 601);
 
     delayDiskWriteBehindFlushesForTesting(5.0);
     ASSERT_EQ(copyHostToDisk({Task<DiskAddress, MemAddress>{
@@ -590,6 +590,118 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, PrefixStagingTwoPagesUnderOnePageQuota)
     std::vector<std::byte> disk0(static_cast<size_t>(kPageBytes), std::byte{0});
     ASSERT_TRUE(diskReadAll(handle->fd, 0, disk0.data(), kPageBytes));
     EXPECT_TRUE(std::equal(disk0.begin(), disk0.end(), payload.begin()));
+}
+
+// Verifies cuStreamWaitValue64 + fallback cuStreamAddCallback failure settles both before and after submission starts.
+TEST_F(KvCacheManagerV2CopyUtilsTest, LaunchDiskTransferFallbackCallbackFailureSettlesAndCleansUp)
+{
+    configureAsyncDiskIo(4);
+    ASSERT_TRUE(asyncDiskIoEnabled());
+
+    waitForDiskIo();
+    setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes * 2));
+    auto const resetWriteBehind = FuncGuard([]() { setDiskWriteBehindForTesting(0); });
+
+    auto inst = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes * 2));
+    auto handle = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), inst);
+    std::vector<std::byte> seed(static_cast<size_t>(kPageBytes));
+    std::vector<std::byte> readBack(static_cast<size_t>(kPageBytes), std::byte{0});
+    fillPattern(seed, 1, 701);
+
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            delayDiskWriteBehindFlushesForTesting(0.0);
+            static_cast<void>(cuStreamSynchronize(mStream));
+            if (handle != nullptr)
+            {
+                retireDiskWriteBehindFile(handle);
+                waitForDiskFileIo(handle);
+                discardDiskWriteBehindPages(handle->fd, 0, handle->fileGeneration);
+                unregisterDiskWriteBehindFile(handle->fd, handle->fileGeneration);
+                handle.reset();
+            }
+            unregisterDiskWriteBehindInstance(std::move(inst));
+        });
+
+    ASSERT_EQ(copyHostToDisk({Task<DiskAddress, MemAddress>{
+                                 DiskAddress{handle->fd, 0}, reinterpret_cast<MemAddress>(seed.data())}},
+                  kPageBytes, mStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+    waitForDiskIo();
+
+    // Case 1: submit callback has not run yet; fallback wait callback fails -> transfer is cancelled cleanly.
+    {
+        auto src = std::make_unique<std::vector<std::byte>>(static_cast<size_t>(kPageBytes));
+        fillPattern(*src, 1, 702);
+        std::function<void()> deferredSubmit;
+        auto const settleDeferred = FuncGuard(
+            [&]()
+            {
+                if (deferredSubmit)
+                {
+                    auto cb = std::move(deferredSubmit);
+                    cb();
+                    waitForDiskIo();
+                }
+            });
+
+        ASSERT_EQ(
+            detail::copyHostToDiskWithWaitFallbackFailureForTesting(
+                {Task<DiskAddress, MemAddress>{DiskAddress{handle->fd, 0}, reinterpret_cast<MemAddress>(src->data())}},
+                kPageBytes, mStream, /*runSubmitImmediately=*/false, &deferredSubmit),
+            CUDA_ERROR_NOT_SUPPORTED);
+        ASSERT_TRUE(static_cast<bool>(deferredSubmit));
+
+        // Destroy caller buffer before the queued submit callback fires: cancelled callback must not read src.
+        src.reset();
+        auto cb = std::move(deferredSubmit);
+        cb();
+        waitForDiskIo();
+
+        auto const stats = diskWriteBehindStatsForTesting(false);
+        EXPECT_EQ(stats.stagedPages, 0u);
+        EXPECT_EQ(stats.logicalReservedBytes, 0u);
+
+        // Preflight and subsequent read must remain unblocked and see the original seeded payload.
+        std::fill(readBack.begin(), readBack.end(), std::byte{0});
+        ASSERT_EQ(copyDiskToHost({Task<MemAddress, DiskAddress>{
+                                     reinterpret_cast<MemAddress>(readBack.data()), DiskAddress{handle->fd, 0}}},
+                      kPageBytes, mStream),
+            CUDA_SUCCESS);
+        ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+        EXPECT_EQ(readBack, seed);
+    }
+
+    // Case 2: submit callback already ran before wait/fallback failed -> launch waits for transfer to settle
+    // before returning so destroying caller buffer immediately afterwards cannot UAF.
+    {
+        auto src = std::make_unique<std::vector<std::byte>>(static_cast<size_t>(kPageBytes));
+        fillPattern(*src, 1, 703);
+        std::vector<std::byte> expected = *src;
+        ASSERT_EQ(
+            detail::copyHostToDiskWithWaitFallbackFailureForTesting(
+                {Task<DiskAddress, MemAddress>{DiskAddress{handle->fd, 0}, reinterpret_cast<MemAddress>(src->data())}},
+                kPageBytes, mStream, /*runSubmitImmediately=*/true),
+            CUDA_ERROR_NOT_SUPPORTED);
+
+        // Caller frees source buffer immediately on error return; transfer->wait() already settled staging copy.
+        src.reset();
+        waitForDiskIo();
+
+        auto const stats = diskWriteBehindStatsForTesting(false);
+        EXPECT_EQ(stats.stagedPages, 0u);
+        EXPECT_EQ(stats.logicalReservedBytes, 0u);
+
+        std::fill(readBack.begin(), readBack.end(), std::byte{0});
+        ASSERT_EQ(copyDiskToHost({Task<MemAddress, DiskAddress>{
+                                     reinterpret_cast<MemAddress>(readBack.data()), DiskAddress{handle->fd, 0}}},
+                      kPageBytes, mStream),
+            CUDA_SUCCESS);
+        ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+        EXPECT_EQ(readBack, expected);
+    }
 }
 
 } // namespace

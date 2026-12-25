@@ -21,6 +21,7 @@
 #include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -267,16 +268,21 @@ void publishCompletionTicket(CompletionFlags const& flags, uint64_t ticket) noex
     word.notify_all();
 }
 
-void signalCompletionFlag(DiskIoTransfer& transfer) noexcept
+void signalCompletionFlagWithFlags(DiskIoTransfer& transfer, CompletionFlags const* flags) noexcept
 {
     if (transfer.isRead && !transfer.ok.load(std::memory_order_acquire))
     {
         Poison::set("copyDiskToHost", "async disk read failed; refusing to expose stale or corrupt KV cache");
     }
-    if (transfer.ticket != 0)
+    if (transfer.ticket != 0 && flags != nullptr)
     {
-        publishCompletionTicket(*completionFlags(), transfer.ticket);
+        publishCompletionTicket(*flags, transfer.ticket);
     }
+}
+
+void signalCompletionFlag(DiskIoTransfer& transfer) noexcept
+{
+    signalCompletionFlagWithFlags(transfer, completionFlags());
 }
 
 bool cancelDiskTransfer(
@@ -562,8 +568,10 @@ CUDA_CB void hostFnWaitDiskTransfer(CUstream, CUresult, void* userData) noexcept
     launch->transfer->wait();
 }
 
-CUresult launchDiskTransfer(
-    std::shared_ptr<DiskIoTransfer> transfer, CUstream stream, bool* submittedOut = nullptr) noexcept
+template <typename CompleteFn, typename AddCallbackFn, typename WaitValue64Fn>
+CUresult launchDiskTransferWithFlags(std::shared_ptr<DiskIoTransfer> const& transfer, CompletionFlags* flags,
+    CUstream stream, bool* submittedOut, CompleteFn&& onComplete, AddCallbackFn&& addCallback,
+    WaitValue64Fn&& waitValue64) noexcept
 {
     if (submittedOut != nullptr)
     {
@@ -573,12 +581,11 @@ CUresult launchDiskTransfer(
     {
         // Complete all potentially throwing setup (callback assignment and stream-callback payloads)
         // before claiming a ring ticket or submitting callbacks so a bad_alloc leaves no half-installed state.
-        transfer->onComplete = signalCompletionFlag;
-        CompletionFlags* const flags = completionFlags();
+        transfer->onComplete = std::forward<CompleteFn>(onComplete);
         if (flags == nullptr)
         {
             auto launch = std::make_unique<DiskLaunch>(DiskLaunch{transfer, nullptr});
-            CUresult const result = cuStreamAddCallback(stream, hostFnRunDiskTransfer, launch.get(), 0);
+            CUresult const result = addCallback(stream, hostFnRunDiskTransfer, launch.get(), 0);
             if (result == CUDA_SUCCESS)
             {
                 static_cast<void>(launch.release());
@@ -602,14 +609,14 @@ CUresult launchDiskTransfer(
             }
         }
         transfer->ticket = ticket;
-        if (CUresult const result = cuStreamAddCallback(stream, hostFnSubmitDiskTransfer, submitLaunch.get(), 0);
+        if (CUresult const result = addCallback(stream, hostFnSubmitDiskTransfer, submitLaunch.get(), 0);
             result != CUDA_SUCCESS)
         {
             publishCompletionTicket(*flags, ticket);
             return result;
         }
         static_cast<void>(submitLaunch.release());
-        CUresult const waitResult = cuStreamWaitValue64(stream,
+        CUresult const waitResult = waitValue64(stream,
             flags->device + (ticket % kNumCompletionFlags) * sizeof(uint64_t), ticket, CU_STREAM_WAIT_VALUE_GEQ);
         if (waitResult == CUDA_SUCCESS)
         {
@@ -619,7 +626,7 @@ CUresult launchDiskTransfer(
             }
             return CUDA_SUCCESS;
         }
-        if (cuStreamAddCallback(stream, hostFnWaitDiskTransfer, waitLaunch.get(), 0) != CUDA_SUCCESS)
+        if (addCallback(stream, hostFnWaitDiskTransfer, waitLaunch.get(), 0) != CUDA_SUCCESS)
         {
             if (!cancelDiskTransfer(transfer, flags, /*markFailed=*/false))
             {
@@ -648,6 +655,13 @@ CUresult launchDiskTransfer(
     {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
+}
+
+CUresult launchDiskTransfer(
+    std::shared_ptr<DiskIoTransfer> const& transfer, CUstream stream, bool* submittedOut = nullptr) noexcept
+{
+    return launchDiskTransferWithFlags(transfer, completionFlags(), stream, submittedOut, &signalCompletionFlag,
+        &cuStreamAddCallback, &cuStreamWaitValue64);
 }
 
 } // namespace
@@ -1214,7 +1228,12 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
     }
 }
 
-CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept
+namespace
+{
+
+template <typename LaunchFn>
+CUresult copyHostToDiskImpl(
+    std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream, LaunchFn&& launchFn) noexcept
 {
     if (tasks.empty() || numBytes <= 0)
     {
@@ -1479,7 +1498,7 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
             }
 
             bool submitted = false;
-            CUresult const result = launchDiskTransfer(transfer, stream, &submitted);
+            CUresult const result = launchFn(transfer, stream, &submitted);
             if (result == CUDA_SUCCESS)
             {
                 if (isBackground)
@@ -1591,6 +1610,76 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
 }
+
+} // namespace
+
+CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept
+{
+    return copyHostToDiskImpl(std::move(tasks), numBytes, stream,
+        [](std::shared_ptr<DiskIoTransfer> const& transfer, CUstream s, bool* submittedOut) noexcept
+        { return launchDiskTransfer(transfer, s, submittedOut); });
+}
+
+namespace detail
+{
+
+CUresult copyHostToDiskWithWaitFallbackFailureForTesting(std::vector<Task<DiskAddress, MemAddress>> tasks,
+    ssize_t numBytes, CUstream stream, bool runSubmitImmediately, std::function<void()>* deferredSubmitOut) noexcept
+{
+    struct LocalFlags
+    {
+        std::array<uint64_t, kNumCompletionFlags> words{};
+        CompletionFlags flags{};
+
+        LocalFlags() noexcept
+        {
+            flags.host = words.data();
+        }
+    };
+
+    try
+    {
+        auto localFlags = std::make_shared<LocalFlags>();
+        int addCallbackCalls = 0;
+        return copyHostToDiskImpl(std::move(tasks), numBytes, stream,
+            [&](std::shared_ptr<DiskIoTransfer> const& transfer, CUstream s, bool* submittedOut) noexcept -> CUresult
+            {
+                auto onComplete = [localFlags](DiskIoTransfer& t) noexcept
+                { signalCompletionFlagWithFlags(t, &localFlags->flags); };
+                auto addCallback = [&](CUstream cbStream, CUstreamCallback cb, void* userData, unsigned int) -> CUresult
+                {
+                    if (addCallbackCalls++ == 0)
+                    {
+                        if (runSubmitImmediately)
+                        {
+                            cb(cbStream, CUDA_SUCCESS, userData);
+                        }
+                        else if (deferredSubmitOut != nullptr)
+                        {
+                            *deferredSubmitOut = [cbStream, cb, userData, localFlags]() noexcept
+                            { cb(cbStream, CUDA_SUCCESS, userData); };
+                        }
+                        else
+                        {
+                            cb(cbStream, CUDA_ERROR_INVALID_VALUE, userData);
+                        }
+                        return CUDA_SUCCESS;
+                    }
+                    return CUDA_ERROR_INVALID_VALUE;
+                };
+                auto waitValue64 = [](CUstream, CUdeviceptr, cuuint64_t, unsigned int) noexcept -> CUresult
+                { return CUDA_ERROR_NOT_SUPPORTED; };
+                return launchDiskTransferWithFlags(
+                    transfer, &localFlags->flags, s, submittedOut, std::move(onComplete), addCallback, waitValue64);
+            });
+    }
+    catch (std::bad_alloc const&)
+    {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+}
+
+} // namespace detail
 
 CUresult copyHostToHost(std::vector<Task<MemAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept
 {

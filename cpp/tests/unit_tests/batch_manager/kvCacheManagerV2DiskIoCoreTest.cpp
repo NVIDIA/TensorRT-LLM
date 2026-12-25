@@ -356,11 +356,13 @@ TEST(DiskIoCoreTest, WriteHoldDeadlineReleasesAndCountsExpired)
     DiskIoPoolCore pool(kTestPageBytes);
     ASSERT_EQ(pool.start(4, /*maxWriters=*/2, /*detach=*/false), 4u);
 
-    pool.holdWrites(std::chrono::milliseconds(60));
+    pool.holdWrites(std::chrono::seconds(10));
     auto t0 = makeWriteTransfer(file.fd(), 0, buf0.data(), kTestPageBytes);
     auto t1 = makeWriteTransfer(file.fd(), kTestPageBytes, buf1.data(), kTestPageBytes);
     pool.submit(t0);
     pool.submit(t1);
+    ASSERT_TRUE(pool.waitForWriteHoldWaitersForTesting(2, std::chrono::seconds(5)));
+    pool.setWriteHoldDeadlineForTesting(std::chrono::milliseconds(20));
     t0->wait();
     t1->wait();
     pool.waitIdle();

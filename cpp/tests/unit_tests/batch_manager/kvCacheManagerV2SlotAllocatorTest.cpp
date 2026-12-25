@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/exceptions.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storage/core.h"
 
 #include <gtest/gtest.h>
@@ -239,10 +240,19 @@ TEST(KvCacheManagerV2SlotAllocatorTest, OrdinaryReleaseAndShrinkAbortDoNotAlloca
         ASSERT_EQ(allocator.numFreeSlots(), 15);
 
         size_t const failuresBefore = gInjectedAllocFailures;
+        bool releaseThrew = false;
         {
             ScopedFailHostAllocs oom;
-            EXPECT_NO_THROW(allocator.release(std::move(slot)));
+            try
+            {
+                allocator.release(std::move(slot));
+            }
+            catch (...)
+            {
+                releaseThrew = true;
+            }
         }
+        EXPECT_FALSE(releaseThrew);
         EXPECT_EQ(gInjectedAllocFailures, failuresBefore);
         EXPECT_EQ(allocator.numOccupiedSlots(), 0);
         EXPECT_EQ(allocator.numFreeSlots(), 16);
@@ -256,10 +266,25 @@ TEST(KvCacheManagerV2SlotAllocatorTest, OrdinaryReleaseAndShrinkAbortDoNotAlloca
         SlotAllocator allocator{SlotCount{64}};
         auto initial = allocateSlots(allocator, 16);
         size_t const ringFailBefore = gInjectedAllocFailures;
+        bool caughtHostOom = false;
+        bool caughtOther = false;
         {
             ScopedFailHostAllocs oom{/*allowBeforeFail=*/1};
-            EXPECT_THROW((void) allocator.allocateMultiple(SlotCount{32}), std::bad_alloc);
+            try
+            {
+                (void) allocator.allocateMultiple(SlotCount{32});
+            }
+            catch (HostOOMError const&)
+            {
+                caughtHostOom = true;
+            }
+            catch (...)
+            {
+                caughtOther = true;
+            }
         }
+        EXPECT_TRUE(caughtHostOom);
+        EXPECT_FALSE(caughtOther);
         EXPECT_EQ(gInjectedAllocFailures, ringFailBefore + 1);
         EXPECT_EQ(allocator.numActiveSlots(), 16);
         EXPECT_EQ(allocator.numOccupiedSlots(), 16);
@@ -272,17 +297,26 @@ TEST(KvCacheManagerV2SlotAllocatorTest, OrdinaryReleaseAndShrinkAbortDoNotAlloca
         ASSERT_EQ(allocator.numOverflowSlots(), 16);
 
         size_t const failuresBefore = gInjectedAllocFailures;
+        bool shrinkReleaseThrew = false;
         {
             ScopedFailHostAllocs oom;
             // Release low slot 0 and overflow slot 48, then abort shrink without a single allocation.
-            Slot lowSlot;
-            lowSlot.setSlot(initial[0]);
-            EXPECT_NO_THROW(allocator.release(std::move(lowSlot)));
-            Slot highSlot;
-            highSlot.setSlot(rest[32]);
-            EXPECT_NO_THROW(allocator.release(std::move(highSlot)));
-            allocator.abortShrink();
+            try
+            {
+                Slot lowSlot;
+                lowSlot.setSlot(initial[0]);
+                allocator.release(std::move(lowSlot));
+                Slot highSlot;
+                highSlot.setSlot(rest[32]);
+                allocator.release(std::move(highSlot));
+                allocator.abortShrink();
+            }
+            catch (...)
+            {
+                shrinkReleaseThrew = true;
+            }
         }
+        EXPECT_FALSE(shrinkReleaseThrew);
         EXPECT_EQ(gInjectedAllocFailures, failuresBefore);
         EXPECT_FALSE(allocator.shrinkInProgress());
         EXPECT_EQ(allocator.numSlots(), 64);
