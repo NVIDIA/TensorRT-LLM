@@ -1385,6 +1385,9 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
             incremental_kwargs = ({
                 **kwargs, 'hold_trailing_whitespace': True
             } if hold_trailing_ws else kwargs)
+            # Outputs that may hold back a stop-string start after the hook,
+            # and the held text each one put back into this response.
+            to_hold, released = [], []
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search
@@ -1396,6 +1399,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                 beam_output._last_text_len = len(beam_output.text)
                 if beam_output._held_text:
                     # Part of this response's delta, unless a stop string cuts it.
+                    released.append((beam_output, len(beam_output._held_text)))
                     beam_output.text += beam_output._held_text
                     beam_output._held_text = ""
                 if (updated_indices is not None
@@ -1411,7 +1415,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                 stream_interval=self.sampling_params.
                                 _stream_interval,
                                 **incremental_kwargs))
-                    self._hold_stop_prefix(beam_output)
+                    to_hold.append(beam_output)
                     continue
                 # A stop word matched by token id is trimmed from token_ids in
                 # _handle_sequence. If some of its ids came in earlier streamed
@@ -1504,7 +1508,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                             else:
                                 str_stopped[output_key] = stop_reason
                             break
-                self._hold_stop_prefix(beam_output)
+                to_hold.append(beam_output)
 
             if (not self.sampling_params.use_beam_search and str_stopped
                     and not self._done
@@ -1514,9 +1518,13 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                 if not self._aborted:
                     self._abort_on_local_stop()
 
-            self._apply_post_processor_hook()
+            self._apply_post_processor_hook(released)
+            # Hold back after the hook, so that its verdict on this response
+            # also covers the text held back.
+            for beam_output in to_hold:
+                self._hold_stop_prefix(beam_output)
 
-    def _apply_post_processor_hook(self):
+    def _apply_post_processor_hook(self, released=()):
         """Run the user post-processing hook at the detok chokepoint.
 
         Runs after detok populated ``text``/``text_diff`` and before any
@@ -1527,7 +1535,16 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
         hook = self._post_processor_hook
         if hook is None:
             return
-        apply_post_processor_hook(hook, self, streaming=self._streaming)
+        # Text held back by an earlier response went through the hook in that
+        # response. Leave it out of this response's text_diff, so the hook
+        # judges each piece of text once.
+        for output, size in released:
+            output._last_text_len += size
+        try:
+            apply_post_processor_hook(hook, self, streaming=self._streaming)
+        finally:
+            for output, size in released:
+                output._last_text_len -= size
 
 
 # alias

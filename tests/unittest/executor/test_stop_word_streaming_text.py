@@ -34,6 +34,7 @@ from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm.bindings import executor as tllm
+from tensorrt_llm.llmapi.engine_client.postprocessor_hook import emit, suppress
 from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
@@ -121,10 +122,16 @@ def _run(tokenizer, sampling_params, chunks, finish_reason, streaming=True):
     return output, "".join(deltas)
 
 
-def _run_deltas(tokenizer, sampling_params, chunks, finish_reason, streaming=True):
+def _run_deltas(
+    tokenizer, sampling_params, chunks, finish_reason, streaming=True, post_processor_hook=None
+):
     """Like _run, but returns the text_diff of each response."""
     result = DetokenizedGenerationResultBase(
-        0, sampling_params, tokenizer=tokenizer, streaming=streaming
+        0,
+        sampling_params,
+        tokenizer=tokenizer,
+        streaming=streaming,
+        post_processor_hook=post_processor_hook,
     )
     deltas = []
     for index, chunk in enumerate(chunks):
@@ -500,3 +507,66 @@ def test_chat_eos_only_omits_the_terminal_token(
     output, text = _run(tokenizer, params, chunks, finish, streaming=streaming)
     assert output.token_ids == chunks[0] + chunks[1]
     assert output.text == text == body + expected_suffix
+
+
+class _RecordingHook:
+    """A post-processor hook that records each text_diff it judges."""
+
+    def __init__(self, verdict):
+        self.verdict = verdict
+        self.seen = []
+
+    def __call__(self, chunk):
+        self.seen.append(chunk.text_diff)
+        return self.verdict(chunk.text_diff)
+
+
+@pytest.mark.parametrize(
+    "withhold",
+    [
+        pytest.param(lambda text: suppress(), id="suppress"),
+        pytest.param(lambda text: emit(""), id="emit_empty"),
+    ],
+)
+def test_hook_verdict_covers_the_text_held_back_from_its_chunk(tokenizer, withhold):
+    """A chunk the hook withholds does not leave its possible stop-string start for later."""
+    hook = _RecordingHook(lambda text: withhold(text) if "<answer>" in text else emit(text))
+    output, deltas = _run_deltas(
+        tokenizer,
+        _sampling_params("</answer>", ANSWER_CLOSE),
+        [[7, 9], [8]],
+        tllm.FinishReason.LENGTH,
+        post_processor_hook=hook,
+    )
+    assert deltas == ["", "42"]
+    assert output.text == "42"
+    assert hook.seen == ["<answer></", "42"]
+
+
+@pytest.mark.parametrize(
+    "chunks,seen,deltas,text",
+    [
+        # "42" rules out "</answer>": the held "</" goes out, judged with its own chunk.
+        pytest.param(
+            [[7, 9], [8]],
+            ["<answer></", "42"],
+            ["<ANSWER>", "</42"],
+            "<ANSWER></42",
+            id="ruled_out",
+        ),
+        # The text check still finds the stop string across the rewritten text.
+        pytest.param(
+            [[7, 9], [10, 11]], ["<answer></", ""], ["<ANSWER>", ""], "<ANSWER>", id="stop"
+        ),
+    ],
+)
+def test_hook_judges_each_chunk_whole_and_once(tokenizer, chunks, seen, deltas, text):
+    hook = _RecordingHook(lambda text: emit(text.upper()))
+    sampling_params = _sampling_params("</answer>", [])
+    sampling_params._stop_word_ids = [[]]
+    output, got = _run_deltas(
+        tokenizer, sampling_params, chunks, tllm.FinishReason.LENGTH, post_processor_hook=hook
+    )
+    assert hook.seen == seen
+    assert got == deltas
+    assert output.text == text
