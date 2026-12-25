@@ -2165,6 +2165,7 @@ class DFlashForCausalLM(nn.Module):
         ctx_page_table: Optional[torch.Tensor] = None,
         block_placement: Optional[DraftBlockPlacement] = None,
         block_mlp: Optional[Callable] = None,
+        reuse_noise: bool = False,
     ) -> torch.Tensor:
         """DFlash draft forward with cross-attention over a pooled K/V buffer.
 
@@ -2178,6 +2179,8 @@ class DFlashForCausalLM(nn.Module):
             ctx_v_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
             ctx_cache_batch_idx: [B] — slot index into the pool per batch entry
             block_mlp: optional projection for a layer's MLP and its [B * block_size, H] input.
+            reuse_noise: the caller hands noise_embedding over; layer 0's residual stream starts
+                in it instead of in a copy of it (the values read are the same).
             block_placement: where the block's own positions sit in the
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
@@ -2348,6 +2351,8 @@ class DFlashForCausalLM(nn.Module):
                 if owned_noise is not None and hidden_states is owned_noise:
                     residual = hidden_states
                     self._dflash_owned_noise_taken = True
+                elif reuse_noise:
+                    residual = hidden_states
                 else:
                     residual = hidden_states.clone()
                 hs_normed_flat = layer.input_layernorm(hs_flat)

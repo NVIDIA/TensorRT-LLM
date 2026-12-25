@@ -117,6 +117,8 @@ class ErgoDSparkWorker(DSparkWorker):
     _sharded: "ShardedSampling | None" = None
     # A context worker drafts the first block of each context-only request (enable_context_blocks).
     _context_blocks: bool = False
+    # TP8 (enable_tp8_draft_inputs): the first draft layer keeps its residual in the noise block.
+    _reuses_draft_noise: bool = False
     # DEP16 (enable_early_context) and TP8 (enable_sharded_side_work). Not the processor itself:
     # this nn.Module would register it as a submodule, and reads would keep returning the class
     # default.
@@ -167,7 +169,6 @@ class ErgoDSparkWorker(DSparkWorker):
             or self._ctx_len is None
             or self._ctx_kv_buf is None
             or self._batch_to_slot_buffer is None
-            or self._fused_drafter_inputs is not None
             or spec_metadata.runtime_draft_len != 8
             or spec_metadata.is_ragged_verify
             or self._fused_gen_prepare_applies(spec_metadata)
@@ -395,6 +396,9 @@ class ErgoDSparkWorker(DSparkWorker):
                 and block_inputs["noise_embedding"].shape == (batch, 8, 8192)
             ):
                 block_inputs["block_mlp"] = split.project
+        if self._reuses_draft_noise:
+            # Each step makes a fresh noise block that nothing reads after the drafter.
+            block_inputs["reuse_noise"] = True
         return super()._draft_block_forward(draft_model, attn_metadata, **block_inputs)
 
     def can_bind_ancestral_sampler(self, draft_model: nn.Module) -> bool:
@@ -916,6 +920,15 @@ class ErgoDSparkWorker(DSparkWorker):
 
         self.enable_decode_table(draft_model, ergo_draft_decode_table)
         self.enable_lean_glue(draft_model)
+
+    def enable_tp8_draft_inputs(self, draft_model: nn.Module) -> None:
+        """Build a TP8 step's drafter inputs and paged indices in one launch each, and keep the
+        first draft layer's residual in the step's noise block (load time)."""
+        from ..ops.spec.ergo_draft_inputs import ergo_draft_inputs, ergo_draft_paged_indices
+
+        self.enable_fused_drafter_inputs(ergo_draft_inputs)
+        self.enable_fused_forward_indices(draft_model, ergo_draft_paged_indices)
+        self._reuses_draft_noise = True
 
     def enable_ergo_draft(self, draft_model: nn.Module) -> bool:
         """Bind the single-request TP16 Ergo drafter's generation operations at load time."""

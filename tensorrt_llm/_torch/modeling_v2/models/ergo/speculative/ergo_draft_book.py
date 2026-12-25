@@ -151,6 +151,133 @@ def gen_prepare_a(
 
 
 @triton.jit
+def _prepare_batch_kernel(
+    table,
+    accepted,
+    counts,
+    slots,
+    lengths,
+    trained,
+    bonus_out,
+    query_out,
+    context_out,
+    noise,
+    mask_id,
+    max_ctx,
+    capacity,
+    vocab,
+    stride_request,
+    stride_token,
+    TRAINED: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    """_prepare_kernel for every request of the batch: program (request * 8 + slot, column tile)."""
+    token = tl.program_id(0)
+    request = token // 8
+    col = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    if token % 8 == 0:
+        n = tl.load(counts + request).to(tl.int64)
+        slot = tl.load(slots + request).to(tl.int64)
+        _check((slot >= 0) & (slot < capacity) & (n >= 0) & (n <= 9))
+        idx = tl.maximum(n - 1, 0)
+        bonus = tl.load(accepted + request * stride_request + idx * stride_token).to(tl.int64)
+        if tl.program_id(1) == 0:
+            old = tl.load(lengths + slot)
+            query = tl.minimum(old + n, max_ctx)
+            j = tl.arange(0, 8)
+            tl.store(bonus_out + request, bonus)
+            tl.store(query_out + request * 8 + j, query + j)
+            tl.store(context_out + request * 9 + j, old + j)
+            tl.store(context_out + request * 9 + 8, old + 8)
+        valid = (bonus >= 0) & (bonus < vocab)
+        row = tl.load(table + bonus * HIDDEN + col, mask=valid, other=0.0).to(tl.bfloat16)
+    else:
+        if TRAINED:
+            row = tl.load(trained + col)
+        else:
+            valid = (mask_id >= 0) & (mask_id < vocab)
+            row = tl.load(table + mask_id.to(tl.int64) * HIDDEN + col, mask=valid, other=0.0).to(
+                tl.bfloat16
+            )
+    tl.store(noise + token * HIDDEN + col, row)
+
+
+def gen_prepare_batched(
+    embedding: torch.nn.Module,
+    accepted: torch.Tensor,
+    counts: torch.Tensor,
+    slots: torch.Tensor,
+    lengths: torch.Tensor,
+    max_ctx: int,
+    mask_id: int,
+    trained: torch.Tensor | None,
+    block: int,
+    tokens_per_request: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """gen_prepare_a for 1-16 requests: anchors, query positions [B, 8], target positions [B, 9]
+    and the noise block [B, 8, H], from an FP32 table whose rows the embedding returns as BF16."""
+    table = embedding.weight
+    dev = table.device
+    batch = accepted.shape[0] if accepted.ndim == 2 else 0
+    if (
+        block != 8
+        or tokens_per_request != 9
+        or not 1 <= batch <= 16
+        or not table.is_cuda
+        or table.ndim != 2
+        or table.shape[1] != 8192
+        or not table.is_contiguous()
+        or table.dtype != torch.float32
+        or accepted.shape != (batch, 9)
+        or accepted.dtype != torch.int32
+        or counts.shape != (batch,)
+        or counts.dtype != torch.int32
+        or not counts.is_contiguous()
+        or slots.shape != (batch,)
+        or slots.dtype != torch.int64
+        or not slots.is_contiguous()
+        or lengths.ndim != 1
+        or not lengths.is_contiguous()
+        or lengths.dtype != torch.int64
+        or any(t.device != dev for t in (accepted, counts, slots, lengths))
+    ):
+        return None
+    if trained is not None and (
+        trained.device != dev
+        or trained.dtype != torch.bfloat16
+        or trained.shape != (8192,)
+        or not trained.is_contiguous()
+    ):
+        return None
+    positions = torch.empty(18 * batch, dtype=torch.int64, device=dev)
+    bonus, query, context = positions.split((batch, 8 * batch, 9 * batch))
+    noise = torch.empty((batch, 8, 8192), dtype=torch.bfloat16, device=dev)
+    _prepare_batch_kernel[(8 * batch, 8)](
+        table,
+        accepted,
+        counts,
+        slots,
+        lengths,
+        trained,
+        bonus,
+        query,
+        context,
+        noise,
+        mask_id,
+        max_ctx,
+        lengths.numel(),
+        table.shape[0],
+        accepted.stride(0),
+        accepted.stride(1),
+        TRAINED=trained is not None,
+        HIDDEN=8192,
+        TILE=1024,
+    )
+    return bonus, query.view(batch, 8), context.view(batch, 9), noise
+
+
+@triton.jit
 def _advance_kernel(
     slots,
     rows,
@@ -311,6 +438,58 @@ def dflash_paged_prelude(
     out = num_ctx.new_empty(22, dtype=torch.int32)
     _prelude_kernel[(1,)](num_ctx, batch_idx, query_positions, out, pages_per_slot, num_warps=1)
     return out.split((1, 1, 1, 2, 1, 8, 8))
+
+
+@triton.jit
+def _prelude_batch_kernel(lengths, indices, positions, out, width, batch):
+    """_prelude_kernel for request ``program_id(0)`` of the batch, in dflash_paged_indices' layout."""
+    request = tl.program_id(0)
+    n = tl.load(lengths + request).to(tl.int32)
+    j = tl.arange(0, 8)
+    tl.store(out + request, n)
+    tl.store(out + batch + request, tl.load(indices + request).to(tl.int32))
+    tl.store(out + 2 * batch + request, n + 8)
+    tl.store(out + 3 * batch + request, request * width)
+    if request == batch - 1:
+        tl.store(out + 4 * batch, batch * width)
+    tl.store(out + 4 * batch + 1 + request, (n + 7) % 32 + 1)
+    tl.store(out + 5 * batch + 1 + request * 8 + j, n + j)
+    tl.store(
+        out + 13 * batch + 1 + request * 8 + j, tl.load(positions + request * 8 + j).to(tl.int32)
+    )
+
+
+def dflash_paged_prelude_batched(
+    num_ctx: torch.Tensor,
+    batch_idx: torch.Tensor,
+    query_positions: torch.Tensor,
+    block_size: int,
+    pages_per_slot: int,
+    page_size: int,
+) -> tuple[torch.Tensor, ...] | None:
+    """dflash_paged_prelude for 1-16 requests: the seven int32 tensors of dflash_paged_indices."""
+    batch = query_positions.shape[0] if query_positions.ndim == 2 else 0
+    if (
+        (block_size, page_size) != (8, 32)
+        or not 1 <= batch <= 16
+        or not num_ctx.is_cuda
+        or num_ctx.shape != (batch,)
+        or batch_idx.shape != (batch,)
+        or query_positions.shape != (batch, 8)
+        or not query_positions.is_contiguous()
+        or not num_ctx.is_contiguous()
+        or not batch_idx.is_contiguous()
+        or any(
+            t.device != num_ctx.device or t.dtype not in (torch.int32, torch.int64)
+            for t in (num_ctx, batch_idx, query_positions)
+        )
+    ):
+        return None
+    out = num_ctx.new_empty(21 * batch + 1, dtype=torch.int32)
+    _prelude_batch_kernel[(batch,)](
+        num_ctx, batch_idx, query_positions, out, pages_per_slot, batch, num_warps=1
+    )
+    return out.split((batch, batch, batch, batch + 1, batch, 8 * batch, 8 * batch))
 
 
 @triton.jit

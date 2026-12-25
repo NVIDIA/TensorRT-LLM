@@ -264,6 +264,7 @@ class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
             assert worker is not None and draft is not None
             worker.bind_tp_draft(draft)
             worker.enable_tp8_draft_glue(draft)
+            worker.enable_tp8_draft_inputs(draft)
             # A generation-only step verifies its hidden states in place.
             self.runtime_hooks = replace(self.runtime_hooks, skip_verify_row_gather=True)
         elif ready:
