@@ -152,7 +152,6 @@ from .prefill_attention import LayerAttention, PrefillAttentionReplay
 if TYPE_CHECKING:
     from types import SimpleNamespace, TracebackType
 
-    from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
     from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
@@ -654,8 +653,6 @@ class ErgoDecoder(DecoderModel):
         self,
         md: TrtllmAttentionMetadata,
         spec_metadata: DFlashSpecMetadata | None,
-        *,
-        drafter: GQADSparkForCausalLM | None,
     ) -> AbstractContextManager[None]:
         target = self._prefill if md.num_contexts else None
         if isinstance(target, StagedPrefillTarget) and is_in_breakable_cuda_graph():
@@ -949,12 +946,10 @@ class LayerTarget:
         self,
         md: TrtllmAttentionMetadata,
         spec_metadata: DFlashSpecMetadata | None,
-        attention: tuple[Callable, Callable] | None = None,
     ) -> LayerAttention:
         self._check_step_contract(md)
         step = self.step_args(md)
-        if attention is None:
-            attention = self._step_attention(md)
+        attention = self._step_attention(md)
         width = _rows_per_generation(md, spec_metadata)
         core = self.core
         full_window = md.max_seq_len
@@ -1647,20 +1642,16 @@ class PagedTarget(LayerTarget):
         layers: list[LayerWeights],
         tp_sum: Callable[[torch.Tensor], torch.Tensor],
         *,
-        bind_attention: Callable[[TrtllmAttentionMetadata, tuple[int, ...]], GlobalAttention],
+        bind_attention: Callable[[TrtllmAttentionMetadata], GlobalAttention],
     ) -> None:
         super().__init__(core, layers, tp_sum, mixed_global=True)
         self._bind_attention = bind_attention
 
-    def _step_attention(
-        self, md: TrtllmAttentionMetadata, write_floors: tuple[int, ...] | None = None
-    ) -> tuple[Callable, Callable]:
+    def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         manager = md.kv_cache_manager
         if not isinstance(manager, ErgoKVCacheManager):
             raise ValueError("Global E4M3 attention requires the step's native V2 cache manager")
-        if write_floors is None:
-            write_floors = (0,) * md.num_contexts
-        attend = self._bind_attention(md, write_floors)
+        attend = self._bind_attention(md)
 
         def global_attention(
             *,
@@ -1800,11 +1791,7 @@ class ErgoModel(SpecDecOneEngineForCausalLM[ErgoDecoder, PretrainedConfig]):
         resource_manager: ResourceManager | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        with self.model.prefill_step(
-            attn_metadata,
-            spec_metadata,
-            drafter=self.draft_model if self.spec_worker is not None else None,
-        ):
+        with self.model.prefill_step(attn_metadata, spec_metadata):
             return super().forward(
                 attn_metadata,
                 input_ids=input_ids,

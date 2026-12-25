@@ -32,9 +32,8 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f,
-                                 prefer_pinned, str_dtype_to_binding,
-                                 torch_dtype_to_str)
+                                 is_sm_100f, prefer_pinned,
+                                 str_dtype_to_binding, torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -109,17 +108,15 @@ from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
-                                           ContextCachePlan, KVCacheLayerOwner,
-                                           KVCacheLayerSpec, KVCacheManagerV2,
-                                           Role,
+                                           KVCacheLayerOwner, KVCacheLayerSpec,
+                                           KVCacheManagerV2, Role,
                                            _resolve_v2_max_attention_window_vec,
                                            kv_cache_buffer_roles)
 from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
                                            MixedMambaHybridCacheManager,
                                            use_py_mamba_cache_manager)
-from .kv_cache.mamba_cache_manager.common import (_is_disagg_context_server,
-                                                  resolve_mamba_layer_masks,
+from .kv_cache.mamba_cache_manager.common import (resolve_mamba_layer_masks,
                                                   resolve_mamba_state_layout)
 from .llm_request import ExecutorResponse, LlmRequestState
 from .model_engine import ModelEngine
@@ -2933,7 +2930,6 @@ class KvCacheCreator:
                            is not None else self._kv_cache_config)
         kv_cache_manager_cls = self._get_model_kv_cache_manager_cls(
             kv_cache_config)
-        plan = self._context_cache_plan
 
         # When using separate draft KV cache in one-model speculative decoding,
         # use layer_mask to include only target layers. The draft layers should
@@ -3018,7 +3014,7 @@ class KvCacheCreator:
                 if not unified_layer_specs:
                     raise ValueError(
                         "Missing unified target and draft KV layers")
-                kv_cache_manager.bind_unified_layer_specs(plan)
+                kv_cache_manager.bind_unified_layer_specs()
                 if self._is_disagg:
                     kv_cache_manager.draft_layers_reshard_across_tp = (
                         self._can_reshard_mixed_draft_kv(unified_layer_specs))
@@ -3601,42 +3597,6 @@ class KvCacheCreator:
         tp_size = config_utils.kv_cache_tp_size(self._mapping)
         return ceil_div(heads, tp_size), head_dim, dtype, k_only
 
-    @staticmethod
-    def _layer_spec_dtype(model_config: ModelConfig, fallback_dtype) -> object:
-        quant_config = model_config.quant_config
-        if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache(
-        ):
-            return tensorrt_llm.bindings.DataType.FP8
-        if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache(
-        ):
-            return tensorrt_llm.bindings.DataType.NVFP4
-        return str_dtype_to_binding(torch_dtype_to_str(fallback_dtype))
-
-    @staticmethod
-    def _layer_spec_roles(dtype, *, k_only: bool) -> tuple:
-        roles = [Role.KEY]
-        if not k_only:
-            roles.append(Role.VALUE)
-        if dtype == tensorrt_llm.bindings.DataType.NVFP4:
-            roles.append(Role.KEY_BLOCK_SCALE)
-            if not k_only:
-                roles.append(Role.VALUE_BLOCK_SCALE)
-        return tuple(roles)
-
-    @functools.cached_property
-    def _context_cache_plan(self) -> Optional[ContextCachePlan]:
-        model = self._model_engine.model
-        plan = runtime_hooks_of(model).context_cache_plan
-        if plan is not None:
-            if not _is_disagg_context_server(self._is_disagg):
-                raise ValueError("Context recovery needs a context worker")
-            if not self._kv_cache_manager_v2_flag(
-                    "requires_unified_layer_specs"):
-                raise ValueError("Context recovery needs unified KV layers")
-            if not self._speculative_config.spec_dec_mode.is_dspark():
-                raise ValueError("Context recovery requires DSpark")
-        return plan
-
     def _build_unified_dflash_layer_specs(
             self,
             kv_cache_config: KvCacheConfig) -> tuple[KVCacheLayerSpec, ...]:
@@ -3668,30 +3628,16 @@ class KvCacheCreator:
                 dtype=target_dtype,
                 num_kv_heads=target_heads,
                 head_dim=target_head_dim,
-                buffer_roles=self._layer_spec_roles(target_dtype,
-                                                    k_only=target_k_only),
+                buffer_roles=kv_cache_buffer_roles(target_dtype,
+                                                   k_only=target_k_only),
                 sliding_window_size=window,
-                reuse_policy=ReusePolicy.REQUIRED,
             ) for layer_id, window in zip(target_local_ids, target_windows)
         ]
         layers = (*specs, *draft_specs)
         if self._kv_cache_manager_v2_flag("requires_unified_layer_specs"):
             layers = self._kv_cache_manager_cls.resolve_unified_layer_specs(
                 target_model_config, layers)
-        plan = self._context_cache_plan
-        if plan is None:
-            return layers
-        optional = plan.optional_layer_ids(layers)
-        windowed = {
-            s.global_layer_id
-            for s in layers if s.sliding_window_size is not None
-        }
-        if not optional or not optional <= windowed:
-            raise ValueError(
-                "Only finite windowed layers can use optional context reuse")
-        return tuple(
-            dataclasses.replace(s, reuse_policy=ReusePolicy.OPTIONAL) if s.
-            global_layer_id in optional else s for s in layers)
+        return layers
 
     def _build_unified_draft_layer_specs(
             self,

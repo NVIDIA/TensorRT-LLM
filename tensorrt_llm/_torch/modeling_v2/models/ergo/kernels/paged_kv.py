@@ -30,18 +30,16 @@ def _append_kernel(
     TILE: tl.constexpr,
 ):
     r, tile = tl.program_id(0), tl.program_id(1)
-    floor = 0
     if cu is None and descriptors is None:
         start = r * GEN_Q
         q = GEN_Q
         length = tl.load(seq + r)
     elif r < nctx:
         if descriptors is not None:
-            desc = descriptors + r.to(tl.int64) * 4
+            desc = descriptors + r.to(tl.int64) * 3
             start = tl.load(desc)
             q = tl.load(desc + 1)
             length = tl.load(desc + 2)
-            floor = tl.load(desc + 3)
         else:
             start = tl.load(cu + r)
             q = tl.load(qctx + r)
@@ -52,10 +50,8 @@ def _append_kernel(
         length = tl.load(seq + r)
     j = tile * TILE + tl.arange(0, TILE)
     pos = length - q + j
-    # Padding has no writable page. A protected prefix can extend past this chunk.
+    # Padding has no writable page.
     valid = (j < q) & (length >= q)
-    if descriptors is not None:
-        valid &= pos >= floor
     row = table + r.to(tl.int64) * ts
     kb = tl.load(row + pos // PAGE, mask=valid, other=0).to(tl.int64)
     vb = tl.load(row + vs + pos // PAGE, mask=valid, other=0).to(tl.int64)
@@ -82,7 +78,7 @@ def _append_kernel(
     if cu is None and descriptors is None:
         return
     tail = length % PAGE
-    if (r < nctx) & (tile == 0) & (q > 0) & (length >= q) & (length >= floor) & (tail != 0):
+    if (r < nctx) & (tile == 0) & (q > 0) & (length >= q) & (tail != 0):
         last = tl.load(row + vs + (length - 1) // PAGE).to(tl.int64)
         slot = tl.arange(0, PAGE)
         # Masked probability times a stale NaN is still NaN in paged context attention.
@@ -158,8 +154,8 @@ def append_kv(
 ) -> None:
     """Append BF16 projections to independent E4M3 K and V pages.
 
-    Context metadata is either three int32 vectors or a packed [nctx, 4] tensor
-    of start, count, KV length and write floor. Generation reads live lengths.
+    Context metadata is either three int32 vectors or a packed [nctx, 3] tensor
+    of start, count and KV length. Generation reads live lengths.
     """
     kv_heads, page_size, dim = pool.shape[1:]
     tile = 16 if nctx else triton.next_power_of_2(gen_q)

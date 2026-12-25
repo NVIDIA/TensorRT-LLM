@@ -2063,9 +2063,6 @@ class KVCacheManager:
         """
         ...
     def refresh_retention(self) -> None: ...
-    def _create_scratch_cache(self, group: LifeCycleId, count: int) -> _KVCache:
-        """Reserve fixed scratch slots for one group on resume. Read the slots with get_scratch_slots."""
-        ...
     def prefetch_reuse(
         self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt], target: CacheLevel
     ) -> bool:

@@ -88,25 +88,17 @@ def _worker_env(args: TorchLlmArgs, name: str) -> str | None:
     return os.environ.get(name) if value is None else str(value)
 
 
-def _cache_policy(args: TorchLlmArgs) -> tuple[str, bool]:
-    """Read the per-global-layer storage and window recovery requests at model selection."""
+def _global_kv_dtype(args: TorchLlmArgs) -> str:
     # Default to the engine KV format. Select fp8 only for workers that store global KV in E4M3.
     # Retire this switch when the loader can select storage per attention layer.
     dtype = (_worker_env(args, "TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE") or "").strip().lower()
-    # Recovery defaults to off. Enable it on context workers that rebuild missing KV windows.
-    # Retire this switch when cache policy selects recovery for each worker.
-    recover = _worker_env(args, "TRTLLM_ERGO_WINDOW_RECOVERY") or "0"
     if dtype not in ("", "auto", "fp8"):
         raise NoTarget("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE must be unset, auto or fp8")
-    if recover not in ("0", "1"):
-        raise NoTarget("TRTLLM_ERGO_WINDOW_RECOVERY must be unset, 0 or 1")
-    if recover == "1" and dtype != "fp8":
-        raise NoTarget("Ergo window recovery requires global-only E4M3 KV")
-    return dtype, recover == "1"
+    return dtype
 
 
 def _validate_paged_worker(
-    config: ModelConfig, args: TorchLlmArgs, layout: _Layout, recover: bool, raw_role: str | None
+    config: ModelConfig, args: TorchLlmArgs, layout: _Layout, raw_role: str | None
 ) -> None:
     from .kernels.paged_verify_launch import HEAD_DIM, HEADS, MAX_UNITS, PAGE, QUERY_ROWS
 
@@ -180,11 +172,10 @@ def _validate_paged_worker(
             or not (context_dp or generation_dp)
             or mapping.gpus_per_node != 4
             or mapping.tp_size != mapping.world_size
-            or recover
         ):
             raise NoTarget(
                 "Paged attention DP requires a DEP8 context or DEP16 generation worker "
-                "with prefill graphs and window recovery disabled"
+                "with prefill graphs disabled"
             )
     elif (
         mapping.tp_size != mapping.world_size
@@ -209,22 +200,6 @@ def _validate_paged_worker(
             raise NoTarget(f"Paged Ergo requires max_batch_size in [1, {MAX_UNITS // kv_heads}]")
     if config.max_seq_len is not None and not 0 < config.max_seq_len <= cfg.max_position_embeddings:
         raise NoTarget("Paged Ergo requires max_seq_len within the checkpoint position limit")
-
-    if recover and cache.block_reuse_config.policy != "all_reusable":
-        raise NoTarget(
-            "Ergo window recovery requires kv_cache_config.block_reuse_config.policy=all_reusable"
-        )
-    if recover and not (
-        prefill
-        and args.disable_overlap_scheduler
-        and cache.enable_block_reuse
-        and cache.enable_partial_reuse
-        and not cache.enable_swa_scratch_reuse
-    ):
-        raise NoTarget(
-            "Ergo window recovery requires a context worker with partial block reuse, "
-            "no scratch reuse and no scheduler overlap"
-        )
 
     # The native V2 manager needs the target and standalone drafter in the same cache.
     shared = "TRTLLM_DISAGG_SHARED_DRAFT_KV"
@@ -386,14 +361,12 @@ def route(
     checkpoint = pretrained_config.to_dict()
     mapping = model_config.mapping
     spec_config = model_config.spec_config
-    worker_storage, recover = _cache_policy(llm_args)
+    worker_storage = _global_kv_dtype(llm_args)
     # A worker must validate both its role and its transport even if one is missing.
     raw_role = _worker_env(llm_args, "TRTLLM_DISAGG_ROLE")
     worker = bool(raw_role) or llm_args.cache_transceiver_config is not None
     paged = worker_storage == "fp8" and worker
     mixed_global = worker_storage == "fp8" and not worker
-    if recover and not worker:
-        raise NoTarget("Ergo window recovery requires a context worker")
     if "global_kv_cache_dtype" in (llm_args.model_kwargs or {}):
         raise NoTarget(
             "model_kwargs.global_kv_cache_dtype cannot be combined with Ergo cache policy; "
@@ -755,7 +728,7 @@ def route(
             + "; ".join(unmet)
         )
     if paged:
-        _validate_paged_worker(model_config, llm_args, layout, recover, raw_role)
+        _validate_paged_worker(model_config, llm_args, layout, raw_role)
 
     if tep16:
         from .ergo_mxfp4__sm_103__tep16.modeling import ModelingV2ErgoMixedGlobalKV as Tep16GlobalKV
@@ -806,12 +779,7 @@ def route(
 
         return ModelingV2ErgoDep16
 
-    # Only the TP4 context worker can recover sliding windows.
     if paged:
-        if recover:
-            from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103PagedRecovery
-
-            return ModelingV2ErgoMxfp4Sm103PagedRecovery
         from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103Paged
 
         return ModelingV2ErgoMxfp4Sm103Paged

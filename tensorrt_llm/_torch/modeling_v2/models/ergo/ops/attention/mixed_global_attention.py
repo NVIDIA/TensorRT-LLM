@@ -66,7 +66,7 @@ class MixedGlobalAttention:
             max_batch=max_batch,
         )
 
-    def bind(self, md: MixedAttentionMetadata, write_floors: tuple[int, ...]) -> GlobalAttention:
+    def bind(self, md: MixedAttentionMetadata) -> GlobalAttention:
         nc = md.num_contexts
         ng = md.num_seqs - nc
         if (
@@ -76,10 +76,6 @@ class MixedGlobalAttention:
             or md.is_spec_dec_tree
         ):
             raise ValueError("Global attention needs a supported linear, single-beam batch")
-        if len(write_floors) != nc or (self.kv_heads == 1 and any(write_floors)):
-            raise ValueError("Unexpected context write floors for this worker")
-        if nc and self.kv_heads == 2 and (md.request_ids is None or len(md.request_ids) < nc):
-            raise ValueError("Cannot resolve per-request context write floors without request IDs")
         lengths = md.kv_lens_cuda_runtime
         gen_tokens = md.num_tokens - md.num_ctx_tokens
         width = gen_tokens // ng if ng else 1
@@ -104,7 +100,6 @@ class MixedGlobalAttention:
             append = MixedAppendPlan.prepare(
                 queries,
                 kv[:nc].tolist(),
-                write_floors=write_floors,
                 generations=ng,
                 generation_width=width,
                 device=dev,
@@ -212,4 +207,4 @@ def prepare_worker_paths(
         kv_heads=1,
         max_batch=max_batch,
     )
-    return GlobalAttentionPaths(mixed.bind, lambda _md, _floors: generation)
+    return GlobalAttentionPaths(mixed.bind, lambda _md: generation)

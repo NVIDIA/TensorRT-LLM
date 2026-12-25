@@ -63,25 +63,6 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
     std::optional<BlockRadixTree::ReuseMatch> reuseMatch, std::optional<RequestIdType> mId, PriorityCb priorityCb,
     std::optional<int> expectedPromptLength, std::optional<bool> textOnly, bool enableRequestStats,
     std::optional<executor::KvCacheRetentionConfig> retentionConfig, bool isPrefetch, int optionalReuseMaxBacktrack)
-    : KvCache(/*scratch=*/std::nullopt, manager, std::move(reuseScope), localityDomainId, std::move(reuseMatch), mId,
-        std::move(priorityCb), expectedPromptLength, textOnly, enableRequestStats, std::move(retentionConfig),
-        isPrefetch, optionalReuseMaxBacktrack)
-{
-}
-
-KvCache::KvCache(KvCacheManager& manager, ScratchTag scratch)
-    : KvCache(scratch, manager, /*reuseScope=*/{}, /*localityDomainId=*/std::nullopt,
-        /*reuseMatch=*/std::nullopt, /*mId=*/std::nullopt, /*priorityCb=*/{}, /*expectedPromptLength=*/std::nullopt,
-        /*textOnly=*/std::nullopt, /*enableRequestStats=*/false, /*retentionConfig=*/std::nullopt,
-        /*isPrefetch=*/false, /*optionalReuseMaxBacktrack=*/0)
-{
-}
-
-KvCache::KvCache(std::optional<ScratchTag> scratch, KvCacheManager& manager, ReuseScope reuseScope,
-    std::optional<LocalityDomainId> localityDomainId, std::optional<BlockRadixTree::ReuseMatch> reuseMatch,
-    std::optional<RequestIdType> mId, PriorityCb priorityCb, std::optional<int> expectedPromptLength,
-    std::optional<bool> textOnly, bool enableRequestStats,
-    std::optional<executor::KvCacheRetentionConfig> retentionConfig, bool isPrefetch, int optionalReuseMaxBacktrack)
     : id(mId)
     , mManager(manager.shared_from_this())
     , mReuseScope(std::move(reuseScope))
@@ -89,7 +70,7 @@ KvCache::KvCache(std::optional<ScratchTag> scratch, KvCacheManager& manager, Reu
     , mPriorityCb(priorityCb ? std::move(priorityCb) : [](BlockOrdinal, LifeCycleId) { return kPriorityDefault; })
     , mRetentionConfig(std::move(retentionConfig))
     , mStatus(Status::SUSPENDED)
-    , mCommitState(scratch ? CommitState::USER_STOP : CommitState::ALLOWED)
+    , mCommitState(CommitState::ALLOWED)
     , mBeamWidth(BeamIndex{1})
     , mCapacity(0)
     , mHistoryLength(0)
@@ -100,7 +81,6 @@ KvCache::KvCache(std::optional<ScratchTag> scratch, KvCacheManager& manager, Reu
     , mNumReusableTokensBeforePruning(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforePruning : 0)
     , mNumReusableTokensBeforeAlignment(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforeAlignment : 0)
     , mEnableRequestStats(enableRequestStats)
-    , mScratch(scratch)
     , mNumCommittedBlocks(0)
     , mTokensPerBlock(manager.tokensPerBlock())
 {
@@ -126,14 +106,6 @@ KvCache::KvCache(std::optional<ScratchTag> scratch, KvCacheManager& manager, Reu
     }
     LifeCycleId numLc = manager.storage().numLifeCycles();
 
-    if (mScratch)
-    {
-        auto const [group, count] = *mScratch;
-        TLLM_CHECK_WITH_INFO(group >= LifeCycleId{0} && group < numLc && count > 0, "Invalid scratch reservation");
-        TLLM_CHECK_WITH_INFO(manager.lifeCycles().ssmLifeCycleIds().empty() && !manager.sparseBackingMedium(),
-            "Scratch slots require dense attention layers");
-    }
-
     // Initialise page index buffers: [beamIdx][lcId] = empty vector
     mBasePageIndices.resize(mBeamWidth);
     for (auto& beamIndices : mBasePageIndices)
@@ -148,7 +120,7 @@ KvCache::KvCache(std::optional<ScratchTag> scratch, KvCacheManager& manager, Reu
         beam.resize(numLc); // default-constructs to monostate
     }
 
-    mEnableSwaScratchReuse = !mScratch && manager.isSwaScratchReuseEnabled();
+    mEnableSwaScratchReuse = manager.isSwaScratchReuseEnabled();
     mScratchSlots.resize(manager.storage().numLifeCycles());
 
     TLLM_CHECK_WITH_INFO(!(manager.textOnly() && textOnly == std::optional<bool>{false}),
@@ -168,10 +140,7 @@ KvCache::KvCache(std::optional<ScratchTag> scratch, KvCacheManager& manager, Reu
     mAvgHistoryLength.update(static_cast<double>(mHistoryLength));
 
     mManager->registerKvCache(this);
-    if (!mScratch)
-    {
-        mManager->updateAvgReusedLength(static_cast<double>(mHistoryLength));
-    }
+    mManager->updateAvgReusedLength(static_cast<double>(mHistoryLength));
     TLLM_CHECK_DEBUG(_checkSanity());
 }
 
@@ -1390,7 +1359,7 @@ void KvCache::close()
     // sequence length, and mAvgSqrCapacity is an RMS -- so a handful of them dominates the
     // statistic outright and the tuner sizes pools for sequences that never arrive. They are
     // already tracked as stats-excluded at creation; honour that here too.
-    if (mCapacity > 0 && !mScratch && !mManager->isStatsExcluded(id))
+    if (mCapacity > 0 && !mManager->isStatsExcluded(id))
     {
         mAvgCapacity.update(static_cast<double>(mCapacity));
         mManager->updateAvgSqrCapacity(mAvgCapacity.value() * mAvgCapacity.value());
@@ -1487,7 +1456,7 @@ bool KvCache::_shouldRecordStats() const
 
 bool KvCache::_shouldRecordManagerStats() const
 {
-    return !mScratch && mManager->config().enableStats && !mManager->isStatsExcluded(id);
+    return mManager->config().enableStats && !mManager->isStatsExcluded(id);
 }
 
 bool KvCache::_shouldRecordRequestStats() const
@@ -1495,7 +1464,7 @@ bool KvCache::_shouldRecordRequestStats() const
     // Manager stats historically also produced the request delta returned by
     // commitPendingStats().  Preserve that contract while allowing callers to
     // opt in to request-only accounting through mEnableRequestStats.
-    return !mScratch && (mManager->config().enableStats || mEnableRequestStats) && !mManager->isStatsExcluded(id);
+    return (mManager->config().enableStats || mEnableRequestStats) && !mManager->isStatsExcluded(id);
 }
 
 void KvCache::_refreshStatsDirtyState()
@@ -2042,10 +2011,6 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
 {
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
-    if (mScratch)
-    {
-        throw LogicError("Cannot resize a fixed scratch reservation");
-    }
     if (mStatus == Status::UNMATERIALIZED)
     {
         throw LogicError("Cannot resize while cache memory is released");
@@ -4493,10 +4458,6 @@ void KvCache::setEnableSwaScratchReuse(bool enable)
         return;
     if (enable)
     {
-        if (mScratch)
-        {
-            throw LogicError("Cannot change the mode of a fixed scratch reservation");
-        }
         if (!mManager->isSwaScratchReuseEnabled())
             throw std::invalid_argument(
                 "Cannot enable SWA scratch reuse for a request when it is disabled in KV cache manager config");
@@ -4547,14 +4508,6 @@ KvCache::DeltaScratchSlots KvCache::_takeExcessScratchSlots(int capacity, int hi
     result.excess.resize(numLc);
     result.deltaCnt.resize(numLc, 0);
     result.scratchRanges.resize(numLc);
-
-    // An anonymous ring holds physical slots, without logical token blocks or other groups.
-    if (mScratch)
-    {
-        auto const [group, count] = *mScratch;
-        result.deltaCnt[group] = count - static_cast<int>(mScratchSlots[group].size());
-        return result;
-    }
 
     for (auto const& [lcIdx, lc] : mManager->lifeCycles())
     {
