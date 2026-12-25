@@ -1,0 +1,424 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Move DEP16 rows and vocabulary shards between the ranks of a group through peer memory.
+
+Each member writes its blocks straight into their place in every member's buffer, then waits for
+one flag per writing program of every member. The flags carry a call epoch per channel, so no
+buffer is cleared between calls.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+import torch
+import triton
+import triton.language as tl
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+from ...comm_timeout import CommTimeout
+
+if TYPE_CHECKING:
+    from tensorrt_llm.mapping import Mapping
+
+RANKS = 16
+HIDDEN = 8192
+VOCAB = 262144
+# Requests per rank of the logits head on all 16 ranks, and on one tray.
+WORLD_REQUESTS = 4
+HEAD_REQUESTS = 12
+# The largest gathered head input: 16 ranks of four requests or one tray of twelve.
+_GATHERED = max(RANKS * WORLD_REQUESTS, 4 * HEAD_REQUESTS)
+MAX_PROGRAMS = 32
+TILE = 2048
+_TIMEOUT = CommTimeout("ErgoShardExchange", 20)
+
+
+@dataclass(frozen=True)
+class _Channel:
+    """A region of every rank's buffer and how one call fills it.
+
+    ``gather``: every member's rows in member order. ``columns``: this rank's rows of every
+    member's FP32 vocabulary shard, at the member's column block.
+    """
+
+    nbytes: int
+    dtype: torch.dtype
+    width: int
+    layout: Literal["gather", "columns"]
+
+
+# Each channel has a call epoch and flags of its own.
+CHANNELS = {
+    "head9_rows": _Channel(_GATHERED * 9 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
+    "head9_cols": _Channel(HEAD_REQUESTS * 9 * VOCAB * 4, torch.float32, VOCAB, "columns"),
+    "head8_rows": _Channel(_GATHERED * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
+    "head8_cols": _Channel(HEAD_REQUESTS * 8 * VOCAB * 4, torch.float32, VOCAB, "columns"),
+}
+_NAMES = tuple(CHANNELS)
+# The channels of the logits head: target (9 rows per request) and draft (8) projections.
+HEAD_CHANNELS = ("head9_rows", "head9_cols", "head8_rows", "head8_cols")
+# Flags of every channel, so that a channel's flags do not depend on the channels a buffer holds.
+_FLAG_BYTES = len(CHANNELS) * RANKS * MAX_PROGRAMS * 4
+
+
+def _layout(channels: Sequence[str]) -> tuple[dict[str, int], int]:
+    """Byte offset of the flags and of each region of ``channels`` in a rank's buffer, and the total."""
+    sizes = {"flags": _FLAG_BYTES}
+    sizes.update({name: spec.nbytes for name, spec in CHANNELS.items() if name in channels})
+    offsets, total = {}, 0
+    for name, size in sizes.items():
+        offsets[name] = total
+        total += (size + 65535) // 65536 * 65536
+    return offsets, total
+
+
+def buffer_bytes(channels: Sequence[str] = _NAMES) -> int:
+    """Bytes of each rank's zero-filled peer buffer for ``channels``."""
+    return _layout(channels)[1]
+
+
+def _programs(group: int, layout: str) -> int:
+    """Writing programs per destination: the logits columns carry far more data than the rows."""
+    return (128 if layout == "columns" else 32) // group
+
+
+@triton.jit
+def _now():
+    return tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+    )
+
+
+@triton.jit
+def _trap():
+    tl.inline_asm_elementwise("trap; // $0", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def _fence():
+    tl.inline_asm_elementwise(
+        "fence.acq_rel.sys; // $0", "=r", [], dtype=tl.int32, is_pure=False, pack=1
+    )
+
+
+@triton.jit(do_not_specialize=["rows", "flag", "first", "member"])
+def _push_kernel(
+    src,
+    peers,
+    ctl,
+    src_block,
+    rows,
+    cols,
+    dst_offset,
+    dst_row,
+    dst_block,
+    flag,
+    first,
+    member,
+    P: tl.constexpr,
+    MAXP: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    """Program (k, d) copies member d's block of ``src`` into member d's buffer, then flags it.
+
+    The block is ``rows`` rows of ``cols`` int64 words at ``src + d * src_block``. Row r lands at
+    word ``dst_offset + member * dst_block + r * dst_row`` of the destination buffer.
+    """
+    k = tl.program_id(0)
+    d = tl.program_id(1)
+    epoch = tl.load(ctl) + 1
+    base = tl.load(peers + first + d).to(tl.uint64).to(tl.pointer_type(tl.int64))
+    base = tl.multiple_of(base, 16)
+    out = base + dst_offset + member.to(tl.int64) * dst_block
+    data = src + d.to(tl.int64) * src_block
+    lanes = tl.arange(0, TILE)
+    per_row = tl.cdiv(cols, TILE)
+    for t in range(k, rows * per_row, P):
+        r = (t // per_row).to(tl.int64)
+        c = (t % per_row) * TILE + lanes
+        valid = c < cols
+        words = tl.load(data + r * cols + c, mask=valid)
+        tl.store(out + r * dst_row + c, words, mask=valid)
+    # The barrier orders every thread's stores before the release that publishes them.
+    tl.debug_barrier()
+    signal = base.to(tl.pointer_type(tl.int32)) + flag + (first + member) * MAXP + k
+    tl.atomic_xchg(signal, epoch, sem="release", scope="sys")
+
+
+@triton.jit(do_not_specialize=["flag", "first", "timeout"])
+def _wait_kernel(
+    flags,
+    ctl,
+    flag,
+    first,
+    timeout,
+    G: tl.constexpr,
+    P: tl.constexpr,
+    MAXP: tl.constexpr,
+):
+    """Wait for every program of every member of this call, then advance the call epoch."""
+    epoch = tl.load(ctl) + 1
+    s = tl.arange(0, G)
+    k = tl.arange(0, P)
+    offs = flag + (first + s[:, None]) * MAXP + k[None, :]
+    got = tl.load(flags + offs, volatile=True)
+    waiting = tl.sum((got != epoch).to(tl.int32))
+    start = _now()
+    while waiting > 0:
+        got = tl.load(flags + offs, volatile=True)
+        waiting = tl.sum((got != epoch).to(tl.int32))
+        if waiting > 0:
+            if _now() - start > timeout:
+                _trap()
+    _fence()
+    tl.store(ctl, epoch)
+
+
+class ShardExchange:
+    """One rank's peer buffer, call epochs and views of ``channels`` for :data:`ergo_shard_exchange`.
+
+    ``peers`` holds every rank's zero-filled buffer address (``buffer_bytes(channels)`` each).
+    """
+
+    def __init__(
+        self,
+        rank: int,
+        peers: list[int],
+        device: torch.device,
+        keepalive: object,
+        channels: Sequence[str] = _NAMES,
+    ) -> None:
+        from tensorrt_llm._dlpack_utils import pack_strided_memory
+
+        self.rank = rank
+        self.device = device
+        self.timeout = _TIMEOUT
+        self._keepalive = keepalive
+        self.offsets, nbytes = _layout(channels)
+        self.peers = torch.tensor(peers, dtype=torch.int64, device=device)
+        # One call epoch per channel, each in its own 16-byte row.
+        self.ctl = torch.zeros((len(CHANNELS), 4), dtype=torch.int32, device=device)
+        local = pack_strided_memory(peers[rank], nbytes, nbytes, 1, torch.uint8, device.index)[0]
+        self.flags = local[:_FLAG_BYTES].view(torch.int32)
+        self.views = {
+            name: local[self.offsets[name] : self.offsets[name] + CHANNELS[name].nbytes]
+            .view(CHANNELS[name].dtype)
+            .view(-1, CHANNELS[name].width)
+            for name in self.offsets
+            if name in CHANNELS
+        }
+
+    def compile(self) -> None:
+        """Load the launches of both group sizes before any rank can wait on a peer."""
+        src = torch.zeros(TILE, dtype=torch.int64, device=self.device)
+        epoch = self.ctl[0, 0]
+        for group in (4, RANKS):
+            for layout in ("gather", "columns"):
+                p = _programs(group, layout)
+                args = (src, self.peers, epoch, 1024, 2, 2048, 0, 1024, 1024, 0, 0, 0)
+                _push_kernel.warmup(
+                    *args, P=p, MAXP=MAX_PROGRAMS, TILE=TILE, num_warps=8, grid=(p, group)
+                )._init_handles()
+                _wait_kernel.warmup(
+                    self.flags,
+                    epoch,
+                    0,
+                    0,
+                    self.timeout.timeout_ns,
+                    G=group,
+                    P=p,
+                    MAXP=MAX_PROGRAMS,
+                    num_warps=4,
+                    grid=(1,),
+                )._init_handles()
+
+
+def create_exchange(mapping: Mapping, channels: Sequence[str]) -> ShardExchange | None:
+    """The exchange of ``channels`` for a 16-rank DEP16 worker on one NVLink fabric, or None on
+    every rank. Collective: every rank allocates, compiles and votes."""
+    from tensorrt_llm._torch.distributed.ll_exchange import _PeerBuffers
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, TpMnnvlMemory
+    from tensorrt_llm.logger import logger
+
+    from ...speculative.filtered_markov import _COMPILE_ERRORS
+
+    supported = (
+        mapping.world_size == mapping.tp_size == RANKS
+        and mapping.gpus_per_node == 4
+        and MnnvlMemory.supports_mnnvl()
+    )
+    if not all(MnnvlMemory.get_comm(mapping).allgather(supported)):
+        return None
+    comm = TpMnnvlMemory.get_comm(mapping)
+    buffers = _PeerBuffers.create_mnnvl(mapping, buffer_bytes(channels), 0, comm)
+    if buffers is None:
+        return None
+    exchange = None
+    try:
+        _TIMEOUT.register()
+        device = torch.device("cuda", torch.cuda.current_device())
+        exchange = ShardExchange(mapping.tp_rank, buffers.peer_ptrs, device, buffers, channels)
+        exchange.compile()
+    except _COMPILE_ERRORS as exc:
+        logger.warning(f"Cannot prepare the DEP16 shard exchange on rank {mapping.tp_rank}: {exc}")
+        exchange = None
+    if not all(comm.allgather(exchange is not None)):
+        return None
+    return exchange
+
+
+def _send(
+    exchange: ShardExchange,
+    channel: str,
+    src: torch.Tensor,
+    first: int,
+    group: int,
+    *,
+    programs: int,
+    src_block: int,
+    rows: int,
+    cols: int,
+    dst_row: int,
+    dst_block: int,
+) -> None:
+    """Push this rank's blocks to every member, then wait for every member's blocks."""
+    index = _NAMES.index(channel)
+    epoch = exchange.ctl[index, 0]
+    flag = index * RANKS * MAX_PROGRAMS
+    _push_kernel[(programs, group)](
+        src,
+        exchange.peers,
+        epoch,
+        src_block,
+        rows,
+        cols,
+        exchange.offsets[channel] // 8,
+        dst_row,
+        dst_block,
+        flag,
+        first,
+        exchange.rank - first,
+        P=programs,
+        MAXP=MAX_PROGRAMS,
+        TILE=TILE,
+        num_warps=8,
+    )
+    _wait_kernel[(1,)](
+        exchange.flags,
+        epoch,
+        flag,
+        first,
+        exchange.timeout.timeout_ns,
+        G=group,
+        P=programs,
+        MAXP=MAX_PROGRAMS,
+        num_warps=4,
+    )
+
+
+class ErgoShardExchange(OpWrapper):
+    """Send this rank's blocks of `src` on `channel` to the `group` ranks from `first` and return
+    this rank's view of every member's blocks once all of them arrived."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="target logits head of 1 to 4 requests per rank on all 16 ranks",
+            spec=dict(channels=("head9_rows", "head9_cols"), width=9, group=RANKS, requests=(1, 4)),
+        ),
+        Cell(
+            why="target logits head of 5 to 12 requests per rank on one tray",
+            spec=dict(channels=("head9_rows", "head9_cols"), width=9, group=4, requests=(5, 12)),
+        ),
+        Cell(
+            why="draft logits head of 1 to 4 requests per rank on all 16 ranks",
+            spec=dict(channels=("head8_rows", "head8_cols"), width=8, group=RANKS, requests=(1, 4)),
+        ),
+        Cell(
+            why="draft logits head of 5 to 12 requests per rank on one tray",
+            spec=dict(channels=("head8_rows", "head8_cols"), width=8, group=4, requests=(5, 12)),
+        ),
+    )
+
+    note = """
+    Every member of a group makes the same calls with the same shapes in the same order. A returned
+    view lives in this rank's buffer until the channel's next call. A member can write a peer's
+    region for a call only after it received that peer's data of the call before: each rows call
+    is followed by its columns call, and a collective of all 16 ranks separates head calls of
+    different groups.
+    """
+
+    def __call__(
+        self, exchange: ShardExchange, channel: str, src: torch.Tensor, first: int, group: int
+    ) -> torch.Tensor:
+        layout = CHANNELS[channel].layout
+        if layout == "columns":
+            n = src.shape[0] // group
+            shard = src.shape[1] // 2
+            _send(
+                exchange,
+                channel,
+                src.contiguous().view(torch.int64),
+                first,
+                group,
+                programs=_programs(group, layout),
+                src_block=n * shard,
+                rows=n,
+                cols=shard,
+                dst_row=VOCAB // 2,
+                dst_block=shard,
+            )
+            return exchange.views[channel][:n]
+        n = src.shape[0]
+        words = n * HIDDEN // 4
+        _send(
+            exchange,
+            channel,
+            src.contiguous().view(torch.int64).view(-1),
+            first,
+            group,
+            programs=_programs(group, layout),
+            src_block=0,
+            rows=1,
+            cols=words,
+            dst_row=0,
+            dst_block=words,
+        )
+        return exchange.views[channel][: group * n]
+
+    def reference(
+        self,
+        exchange: ShardExchange,
+        channel: str,
+        src: Sequence[torch.Tensor],
+        first: int,
+        group: int,
+    ) -> torch.Tensor:
+        """`src` holds the inputs of the group in member order. The result is what NCCL's all-gather,
+        or its all-to-all and the column transpose, give this rank."""
+        if CHANNELS[channel].layout == "gather":
+            return torch.cat(tuple(src))
+        member = exchange.rank - first
+        n = src[0].shape[0] // group
+        return torch.cat(tuple(s[member * n : (member + 1) * n] for s in src), dim=1)
+
+    def is_valid(
+        self, exchange: ShardExchange, channel: str, src: torch.Tensor, first: int, group: int
+    ) -> None:
+        spec = CHANNELS[channel]
+        # A smaller group needs more programs per destination than a writer has flags.
+        assert group in (4, 8, RANKS)
+        assert first % group == 0 and first <= exchange.rank < first + group
+        assert src.ndim == 2 and src.dtype == spec.dtype
+        if spec.layout == "gather":
+            assert src.shape[1] == HIDDEN and 0 < group * src.numel() * 2 <= spec.nbytes
+        else:
+            assert src.shape[1] * group == VOCAB and src.shape[0] % group == 0
+            assert 0 < src.shape[0] // group * VOCAB * 4 <= spec.nbytes
+
+
+ergo_shard_exchange = ErgoShardExchange()

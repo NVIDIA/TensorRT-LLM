@@ -440,6 +440,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   With penalties enabled and `acceptance_rate_window_size` unset or zero,
   the target and drafter can also split the vocabulary projection.
   Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.
+  On one NVLink fabric, the ranks exchange these rows and vocabulary shards
+  through about 230 MB of peer memory per rank instead of NCCL.
   Leave `TRTLLM_FORCE_COMM_METHOD` unset to allow these MPI paths.
 * Set `max_draft_len` to 8, the drafter's block size. The worker refuses any other value at
   its first step.
