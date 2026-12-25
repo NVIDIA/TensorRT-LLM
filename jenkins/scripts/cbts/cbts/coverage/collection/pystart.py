@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import atexit
 import configparser
 import contextlib
 import json
@@ -22,19 +23,63 @@ import os
 import secrets
 import socket
 import sys
+import sysconfig
 import threading
+import weakref
 from fnmatch import fnmatchcase
 from pathlib import Path
-from types import CodeType
+from types import CodeType, FunctionType
 from typing import Iterable, Mapping, Optional
 
 from cbts.coverage.collection.compact_db import canonicalize_path, write_leaf_database
+from cbts.coverage.collection.native_runtime import (
+    NATIVE_PORTAL_SENTINEL,
+    _wheel_matches,
+    clear_roster_ticket,
+    install_native_runtime_probes,
+    is_native_collection_enabled,
+    issue_roster_ticket,
+    portal_tracker,
+    promote_roster_ticket_stage_wide,
+    record_c_call_event,
+    scan_loaded_native_modules,
+)
 
 _MON = getattr(sys, "monitoring", None)
 _DEFAULT_TOOL_ID = int(os.environ.get("CBTS_PYSTART_TOOL_ID", "4"))
-REPOSITORY_ROOT = str(Path(__file__).resolve().parents[6])
+_FORK_GEN = 0
+_NATIVE_OWNER_LOCK = threading.Lock()
+_NATIVE_OWNER_STATE: tuple[int, int, int] = (-1, -1, 0)
+_LIVE_TRACKERS: weakref.WeakSet[PyStartTracker] = weakref.WeakSet()
 
-# (process_uid, context, kind, reason) nobody can vouch for.
+
+def _on_after_fork_in_child() -> None:
+    global _FORK_GEN, _NATIVE_OWNER_LOCK, _NATIVE_OWNER_STATE
+    next_gen = _FORK_GEN + 1
+    for trk in list(_LIVE_TRACKERS):
+        was_owner = bool(getattr(trk, "_owns_native", False))
+        trk._inherited_native_owner = was_owner
+        trk._ctx_lock = threading.RLock()
+        trk._save_lock = threading.Lock()
+    _NATIVE_OWNER_LOCK = threading.Lock()
+    _NATIVE_OWNER_STATE = (-1, -1, 0)
+    _FORK_GEN = next_gen
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_on_after_fork_in_child)
+REPOSITORY_ROOT = str(Path(__file__).resolve().parents[6])
+_SYSCONFIG_SITE_PREFIXES = tuple(
+    dict.fromkeys(
+        os.path.realpath(p).rstrip("/") + "/"
+        for k in ("purelib", "platlib")
+        if (p := sysconfig.get_paths().get(k))
+    )
+)
+_STDLIB_PREFIX = (
+    os.path.realpath(_sp).rstrip("/") + "/" if (_sp := sysconfig.get_path("stdlib")) else ""
+)
+
 Taint = tuple[str, str, str, str]
 
 
@@ -49,6 +94,9 @@ def read_source_config(path: str | os.PathLike[str] | None = None) -> configpars
 class PyStartTracker:
     """Per-process tracker; one SQLite data file per process, merged (unioned) downstream."""
 
+    _SKIP_QUALNAMES = frozenset(("<genexpr>", "<lambda>"))
+    _RUNNER_SITE_SEGMENTS = ("/_pytest/", "/pluggy/")
+
     def __init__(
         self,
         source_roots: Iterable[str],
@@ -59,30 +107,88 @@ class PyStartTracker:
         repository_root: Optional[str] = None,
         include: Iterable[str] = (),
         process_role: str = "",
+        sync_env_test_id: bool = False,
     ) -> None:
         self.source_roots = tuple(os.path.realpath(p).rstrip("/") + "/" for p in source_roots if p)
         self.repository_root = os.path.realpath(repository_root) if repository_root else None
+        self._repo_prefix = (self.repository_root or REPOSITORY_ROOT).rstrip("/") + "/"
         self.include = tuple(include)
-        self.data_dir = data_dir
-        self.stage = stage
-        self.tool_id = tool_id
+        self.data_dir, self.stage, self.tool_id = data_dir, stage, tool_id
         self.process_role = process_role
+        self._sync_env_test_id = sync_env_test_id
+        self._init_pid = os.getpid()
+        self._fork_gen = _FORK_GEN
         self._ctx: str = os.environ.get("CBTS_TEST_ID", "") or ""
-        self._data: dict[str, set[tuple[str, str]]] = {}  # context -> set((filename, qualname))
-        self._outcomes: dict[str, str] = {}  # context -> pytest outcome (outer pytest only)
-        self._taints: set[Taint] = set()
-        self._diagnostics: dict[str, dict[str, str]] = {}  # process_uid -> {key: value}
-        # co_filename -> canonicalized source path, or "" if excluded.
         self._source_files: dict[str, str] = {}
-        self._active = False
-        self._save_lock = threading.Lock()  # serialize periodic-thread and atexit saves
-        # Bumped after every change to the state save() writes; periodic saves skip while unchanged.
+        self._call_site_keep: dict[str, int] = {}
+        self._active = self._was_started = False
+        self._inherited_native_owner = False
+        self._is_fork_child = False
+        self._fork_child_observed = False
+        self._suffix = ""
+        self._reset_proc_state()
+        self._new_suffix()
+        _LIVE_TRACKERS.add(self)
+
+    def _reset_proc_state(self, *, in_fork_child: bool = False) -> None:
+        if not in_fork_child:
+            self._ctx_lock = threading.RLock()
+            self._save_lock = threading.Lock()
+        self._data: dict[str, set[tuple[str, str]]] = {}
+        self._outcomes: dict[str, str] = {}
+        self._taints: set[Taint] = set()
+        self._diagnostics: dict[str, dict[str, str]] = {}
+        self._finalized = self._set_spool_env = self._post_stop_unnamed = False
+        self._owns_native = bool(in_fork_child and getattr(self, "_inherited_native_owner", False))
+        self._atexit_registered = self._torch_missed_while_active = False
+        self._roster_ticket = ""
+        self._roster_init_ctx = ""
         self._revision = 0
         self._saved_revision = -1
         self._saved_pid: Optional[int] = None
         self._saved_path: Optional[str] = None
-        self._suffix = ""
-        self._new_suffix()
+        self._saved_final_rev: int = -1
+
+    def _check_fork(self) -> None:
+        if self._fork_gen != _FORK_GEN:
+            self._fork_gen = _FORK_GEN
+            self._init_pid = os.getpid()
+            self._is_fork_child = True
+            self._fork_child_observed = False
+            self._ctx = ""
+            self._reset_proc_state(in_fork_child=True)
+            portal_tracker.reset_after_fork()
+            if self._active and not self._atexit_registered:
+                self._atexit_registered = True
+                atexit.register(self._atexit_flush_final)
+
+    def _ensure_fork_child_ticket_locked(self) -> None:
+        global _NATIVE_OWNER_STATE
+        if not self._is_fork_child or self._fork_child_observed:
+            return
+        self._fork_child_observed = True
+        self._was_started = True
+        if self._owns_native:
+            cur_pid = os.getpid()
+            with _NATIVE_OWNER_LOCK:
+                o_pid, o_gen, o_id = _NATIVE_OWNER_STATE
+                if (o_pid, o_gen) != (cur_pid, _FORK_GEN) or o_id in (0, id(self)):
+                    _NATIVE_OWNER_STATE = (cur_pid, _FORK_GEN, id(self))
+                else:
+                    self._owns_native = False
+        if self._owns_native and not self._roster_ticket:
+            self._roster_ticket = issue_roster_ticket(
+                self.stage,
+                default_dir=self.data_dir or os.environ.get("CBTS_NATIVE_SPOOL_DIR", ""),
+                init_test="",
+                process_uid=self.process_uid,
+            )
+        if not self._ctx:
+            self._taints.add((self.process_uid, "", "attribution", "not_subscribed"))
+            self._revision += 1
+        if not self._atexit_registered:
+            self._atexit_registered = True
+            atexit.register(self._atexit_flush_final)
 
     @property
     def process_uid(self) -> str:
@@ -99,8 +205,10 @@ class PyStartTracker:
         return self._active
 
     def has_touches(self, nodeid: str) -> bool:
-        """Return whether this process entered source code for the current test."""
-        return bool(self._data.get(nodeid))
+        """Return whether this process entered Python source code for the current test."""
+        self._check_fork()
+        with self._ctx_lock:
+            return any(f != NATIVE_PORTAL_SENTINEL for f, _ in self._data.get(nodeid, ()))
 
     def note_rank_flush(
         self,
@@ -130,8 +238,6 @@ class PyStartTracker:
         )
 
     def _new_suffix(self) -> None:
-        # No pid here: save() adds the live pid, so a forked child writes to a distinct file without
-        # an os.register_at_fork handler (which is unsafe to run in an MPI/UCX/Ray process's fork).
         self._suffix = f"{socket.gethostname()}.X{secrets.token_urlsafe(6)}"
 
     def _resolve_source_file(self, filename: str) -> str:
@@ -148,131 +254,399 @@ class PyStartTracker:
     def _in_source(self, filename: str) -> bool:
         return bool(self._resolve_source_file(filename))
 
-    # Skip synthetic genexpr / lambda frames. See COLLECTION.md §5.1 for detail.
-    _SKIP_QUALNAMES = frozenset(("<genexpr>", "<lambda>"))
+    def _classify_call_site(self, filename: str) -> int:
+        """Return 0 (disable immediately), 1 (keep all CALLs), or 2 (keep only higher-order CALLs)."""
+        if not filename:
+            return 0
+        if filename in ("<string>", "<stdin>"):
+            return 1
+        if filename[0] == "<":
+            return 0
+        absolute = os.path.realpath(filename)
+        if absolute.startswith(self.source_roots) or absolute.startswith(self._repo_prefix):
+            return 1
+        norm = absolute.replace("\\", "/")
+        if (
+            _STDLIB_PREFIX
+            and absolute.startswith(_STDLIB_PREFIX)
+            and not (
+                absolute.startswith(_SYSCONFIG_SITE_PREFIXES)
+                or "/site-packages/" in norm
+                or "/dist-packages/" in norm
+            )
+        ):
+            return 2
+        if (
+            absolute.startswith(_SYSCONFIG_SITE_PREFIXES)
+            or "/site-packages/" in norm
+            or "/dist-packages/" in norm
+        ):
+            return 1 if any(seg in norm for seg in self._RUNNER_SITE_SEGMENTS) else 2
+        if "/lib/python" in norm:
+            return 2
+        return 1
+
+    def _keep_call_site(self, filename: str) -> bool:
+        return self._classify_call_site(filename) == 1
 
     def _on_py_start(self, code: CodeType, offset: int):
-        # A tracker fault must never propagate into monitored host code.
         with contextlib.suppress(Exception):
+            if self._fork_gen != _FORK_GEN:
+                self._check_fork()
             filename = code.co_filename
-            fn = self._source_files.get(filename)
-            if fn is None:
+            if (fn := self._source_files.get(filename)) is None:
                 fn = self._source_files[filename] = self._resolve_source_file(filename)
-            if fn:
-                qual = code.co_qualname
-                if qual.rpartition(".")[2] not in self._SKIP_QUALNAMES:
-                    bucket = self._data.setdefault(self._ctx, set())
+            if fn and (qual := code.co_qualname).rpartition(".")[2] not in self._SKIP_QUALNAMES:
+                with self._ctx_lock:
+                    self._ensure_fork_child_ticket_locked()
+                    eff_ctx = "" if self._post_stop_unnamed else self._ctx
+                    bucket = self._data.setdefault(eff_ctx, set())
                     prev_len = len(bucket)
                     bucket.add((fn, qual))
                     if len(bucket) != prev_len:
                         self._revision += 1
-        # Disable this code object's PY_START (for this tool) until the next test's restart_events().
         return _MON.DISABLE
 
+    def _on_py_call(self, code: CodeType, offset: int, fn: object, arg0: object):
+        _ = offset
+        if not self._active:
+            return None
+        if sys.meta_path is None:
+            return _MON.DISABLE
+        try:
+            c_keep = False
+            if type(fn) is not FunctionType:
+                if self._fork_gen != _FORK_GEN:
+                    self._check_fork()
+                if self._is_fork_child and not self._owns_native:
+                    c_keep = False
+                else:
+                    c_keep = record_c_call_event(fn, arg0)
+                    if c_keep and self._is_fork_child and not self._fork_child_observed:
+                        with self._ctx_lock:
+                            self._ensure_fork_child_ticket_locked()
+            filename = code.co_filename
+            if (mode := self._call_site_keep.get(filename)) is None:
+                mode = self._call_site_keep[filename] = self._classify_call_site(filename)
+            # Keep repo (`mode == 1`) and eligible external (`mode == 2`) CALL offsets armed;
+            # disable only stdlib / internal frames (`mode == 0`) that did not invoke a C portal.
+            return _MON.DISABLE if (mode == 0 and not c_keep) else None
+        except Exception:
+            return None
+
+    def _atexit_flush_final(self) -> None:
+        with contextlib.suppress(Exception):
+            if (
+                (self._owns_native or self._fork_child_observed)
+                and self._was_started
+                and os.getpid() == self._init_pid
+            ):
+                with self._ctx_lock:
+                    if self._owns_native and (self._active or self._was_started):
+                        self._flush_native_portals_locked(
+                            check_unrecovered_probes=True, bump_epoch=bool(self._ctx)
+                        )
+                    self._post_stop_unnamed = True
+                self.save(final=True, only_if_dirty=True)
+
     def start(self) -> bool:
+        global _NATIVE_OWNER_STATE
+        self._check_fork()
         if not self.available:
             return False
+        exp_c = (os.environ.get("CBTS_EXPECTED_COMMIT") or "").strip() or None
+        eff_stage = self.stage or os.environ.get("CBTS_STAGE", "")
+        native_ok = (
+            is_native_collection_enabled(eff_stage)
+            and os.environ.get("CBTS_EXTERNAL_WHEEL", "").lower() != "true"
+            and (exp_c is None or _wheel_matches(exp_c))
+        )
+        cur_pid = os.getpid()
+        prev_owner_state = _NATIVE_OWNER_STATE
+        handoff_from: Optional[PyStartTracker] = None
+        owns_native = False
+        if native_ok and not (self._is_fork_child and not self._inherited_native_owner):
+            with _NATIVE_OWNER_LOCK:
+                prev_owner_state = _NATIVE_OWNER_STATE
+                o_pid, o_gen, o_id = prev_owner_state
+                if (o_pid, o_gen) != (cur_pid, _FORK_GEN) or o_id in (0, id(self)):
+                    _NATIVE_OWNER_STATE = (cur_pid, _FORK_GEN, id(self))
+                    owns_native = True
+                else:
+                    holder = next((t for t in list(_LIVE_TRACKERS) if id(t) == o_id), None)
+                    if holder is not None and getattr(holder, "_is_fork_child", False):
+                        _NATIVE_OWNER_STATE = (cur_pid, _FORK_GEN, id(self))
+                        owns_native = True
+                        handoff_from = holder
         try:
             _MON.use_tool_id(self.tool_id, "cbts-pystart")
         except ValueError:
+            if owns_native:
+                with _NATIVE_OWNER_LOCK:
+                    if _NATIVE_OWNER_STATE == (cur_pid, _FORK_GEN, id(self)):
+                        _NATIVE_OWNER_STATE = prev_owner_state
             return False
         try:
+            events = _MON.events.PY_START
             _MON.register_callback(self.tool_id, _MON.events.PY_START, self._on_py_start)
-            _MON.set_events(self.tool_id, _MON.events.PY_START)
+            if owns_native and (call_ev := getattr(_MON.events, "CALL", 0)):
+                _MON.register_callback(self.tool_id, call_ev, self._on_py_call)
+                events |= call_ev
+            _MON.set_events(self.tool_id, events)
         except Exception:
+            if owns_native:
+                with _NATIVE_OWNER_LOCK:
+                    if _NATIVE_OWNER_STATE == (cur_pid, _FORK_GEN, id(self)):
+                        _NATIVE_OWNER_STATE = prev_owner_state
             with contextlib.suppress(Exception):
                 _MON.free_tool_id(self.tool_id)
             return False
-        self._active = True
+        explicit_native_off = os.environ.get("CBTS_NATIVE_COLLECTION_FLAG", "").strip().lower() in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        if handoff_from is not None:
+            with handoff_from._ctx_lock:
+                handoff_from._owns_native = False
+                if handoff_from._roster_ticket:
+                    clear_roster_ticket(handoff_from._roster_ticket)
+                    handoff_from._roster_ticket = ""
+        with self._ctx_lock:
+            self._is_fork_child = False
+            self._post_stop_unnamed = False
+            self._active = self._was_started = True
+            self._finalized = False
+            self._native_eligible = owns_native
+            self._owns_native = owns_native
+            self._set_stage_env = False
+            if owns_native and self.stage and "CBTS_STAGE" not in os.environ:
+                os.environ["CBTS_STAGE"] = self.stage
+                self._set_stage_env = True
+            if owns_native and self.data_dir and "CBTS_NATIVE_SPOOL_DIR" not in os.environ:
+                os.environ["CBTS_NATIVE_SPOOL_DIR"] = self.data_dir
+                self._set_spool_env = True
+            if owns_native:
+                has_stage_taint = any(t[1] == "" for t in self._taints)
+                init_t = "" if has_stage_taint else self._ctx
+                self._roster_init_ctx = init_t
+                portal_tracker.set_process_uid(self.process_uid)
+                self._roster_ticket = issue_roster_ticket(
+                    self.stage,
+                    default_dir=self.data_dir or os.environ.get("CBTS_NATIVE_SPOOL_DIR", ""),
+                    init_test=init_t,
+                    process_uid=self.process_uid,
+                )
+                if not self._atexit_registered:
+                    self._atexit_registered = True
+                    atexit.register(self._atexit_flush_final)
+            elif explicit_native_off:
+                os.environ["CBTS_DISABLE_CUDA_HOOK"] = "1"
+                portal_tracker.disable_cuda_in_process()
+            elif native_ok:
+                self._diagnostics.setdefault(self.process_uid, {})["cbts_aux_tracker"] = "1"
+                self._revision += 1
+        if owns_native:
+            with contextlib.suppress(Exception):
+                install_native_runtime_probes(self.source_roots)
         return True
 
+    def _flush_native_portals_locked(
+        self, *, check_unrecovered_probes: bool = False, bump_epoch: bool = False
+    ) -> None:
+        if not getattr(self, "_owns_native", False):
+            return
+        try:
+            eff_ctx = "" if self._post_stop_unnamed else self._ctx
+            hits, had_overflow, had_loss = portal_tracker.drain_with_flags(bump_epoch=bump_epoch)
+            if eff_ctx and (sticky := portal_tracker.sticky_portals()):
+                hits = hits | sticky
+            if hits:
+                bucket = self._data.setdefault(eff_ctx, set())
+                prev_len = len(bucket)
+                bucket.update((NATIVE_PORTAL_SENTINEL, h) for h in hits if isinstance(h, str) and h)
+                if len(bucket) != prev_len:
+                    self._revision += 1
+            if had_overflow:
+                self.note_taint(None, "", "incomplete", "native_cuda_hook_overflow")
+            if had_loss:
+                self.note_taint(None, eff_ctx or "", "incomplete", "native_cuda_graph_loss")
+            if (
+                self._ctx or check_unrecovered_probes
+            ) and portal_tracker._torch_dispatch_load_failed:
+                portal_tracker.note_drain_failure("native_torch_dispatch_drain_failed")
+            for fail_reason in portal_tracker.latched_drain_failures():
+                self.note_taint(None, "", "incomplete", fail_reason)
+        except Exception:
+            with contextlib.suppress(Exception):
+                portal_tracker.note_drain_failure("native_portal_flush_failed")
+                self.note_taint(None, "", "incomplete", "native_portal_flush_failed")
+
     def switch_test_context(self, nodeid: Optional[str]) -> None:
-        self._ctx = nodeid or ""
-        if self._active:
-            # Same contract as _on_py_start: a tracker fault must never propagate into
-            # the caller, which here is pytest's own per-test hookwrapper (or a
-            # subscriber's context-channel callback) -- never the place to decide
-            # whether a test runs.
+        self._check_fork()
+        new_ctx = nodeid or ""
+        with self._ctx_lock:
+            if self._finalized:
+                return
+            if is_active := self._active:
+                if self._owns_native and self._ctx:
+                    t_mod = sys.modules.get("torch")
+                    if bool(t_mod is not None and getattr(t_mod, "__file__", None)):
+                        if not portal_tracker.torch_probe_ready():
+                            self._torch_missed_while_active = True
+                self._flush_native_portals_locked(bump_epoch=new_ctx != self._ctx)
+            prev_init = getattr(self, "_roster_init_ctx", "")
+            if (
+                self._owns_native
+                and prev_init
+                and new_ctx
+                and new_ctx != prev_init
+                and getattr(self, "_roster_ticket", "")
+            ):
+                self._roster_init_ctx = ""
+                promote_roster_ticket_stage_wide(
+                    self._roster_ticket, self.stage, process_uid=self.process_uid
+                )
+            self._ctx = new_ctx
+            if self._sync_env_test_id:
+                if new_ctx:
+                    os.environ["CBTS_TEST_ID"] = new_ctx
+                else:
+                    os.environ.pop("CBTS_TEST_ID", None)
+        if is_active:
+            if self._owns_native:
+                with contextlib.suppress(Exception):
+                    scan_loaded_native_modules()
             with contextlib.suppress(Exception):
                 _MON.restart_events()
 
     def record_outcome(self, nodeid: Optional[str], outcome: str) -> None:
         """Record a test's pytest outcome (passed/failed/skipped) for the completeness signal."""
+        self._check_fork()
         key = nodeid or ""
-        if self._outcomes.get(key) != outcome:
-            self._outcomes[key] = outcome
-            self._revision += 1
+        with self._ctx_lock:
+            if self._outcomes.get(key) != outcome:
+                self._outcomes[key] = outcome
+                self._revision += 1
 
     def note_taint(
         self, process_uid: Optional[str], nodeid: Optional[str], kind: str, reason: str
     ) -> None:
-        """Record that a process's coverage for a test cannot be vouched for.
-
-        ``process_uid=None`` means this process: the one that owns the context channel
-        also records taints about the subscribers it lost, so a taint always names whose
-        rows are in doubt, and an empty string (an unidentified subscriber) must not be
-        conflated with "this process" -- only ``None`` substitutes ``self.process_uid``.
-        """
-        entry = (
-            self.process_uid if process_uid is None else process_uid,
-            nodeid or "",
-            kind,
-            reason,
-        )
-        prev_len = len(self._taints)
-        self._taints.add(entry)
-        if len(self._taints) != prev_len:
-            self._revision += 1
-
-    def note_process_diagnostic(self, process_uid: str, facts: Mapping[str, str]) -> None:
-        """Record arbitrary ``{key: value}`` facts about another process.
-
-        Diagnostic only, with no fixed fact set -- never read back by this tracker
-        itself, just carried through to the leaf database for whoever reads the merged
-        report. See ``ContextServer.diagnostics`` for the current source.
-        """
-        if process_uid and facts:
-            bucket = self._diagnostics.setdefault(process_uid, {})
-            changed = False
-            for key, value in facts.items():
-                if bucket.get(key) != value:
-                    bucket[key] = value
-                    changed = True
-            if changed:
+        """Record that a process's coverage for a test cannot be vouched for."""
+        self._check_fork()
+        with self._ctx_lock:
+            entry = (
+                self.process_uid if process_uid is None else process_uid,
+                nodeid or "",
+                kind,
+                reason,
+            )
+            prev_len = len(self._taints)
+            self._taints.add(entry)
+            if len(self._taints) != prev_len:
                 self._revision += 1
 
-    def save(self, *, only_if_dirty: bool = False) -> Optional[str]:
-        # Write a compact per-process SQLite that downstream reducers can union directly.
-        # Serialize saves so the periodic-save thread and the atexit final save never race on the
-        # shared temp file (a concurrent os.remove(tmp) mid-write surfaces as a sqlite disk I/O error).
+    def note_process_diagnostic(self, process_uid: str, facts: Mapping[str, str]) -> None:
+        self._check_fork()
+        if process_uid and facts:
+            with self._ctx_lock:
+                bucket = self._diagnostics.setdefault(process_uid, {})
+                changed = False
+                for key, value in facts.items():
+                    if bucket.get(key) != value:
+                        bucket[key] = value
+                        changed = True
+                if changed:
+                    self._revision += 1
+
+    def save(self, *, final: bool = False, only_if_dirty: bool = False) -> Optional[str]:
+        global _NATIVE_OWNER_STATE
+        self._check_fork()
+        is_final_diag = False
         with self._save_lock:
             pid = os.getpid()
-            revision = self._revision
-            if (
-                only_if_dirty
-                and revision == self._saved_revision
-                and pid == self._saved_pid
-                and self._saved_path is not None
-            ):
-                return self._saved_path
-            # Snapshot inside the lock so an older periodic save cannot replace
-            # a newer snapshot already acknowledged to the coordinator.
-            touches = {context: symbols.copy() for context, symbols in self._data.copy().items()}
-            outcomes = dict(self._outcomes)
-            taints = set(self._taints)
-            diagnostics = {uid: dict(facts) for uid, facts in self._diagnostics.items()}
-            if not touches and not outcomes and not taints and not diagnostics:
+            with self._ctx_lock:
+                if self._finalized and not final:
+                    return self._saved_path
+                if self._owns_native and (self._active or (final and self._was_started)):
+                    self._flush_native_portals_locked(
+                        check_unrecovered_probes=final, bump_epoch=False
+                    )
+                if self._owns_native and self._was_started and not self._is_fork_child:
+                    is_final_diag = bool(final)
+                    t_mod = sys.modules.get("torch")
+                    torch_loaded = bool(t_mod is not None and getattr(t_mod, "__file__", None))
+                    diag_entry: dict[str, str] = {
+                        "cbts_cuda_probe": "1" if portal_tracker.cuda_probe_ready() else "0",
+                        "cbts_torch_probe": "1" if portal_tracker.torch_probe_ready() else "0",
+                        "cbts_torch_loaded": "1" if torch_loaded else "0",
+                        "cbts_cuda_dlsym": "1"
+                        if portal_tracker.cuda_has_dlsym_interposer()
+                        else "0",
+                    }
+                    if is_final_diag:
+                        diag_entry["cbts_native_final"] = "1"
+                    if not final and self._ctx:
+                        diag_entry["cbts_flushed_test"] = self._ctx
+                    if (
+                        portal_tracker._torch_dispatch_load_failed
+                        or self._torch_missed_while_active
+                    ):
+                        diag_entry["cbts_torch_failed"] = "1"
+                    dbucket = self._diagnostics.setdefault(self.process_uid, {})
+                    for dk, dv in diag_entry.items():
+                        if dbucket.get(dk) != dv:
+                            dbucket[dk] = dv
+                            self._revision += 1
+                elif self._is_fork_child:
+                    dbucket = self._diagnostics.setdefault(self.process_uid, {})
+                    if dbucket.get("cbts_aux_tracker") != "1":
+                        dbucket["cbts_aux_tracker"] = "1"
+                        self._revision += 1
+                    if final and self._owns_native:
+                        is_final_diag = True
+                revision = self._revision
+                if (
+                    only_if_dirty
+                    and revision == self._saved_revision
+                    and pid == self._saved_pid
+                    and self._saved_path is not None
+                    and (not final or self._saved_final_rev == revision)
+                ):
+                    if final:
+                        self._finalized = True
+                    return self._saved_path
+                if (
+                    final
+                    and self._finalized
+                    and revision == self._saved_final_rev
+                    and pid == self._saved_pid
+                    and self._saved_path is not None
+                ):
+                    return self._saved_path
+                if final:
+                    self._finalized = True
+                touches = {ctx: set(syms) for ctx, syms in self._data.items()}
+                outcomes, taints = dict(self._outcomes), set(self._taints)
+                diagnostics = {uid: dict(facts) for uid, facts in self._diagnostics.items()}
+                process_uid = self.process_uid
+
+            if not (touches or outcomes or taints or diagnostics):
+                if is_final_diag:
+                    if getattr(self, "_roster_ticket", ""):
+                        clear_roster_ticket(self._roster_ticket)
+                        self._roster_ticket = ""
+                    portal_tracker.notify_python_final_saved()
                 return None
+
             os.makedirs(self.data_dir, exist_ok=True)
             path = os.path.join(
                 self.data_dir, f".cbtscov.{self.stage}.{self._suffix}.pid{pid}.sqlite"
             )
-            # Keep in-progress files outside the .cbtscov.* input namespace. A report or archive
-            # running concurrently must only ever discover the atomically published final path.
             tmp = os.path.join(self.data_dir, f".tmp-{os.path.basename(path)}")
             if os.path.exists(tmp):
                 os.remove(tmp)
-            process_uid = self.process_uid
             write_leaf_database(
                 tmp,
                 stage=self.stage,
@@ -287,12 +661,46 @@ class PyStartTracker:
             self._saved_revision = revision
             self._saved_pid = pid
             self._saved_path = path
-        return path
+            if final:
+                self._saved_final_rev = revision
+            if is_final_diag:
+                if getattr(self, "_roster_ticket", ""):
+                    clear_roster_ticket(self._roster_ticket)
+                    self._roster_ticket = ""
+                if not self._is_fork_child:
+                    portal_tracker.notify_python_final_saved()
+            if final and self._owns_native and not self._active:
+                with _NATIVE_OWNER_LOCK:
+                    if _NATIVE_OWNER_STATE == (pid, _FORK_GEN, id(self)):
+                        _NATIVE_OWNER_STATE = (-1, -1, 0)
+            return path
 
     def stop(self) -> None:
-        if not self._active:
-            return
-        self._active = False
+        global _NATIVE_OWNER_STATE
+        self._check_fork()
+        cur_pid = os.getpid()
+        with self._ctx_lock:
+            if self._sync_env_test_id and self._owns_native:
+                os.environ.pop("CBTS_TEST_ID", None)
+            if self._set_spool_env:
+                os.environ.pop("CBTS_NATIVE_SPOOL_DIR", None)
+                self._set_spool_env = False
+            if getattr(self, "_set_stage_env", False):
+                os.environ.pop("CBTS_STAGE", None)
+                self._set_stage_env = False
+            if not self._active:
+                return
+            if self._owns_native:
+                self._flush_native_portals_locked(check_unrecovered_probes=True, bump_epoch=False)
+            self._active = False
+            self._post_stop_unnamed = True
         with contextlib.suppress(Exception):
             _MON.set_events(self.tool_id, 0)
             _MON.free_tool_id(self.tool_id)
+        with self._ctx_lock:
+            if self._owns_native and not self._finalized:
+                self._flush_native_portals_locked(check_unrecovered_probes=True)
+            if self._owns_native and self._finalized:
+                with _NATIVE_OWNER_LOCK:
+                    if _NATIVE_OWNER_STATE == (cur_pid, _FORK_GEN, id(self)):
+                        _NATIVE_OWNER_STATE = (-1, -1, 0)
