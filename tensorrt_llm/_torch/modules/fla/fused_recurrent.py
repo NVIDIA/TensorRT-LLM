@@ -76,7 +76,6 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
         T = eos - bos
     else:
         bos = i_n.to(tl.int64) * T
-        eos = bos + T
         all = B * T
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -97,7 +96,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
 
     b_h = tl.zeros([BK, BV], dtype=tl.float32)
     if USE_INITIAL_STATE:
-        idx = tl.load(h0_indices + i_n)
+        idx = tl.load(h0_indices + i_n).to(tl.int64)
         # Add bounds checking for idx
         if idx >= 0:  # Assuming negative indices are invalid
             # Pool layout [slots, HV, V, K], K innermost (stride 1).
@@ -108,7 +107,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     # Prepare intermediate state cache variables if enabled
     cache_idx = -1
     if CACHE_INTERMEDIATE_STATES:
-        cache_idx = tl.load(h0_indices + i_n)
+        cache_idx = tl.load(h0_indices + i_n).to(tl.int64)
 
     step_idx = 0
     for _ in range(0, T):
@@ -163,7 +162,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     # Store final state back to h0_source with bounds checking
     # ssm states (pool layout [slots, HV, V, K], K innermost).
     if not DISABLE_STATE_UPDATE:
-        idx = tl.load(h0_indices + i_n)
+        idx = tl.load(h0_indices + i_n).to(tl.int64)
         if idx >= 0:  # Add bounds checking
             p_h0 = (h0_source + idx * HV * V * K + i_hv * V * K + o_k[:, None] +
                     o_v[None, :] * K)

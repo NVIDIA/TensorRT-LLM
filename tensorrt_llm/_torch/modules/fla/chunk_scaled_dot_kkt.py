@@ -53,7 +53,7 @@ def chunk_scaled_dot_kkt_fwd_kernel(
             tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b.to(tl.int64) * T, i_b.to(tl.int64) * T + T
+        bos = i_b.to(tl.int64) * T
     # The offsets below can pass 2**31 elements in long batches.
     bos = bos.to(tl.int64)
     o_t = tl.arange(0, BT)
