@@ -344,6 +344,7 @@ verification. Batch sizes count requests per rank after graph padding.
 * **TP8.** One kernel can compute the router logits and the shared
   expert's up projection. It serves 1–10 requests without replicas,
   2–10 requests with online replicas and 5–10 requests with static replicas.
+  One launch then projects the shared expert down and routes the tokens.
   Static replicas can balance expert tiles for 5–10 requests, and online
   replicas for 2–10 requests. SM103 kernels project QKV for 2–4 requests
   and the attention output for 2–10 requests.

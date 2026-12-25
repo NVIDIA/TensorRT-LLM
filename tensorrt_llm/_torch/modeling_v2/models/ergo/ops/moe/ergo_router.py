@@ -42,7 +42,6 @@ from ..residual.ergo_gated_residual import _start_row
 
 if TYPE_CHECKING:
     from ...kernels.router_projection import RouterProjectionPlan
-    from ...kernels.small_projection import SharedProjectionPlan
 
 _ROUTER_WARPS = 4
 # The sort key holds `255 - id` in its low 32 bits, so an expert id is at most 255.
@@ -593,11 +592,10 @@ def _prefill_router_kernel(
 
 
 class ErgoPrefillRouter(OpWrapper):
-    """Route BF16 rows and activate the shared projection.
+    """Route BF16 rows and activate the shared projection in place.
 
     The input has shape [T, 8192]. Router rows have shape [256, 8192].
-    The FP32 bias has one entry per expert. Without a plan, activate [T, W] BF16 rows in place.
-    With a TEP8 plan, shared_up is the [8192, 1024] weight. Project both matrices together.
+    The FP32 bias has one entry per expert. The shared rows are [T, W] BF16.
     Return [T, 8] int32 IDs, [T, 8] FP32 weights and the activated shared rows.
     """
 
@@ -605,9 +603,6 @@ class ErgoPrefillRouter(OpWrapper):
     CELLS = (
         Cell(why="two rows use dot products", spec=dict(tokens=2, pdl=True)),
         Cell(why="three rows use the FP32-output GEMM", spec=dict(tokens=3, pdl=True)),
-        Cell(why="one TEP8 verification block", spec=dict(tokens=9, pdl=True, joint=True)),
-        Cell(why="five TEP8 verification blocks", spec=dict(tokens=45, pdl=True, joint=True)),
-        Cell(why="ten TEP8 verification blocks", spec=dict(tokens=90, pdl=True, joint=True)),
         Cell(why="a prefill chunk without dependent launch", spec=dict(tokens=513, pdl=False)),
     )
 
@@ -620,12 +615,8 @@ class ErgoPrefillRouter(OpWrapper):
         shared_up: torch.Tensor,
         *,
         enable_pdl: bool,
-        plan: SharedProjectionPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if plan is None:
-            logits = ergo_router_logits(x, router, 2)
-        else:
-            shared_up, logits = plan.up_router(x, shared_up, router)
+        logits = ergo_router_logits(x, router, 2)
         tokens, width = shared_up.shape
         ids = torch.empty((tokens, 8), dtype=torch.int32, device=x.device)
         weights = torch.empty_like(ids, dtype=torch.float32)
@@ -654,17 +645,13 @@ class ErgoPrefillRouter(OpWrapper):
         shared_up: torch.Tensor,
         *,
         enable_pdl: bool,
-        plan: SharedProjectionPlan | None = None,
     ) -> None:
         ergo_router_logits.is_valid(x, router, 2)
         assert x.ndim == 2 and x.shape[0] > 0 and x.shape[1] == 8192
         assert router.shape == (256, 8192)
         assert bias.is_contiguous() and bias.shape == (256,) and bias.dtype == torch.float32
-        if plan is None:
-            ergo_relu2.is_valid(shared_up)
-            assert shared_up.shape[0] == x.shape[0] and shared_up.shape[1] > 0
-        else:
-            assert enable_pdl and plan.supports(x, shared_up, router)
+        ergo_relu2.is_valid(shared_up)
+        assert shared_up.shape[0] == x.shape[0] and shared_up.shape[1] > 0
         assert x.dtype == shared_up.dtype == torch.bfloat16
         assert x.device == router.device == bias.device == shared_up.device
 
@@ -677,11 +664,7 @@ class ErgoPrefillRouter(OpWrapper):
         shared_up: torch.Tensor,
         *,
         enable_pdl: bool,
-        plan: SharedProjectionPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if plan is not None:
-            with true_fp32_matmul():
-                shared_up = (x.float() @ shared_up.float()).to(x.dtype)
         logits = ergo_router_logits.reference(x, router, 2).double()
         ids = torch.argsort(logits.sigmoid() + bias.double(), descending=True, stable=True)[:, :8]
         selected = torch.nn.functional.logsigmoid(logits.gather(1, ids))

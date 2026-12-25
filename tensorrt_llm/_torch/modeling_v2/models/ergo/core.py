@@ -138,6 +138,7 @@ from .ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from .ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 from .ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_balanced_slots, ergo_replica_router
 from .ops.moe.ergo_router import DOT_ROWS, ergo_prefill_router, ergo_router, ergo_router_logits
+from .ops.moe.ergo_shared_route import ergo_shared_route
 from .ops.residual.ergo_gated_residual import (
     PERSISTENT_JOIN_MIN_ROWS,
     ergo_feed_forward_join,
@@ -1438,7 +1439,7 @@ class LayerTarget:
                 else self._project(shared_input, L.shared_up, "shared_up", captured, pdl)
             )
             del shared_input
-            if fused_prefill or joint is not None:
+            if fused_prefill:
                 ids, weights, up = ergo_prefill_router(
                     x,
                     L.router,
@@ -1446,15 +1447,23 @@ class LayerTarget:
                     cfg.moe_routed_scaling_factor,
                     up,
                     enable_pdl=pdl,
-                    plan=joint,
                 )
                 routes = (ids, weights)
-            else:
+            elif joint is None:
                 up = self._activate(up, pdl)
             if joint is not None:
-                shared = ergo_decode_projection(
-                    up, L.shared_down, "shared_down", joint, captured, pdl
+                # The joint projection activates the shared units. One launch then projects them
+                # down and routes the logits.
+                shared, ids, weights = ergo_shared_route(
+                    x,
+                    up,
+                    L.router,
+                    L.shared_down,
+                    L.router_bias,
+                    cfg.moe_routed_scaling_factor,
+                    joint,
                 )
+                routes = (ids, weights)
             elif group is not None:
                 partial = cublas_mm(up, L.shared_down)
                 shared = ergo_reduce_scatter(

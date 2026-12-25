@@ -18,6 +18,7 @@ from cutlass.experimental.cuda import (
 from . import paged_attention_ptx as ptx
 from .small_projection_ptx import (
     mma_ss_f16,
+    relu2_bf16x2,
     st_g_bf16,
     tma_load_2d,
     tmem_dealloc_at,
@@ -43,7 +44,8 @@ class ErgoSmallProjectionKernel:
 
     Output projections use a single CTA per tile. The shared up and router projections
     share a cooperative grid with eleven K partitions per tile. The final four warps
-    reduce those partitions in a fixed order. Only the shared output rounds to BF16.
+    reduce those partitions in a fixed order. The shared rows leave as `relu(x)^2` of their
+    BF16 rounding, squared in FP32; the router logits stay FP32.
     With `qkv`, the same partitioned grid projects onto the 1280 QKV rows in BF16.
     """
 
@@ -123,8 +125,22 @@ class ErgoSmallProjectionKernel:
         workspace: Int64,
         counters: Int64,
     ) -> None:
-        tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
+        self._project(x_map, weight_map, router_map, out, logits, workspace, counters, Int32(bid))
+
+    @cute.jit
+    def _project(
+        self,
+        x_map,
+        weight_map,
+        router_map,
+        out: Int64,
+        logits: Int64,
+        workspace: Int64,
+        counters: Int64,
+        bid: Int32,
+    ) -> None:
+        tid, _, _ = cute.arch.thread_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
         tile = Int32(bid) // Int32(self.split)
@@ -322,9 +338,14 @@ class ErgoSmallProjectionKernel:
                 col = tile * Int32(TILE_M) + (v % Int32(TILE_M // 4)) * Int32(4)
                 if tile < Int32(self.bf16_width // TILE_M):
                     dst = out + Int64(2) * Int64(row * Int32(self.bf16_width) + col)
-                    ptx.st_g_v2b32(
-                        dst, ptx.pack_bf16x2(acc[0], acc[1]), ptx.pack_bf16x2(acc[2], acc[3])
-                    )
+                    if const_expr(self.qkv):
+                        ptx.st_g_v2b32(
+                            dst, ptx.pack_bf16x2(acc[0], acc[1]), ptx.pack_bf16x2(acc[2], acc[3])
+                        )
+                    else:
+                        ptx.st_g_v2b32(
+                            dst, relu2_bf16x2(acc[0], acc[1]), relu2_bf16x2(acc[2], acc[3])
+                        )
                 else:
                     dst = logits + Int64(4) * Int64(row * Int32(EXPERTS) + col - Int32(SHARED))
                     ptx.st_g_v4f32(dst, acc[0], acc[1], acc[2], acc[3])

@@ -7,11 +7,12 @@ from typing import TYPE_CHECKING
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import torch
-from cutlass import Int64
+from cutlass import Float32, Int64
 
 if TYPE_CHECKING:
     from ..core import LayerWeights
 
+from .shared_route import ErgoSharedRouteKernel
 from .small_projection_kernel import (
     EXPERTS,
     INPUT_WIDTH,
@@ -31,6 +32,11 @@ def _compile(rows: int, width: int, enable_pdl: bool, qkv: bool = False):
     return cute.compile(
         ErgoSmallProjectionKernel(enable_pdl, rows, width, qkv), *([Int64(0)] * 7), stream
     )
+
+
+def _compile_route(rows: int):
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cute.compile(ErgoSharedRouteKernel(rows), *([Int64(0)] * 7), Float32(1.0), stream)
 
 
 def _run(
@@ -111,8 +117,9 @@ class SharedProjectionPlan:
     ) -> "SharedProjectionPlan | None":
         """Prepare the local workspace only for supported devices and matrix layouts.
 
-        Steps of `route_rows` rows route from the joint projection. Steps of `qkv_rows` rows
-        also project QKV, and steps of `output_rows` rows the attention output.
+        Steps of `route_rows` rows route from the joint projection, and one launch projects
+        their shared rows down. Steps of `qkv_rows` rows also project QKV, and steps of
+        `output_rows` rows the attention output.
         """
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
@@ -124,6 +131,7 @@ class SharedProjectionPlan:
             and torch.cuda.get_device_properties(device).multi_processor_count == 152
             and all(
                 cls._weights(device, layer.shared_up, layer.router)
+                and cls._down_weight(device, layer.shared_down)
                 for layer in layers
                 if layer.owner is not None
             )
@@ -145,8 +153,9 @@ class SharedProjectionPlan:
         self.output_rows = output_rows
         rows = sorted({*route_rows, *qkv_rows, *output_rows})
         self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in route_rows}
+        self._route = {n: _compile_route(n) for n in route_rows}
         self._qkv = {n: _compile(n, OUTPUT_WIDTH, True, qkv=True) for n in qkv_rows}
-        self._down = {n: _compile(n, SHARED, True) for n in sorted({*route_rows, *output_rows})}
+        self._down = {n: _compile(n, SHARED, True) for n in output_rows}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
             (JOINT_TILES * SPLITS, rows[-1], TILE_M), device=device, dtype=torch.float32
@@ -168,6 +177,17 @@ class SharedProjectionPlan:
             and weight.data_ptr() % 128 == router.data_ptr() % 128 == 0
         )
 
+    @staticmethod
+    def _down_weight(device: torch.device, weight: torch.Tensor | None) -> bool:
+        return (
+            weight is not None
+            and weight.shape == (SHARED, OUTPUT_WIDTH)
+            and weight.dtype == torch.bfloat16
+            and weight.device == device
+            and weight.stride() == (1, SHARED)
+            and weight.data_ptr() % 128 == 0
+        )
+
     def supports(self, x: torch.Tensor, weight: torch.Tensor, router: torch.Tensor) -> bool:
         """Check the two matrix layouts and the normalized activation."""
         return (
@@ -184,7 +204,7 @@ class SharedProjectionPlan:
     def up_router(
         self, x: torch.Tensor, weight: torch.Tensor, router: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the BF16 shared activation and FP32 router logits."""
+        """Return the BF16 shared rows as `relu(x)^2` and the FP32 router logits."""
         if not self.supports(x, weight, router):
             raise ValueError("Invalid operands for the TEP8 joint projection")
         rows = x.shape[0]
@@ -222,6 +242,26 @@ class SharedProjectionPlan:
         out = x.new_empty((x.shape[0], QKV_WIDTH))
         _run(launch, x, weight, out, workspace=self._workspace, counters=self.counters)
         return out
+
+    def down_route(
+        self,
+        up: torch.Tensor,
+        weight: torch.Tensor,
+        logits: torch.Tensor,
+        bias: torch.Tensor,
+        scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the shared-down rows, global top-8 expert IDs and route weights of a step."""
+        rows = up.shape[0]
+        shared = up.new_empty((rows, OUTPUT_WIDTH))
+        ids = torch.empty((rows, 8), device=up.device, dtype=torch.int32)
+        weights = torch.empty((rows, 8), device=up.device, dtype=torch.float32)
+        self._route[rows](
+            *(Int64(t.data_ptr()) for t in (up, weight, shared, logits, bias, ids, weights)),
+            Float32(scale),
+            cuda.CUstream(torch.cuda.current_stream(up.device).cuda_stream),
+        )
+        return shared, ids, weights
 
     def down(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
         """Use one CTA per 128 output channels for up to ten verification blocks."""

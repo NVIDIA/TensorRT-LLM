@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64, cute
 from cutlass._mlir.dialects import nvvm
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .paged_attention_ptx import NVVM_CTA_GROUP_MAP, _asm, _ir, _tmem_ptr
 
@@ -108,4 +108,25 @@ def wait_for_splits(addr: Int64, splits: Uint32, *, loc=None, ip=None) -> None:
         "l,r,~{memory}",
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def relu2_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
+    """`relu(x)^2` of two FP32 accumulators after their BF16 rounding, squared in FP32, as a BF16 pair."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            _ir((Float32(hi), Float32(lo)), loc, ip),
+            "{\n\t.reg .b32 b;\n\t.reg .b16 l, h;\n\t.reg .f32 fl, fh;\n\t"
+            "cvt.rn.bf16x2.f32 b, $1, $2;\n\tmov.b32 {l, h}, b;\n\t"
+            "cvt.f32.bf16 fl, l;\n\tcvt.f32.bf16 fh, h;\n\t"
+            "max.NaN.f32 fl, fl, 0f00000000;\n\tmax.NaN.f32 fh, fh, 0f00000000;\n\t"
+            "mul.rn.f32 fl, fl, fl;\n\tmul.rn.f32 fh, fh, fh;\n\t"
+            "cvt.rn.bf16x2.f32 $0, fh, fl;\n\t}",
+            "=r,f,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
     )

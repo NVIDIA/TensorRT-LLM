@@ -13,9 +13,6 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.router_projection import (
     RouterProjectionPlan,
 )
-from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.small_projection import (
-    SharedProjectionPlan,
-)
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.small_projection_kernel import (
     JOINT_TILES,
     SPLITS,
@@ -339,22 +336,13 @@ def test_prefill_router(
     router[:, 1] = -128
     bias = torch.zeros(256, device="cuda")
     bias[7] = 0.75
-    plan = None
-    if cell.spec.get("joint"):
-        plan = SharedProjectionPlan(x.device, range(tokens, tokens + 1))
-        # Exercise every K partition. All sums are exact multiples of 1/16.
-        x[:, 511::512] = 1
-        router[:, 511::512] = 1 / 16
-        up = torch.randint(-4, 5, (1024, 8192), device="cuda", generator=g).bfloat16().t()
-    else:
-        up = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16, generator=g)
+    up = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16, generator=g)
     args = x, router, bias, SCALE, up
-    expected = ergo_prefill_router.reference(*args, enable_pdl=cell.spec["pdl"], plan=plan)
-    ids, weights, activated = ergo_prefill_router(*args, enable_pdl=cell.spec["pdl"], plan=plan)
+    expected = ergo_prefill_router.reference(*args, enable_pdl=cell.spec["pdl"])
+    ids, weights, activated = ergo_prefill_router(*args, enable_pdl=cell.spec["pdl"])
     assert torch.equal(ids, expected[0])
     torch.testing.assert_close(weights, expected[1], atol=0, rtol=WEIGHT_RTOL)
-    if plan is None:
-        assert activated is up
+    assert activated is up
     assert torch.equal(activated, expected[2])
 
 

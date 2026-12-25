@@ -41,12 +41,12 @@ def test_projection(cell, plan, certifying) -> None:  # noqa: F811
     pdl = get_env_enable_pdl()
     if cell.spec.get("tep8"):
         rows = range(tokens, tokens + 1)
-        projection = cell.spec["projection"]
+        qkv = cell.spec["projection"] == "qkv"
         plan = SharedProjectionPlan(
             x.device,
-            route_rows=rows if projection == "shared_down" else range(0),
-            qkv_rows=rows if projection == "qkv" else range(0),
-            output_rows=rows if projection == "o" else range(0),
+            route_rows=range(0),
+            qkv_rows=rows if qkv else range(0),
+            output_rows=range(0) if qkv else rows,
         )
         pdl = True
     args = (x, weight.t(), cell.spec["projection"], plan, True, pdl)
