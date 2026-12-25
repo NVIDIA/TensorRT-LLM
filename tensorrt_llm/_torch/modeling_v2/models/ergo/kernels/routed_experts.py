@@ -52,6 +52,12 @@ _SPIN_LIMIT = 1 << 24
 #: Bits of a packed tile entry: expert (8), rows (8), first route row (16).
 _TILE_ROWS_SHIFT = 8
 _TILE_ROW0_SHIFT = 16
+# Entries of the shared-memory ring that hands dynamically claimed units to the consumer warps.
+_QUEUE = 8
+# Consumer arrivals per ring entry: the gather warp, the MMA warp and the four epilogue warps.
+_QUEUE_READERS = 2 + _EPI_WARPS
+# Launches of at most this many units per CTA keep the fixed assignment: claiming does not pay there.
+_STATIC_ROUNDS = 3
 
 
 # ---------------------------------------------------------------------- inline PTX
@@ -233,6 +239,14 @@ def _atom_acq_rel_add(addr, v, *, loc=None, ip=None):
     return Int32(
         _asm(T.i32(), [_i64(addr, loc, ip), _i32(v, loc, ip)],
              "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;", "=r,l,r", loc=loc, ip=ip)
+    )  # fmt: skip
+
+
+@dsl_user_op
+def _atom_add(addr, v, *, loc=None, ip=None):
+    return Int32(
+        _asm(T.i32(), [_i64(addr, loc, ip), _i32(v, loc, ip)],
+             "atom.relaxed.gpu.global.add.s32 $0, [$1], $2;", "=r,l,r", loc=loc, ip=ip)
     )  # fmt: skip
 
 
@@ -427,6 +441,9 @@ class ErgoRoutedExpertsKernel:
         smem_capacity: shared memory per SM in bytes (default: the SM100 family's).
         enable_pdl: enable programmatic dependent launch and its grid synchronization.
         early_tma: let the weight warp start loading as soon as the tile table is complete.
+        dynamic: after its first unit, each CTA claims the next unit from a global counter, so CTAs that
+            finish early take the remaining work instead of a fixed share of it. Launches of at most
+            ``_STATIC_ROUNDS`` units per CTA keep the fixed assignment.
     """
 
     def __init__(
@@ -441,6 +458,7 @@ class ErgoRoutedExpertsKernel:
         *,
         enable_pdl: bool,
         early_tma: bool = False,
+        dynamic: bool = False,
     ) -> None:
         assert n_tile in SUPPORTED_N_TILES, n_tile
         assert 2 <= local_experts <= 64 and local_experts % 2 == 0, local_experts
@@ -450,6 +468,7 @@ class ErgoRoutedExpertsKernel:
         assert max_rows * TOP_K < (1 << 16), "a packed tile keeps the first route row in 16 bits"
         self.enable_pdl = enable_pdl
         self.early_tma = early_tma
+        self.dynamic = dynamic
         self.rank_warps = _THREADS // 32 - int(early_tma)
         self.n_tile = n_tile
         self.local = local_experts
@@ -514,9 +533,11 @@ class ErgoRoutedExpertsKernel:
         num_tokens: Int32,
         local_offset: Int32,
         grid_ctas: Int32,
+        queue_addr: Int64,
         stream: cuda.CUstream,
     ):
         S = self.num_stages
+        Q = _QUEUE if self.dynamic else 1
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
             cutlass.Float4E2M1FN,
             cutlass.Float8E4M3FN,
@@ -571,6 +592,9 @@ class ErgoRoutedExpertsKernel:
             tmem_ready: cutlass.Int64
             tmem_free: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
+            uq_full: cute.struct.MemRange[cutlass.Int64, Q]
+            uq_empty: cute.struct.MemRange[cutlass.Int64, Q]
+            uq: cute.struct.MemRange[cutlass.Int32, Q]
             sA: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Int8, cute.cosize(a_layout.outer)], 1024
             ]
@@ -608,6 +632,7 @@ class ErgoRoutedExpertsKernel:
             done2_addr,
             num_tokens,
             local_offset,
+            queue_addr,
             a_layout,
             b_layout,
             sfa_layout,
@@ -649,6 +674,7 @@ class ErgoRoutedExpertsKernel:
         done2_addr: Int64,
         num_tokens: Int32,
         local_offset: Int32,
+        queue_addr: Int64,
         a_layout: cute.ComposedLayout,
         b_layout: cute.ComposedLayout,
         sfa_layout: cute.Layout,
@@ -679,6 +705,10 @@ class ErgoRoutedExpertsKernel:
                     cute.arch.mbarrier_init(st.acc_empty.data_ptr() + i, _EPI_WARPS)
                 cute.arch.mbarrier_init(st.tmem_ready, 1)
                 cute.arch.mbarrier_init(st.tmem_free, _EPI_WARPS)
+                if const_expr(self.dynamic):
+                    for i in cutlass.range_constexpr(_QUEUE):
+                        cute.arch.mbarrier_init(st.uq_full.data_ptr() + i, 1)
+                        cute.arch.mbarrier_init(st.uq_empty.data_ptr() + i, _QUEUE_READERS)
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
         if warp == _MMA_WARP:
@@ -695,7 +725,7 @@ class ErgoRoutedExpertsKernel:
         nt = _lds_b32(rbase + self.route["misc"])
         if warp == _TMA_WARP:
             self._produce_weights(st, tiled_mma, tma_a1, mA1, tma_sfa1, mSFA1, tma_a2, mA2, tma_sfa2, mSFA2,
-                                  a_layout, sfa_layout, cl, rbase, nt, bid, nctas)  # fmt: skip
+                                  a_layout, sfa_layout, cl, rbase, nt, bid, nctas, queue_addr)  # fmt: skip
         elif warp == _GATHER_WARP:
             self._produce_tokens(
                 st, x_addr, x_sf_addr, h_addr, h_sf_addr, done1_addr, rbase, nt, bid, nctas
@@ -876,6 +906,58 @@ class ErgoRoutedExpertsKernel:
             mi = v - c * self.mt2
         return fc2, c, mi
 
+    # ------------------------------------------------------------------ unit queue
+    @cute.jit
+    def _claim(self, st, w: Int32, u: Int32, nctas: Int32, end: Int32, queue: Int64) -> Int32:
+        """The TMA warp's next unit: ``u + nctas``, or with ``dynamic`` (and more than ``_STATIC_ROUNDS`` units per
+        CTA) the next unclaimed one, published in ring entry ``w - 1`` for the consumer warps."""
+        nxt = u + nctas
+        if const_expr(self.dynamic):
+            if end > nctas * _STATIC_ROUNDS:
+                nxt = self._claim_next(st, w, nctas, queue)
+        return nxt
+
+    @cute.jit
+    def _claim_next(self, st, w: Int32, nctas: Int32, queue: Int64) -> Int32:
+        slot = (w - 1) % _QUEUE
+        if w > _QUEUE:
+            cute.arch.mbarrier_wait(st.uq_empty.data_ptr() + slot, ((w - 1) // _QUEUE - 1) & 1)
+        uq = st.uq.data_ptr().toint() + 4 * slot
+        if cute.arch.lane_idx() == 0:
+            _sts_b32(uq, nctas + _atom_add(queue, Int32(1)))
+            cute.arch.mbarrier_arrive(st.uq_full.data_ptr() + slot)
+        _syncwarp()
+        return _lds_b32(uq)
+
+    @cute.jit
+    def _take(self, st, w: Int32, u: Int32, nctas: Int32, end: Int32) -> Int32:
+        """A consumer warp's next unit, in the TMA warp's order."""
+        nxt = u + nctas
+        if const_expr(self.dynamic):
+            if end > nctas * _STATIC_ROUNDS:
+                nxt = self._take_next(st, w)
+        return nxt
+
+    @cute.jit
+    def _take_next(self, st, w: Int32) -> Int32:
+        slot = (w - 1) % _QUEUE
+        cute.arch.mbarrier_wait(st.uq_full.data_ptr() + slot, ((w - 1) // _QUEUE) & 1)
+        nxt = _lds_b32(st.uq.data_ptr().toint() + 4 * slot)
+        _syncwarp()
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive(st.uq_empty.data_ptr() + slot)
+        return nxt
+
+    @cute.jit
+    def _retire(self, nctas: Int32, end: Int32, queue: Int64) -> None:
+        """After its last claim each CTA counts itself out; the last one re-arms the counter for the next launch."""
+        if const_expr(self.dynamic):
+            if (end > nctas * _STATIC_ROUNDS) & (cute.arch.lane_idx() == 0):
+                # Release and acquire order every CTA's claims before the reset.
+                if _atom_acq_rel_add(queue + 4, Int32(1)) == nctas - 1:
+                    _stg_b32(queue, Int32(0))
+                    _stg_b32(queue + 4, Int32(0))
+
     # ------------------------------------------------------------------ weight producer
     @cute.jit
     def _a_partition(self, st, tiled_mma, tma_a, mA, tma_sfa, mSFA, a_layout, sfa_layout, cl):
@@ -896,7 +978,8 @@ class ErgoRoutedExpertsKernel:
 
     @cute.jit
     def _produce_weights(self, st, tiled_mma, tma_a1, mA1, tma_sfa1, mSFA1, tma_a2, mA2, tma_sfa2, mSFA2,
-                         a_layout, sfa_layout, cl, rbase: Int32, nt: Int32, bid: Int32, nctas: Int32):  # fmt: skip
+                         a_layout, sfa_layout, cl, rbase: Int32, nt: Int32, bid: Int32, nctas: Int32,
+                         queue: Int64):  # fmt: skip
         S = self.num_stages
         full, empty = st.full.data_ptr(), st.empty.data_ptr()
         tAsA1, tAgA1, tAsSFA1, tAgSFA1 = self._a_partition(
@@ -908,6 +991,7 @@ class ErgoRoutedExpertsKernel:
         n1 = nt * self.mt1
         end = n1 + nt * self.mt2
         g = Int32(0)
+        w = Int32(0)
         u = bid
         while u < end:
             fc2, c, mi = self._unit(u, n1)
@@ -936,7 +1020,9 @@ class ErgoRoutedExpertsKernel:
                     cute.copy(tma_sfa1, tAgSFA1[(None, mi, kk, e)], tAsSFA1[(None, s)], tma_bar_ptr=full + s,
                               cache_policy=Int64(_EVICT_FIRST))  # fmt: skip
                     g += 1
-            u += nctas
+            w += 1
+            u = self._claim(st, w, u, nctas, end, queue)
+        self._retire(nctas, end, queue)
 
     @cute.jit
     def _produce_tokens(self, st, x_addr: Int64, x_sf_addr: Int64, h_addr: Int64, h_sf_addr: Int64,
@@ -961,6 +1047,7 @@ class ErgoRoutedExpertsKernel:
         end = n1 + nt * self.mt2
         ready = Int32(-1)
         g = Int32(0)
+        w = Int32(0)
         u = bid
         while u < end:
             fc2, c, mi = self._unit(u, n1)
@@ -1021,7 +1108,8 @@ class ErgoRoutedExpertsKernel:
                 # the stage's full barrier gets one arrival per lane once that lane's copies landed
                 cute.arch.cp_async_mbarrier_arrive_noinc(full + s)
                 g += 1
-            u += nctas
+            w += 1
+            u = self._take(st, w, u, nctas, end)
 
     # ------------------------------------------------------------------ MMA
     @cute.jit
@@ -1063,6 +1151,7 @@ class ErgoRoutedExpertsKernel:
         end = n1 + nt * self.mt2
         g = Int32(0)
         j = Int32(0)
+        w = Int32(0)
         u = bid
         while u < end:
             kt = Int32(self.kt1)
@@ -1093,7 +1182,8 @@ class ErgoRoutedExpertsKernel:
             with cute.arch.elect_one():
                 tcgen05.commit(acc_full + a)
             j += 1
-            u += nctas
+            w += 1
+            u = self._take(st, w, u, nctas, end)
         cute.arch.mbarrier_wait(st.tmem_free, 0)
         _tmem_fence_after()  # All epilogue warps have released their TMEM columns.
         cute.arch.dealloc_tmem(acc_ptr, self.tmem_cols)
@@ -1133,6 +1223,7 @@ class ErgoRoutedExpertsKernel:
         n1 = nt * self.mt1
         end = n1 + nt * self.mt2
         j = Int32(0)
+        w = Int32(0)
         u = bid
         while u < end:
             fc2, c, mi = self._unit(u, n1)
@@ -1162,7 +1253,8 @@ class ErgoRoutedExpertsKernel:
                     # the epilogue warps' h stores are ordered before this by the barrier that ended _epi_fc1
                     _red_release_add(done1_addr + Int64(c) * 4, Int32(1))
             j += 1
-            u += nctas
+            w += 1
+            u = self._take(st, w, u, nctas, end)
         _tmem_fence_before()  # Release the final reads through tmem_free.
         cute.arch.sync_warp()
         with cute.arch.elect_one():
@@ -1266,13 +1358,19 @@ ErgoRoutedExpertsKernel.kernel.set_name_prefix(
 
 
 def _compile_routed_experts(
-    n_tile: int, local_experts: int, max_rows: int, enable_pdl: bool, *, early_tma: bool = False
+    n_tile: int,
+    local_experts: int,
+    max_rows: int,
+    enable_pdl: bool,
+    *,
+    early_tma: bool = False,
+    dynamic: bool = False,
 ) -> Callable:
     """Compile the launcher for one load-time shape bucket."""
     from cutlass.cute.runtime import make_fake_stream
 
     kernel = ErgoRoutedExpertsKernel(
-        n_tile, local_experts, max_rows, enable_pdl=enable_pdl, early_tma=early_tma
+        n_tile, local_experts, max_rows, enable_pdl=enable_pdl, early_tma=early_tma, dynamic=dynamic
     )
     a = Int64(1 << 20)
     return cute.compile(
@@ -1294,6 +1392,7 @@ def _compile_routed_experts(
         Int32(1),
         Int32(0),
         Int32(1),
+        a,
         make_fake_stream(),
     )
 
@@ -1303,7 +1402,8 @@ class DecodeExpertPlan:
     """Launchers and tile counters for one rank.
 
     Order all uses of a plan on the GPU, including graph replays. The final FC2
-    arrival on each active tile resets both of its counters for the next launch.
+    arrival on each active tile resets both of its counters for the next launch,
+    and the last CTA of a short launch resets the unit counters in `queue`.
     """
 
     small: Callable | None
@@ -1313,6 +1413,10 @@ class DecodeExpertPlan:
     counters: torch.Tensor
     prefill: bool = False
     max_rows: int = _LARGE_ROWS
+    # Launcher for up to `short_rows` tokens whose CTAs claim units from `queue` (claim and exit counters).
+    short: Callable | None = None
+    short_rows: int = 0
+    queue: torch.Tensor | None = None
 
     @classmethod
     def build(
@@ -1323,12 +1427,16 @@ class DecodeExpertPlan:
         enable_pdl: bool,
         prefill: bool = False,
         balanced_rows: int | None = None,
+        short_rows: int = 0,
     ) -> DecodeExpertPlan:
-        """Balanced verification always uses the same 16-row tile as its slot assignment."""
+        """Balanced verification always uses the same 16-row tile as its slot assignment.
+        Launches of at most `short_rows` tokens claim their units dynamically."""
         balanced = balanced_rows is not None
         max_rows = balanced_rows if balanced_rows is not None else _LARGE_ROWS
         if not 0 < max_rows <= _LARGE_ROWS or (balanced and prefill):
             raise ValueError("Invalid balanced verification plan")
+        if not 0 <= short_rows <= _SMALL_ROWS or (short_rows and balanced):
+            raise ValueError("Short expert launches need an unbalanced plan of at most 64 rows")
         with torch.cuda.device(device):
             tiles = max_tiles_for(max_rows, local_experts, _LARGE_TILE)
             return cls(
@@ -1343,6 +1451,13 @@ class DecodeExpertPlan:
                 torch.zeros((2, tiles), dtype=torch.int32, device=device),
                 prefill,
                 max_rows,
+                _compile_routed_experts(
+                    _SMALL_TILE, local_experts, short_rows, enable_pdl, dynamic=True
+                )
+                if short_rows
+                else None,
+                short_rows,
+                torch.zeros(2, dtype=torch.int32, device=device) if short_rows else None,
             )
 
     def routed_rows(
@@ -1362,11 +1477,13 @@ class DecodeExpertPlan:
         device = xq.device
         if not 0 < tokens <= self.max_rows:
             raise ValueError(f"Expected 1 to {self.max_rows} expert input rows, got {tokens}")
-        launcher, tile = (
-            (self.small, _SMALL_TILE)
-            if self.small is not None and tokens <= _SMALL_ROWS
-            else (self.large, _LARGE_TILE)
-        )
+        queue = 0
+        if self.short is not None and tokens <= self.short_rows:
+            launcher, tile, queue = self.short, _SMALL_TILE, self.queue.data_ptr()
+        elif self.small is not None and tokens <= _SMALL_ROWS:
+            launcher, tile = self.small, _SMALL_TILE
+        else:
+            launcher, tile = self.large, _LARGE_TILE
         tiles = max_tiles_for(tokens, self.local_experts, tile)
         counters = self.counters
         if counters.device != device or tiles > counters.shape[1]:
@@ -1396,6 +1513,7 @@ class DecodeExpertPlan:
             Int32(tokens),
             Int32(offset),
             Int32(self.num_sms),
+            Int64(queue),
             cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
         )
         return rows, permutation

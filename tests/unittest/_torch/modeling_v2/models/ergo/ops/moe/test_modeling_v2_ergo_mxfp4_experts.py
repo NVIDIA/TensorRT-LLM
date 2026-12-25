@@ -213,12 +213,14 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def expert_plans() -> Callable[[int, int | None], DecodeExpertPlan]:
+def expert_plans() -> Callable[[int, int | None, int], DecodeExpertPlan]:
     device = torch.device("cuda", torch.cuda.current_device())
 
     @cache
-    def plan(local: int, balanced_rows: int | None) -> DecodeExpertPlan:
-        return DecodeExpertPlan.build(device, local, enable_pdl=PDL, balanced_rows=balanced_rows)
+    def plan(local: int, balanced_rows: int | None, short_rows: int) -> DecodeExpertPlan:
+        return DecodeExpertPlan.build(
+            device, local, enable_pdl=PDL, balanced_rows=balanced_rows, short_rows=short_rows
+        )
 
     return plan
 
@@ -228,7 +230,7 @@ def test_certified_cells(
     cell: Cell,
     certifying: Callable[[OpWrapper], None],  # noqa: F811
     expert_weights: Callable,
-    expert_plans: Callable[[int, int | None], DecodeExpertPlan],
+    expert_plans: Callable[[int, int | None, int], DecodeExpertPlan],
 ) -> None:
     """Each cell under inference mode, as the engine runs every forward.
 
@@ -239,21 +241,28 @@ def test_certified_cells(
     spec = cell.spec
     tokens = spec["tokens"]
     call_args, ref_args = _args(
-        spec, _seed(cell.why), expert_weights, rank=spec["rank"], append=spec["append"]
+        spec,
+        _seed(cell.why),
+        expert_weights,
+        rank=spec["rank"],
+        local_routes=spec.get("local_routes", LOCAL_ROUTES),
+        append=spec["append"],
     )
     plan = None
     inputs = call_args[0]
     if spec.get("fused"):
-        plan = expert_plans(spec["local"], spec.get("balanced_rows"))
+        plan = expert_plans(spec["local"], spec.get("balanced_rows"), spec.get("short_rows", 0))
     elif spec.get("prefill"):
-        plan = replace(expert_plans(spec["local"], None), prefill=True)
+        plan = replace(expert_plans(spec["local"], None, 0), prefill=True)
         inputs = mxfp8_quantize.reference(inputs, False)
         ref_args[0] = inputs
     ref = op.reference(*ref_args)
     with torch.inference_mode():
         out = op(inputs, *call_args[1:], decode_plan=plan)
     if plan is not None:
+        # The next launch of the plan, such as a graph replay, starts from zeroed counters.
         assert not plan.counters.any()
+        assert plan.queue is None or not plan.queue.any()
     assert out.shape[0] == (2 * tokens if spec["append"] else tokens)
     if spec["append"]:
         # One message: the sums, and the shared expert's rows copied behind them bit for bit.

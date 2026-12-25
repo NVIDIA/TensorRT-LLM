@@ -152,6 +152,10 @@ class ErgoCollectiveExperts(OpWrapper):
         ),
         Cell(why="TP8 whole-row join at capacity", spec=dict(tokens=90, replicas=True)),
         Cell(
+            why="one verification block over TP8 online replica slots",
+            spec=dict(tokens=9, replicas=True, online=True),
+        ),
+        Cell(
             why="TP8 online replicas hold 16 of the left neighbor's experts",
             spec=dict(tokens=36, replicas=True, online=True),
         ),

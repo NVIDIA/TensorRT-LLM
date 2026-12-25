@@ -780,6 +780,8 @@ class LayerTarget:
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
+    # Decode expert launches of at most this many rows let CTAs claim their units dynamically.
+    _short_expert_rows = 0
 
     def __init__(
         self,
@@ -856,7 +858,10 @@ class LayerTarget:
             from .kernels.routed_experts import DecodeExpertPlan
 
             self._decode_expert_plan = DecodeExpertPlan.build(
-                device, d.local_experts, enable_pdl=self._enable_pdl
+                device,
+                d.local_experts,
+                enable_pdl=self._enable_pdl,
+                short_rows=self._short_expert_rows,
             )
             short_replicas = d.replica_offset is not None and (
                 not self._balance_rows or (self._enable_pdl and core.model_config.use_cuda_graph)
@@ -946,7 +951,10 @@ class LayerTarget:
         from .kernels.routed_experts import DecodeExpertPlan
 
         self._replica_plan = DecodeExpertPlan.build(
-            device, self.core.dims.local_slots, enable_pdl=self._enable_pdl
+            device,
+            self.core.dims.local_slots,
+            enable_pdl=self._enable_pdl,
+            short_rows=self._short_expert_rows,
         )
         self._router_plan = ReplicaRouterPlan.build(
             device, self._expert_ranks, self._enable_pdl, self.core.dims.online_replicas

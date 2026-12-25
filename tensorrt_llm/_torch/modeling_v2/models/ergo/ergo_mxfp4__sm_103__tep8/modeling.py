@@ -83,6 +83,8 @@ class DecodeTarget(PagedTarget):
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
     _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
     _balance_rows = BALANCED_ROWS
+    # Up to three requests the expert units are few and unequal, so CTAs claim them dynamically.
+    _short_expert_rows = 3 * QUERY_ROWS
 
     def __init__(
         self,

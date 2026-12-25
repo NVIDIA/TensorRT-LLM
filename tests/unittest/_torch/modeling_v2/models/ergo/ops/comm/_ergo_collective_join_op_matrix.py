@@ -56,6 +56,8 @@ EPS = 1.0e-12
 TRIALS = range(4)
 # Online replica slot `k` of a TP8 rank holds expert `ONLINE[k]` of its left neighbor's window.
 ONLINE = (6, 1, 7, 0, 4, 3, 5, 2, 31, 24, 29, 26, 27, 30, 25, 28)
+# The TP8 generation target's expert plans claim units for up to three verification blocks.
+SHORT_ROWS = 27
 # The paired exchange's wait limit.
 WAIT_NS = 300 * 1_000_000_000
 
@@ -141,7 +143,11 @@ def _online_shards(rank: int) -> tuple[ExpertShard, ExpertShard, torch.Tensor]:
 
 
 def check_experts(
-    plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool, online: bool = False
+    plan: CollectiveResidualPlan,
+    replicas: bool,
+    enable_pdl: bool,
+    online: bool = False,
+    short_rows: int = 0,
 ) -> None:
     """Online replicas are checked against the owners' layer without replicas."""
     import flashinfer
@@ -154,7 +160,11 @@ def check_experts(
         packed, checkpoint = _expert_shards(n, plan.rank)
     balanced = plan.max_tokens > MAX_JOIN_TOKENS
     expert_plan = DecodeExpertPlan.build(
-        plan.device, n, enable_pdl=enable_pdl, balanced_rows=plan.max_tokens if balanced else None
+        plan.device,
+        n,
+        enable_pdl=enable_pdl,
+        balanced_rows=plan.max_tokens if balanced else None,
+        short_rows=short_rows,
     )
     for cell, trial in product(ergo_collective_experts.CELLS, TRIALS):
         if cell.spec["replicas"] != replicas or cell.spec.get("online", False) != online:
@@ -302,8 +312,8 @@ def check_rank(rank: int) -> None:
         if ranks == 16 and replicas and enable_pdl:
             check_pair_exchange(plan)
     if ranks == 8:
-        # The TP8 generation target folds the expert routes into every short join and launches
-        # its short joins with PDL.
+        # The TP8 generation target folds the expert routes into every short join, launches
+        # its short joins with PDL and claims expert units in short steps.
         plan = CollectiveResidualPlan.build(
             mapping,
             EPS,
@@ -314,7 +324,7 @@ def check_rank(rank: int) -> None:
             fold_all=True,
         )
         check_projection(plan)
-        check_experts(plan, False, enable_pdl)
+        check_experts(plan, False, enable_pdl, short_rows=SHORT_ROWS)
         torch.cuda.synchronize()
         dist.barrier()
         # The generation target's online replicas: 16 slots of the left neighbor's experts.
@@ -328,7 +338,7 @@ def check_rank(rank: int) -> None:
             short_pdl=True,
             fold_all=True,
         )
-        check_experts(plan, True, enable_pdl, online=True)
+        check_experts(plan, True, enable_pdl, online=True, short_rows=SHORT_ROWS)
         if plan.whole_rows is not None:
             check_experts(plan.for_balanced_slots(), True, enable_pdl, online=True)
         torch.cuda.synchronize()
