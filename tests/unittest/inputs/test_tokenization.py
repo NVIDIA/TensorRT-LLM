@@ -19,6 +19,7 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 from typing import Any, Optional
+from unittest.mock import MagicMock, patch
 
 import pytest
 from llmapi.apps.render_helpers import LLAMA, real_tokenizer
@@ -26,7 +27,7 @@ from llmapi.apps.render_helpers import LLAMA, real_tokenizer
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.inputs.registry import DefaultInputProcessor
 from tensorrt_llm.inputs.tokenization import TIKTOKEN_ALLOWED_SPECIAL_TOKENS, tokenize_prompt
-from tensorrt_llm.llmapi.llm import BaseLLM
+from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -53,6 +54,31 @@ def test_truncate_token_ids(as_dict: bool, limit: Optional[int]) -> None:
     result, *_ = BaseLLM._preprocess(llm, inputs, params)
     assert result == (ids[-limit:] if limit is not None else ids)
     assert ids == [10, 20, 30, 40]
+
+
+def test_truncate_token_ids_aligns_text_prompt_logprobs() -> None:
+    from tensorrt_llm.executor.request import PostprocParams
+    from tensorrt_llm.serve.postprocess_handlers import CompletionPostprocArgs
+
+    # Completions can save the full prompt IDs before handing them to BaseLLM.
+    ids = [10, 20, 30, 40]
+    args = CompletionPostprocArgs(echo=True, prompt="a b c d", prompt_token_ids=ids.copy())
+    llm = MagicMock(_encode_only=False)
+    llm._executor.is_shutdown.return_value = False
+    llm.args.return_perf_metrics = False
+    llm._is_encoder_decoder_model.return_value = False
+    llm._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
+    llm._preprocess.side_effect = BaseLLM._preprocess.__get__(llm)
+    llm._prepare_sampling_params.return_value = SamplingParams(
+        truncate_prompt_tokens=2, prompt_logprobs=1
+    )
+    with patch.object(RequestOutput, "_from_generation_result"):
+        BaseLLM.generate_async(
+            llm, {"prompt_token_ids": ids}, _postproc_params=PostprocParams(postproc_args=args)
+        )
+    assert args.prompt == "a b c d"
+    assert args.prompt_token_ids == llm._executor.generate_async.call_args.args[0] == [30, 40]
+    assert args.num_prompt_tokens == 2
 
 
 def test_truncate_token_ids_preserves_generation_handoff() -> None:

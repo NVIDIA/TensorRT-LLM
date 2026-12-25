@@ -908,7 +908,7 @@ class CompletionPostprocArgs(PostprocArgs):
     num_choices: int = 1
     prompt_idx: int = 0
     detokenize: bool = True
-    prompt: Optional[Union[str, List[int]]] = None
+    prompt: Optional[str] = None
     return_logprobs: bool = False
     # The prompt's token ids, set when an echoed prompt reports logprobs: the
     # echoed logprobs start with one entry per prompt token.
@@ -927,21 +927,6 @@ class CompletionPostprocArgs(PostprocArgs):
     stream_response_id: Optional[str] = None
     stream_created: Optional[int] = None
     finish_reason_sent: dict[int, bool] = field(default_factory=dict)
-
-    def set_prompt_tokens(self, token_ids: List[int],
-                          encoder_ids: Optional[List[int]]) -> None:
-        super().set_prompt_tokens(token_ids, encoder_ids)
-        if isinstance(self.prompt, list):
-            # Echo the actual input. Decoder scores cannot label encoder IDs.
-            self.prompt = encoder_ids if encoder_ids is not None else token_ids
-            if self.prompt_token_ids is not None:
-                self.prompt_token_ids = token_ids if encoder_ids is None else None
-
-    def echo_prompt(self) -> str:
-        if isinstance(self.prompt, list):
-            self.prompt = self.tokenizer.decode(
-                self.prompt) if self.detokenize else ""
-        return self.prompt or ""
 
     @classmethod
     def from_request(cls, request: CompletionRequest):
@@ -1094,7 +1079,7 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs
         if args.echo and args.first_iteration:
-            delta_text = args.echo_prompt() + delta_text
+            delta_text = args.prompt + delta_text
         choice = CompletionResponseStreamChoice(
             index=args.prompt_idx * args.num_choices + i,
             text=delta_text if args.detokenize else "",
@@ -1181,7 +1166,7 @@ def completion_response_post_processor(
     for output in rsp.outputs:
         text = output.text
         if args.echo:
-            text = args.echo_prompt() + text
+            text = args.prompt + text
         disaggregated_params = _response_disaggregated_params(
             output.disaggregated_params)
         choice = CompletionResponseChoice(

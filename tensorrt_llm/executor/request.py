@@ -111,10 +111,6 @@ class PostprocArgs:
     # function of configuration rather than of what a request happened to hit.
     spec_decode_num_spec_tokens: Optional[int] = None
 
-    def set_prompt_tokens(self, token_ids: List[int],
-                          encoder_ids: Optional[List[int]]) -> None:
-        self.num_prompt_tokens = len(token_ids)
-
 
 @dataclass(kw_only=True)
 class PostprocParams:
