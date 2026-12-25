@@ -28,6 +28,7 @@ from ..core import (
 )
 from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
+from ..ops.gemm.ergo_decode_projection import ergo_decode_projection
 from ..ops.moe.ergo_replica_slots import BALANCED_ROWS
 
 if TYPE_CHECKING:
@@ -126,10 +127,14 @@ class DecodeTarget(PagedTarget):
             # Without short replicas, steps below five requests also route from the joint projection.
             first = QUERY_ROWS if self._replica_plan is None else self._balance_rows[0]
             route_rows = range(first, last + 1, QUERY_ROWS)
-            if graph_pdl and route_rows:
+            # Steps of two to four requests also project the attention output with the plan.
+            attention_rows = range(2 * QUERY_ROWS, min(4 * QUERY_ROWS, last) + 1, QUERY_ROWS)
+            if graph_pdl and (route_rows or attention_rows):
                 from ..kernels.small_projection import SharedProjectionPlan
 
-                self._shared_projection = SharedProjectionPlan.build(device, layers, route_rows)
+                self._shared_projection = SharedProjectionPlan.build(
+                    device, layers, route_rows, attention_rows
+                )
             if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
                 d = core.dims
                 if (
@@ -169,6 +174,11 @@ class DecodeTarget(PagedTarget):
             self._shared_projection = None
         if not all(balance for _, _, balance in votes):
             self._balance_plan = None
+
+    def _project(
+        self, x: torch.Tensor, weight: torch.Tensor, name: str, captured: bool, pdl: bool
+    ) -> torch.Tensor:
+        return ergo_decode_projection(x, weight, name, self._shared_projection, captured, pdl)
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         global_attention, local = super()._step_attention(md)

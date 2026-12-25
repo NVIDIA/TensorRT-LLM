@@ -40,7 +40,11 @@ def test_projection(cell, plan, certifying) -> None:  # noqa: F811
     weight = (0.02 * torch.randn(n, k, device="cuda", generator=rng)).bfloat16()
     pdl = get_env_enable_pdl()
     if cell.spec.get("tep8"):
-        plan = SharedProjectionPlan(x.device, range(tokens, tokens + 1))
+        rows = range(tokens, tokens + 1)
+        if cell.spec["projection"] == "shared_down":
+            plan = SharedProjectionPlan(x.device, rows)
+        else:
+            plan = SharedProjectionPlan(x.device, range(0), rows)
         pdl = True
     args = (x, weight.t(), cell.spec["projection"], plan, True, pdl)
     out = ergo_decode_projection(*args)

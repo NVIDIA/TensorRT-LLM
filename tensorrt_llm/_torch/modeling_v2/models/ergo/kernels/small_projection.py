@@ -93,7 +93,7 @@ class SmallProjectionPlan:
 
 
 class SharedProjectionPlan:
-    """Prepare the TEP8 shared expert and router for the decoder's main stream.
+    """Prepare the TEP8 shared expert, router and attention output for the decoder's main stream.
 
     The plan owns one workspace for serialized steps. Each grid resets its own counters
     before a later projection or graph replay can use them.
@@ -101,11 +101,16 @@ class SharedProjectionPlan:
 
     @classmethod
     def build(
-        cls, device: torch.device, layers: list["LayerWeights"], route_rows: range
+        cls,
+        device: torch.device,
+        layers: list["LayerWeights"],
+        route_rows: range,
+        attention_rows: range = range(0),
     ) -> "SharedProjectionPlan | None":
         """Prepare the local workspace only for supported devices and matrix layouts.
 
-        Verification steps of `route_rows` rows route from the joint projection.
+        Steps of `route_rows` rows route from the joint projection. Steps of `attention_rows`
+        rows also project the attention output.
         """
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
@@ -124,15 +129,19 @@ class SharedProjectionPlan:
         if not eligible:
             return None
         with torch.cuda.device(device):
-            return cls(device, route_rows)
+            return cls(device, route_rows, attention_rows)
 
-    def __init__(self, device: torch.device, route_rows: range) -> None:
+    def __init__(
+        self, device: torch.device, route_rows: range, attention_rows: range = range(0)
+    ) -> None:
         self.route_rows = route_rows
+        self.attention_rows = attention_rows
+        rows = sorted({*route_rows, *attention_rows})
         self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in route_rows}
-        self._down = {n: _compile(n, SHARED, True) for n in route_rows}
+        self._down = {n: _compile(n, SHARED, True) for n in rows}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
-            (JOINT_TILES * SPLITS, route_rows[-1], TILE_M), device=device, dtype=torch.float32
+            (JOINT_TILES * SPLITS, rows[-1], TILE_M), device=device, dtype=torch.float32
         )
 
     @staticmethod

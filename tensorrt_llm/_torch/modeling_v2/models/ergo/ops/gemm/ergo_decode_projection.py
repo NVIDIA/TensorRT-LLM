@@ -92,6 +92,8 @@ class ErgoDecodeProjection(OpWrapper):
 
     The activation is row-major [T, K]. The weight is a column-major view [K, N].
     The attention output and shared expert down projections use the same kernel.
+    A TEP8 plan serves the shared expert on its routed steps and the attention output on its
+    attention steps.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -111,6 +113,10 @@ class ErgoDecodeProjection(OpWrapper):
         Cell(
             why="TEP8 shared expert output for ten verification blocks",
             spec=dict(projection="shared_down", k=1024, n=8192, tokens=90, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for two verification blocks",
+            spec=dict(projection="o", k=1024, n=8192, tokens=18, tep8=True),
         ),
     )
 
@@ -140,10 +146,14 @@ class ErgoDecodeProjection(OpWrapper):
                 and weight.data_ptr() % 128 == 0
             ):
                 return plan.shared_up(x, weight)
-        elif plan is not None and captured and enable_pdl and projection == "shared_down":
-            shared = plan.down(x, weight)
-            if shared is not None:
-                return shared
+        elif plan is not None and captured and enable_pdl:
+            rows = x.shape[0]
+            if (projection == "shared_down" and rows in plan.route_rows) or (
+                projection == "o" and rows in plan.attention_rows
+            ):
+                out = plan.down(x, weight)
+                if out is not None:
+                    return out
         return ergo_mm(x, weight, SMALL_ROWS, captured, enable_pdl)
 
     def reference(
