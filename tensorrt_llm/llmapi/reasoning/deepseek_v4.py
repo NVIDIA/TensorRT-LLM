@@ -47,6 +47,15 @@ class DeepSeekV4ReasoningParser(BaseReasoningParser):
             self._parser = IdentityReasoningParser(
                 chat_template_kwargs=chat_template_kwargs)
 
+    def structured_output_format(
+        self, content: dict[str, Any],
+        chat_template_kwargs: Optional[dict[str,
+                                            Any]]) -> Optional[dict[str, Any]]:
+        """Omit the opener in thinking mode, where the prompt ends with it."""
+        if getattr(self._parser, "reasoning_at_start", False):
+            return self._reasoning_sequence(content, prefilled=True)
+        return super().structured_output_format(content, chat_template_kwargs)
+
     def parse(self, text: str) -> ReasoningParserResult:
         return self._parser.parse(text)
 
