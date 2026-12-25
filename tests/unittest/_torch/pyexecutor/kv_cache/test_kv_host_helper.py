@@ -25,7 +25,7 @@ import pytest
 from tensorrt_llm._torch.pyexecutor.kv_cache import host_helper as host_helper_mod
 from tensorrt_llm._torch.pyexecutor.kv_cache.host_helper import PREFETCH, RELEASE, KvHostHelper
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
+from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError, RemoteTransport
 
 pytestmark = pytest.mark.cpu_only
 
@@ -629,6 +629,21 @@ def test_the_scheduler_reads_the_prefetch_room_and_state() -> None:
     assert not manager.has_context_prefetch(6)
 
 
+@pytest.mark.parametrize("transport", [RemoteTransport.NIXL, RemoteTransport.FABRIC])
+def test_only_retained_staged_sources_leave_no_prefetch_room(transport) -> None:
+    manager, _ = _manager()
+    manager._can_evict = manager._only_remote_below_gpu = True
+    manager.impl.any_remote_level_failed = False
+    tier = SimpleNamespace(
+        transfer=SimpleNamespace(transport=transport), keep_copy_after_restore=True
+    )
+    manager.kv_cache_manager_py_config = SimpleNamespace(cache_tiers=[None, tier])
+    helper = manager.enable_host_helper(None, releases=True, prefetch_blocks=8, start_thread=False)
+    assert helper is not None and manager._helper_releases
+    assert manager.context_prefetch_block_limit == (0 if transport == RemoteTransport.NIXL else 8)
+    manager.stop_host_helper()
+
+
 def test_stopping_the_helper_clears_a_live_prefetch_reservation() -> None:
     manager, helper = _prefetch_manager(limit=8)
     assert manager.offer_context_prefetch([_context_request(5, num_tokens=16)]) == 1
@@ -889,10 +904,18 @@ def test_a_helper_whose_device_setup_fails_does_not_start(monkeypatch) -> None:
 def test_stopping_the_helper_surfaces_pending_error_without_releases() -> None:
     manager, helper = _prefetch_manager(limit=8)
     manager._helper_releases = False
+    manager._sharing = manager._waiter_snapshot_points = manager.event_manager = None
+    manager._guarding_construction = True
+    manager._reserves_completion = False
+    manager._disagg_completion_limits = {}
+    cache = Mock()
+    manager.kv_cache_map[1] = cache
     helper.raise_pending_error = Mock(side_effect=RuntimeError("prefetch worker failed"))
     with pytest.raises(RuntimeError, match="prefetch worker failed"):
-        manager.stop_host_helper()
+        manager.shutdown()
     assert manager._host_helper is None and helper._stopped
+    cache.close.assert_called_once_with()
+    manager.impl.shutdown.assert_called_once_with()
 
 
 def test_committed_prompt_depth_returns_zero_for_recurrent_caches() -> None:

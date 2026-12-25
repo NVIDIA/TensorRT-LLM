@@ -485,9 +485,17 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         self.assertEqual(prefetch(scope, prompt, is_cancelled=sleep_and_wake), (0, False))
         self.assertGreater(self.manager.get_reuse_state_version(), version)
         self.assertEqual(self._residency(prompt), cold)
+
+        # A staged read publishes one migration group. Attention and SSM
+        # need not move together, so check the hot slots before demand reuse.
+        def hot_pages() -> int:
+            return sum(s.evictable for s in self.manager.get_storage_statistics(CacheLevel(0)))
+
+        before = hot_pages()
         moved, insufficient_slots = prefetch(scope, prompt)
         self.assertGreater(moved, 0)
         self.assertFalse(insufficient_slots)
+        self.assertEqual(hot_pages() - before, moved)
         self._reuse_and_check(prompt, stream)
 
     def test_staged_prefetch_does_not_own_partial_demand_retention(self) -> None:
@@ -505,7 +513,19 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         for partial in (False, True):
             prompt = self._prompt(self.tokens_per_block)
             self._prefill(prompt, stream)
-            self._push_to_last_level(prompt, stream)
+            # Uncommitted pressure evicts the prompt and frees the hot slots
+            # on close. Committed pressure would leave only evictable slots.
+            hot = CacheLevel(0)
+            pressure = self.manager.create_kv_cache()
+            try:
+                self.assertTrue(pressure.resume(stream))
+                slots = self.manager.get_storage_statistics(hot)[0].total
+                pressure.capacity = slots * self.tokens_per_block
+            finally:
+                pressure.close()
+            _sync_device()
+            self.assertEqual(self._residency(prompt), [0, len(prompt)])
+            self.assertGreaterEqual(self.manager.get_storage_statistics(hot)[0].free, 2)
             prefix = prompt[:-1]
             priorities = []
 
@@ -523,10 +543,11 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
                     kv.close()
                 return True
 
-            self.manager._prefetch_reuse_to_gpu(
+            result = self.manager._prefetch_reuse_to_gpu(
                 base.ReuseScope(), prefix if partial else prompt, is_cancelled=claim_partial
             )
             self.assertEqual(priorities, [90])
+            self.assertEqual(result, (0, False))
 
     def _prepare_nixl_prefetch(self, *, keep_copy: bool) -> tuple[base.CachedCudaStream, list]:
         if self.transport != "nixl":

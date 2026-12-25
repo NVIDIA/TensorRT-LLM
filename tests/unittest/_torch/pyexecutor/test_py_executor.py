@@ -6717,6 +6717,8 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     stub.enable_joint_kv_cache_reuse = True
     stub.draft_kv_cache_manager = Mock()
     stub.model_engine = types.SimpleNamespace(route_capture=route_capture)
+    scheduler = Mock(caches_prefill_estimates=True)
+    stub._inner_v2_scheduler = Mock(return_value=scheduler)
     if failure_stage == "helper":
         stub.draft_kv_cache_manager.reset_reuse_state.side_effect = ValueError("draft failed")
 
@@ -6729,6 +6731,7 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     )
     if failure_stage == "helper":
         assert isinstance(failure.value.__cause__, ValueError)
+    assert scheduler.clear_demote_prompt_records.call_count == int(failure_stage != "native_clear")
     assert bool(route_capture._shared) == (failure_stage == "native_clear")
 
 

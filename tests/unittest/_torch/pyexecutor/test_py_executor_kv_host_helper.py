@@ -92,11 +92,11 @@ def test_the_scheduler_s_picks_replace_the_arrival_order() -> None:
     scheduled, held, older, started = _request(1), _request(2), _request(3), _request(4)
     started.is_first_context_chunk = False
     ex = _executor([scheduled, older, held, started])
-    batch = _batch(context=[scheduled], candidates=[held, scheduled, started])
+    batch = _batch(context=[scheduled], candidates=[held, scheduled, started, older])
     ex._forward_step(batch)
 
     (candidates,), _ = ex.kv_cache_manager.offer_context_prefetch.call_args
-    assert [req.py_request_id for req in candidates] == [2]
+    assert [req.py_request_id for req in candidates] == [2, 3]
     ex._forward_step(_batch(context=[scheduled], candidates=[]))
     (candidates,), _ = ex.kv_cache_manager.offer_context_prefetch.call_args
     assert list(candidates) == []

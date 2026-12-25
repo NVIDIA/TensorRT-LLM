@@ -9948,7 +9948,18 @@ def test_helper_restores_cold_prefix_before_context_admission(per_request_reuse_
     manager = per_request_reuse_manager
     prompt = list(range(1, 14))
     first = _make_context_request(1, prompt, "c1")
-    _run_context(manager, first)
+    batch = _prepare_context_resources(manager, first)
+    assert manager.prepare_context(first)
+    assert manager.resize_context(first, num_tokens=first.context_remaining_length)
+    buffer = manager.get_buffers(0)
+    assert buffer is not None
+    count = (len(prompt) - 1) // TOKENS_PER_BLOCK
+    initial = manager.get_batch_cache_indices([first.py_request_id], layer_idx=0)[0]
+    assert len(initial) >= count
+    for value, page in enumerate(initial[:count], 1):
+        buffer[page].fill_(value)
+    first.context_current_position = first.prompt_len
+    _update_context_resources(manager, batch)
     manager.free_resources(first)
 
     # Private pages evict the entire prefix without introducing another reusable key.
@@ -9963,6 +9974,10 @@ def test_helper_restores_cold_prefix_before_context_admission(per_request_reuse_
         assert filler.resume(CudaStream(torch.cuda.current_stream().cuda_stream))
         assert filler.resize(core.get_storage_statistics(GPU_LEVEL)[0].total * TOKENS_PER_BLOCK)
         assert core.probe_reuse(ReuseScope(), prompt[:-1]) == len(prompt) - 1
+        # The filler owns the hot pool. Erase the old bytes so returning
+        # the same slots without restoring them cannot satisfy the check.
+        buffer.zero_()
+        torch.cuda.current_stream().synchronize()
         before = core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks
         # Only the worker can free the GPU pages needed by the queued restore.
         helper.submit(RELEASE, filler.close)
@@ -9992,6 +10007,10 @@ def test_helper_restores_cold_prefix_before_context_admission(per_request_reuse_
         reused_pages = pages[: (len(prompt) - 1) // TOKENS_PER_BLOCK].tolist()
         assert BAD_PAGE_INDEX not in reused_pages
         assert len(set(reused_pages)) == len(reused_pages)
+        restored_pages = manager.get_batch_cache_indices([request.py_request_id], layer_idx=0)[0]
+        assert len(restored_pages) >= count
+        for value, page in enumerate(restored_pages[:count], 1):
+            assert torch.all(buffer[page] == value).item()
     finally:
         manager.stop_host_helper()
         if not helper.num_run[RELEASE]:

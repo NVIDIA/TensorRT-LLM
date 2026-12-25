@@ -197,9 +197,8 @@ from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
 from .sampler.sampler_common import SampleType
 from .sampler.sampler_features import first_stop_reason
 from .scheduler import (MultimodalScheduler, RequestScheduler,
-                        ScheduledRequests, SchedulerOutput,
-                        SerializableSchedulerOutput, WaitingQueue,
-                        create_waiting_queue)
+                        ScheduledRequests, SerializableSchedulerOutput,
+                        WaitingQueue, create_waiting_queue)
 from .scheduler.adp_prefill_sync import (AdpPrefillSyncController,
                                          install_adp_prefill_sync)
 from .scheduler.adp_router import (ADPRouter, RankIterStatsPayload, RankState,
@@ -221,6 +220,7 @@ if TYPE_CHECKING:
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
     from .checkpoint import NativeCheckpoint
+    from .scheduler import SchedulerOutput
     from .store_host_donor import StoreHostDonor
 
 _UNBOUNDED_STATS_MAX_LEN = -1
@@ -3900,6 +3900,11 @@ class PyExecutor:
                 preserve_kv_cache_managers=preserve_kv_cache_managers):
             raise RuntimeError(
                 "Cannot release resources after an executor hang")
+        if preserve_kv_cache_managers and getattr(self, "_is_kv_manager_v2",
+                                                  False):
+            # A failed deferred close still owns its handle. Keep the
+            # manager attached for shutdown rather than handing it to serving.
+            self.kv_cache_manager.drain_host_helper_work()
         self._on_context_chunk_end = None
         self.resource_manager = None
         self.scheduler = None
@@ -13544,7 +13549,7 @@ class PyExecutor:
                 or self.disagg_gen_prefetch_requests > 0)
         self._kv_blocked_drafts: dict[int, object] = {}
 
-    def _retained_decode_ids(self, output: SchedulerOutput,
+    def _retained_decode_ids(self, output: "SchedulerOutput",
                              excluded_ids: set[int]) -> frozenset[int]:
         """Keep live drafts across KV stalls, missed seats and policy pauses."""
         policy = self._gen_preemption
@@ -15306,7 +15311,7 @@ class PyExecutor:
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
         notify = getattr(self, "_note_decode_forward", None)
         if notify is not None and scheduled_requests.generation_requests:
-            notify()
+            notify(scheduled_requests.generation_requests)
         # A scheduled retry can still be vetoed by an ADP peer. Only a
         # request entering the forward can stop relying on its saved slot.
         if getattr(self, "_kv_blocked_drafts", None):

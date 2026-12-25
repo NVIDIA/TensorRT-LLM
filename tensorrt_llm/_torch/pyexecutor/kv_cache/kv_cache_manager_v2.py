@@ -13821,6 +13821,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"context_prefetch_blocks and context_prefetch_hold are ignored: {cause}"
             )
             prefetch_blocks = 0
+        if prefetch_blocks and self._only_remote_below_gpu:
+            tiers = cast(
+                Sequence[RemoteCacheTierConfig], self.kv_cache_manager_py_config.cache_tiers[1:]
+            )
+            # Only the last host-staged tier can be prefetched, and only
+            # if publication can release its source. Fabric copies are immediate.
+            if tiers[-1].keep_copy_after_restore and all(
+                tier.transfer.transport == RemoteTransport.NIXL for tier in tiers
+            ):
+                reasons.append("retained NIXL pages require demand reads; no prefetch source")
+                prefetch_blocks = 0
         if releases and self._sharing is not None:
             reasons.append("an attached KV cache lender keeps deferred closes on the executor")
             releases = False
@@ -13841,9 +13852,8 @@ class KVCacheManagerV2(BaseResourceManager):
     def stop_host_helper(self) -> None:
         """Run the deferred closes and stop the helper thread.
 
-        Every step runs even when an earlier one raises (a close that fails, say); the first
-        error is raised once all of them have run. A call after a failed one finishes what that
-        one left: the remaining deferred closes."""
+        After the worker joins, finish independent closes and raise the first
+        error. If the join fails, retain the helper and its resources for retry."""
         helper = self._host_helper
         if helper is None and not self._deferred_closes and not self._prefetches:
             return
@@ -13854,10 +13864,9 @@ class KVCacheManagerV2(BaseResourceManager):
             except Exception as error:  # noqa: BLE001 - raised below, after the cleanup
                 errors.append(error)
             self._helper_releases = False
-            try:
-                helper.stop()
-            except Exception as error:  # noqa: BLE001
-                errors.append(error)
+            # Keep the helper attached on a failed join. Its worker may
+            # still refer to the native pools.
+            helper.stop()
             try:
                 helper.raise_pending_error()
             except Exception as error:  # noqa: BLE001
@@ -14614,7 +14623,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def shutdown(self):
         try:
-            self._shutdown_caches()
+            helper_error = self._shutdown_caches()
         finally:
             # A construction that shuts down on an error withdraws the donation with that error itself
             # (_abandon_construction), so that its failure marker tells peers to stop waiting.
@@ -14627,10 +14636,20 @@ class KVCacheManagerV2(BaseResourceManager):
         # on a closed manager, so there is no teardown-time None race.
         if isinstance(self.event_manager, StreamingKVCacheEventManager):
             self.event_manager.shutdown()
+        if helper_error is not None:
+            raise helper_error
 
-    def _shutdown_caches(self) -> None:
-        # impl.shutdown() raises while any cache is open, deferred and claimed ones included.
-        self.stop_host_helper()
+    def _shutdown_caches(self) -> Exception | None:
+        # A settled prefetch failure must not strand independent cache handles.
+        # A failed join or a newly failed close still requires a shutdown retry.
+        failed_before = len(getattr(self, "_failed_deferred_closes", ()))
+        helper_error = None
+        try:
+            self.stop_host_helper()
+        except Exception as error:  # noqa: BLE001 - surface after teardown
+            if self._host_helper is not None or len(self._failed_deferred_closes) > failed_before:
+                raise
+            helper_error = error
         self.enable_deferred_close(False)
         # Before the caches close: a lender waiting on a lease has to be told to stop while
         # the caches it lent against are still alive.
@@ -14688,6 +14707,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # After the runtime's shutdown, which raises while any cache is open, in the map or not;
             # a poisoned runtime returns at once, and a close then does nothing.
             self._sharing._on_caches_closed()
+        return helper_error
 
     def get_max_resource_count(self) -> int:
         # TODO: implement this

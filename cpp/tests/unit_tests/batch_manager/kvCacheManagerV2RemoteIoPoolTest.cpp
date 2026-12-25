@@ -1436,18 +1436,20 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailedAsyncRemoteToRemoteReadNeverSubmits
     {
         goals1[pg] = storage.getStatistics(remoteLevel1, pg).total;
     }
-    // Before publication, the read still owns its Remote1 slots. A request
-    // for every slot cannot be satisfied by migrating those pages to Remote2.
+    // Remote1 can migrate to Remote2. Background reads must leave it
+    // untouched, including the cancellation hook after a staged read.
     BackgroundPrefetch read;
     bool checked = false;
     read.cancelled = [&]()
     {
         checked = true;
-        EXPECT_THROW(storage.prepareFreeSlots(remoteLevel1, goals1), OutOfPagesError);
         return true;
     };
+    auto const reads = srcReadSubmits.load(std::memory_order_relaxed);
     ASSERT_TRUE(manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &read));
-    ASSERT_TRUE(checked);
+    storage.waitRemoteIoIdle();
+    EXPECT_FALSE(checked);
+    EXPECT_EQ(srcReadSubmits.load(std::memory_order_relaxed), reads);
     EXPECT_EQ(read.submittedPages, 0U);
     EXPECT_EQ(KvCacheIntrospection::poolRebalanceSamples(*manager), samples);
     EXPECT_EQ(dstWriteSubmits.load(std::memory_order_relaxed), 0);
