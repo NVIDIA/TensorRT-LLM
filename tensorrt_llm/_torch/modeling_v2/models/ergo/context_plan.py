@@ -13,18 +13,13 @@ import torch
 
 PAGE_TOKENS = 32
 QUERY_TILE = 256
-# Query rows of one wave of 16-row tiles; the tile kernel takes a query of up to 1.5 waves.
-SHARED_QUERY_ROWS = 2048
 # A step whose busiest rank has fewer rows keeps every head local.
 MIN_SHARED_QUERY_ROWS = 256
 INT32_MAX = 2**31 - 1
 
 # Costs of the head exchange in causal pairs of a 64-head local cuDNN call on SM103. A rank's
-# shared heads run as one call (eight query heads per KV head) at 17/16 of that rate; a short
-# query over at least TILE_HEAD_KEYS keys runs alone on 16-row tiles at 5/4.
+# shared heads, batched in cuDNN calls or alone on FA4 split-KV, run at 17/16 of that rate.
 _UNIT_RATE = (17, 16)
-_UNIT_TILE = (5, 4)
-TILE_HEAD_KEYS = 1 << 18
 # Fixed costs of one local request and of one shared head (launches and copy latency).
 _LOCAL_REQUEST = 1 << 20
 _UNIT_FIXED = 4 << 20
@@ -151,8 +146,7 @@ def balanced_head_plan(
         tokens = pages[rank][i] * PAGE_TOKENS
         sent[rank] += pages[rank][i]
         finish[rank] -= costs[rank][i]
-        tiled = n <= 3 * SHARED_QUERY_ROWS // 2 and batches[rank][1][i] >= TILE_HEAD_KEYS
-        num, den = _UNIT_TILE if tiled else _UNIT_RATE
+        num, den = _UNIT_RATE
         unit = (costs[rank][i] - _LOCAL_REQUEST) * num // (8 * den) + _UNIT_FIXED
         move = tokens * (_UNIT_TOKEN + _STAGE_TOKEN) + n * _UNIT_ROW
         heads = []

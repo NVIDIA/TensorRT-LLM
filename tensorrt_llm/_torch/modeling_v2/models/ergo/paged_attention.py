@@ -33,20 +33,19 @@ from tensorrt_llm.quantization import QuantMode
 
 from .context_plan import (
     MIN_SHARED_QUERY_ROWS,
-    SHARED_QUERY_ROWS,
-    TILE_HEAD_KEYS,
     Limits,
     balanced_head_plan,
     ceildiv,
     plan_context,
     staging_capacity,
 )
-from .kernels.paged_verify import CONTEXT_TILE_ROWS, PagedVerifyPlan
-from .kernels.paged_verify_launch import HEADS, MAX_UNITS, PARTIAL_WORDS, QUERY_ROWS
+from .kernels.paged_verify import PagedVerifyPlan
+from .kernels.paged_verify_launch import MAX_UNITS, QUERY_ROWS
 from .ops.attention.ergo_cudnn_prefill import ergo_cudnn_prefill
+from .ops.attention.ergo_head_prefill import SplitWorkspace, ergo_head_prefill
 from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
 from .ops.attention.ergo_paged_prefill import ergo_paged_prefill
-from .ops.attention.ergo_paged_verify import MAX_CONTEXT_TILES, ergo_paged_verify
+from .ops.attention.ergo_paged_verify import ergo_paged_verify
 from .ops.attention.ergo_ragged_prefill import RaggedOffsets, RaggedWorkspace, ergo_ragged_prefill
 from .ops.attention.ergo_split_context import (
     ContextWorkspace,
@@ -66,8 +65,6 @@ class _CopySite(device_copy.CopySiteEnum):
     CONTEXT_PLAN = ("ergo.global_context_plan", device_copy.Direction.H2D)
     SHARE_QUERY = ("ergo.share_query", device_copy.Direction.D2D)
     READ_QUERY = ("ergo.read_query_head", device_copy.Direction.D2D)
-    READ_KEY = ("ergo.read_key_head", device_copy.Direction.D2D)
-    READ_VALUE = ("ergo.read_value_head", device_copy.Direction.D2D)
     RETURN_HEAD = ("ergo.return_head", device_copy.Direction.D2D)
     JOIN_HEADS = ("ergo.join_heads", device_copy.Direction.D2D)
 
@@ -277,6 +274,14 @@ def _attend_tokens(
         )
 
 
+# A head of a short query over a long history fills too few cuDNN tiles to share a call. It runs
+# alone on FA4 split-KV, as does a short head that is the only one of its batch.
+SHORT_QUERY_ROWS = 3072
+LONG_HISTORY_KEYS = 1 << 18
+# FP32 split partials of one head: rows x splits, the causal diagonal included.
+SPLIT_ROWS = 32768
+
+
 class _HeadWork(NamedTuple):
     """One shared request: the owner's rows and send span, and who attends each KV head."""
 
@@ -286,7 +291,6 @@ class _HeadWork(NamedTuple):
     rows: int
     pages: slice
     group: PageGroup
-    tile_lengths: torch.Tensor | None
     # The rank that attends each KV head; the owner's own heads come first.
     heads: tuple[int, ...]
     # The owner's send planes [head, K/V, page].
@@ -310,12 +314,14 @@ class _HeadStage(NamedTuple):
 
 
 class _HeadBatch(NamedTuple):
-    """Shared heads one rank attends with one cuDNN call, or one short head on 16-row tiles."""
+    """Shared heads one rank attends with one cuDNN call, or one short head on FA4 split-KV."""
 
     # (item, head, first row in the batch's query and output scratch)
     units: tuple[tuple[_HeadWork, int, int], ...]
     stages: tuple[_HeadStage, ...]
-    run: TokenRun | None
+    run: TokenRun
+    # KV splits of a short head's FA4 rectangle; 0 runs the batch as one cuDNN call.
+    splits: int
 
 
 class _Peer(NamedTuple):
@@ -388,8 +394,8 @@ class _HeadExchange:
             comm, words * 2, mapping, use_mnnvl_fabric_handle(mapping)
         )
 
-        # The two BF16 planes per head hold 32 single-head FP8 planes in total. Send planes
-        # use the first 30; the final two hold one incoming K/V pair for the 16-row tiles.
+        # The two BF16 planes per head hold 32 single-head FP8 planes in total; send planes use
+        # the first 30. The planner's send capacity is this bound, so changing it changes plans.
         self.send_pages = 15 * pages // 8
 
         def peer(rank: int) -> _Peer:
@@ -407,33 +413,15 @@ class _HeadExchange:
         self.local = self.peers[self.rank]
         self.key = torch.empty((pages, 1, 32, 128), device=device, dtype=torch.bfloat16)
         self.value = torch.empty_like(self.key)
-        self.query = torch.empty((rows, 8, 128), device=device, dtype=torch.bfloat16)
-        self.output = torch.empty_like(self.query)
         # Query and output rows of all heads in one batched call.
         self.batch_query = torch.empty((4 * rows, 8, 128), device=device, dtype=torch.bfloat16)
         self.batch_output = torch.empty_like(self.batch_query)
+        self.split = SplitWorkspace(device, SPLIT_ROWS)
         self.copy_stream = torch.cuda.Stream(device=device)
         self.sync = torch.zeros(1, device=device, dtype=torch.int32)
         # Page counts, page tables and zero offsets are views of these ordinals.
         self.ordinals = torch.arange(2 * self.send_pages, device=device, dtype=torch.int32)
         self.zero = self.ordinals[:1]
-
-        self.received = self.local.value.view(torch.float8_e4m3fn).view(16, pages, 32, 128)[-2:]
-        self.chunk_plan = None
-        # The tile scheduler uses int32 products of CTA count and total page load.
-        if limits.sms == 152 and rows >= SHARED_QUERY_ROWS and pages <= 32768:
-            # Own partials keep the tiles available at any staging size.
-            partial_words = (limits.sms + MAX_UNITS - 1) * CONTEXT_TILE_ROWS * HEADS * PARTIAL_WORDS
-            partials = torch.empty(2 * partial_words, device=device, dtype=torch.bfloat16)
-            self.chunk_plan = PagedVerifyPlan.for_context_tiles(partials)
-        if self.chunk_plan is not None:
-            width = self.chunk_plan.rows
-            self.table = (
-                self.ordinals[: 2 * pages].view(1, 2, pages).expand(MAX_CONTEXT_TILES, 2, pages)
-            )
-            self.ends = torch.arange(
-                width, MAX_CONTEXT_TILES * width + 1, width, device=device, dtype=torch.int32
-            )
 
     def plan(self, q: list[int], kv: list[int]) -> tuple[_HeadWork, ...]:
         batches = self.comm.allgather((q, kv))
@@ -441,7 +429,7 @@ class _HeadExchange:
         sent = [0] * len(batches)
         for s in shared:
             sent[s.rank] += ceildiv(batches[s.rank][1][s.request], 32)
-        # Each owner's send planes [head, K/V, page] end just below the receive pair.
+        # Each owner's send planes [head, K/V, page] end at the top of its send region.
         planes = {
             rank: self.buffer.get_uc_buffer(
                 rank, (8, 2, count, 32, 128), torch.uint8, (self.send_pages - count) * 16 * 4096
@@ -457,7 +445,10 @@ class _HeadExchange:
             pages = ceildiv(k, 32)
             span = slice(first[s.rank], first[s.rank] + pages)
             first[s.rank] = span.stop
-            group, tile_lengths = self._head_plan(n, k, pages)
+            # The owner stages the whole history from its first page.
+            group = PageGroup(
+                self.zero, self.ordinals[pages : pages + 1], self.zero, pages, (), (), (), None
+            )
             work.append(
                 _HeadWork(
                     s.rank,
@@ -466,7 +457,6 @@ class _HeadExchange:
                     n,
                     span,
                     group,
-                    tile_lengths,
                     s.heads,
                     planes[s.rank],
                     k,
@@ -474,35 +464,17 @@ class _HeadExchange:
             )
         return tuple(work)
 
-    def _head_plan(self, rows: int, keys: int, pages: int) -> tuple[PageGroup, torch.Tensor | None]:
-        # The owner stages the whole history from its first page.
-        group = PageGroup(
-            self.zero, self.ordinals[pages : pages + 1], self.zero, pages, (), (), (), None
-        )
-        count = ceildiv(rows, CONTEXT_TILE_ROWS)
-        padded = count * CONTEXT_TILE_ROWS
-        if (
-            self.chunk_plan is None
-            or count > MAX_CONTEXT_TILES
-            or padded > min(self.query.size(0), keys)
-        ):
-            return group, None
-        # Left padding keeps the final query aligned to the final KV token.
-        # Each tile sees the same page table up to its own causal end.
-        return group, self.ends[:count] + (keys - padded)
-
     def head_batches(self, work: tuple[_HeadWork, ...]) -> tuple[_HeadBatch, ...]:
-        """Group this rank's shared heads into cuDNN calls that fit the single-head scratch."""
+        """Group this rank's shared heads into attention calls that fit the single-head scratch."""
         groups: list[list[tuple[_HeadWork, int]]] = []
-        tiles = []
+        alone = []
         rows = tokens = 0
         for item in work:
             for head, rank in enumerate(item.heads):
                 if rank != self.rank:
                     continue
-                # A short query over a long history fills too few cuDNN tiles to share a call.
-                if item.tile_lengths is not None and item.keys >= TILE_HEAD_KEYS:
-                    tiles.append([(item, head)])
+                if item.rows <= SHORT_QUERY_ROWS and item.keys >= LONG_HISTORY_KEYS:
+                    alone.append([(item, head)])
                     continue
                 if not groups or (
                     rows + item.rows > self.batch_query.size(0)
@@ -520,12 +492,13 @@ class _HeadExchange:
             words.extend(values)
             return t
 
-        specs = [(group, None) for group in tiles]
-        for group in groups:
-            # A group of one short head runs on the tiles as well.
-            if len(group) == 1 and group[0][0].tile_lengths is not None:
-                specs.append((group, None))
-                continue
+        specs = []
+        for group in alone + groups:
+            item = group[0][0]
+            # FA4 split-KV takes a short head alone in its batch with at least as many earlier keys
+            # as query rows; 0 splits is one cuDNN call.
+            short = len(group) == 1 and item.rows <= SHORT_QUERY_ROWS and item.keys >= 2 * item.rows
+            splits = self.split.splits(item.rows, item.keys) if short else 0
             spans = []
             q_offsets, kv_offsets = [0], [0]
             for item, _ in group:
@@ -534,18 +507,14 @@ class _HeadExchange:
                 q_offsets.append(q_offsets[-1] + item.rows)
                 kv_offsets.append(kv_offsets[-1] + item.keys)
             specs.append(
-                (group, (spans, vector(q_offsets), vector(kv_offsets), q_offsets, kv_offsets))
+                (group, splits, spans, vector(q_offsets), vector(kv_offsets), q_offsets, kv_offsets)
             )
         gpu = torch.empty(len(words), dtype=torch.int32, device=self.key.device)
         if words:
             host = torch.tensor(words, dtype=torch.int32, pin_memory=prefer_pinned())
             device_copy.copy(_CopySite.CONTEXT_PLAN, gpu, host)
         batches = []
-        for group, spec in specs:
-            if spec is None:
-                batches.append(_HeadBatch(((*group[0], 0),), (), None))
-                continue
-            spans, q_vec, kv_vec, q_offsets, kv_offsets = spec
+        for group, splits, spans, q_vec, kv_vec, q_offsets, kv_offsets in specs:
             # A kept head is widened from this rank's own pool, per layer, in `share`.
             stages = tuple(
                 _HeadStage(
@@ -572,7 +541,7 @@ class _HeadExchange:
                 max(b - a for a, b in zip(kv_offsets, kv_offsets[1:])),
             )
             units = tuple((item, head, q) for (item, head), q in zip(group, q_offsets))
-            batches.append(_HeadBatch(units, stages, run))
+            batches.append(_HeadBatch(units, stages, run, splits))
         return tuple(batches)
 
     def staging(self, work: tuple[_HeadWork, ...]) -> tuple[int, torch.Tensor, torch.Tensor]:
@@ -618,55 +587,6 @@ class _HeadExchange:
                 q[rows].view(-1, 8, 8, 128).transpose(0, 1)[kept:],
             )
 
-    def _tile_head(
-        self,
-        item: _HeadWork,
-        head: int,
-        pages: torch.Tensor,
-        table: torch.Tensor,
-        q: torch.Tensor,
-        o: torch.Tensor,
-    ) -> None:
-        """One head of a short query on 16-row tiles, reading E4M3 pages in the kernel."""
-        rows = slice(item.start, item.start + item.rows)
-        count = item.pages.stop - item.pages.start
-        tiles = item.tile_lengths.numel()
-        padded = tiles * CONTEXT_TILE_ROWS
-        pad = padded - item.rows
-        if pad:
-            self.query[:pad].zero_()
-        if item.rank == self.rank:
-            # A kept head gathers its own E4M3 pages into the receive pair.
-            query = q[rows].view(-1, 8, 8, 128)[:, head]
-            output = o[rows].view(-1, 8, 8, 128)[:, head]
-            group = item.group
-            ergo_stage_kv(
-                pages[:, head : head + 1],
-                table[item.requests],
-                group.requests,
-                group.pages,
-                group.first,
-                self.received[0, :count].unsqueeze(1),
-                self.received[1, :count].unsqueeze(1),
-                max_pages=group.max_pages,
-            )
-        else:
-            peer = self.peers[item.rank]
-            query, output = peer.query[head, rows], peer.output[head, rows]
-            src = item.send[head, :, item.pages]
-            device_copy.copy(_CopySite.READ_KEY, self.received[0, :count], src[0])
-            device_copy.copy(_CopySite.READ_VALUE, self.received[1, :count], src[1])
-        device_copy.copy(_CopySite.READ_QUERY, self.query[pad:padded], query)
-        ergo_paged_verify(
-            self.query[:padded],
-            self.received.view(-1, 1, 32, 128),
-            self.table[:tiles, :, :count],
-            item.tile_lengths,
-            self.output[:padded],
-            self.chunk_plan,
-        )
-        device_copy.copy(_CopySite.RETURN_HEAD, output, self.output[pad:padded])
-
     def share(
         self,
         work: tuple[_HeadWork, ...],
@@ -683,10 +603,6 @@ class _HeadExchange:
         query, output = self.batch_query, self.batch_output
         main, side = torch.cuda.current_stream(), self.copy_stream
         for batch in batches:
-            if batch.run is None:
-                item, head, _ = batch.units[0]
-                self._tile_head(item, head, pages, table, q, o)
-                continue
             # The copy stream moves Q in (and O out, below) beside the attention on the main stream.
             side.wait_stream(main)
             with torch.cuda.stream(side):
@@ -718,7 +634,20 @@ class _HeadExchange:
                     compact=(stage.info[1:2], stage.info[2:]),
                 )
             main.wait_stream(side)
-            _attend_tokens((batch.run,), query, self.key, self.value, output, self.token_workspace)
+            run = batch.run
+            ergo_head_prefill(
+                query[run.rows],
+                self.key.view(-1, 1, 128)[run.keys],
+                self.value.view(-1, 1, 128)[run.keys],
+                run.cu_q,
+                run.cu_kv,
+                output[run.rows],
+                self.token_workspace,
+                self.split,
+                max_q=run.max_q,
+                max_kv=run.max_kv,
+                splits=batch.splits,
+            )
             side.wait_stream(main)
             with torch.cuda.stream(side):
                 for item, head, row in batch.units:

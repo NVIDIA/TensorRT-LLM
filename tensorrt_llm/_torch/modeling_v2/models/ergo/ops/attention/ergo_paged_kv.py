@@ -173,7 +173,7 @@ class ErgoStageKV(OpWrapper):
             spec=dict(pages=(3, 5), kv_heads=8, packed=True, first_head=5),
         ),
         Cell(
-            why="one kept head gathered into a separate K and V plane",
+            why="one sent head gathered into a separate K and V plane",
             spec=dict(pages=(4,), kv_heads=8, packed=True, first_head=6, pair=True),
         ),
         Cell(why="one short history without a shared K/V index", spec=dict(pages=(1,))),

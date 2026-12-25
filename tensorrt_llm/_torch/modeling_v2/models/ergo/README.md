@@ -250,11 +250,15 @@ transfers, and a fixed cost for each request and each head. A step shares
 at most 16 requests. The scheduler leaves all requests local if the plan
 does not lower the estimated time of the slowest rank by at least 1/32.
 
-Each rank attends its assigned heads before its local requests. A query of
-at most 3,072 tokens over at least 262,144 keys runs alone on 16-row tiles.
+Each rank attends its assigned heads before its local requests. A head of a
+query of at most 3,072 tokens over at least 262,144 keys runs alone on
+FlashAttention-4 (FA4). The keys before the query form a non-causal
+rectangle on two-CTA clusters, split over the keys to fill whole waves.
+The query's own keys form one causal split. FA4 merges the FP32 partial
+outputs and log-sum-exps of the splits into BF16.
 The rank attends its other heads together, with one cuDNN call for each
 group that fits in its scratch buffers. A group of one short head also runs
-on the tiles. An owner stages the E4M3 pages of the heads that it sends at
+on FA4. An owner stages the E4M3 pages of the heads that it sends at
 the top of its staging buffer. It stages its local requests in smaller
 groups below these pages. The scheduler shares a request only if the other
 local requests of the owner fit in one group.
@@ -262,10 +266,12 @@ With a 1,048,576-token limit, each rank can send up to 61,440 pages across
 requests. Queries and returned outputs stay BF16. The owner reassembles the
 heads before the output projection.
 
-DP8 context workers reserve exchange buffers before sizing the KV cache,
-even if no batch uses them. With `max_num_tokens: 8192` and 512 MiB multicast
-alignment, shared attention adds about 754 MiB per rank over local staging
-at `max_seq_len: 131072` or 1,202 MiB at `max_seq_len: 1048576`.
+DP8 context workers reserve exchange buffers and compile the FA4 kernels
+before sizing the KV cache, even if no batch uses them. With
+`max_num_tokens: 8192` and 512 MiB multicast alignment, shared attention
+adds about 833 MiB per rank over local staging at `max_seq_len: 131072`
+or 1,281 MiB at `max_seq_len: 1048576`. Of this, 129 MiB holds the FP32
+split partials.
 
 DP8 context workers stage each global history as token-major BF16 rows and
 attend whole local requests with one cuDNN call per run of adjacent requests.
@@ -584,7 +590,7 @@ Steps of five to ten requests count 16-row tiles, as with static replicas.
 The default cache uses BF16. Set `TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8` at
 load time to store global target K/V in unit-scale E4M3. Queries, sliding-window
 K/V, draft K/V and draft weights stay BF16. Local prefill stages cached K/V as BF16.
-The shared-head path can transfer global pages in E4M3 and expand them inside attention.
+The shared-head path transfers global pages in E4M3 and widens them to BF16 before attention.
 Decode reduces split outputs and log-normalizers in FP32.
 
 Use standalone eight-token DSpark with breakable prefill, the TRTLLM attention

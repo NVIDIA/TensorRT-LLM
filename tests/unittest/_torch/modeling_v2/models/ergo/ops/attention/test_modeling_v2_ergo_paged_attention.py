@@ -14,6 +14,10 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify import Pag
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_cudnn_prefill import (
     ergo_cudnn_prefill,
 )
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_head_prefill import (
+    SplitWorkspace,
+    ergo_head_prefill,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_kv import (
     ergo_append_kv,
     ergo_stage_kv,
@@ -118,7 +122,7 @@ def _stage(cell: Cell, rng: torch.Generator) -> None:
     if s.get("packed"):
         first = s.get("first_head", 0)
         if s.get("pair"):
-            # A kept head gathers its pages into a separate K and V plane.
+            # One sent head gathers its pages into a separate K and V plane.
             pool = pool[:, first : first + 1]
             buf = torch.zeros((2, sum(pages) + 2, 32, 128), device="cuda", dtype=E4M3)
             k, v = buf[:, 1:].unsqueeze(2).unbind()
@@ -263,21 +267,13 @@ def _verify(cell: Cell, rng: torch.Generator) -> None:
     s = cell.spec
     b, r, h, group = s["batch"], s["rows"], s["kv_heads"], s.get("group", 8)
     device = torch.device("cuda", torch.cuda.current_device())
-    if r == 16:
-        plan = PagedVerifyPlan.for_context_tiles(
-            torch.empty((4096, 1, 32, 128), device=device, dtype=BF16)
-        )
-        assert plan is not None
-    else:
-        plan = PagedVerifyPlan.build(
-            device, r, h, group, single_tep16=s.get("single_tep16", False) and get_env_enable_pdl()
-        )
+    plan = PagedVerifyPlan.build(
+        device, r, h, group, single_tep16=s.get("single_tep16", False) and get_env_enable_pdl()
+    )
     q = torch.randn(b * r, h * (group + 2), 128, device="cuda", dtype=BF16, generator=rng)[
         :, : h * group
     ]
     pages = (max(s["lengths"]) + 31) // 32 if "lengths" in s else 17
-    if r == 16:
-        pages = (b * r + 7 + 31) // 32
     pool = torch.randn(2 * pages, h, 32, 128, device="cuda", generator=rng).to(E4M3)
     table = torch.stack(
         [
@@ -286,10 +282,7 @@ def _verify(cell: Cell, rng: torch.Generator) -> None:
         ]
     ).view(b, 2, pages)
     lengths = torch.randint(r, 545, (b,), device="cuda", dtype=torch.int32, generator=rng)
-    if r == 16:
-        table = table[:1].expand(b, -1, -1)
-        lengths = torch.arange(r, b * r + 1, r, dtype=torch.int32, device=device) + 7
-    elif b == 1 and r == 1:
+    if b == 1 and r == 1:
         lengths.fill_(2)
         key, value = table[0, :, 0].tolist()
         _probe(q, pool[key], pool[value])
@@ -408,6 +401,28 @@ def _split(cell: Cell, rng: torch.Generator) -> None:
     )
 
 
+def _head_prefill(cell: Cell, rng: torch.Generator) -> None:
+    qs, kvs, splits = cell.spec["q"], cell.spec["kv"], cell.spec["splits"]
+    # Staged histories hold E4M3 values widened to BF16.
+    k, v = torch.randn(2, sum(kvs), 1, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
+    q = torch.randn(sum(qs), 8, 128, device="cuda", dtype=BF16, generator=rng)
+    args = (
+        q,
+        k,
+        v,
+        _i32(tuple(accumulate(qs, initial=0))),
+        _i32(tuple(accumulate(kvs, initial=0))),
+        torch.full_like(q, torch.nan),
+        torch.zeros(64 << 20, dtype=torch.uint8, device="cuda"),
+        SplitWorkspace(q.device, (splits + 1) * sum(qs)) if splits else None,
+    )
+    kw = dict(max_q=max(qs), max_kv=max(kvs), splits=splits)
+    expected = ergo_head_prefill.reference(*args, **kw)
+    # An average over many keys is small, so the gate scales errors by each row. BF16 P and the
+    # BF16 rounding of both results stay within 4 ulp of a row's scale and 2 ulp RMS.
+    assert_within_ulp(ergo_head_prefill(*args, **kw), expected, element_ulp=4.0, rms_ulp=2.0)
+
+
 @pytest.mark.parametrize(
     "op,cell,check",
     [
@@ -420,6 +435,7 @@ def _split(cell: Cell, rng: torch.Generator) -> None:
             (ergo_cudnn_prefill, _cudnn),
             (ergo_ragged_prefill, _ragged),
             (ergo_split_context, _split),
+            (ergo_head_prefill, _head_prefill),
         )
         for cell in op.CELLS
     ],
