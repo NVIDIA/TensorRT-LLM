@@ -26,6 +26,7 @@ from ..core import (
 )
 from ..core import StagedDecodeTarget as DecodeTarget
 from ..ops.moe.context_experts import ContextExperts
+from ..ops.moe.expert_placement import ExpertPlacement
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -83,6 +84,12 @@ class ContextDecoder(StagedDecoder):
             if self.comm is not None
             else None
         )
+        if self._context_experts is not None and self._prefill is not None:
+            # The native exchange moves experts between ranks to follow the routed load.
+            self._expert_placement = ExpertPlacement(
+                self._context_experts,
+                {i: L.owner for i, L in enumerate(self._prefill._layers) if L.owner is not None},
+            )
 
     def _context_expert_layout(self) -> tuple[list[int], Callable] | None:
         """Check the fixed layout on the same NVLink domain as the existing exchange."""

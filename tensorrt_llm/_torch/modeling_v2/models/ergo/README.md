@@ -282,6 +282,10 @@ workers can send MXFP8 rows directly to expert owners. This requires
   The kernel reads the existing MXFP4 expert weights. When all ranks accept
   the layout, it runs for 1 to 8,192 rows per rank, including idle ranks
   padded with a single row. KV sizing and serving use the same exchange.
+  Every 64 exchange steps, the ranks sum the routed tokens of each layer.
+  They swap experts between the busiest rank and less busy ranks, and move
+  the swapped weights through the exchange workspace. Routing and outputs
+  do not change.
 * When the native exchange is unavailable and `max_num_tokens` is between
   4,096 and 8,192, FlashInfer can process up to 4,096 rows per source rank
   in each communication round. This requires at least 32,768 total rows

@@ -162,6 +162,7 @@ if TYPE_CHECKING:
     from .kernels.routed_experts import DecodeExpertPlan
     from .kernels.small_projection import SharedProjectionPlan
     from .ops.moe.context_experts import ContextExperts, DecodeExperts
+    from .ops.moe.expert_placement import ExpertPlacement
     from .ops.residual.ergo_gated_residual import VerifyResidualPlan
     from .paged_attention import PagedGlobalAttention as AggregateGlobalAttention
 
@@ -604,6 +605,7 @@ class ErgoDecoder(DecoderModel):
         self._prefill: "LayerTarget | None" = None
         self._decode: "LayerTarget | None" = None
         self._decode_experts: DecodeExperts | None = None
+        self._expert_placement: ExpertPlacement | None = None
 
     def _declare_global_storage(self) -> None:
         cfg = self.checkpoint
@@ -1097,6 +1099,9 @@ class LayerTarget:
             if core.comm is not None
             else (None, None)
         )
+        if context_plan is not None and core._expert_placement is not None:
+            # Every rank takes the native exchange at the same steps, so placements change together.
+            core._expert_placement.step()
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
         expert_output = context_plan.inputs(num_tokens) if context_plan is not None else None
@@ -1300,6 +1305,7 @@ class LayerTarget:
                         prefetch,
                         context_chunks,
                         context_plan,
+                        layer=i,
                     )
                 # The drafter conditions on the residual stream after this layer, before any norm.
                 if spec_metadata is not None and spec_metadata.is_layer_capture(i):
@@ -1324,10 +1330,12 @@ class LayerTarget:
         prefetch: Callable[[], None] | None = None,
         context_chunks: list[list[int]] | None = None,
         context_plan: ContextExperts | None = None,
+        *,
+        layer: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
         the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
-        `captured` is whether the step runs for a CUDA graph."""
+        `captured` is whether the step runs for a CUDA graph. `layer` is the index of `L`."""
         core = self.core
         cfg = core.checkpoint
         d = core.dims
@@ -1436,6 +1444,8 @@ class LayerTarget:
                     ids, weights = ergo_router(
                         logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor
                     )
+                    if core._expert_placement is not None:
+                        ids = core._expert_placement.route(layer, ids, context_plan is not None)
             if router_stream is not None and main is not None:
                 # The next use of this private stream waits on the main stream,
                 # including the consumers of these temporary routing tensors.

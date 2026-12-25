@@ -269,7 +269,14 @@ def _moe_feed_forward(core, tokens: int, dp_sizes: list[int] | None):
     target = core._prefill
     x = _rows(tokens, core.rank)
     routed, shared = target._moe_feed_forward(
-        target._layers[1], x, torch.zeros(tokens, 3), target._next_norm[1], tokens, dp_sizes, False
+        target._layers[1],
+        x,
+        torch.zeros(tokens, 3),
+        target._next_norm[1],
+        tokens,
+        dp_sizes,
+        False,
+        layer=1,
     )
     return x, routed, shared
 

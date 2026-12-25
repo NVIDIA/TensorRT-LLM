@@ -207,6 +207,7 @@ class ContextExperts(nn.Module):
         ):
             raise RuntimeError("Native expert workspace needs disjoint aligned peer mappings")
         local = self.peer_buffers[rank]
+        self.group_comm = group_comm
         self.comm = _Workspace(handle, group_comm, local)
         self.data = local[x:sf].view(torch.float8_e4m3fn).view(rows, 8192)
         self.scales = local[sf:ids].view(rows * 256)
