@@ -20,6 +20,7 @@ import os
 import shlex
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,11 +72,11 @@ def options(names):
 jobs = state["jobs"]
 if command == "squeue":
     selected = options({"-n", "-t", "-o", "-j", "-u"})
-    fields = {"%i": "id", "%r": "reason", "%T": "state", "%j": "name"}
+    fields = {"%o": "command", "%i": "id", "%r": "reason", "%T": "state", "%j": "name"}
     for job in jobs:
         if "-n" in selected and job["name"] != selected["-n"]:
             continue
-        if "-t" in selected and job["state"] != selected["-t"]:
+        if "-t" in selected and job["state"] not in selected["-t"].split(","):
             continue
         if "-j" in selected and job["id"] != selected["-j"]:
             continue
@@ -91,6 +92,16 @@ elif command == "scontrol":
     print(f"   StdOut={job['stdout']}")
 elif command == "sbatch":
     plan = state["sbatch"]
+    if plan.get("check_lock"):
+        import fcntl
+
+        with open(os.environ["FAT_SQSH_PATH"] + ".lock", "r+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                sys.exit("sbatch ran outside the image lock")
     if plan["rc"] != 0:
         print("sbatch: error: Batch job submission failed", file=sys.stderr)
         sys.exit(plan["rc"])
@@ -99,7 +110,7 @@ elif command == "sbatch":
         {
             "id": plan["id"],
             "name": name,
-            "state": "PENDING",
+            "state": plan.get("state", "PENDING"),
             "reason": "Priority",
             "command": args[-1],
             "stdout": os.environ["FAT_BUILD_LOG_TEMPLATE"].replace("%j", plan["id"]),
@@ -125,7 +136,10 @@ elif command == "sacct":
     if current:
         print(current)
 elif command == "scancel":
-    state["jobs"] = [job for job in jobs if job["id"] != args[-1]]
+    if state.get("start_during_cancel"):
+        next(job for job in jobs if job["id"] == args[-1])["state"] = "RUNNING"
+    else:
+        state["jobs"] = [job for job in jobs if job["id"] != args[-1]]
     save()
 """
 
@@ -155,7 +169,7 @@ class _Stage:
     def __init__(self, tmp_path: Path, *, jobs=(), sbatch_rc=0, sacct=None, publish=False):
         self.tmp_path = tmp_path
         self.workspace = tmp_path / "job-workspace"
-        self.workspace.mkdir()
+        self.workspace.mkdir(parents=True)
         self.sbatch_wrapper = self.workspace / "cluster-multi_node_test-0a1b2c-fat_build_sbatch.sh"
         self.sbatch_wrapper.write_text("#!/bin/bash\n", encoding="utf-8")
         self.netrc = self.workspace / "fat-artifactory-netrc"
@@ -387,8 +401,10 @@ def test_prepare_container_waits_for_the_builder_that_the_early_submit_started(
     assert run.called("scancel") == []
 
 
+@pytest.mark.parametrize("start_during_cancel", [False, True])
 def test_prepare_container_cancels_its_queued_builder_after_another_one_publishes(
     tmp_path: Path,
+    start_during_cancel: bool,
 ) -> None:
     stage = _Stage(
         tmp_path,
@@ -397,14 +413,17 @@ def test_prepare_container_cancels_its_queued_builder_after_another_one_publishe
         publish=True,
     )
 
+    if start_during_cancel:
+        data = json.loads(stage.state.read_text())
+        data["start_during_cancel"] = True
+        stage.state.write_text(json.dumps(data))
     run = stage.run(submit_only=False)
 
     assert run.called("sbatch") == []
     assert "This stage's own builder: 201" in run.stdout
     assert f"Fat sqsh ready: {stage.fat_sqsh}" in run.stdout
-    # The stage's builder never started, so it must not outlive the stage with the netrc.
-    assert run.called("scancel") == [["201"]]
-    assert not stage.netrc.exists()
+    assert run.called("scancel") == [["--ctld", "--state=PENDING", "201"]]
+    assert stage.netrc.exists() == start_during_cancel
 
 
 def test_prepare_container_leaves_its_running_builder_alone(tmp_path: Path) -> None:
@@ -417,3 +436,80 @@ def test_prepare_container_leaves_its_running_builder_alone(tmp_path: Path) -> N
     # The builder that read the netrc deletes it.
     assert stage.netrc.exists()
     assert "Fat sqsh not found after builder completed (status=COMPLETED)" in run.stdout
+
+
+@pytest.mark.parametrize("submit_only", [True, False])
+@pytest.mark.parametrize("failure", ["open", "timeout", "lookup", "timeout_and_lookup"])
+def test_uncertain_submission_is_nonfatal(tmp_path: Path, submit_only: bool, failure: str) -> None:
+    stage = _Stage(tmp_path)
+    if failure == "open":
+        stage.fat_sqsh.with_suffix(".sqsh.lock").mkdir(parents=True)
+    if "timeout" in failure:
+        stage._executable("flock", "exit 1\n")
+    if "lookup" in failure:
+        stage._executable("squeue", "exit 1\n")
+
+    run = stage.run(submit_only=submit_only)
+
+    assert "Warning:" in run.stdout
+    assert not run.called("sbatch") and not run.called("sacct")
+    if submit_only:
+        _assert_submit_only(run, "failed")
+    else:
+        assert "GPU job will fall back" in run.stdout
+
+
+@pytest.mark.parametrize("submit_only", [True, False])
+def test_lock_timeout_adopts_a_peer(tmp_path: Path, submit_only: bool) -> None:
+    stage = _Stage(tmp_path, jobs=[("200", "RUNNING", "other")], sacct={"200": ["COMPLETED"]})
+    stage._executable("flock", "exit 1\n")
+    run = stage.run(submit_only=submit_only)
+    assert not run.called("sbatch") and not run.called("scancel")
+    assert not stage.netrc.exists()
+    if submit_only:
+        _assert_submit_only(run, "waiting", "200")
+    else:
+        assert run.called("sacct")[0][1] == "200"
+
+
+@pytest.mark.parametrize("lock_rc", [0, 1])
+def test_image_published_while_waiting_for_lock(tmp_path: Path, lock_rc: int) -> None:
+    stage = _Stage(tmp_path)
+    stage._executable(
+        "flock", f'[[ "$*" == "-w 60 9" ]] || exit 2\ntouch "$FAT_SQSH_PATH"\nexit {lock_rc}\n'
+    )
+    run = stage.run(submit_only=True)
+    _assert_submit_only(run, "cached")
+    assert not run.called("sbatch")
+
+
+def test_early_and_normal_submission_share_one_lock(tmp_path: Path) -> None:
+    early, normal = (_Stage(tmp_path / label) for label in ("early", "normal"))
+    normal.state = early.state
+    # Keep the admitted job visible until both callers have read the queue.
+    data = json.loads(early.state.read_text())
+    data["sbatch"].update(state="RUNNING", check_lock=True)
+    early.state.write_text(json.dumps(data))
+    normal._executable("sacct", "echo COMPLETED\n")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(early.run, submit_only=True)
+        second = pool.submit(normal.run, submit_only=False, fat_sqsh_path=early.fat_sqsh)
+        a, b = first.result(), second.result()
+
+    assert len(a.called("sbatch") + b.called("sbatch")) == 1
+    _assert_submit_only(a, "submitted" if a.called("sbatch") else "waiting", "555")
+    assert "Waiting for fat sqsh builder job 555" in b.stdout
+    for stage, result in ((early, a), (normal, b)):
+        assert stage.netrc.exists() == bool(result.called("sbatch"))
+        assert not result.called("scancel")
+
+
+def test_builder_lock_released_before_polling(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path)
+    stage._executable(
+        "sacct",
+        'exec 9>"$FAT_SQSH_PATH.lock"\n'
+        "if flock -w 0 9; then echo COMPLETED; else echo FAILED; fi\n",
+    )
+    run = stage.run(submit_only=False)
+    assert "final_status=COMPLETED" in run.stdout

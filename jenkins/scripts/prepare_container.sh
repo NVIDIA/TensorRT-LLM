@@ -2,6 +2,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
 # Submits a CPU fat-sqsh builder sbatch job (if no fat sqsh is cached yet) and
 # polls until it completes. Called from a thin generated wrapper that sets the
 # following required environment variables:
@@ -11,7 +23,7 @@
 #   FAT_BUILD_LOG_TEMPLATE  - SLURM log path template (may contain %j for job ID)
 #   FAT_ARTIFACTORY_NETRC   - netrc that the builder this stage submits reads the tarball with
 #
-# With FAT_BUILD_SUBMIT_ONLY=1 it makes the same decisions but does not wait: it submits a
+# With FAT_BUILD_SUBMIT_ONLY=1 it makes the same decisions but does not poll: it submits a
 # builder when none exists, prints one line
 #   FAT_EARLY_SUBMIT_RESULT=<skipped|cached|own|waiting|submitted|failed> cpu_builder_job_id=<id|none>
 # and exits. Initialize Test runs it that way, so the builder overlaps the rest of the stage;
@@ -51,15 +63,17 @@ if ! mkdir -p "$(dirname "$fatSqshPath")" 2>&1; then
     exit 0
 fi
 
-if [ -f "$fatSqshPath" ]; then
+useCachedImage() {
+    [ -f "$fatSqshPath" ] || return 0
     echo "Fat sqsh already cached: $fatSqshPath"
-    touch "$fatSqshPath" 2>/dev/null || true
+    touch -c "$fatSqshPath" 2>/dev/null || true
     if [ "$SUBMIT_ONLY" = "1" ]; then
         finishSubmitOnly cached
     fi
     echo "=== [Prepare Container] STAGE END (cache hit): $(date '+%Y-%m-%d %H:%M:%S') fat_sqsh=$fatSqshPath ==="
     exit 0
-fi
+}
+useCachedImage
 
 BUILDER_ID=""
 STATUS=""
@@ -70,16 +84,22 @@ runningFatBuilder() {
     squeue -h -n "$FAT_BUILD_JOB_NAME" -t RUNNING -o "%i" 2>/dev/null | head -1 || true
 }
 
-# A queued or running builder that this stage submitted, on an earlier run of this script.
-# Its sbatch wrapper is this stage's own, so it reads this stage's FAT_ARTIFACTORY_NETRC.
-ownFatBuilder() {
-    local id
-    for id in $(squeue -h -n "$FAT_BUILD_JOB_NAME" -o "%i" 2>/dev/null || true); do
-        if [ "$(scontrol show job "$id" 2>/dev/null | grep -oP '(?<=Command=)\S+' || true)" = "${FAT_BUILD_SBATCH_PATH}" ]; then
-            echo "$id"
-            return 0
+# One snapshot identifies both the builder to follow and any builder that
+# still needs this stage's netrc after an earlier submit or frontend failover.
+lookupFatBuilders() {
+    local jobs id state command
+    EXISTING=""
+    OWN_BUILDER_ID=""
+    jobs=$(squeue -h -n "$FAT_BUILD_JOB_NAME" -t PENDING,RUNNING -o "%i %T %o") || return 1
+    while read -r id state command; do
+        [ -n "$id" ] || continue
+        if [ -z "$EXISTING" ] || [ "$state" = RUNNING ]; then
+            EXISTING="$id"
         fi
-    done
+        if [ "$command" = "$FAT_BUILD_SBATCH_PATH" ]; then
+            OWN_BUILDER_ID="$id"
+        fi
+    done <<< "$jobs"
 }
 
 # Log file of a builder, whichever stage submitted it.
@@ -87,22 +107,33 @@ fatBuilderLogPath() {
     scontrol show job "$1" 2>/dev/null | grep -oP '(?<=StdOut=)\S+' || true
 }
 
-# Concurrent stages can each submit a builder for the same fat sqsh; --dependency=singleton
-# then holds the extras in PENDING (Dependency) until the running one ends, so wait on
-# the running builder when there is one.
-EXISTING=$(runningFatBuilder)
-if [ -z "$EXISTING" ]; then
-    EXISTING=$(squeue -h -n "$FAT_BUILD_JOB_NAME" -o "%i" 2>/dev/null | head -1 || true)
+# Serialize only the decision and sbatch, never the wait for CPU resources.
+# Both submit-only and normal runs use the same path. A failed lock permits
+# one last read for a peer, but never an unlocked submission.
+lockPath="${fatSqshPath}.lock"
+maySubmit=false
+if exec 9>"$lockPath" && flock -w 60 9; then
+    maySubmit=true
+else
+    echo "Warning: could not acquire fat sqsh submission lock (rc=$?). Checking for an existing builder."
 fi
-OWN_BUILDER_ID=""
+useCachedImage
+if ! lookupFatBuilders; then
+    echo "Warning: could not query fat sqsh builders. Skipping submission."
+    maySubmit=false
+fi
+# A builder can publish and leave the queue while squeue is running.
+if [ -n "$OWN_BUILDER_ID" ]; then
+    trap - EXIT
+fi
+useCachedImage
 if [ -n "$EXISTING" ]; then
+    exec 9>&-
     echo "Fat sqsh builder already running as job $EXISTING, will wait for it"
-    OWN_BUILDER_ID=$(ownFatBuilder)
     if [ -z "$OWN_BUILDER_ID" ]; then
         removeUnusedNetrc
     else
         echo "This stage's own builder: $OWN_BUILDER_ID"
-        trap - EXIT
     fi
     if [ "$SUBMIT_ONLY" = "1" ]; then
         if [ -n "$OWN_BUILDER_ID" ]; then
@@ -113,6 +144,13 @@ if [ -n "$EXISTING" ]; then
     BUILDER_ID="$EXISTING"
     actualFatBuildLogPath=$(fatBuilderLogPath "$BUILDER_ID")
 else
+    if [ "$maySubmit" = false ]; then
+        if [ "$SUBMIT_ONLY" = "1" ]; then
+            finishSubmitOnly failed
+        fi
+        echo "=== [Prepare Container] STAGE END (no builder confirmed). GPU job will fall back to base sqsh + full install ==="
+        exit 0
+    fi
     # A builder reads the package with FAT_ARTIFACTORY_NETRC, so without that file it could
     # only fail its download.
     if [ -n "${FAT_ARTIFACTORY_NETRC:-}" ] && [ ! -s "$FAT_ARTIFACTORY_NETRC" ]; then
@@ -125,10 +163,9 @@ else
     fi
     # Submit the CPU builder. Best-effort: any submission failure is non-fatal;
     # the GPU job will fall back to base sqsh + full install.
-    set +e
-    BUILDER_OUT=$(sbatch --parsable --job-name="$FAT_BUILD_JOB_NAME" --dependency=singleton "${FAT_BUILD_SBATCH_PATH}" 2>&1)
-    BUILDER_RC=$?
-    set -e
+    BUILDER_RC=0
+    BUILDER_OUT=$(sbatch --parsable --job-name="$FAT_BUILD_JOB_NAME" --dependency=singleton "${FAT_BUILD_SBATCH_PATH}" 2>&1) || BUILDER_RC=$?
+    exec 9>&-
     # sbatch may print unrelated WARNINGs to stderr (captured via 2>&1); --parsable's real
     # output is a line "<jobid>" or "<jobid>;<cluster>". Extract the numeric job id only.
     BUILDER_ID=$(printf '%s\n' "$BUILDER_OUT" | grep -oE '^[0-9]+' | tail -1 || true)
@@ -245,8 +282,12 @@ if [ -n "$OWN_BUILDER_ID" ]; then
     ownState=$(squeue -h -j "$OWN_BUILDER_ID" -o "%T" 2>/dev/null | head -1 || true)
     if [ "$ownState" = "PENDING" ]; then
         echo "Cancelling fat sqsh builder $OWN_BUILDER_ID, still PENDING"
-        scancel "$OWN_BUILDER_ID" 2>/dev/null || true
-        removeUnusedNetrc
+        # A peer may be following this builder. Let the controller check the
+        # state again and keep the netrc if the builder started in the meantime.
+        if scancel --ctld --state=PENDING "$OWN_BUILDER_ID" && lookupFatBuilders &&
+            [ -z "$OWN_BUILDER_ID" ]; then
+            removeUnusedNetrc
+        fi
     fi
 fi
 
