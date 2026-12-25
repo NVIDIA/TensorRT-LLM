@@ -2372,8 +2372,6 @@ def apply_chat_template(
     validate_chat_template_kwargs(hf_chat_template,
                                   chat_template_kwargs,
                                   injected_keys=injected_chat_template_kwargs)
-    has_developer = any(
-        message.get("role") == "developer" for message in conversation)
     # Determine content format before probing so OpenAI-format block templates
     # receive list-of-blocks content during the role probe.
     content_format = _resolve_content_format(model_type, hf_chat_template)
@@ -2406,23 +2404,28 @@ def apply_chat_template(
     if content_format == ContentFormat.OPENAI:
         # Path OPENAI: reconstruct content on shallow copies so callers (such as
         # echo=True reading last_message_content) keep their string content.
-        # On the developer-role compatibility path, roles that only iterate over
-        # block dicts (no string-content branch) also need plain-text messages
-        # wrapped on a per-role basis, without mutating the caller's dicts.
+        # Roles that only iterate over block dicts (no string-content branch)
+        # also need plain-text messages wrapped on a per-role basis, without
+        # mutating the caller's dicts. Each role is looked up once per request,
+        # and the probe is cached per template, role and render options.
         converted: list[ConversationMessage] = []
+        role_needs_blocks: dict[str, bool] = {}
         for conv, mm_placeholder_count in zip(conversation,
                                               mm_placeholder_counts):
             role = conv.get("role")
-            needs_wrap = bool(mm_placeholder_count) or (
-                has_developer and isinstance(conv.get("content"), str)
-                and isinstance(role, str) and _template_role_needs_blocks(
-                    hf_chat_template,
-                    role,
-                    tools=tools,
-                    documents=documents,
-                    add_generation_prompt=add_generation_prompt,
-                    chat_template_kwargs=chat_template_kwargs,
-                ))
+            needs_wrap = bool(mm_placeholder_count)
+            if (not needs_wrap and isinstance(conv.get("content"), str)
+                    and isinstance(role, str)):
+                if role not in role_needs_blocks:
+                    role_needs_blocks[role] = _template_role_needs_blocks(
+                        hf_chat_template,
+                        role,
+                        tools=tools,
+                        documents=documents,
+                        add_generation_prompt=add_generation_prompt,
+                        chat_template_kwargs=chat_template_kwargs,
+                    )
+                needs_wrap = role_needs_blocks[role]
             if needs_wrap:
                 converted.append({
                     **conv,

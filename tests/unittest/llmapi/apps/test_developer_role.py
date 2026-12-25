@@ -1296,10 +1296,10 @@ def test_openai_block_content_template_probes_as_blocks(
     assert prompt == f"<|system|>{BRIEF}<|user|>{QUESTION}<|assistant|>"
 
 
-def test_no_developer_block_template_skips_probes_and_preserves_caller_conversation(
+def test_no_developer_block_template_keeps_string_content_and_preserves_caller_conversation(
     template_probes,
 ):
-    """No-developer requests on block-format templates skip role probes and never mutate caller dicts."""
+    """A role that also renders strings keeps string content, is probed once, and caller dicts stay."""
     block_template = (
         "{#- no-dev-block -#}{%- for m in messages -%}"
         "{%- if m.role == 'user' -%}"
@@ -1310,21 +1310,156 @@ def test_no_developer_block_template_skips_probes_and_preserves_caller_conversat
     tokenizer = _JinjaTokenizer(block_template)
     conversation = [{"role": "user", "content": QUESTION}]
 
-    rendered = apply_chat_template(
-        model_type="llama",
-        tokenizer=tokenizer,
-        processor=None,
-        conversation=conversation,
-        add_generation_prompt=False,
-        mm_placeholder_counts=[{}],
-        chat_template=block_template,
-    )
+    for _ in range(2):
+        rendered = apply_chat_template(
+            model_type="llama",
+            tokenizer=tokenizer,
+            processor=None,
+            conversation=conversation,
+            add_generation_prompt=False,
+            mm_placeholder_counts=[{}],
+            chat_template=block_template,
+        )
+        assert rendered == f"<|user|>{QUESTION}"
 
-    assert rendered == f"<|user|>{QUESTION}"
-    assert template_probes == []
-    assert tokenizer.prompts() == [[("user", QUESTION)]]
+    assert template_probes == ["user"]
+    assert tokenizer.prompts() == [[("user", QUESTION)]] * 2
     assert conversation == [{"role": "user", "content": QUESTION}]
     assert isinstance(conversation[0]["content"], str)
+
+
+# The chat template of llava-hf/llava-v1.6-vicuna-7b-hf (chat_template.json). It reads the text of
+# a message only from its content blocks, and has no branch for string content.
+_LLAVA_NEXT_TEMPLATE = (
+    "{% for message in messages %}{% if message['role'] != 'system' %}"
+    "{{ message['role'].upper() + ': '}}{% endif %}"
+    "{# Render all images first #}"
+    "{% for content in message['content'] | selectattr('type', 'equalto', 'image') %}"
+    "{{ '<image>\n' }}{% endfor %}"
+    "{# Render all text next #}"
+    "{% if message['role'] != 'assistant' %}"
+    "{% for content in message['content'] | selectattr('type', 'equalto', 'text') %}"
+    "{{ content['text'] + ' '}}{% endfor %}"
+    "{% else %}"
+    "{% for content in message['content'] | selectattr('type', 'equalto', 'text') %}"
+    "{% generation %}{{ content['text'] + ' '}}{% endgeneration %}{% endfor %}"
+    "{% endif %}{% endfor %}"
+    "{% if add_generation_prompt %}{{ 'ASSISTANT:' }}{% endif %}"
+)
+
+
+@pytest.fixture
+def llava_next_content_format(monkeypatch):
+    """OpenAI block content, as the registry sets for ``llava_next`` (modeling_llava_next.py)."""
+    monkeypatch.setattr(
+        inputs_utils,
+        "_resolve_content_format",
+        lambda _model_type, _tmpl: inputs_utils.ContentFormat.OPENAI,
+    )
+
+
+@pytest.mark.parametrize(
+    "messages,expected",
+    [
+        (
+            [{"role": "user", "content": QUESTION}],
+            f"USER: {QUESTION} ASSISTANT:",
+        ),
+        (
+            [{"role": "user", "content": [{"type": "text", "text": QUESTION}]}],
+            f"USER: {QUESTION} ASSISTANT:",
+        ),
+        (
+            [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": QUESTION}],
+            f"{INSTRUCTIONS} USER: {QUESTION} ASSISTANT:",
+        ),
+        (
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                {"role": "user", "content": QUESTION},
+            ],
+            f"USER: Hi ASSISTANT: Hello! USER: {QUESTION} ASSISTANT:",
+        ),
+    ],
+    ids=["user", "user_text_part", "system_and_user", "multi_turn"],
+)
+def test_block_only_template_gets_the_text_of_text_only_messages(
+    tmp_path, monkeypatch, llava_next_content_format, messages, expected
+):
+    """A template that reads text only from content blocks gets text-only messages as blocks."""
+    served = _serve(tmp_path, monkeypatch, _JinjaTokenizer(_LLAVA_NEXT_TEMPLATE))
+
+    assert _post_chat(served, messages=messages) == expected
+
+
+def test_block_only_template_looks_up_each_role_once_per_request(
+    monkeypatch, llava_next_content_format
+):
+    """A request looks up whether a role needs blocks once per role, not once per message."""
+    lookups = []
+    lookup = inputs_utils._template_role_needs_blocks
+
+    def recording(template, role, **kwargs):
+        lookups.append(role)
+        return lookup(template, role, **kwargs)
+
+    monkeypatch.setattr(inputs_utils, "_template_role_needs_blocks", recording)
+    conversation = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello!"},
+        {"role": "user", "content": QUESTION},
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "Thanks."},
+    ]
+
+    def render():
+        return apply_chat_template(
+            model_type="llama",
+            tokenizer=_JinjaTokenizer(_LLAVA_NEXT_TEMPLATE),
+            processor=None,
+            conversation=conversation,
+            add_generation_prompt=True,
+            mm_placeholder_counts=[{}] * len(conversation),
+            chat_template=_LLAVA_NEXT_TEMPLATE,
+        )
+
+    render()  # The first request fills the probe cache.
+    lookups.clear()
+
+    assert render() == (
+        f"USER: Hi ASSISTANT: Hello! USER: {QUESTION} ASSISTANT: Done. USER: Thanks. ASSISTANT:"
+    )
+    assert lookups == ["user", "assistant"]
+
+
+def test_block_only_template_keeps_the_turns_after_an_image_message(llava_next_content_format):
+    """The reply and the text follow-up after an image message keep their text."""
+    conversation = [
+        {
+            "role": "user",
+            "content": "What animal is this?",
+            "content_parts": [{"type": "image", "media_index": 0}, "What animal is this?"],
+        },
+        {"role": "assistant", "content": "It is a cat."},
+        {"role": "user", "content": "What colour is it?"},
+    ]
+
+    rendered = apply_chat_template(
+        model_type="llama",
+        tokenizer=_JinjaTokenizer(_LLAVA_NEXT_TEMPLATE),
+        processor=None,
+        conversation=conversation,
+        add_generation_prompt=True,
+        mm_placeholder_counts=[{"<image>": 1}, {}, {}],
+        chat_template=_LLAVA_NEXT_TEMPLATE,
+    )
+
+    assert rendered == (
+        "USER: <image>\nWhat animal is this? ASSISTANT: It is a cat. "
+        "USER: What colour is it? ASSISTANT:"
+    )
+    assert isinstance(conversation[1]["content"], str)
 
 
 def test_openai_block_assistant_requires_leading_user_and_keeps_late_system_in_place(
