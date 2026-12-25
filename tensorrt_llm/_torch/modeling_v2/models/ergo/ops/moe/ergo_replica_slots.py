@@ -188,6 +188,10 @@ class ErgoBalancedSlots(OpWrapper):
         Cell(why="full verification batch", spec=dict(tokens=90)),
         Cell(why="online replicas at capacity", spec=dict(tokens=90, replicas=16)),
         Cell(
+            why="online replicas of one block on eight-row tiles",
+            spec=dict(tokens=9, replicas=16),
+        ),
+        Cell(
             why="online replicas of two blocks on eight-row tiles",
             spec=dict(tokens=18, replicas=16),
         ),

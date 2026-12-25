@@ -132,18 +132,17 @@ class DecodeTarget(PagedTarget):
                 self._sliding = dict.fromkeys(range(1, 11), plan)
             # Compile verification steps up to ten requests and the worker's batch capacity.
             last = QUERY_ROWS * (10 if capacity is None else min(10, capacity))
-            if self._replica_plan is None:
-                # Without short replicas, steps below five requests also route jointly.
+            if self._replica_plan is not None and not d.online_replicas:
+                # Static replicas keep the replica router below five requests.
+                first = self._balance_rows[0]
+            else:
+                # Steps below five requests also route jointly. Online replicas then hand
+                # replicated experts over.
                 first = QUERY_ROWS
-            elif d.online_replicas:
-                # Two to four requests route jointly, then hand replicated experts over. One
-                # request keeps the replica router: a balancer would save it no expert wave.
-                first = 2 * QUERY_ROWS
+            if d.online_replicas:
                 from ..kernels.replica_router import BalancedSlotPlan
 
                 self._short_balance = BalancedSlotPlan.build(device, dynamic=True)
-            else:
-                first = self._balance_rows[0]
             route_rows = range(first, last + 1, QUERY_ROWS)
             # Steps of two to four requests also project QKV, and steps of two to ten requests
             # the attention output.

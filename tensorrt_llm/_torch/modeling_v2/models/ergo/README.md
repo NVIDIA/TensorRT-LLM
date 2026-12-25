@@ -342,11 +342,11 @@ With `TRTLLM_ENABLE_PDL=1`, the following paths can run during captured
 verification. Batch sizes count requests per rank after graph padding.
 
 * **TP8.** One kernel can compute the router logits and the shared
-  expert's up projection. It serves 1–10 requests without replicas,
-  2–10 requests with online replicas and 5–10 requests with static replicas.
+  expert's up projection. It serves 1–10 requests without replicas or with
+  online replicas, and 5–10 requests with static replicas.
   One launch then projects the shared expert down and routes the tokens.
   Static replicas can balance expert tiles for 5–10 requests, and online
-  replicas for 2–10 requests. SM103 kernels project QKV for 2–4 requests
+  replicas for 1–10 requests. SM103 kernels project QKV for 2–4 requests
   and the attention output for 2–10 requests.
 * **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
   each rank can send MXFP8 rows directly to the expert owners.
@@ -575,10 +575,9 @@ The copies pause the executor between steps, usually for a few milliseconds.
 
 The balancers move only replicated experts, so routing does not change, and each copy
 computes the same rows as its owner. A route on another rank can change the BF16 rounding
-of the partial sums, as with static replicas. Steps of one request use the replica router.
-Steps of two to four requests route from the joint shared and router projection, then
-assign replicas by counting eight-row tiles. Steps of five to ten requests count 16-row
-tiles, as with static replicas.
+of the partial sums, as with static replicas. Steps of one to four requests route from the
+joint shared and router projection, then assign replicas by counting eight-row tiles.
+Steps of five to ten requests count 16-row tiles, as with static replicas.
 
 ### Global target KV storage for aggregate DSpark
 

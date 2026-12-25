@@ -29,11 +29,11 @@ class ErgoSharedRoute(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
-        Cell(why="one verification block, routed jointly without replicas", spec=dict(tokens=9)),
         Cell(
-            why="two verification blocks, the first joint step with online replicas",
-            spec=dict(tokens=18),
+            why="one verification block, the first joint step without or with online replicas",
+            spec=dict(tokens=9),
         ),
+        Cell(why="two verification blocks fill three routing CTAs", spec=dict(tokens=18)),
         Cell(why="four verification blocks, the largest short join", spec=dict(tokens=36)),
         Cell(
             why="five verification blocks, the first joint step with static replicas",
