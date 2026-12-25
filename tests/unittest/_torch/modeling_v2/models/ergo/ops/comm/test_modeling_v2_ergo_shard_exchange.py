@@ -44,9 +44,13 @@ def ranks() -> tuple[list[ShardExchange], list[torch.cuda.Stream]]:
 
 def _input(channel: str, rows: int, group: int, gen: torch.Generator) -> torch.Tensor:
     """One rank's input to a call that carries `rows` rows per rank."""
-    if CHANNELS[channel].layout == "columns":
+    layout = CHANNELS[channel].layout
+    if layout == "columns":
         # The rank's FP32 projection of the group's rows on its vocabulary shard.
         return torch.randn((group * rows, VOCAB // group), generator=gen, device="cuda")
+    if layout == "blocks":
+        # The rank's partial sums of the group's rows, one block per member.
+        return torch.randn((group * rows, HIDDEN), generator=gen, device="cuda").bfloat16()
     return torch.randn((rows, HIDDEN), generator=gen, device="cuda").bfloat16()
 
 

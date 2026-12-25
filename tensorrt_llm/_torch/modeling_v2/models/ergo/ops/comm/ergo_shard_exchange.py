@@ -27,9 +27,10 @@ if TYPE_CHECKING:
 RANKS = 16
 HIDDEN = 8192
 VOCAB = 262144
-# Requests per rank of the logits head on all 16 ranks, and on one tray.
+# Requests per rank of the logits head on all 16 ranks and on one tray, and of the draft MLP.
 WORLD_REQUESTS = 4
 HEAD_REQUESTS = 12
+MLP_REQUESTS = 16
 # The largest gathered head input: 16 ranks of four requests or one tray of twelve.
 _GATHERED = max(RANKS * WORLD_REQUESTS, 4 * HEAD_REQUESTS)
 MAX_PROGRAMS = 32
@@ -42,13 +43,14 @@ class _Channel:
     """A region of every rank's buffer and how one call fills it.
 
     ``gather``: every member's rows in member order. ``columns``: this rank's rows of every
-    member's FP32 vocabulary shard, at the member's column block.
+    member's FP32 vocabulary shard, at the member's column block. ``blocks``: every member's
+    block of rows for this rank, in member order.
     """
 
     nbytes: int
     dtype: torch.dtype
     width: int
-    layout: Literal["gather", "columns"]
+    layout: Literal["gather", "columns", "blocks"]
 
 
 # Each channel has a call epoch and flags of its own.
@@ -57,10 +59,14 @@ CHANNELS = {
     "head9_cols": _Channel(HEAD_REQUESTS * 9 * VOCAB * 4, torch.float32, VOCAB, "columns"),
     "head8_rows": _Channel(_GATHERED * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
     "head8_cols": _Channel(HEAD_REQUESTS * 8 * VOCAB * 4, torch.float32, VOCAB, "columns"),
+    "mlp_rows": _Channel(4 * MLP_REQUESTS * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "gather"),
+    "mlp_parts": _Channel(4 * MLP_REQUESTS * 8 * HIDDEN * 2, torch.bfloat16, HIDDEN, "blocks"),
 }
 _NAMES = tuple(CHANNELS)
 # The channels of the logits head: target (9 rows per request) and draft (8) projections.
 HEAD_CHANNELS = ("head9_rows", "head9_cols", "head8_rows", "head8_cols")
+# The channels of the tray-split draft MLP: its input rows and partial sums.
+MLP_CHANNELS = ("mlp_rows", "mlp_parts")
 # Flags of every channel, so that a channel's flags do not depend on the channels a buffer holds.
 _FLAG_BYTES = len(CHANNELS) * RANKS * MAX_PROGRAMS * 4
 
@@ -342,14 +348,18 @@ class ErgoShardExchange(OpWrapper):
             why="draft logits head of 5 to 12 requests per rank on one tray",
             spec=dict(channels=("head8_rows", "head8_cols"), width=8, group=4, requests=(5, 12)),
         ),
+        Cell(
+            why="tray-split draft MLP of 1 to 16 requests per rank",
+            spec=dict(channels=("mlp_rows", "mlp_parts"), width=8, group=4, requests=(1, 11, 16)),
+        ),
     )
 
     note = """
     Every member of a group makes the same calls with the same shapes in the same order. A returned
     view lives in this rank's buffer until the channel's next call. A member can write a peer's
     region for a call only after it received that peer's data of the call before: each rows call
-    is followed by its columns call, and a collective of all 16 ranks separates head calls of
-    different groups.
+    is followed by its columns or blocks call, and a collective of all 16 ranks separates head
+    calls of different groups.
     """
 
     def __call__(
@@ -373,7 +383,8 @@ class ErgoShardExchange(OpWrapper):
                 dst_block=shard,
             )
             return exchange.views[channel][:n]
-        n = src.shape[0]
+        # Rows travel as one block per member: all of them (gather) or the member's share (blocks).
+        n = src.shape[0] if layout == "gather" else src.shape[0] // group
         words = n * HIDDEN // 4
         _send(
             exchange,
@@ -382,13 +393,14 @@ class ErgoShardExchange(OpWrapper):
             first,
             group,
             programs=_programs(group, layout),
-            src_block=0,
+            src_block=0 if layout == "gather" else words,
             rows=1,
             cols=words,
             dst_row=0,
             dst_block=words,
         )
-        return exchange.views[channel][: group * n]
+        received = exchange.views[channel][: group * n]
+        return received if layout == "gather" else received.view(group, n, HIDDEN)
 
     def reference(
         self,
@@ -398,13 +410,15 @@ class ErgoShardExchange(OpWrapper):
         first: int,
         group: int,
     ) -> torch.Tensor:
-        """`src` holds the inputs of the group in member order. The result is what NCCL's all-gather,
-        or its all-to-all and the column transpose, give this rank."""
-        if CHANNELS[channel].layout == "gather":
+        """`src` holds the inputs of the group in member order. The result is what NCCL gives this
+        rank: the all-gather, the all-to-all with the column transpose, or the all-to-all."""
+        layout = CHANNELS[channel].layout
+        if layout == "gather":
             return torch.cat(tuple(src))
         member = exchange.rank - first
         n = src[0].shape[0] // group
-        return torch.cat(tuple(s[member * n : (member + 1) * n] for s in src), dim=1)
+        blocks = tuple(s[member * n : (member + 1) * n] for s in src)
+        return torch.cat(blocks, dim=1) if layout == "columns" else torch.stack(blocks)
 
     def is_valid(
         self, exchange: ShardExchange, channel: str, src: torch.Tensor, first: int, group: int
@@ -416,9 +430,12 @@ class ErgoShardExchange(OpWrapper):
         assert src.ndim == 2 and src.dtype == spec.dtype
         if spec.layout == "gather":
             assert src.shape[1] == HIDDEN and 0 < group * src.numel() * 2 <= spec.nbytes
-        else:
+        elif spec.layout == "columns":
             assert src.shape[1] * group == VOCAB and src.shape[0] % group == 0
             assert 0 < src.shape[0] // group * VOCAB * 4 <= spec.nbytes
+        else:
+            assert src.shape[1] == HIDDEN and src.shape[0] % group == 0
+            assert 0 < src.numel() * 2 <= spec.nbytes
 
 
 ergo_shard_exchange = ErgoShardExchange()

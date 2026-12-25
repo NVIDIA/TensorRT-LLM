@@ -431,8 +431,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   `cuda_graph_config.sampling_variants` list without `temperature_only` keep
   every TP8 step on the replicated path.
 * DP16 can shard projections for uniform captured batches with direct
-  expert exchange. It splits the draft MLP within each tray for 1–10,
-  14 or 16 requests per rank. For these batches with multiple requests,
+  expert exchange. It splits the draft MLP within each tray for 1–16
+  requests per rank. For these batches with multiple requests,
   one batched matrix multiplication computes the gate and up projections
   from views of the same weights.
   For up to 16 requests, the five draft layers can share one expanded page
@@ -440,8 +440,10 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   With penalties enabled and `acceptance_rate_window_size` unset or zero,
   the target and drafter can also split the vocabulary projection.
   Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.
-  On one NVLink fabric, the ranks exchange these rows and vocabulary shards
-  through about 230 MB of peer memory per rank instead of NCCL.
+  On one NVLink fabric, the split projections exchange their rows, vocabulary
+  shards and partial sums through peer memory: about 230 MB per rank for the
+  vocabulary projection and 17 MB for the draft MLP. Without peer memory, they
+  use NCCL, and the draft MLP splits only for 1–10, 14 or 16 requests.
   While the target logits move between ranks, a side stream projects the
   captured target rows and their context K/V for the drafter.
   Leave `TRTLLM_FORCE_COMM_METHOD` unset to allow these MPI paths.

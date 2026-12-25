@@ -182,10 +182,17 @@ def bind_projections(drafter: GQADSparkForCausalLM, *, enable_pdl: bool) -> _Pro
     return context
 
 
-def prepare_draft_mlp(
-    draft: GQADSparkForCausalLM, mapping: Mapping
-) -> Callable[[GatedMLP, torch.Tensor], torch.Tensor] | None:
-    """Split five replicated draft MLPs across four ranks sharing a local NVLink group."""
+@dataclass(frozen=True)
+class DraftMLPSplit:
+    """The tray-split draft MLP and the requests per rank of the decode graphs it serves."""
+
+    project: Callable[[GatedMLP, torch.Tensor], torch.Tensor]
+    batches: frozenset[int]
+
+
+def prepare_draft_mlp(draft: GQADSparkForCausalLM, mapping: Mapping) -> DraftMLPSplit | None:
+    """Split five replicated draft MLPs across four ranks sharing a local NVLink group. The rows
+    and partial sums move through peer memory where every rank can set it up, else through NCCL."""
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
     from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
     from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
@@ -194,6 +201,12 @@ def prepare_draft_mlp(
     from tensorrt_llm._utils import mpi_disabled
 
     from ..ops.comm.ergo_reduce_scatter import ergo_reduce_scatter
+    from ..ops.comm.ergo_shard_exchange import (
+        MLP_CHANNELS,
+        MLP_REQUESTS,
+        create_exchange,
+        ergo_shard_exchange,
+    )
 
     def supported(mlp: GatedMLP) -> bool:
         if not isinstance(mlp, GatedMLP) or mlp.activation is not F.silu or mlp.split_gate_up:
@@ -227,6 +240,7 @@ def prepare_draft_mlp(
     )
     if not all(MnnvlMemory.get_comm(mapping).allgather(enabled)):
         return None
+    exchange = create_exchange(mapping, MLP_CHANNELS)
     start = mapping.rank // 4 * 4
     group = list(range(start, start + 4))
     part = mapping.rank - start
@@ -234,7 +248,10 @@ def prepare_draft_mlp(
     def project(mlp: GatedMLP, x: torch.Tensor) -> torch.Tensor:
         # Each request stays with its owner. The rank-local weight slices are views,
         # so eager execution can still use the full projections.
-        inputs = allgather(x, None, group)
+        if exchange is None:
+            inputs = allgather(x, None, group)
+        else:
+            inputs = ergo_shard_exchange(exchange, "mlp_rows", x, start, 4)
         pair = mlp.gate_up_proj.weight.view(2, 4, 4096, _HIDDEN)[:, part]
         if x.shape[0] == _BLOCK:
             # Preserve the single-request GEMM's rounding on the smaller row count.
@@ -252,8 +269,15 @@ def prepare_draft_mlp(
         del inputs, gate, up
         down = mlp.down_proj.weight[:, part * 4096 : (part + 1) * 4096]
         partial = F.linear(mid, down)
-        return ergo_reduce_scatter(partial, None, group, part)
+        if exchange is None:
+            return ergo_reduce_scatter(partial, None, group, part)
+        # The FP32 sum of the members' partials in member order, as ergo_reduce_scatter sums them.
+        parts = ergo_shard_exchange(exchange, "mlp_parts", partial, start, 4)
+        return parts.sum(dim=0, dtype=torch.float32).to(partial.dtype)
 
-    # Initialize the subgroup communicator before CUDA graph capture.
+    # Set up the transport (the NCCL subgroup communicator) before CUDA graph capture.
     project(layers[0].mlp, layers[0].mlp.down_proj.weight.new_zeros((_BLOCK, _HIDDEN)))
-    return project
+    if exchange is None:
+        return DraftMLPSplit(project, frozenset((*range(1, 11), 14, 16)))
+    # The peer-memory transport makes the split faster than the replicated MLP at every batch.
+    return DraftMLPSplit(project, frozenset(range(1, MLP_REQUESTS + 1)))
