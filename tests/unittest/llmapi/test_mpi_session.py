@@ -2095,6 +2095,7 @@ print("SCRIPT_DONE", flush=True)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
 def test_destructors_silent_after_module_teardown_at_exit() -> None:
     """A shut-down MpiPoolSession and FusedIpcQueue freed at exit write no traceback."""
     result = subprocess.run(  # nosec B603
