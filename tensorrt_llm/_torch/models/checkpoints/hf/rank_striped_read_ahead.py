@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import psutil
 
@@ -324,18 +324,20 @@ def _unescape_mountinfo_field(field: str) -> str:
 
 def _parse_cgroup_mounts(
     mountinfo_path: Path = Path("/proc/self/mountinfo"),
-) -> tuple[tuple[str, Path] | None, tuple[str, Path] | None, str]:
-    """Return ``(v2_mount, v1_memory_mount, status)`` from Linux ``mountinfo``.
+) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]], str]:
+    """Return ``(v2_mounts, v1_memory_mounts, status)`` from Linux ``mountinfo``.
 
-    Each mount entry is ``(fs_root, mount_point)``. ``status`` is ``"ok"``, ``"missing"``, or
-    ``"unreadable"``. Later mounts at the same mount point shadow earlier ones.
+    Each mount entry is ``(fs_root, mount_point)``, ordered by priority (host-root
+    ``fs_root == "/"`` first, then default mount path). ``status`` is ``"ok"``,
+    ``"missing"``, or ``"unreadable"``. Later mounts at the same mount point shadow
+    earlier ones.
     """
     try:
         lines = mountinfo_path.read_text().splitlines()
     except FileNotFoundError:
-        return None, None, "missing"
+        return [], [], "missing"
     except (OSError, UnicodeError):
-        return None, None, "unreadable"
+        return [], [], "unreadable"
     active_by_mp: dict[Path, tuple[str, str, set[str]]] = {}
     for line in lines:
         before_sep, sep, after_sep = line.partition(" - ")
@@ -354,38 +356,60 @@ def _parse_cgroup_mounts(
     def _mount_priority(mount_point: Path, fs_root: str, default_mp: Path) -> tuple[int, int]:
         return (1 if fs_root == "/" else 0, 1 if mount_point == default_mp else 0)
 
-    v2_mount: tuple[str, Path] | None = None
-    v2_prio = (-1, -1)
-    v1_memory_mount: tuple[str, Path] | None = None
-    v1_prio = (-1, -1)
+    v2_candidates: list[tuple[tuple[int, int], tuple[str, Path]]] = []
+    v1_candidates: list[tuple[tuple[int, int], tuple[str, Path]]] = []
     for mount_point, (fs_type, fs_root, super_opts) in active_by_mp.items():
         if fs_type == "cgroup2":
             prio = _mount_priority(mount_point, fs_root, Path("/sys/fs/cgroup"))
-            if prio > v2_prio:
-                v2_mount = (fs_root, mount_point)
-                v2_prio = prio
+            v2_candidates.append((prio, (fs_root, mount_point)))
         elif fs_type == "cgroup" and "memory" in super_opts:
             prio = _mount_priority(mount_point, fs_root, Path("/sys/fs/cgroup/memory"))
-            if prio > v1_prio:
-                v1_memory_mount = (fs_root, mount_point)
-                v1_prio = prio
-    return v2_mount, v1_memory_mount, "ok"
+            v1_candidates.append((prio, (fs_root, mount_point)))
+    v2_candidates.sort(key=lambda item: item[0], reverse=True)
+    v1_candidates.sort(key=lambda item: item[0], reverse=True)
+    return (
+        [entry for _, entry in v2_candidates],
+        [entry for _, entry in v1_candidates],
+        "ok",
+    )
 
 
-def _read_cgroup_stat_field(stat_path: Path, field_name: str) -> int | None:
+def _read_cgroup_stat_field_state(stat_path: Path, field_name: str) -> tuple[str, int | None]:
+    """Read a non-negative integer field from ``memory.stat``, distinguishing missing vs unreadable."""
     try:
         lines = stat_path.read_text().splitlines()
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None
     except (OSError, UnicodeError):
-        return None
+        return "unreadable", None
     for line in lines:
         name, _, value = line.partition(" ")
         if name == field_name:
             try:
                 parsed = int(value)
             except ValueError:
-                return None
-            return parsed if parsed >= 0 else None
-    return None
+                return "unreadable", None
+            return ("ok", parsed) if parsed >= 0 else ("unreadable", None)
+    return "missing", None
+
+
+def _resolve_cgroup_leaf(fs_root: str, mount_root: Path, rel_path: Path) -> tuple[str, Path | None]:
+    """Resolve the process's leaf directory under ``mount_root``, returning None if missing."""
+    canonical_root = _canonical_cgroup_path(fs_root, Path("."))
+    if canonical_root != "/":
+        fs_root_rel = _safe_relative_path(fs_root)
+        try:
+            stripped = rel_path.relative_to(fs_root_rel)
+        except ValueError:
+            stripped = None
+        if stripped is not None:
+            candidate = mount_root / stripped
+            if candidate.is_dir():
+                return canonical_root, candidate
+        candidate = mount_root / rel_path
+        return canonical_root, candidate if candidate.is_dir() else None
+    candidate = mount_root / rel_path
+    return canonical_root, candidate if candidate.is_dir() else None
 
 
 def _read_cgroup_limit_state(
@@ -416,6 +440,208 @@ def _canonical_cgroup_path(fs_root: str, rel_from_mount: Path) -> str:
     combined = base / rel_from_mount if str(rel_from_mount) not in ("", ".") else base
     parts = [part for part in combined.parts if part not in ("", ".")]
     return "/" + "/".join(parts) if parts else "/"
+
+
+class _CgroupMountInspection(NamedTuple):
+    verified: bool
+    unreadable_limit: bool
+    ancestors: tuple[tuple[str, str], ...]
+    constraints: tuple[CgroupMemoryConstraint, ...]
+    readable_memory_files: int
+    mount_root: Path
+
+
+def _inspect_cgroup_mount(
+    kind: str,
+    fs_root: str,
+    mount_root: Path,
+    canonical_root: str,
+    leaf: Path,
+    unified: bool,
+) -> _CgroupMountInspection:
+    """Inspect one visible cgroup mount from ``leaf`` up to ``mount_root``."""
+    verified = True
+    unreadable_limit = False
+    readable_memory_files = 0
+    ancestors: list[tuple[str, str]] = []
+    constraints: list[CgroupMemoryConstraint] = []
+    seen_ancestors: set[tuple[str, str]] = set()
+
+    if canonical_root != "/":
+        # Non-root bind mount hides ancestors above fs_root; still inspect visible ancestors
+        # so tighter/unreadable limits within or above the container mount fail closed.
+        verified = False
+    elif unified:
+        # Per Linux cgroup v2 docs, the true host root never exposes memory.max/memory.high.
+        # Their presence at mount_root indicates a private cgroup namespace root remounted at
+        # "/", which hides parent limits outside the namespace.
+        if (mount_root / "memory.max").exists() or (mount_root / "memory.high").exists():
+            verified = False
+    if not unified:
+        # Unlike cgroup v2 (where host root lacks memory.max/memory.high), a private cgroup v1
+        # namespace root with unlimited limits is indistinguishable from the host root. Keep
+        # v1 unverified so multi-rank checks never split ranks by namespace-relative paths,
+        # while still enforcing all visible finite limits and hidden-ancestor checks.
+        verified = False
+        root_state, root_limit = _read_cgroup_limit_state(
+            mount_root / "memory.limit_in_bytes", unlimited_threshold=1 << 60
+        )
+        if root_state == "unreadable":
+            unreadable_limit = True
+        elif root_state in ("finite", "unlimited"):
+            readable_memory_files += 1
+        root_hier_state, root_hier = _read_cgroup_stat_field_state(
+            mount_root / "memory.stat", "hierarchical_memory_limit"
+        )
+        if root_hier_state == "unreadable":
+            unreadable_limit = True
+        elif (
+            root_hier_state == "ok"
+            and root_hier is not None
+            and root_hier < (1 << 60)
+            and (root_state != "finite" or (root_limit is not None and root_hier < root_limit))
+        ):
+            # A finite hierarchical_memory_limit tighter than mount_root's own limit proves
+            # a hidden finite ancestor above this mount whose sibling usage is unreadable.
+            unreadable_limit = True
+
+    v1_visible_min_limit: int | None = None
+    v1_leaf_hier_limit: int | None = None
+    for path in _walk_to_mount_root(leaf, mount_root):
+        rel_from_mount = path.relative_to(mount_root)
+        canonical = _canonical_cgroup_path(fs_root, rel_from_mount)
+        key = (kind, canonical)
+        if key in seen_ancestors:
+            continue
+        seen_ancestors.add(key)
+        ancestors.append(key)
+        if unified:
+            limit_states = (
+                _read_cgroup_limit_state(path / "memory.max"),
+                _read_cgroup_limit_state(path / "memory.high"),
+            )
+        else:
+            limit_states = (
+                _read_cgroup_limit_state(
+                    path / "memory.limit_in_bytes", unlimited_threshold=1 << 60
+                ),
+            )
+        readable_memory_files += sum(
+            1 for state, _ in limit_states if state in ("finite", "unlimited")
+        )
+        if any(state == "unreadable" for state, _ in limit_states):
+            verified = False
+            unreadable_limit = True
+            continue
+        finite_limits = [
+            val for state, val in limit_states if state == "finite" and val is not None
+        ]
+        if not unified and finite_limits:
+            min_here = min(finite_limits)
+            v1_visible_min_limit = (
+                min_here if v1_visible_min_limit is None else min(v1_visible_min_limit, min_here)
+            )
+        if not unified and path == leaf:
+            leaf_hier_state, leaf_hier = _read_cgroup_stat_field_state(
+                path / "memory.stat", "hierarchical_memory_limit"
+            )
+            if leaf_hier_state == "unreadable":
+                verified = False
+                unreadable_limit = True
+            elif leaf_hier_state == "ok" and leaf_hier is not None and leaf_hier < (1 << 60):
+                v1_leaf_hier_limit = leaf_hier
+        if not finite_limits:
+            if canonical != "/":
+                if unified:
+                    cur_present = (path / "memory.current").exists()
+                    if cur_present:
+                        readable_memory_files += 1
+                        if limit_states[0][0] == "missing":
+                            # memory.current proves the v2 memory controller is enabled here,
+                            # so a missing memory.max indicates an incomplete/masked view.
+                            verified = False
+                            unreadable_limit = True
+                elif all(state == "missing" for state, _ in limit_states):
+                    verified = False
+                    unreadable_limit = True
+            continue
+        cur_file = path / ("memory.current" if unified else "memory.usage_in_bytes")
+        cur_state, current = _read_cgroup_limit_state(cur_file)
+        if cur_state != "finite" or current is None:
+            verified = False
+            unreadable_limit = True
+            continue
+        readable_memory_files += 1
+        reclaimable = _reclaimable_file_cache(path / "memory.stat", unified)
+        if reclaimable is None:
+            verified = False
+            reclaimable = 0
+        elif unified:
+            protected = _protected_file_cache(path)
+            if protected is None:
+                verified = False
+                reclaimable = 0
+            else:
+                reclaimable -= protected
+        in_use = max(0, current - max(0, reclaimable))
+        avail = min(max(0, limit - in_use) for limit in finite_limits)
+        hard_avail = min(max(0, limit - current) for limit in finite_limits)
+        constraints.append(
+            CgroupMemoryConstraint(
+                key=key,
+                available_bytes=avail,
+                hard_available_bytes=hard_avail,
+            )
+        )
+    if (
+        not unified
+        and v1_leaf_hier_limit is not None
+        and (v1_visible_min_limit is None or v1_leaf_hier_limit < v1_visible_min_limit)
+    ):
+        # A tighter hierarchical_memory_limit proves a finite ancestor exists outside this
+        # mount whose combined usage (including siblings) cannot be observed; fail closed
+        # rather than fabricating headroom from leaf usage alone.
+        verified = False
+        unreadable_limit = True
+
+    return _CgroupMountInspection(
+        verified=verified,
+        unreadable_limit=unreadable_limit,
+        ancestors=tuple(ancestors),
+        constraints=tuple(constraints),
+        readable_memory_files=readable_memory_files,
+        mount_root=mount_root,
+    )
+
+
+def _cgroup_mount_rank(
+    inspection: _CgroupMountInspection, default_mp: Path
+) -> tuple[int, int, int, int, int, int, str]:
+    """Order-independent preference key across alias mounts for the same cgroup hierarchy.
+
+    Tier 2: readable view with at least one observed memory controller file (preferring views
+    with finite constraints, verified host-root visibility, fuller coverage, and tighter hard
+    headroom).
+    Tier 1: unreadable view (fails closed rather than letting an empty decoy mount mask errors).
+    Tier 0: readable view with zero memory files (selected only when no mount exposes any memory
+    controller file, e.g. a legitimate cgroup2 subtree without the memory controller enabled).
+    """
+    if not inspection.unreadable_limit and inspection.readable_memory_files > 0:
+        tier = 2
+    elif inspection.unreadable_limit:
+        tier = 1
+    else:
+        tier = 0
+    min_hard = min((c.hard_available_bytes for c in inspection.constraints), default=1 << 62)
+    return (
+        tier,
+        1 if inspection.constraints else 0,
+        1 if inspection.verified else 0,
+        inspection.readable_memory_files,
+        -min_hard,
+        1 if inspection.mount_root == default_mp else 0,
+        str(inspection.mount_root),
+    )
 
 
 def cgroup_memory_snapshot(
@@ -457,7 +683,7 @@ def cgroup_memory_snapshot(
         if "memory" in controllers.split(","):
             memory_raw = relative_path
 
-    v2_mount, v1_mount, mountinfo_status = _parse_cgroup_mounts(mountinfo_path)
+    v2_mounts, v1_mounts, mountinfo_status = _parse_cgroup_mounts(mountinfo_path)
     if mountinfo_status == "unreadable":
         return CgroupMemorySnapshot(phys_avail, (), (), False, True)
     if mountinfo_status != "ok" or (unified_raw is None and memory_raw is None):
@@ -469,11 +695,11 @@ def cgroup_memory_snapshot(
     verified = True
     unreadable_limit = False
 
-    hierarchies: list[tuple[str, str | None, tuple[str, Path] | None, bool]] = [
-        ("v2", unified_raw, v2_mount, True),
-        ("v1", memory_raw, v1_mount, False),
+    hierarchies: list[tuple[str, str | None, list[tuple[str, Path]], bool, Path]] = [
+        ("v2", unified_raw, v2_mounts, True, Path("/sys/fs/cgroup")),
+        ("v1", memory_raw, v1_mounts, False, Path("/sys/fs/cgroup/memory")),
     ]
-    for kind, raw_rel, mount_info, unified in hierarchies:
+    for kind, raw_rel, mount_candidates, unified, default_mp in hierarchies:
         if raw_rel is None:
             continue
         if _has_parent_traversal(raw_rel):
@@ -482,154 +708,39 @@ def cgroup_memory_snapshot(
             verified = False
             unreadable_limit = True
             continue
-        if mount_info is None:
+        if not mount_candidates:
             verified = False
             continue
-        fs_root, mount_root = mount_info
-        if _has_parent_traversal(fs_root):
+        rel_path = _safe_relative_path(raw_rel)
+        inspections: list[_CgroupMountInspection] = []
+        for cand_fs_root, cand_mount_root in mount_candidates:
+            if _has_parent_traversal(cand_fs_root):
+                continue
+            cand_canonical_root, cand_leaf = _resolve_cgroup_leaf(
+                cand_fs_root, cand_mount_root, rel_path
+            )
+            if cand_leaf is None:
+                continue
+            inspections.append(
+                _inspect_cgroup_mount(
+                    kind, cand_fs_root, cand_mount_root, cand_canonical_root, cand_leaf, unified
+                )
+            )
+        if not inspections:
+            # No visible mount contains this process's cgroup leaf directory (including broken
+            # alias mounts or missing container leaf); fail closed instead of falling back to
+            # mount_root.
             verified = False
             unreadable_limit = True
             continue
-        canonical_root = _canonical_cgroup_path(fs_root, Path("."))
-        rel_path = _safe_relative_path(raw_rel)
-        if canonical_root != "/":
-            # Non-root bind mount hides ancestors above fs_root; still inspect visible ancestors
-            # so unreadable limits within the container mount fail closed.
-            verified = False
-            fs_root_rel = _safe_relative_path(fs_root)
-            try:
-                stripped = rel_path.relative_to(fs_root_rel)
-                candidate_leaf = mount_root / stripped
-            except ValueError:
-                candidate_leaf = mount_root / rel_path
-            leaf = candidate_leaf if candidate_leaf.is_dir() else mount_root
-        else:
-            # Per Linux cgroup v2 docs, the true host root never exposes memory.max/memory.high.
-            # Their presence at mount_root indicates a private cgroup namespace root remounted at
-            # "/", which hides parent limits outside the namespace. Similarly, a cgroup v1 mount
-            # root with a finite memory.limit_in_bytes is a private namespace root, not host root.
-            if unified and (
-                (mount_root / "memory.max").exists() or (mount_root / "memory.high").exists()
-            ):
-                verified = False
-            elif not unified:
-                root_state, _ = _read_cgroup_limit_state(
-                    mount_root / "memory.limit_in_bytes", unlimited_threshold=1 << 60
-                )
-                if root_state == "finite":
-                    verified = False
-            leaf = mount_root / rel_path
-            if not leaf.is_dir():
-                verified = False
-                unreadable_limit = True
-                continue
-        if not leaf.is_dir():
-            verified = False
-            continue
-        v1_visible_min_limit: int | None = None
-        v1_leaf_hier_limit: int | None = None
-        v1_leaf_current: int | None = None
-        v1_leaf_in_use: int | None = None
-        v1_leaf_key: tuple[str, str] | None = None
-        for path in _walk_to_mount_root(leaf, mount_root):
-            rel_from_mount = path.relative_to(mount_root)
-            canonical = _canonical_cgroup_path(fs_root, rel_from_mount)
-            key = (kind, canonical)
-            if key in seen_ancestors:
-                continue
-            seen_ancestors.add(key)
-            ancestors.append(key)
-            if unified:
-                limit_states = (
-                    _read_cgroup_limit_state(path / "memory.max"),
-                    _read_cgroup_limit_state(path / "memory.high"),
-                )
-            else:
-                limit_states = (
-                    _read_cgroup_limit_state(
-                        path / "memory.limit_in_bytes", unlimited_threshold=1 << 60
-                    ),
-                )
-            if any(state == "unreadable" for state, _ in limit_states):
-                verified = False
-                unreadable_limit = True
-                continue
-            finite_limits = [
-                val for state, val in limit_states if state == "finite" and val is not None
-            ]
-            if not unified and finite_limits:
-                min_here = min(finite_limits)
-                v1_visible_min_limit = (
-                    min_here
-                    if v1_visible_min_limit is None
-                    else min(v1_visible_min_limit, min_here)
-                )
-            if not unified and path == leaf:
-                hier = _read_cgroup_stat_field(path / "memory.stat", "hierarchical_memory_limit")
-                if hier is not None and hier < (1 << 60):
-                    v1_leaf_hier_limit = hier
-                    v1_leaf_key = key
-            if not finite_limits:
-                if canonical != "/" and all(state == "missing" for state, _ in limit_states):
-                    if not unified or (path / "memory.current").exists():
-                        verified = False
-                        unreadable_limit = True
-                if not unified and path == leaf and v1_leaf_hier_limit is not None:
-                    cur_state, current = _read_cgroup_limit_state(path / "memory.usage_in_bytes")
-                    if cur_state == "finite" and current is not None:
-                        reclaimable = _reclaimable_file_cache(path / "memory.stat", False) or 0
-                        v1_leaf_current = current
-                        v1_leaf_in_use = max(0, current - max(0, reclaimable))
-                continue
-            cur_file = path / ("memory.current" if unified else "memory.usage_in_bytes")
-            cur_state, current = _read_cgroup_limit_state(cur_file)
-            if cur_state != "finite" or current is None:
-                verified = False
-                unreadable_limit = True
-                continue
-            reclaimable = _reclaimable_file_cache(path / "memory.stat", unified)
-            if reclaimable is None:
-                verified = False
-                reclaimable = 0
-            elif unified:
-                protected = _protected_file_cache(path)
-                if protected is None:
-                    verified = False
-                    reclaimable = 0
-                else:
-                    reclaimable -= protected
-            in_use = max(0, current - max(0, reclaimable))
-            if not unified and path == leaf:
-                v1_leaf_current = current
-                v1_leaf_in_use = in_use
-            avail = min(max(0, limit - in_use) for limit in finite_limits)
-            hard_avail = min(max(0, limit - current) for limit in finite_limits)
-            constraints.append(
-                CgroupMemoryConstraint(
-                    key=key,
-                    available_bytes=avail,
-                    hard_available_bytes=hard_avail,
-                )
-            )
-        if (
-            not unified
-            and v1_leaf_hier_limit is not None
-            and (v1_visible_min_limit is None or v1_leaf_hier_limit < v1_visible_min_limit)
-        ):
-            # A tighter hierarchical_memory_limit proves a finite ancestor exists outside this mount.
-            verified = False
-            if (
-                v1_leaf_key is not None
-                and v1_leaf_current is not None
-                and v1_leaf_in_use is not None
-            ):
-                constraints.append(
-                    CgroupMemoryConstraint(
-                        key=v1_leaf_key,
-                        available_bytes=max(0, v1_leaf_hier_limit - v1_leaf_in_use),
-                        hard_available_bytes=max(0, v1_leaf_hier_limit - v1_leaf_current),
-                    )
-                )
+        best = max(inspections, key=lambda insp: _cgroup_mount_rank(insp, default_mp))
+        verified = verified and best.verified
+        unreadable_limit = unreadable_limit or best.unreadable_limit
+        for key in best.ancestors:
+            if key not in seen_ancestors:
+                seen_ancestors.add(key)
+                ancestors.append(key)
+        constraints.extend(best.constraints)
 
     return CgroupMemorySnapshot(
         host_available=phys_avail,

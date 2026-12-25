@@ -776,21 +776,13 @@ class TestDiskWriteBehindHostBudget:
 
         last_impl_ctor: list[MagicMock] = []
 
-        def _build_manager(cfg: KvCacheConfig, layers=None, base_config_fn=None):
-            fake_impl = MagicMock()
-            fake_impl.buffer_grouping = [[BufferId(kv2.LayerId(0), kv2.Role.KEY)]]
-            fake_impl.pool_group_descs = []
-            fake_impl.get_layer_group_id.side_effect = lambda _: 0
-            fake_impl.get_quota.side_effect = lambda lvl: (
-                int(cfg.host_cache_size or 0)
-                if lvl == kv2.CACHE_LEVEL1
-                else int(cfg.max_gpu_total_bytes or 0)
-            )
-            fake_impl.committed_bytes.return_value = 0
-            impl_ctor = MagicMock(return_value=fake_impl)
-            last_impl_ctor[:] = [impl_ctor]
-            monkeypatch.setattr(kv2, "KVCacheManagerPy", impl_ctor)
-            monkeypatch.setattr(kv2, "IndexMapper", MagicMock())
+        def _build_manager(
+            cfg: KvCacheConfig,
+            layers=None,
+            base_config_fn=None,
+            sparse_kv_offload_config=None,
+            sparse_batch_buffer_bytes=None,
+        ):
             built_layers = (
                 layers
                 if layers is not None
@@ -801,50 +793,84 @@ class TestDiskWriteBehindHostBudget:
                     )
                 ]
             )
-            monkeypatch.setattr(
-                kv2.KVCacheManagerV2,
-                "_build_base_config",
-                base_config_fn
-                if base_config_fn is not None
-                else (
-                    lambda self, _cfg, *, tokens_per_block, cache_tiers: kv2.KVCacheManagerConfigPy(
-                        tokens_per_block=tokens_per_block,
-                        cache_tiers=cache_tiers,
-                        layers=built_layers,
+            fake_impl = MagicMock()
+            fake_impl.buffer_grouping = [
+                [
+                    BufferId(layer.layer_id, buf.role)
+                    for layer in built_layers
+                    for buf in layer.buffers
+                ]
+            ]
+            fake_impl.pool_group_descs = []
+            fake_impl.get_layer_group_id.side_effect = lambda _: 0
+            fake_impl.get_quota.side_effect = lambda lvl: (
+                int(cfg.host_cache_size or 0)
+                if lvl == kv2.CACHE_LEVEL1
+                else int(cfg.max_gpu_total_bytes or 0)
+            )
+            fake_impl.committed_bytes.return_value = 0
+            fake_impl.sparse_backing_medium.return_value = None
+            fake_impl.get_num_bytes.return_value = 0
+            impl_ctor = MagicMock(return_value=fake_impl)
+            last_impl_ctor[:] = [impl_ctor]
+            with monkeypatch.context() as local_mp:
+                local_mp.setattr(kv2, "KVCacheManagerPy", impl_ctor)
+                local_mp.setattr(kv2, "IndexMapper", MagicMock())
+                local_mp.setattr(
+                    kv2.KVCacheManagerV2,
+                    "_build_base_config",
+                    base_config_fn
+                    if base_config_fn is not None
+                    else (
+                        lambda self,
+                        _cfg,
+                        *,
+                        tokens_per_block,
+                        cache_tiers: kv2.KVCacheManagerConfigPy(
+                            tokens_per_block=tokens_per_block,
+                            cache_tiers=cache_tiers,
+                            layers=built_layers,
+                        )
+                    ),
+                )
+                local_mp.setattr(
+                    kv2.KVCacheManagerV2, "_build_cache_config", lambda self, config: config
+                )
+                local_mp.setattr(
+                    kv2.KVCacheManagerV2,
+                    "get_num_available_tokens",
+                    lambda self, **kw: 128,
+                )
+                local_mp.setattr(
+                    kv2.KVCacheManagerV2, "_prepare_page_table_tensor", lambda self, *a, **kw: None
+                )
+                local_mp.setattr(
+                    kv2.KVCacheManagerV2,
+                    "_log_kv_cache_pool_lifecycle_mapping",
+                    lambda self: None,
+                )
+                local_mp.setattr(kv2.KVCacheManagerV2, "_reserve_guard_page", lambda self: None)
+                if sparse_batch_buffer_bytes is not None:
+                    local_mp.setattr(
+                        kv2.KVCacheManagerV2,
+                        "_get_sparse_batch_buffer_bytes",
+                        lambda self, *a, **kw: sparse_batch_buffer_bytes,
                     )
-                ),
-            )
-            monkeypatch.setattr(
-                kv2.KVCacheManagerV2, "_build_cache_config", lambda self, config: config
-            )
-            monkeypatch.setattr(
-                kv2.KVCacheManagerV2,
-                "get_num_available_tokens",
-                lambda self, **kw: 128,
-            )
-            monkeypatch.setattr(
-                kv2.KVCacheManagerV2, "_prepare_page_table_tensor", lambda self, *a, **kw: None
-            )
-            monkeypatch.setattr(
-                kv2.KVCacheManagerV2,
-                "_log_kv_cache_pool_lifecycle_mapping",
-                lambda self: None,
-            )
-            monkeypatch.setattr(kv2.KVCacheManagerV2, "_reserve_guard_page", lambda self: None)
-            mgr = kv2.KVCacheManagerV2(
-                cfg,
-                CacheType.SELFKONLY,
-                num_layers=1,
-                num_kv_heads=1,
-                head_dim=1,
-                tokens_per_block=32,
-                max_seq_len=128,
-                max_batch_size=1,
-                mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
-                dtype=DataType.HALF,
-                vocab_size=16,
-                execution_stream=MagicMock(),
-            )
+                mgr = kv2.KVCacheManagerV2(
+                    cfg,
+                    CacheType.SELFKONLY,
+                    num_layers=1,
+                    num_kv_heads=1,
+                    head_dim=1,
+                    tokens_per_block=32,
+                    max_seq_len=128,
+                    max_batch_size=1,
+                    mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+                    dtype=DataType.HALF,
+                    vocab_size=16,
+                    execution_stream=MagicMock(),
+                    sparse_kv_offload_config=sparse_kv_offload_config,
+                )
             return mgr, impl_ctor
 
         for disk_kwargs, extra_transfer in (
@@ -959,51 +985,60 @@ class TestDiskWriteBehindHostBudget:
                 assert donor_starts == []
                 last_impl_ctor[0].assert_not_called()
 
-        # 3c. Explicit sparse host_history_size + batch staging on a diskless manager beside
-        #     8 GiB live write-behind with 12 GiB free: exercise real KVCacheManagerV2.__init__
-        #     so 7 GiB history + 1 GiB host and 3 GiB history + 128 MiB staging + 1 GiB host
-        #     both reject before native pool allocation, while 2 GiB + 128 MiB + 1 GiB succeeds.
+        # 3c. Real SparseKvCacheOffloadConfig validation, _plan_host_history_budget, unequal
+        #     device vs host batch staging (16 MiB device / 8 MiB host), and native
+        #     host_sparse_pool_quota forwarding beside 8 GiB live write-behind with 12 GiB free
+        #     (I5-B8): 7 GiB history + 1 GiB host rejects (16.00GiB > 12.00GiB) with 0 native
+        #     calls, while 3 GiB history + 1 GiB host passes and forwards 3 GiB - 8 MiB.
+        from tensorrt_llm.llmapi.llm_args import SparseKvCacheOffloadConfig
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import SparseCacheConfig
+
         monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (8 * GiB, 1, 0))
+        monkeypatch.setattr(kv2, "sparse_arena_bytes", lambda _cfg, _leases: 0)
+        monkeypatch.setattr(kv2, "sparse_history_floor_bytes", lambda *a, **kw: 0)
+        monkeypatch.setattr(kv2, "sparse_history_bytes_per_block", lambda _layers: 1)
         avail[0] = 12 * GiB
-        for history_gib, staging_mib, expect_ok in ((7, 0, False), (3, 128, False), (2, 128, True)):
+        sparse_layers = [
+            kv2.AttentionLayerConfig(
+                layer_id=kv2.LayerId(0),
+                buffers=[
+                    kv2.BufferConfig(role=kv2.Role.KEY, size=128, is_sparse=True),
+                    kv2.BufferConfig(role=kv2.Role.VALUE, size=128),
+                ],
+                sparse_cache=SparseCacheConfig(
+                    num_selected_blocks=1, max_cached_units=2, unit_tokens=32
+                ),
+            )
+        ]
+        for history_gib, expect_ok in ((7, False), (3, True)):
             cfg_sp = KvCacheConfig(
                 use_kv_cache_manager_v2=True,
-                max_gpu_total_bytes=16 * MiB,
+                max_gpu_total_bytes=64 * MiB,
                 host_cache_size=1 * GiB,
                 enable_block_reuse=False,
             )
-
-            def _set_sparse_budget(
-                self,
-                _cfg,
-                *,
-                tokens_per_block,
-                cache_tiers,
-                h_gib=history_gib,
-                s_mib=staging_mib,
-            ):
-                self._host_history_budget = h_gib * GiB
-                self._sparse_batch_staging_bytes = s_mib * MiB
-                return kv2.KVCacheManagerConfigPy(
-                    tokens_per_block=tokens_per_block,
-                    cache_tiers=cache_tiers,
-                    layers=[
-                        kv2.AttentionLayerConfig(
-                            layer_id=kv2.LayerId(0),
-                            buffers=[kv2.BufferConfig(role=kv2.Role.KEY, size=128)],
-                        )
-                    ],
-                )
-
+            offload_cfg = SparseKvCacheOffloadConfig(host_history_size=history_gib * GiB)
             if expect_ok:
-                mgr_sp, impl_ctor = _build_manager(cfg_sp, base_config_fn=_set_sparse_budget)
+                mgr_sp, impl_ctor = _build_manager(
+                    cfg_sp,
+                    layers=sparse_layers,
+                    sparse_kv_offload_config=offload_cfg,
+                    sparse_batch_buffer_bytes=(16 * MiB, 8 * MiB),
+                )
                 try:
                     impl_ctor.assert_called_once()
+                    native_cfg = impl_ctor.call_args.args[0]
+                    assert native_cfg.host_sparse_pool_quota == 3 * GiB - 8 * MiB
                 finally:
                     kv2._unregister_live_host_tier_quota(mgr_sp)
             else:
-                with pytest.raises(ValueError, match="offloaded history"):
-                    _build_manager(cfg_sp, base_config_fn=_set_sparse_budget)
+                with pytest.raises(ValueError, match=r"16\.00GiB.*7\.00GiB offloaded history"):
+                    _build_manager(
+                        cfg_sp,
+                        layers=sparse_layers,
+                        sparse_kv_offload_config=offload_cfg,
+                        sparse_batch_buffer_bytes=(16 * MiB, 8 * MiB),
+                    )
                 last_impl_ctor[0].assert_not_called()
 
         # 3d. GPU-only manager with sparse host-backed pools (no CACHE_LEVEL1): uncommitted
@@ -2386,3 +2421,340 @@ class TestDiskWriteBehindHostBudget:
             else:
                 assert res[1] == ("RuntimeError", "limits scalar probe")
             assert res[0][0] == "RuntimeError" and "another rank" in res[0][1]
+
+    def test_round7_cgroup_aliases_v1_hier_mooncake_page_table_and_resize_sync(
+        self, monkeypatch, tmp_path
+    ):
+        import threading
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.models.checkpoints.hf.rank_striped_read_ahead import (
+            cgroup_memory_snapshot,
+        )
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        MiB = 1 << 20
+        single = SimpleNamespace(rank=0, world_size=1, local_rank=0)
+
+        # 1. Order-independent multi-mount cgroup v2 alias selection (I1-B2): AB == BA across
+        #    normal, missing memory.max, invalid memory.max, and missing memory.current aliases,
+        #    plus legitimate v2 subtree without memory controller enabled.
+        for case in ("ok", "missing", "invalid", "usage"):
+            case_dir = tmp_path / f"cg_alias_{case}"
+            mp_a, mp_b = case_dir / "a", case_dir / "b"
+            (mp_a / "team" / "x").mkdir(parents=True)
+            (mp_b / "team" / "x").mkdir(parents=True)
+            (mp_b / "team" / "memory.max").write_text("8192\n")
+            (mp_b / "team" / "memory.current").write_text("0\n")
+            (mp_b / "team" / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
+            if case == "ok":
+                (mp_a / "team" / "memory.max").write_text("8192\n")
+                (mp_a / "team" / "memory.current").write_text("0\n")
+                (mp_a / "team" / "memory.stat").write_text("active_file 0\ninactive_file 0\n")
+            elif case == "invalid":
+                (mp_a / "team" / "memory.max").write_text("corrupt\n")
+                (mp_a / "team" / "memory.current").write_text("0\n")
+            elif case == "usage":
+                (mp_a / "team" / "memory.max").write_text("8192\n")
+            proc_cg = case_dir / "cgroup"
+            proc_cg.write_text("0::/team/x\n")
+            line_a = f"10 1 0:20 / {mp_a} ro - cgroup2 cgroup2 rw\n"
+            line_b = f"11 1 0:20 / {mp_b} ro - cgroup2 cgroup2 rw\n"
+            snaps = []
+            for lines in (line_a + line_b, line_b + line_a):
+                mi = case_dir / "mountinfo"
+                mi.write_text(lines)
+                snaps.append(
+                    cgroup_memory_snapshot(
+                        mountinfo_path=mi, cgroup_proc_path=proc_cg, host_available=32 * GiB
+                    )
+                )
+            assert snaps[0] == snaps[1], case
+            assert snaps[0].verified is True and snaps[0].unreadable_limit is False
+            assert [(c.key, c.hard_available_bytes) for c in snaps[0].constraints] == [
+                (("v2", "/team"), 8192)
+            ]
+
+        # Legitimate v2 subtree with no memory.* files stays readable with empty constraints.
+        no_mem = tmp_path / "cg_no_mem"
+        (no_mem / "sub").mkdir(parents=True)
+        (no_mem / "cg").write_text("0::/sub\n")
+        (no_mem / "mi").write_text(f"10 1 0:20 / {no_mem} ro - cgroup2 cgroup2 rw\n")
+        no_mem_snap = cgroup_memory_snapshot(
+            mountinfo_path=no_mem / "mi", cgroup_proc_path=no_mem / "cg", host_available=32 * GiB
+        )
+        assert no_mem_snap.verified is True and no_mem_snap.unreadable_limit is False
+        assert no_mem_snap.constraints == ()
+
+        # 2. Missing leaf and cgroup v1 hidden ancestor hierarchical_memory_limit fail closed (I1-B3).
+        miss = tmp_path / "cg_miss"
+        miss.mkdir()
+        (miss / "cg").write_text("0::/absent/leaf\n")
+        (miss / "mi").write_text(f"10 1 0:20 / {miss} ro - cgroup2 cgroup2 rw\n")
+        miss_snap = cgroup_memory_snapshot(
+            mountinfo_path=miss / "mi", cgroup_proc_path=miss / "cg", host_available=32 * GiB
+        )
+        assert miss_snap.verified is False and miss_snap.unreadable_limit is True
+
+        v1_dir = tmp_path / "cg_v1_hier"
+        (v1_dir / "leaf").mkdir(parents=True)
+        (v1_dir / "memory.limit_in_bytes").write_text(f"{1 << 62}\n")
+        (v1_dir / "memory.stat").write_text(f"hierarchical_memory_limit {2 * GiB}\n")
+        (v1_dir / "leaf" / "memory.limit_in_bytes").write_text(f"{8 * GiB}\n")
+        (v1_dir / "leaf" / "memory.usage_in_bytes").write_text(f"{1 * GiB}\n")
+        (v1_dir / "leaf" / "memory.stat").write_text(
+            f"cache 0\nhierarchical_memory_limit {2 * GiB}\n"
+        )
+        (v1_dir / "cg").write_text("2:memory:/leaf\n")
+        (v1_dir / "mi").write_text(f"12 1 0:21 / {v1_dir} ro - cgroup cgroup rw,memory\n")
+        v1_snap = cgroup_memory_snapshot(
+            mountinfo_path=v1_dir / "mi", cgroup_proc_path=v1_dir / "cg", host_available=32 * GiB
+        )
+        assert v1_snap.verified is False and v1_snap.unreadable_limit is True
+
+        # 3. _effective_gpu_physical_bytes delegates to native hot_tier_min_quota_bytes (I1-B15).
+        fake_cfg = object()
+        seen_calls = []
+        monkeypatch.setattr(
+            kv2._introspection,
+            "hot_tier_min_quota_bytes",
+            lambda cfg, grain, nd: (seen_calls.append((cfg, grain, nd)), 96 * MiB)[1],
+            raising=False,
+        )
+        assert (
+            kv2._effective_gpu_physical_bytes(
+                32 * MiB, granularity=2 * MiB, num_domains=2, config=fake_cfg
+            )
+            == 96 * MiB
+        )
+        assert seen_calls == [(fake_cfg, 2 * MiB, 2)]
+
+        # 4. Integrated GPU extra_device_bytes charges sparse arenas + reserved bytes only on
+        #    integrated devices (I1-P1).
+        monkeypatch.setattr(kv2, "_read_cgroup_memory_snapshot", lambda: None)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(6 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        assert (
+            kv2._check_disk_write_behind_host_budget(
+                2 * GiB,
+                0,
+                0,
+                single,
+                gpu_quota=2 * GiB,
+                gpu_quota_is_physical=True,
+                extra_device_bytes=3 * GiB,
+                shares_device_memory=False,
+            )
+            == 2 * GiB
+        )
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            kv2._check_disk_write_behind_host_budget(
+                2 * GiB,
+                0,
+                0,
+                single,
+                gpu_quota=2 * GiB,
+                gpu_quota_is_physical=True,
+                extra_device_bytes=3 * GiB,
+                shares_device_memory=True,
+            )
+
+        # 5. Mooncake worker actual staging + runtime codec arena reject over-budget write-behind
+        #    BEFORE pinning any pool or arena, round per-pool torch/mmap buckets (3 MiB -> 4 MiB,
+        #    6 MiB -> 8 MiB), and stay strictly local (no conditional world collective) (I1-B16).
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as mc_worker
+
+        assert mc_worker.MooncakeStoreConnectorWorker._pinned_pool_upper_bound(3 * MiB) == 4 * MiB
+        assert (
+            mc_worker.MooncakeStoreConnectorWorker._pinned_pool_upper_bound(
+                6 * MiB, huge_page_fallback=True
+            )
+            == 8 * MiB
+        )
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (5 * GiB, 1, 0))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(6 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        w = object.__new__(mc_worker.MooncakeStoreConnectorWorker)
+        w._kv_cache_manager = None
+        w._host_tier_chain = False
+        w._mapping = SimpleNamespace(rank=0, world_size=4, local_rank=0)
+        w._config = SimpleNamespace(
+            role=SimpleNamespace(loads=True, saves=False),
+            stage_through_host=True,
+            staging_buffer_bytes=3 * MiB,
+            transfer_batch_size=1,
+            global_segment_size=0,
+        )
+        w._async_load = True
+        w._async_workers = 2
+        w._node_available_bytes = 64 * GiB
+        w._budgeted_staging = False
+        w._rank = 0
+        # Multi-rank mapping must NOT call Distributed.get (no conditional world collective).
+        monkeypatch.setattr(
+            kv2,
+            "Distributed",
+            SimpleNamespace(
+                get=lambda _m: (_ for _ in ()).throw(AssertionError("unexpected collective"))
+            ),
+        )
+        # 2 async workers * 1 GiB/page = 2 GiB actual > 1 GiB remaining beyond 5 GiB write-behind.
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            w._validate_write_behind_staging_headroom(2 * GiB)
+        # 512 MiB fits within 1 GiB remaining without touching Distributed.
+        w._validate_write_behind_staging_headroom(512 * MiB)
+
+        # 6. _estimate_page_table_replacement_bytes covers widening, shrinking quota, tighter
+        #    max_tokens, scale/offset tensors, and per-layer metadata while keeping (0, 0) when
+        #    width is provably unchanged (I1-B17).
+        pt_mgr = object.__new__(kv2.KVCacheManagerV2)
+        pt_mgr._ledger_tokens_per_block = 32
+        pt_mgr.max_seq_len = 1024
+        pt_mgr.max_blocks_per_seq = 32
+        pt_mgr.num_pools = 2
+        pt_mgr._index_mapper_capacity = 64
+        pt_mgr.max_beam_width = 1
+        pt_mgr.max_copy_beam_width = 1
+        pt_mgr._use_per_layer_page_tables = False
+        pt_mgr._get_max_blocks_per_seq = lambda seq: (seq + 31) // 32
+        scale_off = 2 * 2 * 4
+        assert pt_mgr._estimate_page_table_replacement_bytes(
+            1024, gpu_quota=4 * GiB, previous_gpu_quota=1 * GiB, max_tokens=None
+        ) == (0, 0)
+        wide_h, wide_d = pt_mgr._estimate_page_table_replacement_bytes(
+            2048, gpu_quota=4 * GiB, previous_gpu_quota=1 * GiB, max_tokens=None
+        )
+        wide_tbl = 2 * 64 * 1 * 2 * 64 * 4
+        assert wide_h == wide_tbl + scale_off and wide_d == 2 * wide_tbl
+        shrink_h, _ = pt_mgr._estimate_page_table_replacement_bytes(
+            1024, gpu_quota=512 * MiB, previous_gpu_quota=1 * GiB, max_tokens=None
+        )
+        assert shrink_h == 2 * 64 * 1 * 2 * 32 * 4 + scale_off
+        tight_h, _ = pt_mgr._estimate_page_table_replacement_bytes(
+            1024, gpu_quota=4 * GiB, previous_gpu_quota=1 * GiB, max_tokens=512
+        )
+        assert tight_h == 2 * 64 * 1 * 2 * 16 * 4 + scale_off
+        pt_mgr._use_per_layer_page_tables = True
+        pt_mgr.num_attention_op_pools = 3
+        pl_h, pl_d = pt_mgr._estimate_page_table_replacement_bytes(
+            2048, gpu_quota=4 * GiB, previous_gpu_quota=1 * GiB, max_tokens=None
+        )
+        pl_meta = 3 * 2 * (8 + 3 * 4)
+        assert pl_h == wide_tbl + scale_off + pl_meta
+        assert pl_d == wide_tbl + 3 * 64 * 1 * 2 * 64 * 4 + pl_meta
+
+        # 6b. Cgroup v1 unlimited mount root stays unverified so two ranks in different namespaces
+        #     seeing the same 8 GiB entity under different canonical paths (/tenant/job vs /job)
+        #     still sum node demand (12 GiB > 8 GiB) and reject (I1-B3).
+        v1_ns = tmp_path / "cg_v1_ns"
+        (v1_ns / "tenant" / "job").mkdir(parents=True)
+        for p, lim in (
+            (v1_ns, 1 << 62),
+            (v1_ns / "tenant", 1 << 62),
+            (v1_ns / "tenant" / "job", 8 * GiB),
+        ):
+            (p / "memory.limit_in_bytes").write_text(f"{lim}\n")
+            (p / "memory.usage_in_bytes").write_text("0\n")
+            (p / "memory.stat").write_text(
+                f"hierarchical_memory_limit {lim}\ntotal_inactive_file 0\ntotal_cache 0\n"
+                "total_dirty 0\ntotal_writeback 0\ntotal_shmem 0\n"
+            )
+        (v1_ns / "cg_host").write_text("2:memory:/tenant/job\n")
+        (v1_ns / "mi_host").write_text(f"12 1 0:21 / {v1_ns} ro - cgroup cgroup rw,memory\n")
+        v1_ok_snap = cgroup_memory_snapshot(
+            mountinfo_path=v1_ns / "mi_host",
+            cgroup_proc_path=v1_ns / "cg_host",
+            host_available=32 * GiB,
+        )
+        assert v1_ok_snap.verified is False and v1_ok_snap.unreadable_limit is False
+        assert v1_ok_snap.constraints[0].hard_available_bytes == 8 * GiB
+
+        # 7. Two-rank Stage B local_error propagation (I2-B2), _resize_tier_synced fatal poison
+        #    propagation, and _grow_host_tier_into_unpinned_history unequal current quota (I4-B4).
+        tls = threading.local()
+        monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
+        monkeypatch.setattr(kv2, "poison_reason", lambda: None)
+
+        def _stage_b_worker(i):
+            try:
+                kv2._resolve_host_memory_for_sizing(
+                    SimpleNamespace(rank=i, world_size=2, local_rank=i),
+                    local_debt=0,
+                    local_error=RuntimeError("mamba layer mismatch on rank 1") if i == 1 else None,
+                )
+                return ("ok", "")
+            except Exception as exc:
+                return (type(exc).__name__, str(exc))
+
+        sb_res = self._run_two_rank_comm(tls, _stage_b_worker)
+        assert sb_res[1] == ("RuntimeError", "mamba layer mismatch on rank 1")
+        assert sb_res[0][0] == "RuntimeError" and "another rank" in sb_res[0][1]
+
+        def _resize_fatal_worker(i):
+            def _bad_resize(_lvl, _q):
+                if i == 1:
+                    raise kv2.CorruptedError("shrink poisoned rank 1")
+                return True
+
+            impl = SimpleNamespace(resize=_bad_resize)
+            try:
+                kv2._resize_tier_synced(
+                    impl, kv2.GPU_LEVEL, 4 * GiB, SimpleNamespace(rank=i, world_size=2)
+                )
+                return ("ok", "")
+            except Exception as exc:
+                return (type(exc).__name__, str(exc))
+
+        rf_res = self._run_two_rank_comm(tls, _resize_fatal_worker)
+        assert all(kind == "CorruptedError" for kind, _ in rf_res), rf_res
+
+        # Unequal current host quotas across ranks (rank 0 at 8 GiB == target, rank 1 at 6 GiB)
+        # must stay synchronized in both grow and rollback without deadlocking.
+        for reject_rank1 in (False, True):
+            resize_log: list[list[int]] = [[], []]
+
+            def _unequal_grow_worker(i, rej=reject_rank1):
+                cur = 8 * GiB if i == 0 else 6 * GiB
+                q = [cur]
+
+                def _rsz(_lvl, target):
+                    resize_log[i].append(int(target))
+                    if rej and i == 1 and target > cur:
+                        return False
+                    q[0] = int(target)
+                    return True
+
+                m = object.__new__(kv2.KVCacheManagerV2)
+                m.mapping = SimpleNamespace(rank=i, world_size=2, local_rank=i)
+                m._host_history_budget = 4 * GiB
+                m._host_pinnable_bytes = 12 * GiB if i == 0 else 16 * GiB
+                m._sparse_batch_staging_bytes = 0
+                m._get_host_backed_pool_bytes = lambda: 4 * GiB
+                m.impl = SimpleNamespace(
+                    get_quota=lambda lvl: 16 * GiB if lvl == kv2.GPU_LEVEL else q[0],
+                    resize=_rsz,
+                )
+                m._grow_host_tier_into_unpinned_history()
+                return q[0]
+
+            monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+            monkeypatch.setattr(kv2, "_uncommitted_live_host_tier_bytes", lambda **_kw: 0)
+            g_res = self._run_two_rank_comm(tls, _unequal_grow_worker)
+            assert resize_log[0] == []
+            if reject_rank1:
+                assert g_res == [8 * GiB, 6 * GiB]
+                assert resize_log[1] == [8 * GiB, 6 * GiB]
+            else:
+                assert g_res == [8 * GiB, 8 * GiB]
+                assert resize_log[1] == [8 * GiB]

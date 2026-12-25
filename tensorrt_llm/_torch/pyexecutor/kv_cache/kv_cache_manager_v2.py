@@ -106,6 +106,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     CacheLevel,
     CacheTier,
     CacheTierConfig,
+    CorruptedError,
     DataRole,
     DiskCacheTierConfig,
     GpuCacheTierConfig,
@@ -138,6 +139,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     exact_div,
     gen_multimodal_cache_key_tokens,
     live_slab_bytes,
+    poison_reason,
     typed_range,
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskOOMError as KVCacheDiskOOMError
@@ -1296,6 +1298,52 @@ def _raise_on_every_rank(error: Optional[Exception], mapping: Mapping, what: str
         raise RuntimeError(f"{what} failed on another rank; see the other ranks' logs.")
 
 
+def _resize_tier_synced(
+    impl: KVCacheManagerPy,
+    level: CacheLevel,
+    target_quota: int,
+    mapping: Mapping,
+    *,
+    do_resize: bool = True,
+    release_scope: bool = False,
+) -> bool:
+    """Resize ``level`` across ranks, propagating any fatal exception or poison symmetrically.
+
+    Uses a 3-state ``allreduce(MIN)``: ``-1`` = fatal exception/poison, ``0`` = rejected,
+    ``1`` = succeeded. When any rank hits ``-1``, every rank raises without entering
+    mismatched follow-up collectives.
+    """
+    local_error: Optional[Exception] = None
+    local_ok = True
+    if do_resize:
+        try:
+            if release_scope:
+                with _host_memory_release_scope():
+                    local_ok = bool(impl.resize(level, target_quota))
+            else:
+                local_ok = bool(impl.resize(level, target_quota))
+        except Exception as error:
+            local_error = error
+            local_ok = False
+    local_poison = poison_reason()
+    if local_error is None and local_poison is not None:
+        local_error = CorruptedError(local_poison)
+        local_ok = False
+    local_code = -1 if local_error is not None else (1 if local_ok else 0)
+    code = (
+        int(Distributed.get(mapping).allreduce(local_code, op=ReduceOp.MIN))
+        if mapping.world_size > 1
+        else local_code
+    )
+    if code < 0:
+        if local_error is not None:
+            raise local_error
+        raise CorruptedError(
+            "KVCacheManagerV2 tier resize failed fatally on another rank; see peer logs."
+        )
+    return code == 1
+
+
 def _check_disk_tier_space_local(path: str, quota: int, local_ranks: int) -> Optional[str]:
     """Return an error string if ``path`` cannot fit ``quota * local_ranks``, else None."""
     try:
@@ -1684,21 +1732,6 @@ def _min_host_tier_quota_for_config(
     )
 
 
-def _min_gpu_tier_quota_for_config(
-    config: Optional[KVCacheManagerConfigPy], granularity: int, num_domains: int = 1
-) -> int:
-    """Minimum physical GPU bytes across hot pool groups of ``config`` on a shared-memory device."""
-    unit = max(1, int(num_domains)) * max(1, int(granularity))
-    if config is None:
-        return unit
-    # Hot pool groups separate by distinct (effectivePoolReusePolicy, page_bytes);
-    # reusing _cold_life_cycle_page_bytes yields the exact uncompressed page groups.
-    groups = set(_cold_life_cycle_page_bytes(config))
-    if not groups:
-        return unit
-    return sum(((page_bytes + unit - 1) // unit) * unit for _policy, page_bytes in groups)
-
-
 def _effective_gpu_physical_bytes(
     quota: int,
     *,
@@ -1721,15 +1754,12 @@ def _effective_gpu_physical_bytes(
     else:
         grain = int(granularity)
     unit = max(1, int(num_domains)) * max(1, grain)
-    floor_bytes = (
-        int(min_quota)
-        if min_quota > 0
-        else (
-            _min_gpu_tier_quota_for_config(config, grain, num_domains)
-            if config is not None
-            else unit
-        )
-    )
+    if min_quota > 0:
+        floor_bytes = int(min_quota)
+    elif config is not None:
+        floor_bytes = int(_introspection.hot_tier_min_quota_bytes(config, grain, num_domains))
+    else:
+        floor_bytes = unit
     rounded = ((int(quota) + unit - 1) // unit) * unit
     return max(floor_bytes, rounded)
 
@@ -1850,6 +1880,7 @@ def _gather_node_host_budget(
         ]
     ] = None,
     error_what: str = "KV cache host memory check",
+    local_only: bool = False,
 ) -> tuple[
     tuple[Any, ...],
     Optional[str],
@@ -1866,7 +1897,7 @@ def _gather_node_host_budget(
     is supplied, the final collective encodes ``0=OK / 1=FAIL / 2=RETRY_STALE`` via
     ``ReduceOp.MAX`` so stale-retry and fleet-wide error propagation share one collective.
     """
-    if mapping.world_size <= 1:
+    if local_only or mapping.world_size <= 1:
         payload: tuple[Any, ...] = ()
         limits = HostMemoryLimits(1, float("inf"), float("inf"))
         cg_snap = None
@@ -2011,6 +2042,7 @@ def _resolve_host_memory_for_sizing(
     pre_synced: bool = False,
     local_debt_fn: Optional[Callable[[bool], int]] = None,
     local_credit_fn: Optional[Callable[[bool], int]] = None,
+    local_error: Optional[Exception] = None,
 ) -> tuple[HostMemoryLimits, bool]:
     """Resolve effective per-host available memory for automatic sizing.
 
@@ -2034,6 +2066,8 @@ def _resolve_host_memory_for_sizing(
         return (d, c, bool(local_has_reservations or d > 0))
 
     if mapping.world_size <= 1:
+        if local_error is not None:
+            raise local_error
         (debt, credit, has_res), _, _, limits, cg_snap, _ = _gather_node_host_budget(
             mapping, _sample, read_cgroup_single_rank=has_local_adjustment
         )
@@ -2045,10 +2079,20 @@ def _resolve_host_memory_for_sizing(
             limits = HostMemoryLimits(limits.local_ranks, avail, limits.memlock_limit)
         return limits, has_res
 
-    if not pre_synced and not Distributed.get(mapping).allreduce(
-        int(has_local_adjustment), op=ReduceOp.MAX
-    ):
-        return _as_host_memory_limits(get_host_memory_limits(mapping)), False
+    if not pre_synced:
+        gate = 2 if local_error is not None else int(has_local_adjustment)
+        agreed = int(Distributed.get(mapping).allreduce(gate, op=ReduceOp.MAX))
+        if agreed == 2:
+            if local_error is not None:
+                raise local_error
+            raise RuntimeError(
+                "KV cache automatic host tier sizing failed on another rank; "
+                "see the other ranks' logs."
+            )
+        if agreed == 0:
+            return _as_host_memory_limits(get_host_memory_limits(mapping)), False
+    elif local_error is not None:
+        raise local_error
 
     (debt, credit, _has_res), host_id, entries, limits, cg_snap, cg_entries = (
         _gather_node_host_budget(mapping, _sample)
@@ -2117,6 +2161,7 @@ def _check_disk_write_behind_host_budget(
     gpu_quota_fn: Optional[Callable[[], int]] = None,
     gpu_config: Optional[KVCacheManagerConfigPy] = None,
     gpu_num_domains: int = 1,
+    extra_device_bytes: int = 0,
     shares_device_memory: Optional[bool] = None,
     unstarted_donor_bytes: int = 0,
     transfer_buffer_bytes: int = 0,
@@ -2129,6 +2174,7 @@ def _check_disk_write_behind_host_budget(
     self_committed_host_fn: Optional[Callable[[], int]] = None,
     pre_synced: bool = False,
     custom_codec_unbounded: bool = False,
+    local_only: bool = False,
 ) -> int:
     """Validate and resolve the process write-behind cap against available node host memory.
 
@@ -2136,14 +2182,15 @@ def _check_disk_write_behind_host_budget(
     requests positive write-behind or any co-located rank already holds an active
     positive write-behind reservation, using hard cgroup headroom (``limit - current``),
     visible cgroup caps even when unverified, and barrier-enveloped release epochs.
-    Raises ValueError on every rank together when admission fails.
+    Raises ValueError on every rank together when admission fails (or locally when
+    ``local_only=True`` avoids entering a conditional distributed collective).
     """
     wb_requested = requested_write_behind_bytes > 0
     process_cap, active_positive, _resident0 = _disk_write_behind_snapshot()
     has_live_wb = active_positive > 0 and process_cap > 0
     local_has_wb = wb_requested or has_live_wb
     if not pre_synced:
-        if mapping.world_size <= 1:
+        if local_only or mapping.world_size <= 1:
             if not local_has_wb:
                 return 0
         else:
@@ -2176,6 +2223,7 @@ def _check_disk_write_behind_host_budget(
     offload_charge = max(0, offload_pinned_bytes)
     donor_charge = max(0, unstarted_donor_bytes)
     transfer_charge = max(0, int(transfer_buffer_bytes))
+    extra_dev_charge = max(0, int(extra_device_bytes))
     warned_cap_mismatch = False
     state: dict[str, int] = {}
 
@@ -2223,7 +2271,7 @@ def _check_disk_write_behind_host_budget(
                 else _effective_gpu_physical_bytes(
                     raw_gpu, num_domains=gpu_num_domains, config=gpu_config
                 )
-            )
+            ) + extra_dev_charge
         else:
             device_charge = 0
         incoming = host_charge + offload_charge + device_charge + donor_charge + transfer_charge
@@ -2297,7 +2345,7 @@ def _check_disk_write_behind_host_budget(
     ) -> Optional[Exception]:
         required_this_rank, local_has_wb_now, rank_adds_demand, _ = payload
         local_ranks, mem_available = limits.local_ranks, limits.mem_available
-        if mapping.world_size > 1:
+        if mapping.world_size > 1 and not local_only:
             assert cg_entries is not None
             device_modes = {e[4] for e in entries if len(e) > 4}
             if len(device_modes) > 1:
@@ -2391,6 +2439,7 @@ def _check_disk_write_behind_host_budget(
         _sample_wb,
         evaluate_attempt=_evaluate_wb,
         error_what="KV cache disk write-behind host memory check",
+        local_only=local_only,
     )
     return state["effective_cap"]
 
@@ -5173,30 +5222,38 @@ class KVCacheManagerV2(BaseResourceManager):
                 has_custom_codec=auto_has_custom_codec,
             )
             auto_transfer_buf = 0
+            pre_sizing_error: Optional[Exception] = None
             if (auto_has_disk or auto_has_remote_level) and not auto_direct_fabric:
-                auto_remote_staging = (
-                    int(getattr(remote_config.level, "staging_buffer_size", 0) or 0)
-                    if auto_has_remote_level
-                    else 0
-                )
-                pre_cfg = self._build_manager_config(
-                    kv_cache_config,
-                    tokens_per_block=tokens_per_block,
-                    cache_tiers=cache_tiers,
-                )
-                est_transfer = _external_tier_transfer_buffer_bytes(
-                    pre_cfg,
-                    has_external_tier=True,
-                    remote_staging_bytes=auto_remote_staging,
-                    has_custom_codec=False,
-                )
-                auto_transfer_buf = (
-                    est_transfer
-                    if est_transfer is not None
-                    else max(auto_remote_staging, _NATIVE_DEFAULT_PAGE_STAGING_BYTES)
-                )
+                try:
+                    auto_remote_staging = (
+                        int(getattr(remote_config.level, "staging_buffer_size", 0) or 0)
+                        if auto_has_remote_level
+                        else 0
+                    )
+                    pre_cfg = self._build_manager_config(
+                        kv_cache_config,
+                        tokens_per_block=tokens_per_block,
+                        cache_tiers=cache_tiers,
+                    )
+                    est_transfer = _external_tier_transfer_buffer_bytes(
+                        pre_cfg,
+                        has_external_tier=True,
+                        remote_staging_bytes=auto_remote_staging,
+                        has_custom_codec=False,
+                    )
+                    auto_transfer_buf = (
+                        est_transfer
+                        if est_transfer is not None
+                        else max(auto_remote_staging, _NATIVE_DEFAULT_PAGE_STAGING_BYTES)
+                    )
+                except Exception as error:
+                    pre_sizing_error = error
             pinned_bytes = offload_pinned_bytes + connector_pinned_bytes + auto_transfer_buf
-            local_fixed_debt = pinned_bytes + local_unstarted_donor_bytes
+            local_memlock_debt = pinned_bytes + local_unstarted_donor_bytes
+            extra_shared_device_bytes = (
+                reserved_bytes + model_reserved_bytes if is_device_integrated() else 0
+            )
+            local_fixed_debt = local_memlock_debt + extra_shared_device_bytes
             sizing_limits, host_has_process_reservations = _resolve_host_memory_for_sizing(
                 mapping,
                 local_debt=local_fixed_debt + uncommitted_process_bytes,
@@ -5204,6 +5261,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     uncommitted_process_bytes > 0
                     or local_unstarted_donor_bytes > 0
                     or auto_transfer_buf > 0
+                    or extra_shared_device_bytes > 0
                     or _has_live_process_host_reservations()
                 ),
                 local_debt_fn=lambda conservative: (
@@ -5213,10 +5271,11 @@ class KVCacheManagerV2(BaseResourceManager):
                     )
                     + _uncommitted_live_host_tier_bytes(conservative=conservative)
                 ),
+                local_error=pre_sizing_error,
             )
             local_ranks, mem_available, memlock_limit = sizing_limits
             # RLIMIT_MEMLOCK is per-process: only subtract this rank's own pinned and unstarted donor bytes.
-            memlock_limit = max(0.0, memlock_limit - local_fixed_debt)
+            memlock_limit = max(0.0, memlock_limit - local_memlock_debt)
             if (
                 remote_config is not None
                 and remote_config.donor is not None
@@ -5316,95 +5375,108 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         self.vocab_size = vocab_size
 
-        config = self._build_manager_config(
-            kv_cache_config,
-            tokens_per_block=tokens_per_block,
-            cache_tiers=cache_tiers,
-        )
-        if host_tier_numa_node is not None:
-            config = replace(
-                config,
-                host_mem_backing=HostMemBackingConfig(
-                    numa_node=host_tier_numa_node, allow_remote_numa_fallback=False
-                ),
-            )
-        config = self._add_mixed_precision_layers(config)
-        config = self._lay_out_regions(config)
-        # A model can append draft layers after virtual target layers during region registration.
-        independent_draft = self._independent_draft_layers()
-        self.independent_draft_layer_ids = frozenset(independent_draft)
-        arena_bytes = sparse_arena_bytes(config, self.max_batch_size)
-        stage_d_local_error: Optional[Exception] = None
-        if arena_bytes > reserved_arena_bytes:
-            stage_d_local_error = RuntimeError(
-                f"The sparse cache arenas take {arena_bytes} bytes of device memory, but only "
-                f"{reserved_arena_bytes} bytes were reserved for them. A manager whose layers "
-                "declare a sparse_cache must pass sparse_kv_offload_config, and its layer "
-                "configs must not depend on the cache tier quotas."
-            )
-        elif self.has_disk_tier:
-            assert disk_cache_path is not None and disk_cache_size is not None
-            disk_local_ranks = (
-                max(1, Distributed.get(mapping).local_world_size) if mapping.world_size > 1 else 1
-            )
-            disk_space_problem = _check_disk_tier_space_local(
-                disk_cache_path, int(disk_cache_size), disk_local_ranks
-            )
-            if disk_space_problem is not None:
-                stage_d_local_error = RuntimeError(disk_space_problem)
-        wb_connector_pinned = (
-            getattr(kv_connector_manager, "pinned_host_bytes", 0)
-            if kv_connector_manager is not None
-            else 0
-        )
-        if not isinstance(wb_connector_pinned, int):
-            wb_connector_pinned = 0
+        config: Optional[KVCacheManagerConfigPy] = None
+        arena_bytes = 0
+        wb_connector_pinned = 0
         wb_remote_config = kv_cache_config.remote_cache_config
-        wb_has_remote_level = (
-            wb_remote_config is not None
-            and wb_remote_config.level is not None
-            and not self.is_draft
-        )
-        wb_remote_staging = (
-            int(getattr(wb_remote_config.level, "staging_buffer_size", 0) or 0)
-            if wb_has_remote_level
-            else 0
-        )
-        wb_has_custom_codec = (
-            cold_page_codec_provider is not None and not self.is_estimating_kv_cache
-        )
-        wb_direct_fabric = _is_direct_remote_fabric(
-            self.has_disk_tier,
-            wb_remote_config if wb_has_remote_level else None,
-            has_custom_codec=wb_has_custom_codec,
-        )
-        wb_transfer_buf = _external_tier_transfer_buffer_bytes(
-            config,
-            has_external_tier=self.has_disk_tier or wb_has_remote_level,
-            remote_staging_bytes=wb_remote_staging,
-            has_custom_codec=wb_has_custom_codec,
-            direct_remote_fabric=wb_direct_fabric,
-        )
+        wb_transfer_buf: Optional[int] = 0
         wb_unstarted_donor_bytes = 0
         wb_before_measure: Optional[Callable[[], None]] = None
-        effective_donor = self._remote_donor if self._remote_donor is not None else remote_donor
-        if (
-            wb_remote_config is not None
-            and wb_remote_config.donor is not None
-            and remote_init_error is None
-            and not self.is_draft
-        ):
-            if effective_donor is not None:
-                # Ensure started local donations are physically resident in
-                # mem_available before measuring host headroom (no-op if already waited).
-                wb_before_measure = effective_donor.wait_started
-            elif not _donor_skipped_for_rank(mapping, wb_remote_config):
-                # Relax chunk truncation only when the external transfer buffer bound is known.
-                wb_unstarted_donor_bytes = (
-                    _effective_donor_bytes(wb_remote_config.donor.size)
-                    if wb_transfer_buf is not None
-                    else int(wb_remote_config.donor.size)
+        stage_d_local_error: Optional[Exception] = None
+        try:
+            config = self._build_manager_config(
+                kv_cache_config,
+                tokens_per_block=tokens_per_block,
+                cache_tiers=cache_tiers,
+            )
+            if host_tier_numa_node is not None:
+                config = replace(
+                    config,
+                    host_mem_backing=HostMemBackingConfig(
+                        numa_node=host_tier_numa_node, allow_remote_numa_fallback=False
+                    ),
                 )
+            config = self._add_mixed_precision_layers(config)
+            config = self._lay_out_regions(config)
+            # A model can append draft layers after virtual target layers during region registration.
+            independent_draft = self._independent_draft_layers()
+            self.independent_draft_layer_ids = frozenset(independent_draft)
+            arena_bytes = sparse_arena_bytes(config, self.max_batch_size)
+            if arena_bytes > reserved_arena_bytes:
+                stage_d_local_error = RuntimeError(
+                    f"The sparse cache arenas take {arena_bytes} bytes of device memory, but only "
+                    f"{reserved_arena_bytes} bytes were reserved for them. A manager whose layers "
+                    "declare a sparse_cache must pass sparse_kv_offload_config, and its layer "
+                    "configs must not depend on the cache tier quotas."
+                )
+            elif self.has_disk_tier:
+                assert disk_cache_path is not None and disk_cache_size is not None
+                disk_local_ranks = (
+                    max(1, Distributed.get(mapping).local_world_size)
+                    if mapping.world_size > 1
+                    else 1
+                )
+                disk_space_problem = _check_disk_tier_space_local(
+                    disk_cache_path, int(disk_cache_size), disk_local_ranks
+                )
+                if disk_space_problem is not None:
+                    stage_d_local_error = RuntimeError(disk_space_problem)
+            wb_connector_pinned = (
+                getattr(
+                    kv_connector_manager,
+                    "pending_pinned_host_bytes",
+                    getattr(kv_connector_manager, "pinned_host_bytes", 0),
+                )
+                if kv_connector_manager is not None
+                else 0
+            )
+            if not isinstance(wb_connector_pinned, int):
+                wb_connector_pinned = 0
+            wb_has_remote_level = (
+                wb_remote_config is not None
+                and wb_remote_config.level is not None
+                and not self.is_draft
+            )
+            wb_remote_staging = (
+                int(getattr(wb_remote_config.level, "staging_buffer_size", 0) or 0)
+                if wb_has_remote_level
+                else 0
+            )
+            wb_has_custom_codec = (
+                cold_page_codec_provider is not None and not self.is_estimating_kv_cache
+            )
+            wb_direct_fabric = _is_direct_remote_fabric(
+                self.has_disk_tier,
+                wb_remote_config if wb_has_remote_level else None,
+                has_custom_codec=wb_has_custom_codec,
+            )
+            wb_transfer_buf = _external_tier_transfer_buffer_bytes(
+                config,
+                has_external_tier=self.has_disk_tier or wb_has_remote_level,
+                remote_staging_bytes=wb_remote_staging,
+                has_custom_codec=wb_has_custom_codec,
+                direct_remote_fabric=wb_direct_fabric,
+            )
+            effective_donor = self._remote_donor if self._remote_donor is not None else remote_donor
+            if (
+                wb_remote_config is not None
+                and wb_remote_config.donor is not None
+                and remote_init_error is None
+                and not self.is_draft
+            ):
+                if effective_donor is not None:
+                    # Ensure started local donations are physically resident in
+                    # mem_available before measuring host headroom (no-op if already waited).
+                    wb_before_measure = effective_donor.wait_started
+                elif not _donor_skipped_for_rank(mapping, wb_remote_config):
+                    # Relax chunk truncation only when the external transfer buffer bound is known.
+                    wb_unstarted_donor_bytes = (
+                        _effective_donor_bytes(wb_remote_config.donor.size)
+                        if wb_transfer_buf is not None
+                        else int(wb_remote_config.donor.size)
+                    )
+        except Exception as error:
+            stage_d_local_error = error
         # Stage D unified 3-state gate: 0=NO_ACTION, 1=NEED_WB_BUDGET, 2=FAILED.
         # Ensures pre-allocation failures on any rank fail cleanly on all ranks before
         # entering write-behind allgather/allreduce collectives.
@@ -5424,6 +5496,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     if self.has_disk_tier
                     else "KV cache manager pre-allocation check failed on another rank; see the other ranks' logs."
                 )
+            assert config is not None
             if stage_d_code == 1:
                 _check_disk_write_behind_host_budget(
                     write_behind_bytes,
@@ -5435,6 +5508,9 @@ class KVCacheManagerV2(BaseResourceManager):
                     gpu_quota=int(quota),
                     gpu_config=config,
                     gpu_num_domains=self.num_locality_domains,
+                    extra_device_bytes=(
+                        arena_bytes + self._sparse_batch_buffer_bytes + self._model_reserved_bytes
+                    ),
                     unstarted_donor_bytes=wb_unstarted_donor_bytes,
                     transfer_buffer_bytes=wb_transfer_buf or 0,
                     before_measure=wb_before_measure,
@@ -7735,6 +7811,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.restore_guard_page_after_sleep()
             return False
 
+        page_table_host_peak, page_table_device_peak = self._estimate_page_table_replacement_bytes(
+            max_seq_len,
+            gpu_quota=gpu_quota,
+            previous_gpu_quota=previous_gpu_quota,
+            max_tokens=kv_cache_config.max_tokens,
+        )
+
         def _gpu_physical_growth_bytes() -> int:
             current_gpu_phys = _manager_gpu_physical_bytes(
                 self, previous_gpu_quota, initial_granularity
@@ -7745,7 +7828,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 num_domains=self.num_locality_domains,
                 config=self.kv_cache_manager_py_config,
             )
-            return max(0, planned_gpu_phys - current_gpu_phys)
+            return max(0, planned_gpu_phys - current_gpu_phys) + page_table_device_peak
 
         process_cap, active_positive, _resident = _disk_write_behind_snapshot()
         if self.mapping.world_size > 1 or (active_positive > 0 and process_cap > 0):
@@ -7786,12 +7869,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 _check_disk_write_behind_host_budget(
                     0,
                     peak_host_quota,
-                    0,
+                    page_table_host_peak,
                     self.mapping,
                     gpu_quota_is_physical=True,
                     gpu_quota_fn=_gpu_physical_growth_bytes,
                     exclude_manager=self,
-                    adds_host_demand=host_grows,
+                    adds_host_demand=host_grows or page_table_host_peak > 0,
                     host_min_quota=host_min_quota,
                     self_committed_host_fn=self_committed_fn,
                 )
@@ -7812,6 +7895,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 uncommitted_pre = (
                     _uncommitted_disk_write_behind_bytes()
                     + _uncommitted_live_host_tier_bytes(exclude=self)
+                    + page_table_host_peak
                 )
                 pre_limits, host_has_res = _resolve_host_memory_for_sizing(
                     self.mapping,
@@ -7821,6 +7905,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     local_debt_fn=lambda conservative: (
                         _uncommitted_disk_write_behind_bytes(conservative=conservative)
                         + _uncommitted_live_host_tier_bytes(exclude=self, conservative=conservative)
+                        + page_table_host_peak
                     ),
                     local_credit_fn=lambda conservative: (
                         0 if conservative else _manager_committed_host_bytes(self)
@@ -7855,6 +7940,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     uncommitted_pre = (
                         _uncommitted_disk_write_behind_bytes()
                         + _uncommitted_live_host_tier_bytes(exclude=self)
+                        + page_table_host_peak
                     )
                     gpu_growth_pre = _gpu_physical_growth_bytes()
                     # Every rank's full target GPU pool is already excluded from mem_available
@@ -7871,6 +7957,7 @@ class KVCacheManagerV2(BaseResourceManager):
                             + _uncommitted_live_host_tier_bytes(
                                 exclude=self, conservative=conservative
                             )
+                            + page_table_host_peak
                             + _gpu_physical_growth_bytes()
                         ),
                         local_credit_fn=lambda conservative: (
@@ -7895,8 +7982,13 @@ class KVCacheManagerV2(BaseResourceManager):
 
         # Discard any blocks cached during profiling and scrub any NaNs/Infs
         # written to the small estimation pages before expanding the pool.
-        self.reset_reuse_state()
-        self.check_invalid_values_in_kv_cache(fill_with_zero=True)
+        prep_error: Optional[Exception] = None
+        try:
+            self.reset_reuse_state()
+            self.check_invalid_values_in_kv_cache(fill_with_zero=True)
+        except Exception as error:
+            prep_error = error
+        _raise_on_every_rank(prep_error, self.mapping, "Preparing KV cache for in-place expansion")
 
         logger.info(
             f"KVCacheManagerV2: expanding in place from estimation to a device quota of "
@@ -7905,14 +7997,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         # Resize GPU tier (collective status sync when world_size > 1 so ranks
         # decide together whether to continue in place or fall back to rebuild).
-        local_gpu_resized = bool(self.impl.resize(GPU_LEVEL, gpu_quota))
-        gpu_resized = local_gpu_resized
-        if self.mapping.world_size > 1:
-            gpu_resized = bool(
-                Distributed.get(self.mapping).allreduce(int(gpu_resized), op=ReduceOp.MIN)
-            )
+        gpu_resized = _resize_tier_synced(self.impl, GPU_LEVEL, gpu_quota, self.mapping)
         if not gpu_resized:
-            self.impl.resize(GPU_LEVEL, previous_gpu_quota)
+            _resize_tier_synced(self.impl, GPU_LEVEL, previous_gpu_quota, self.mapping)
             logger.warning(
                 "KVCacheManagerV2: in-place GPU tier resize to "
                 f"{gpu_quota / (1 << 30):.2f}GiB was rejected; falling back to rebuild."
@@ -7943,11 +8030,15 @@ class KVCacheManagerV2(BaseResourceManager):
                 # so monotonic background host fills cannot overstate available memory.
                 has_process_reservations = _has_live_process_host_reservations(exclude=self)
                 self_committed_host = _manager_committed_host_bytes(self)
+                shares_device = is_device_integrated()
+                page_table_peak = page_table_host_peak + (
+                    page_table_device_peak if shares_device else 0
+                )
                 uncommitted_process_bytes = (
                     _uncommitted_disk_write_behind_bytes()
                     + _uncommitted_live_host_tier_bytes(exclude=self)
+                    + page_table_peak
                 )
-                shares_device = is_device_integrated()
                 # Both the already-grown GPU pool (on integrated GPUs) and the
                 # resident estimation host tier are already excluded from
                 # mem_available. Credit back resident host tiers and pass
@@ -7963,6 +8054,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     local_debt_fn=lambda conservative: (
                         _uncommitted_disk_write_behind_bytes(conservative=conservative)
                         + _uncommitted_live_host_tier_bytes(exclude=self, conservative=conservative)
+                        + page_table_peak
                     ),
                     local_credit_fn=lambda conservative: (
                         0 if conservative else _manager_committed_host_bytes(self)
@@ -7987,22 +8079,26 @@ class KVCacheManagerV2(BaseResourceManager):
             # (native quotas can differ slightly across PP ranks).
             if target_host_quota > 0:
                 needs_host_resize = target_host_quota != current_host_quota
-                if needs_host_resize and target_host_quota < current_host_quota:
-                    with _host_memory_release_scope():
-                        local_host_resized = bool(self.impl.resize(CACHE_LEVEL1, target_host_quota))
-                elif needs_host_resize:
-                    local_host_resized = bool(self.impl.resize(CACHE_LEVEL1, target_host_quota))
-                else:
-                    local_host_resized = True
-                host_resized = local_host_resized
-                if self.mapping.world_size > 1:
-                    host_resized = bool(
-                        Distributed.get(self.mapping).allreduce(int(host_resized), op=ReduceOp.MIN)
-                    )
+                host_resized = _resize_tier_synced(
+                    self.impl,
+                    CACHE_LEVEL1,
+                    target_host_quota,
+                    self.mapping,
+                    do_resize=needs_host_resize,
+                    release_scope=needs_host_resize and target_host_quota < current_host_quota,
+                )
                 if not host_resized:
-                    if needs_host_resize:
-                        self.impl.resize(CACHE_LEVEL1, current_host_quota)
-                    self.impl.resize(GPU_LEVEL, previous_gpu_quota)
+                    _resize_tier_synced(
+                        self.impl,
+                        CACHE_LEVEL1,
+                        current_host_quota,
+                        self.mapping,
+                        do_resize=needs_host_resize,
+                        release_scope=(
+                            needs_host_resize and current_host_quota < target_host_quota
+                        ),
+                    )
+                    _resize_tier_synced(self.impl, GPU_LEVEL, previous_gpu_quota, self.mapping)
                     logger.warning(
                         "KVCacheManagerV2: in-place host tier resize to "
                         f"{target_host_quota / (1 << 30):.2f}GiB was rejected; "
@@ -8066,6 +8162,76 @@ class KVCacheManagerV2(BaseResourceManager):
             if self._clamps_to_completion_pool:
                 self._clamp_max_seq_len_to_completion_pool()
         return True
+
+    def _estimate_page_table_replacement_bytes(
+        self,
+        max_seq_len: int,
+        *,
+        gpu_quota: Optional[int] = None,
+        previous_gpu_quota: Optional[int] = None,
+        max_tokens: Optional[int] = None,
+    ) -> tuple[int, int]:
+        """Return ``(host_bytes, device_bytes)`` transiently added when ``_prepare_page_table_tensor`` rebuilds."""
+        if getattr(self, "_ledger_tokens_per_block", 0) <= 0:
+            return 0, 0
+        upper_seq_len = (
+            min(max_seq_len, int(max_tokens))
+            if max_tokens is not None and max_tokens > 0
+            else max_seq_len
+        )
+        new_max_blocks = self._get_max_blocks_per_seq(upper_seq_len)
+        quota_non_shrinking = (
+            gpu_quota is not None
+            and previous_gpu_quota is not None
+            and gpu_quota >= previous_gpu_quota
+        )
+        tokens_non_tightening = max_tokens is None or int(max_tokens) >= max_seq_len
+        seq_fits_existing = max_seq_len <= getattr(self, "max_seq_len", 0)
+        if (
+            new_max_blocks == getattr(self, "max_blocks_per_seq", None)
+            and quota_non_shrinking
+            and tokens_non_tightening
+            and seq_fits_existing
+        ):
+            return 0, 0
+        num_pools = getattr(self, "num_pools", 0)
+        capacity = getattr(self, "_index_mapper_capacity", 0)
+        beam_width = getattr(self, "max_beam_width", 1)
+        copy_beam_width = getattr(self, "max_copy_beam_width", beam_width)
+        if num_pools <= 0 or capacity <= 0 or new_max_blocks <= 0:
+            return 0, 0
+        elem_bytes = 4  # torch.int32
+        table_bytes = int(num_pools * capacity * beam_width * 2 * new_max_blocks * elem_bytes)
+        scale_offset_bytes = int(2 * num_pools * elem_bytes)  # index_scales + kv_offset
+        host_bytes = table_bytes + scale_offset_bytes
+        if getattr(self, "_use_per_layer_page_tables", False):
+            op_pools = getattr(self, "num_attention_op_pools", num_pools)
+            per_layer_meta = int(op_pools * 2 * (8 + 3 * elem_bytes))
+            host_bytes += per_layer_meta
+            device_bytes = (
+                table_bytes
+                + int(op_pools * capacity * copy_beam_width * 2 * new_max_blocks * elem_bytes)
+                + per_layer_meta
+            )
+        else:
+            device_bytes = table_bytes + int(
+                num_pools * capacity * copy_beam_width * 2 * new_max_blocks * elem_bytes
+            )
+        return host_bytes, device_bytes
+
+    def _has_cold_cache_tier(
+        self, kv_cache_config: KvCacheConfig, cache_tiers: Sequence[Any]
+    ) -> bool:
+        """Whether this manager has (or will attach) a cold tier below GPU."""
+        if len(cache_tiers) > 1:
+            return True
+        remote_cfg = kv_cache_config.remote_cache_config
+        return (
+            not getattr(self, "is_draft", False)
+            and not getattr(self, "is_estimating_kv_cache", False)
+            and remote_cfg is not None
+            and remote_cfg.level is not None
+        )
 
     def _get_external_cache_bytes(self, cache: KVCacheManagerPy) -> int:
         """Return GPU storage owned outside the native pools for this capacity."""
@@ -8321,19 +8487,19 @@ class KVCacheManagerV2(BaseResourceManager):
         placeholder quota has the same arenas, Batch and host floor as the real one.
         """
         if self._offload_sizing_config is None:
-            config = self._build_manager_config(
-                kv_cache_config,
-                tokens_per_block=tokens_per_block,
-                cache_tiers=[GpuCacheTierConfig(quota=sys.maxsize)],
-            )
-            error: Optional[ValueError] = None
+            config: Optional[KVCacheManagerConfigPy] = None
+            error: Optional[Exception] = None
             try:
+                config = self._build_manager_config(
+                    kv_cache_config,
+                    tokens_per_block=tokens_per_block,
+                    cache_tiers=[GpuCacheTierConfig(quota=sys.maxsize)],
+                )
                 validate_sparse_max_seq_len(config.layers, max_seq_len=self.max_seq_len)
-            except ValueError as exc:
+            except Exception as exc:
                 error = exc
-            _raise_on_every_rank(
-                error, self.mapping, "Sparse KV cache offload sequence-length check"
-            )
+            _raise_on_every_rank(error, self.mapping, "Sparse KV cache offload sizing config check")
+            assert config is not None
             self._offload_sizing_config = config
         return self._offload_sizing_config
 
@@ -8585,13 +8751,26 @@ class KVCacheManagerV2(BaseResourceManager):
                 room = min(room, live_limits.auto_pinnable_bytes)
         target = max(current, int(min(self.impl.get_quota(GPU_LEVEL), max(0.0, room))))
         target = _sync_host_tier_quota(target, self.mapping)
-        if target <= current:
+        needs_grow = target > current
+        any_grow = (
+            bool(Distributed.get(self.mapping).allreduce(int(needs_grow), op=ReduceOp.MAX))
+            if self.mapping.world_size > 1
+            else needs_grow
+        )
+        if not any_grow:
             return
-        grown = self.impl.resize(CACHE_LEVEL1, target)
-        if self.mapping.world_size > 1:
-            grown = bool(Distributed.get(self.mapping).allreduce(int(grown), op=ReduceOp.MIN))
+        grown = _resize_tier_synced(
+            self.impl, CACHE_LEVEL1, target, self.mapping, do_resize=needs_grow
+        )
         if not grown:
-            self.impl.resize(CACHE_LEVEL1, current)
+            _resize_tier_synced(
+                self.impl,
+                CACHE_LEVEL1,
+                current,
+                self.mapping,
+                do_resize=needs_grow,
+                release_scope=needs_grow and current < target,
+            )
             logger.warning(
                 f"KV cache manager v2 could not grow the host cache tier to "
                 f"{target / (1 << 30):.2f}GiB beside the offloaded history; it stays at "
@@ -8601,11 +8780,12 @@ class KVCacheManagerV2(BaseResourceManager):
         _register_live_host_tier_quota(
             self, int(self.impl.get_quota(CACHE_LEVEL1)), sparse_host_quota=pinned
         )
-        logger.info(
-            f"KV cache manager v2 host cache quota grown to {target / (1 << 30):.2f}GiB: the "
-            f"history pools pin {pinned / (1 << 30):.2f}GiB of their "
-            f"{self._host_history_budget / (1 << 30):.2f}GiB budget."
-        )
+        if needs_grow:
+            logger.info(
+                f"KV cache manager v2 host cache quota grown to {target / (1 << 30):.2f}GiB: the "
+                f"history pools pin {pinned / (1 << 30):.2f}GiB of their "
+                f"{self._host_history_budget / (1 << 30):.2f}GiB budget."
+            )
 
     def _connector_drops_reuse_match_backoff(self) -> bool:
         """Whether the attached KV connector asks for local matches without backoff.

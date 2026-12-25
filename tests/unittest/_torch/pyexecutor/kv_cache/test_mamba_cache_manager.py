@@ -2771,6 +2771,87 @@ def test_v2_hybrid_cold_typical_step(states, num_tiers, reuse, pool_ratio, expec
 
 
 @pytest.mark.parametrize(
+    ("has_remote_level", "is_draft", "expected_num_tiers"),
+    [
+        (True, False, 2),
+        (True, True, 1),
+        (False, False, 1),
+    ],
+)
+def test_v2_hybrid_cold_typical_step_counts_remote_level_without_host_tier(
+    tmp_path, has_remote_level: bool, is_draft: bool, expected_num_tiers: int
+) -> None:
+    """GPU+Remote without a host tier still reports a cold tier to Mamba and K31 KDA."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_cache_manager import (
+        K31HybridCacheManager,
+    )
+    from tensorrt_llm.llmapi.llm_args import RemoteCacheConfig, RemoteLevelConfig
+
+    remote_cfg = (
+        RemoteCacheConfig(directory=str(tmp_path), level=RemoteLevelConfig(size=1 << 30))
+        if has_remote_level
+        else None
+    )
+    kv_cfg = KvCacheConfig(
+        max_gpu_total_bytes=32 << 20,
+        host_cache_size=0,
+        avg_seq_len=128,
+        enable_block_reuse=True,
+        remote_cache_config=remote_cfg,
+        mamba_state_config=MambaStateConfig(cold_tier_states_per_request=4),
+    )
+    base_cfg = KVCacheManagerConfig(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=32 << 20)],
+        layers=[],
+        initial_pool_ratio=[1.0],
+    )
+    observed: list[int] = []
+    mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_cache_config = kv_cfg
+    mgr.is_draft = is_draft
+    mgr.is_estimating_kv_cache = False
+    mgr.kv_connector_manager = None
+    mgr.max_seq_len = 256
+    mgr.pp_layers = []
+    mgr._mamba_layer_mask = []
+    mgr._region_layout = SimpleNamespace(regions=[])
+    mgr._num_reserved_dummy_slots = 0
+    mgr._attention_cache_layout_policy = None
+    mgr._minimum_live_gpu_quota = lambda: 0
+    mgr._cold_typical_step = lambda _cfg, n: (observed.append(n), None)[1]
+    mgr._build_cache_config(base_cfg)
+    assert observed == [expected_num_tiers]
+
+    # Kimi K31 KDA override uses the same shared _has_cold_cache_tier predicate so GPU+Remote
+    # without a host tier still splits hot live vs cold snapshot draft windows (I1-P4).
+    kda_mgr = object.__new__(K31HybridCacheManager)
+    kda_mgr.is_draft = is_draft
+    kda_mgr.is_estimating_kv_cache = False
+    kda_mgr.kv_cache_config = kv_cfg
+    kda_mgr._draft_kv_factor = 2
+    kda_mgr._standalone_draft_reserve = 0
+    kda_mgr._windowed_draft_pages = lambda: True
+    kda_mgr._draft_page_floor_tokens = lambda: 64
+    kda_mgr._get_typical_request_capacity = lambda _cfg: 128
+    kda_mgr._max_resident_sequences = lambda: 1
+    step_in = BatchDesc([KVCacheDesc(128, 127), KVCacheDesc(128, 127)])
+    kda_in = replace(base_cfg, typical_step=step_in, cold_typical_step=None)
+    with patch.object(MambaHybridCacheManagerV2, "_build_cache_config", return_value=kda_in):
+        kda_out = kda_mgr._build_cache_config(kda_in)
+    if expected_num_tiers > 1:
+        assert [d.capacity for d in kda_out.typical_step.kv_caches] == [128, 0]
+        assert kda_out.cold_typical_step == step_in
+    else:
+        assert [d.capacity for d in kda_out.typical_step.kv_caches] == [128, 128]
+        assert kda_out.cold_typical_step is None
+
+
+@pytest.mark.parametrize(
     "capacity, interval, from_start, from_end, reuse, branch, expected_states",
     [
         (128, 0, [], [], True, False, 1),

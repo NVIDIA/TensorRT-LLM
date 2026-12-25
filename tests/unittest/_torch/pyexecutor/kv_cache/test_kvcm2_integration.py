@@ -2175,18 +2175,37 @@ def test_disk_secondary_tier_enables_eviction(tmp_path) -> None:
 
 @pytest.mark.cpu_only
 def test_disk_write_behind_mib_passed_to_disk_tier_config(tmp_path) -> None:
+    module = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
     impl = Mock()
-    _manager, impl_constructor = _make_manager_for_cache_tier_test(
-        KvCacheConfig(
-            max_gpu_total_bytes=16 << 20,
-            host_cache_size=0,
-            disk_cache_size=16 << 20,
-            disk_cache_path=str(tmp_path),
-            disk_io_threads=2,
-            disk_write_behind_mib=2,
+    with (
+        patch(
+            f"{module}.get_host_memory_limits",
+            return_value=HostMemoryLimits(1, float(64 << 30), float("inf")),
         ),
-        [impl],
-    )
+        patch(
+            f"{module}._read_cgroup_memory_snapshot",
+            return_value=SimpleNamespace(
+                host_available=64 << 30,
+                ancestors=(),
+                constraints=(),
+                verified=True,
+                unreadable_limit=False,
+            ),
+        ),
+        patch(f"{module}._disk_write_behind_snapshot", return_value=(0, 0, 0)),
+        patch(f"{module}.is_device_integrated", return_value=False),
+    ):
+        _manager, impl_constructor = _make_manager_for_cache_tier_test(
+            KvCacheConfig(
+                max_gpu_total_bytes=16 << 20,
+                host_cache_size=0,
+                disk_cache_size=16 << 20,
+                disk_cache_path=str(tmp_path),
+                disk_io_threads=2,
+                disk_write_behind_mib=2,
+            ),
+            [impl],
+        )
 
     cache_tiers = impl_constructor.call_args.args[0].cache_tiers
     assert [type(tier) for tier in cache_tiers] == [
@@ -6043,6 +6062,21 @@ def _index_mapper_capacity_for(
                 "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._reserve_guard_page"
             )(lambda self: None),
         ),
+        patch(
+            f"{module}.get_host_memory_limits",
+            return_value=HostMemoryLimits(1, float(64 << 30), float("inf")),
+        ),
+        patch(
+            f"{module}._read_cgroup_memory_snapshot",
+            return_value=SimpleNamespace(
+                host_available=64 << 30,
+                ancestors=(),
+                constraints=(),
+                verified=True,
+                unreadable_limit=False,
+            ),
+        ),
+        patch(f"{module}._disk_write_behind_snapshot", return_value=(0, 0, 0)),
     ):
         manager = KVCacheManagerV2(
             # A quota must be set or __init__ asserts; the value is irrelevant here.

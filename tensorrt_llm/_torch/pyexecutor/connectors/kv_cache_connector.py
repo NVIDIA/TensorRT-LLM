@@ -1140,6 +1140,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: See `KvCacheConnectorWorker.pinned_host_bytes`.
         pinned = getattr(worker, "pinned_host_bytes", 0)
         self.pinned_host_bytes = pinned if isinstance(pinned, int) and not self.capacity_only else 0
+        pending_pinned = getattr(worker, "pending_pinned_host_bytes", self.pinned_host_bytes)
+        self.pending_pinned_host_bytes = (
+            pending_pinned
+            if isinstance(pending_pinned, int) and not self.capacity_only
+            else self.pinned_host_bytes
+        )
         self.drops_reuse_match_backoff = (
             worker.drops_reuse_match_backoff is True and not self.capacity_only
         )
