@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     from types import SimpleNamespace, TracebackType
 
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+    from tensorrt_llm._torch.pyexecutor.forward_progress import LayerProgress
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
     from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, TorchLlmArgs
@@ -504,6 +505,8 @@ class _TargetEmbedding(nn.Module):
 class ErgoDecoder(DecoderModel):
     _shared_group: list[int] | None = None
     _mixed_global = False
+    # The progress that both step targets report (RuntimeHooks.late_context_schedule).
+    layer_progress: LayerProgress | None = None
 
     def __init__(
         self,
@@ -909,6 +912,7 @@ class LayerTarget:
             else None
         )
         self._layers = layers
+        self._layer_progress = core.layer_progress
         self._tp_sum = tp_sum
         # fused_qk_norm_rope requires valid q/k norm weight tensors even when is_qk_norm=False,
         # where the values are unused.
@@ -1376,6 +1380,8 @@ class LayerTarget:
                 # The drafter conditions on the residual stream after this layer, before any norm.
                 if spec_metadata is not None and spec_metadata.is_layer_capture(i):
                     spec_metadata.maybe_capture_hidden_states(i, h)
+                if self._layer_progress is not None:
+                    self._layer_progress.on_layer(i, len(self._layers))
         finally:
             if projections is not None:
                 projections.finish()

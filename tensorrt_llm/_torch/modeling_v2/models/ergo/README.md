@@ -198,6 +198,14 @@ For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
 workers. Each rank holds all eight KV heads for its requests.
 Size the host cache per rank.
 
+With `disable_overlap_scheduler: false`, the DP8 context worker schedules each
+batch shortly before the batch in flight ends, so requests that arrive during
+a forward join the next batch. The next forward finishes the batch in flight
+after its first three decoder layers. The next batch gets its pages while the
+batch in flight still holds its sliding-window chunk pages. If
+`kv_cache_config.pool_ratio` gives the sliding-window pool little room, idle
+windows are evicted sooner and prefix reuse drops.
+
 For KV-aware routing on the DP8 context worker, use these settings in `context.yaml`.
 
 ```yaml

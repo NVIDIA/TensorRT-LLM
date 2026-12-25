@@ -12,6 +12,7 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor.forward_progress import LayerProgress
 
 from ..cache_manager import ErgoKVCacheManager
 from ..core import (
@@ -37,6 +38,12 @@ if TYPE_CHECKING:
 
 # FlashInfer exchange width when native context experts are unavailable.
 _EXCHANGE_ROWS = ContextExperts.fallback_rows
+# The GPU work of decoder layers 0 to 2 covers the host's finish of the in-flight batch.
+_LATE_FINISH_LAYER = 2
+# The host fetches, schedules and prepares the next batch in the last 80 ms of the forward.
+_LATE_SCHEDULE_LEAD_MS = 80.0
+# Decoder layers before the last one that are marked; the last 16 cover the lead.
+_LATE_MARK_OFFSETS = (1, 2, 3, 4, 6, 8, 12, 16)
 
 
 class PrefillTarget(StagedPrefillTarget):
@@ -66,6 +73,13 @@ class ModelingV2ErgoDep8(ErgoModel):
 
 class ContextDecoder(StagedDecoder):
     """Both step targets use the same EP group, including ranks with a single dummy row."""
+
+    def __init__(self, model_config: ModelConfig, **kwargs) -> None:
+        super().__init__(model_config, **kwargs)
+        # Both targets report: a rank with only a dummy row runs the decode target.
+        self.layer_progress = LayerProgress(
+            _LATE_FINISH_LAYER, _LATE_SCHEDULE_LEAD_MS, _LATE_MARK_OFFSETS
+        )
 
     def prepare_targets(self) -> None:
         super().prepare_targets()
@@ -167,6 +181,10 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
 
     def __init__(self, model_config: ModelConfig) -> None:
         super().__init__(model_config)
+        # The overlap loop schedules late and finishes the in-flight batch in the next forward.
+        self.runtime_hooks = replace(
+            self.runtime_hooks, late_context_schedule=self.model.layer_progress
+        )
         # The SM103 paged attention path accepts 32-token pages with a 512-token window.
         if self.model.window == 512:
             self.runtime_hooks = replace(self.runtime_hooks, block_aligned_context_chunks=True)
