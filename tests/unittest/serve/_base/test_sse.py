@@ -16,7 +16,7 @@
 
 The server and the engine promise are local stand-ins: the generator reads
 three things from the server (``_postproc``, the adjusted clock and
-``_extract_metrics``) and iterates the promise, and nothing else.
+``_extract_stream_metrics``) and iterates the promise, and nothing else.
 """
 
 import asyncio
@@ -61,7 +61,7 @@ def _server(*, postproc_worker_enabled):
     return SimpleNamespace(
         _postproc=select_postproc_strategy(postproc_worker_enabled),
         _adjusted_steady_clock=SimpleNamespace(now=lambda: 7.0),
-        _extract_metrics=AsyncMock(),
+        _extract_stream_metrics=AsyncMock(),
     )
 
 
@@ -115,7 +115,7 @@ def test_frames_then_done_then_metrics(error_records):
 
     assert frames == ["data: a\n\n", "data: b\n\n", "data: [DONE]\n\n"]
     assert raw_request.state.server_first_token_time == 7.0
-    server._extract_metrics.assert_awaited_once_with(results[-1], raw_request)
+    server._extract_stream_metrics.assert_awaited_once_with(results[-1], raw_request)
     assert error_records == []
 
 
@@ -138,7 +138,7 @@ def test_in_process_post_processor_is_used():
     assert frames == ["data: 1\n\n", "data: 2\n\n", "data: [DONE]\n\n"]
     assert seen == [(results[0], "the args"), (results[1], "the args")]
     assert raw_request.state.server_first_token_time == 7.0
-    server._extract_metrics.assert_awaited_once_with(results[-1], raw_request)
+    server._extract_stream_metrics.assert_awaited_once_with(results[-1], raw_request)
 
 
 def test_a_failure_is_logged_and_raised(error_records):
@@ -153,7 +153,7 @@ def test_a_failure_is_logged_and_raised(error_records):
 
     assert len(error_records) == 1, error_records
     assert "RuntimeError: boom" in error_records[0]
-    server._extract_metrics.assert_not_awaited()
+    server._extract_stream_metrics.assert_not_awaited()
 
 
 def test_single_result_extracts_metrics_from_first_result(error_records):
@@ -167,7 +167,7 @@ def test_single_result_extracts_metrics_from_first_result(error_records):
     )
 
     assert frames == ["data: only\n\n", "data: [DONE]\n\n"]
-    server._extract_metrics.assert_awaited_once_with(results[0], raw_request)
+    server._extract_stream_metrics.assert_awaited_once_with(results[0], raw_request)
     assert error_records == []
 
 
@@ -184,7 +184,7 @@ def test_consumer_aclose_is_not_logged(error_records):
 
     assert asyncio.run(run()) == "data: a\n\n"
     assert error_records == []
-    server._extract_metrics.assert_not_awaited()
+    server._extract_stream_metrics.assert_not_awaited()
 
 
 def test_cancelled_consumer_is_not_logged(error_records):
@@ -227,4 +227,4 @@ def test_cancelled_consumer_is_not_logged(error_records):
 
     assert asyncio.run(run()) == ["data: a\n\n"]
     assert error_records == []
-    server._extract_metrics.assert_not_awaited()
+    server._extract_stream_metrics.assert_not_awaited()

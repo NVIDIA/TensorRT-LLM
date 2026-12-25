@@ -561,6 +561,13 @@ class OpenAIHttpClient(OpenAIClient):
         self._active_renewals: set[asyncio.Task[None]] = set()
         self._closing = False
 
+    def _requests_worker_metrics(self, hooks: Optional[ResponseHooks]) -> bool:
+        """Whether to ask the worker for a request's metrics: only for a record that is kept.
+
+        A streamed reply's metrics follow its [DONE], which is held until they arrive.
+        """
+        return self._request_perf_metrics and (hooks is None or hooks.collect_perf_metrics)
+
     def _url_server(self, server: str, request: UCompletionRequest) -> str:
         """Server entry to send a request routed to server to, with the scheme of server kept.
 
@@ -1142,7 +1149,8 @@ class OpenAIHttpClient(OpenAIClient):
             # body through Request.json(); the header picks the decoder.
             body = _encode_request_body(request)
             headers = dict(MSGPACK_HEADERS)
-            if self._request_perf_metrics:
+            request_metrics = self._requests_worker_metrics(hooks)
+            if request_metrics:
                 headers[RETURN_METRICS_HEADER] = "1"
             internal_headers = self._get_request_headers(request)
             headers.update(internal_headers)
@@ -1161,13 +1169,13 @@ class OpenAIHttpClient(OpenAIClient):
                     response_started = True
                     response_clock = AdjustedSteadyClock()
                     http_clock_error_bound_s: Optional[float] = None
-                    if self._request_perf_metrics:
+                    if request_metrics:
                         destination_time = get_steady_clock_now_in_seconds()
                         response_clock, http_clock_error_bound_s = clock_sync_from_headers(
                             http_response.headers, start_time, destination_time
                         )
                     content_type = http_response.headers.get("Content-Type", "")
-                    if self._request_perf_metrics:
+                    if request_metrics:
                         role = _metrics_phase(self._role)
                         disagg_params = getattr(request, "disaggregated_params", None)
                         request_id = ""
@@ -1350,6 +1358,7 @@ class OpenAIHttpClient(OpenAIClient):
         # Also read by the except block below.
         pending = b""
         metrics_event = b""
+        request_metrics = self._requests_worker_metrics(hooks)
         try:
             last_token_time = start_time
             chunk_count = 0
@@ -1375,7 +1384,7 @@ class OpenAIHttpClient(OpenAIClient):
                     chunk_count += 1
                     last_token_time = now_time
 
-                if not self._request_perf_metrics:
+                if not request_metrics:
                     yield chunk
                     await asyncio.sleep(0)
                     continue

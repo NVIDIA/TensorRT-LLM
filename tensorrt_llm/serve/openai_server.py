@@ -150,7 +150,8 @@ from tensorrt_llm.serve.openai_protocol import (
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
     ToolParserFactory
-from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
+from tensorrt_llm.serve.perf_metrics import (RETURN_METRICS_HEADER,
+                                             PerfMetricsJsonlWriter,
                                              _input_processing_context,
                                              build_request_metrics_record)
 from tensorrt_llm.serve.postprocess_handlers import (
@@ -887,6 +888,9 @@ class _AggregatedChatBackend:
 
 
 class OpenAIServer:
+    # Set in __init__: True unless metrics records go to a JSONL file. Servers
+    # built without __init__ (unit tests use object.__new__) keep False.
+    _stream_metrics_after_end = False
 
     @staticmethod
     def _iteration_stats_buffer_maxlen(
@@ -1101,6 +1105,8 @@ class OpenAIServer:
         ) if server_role is not None else "server"
         self._perf_metrics_writer = PerfMetricsJsonlWriter(
             perf_metrics_output_dir, server_kind)
+        self._stream_metrics_after_end = perf_metrics_output_dir is None
+        self._stream_metrics_tasks: set[asyncio.Task[None]] = set()
         # Multi-frontend serving: see serve/multi_frontend.py.
         self._multi_frontend = multi_frontend_serving
         self._frontend_affinity_ready = (multi_frontend_serving is None or
@@ -2533,6 +2539,29 @@ class OpenAIServer:
             # queue is empty, no more events
             pass
         return JSONResponse(content=events)
+
+    async def _extract_stream_metrics(self, res: RequestOutput,
+                                      ctx: RequestContext) -> None:
+        """Extract a finished stream's metrics.
+
+        If the record goes neither to the JSONL file nor back to the client,
+        this happens after the stream ends.
+        """
+        if not self._stream_metrics_after_end or (
+                self._expose_perf_metrics
+                and ctx.headers.get(RETURN_METRICS_HEADER, "").strip() == "1"):
+            await self._extract_metrics(res, ctx)
+            return
+        task = asyncio.create_task(self._extract_metrics(res, ctx))
+        # The event loop keeps only weak references to tasks.
+        self._stream_metrics_tasks.add(task)
+        task.add_done_callback(self._stream_metrics_done)
+
+    def _stream_metrics_done(self, task: asyncio.Task[None]) -> None:
+        self._stream_metrics_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning(
+                f"Extracting stream metrics failed: {task.exception()!r}")
 
     async def _extract_metrics(self, res: RequestOutput, raw_request: Request):
         if not res.finished:

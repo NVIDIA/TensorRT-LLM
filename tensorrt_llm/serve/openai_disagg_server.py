@@ -79,7 +79,8 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest, ChatCompletionResponse, CompletionRequest,
     ConversationParams, ErrorResponse, ResponsesRequest, UCompletionRequest,
     UCompletionResponse, ensure_request_chat_template_allowed)
-from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
+from tensorrt_llm.serve.perf_metrics import (RETURN_METRICS_HEADER,
+                                             DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
 from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
@@ -781,9 +782,14 @@ class OpenAIDisaggServer:
         self._extract_conversation_id(
             req, raw_req,
             self._config.conversation_affinity_header_for_subagents)
+        # A record is kept for the JSONL writer or for a client that asks for it.
+        keep_record = self._collect_perf_metrics and (
+            self._config.perf_metrics_output_dir is not None or
+            (self._expose_perf_metrics and raw_req.headers.get(
+                RETURN_METRICS_HEADER, "").strip() == "1"))
         return self.response_hooks_cls(
             raw_req, self._perf_metrics_collector.queue_latency_seconds,
-            self._collect_perf_metrics)
+            keep_record)
 
     async def _refuse_prompt_embeds_parts(self, req: UCompletionRequest,
                                           raw_req: Request) -> None:

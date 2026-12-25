@@ -25,7 +25,9 @@ async def chat_stream_generator(promise: RequestOutput,
             for frame in server._postproc.apply(res, postproc_params):
                 yield frame
         yield "data: [DONE]\n\n"
-        await server._extract_metrics(res, ctx)
+        # The stream ends when this generator returns, so a metrics record
+        # that no one keeps is built after the stream ends.
+        await server._extract_stream_metrics(res, ctx)
         nvtx_mark("generation ends")
     except Exception:
         # Only failures are logged: a consumer that stops reading closes
