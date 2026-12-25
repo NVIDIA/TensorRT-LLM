@@ -156,6 +156,15 @@ below the limit, a caller-supplied `moe_output` workspace rules out Triton:
 that path returns its own storage. The same leaf then runs DeepGEMM. A
 construction log alone cannot identify the GEMMs a step ran. For TRTLLM-Gen
 decode, follow `MoEDecodeOptions` into the [runner](moe_op_backend.py).
+[DSpark V4.1](../../models/modeling_dspark_v41.py) also sets `sm103_draft_moe`
+directly on its MXFP4 draft leaf alongside `cute_fc2_rows`. The SM103 pair
+handles unfinalized calls with 8–40 rows, all 128 experts local, top-3
+routing and 576 live channels padded to 640. Generation warmup also profiles
+the unfinalized runner for CUDA graph capture. Its separate tactic space
+includes the native pair and the TRTLLM-Gen tactics. The tuner measures each
+candidate with the same synthetic top-k inputs. The winning tile can reuse
+a matching routing table at execution. A cache miss retains the native
+fallback on supported inputs. Finalized calls keep the standard tactic space.
 
 With `do_finalize=False`, a registered `unfinalized_combine_fn` consumes the
 unfinalized result before combine. It needs `supports_unfinalized_output()`,
@@ -300,8 +309,10 @@ Extract a packing rule or launcher when it has a precise tensor contract.
 A weight bundle describes operands; it need not own them. Load-only helpers
 need no op. A kernel the V2 model calls in forward goes through an `OpWrapper`.
 Trace that call: a layout entry, custom-op registration or test does not
-establish model use. Keep private ops with the model or family; use
-`catalog/moe/` for shared contracts.
+establish model use. Keep private ops with the model or family. Use
+`catalog/moe/` for ops that multiple families call directly. Keep ops used
+only by EPLB, such as [`EplbRoute`](../../modeling_v2/eplb/eplb_route.py),
+in `modeling_v2/eplb/` with their callers.
 
 Prefer one kernel per op. A fixed sequence such as FC1 and FC2 can share an
 op if nothing else reads the intermediate. If the shared expert also needs
@@ -359,6 +370,10 @@ Each extra bucket consumes staging memory and can add a kernel compilation.
 Ranks vote before eager enqueue and replay. They skip a failed candidate together.
 An eager or replay submission failure stops tuning. After serving capture, the comparison only reads the cache.
 Decoder warmup releases the scratch before it captures inference graphs.
+
+**MegaMoE CuTeDSL combine.** `resolve_megamoe_combine_format` selects BF16 by default and `16e2m1xbf16` when `moe_config.use_low_precision_moe_combine` is true. SM107 uGPU layouts require BF16 and reject explicit quantized overrides.
+`MEGAMOE_COMBINE_FORMAT` overrides the target flag. Speculative MegaMoE drafts always use BF16 regardless of either setting. Keep the engine flag for other draft backends.
+Only BF16 combine supports shared expert fusion. Use one format for sizing and launching on every EP rank. Inference and profiling caches key on format to isolate buffers.
 
 ### Forward must preserve row identity and storage lifetime
 
@@ -511,6 +526,13 @@ Activation is **declared, never class-inspected** (`activation.py`):
 
 ### Scheduler / EPLB Constraints
 
+The [loader factory](moe_load_balancer.py) uses [mode selection](../core/moe_load_balancer.py)
+to create one load balancer per model on each rank. All modes share the
+[load balancer lifecycle](../core/eplb/base.py) and [active context](../core/eplb/context.py).
+[Standard EPLB](../core/eplb/standard/) handles both static and online placement.
+The factory, warmup placement, per-layer dynamic EPLB and adaptive EPLB live in `fused_moe/`.
+The factory module also preserves the existing V1 imports.
+
 Selection checks the deployment and the leaf's declared capabilities, including
 `supports_eplb`, `supports_per_layer_dynamic_eplb` and `supports_adaptive_eplb`.
 `ConfigurableMoE` checks `_supports_load_balancer()` on the constructed
@@ -576,7 +598,7 @@ server, context tokens on any rank suppress counting for the whole step.
 To support adaptive EPLB, implement `transport.AdaptiveEplbBackend` and
 `decode_time_model` in addition to declaring the capability. A V2 model
 launching its own kernels uses
-[`AdaptiveEplbBackendModule`](../../modeling_v2/catalog/moe/eplb.py).
+[`AdaptiveEplbBackendModule`](../../modeling_v2/eplb/adaptive_eplb.py).
 See [adaptive_eplb/](adaptive_eplb/) for policy, calibration, statistics windows
 and replica installs, and the [Adaptive EP Load Balancer guide](../../../../examples/wide_ep/ep_load_balancer/README.md#adaptive-ep-load-balancer)
 for configuration.
@@ -608,7 +630,7 @@ Native source paths in this table are relative to `cpp/tensorrt_llm/`.
 | `kernels/moe/cutlass/` | `moe_gemm_src` and architecture-specific OBJECT libraries |
 | `kernels/moe/trtllmGen/` | `trtllm_gen_fp8_block_scale_moe`, `trtllm_gen_fp8_block_scale_moe_routing` |
 | `kernels/moe/cuteDsl/` | `cute_dsl_src` |
-| `kernels/moe/sm103LowM/` | `moe_sm103_lowm_src`; other architectures use placeholders |
+| `kernels/moe/sm103LowM/` | `moe_sm103_lowm_src`; builds without SM103 use placeholders for the NVFP4 ops and omit the MXFP4 draft op and its fake registration |
 | `kernels/moe/communication/` | `tllm_kernel_moe_prepare`, `tllm_kernel_moe_communication` |
 | `kernels/moe/loadBalance/` | `tllm_kernel_moe_load_balance`, `moe_dynamic_eplb_src` |
 | `kernels/moe/routing/` | `tllm_kernel_moe_custom_routing` |
@@ -690,7 +712,7 @@ Choose the test directory by the behavior under test, regardless of GPU count.
 | Shared `MoEImplBase` execution contracts, including numerical parity | `test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
 | Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
 | `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
-| Communication and routing | `test_moe_comm.py`, `test_moe_routing.py`. Standalone multi-GPU communication tests currently live in `multi_gpu/`. |
+| Communication and routing | Put communication tests in `communication/`. Extend the shared matrix in `communication/test_moe_comm.py` when possible. Register new multi-GPU test files in `getMultiGpuFileChanged()` in `jenkins/L0_MergeRequest.groovy`. Use `test_moe_routing.py` for routing tests. |
 | Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Replace the file with an `impls/<provider>_<technique>_<kernel_name>/` package containing `__init__.py`. Create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. |
 | Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py`. Use `parallel/` for tests that can safely share GPU resources. Use `serial/` for tests that require lower concurrency. Default to `parallel/` for CPU-only files. |
 | Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. This includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement.<br>Use `features/test_moe_load_balancer.py` for `MoeLoadBalancer` tests. These cover host expert sharing and weight migration, including W4A16 block scales. |

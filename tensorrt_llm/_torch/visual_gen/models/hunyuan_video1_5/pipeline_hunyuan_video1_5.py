@@ -28,7 +28,13 @@ from diffusers.models import AutoencoderKLHunyuanVideo15
 from diffusers.pipelines.hunyuan_video1_5.image_processor import HunyuanVideo15ImageProcessor
 from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils.torch_utils import randn_tensor
-from transformers import ByT5Tokenizer, Qwen2_5_VLTextModel, Qwen2Tokenizer, T5EncoderModel
+from transformers import (
+    BatchEncoding,
+    ByT5Tokenizer,
+    Qwen2_5_VLTextModel,
+    Qwen2Tokenizer,
+    T5EncoderModel,
+)
 
 from tensorrt_llm import logger
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
@@ -171,7 +177,7 @@ class HunyuanVideo15Pipeline(BasePipeline):
 
         prompt = format_text_input(prompt, system_message)
 
-        text_inputs = tokenizer.apply_chat_template(
+        text_inputs: BatchEncoding = tokenizer.apply_chat_template(
             prompt,
             add_generation_prompt=True,
             tokenize=True,

@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
 def _batch():
     batch = MagicMock(name="previous_batch")
+    batch.multistep_prefix = ()
     batch.scheduled_requests.all_requests.return_value = ["r1", "r2"]
     return batch
 
@@ -45,6 +46,7 @@ def _batch():
 class _Rank:
     """Records what the retirement helper does on one rank."""
 
+    _commit_overlap_samples = PyExecutor._commit_overlap_samples
     _retire_inflight_batch_for_control = PyExecutor._retire_inflight_batch_for_control
 
     def __init__(
@@ -146,6 +148,8 @@ class _ControlExecutor:
     """Stand-in for PyExecutor around _handle_control_request."""
 
     _handle_control_request = PyExecutor._handle_control_request
+    _flush_staged_responses = PyExecutor._flush_staged_responses
+    _staged_responses = None
     _control_drain_ready = PyExecutor._control_drain_ready
     _has_pending_connector_transfers = PyExecutor._has_pending_connector_transfers
     _has_pending_context_retirement = PyExecutor._has_pending_context_retirement
@@ -154,6 +158,8 @@ class _ControlExecutor:
 
     def __init__(self, *, drain, active=(), transfers=0, connector=None):
         self.order = []
+        self._staged_retirements = []
+        self._response_channel = SimpleNamespace(deliver=self.order.append)
         self.control_requests = [SimpleNamespace(control_requires_drain=drain, control_id="c1")]
         self.active_requests = list(active)
         self.waiting_queue = []
@@ -187,11 +193,12 @@ def cuda_sync(monkeypatch):
 class TestHandleControlRequest:
     def test_in_flight_action_retires_the_batch_before_releasing_the_barrier(self, cuda_sync):
         ex = _ControlExecutor(drain=False, active=["busy"])
+        ex._staged_responses = [(42, "final", None)]
 
         ex._handle_control_request()
 
         assert cuda_sync == ["cuda_sync"]
-        assert ex.order == ["retire", "barrier"]
+        assert ex.order == ["retire", [(42, "final", None)], "barrier"]
         assert ex.control_requests == []
 
     def test_drain_waits_for_pending_connector_loads(self, cuda_sync):

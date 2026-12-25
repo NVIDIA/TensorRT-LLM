@@ -47,7 +47,7 @@ _COPYRIGHT_HEADER = (
 _MARKER_NAME = ".contracts-generated"
 _MARKER_HEADER = "Owned by scripts/generate_contract_protos.py; safe to replace."
 _INIT_CONTENT = (
-    _COPYRIGHT_HEADER + '"""Generated Python bindings for trtllm.engine.v1 (protocol v1.3)."""\n'
+    _COPYRIGHT_HEADER + '"""Generated Python bindings for trtllm.engine.v1 (protocol v1.4)."""\n'
 )
 _PROTOBUF_GENCODE_RE = re.compile(
     r"^# Protobuf Python Version: ([0-9]+(?:\.[0-9]+)*)$", re.MULTILINE
@@ -556,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.update_manifest and args.proto_root is None:
         manifest = {
             "contract": _CONTRACT_NAME,
-            "protocol_version": {"major": 1, "minor": 3},
+            "protocol_version": {"major": 1, "minor": 4},
             "tree_digest": tree_digest,
             "files": per_file,
             "runtime_floors": {

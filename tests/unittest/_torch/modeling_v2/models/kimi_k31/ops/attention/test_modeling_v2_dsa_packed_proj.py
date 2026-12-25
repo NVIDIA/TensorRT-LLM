@@ -215,3 +215,116 @@ def test_deferred_index_quant_matches_op1_quant_and_cache_update(heads, rows, to
         assert torch.equal(_bits(o), _bits(r)), f"indexer intermediate {i} differs"
     assert torch.equal(_bits(latent), _bits(ref[3][:tokens]))
     assert torch.equal(base_a, base_b), "index-key cache bytes differ"
+
+
+# ---------------------------------------------------------------------------------------------
+# The Helix layers' fused index prologue (``dsa_fused_index_prologue``): the key cache is sharded over the CP
+# group, so a rank writes the keys of the tokens it owns and passes a negative slot for the others.
+# ---------------------------------------------------------------------------------------------
+
+
+def test_fused_index_prologue_layer_predicate() -> None:
+    """The perf backend's flag and the Helix MLA's ``dsa_fused_index_prologue`` both route a layer with a full
+    indexer and the packed hidden projection through the fused prologue; neither flag, no indexer or no packed
+    weight does not."""
+    attn = _FakeMLA(6, torch.Generator(device="cuda").manual_seed(3))
+    assert pack_dsa_hidden_projection(attn)
+    assert not dsa_graph_ops._fused_index_prologue_layer(attn)
+    attn.dsa_fused_index_prologue = True
+    assert dsa_graph_ops._fused_index_prologue_layer(attn)
+    attn.dsa_fused_index_prologue = False
+    attn.mqa._k31_perf = True
+    assert dsa_graph_ops._fused_index_prologue_layer(attn)
+    attn.mqa._k31_perf = False
+    attn.dsa_fused_index_prologue = True
+    attn.mqa.indexer, indexer = None, attn.mqa.indexer
+    assert not dsa_graph_ops._fused_index_prologue_layer(attn)
+    attn.mqa.indexer = indexer
+    delattr(attn, PACKED_HIDDEN_WEIGHT)
+    assert not dsa_graph_ops._fused_index_prologue_layer(attn)
+
+
+# (name, positions of the step's tokens in the sequence, the tokens this rank owns): a verify block of six rows
+# that spans the 64-token page boundary (positions 63 and 64), with all, none, or some of its tokens owned.
+_HELIX_CASES = {
+    "all-owned": ((61, 62, 63, 64, 65, 66), (True,) * 6),
+    "none-owned": ((61, 62, 63, 64, 65, 66), (False,) * 6),
+    "boundary-split": ((61, 62, 63, 64, 65, 66), (False, True, True, False, True, False)),
+    "page-start": ((64, 65, 66, 67, 68, 69), (True, False, True, False, False, True)),
+}
+
+
+@pytest.mark.parametrize("case", list(_HELIX_CASES.values()), ids=list(_HELIX_CASES))
+def test_helix_fused_index_prologue_writes_only_owned_keys(case) -> None:
+    """The fused prologue with Helix slot mappings (a negative slot for a token another rank owns) returns the
+    unfused path's indexer intermediates and latent rows, writes the key and scale bytes of exactly the owned
+    tokens (at the slots of their page and offset, across the page boundary) and leaves every other cache byte
+    as it was."""
+    positions, owned = case
+    tokens, rows, heads = len(positions), len(positions) + 2, 6
+    gen = torch.Generator(device="cuda").manual_seed(sum(positions) + heads)
+    attn = _FakeMLA(heads, gen)
+    attn.dsa_fused_index_prologue = True
+    x = _exact(rows, HIDDEN, gen, 0.05)
+    indexer = attn.mqa.indexer
+    indexer.layer_idx = 0
+    cache_gen = torch.Generator().manual_seed(sum(positions))
+    pages = 6
+    base, view = raw_index_cache(pages, _PAGE, cache_gen, page_stride_pad=512)
+    before = base.clone()
+    # Logical page n of the sequence lives in physical page ``table[n]``.
+    table = (4, 1, 3)
+    fp8_slots, scale_slots = [], []
+    for position, owner in zip(positions, owned):
+        block = table[position // _PAGE] * _PAGE * BYTES_PER_TOKEN
+        offset = position % _PAGE
+        fp8_slots.append(block + offset * 128 if owner else -1)
+        scale_slots.append(block + _PAGE * 128 + offset * 4 if owner else -1)
+    metadata = SimpleNamespace(
+        kv_cache_manager=_Manager(view),
+        slot_mapping_fp8=torch.tensor(fp8_slots, dtype=torch.int64, device="cuda"),
+        slot_mapping_scale=torch.tensor(scale_slots, dtype=torch.int64, device="cuda"),
+    )
+    with torch.no_grad():
+        assert pack_dsa_hidden_projection(attn)
+        ref = forward_dsa_proj_packed(attn, None, x, None, None, True)
+        # The projection entry itself defers the index quantization for this layer (the Helix flag is on): the
+        # six-output list of the deferred contract, which the fused prologue completes.
+        deferred = forward_dsa_proj(attn, None, x, None)
+        assert len(deferred) == 6
+        kpe_tail = deferred[2]
+        k_pe = kpe_tail[:, :ROPE]
+        got, latent = dsa_graph_ops._fused_index_prologue(
+            attn,
+            deferred[4],
+            kpe_tail[:, ROPE : ROPE + indexer.head_dim],
+            kpe_tail[:, ROPE + 128 : ROPE + 160],
+            deferred[1][:tokens],
+            k_pe[:tokens],
+            metadata,
+            tokens,
+            fuse_k_norm=True,
+        )
+    torch.cuda.synchronize()
+    want = [t[:tokens] for t in ref[4:]]
+    # Q, K, the K scale and the index weights: a prologue that drops one must not pass on the rest.
+    assert len(got) == len(want) == 4
+    for i, (o, r) in enumerate(zip(got, want)):
+        assert o.shape == r.shape and o.dtype == r.dtype, i
+        assert torch.equal(_bits(o), _bits(r)), f"indexer intermediate {i} differs"
+    assert torch.equal(_bits(latent), _bits(ref[3][:tokens]))
+    # The cache: the initial bytes, with the owned tokens' key bytes and scale bytes written at their slots.
+    expected = before.clone()
+    k_fp8, k_scale = want[1], want[2]
+    for t, owner in enumerate(owned):
+        if not owner:
+            continue
+        for slot, payload in (
+            (fp8_slots[t], k_fp8[t].contiguous().view(torch.uint8)),
+            (scale_slots[t], k_scale[t].contiguous().view(torch.uint8)),
+        ):
+            page, rem = divmod(slot, _PAGE * BYTES_PER_TOKEN)
+            expected[page, rem : rem + payload.numel()] = payload
+    assert torch.equal(base, expected), "the cache differs from the owner-only writes"
+    if not any(owned):
+        assert torch.equal(base, before), "a rank that owns none of the tokens wrote to the cache"

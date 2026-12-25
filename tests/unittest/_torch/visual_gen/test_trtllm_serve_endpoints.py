@@ -54,9 +54,9 @@ from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.media import encoding as media_encoding
 from tensorrt_llm.serve.api.visual_gen.metrics import SERVER_TIMING_HEADER
 from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest, VideoJob
+from tensorrt_llm.serve.api.visual_gen.server import VisualGenServer
 from tensorrt_llm.serve.api.visual_gen.serving_images import _normalize_image_output
 from tensorrt_llm.serve.api.visual_gen.utils import VIDEO_STORE
-from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.visual_gen.output import VisualGenMetrics, VisualGenOutput
 from tensorrt_llm.visual_gen.params import (
     VisualGenParams,
@@ -508,27 +508,12 @@ def _create_server(
     generator: MockVisualGen,
     model_name: str = "test-model",
 ) -> _ThreadSettlingTestClient:
-    """Instantiate an OpenAIServer for VISUAL_GEN with a mocked generator.
-
-    The server detects VisualGen generators via ``_is_visual_gen_instance``
-    (a sys.modules probe, so plain LLM serving never imports visual_gen) and
-    caches the result in ``__init__``; patching the probe during construction
-    makes it recognize our mock.
-    """
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
-    with patch(
-        "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-        return_value=True,
-    ):
-        server = OpenAIServer(
-            generator=generator,
-            model=model_name,
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-        )
+    """Instantiate a standalone VisualGenServer with a mocked generator."""
+    server = VisualGenServer(
+        generator=generator,
+        model=model_name,
+        metadata_server_cfg=None,
+    )
     client = _ThreadSettlingTestClient(server.app)
     # Expose the mock so tests can assert captured generate() arguments.
     client.mock_gen = generator
@@ -537,23 +522,14 @@ def _create_server(
 
 def _create_async_server(
     generator: MockVisualGen, model_name: str = "test-model", **server_kwargs
-) -> tuple[OpenAIServer, httpx.AsyncClient]:
+) -> tuple[VisualGenServer, httpx.AsyncClient]:
     """Build the supported server and client so tests can enter its lifespan."""
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
-    with patch(
-        "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-        return_value=True,
-    ):
-        server = OpenAIServer(
-            generator=generator,
-            model=model_name,
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-            **server_kwargs,
-        )
+    server = VisualGenServer(
+        generator=generator,
+        model=model_name,
+        metadata_server_cfg=None,
+        **server_kwargs,
+    )
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=server.app), base_url="http://testserver"
     )
@@ -751,24 +727,15 @@ def test_the_default_media_storage_path_is_timestamped(tmp_path, monkeypatch):
     """Without ``TRTLLM_MEDIA_STORAGE_PATH`` each server gets its own
     timestamped directory under the working directory, so servers running side
     by side do not write their media into a shared one."""
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
     monkeypatch.delenv("TRTLLM_MEDIA_STORAGE_PATH", raising=False)
     # The default is relative to the working directory, so move off the
     # checkout rather than leaving a directory in it on every run.
     monkeypatch.chdir(tmp_path)
-    with patch(
-        "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-        return_value=True,
-    ):
-        server = OpenAIServer(
-            generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
-            model="test-model",
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-        )
+    server = VisualGenServer(
+        generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+        model="test-model",
+        metadata_server_cfg=None,
+    )
 
     assert server.media_storage_path.parent == Path.cwd() / "trtllm_generated"
     # Raises if the directory name is not a yymmdd-hhmmss stamp.
@@ -779,9 +746,6 @@ def test_a_server_starts_from_a_working_directory_it_cannot_write_to(tmp_path, m
     """Some deployments start the server from a read-only directory. Media has
     to land somewhere else rather than the server failing to come up, since the
     caller may never ask for any."""
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
     if os.geteuid() == 0:
         # root writes through the mode bits, so the directory this test needs
         # cannot exist.
@@ -797,17 +761,11 @@ def test_a_server_starts_from_a_working_directory_it_cannot_write_to(tmp_path, m
     read_only.chmod(0o555)
     monkeypatch.chdir(read_only)
     try:
-        with patch(
-            "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-            return_value=True,
-        ):
-            server = OpenAIServer(
-                generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
-                model="test-model",
-                tool_parser=None,
-                server_role=ServerRole.VISUAL_GEN,
-                metadata_server_cfg=None,
-            )
+        server = VisualGenServer(
+            generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+            model="test-model",
+            metadata_server_cfg=None,
+        )
         resolved = server.media_storage_path
     finally:
         read_only.chmod(0o755)
@@ -1193,6 +1151,7 @@ class TestImageEdit:
         model: str = "Qwen/Qwen-Image-Layered",
         should_fail: bool = False,
         supports_image_edit: bool = True,
+        ref_slot_specs: Optional[dict] = None,
     ) -> MockVisualGen:
         from tensorrt_llm._torch.visual_gen.pipeline import RefSlotSpec, RoleSpec
 
@@ -1204,11 +1163,15 @@ class TestImageEdit:
             supports_image_edit=supports_image_edit,
             # Edit pipelines take joint conditioning images, not a first frame;
             # mirrors Qwen-Image-Edit's own slot declaration.
-            ref_slot_specs={
-                "image_reference": RefSlotSpec(
-                    modality="image", roles=[RoleSpec(role="reference", min=1, max=None)]
-                ),
-            },
+            ref_slot_specs=(
+                ref_slot_specs
+                if ref_slot_specs is not None
+                else {
+                    "image_reference": RefSlotSpec(
+                        modality="image", roles=[RoleSpec(role="reference", min=1, max=None)]
+                    ),
+                }
+            ),
         )
 
     def _client(
@@ -1440,33 +1403,78 @@ class TestImageEdit:
         assert "extra_params" in resp.json()["message"]
         assert gen.last_params is None
 
-    def test_image_edit_rejects_empty_image_list(self, tmp_path, monkeypatch):
-        """Empty image lists fail request validation before pipeline dispatch."""
+    @pytest.mark.parametrize(
+        ("extra_fields", "expected_message"),
+        [
+            ({"image": []}, "image"),
+            ({"image_reference": []}, "image_reference"),
+            ({}, "exactly one of 'image' or 'image_reference'"),
+            (
+                {
+                    "image": _b64_white_png_1x1(),
+                    "image_reference": {"content": _b64_white_png_1x1(), "format": "base64"},
+                },
+                "exactly one of 'image' or 'image_reference'",
+            ),
+        ],
+        ids=["empty-image", "empty-image-reference", "missing-both", "both-set"],
+    )
+    def test_image_edit_rejects_invalid_input_image_selection(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        extra_fields: dict[str, Any],
+        expected_message: str,
+    ) -> None:
+        """Missing, empty, or dual input image fields fail request validation."""
         client, gen = self._client(tmp_path, monkeypatch)
 
         resp = client.post(
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": [],
+                **extra_fields,
                 "response_format": "b64_json",
             },
         )
 
         assert resp.status_code == 422
-        _assert_llm_envelope(resp.json(), code=422, message_contains="image")
+        _assert_llm_envelope(resp.json(), code=422, message_contains=expected_message)
         assert gen.last_params is None
         assert list(tmp_path.iterdir()) == []
 
-    def test_image_edit_rejects_non_image_base64_input(self, tmp_path, monkeypatch):
-        """Decoded image-edit bytes must be a supported image before disk write."""
-        client, gen = self._client(tmp_path, monkeypatch)
+    @pytest.mark.parametrize(
+        "source",
+        ["image-base64", "image_reference-base64", "image_reference-path"],
+    )
+    def test_image_edit_rejects_non_image_input(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+    ) -> None:
+        """Image-edit bytes must be a valid PNG/JPEG image for every input form."""
+        output_dir = tmp_path / "out"
+        output_dir.mkdir()
+        client, gen = self._client(output_dir, monkeypatch)
+        encoded = base64.b64encode(b"not an image").decode("utf-8")
+        if source == "image-base64":
+            input_fields: dict[str, Any] = {"image": encoded}
+        elif source == "image_reference-base64":
+            input_fields = {"image_reference": {"content": encoded, "format": "base64"}}
+        else:
+            input_dir = tmp_path / "in"
+            input_dir.mkdir()
+            bad_file = input_dir / "bad.bin"
+            bad_file.write_bytes(b"not an image")
+            monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(input_dir))
+            input_fields = {"image_reference": {"content": str(bad_file), "format": "path"}}
 
         resp = client.post(
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": base64.b64encode(b"not an image").decode("utf-8"),
+                **input_fields,
                 "response_format": "b64_json",
             },
         )
@@ -1478,7 +1486,7 @@ class TestImageEdit:
             message_contains="image edit input is not a PNG/JPEG image",
         )
         assert gen.last_params is None
-        assert list(tmp_path.iterdir()) == []
+        assert list(output_dir.iterdir()) == []
 
     def test_image_edit_rejects_non_image_upload_input(self, tmp_path, monkeypatch):
         """Multipart image-edit bytes are sniffed before materialization."""
@@ -1520,15 +1528,21 @@ class TestImageEdit:
         assert "mask input is not supported" in resp.json()["message"]
         assert gen.last_params is None
 
-    def test_image_edit_rejects_too_many_input_images(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("field", ["image", "image_reference"])
+    def test_image_edit_rejects_too_many_input_images(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+    ) -> None:
         """Input image count is capped before files are materialized."""
         client, gen = self._client(tmp_path, monkeypatch)
+        item: Any = _b64_white_png_1x1()
+        if field == "image_reference":
+            item = {"content": item, "format": "base64"}
 
         resp = client.post(
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": [_b64_white_png_1x1()] * 17,
+                field: [item] * 17,
                 "response_format": "b64_json",
             },
         )
@@ -1586,7 +1600,25 @@ class TestImageEdit:
         assert gen.last_params is None
         assert list(tmp_path.iterdir()) == []
 
-    def test_image_edit_rejects_oversized_base64_image_before_decode(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("image", "A" * 13),
+            ("image_reference", {"content": "A" * 13, "format": "base64"}),
+            (
+                "image_reference",
+                {"content": f"data:image/png;base64,{'A' * 13}", "format": "base64"},
+            ),
+        ],
+        ids=["image", "image_reference-raw", "image_reference-data-uri"],
+    )
+    def test_image_edit_rejects_oversized_base64_image_before_decode(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        field: str,
+        value: Any,
+    ) -> None:
         """Base64 image size is capped before allocating decoded bytes."""
         from tensorrt_llm.serve.api.visual_gen import utils as visual_gen_utils
 
@@ -1602,7 +1634,7 @@ class TestImageEdit:
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": "A" * 13,
+                field: value,
                 "response_format": "b64_json",
             },
         )
@@ -1655,6 +1687,231 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 400
+        assert gen.last_params is None
+
+    @pytest.mark.parametrize("reference_kind", ["path", "base64", "data-uri"])
+    def test_image_edit_reference_reaches_the_engine_as_its_bytes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        reference_kind: str,
+    ) -> None:
+        """Each supported ``image_reference`` form resolves to bytes and preserves role."""
+        from tensorrt_llm.serve.api.visual_gen.protocol import ImageEditRequest
+        from tensorrt_llm.serve.api.visual_gen.utils import request_reads_files
+
+        png = _write_reference_png(tmp_path)
+        raw_b64 = base64.b64encode(png.read_bytes()).decode("utf-8")
+        ref_item = {
+            "path": {"content": str(png), "format": "path", "role": "reference"},
+            "base64": {"content": raw_b64, "format": "base64", "role": "reference"},
+            "data-uri": {
+                "content": f"data:image/png;base64,{raw_b64}",
+                "format": "base64",
+                "role": "reference",
+            },
+        }[reference_kind]
+        assert request_reads_files(
+            ImageEditRequest(prompt="split layers", image_reference=ref_item)
+        ) is (reference_kind == "path")
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": ref_item,
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert gen.last_route_params is not None
+        assert gen.last_route_params.image_reference is not None
+        assert gen.last_route_params.image_reference[0].format == "bytes"
+        assert gen.last_route_params.image_reference[0].role == "reference"
+        assert gen.last_ref_bytes["image_reference"] == [png.read_bytes()]
+
+    def test_image_edit_rejects_non_base64_data_uri_reference(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``image_reference`` data URIs must declare ``;base64``."""
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": {"content": "data:image/png,abc", "format": "base64"},
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "only base64 data: URIs" in resp.json()["message"]
+        assert gen.last_params is None
+
+    @pytest.mark.parametrize("with_path_prefix", [False, True], ids=["single-url", "path-then-url"])
+    def test_image_edit_rejects_url_image_reference_before_io(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        with_path_prefix: bool,
+    ) -> None:
+        """``format='url'`` is rejected with HTTP 400 without fetching URLs or reading paths."""
+        from tensorrt_llm.serve.api.visual_gen import utils as visual_gen_utils
+        from tensorrt_llm.serve.api.visual_gen.protocol import ImageEditRequest
+
+        png = _write_reference_png(tmp_path)
+        url_item = {"content": "https://example.com/ref.png", "format": "url"}
+        image_ref: Any = (
+            [{"content": str(png), "format": "path"}, url_item] if with_path_prefix else url_item
+        )
+        if not with_path_prefix:
+            assert (
+                visual_gen_utils.request_reads_files(
+                    ImageEditRequest(prompt="split layers", image_reference=url_item)
+                )
+                is False
+            )
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            "tensorrt_llm.visual_gen.params._safe_request_get",
+            lambda *args, **kwargs: pytest.fail("URL fetch must not run for image edits"),
+        )
+        monkeypatch.setattr(
+            visual_gen_utils,
+            "read_allowed_local_media",
+            lambda *args, **kwargs: pytest.fail("path read must not run when url is present"),
+        )
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": image_ref,
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "format='url'" in resp.json()["message"]
+        assert gen.last_params is None
+
+    def test_image_edit_path_reference_is_refused_without_an_input_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", raising=False)
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": {
+                    "content": str(_write_reference_png(tmp_path)),
+                    "format": "path",
+                },
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "Local media paths are not accepted" in resp.json()["message"]
+        assert gen.last_params is None
+
+    def test_image_edit_path_reference_enforces_byte_limits(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Path references enforce both the per-image cap (before reading) and total cap."""
+        from tensorrt_llm.inputs import media_io
+        from tensorrt_llm.serve.api.visual_gen import utils as visual_gen_utils
+
+        png = _write_reference_png(tmp_path)
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        client, gen = self._client(tmp_path, monkeypatch)
+        path_item = {"content": str(png), "format": "path"}
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(visual_gen_utils, "IMAGE_EDIT_MAX_IMAGE_BYTES", 8)
+            ctx.setattr(
+                media_io,
+                "_read_open_media",
+                lambda *args, **kwargs: pytest.fail("oversized path file was read"),
+            )
+            resp = client.post(
+                "/v1/images/edits",
+                json={
+                    "prompt": "split layers",
+                    "image_reference": path_item,
+                    "response_format": "b64_json",
+                },
+            )
+        assert resp.status_code == 400, resp.text
+        assert "maximum allowed size of 8 bytes" in resp.json()["message"]
+        assert gen.last_params is None
+
+        monkeypatch.setattr(
+            visual_gen_utils, "IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES", 2 * png.stat().st_size - 1
+        )
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": [path_item, path_item],
+                "response_format": "b64_json",
+            },
+        )
+        assert resp.status_code == 400, resp.text
+        assert "total byte limit" in resp.json()["message"]
+        assert gen.last_params is None
+
+    def test_image_edit_rejects_excess_refs_against_pipeline_slot_spec_before_reading(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Pipeline ``ref_slot_specs`` caps reject excess edit images before disk reads."""
+        from tensorrt_llm._torch.visual_gen.pipeline import RefSlotSpec, RoleSpec
+        from tensorrt_llm.serve.api.visual_gen import utils as visual_gen_utils
+
+        png = _write_reference_png(tmp_path)
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            visual_gen_utils,
+            "read_allowed_local_media",
+            lambda *args, **kwargs: pytest.fail("path read must not run past slot max"),
+        )
+        client, gen = self._client(
+            tmp_path,
+            monkeypatch,
+            ref_slot_specs={
+                "image_reference": RefSlotSpec(
+                    modality="image", roles=[RoleSpec(role="reference", min=1, max=1)]
+                ),
+            },
+        )
+        path_item = {"content": str(png), "format": "path"}
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": [path_item, path_item],
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "accepts at most 1 references, got 2" in resp.json()["message"]
         assert gen.last_params is None
 
     async def _probe_health_during_edit(
@@ -6080,19 +6337,14 @@ async def test_a_request_that_reads_no_file_is_parsed_inline(tmp_path, monkeypat
 
 def test_server_shutdown_stops_the_media_load_pool(tmp_path, monkeypatch):
     from tensorrt_llm.inputs.media_io import BaseMediaIO
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
 
     monkeypatch.setattr(BaseMediaIO, "_executor", None)
     monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
-    with patch("tensorrt_llm.serve.openai_server._is_visual_gen_instance", return_value=True):
-        server = OpenAIServer(
-            generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
-            model="test-model",
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-        )
+    server = VisualGenServer(
+        generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+        model="test-model",
+        metadata_server_cfg=None,
+    )
     with TestClient(server.app):
         assert BaseMediaIO._executor is server._media_load_executor
     with pytest.raises(RuntimeError):
@@ -6107,20 +6359,15 @@ class TestPathResponseStartupCheck:
 
     def test_a_visual_gen_server_refuses_the_former_name_before_its_pools(self, monkeypatch):
         from tensorrt_llm.inputs.media_io import BaseMediaIO
-        from tensorrt_llm.llmapi.disagg_utils import ServerRole
-        from tensorrt_llm.serve.openai_server import OpenAIServer
 
         monkeypatch.setattr(BaseMediaIO, "_executor", None)
         monkeypatch.setenv(self._FORMER_ENV, "1")
-        with patch("tensorrt_llm.serve.openai_server._is_visual_gen_instance", return_value=True):
-            with pytest.raises(ValueError, match="renamed"):
-                OpenAIServer(
-                    generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
-                    model="test-model",
-                    tool_parser=None,
-                    server_role=ServerRole.VISUAL_GEN,
-                    metadata_server_cfg=None,
-                )
+        with pytest.raises(ValueError, match="renamed"):
+            VisualGenServer(
+                generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+                model="test-model",
+                metadata_server_cfg=None,
+            )
         assert BaseMediaIO._executor is None
 
     def test_other_servers_ignore_the_former_name(self, monkeypatch):
@@ -6158,25 +6405,17 @@ class TestPathResponseStartupCheck:
 
 @contextmanager
 def _build_visual_gen_server(generator: MockVisualGen, model_name: str = "test-model"):
-    """Context manager yielding a VISUAL_GEN ``OpenAIServer`` and restoring ``BaseMediaIO._executor``."""
+    """Context manager yielding a standalone ``VisualGenServer`` and restoring ``BaseMediaIO._executor``."""
     from tensorrt_llm.inputs.media_io import BaseMediaIO
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
 
     previous_executor = BaseMediaIO._executor
     server = None
     try:
-        with patch(
-            "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-            return_value=True,
-        ):
-            server = OpenAIServer(
-                generator=generator,
-                model=model_name,
-                tool_parser=None,
-                server_role=ServerRole.VISUAL_GEN,
-                metadata_server_cfg=None,
-            )
+        server = VisualGenServer(
+            generator=generator,
+            model=model_name,
+            metadata_server_cfg=None,
+        )
         yield server
     finally:
         media_executor = getattr(server, "_media_load_executor", None)
@@ -6313,20 +6552,20 @@ class TestVisualGenServingClasses:
     def test_router_serves_requests_without_openai_server(
         self, tmp_path, monkeypatch, media_load_executor
     ):
-        """A bare app with the arrival-time middleware, ``init_serving_state`` and
-        ``attach_router`` serves image and video requests, every route on the
-        msgpack route class."""
+        """A bare app with the VisualGen arrival-time middleware,
+        ``init_serving_state`` and ``attach_router`` serves image and video
+        requests using FastAPI's plain APIRoute."""
         from fastapi import FastAPI
+        from fastapi.routing import APIRoute
         from test_common.serve.routes import effective_routes
 
-        from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
         from tensorrt_llm.serve.api.visual_gen import api_router
-        from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
+        from tensorrt_llm.serve.api.visual_gen.server import _VisualGenArrivalTimeMiddleware
 
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path / "media"))
         app = FastAPI()
         clock = AdjustedSteadyClock()
-        app.add_middleware(ServerArrivalTimeMiddleware, adjusted_clock=clock)
+        app.add_middleware(_VisualGenArrivalTimeMiddleware, adjusted_clock=clock)
         media = api_router.init_serving_state(
             app.state,
             generator=MockVisualGen(
@@ -6358,7 +6597,7 @@ class TestVisualGenServingClasses:
             (path, route) for path, route in effective_routes(app) if path.startswith("/v1/")
         ]
         assert len(api_routes) == 10, [path for path, _ in api_routes]
-        assert all(isinstance(route, _MsgspecRoute) for _, route in api_routes), [
+        assert all(type(route) is APIRoute for _, route in api_routes), [
             (path, type(route).__name__) for path, route in api_routes
         ]
 
@@ -6395,6 +6634,7 @@ class TestVisualGenServingClasses:
         assert TestClient(app).post("/v1/images/generations", json={}).status_code == 422
 
     def test_openai_server_no_longer_hosts_visual_gen_handlers(self, tmp_path, monkeypatch):
+        from tensorrt_llm.llmapi.disagg_utils import ServerRole
         from tensorrt_llm.serve.openai_server import OpenAIServer
 
         hosted = [name for name in _REMOVED_FROM_OPENAI_SERVER if hasattr(OpenAIServer, name)]
@@ -6403,6 +6643,15 @@ class TestVisualGenServingClasses:
             f"VideoServing); do not add them back to OpenAIServer: {hosted}"
         )
         assert "_VideoRoutesMixin" not in [cls.__name__ for cls in OpenAIServer.__mro__]
+
+        with pytest.raises(ValueError, match="VisualGenServer"):
+            OpenAIServer(
+                generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+                model="test-model",
+                tool_parser=None,
+                server_role=ServerRole.VISUAL_GEN,
+                metadata_server_cfg=None,
+            )
 
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
         with _build_visual_gen_server(

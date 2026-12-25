@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.step_hooks import (
     SPEC_STEP_HOOKS,
     STEP_HOOKS,
@@ -36,6 +37,31 @@ _TARGETS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _clear_multistep_env(monkeypatch):
+    monkeypatch.delenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", raising=False)
+
+
+def test_multistep_requires_opted_in_embedded_dspark(monkeypatch):
+    module = importlib.import_module(f"{_PKG}.step_hooks")
+    monkeypatch.setattr(module, "get_sm_version", lambda: 103)
+    config = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(is_dspark=lambda: True),
+        draft_is_embedded_in_target=True,
+    )
+    assert step_hooks(config).multistep_decode_graph is False
+    monkeypatch.setenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", "True")
+    assert step_hooks(config).multistep_decode_graph
+    config.draft_is_embedded_in_target = False
+    assert step_hooks(config).multistep_decode_graph is False
+    config.draft_is_embedded_in_target = True
+    monkeypatch.setattr(module, "get_sm_version", lambda: 100)
+    assert step_hooks(config).multistep_decode_graph is False
+    monkeypatch.setenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", "invalid")
+    with pytest.raises(ValueError, match="TRTLLM_DSPARK_MULTISTEP_GRAPH"):
+        step_hooks(config)
+
+
 def test_hooks_are_the_builtin_models():
     assert STEP_HOOKS == builtin._DEEPSEEK_V4_RUNTIME_HOOKS
     assert SPEC_STEP_HOOKS == builtin._DEEPSEEK_V4_SPEC_RUNTIME_HOOKS
@@ -57,6 +83,12 @@ def test_builtin_native_generation_admission_defaults_off(
 @pytest.mark.parametrize("spec", [False, True])
 def test_target_declares_the_builtin_hooks(name, spec):
     module, cls_name = _TARGETS[name]
+    if name == "tp4":
+        # The SM120 package loads native ops that single-architecture SM103 builds omit.
+        try:
+            importlib.import_module(f"{_PKG}.{module}")
+        except NoTarget as error:
+            pytest.skip(str(error))
     cls = getattr(importlib.import_module(f"{_PKG}.{module}.modeling"), cls_name)
     # The property reads only `spec_config`; a bare stand-in avoids building the model.
     stub = SimpleNamespace(spec_config=object() if spec else None)

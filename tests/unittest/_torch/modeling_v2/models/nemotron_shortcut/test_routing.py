@@ -413,6 +413,26 @@ def test_accepts_breakable_prefill() -> None:
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
     )
     assert vlm_text_only.__name__.endswith("ForConditionalGenerationV2")
+    vlm_enabled = _route(
+        None,
+        4,
+        2,
+        settings=_valid_media_settings(),
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    assert vlm_enabled.__name__.endswith("ForConditionalGenerationV2")
+    vlm_pp2_text_only = _route(
+        None,
+        8,
+        2,
+        capability=(9, 0),
+        gpus_per_node=8,
+        settings=_valid_media_settings(),
+        disable_mm_encoder=True,
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        mutate=_pp2_sm90_mapping,
+    )
+    assert vlm_pp2_text_only.__name__.endswith("ForConditionalGenerationV2")
 
     config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
     args = TorchLlmArgs(
@@ -422,6 +442,40 @@ def test_accepts_breakable_prefill() -> None:
     assert AdvancedFeature.partition_gaps(cls, config, args) == ([], [])
     assert AdvancedFeature.partition_gaps(PrefillTarget, config, args) == ([], [])
     assert AdvancedFeature.partition_gaps(DecodeTarget, config, args) == ([], [])
+
+
+def _valid_media_settings() -> dict[str, object]:
+    return {
+        "media_config": {
+            "vision_config": {
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "head_dim": 4,
+                "patch_size": 2,
+                "image_size": 8,
+                "num_channels": 3,
+                "hidden_act": "silu",
+                "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+            },
+            "vision_feature_layer": -1,
+            "multimodal_projector_bias": False,
+            "projector_hidden_act": "gelu",
+            "image_token_id": 1,
+        }
+    }
+
+
+def _pp2_sm90_mapping(model: ModelConfig) -> None:
+    model.mapping = Mapping(
+        world_size=16,
+        tp_size=8,
+        pp_size=2,
+        moe_tp_size=2,
+        moe_ep_size=4,
+        gpus_per_node=8,
+    )
 
 
 @pytest.mark.parametrize(
@@ -443,17 +497,11 @@ def test_accepts_breakable_prefill() -> None:
             {
                 "quant": None,
                 "moe_tp": 2,
-                "settings": {"media_config": {"vision_config": {}, "image_token_id": 1}},
+                "capability": (9, 0),
+                "settings": _valid_media_settings(),
+                "mutate": _pp2_sm90_mapping,
             },
-            "enabled multimodal encoders",
-        ),
-        (
-            {
-                "quant": QuantAlgo.MIXED_PRECISION,
-                "moe_tp": 2,
-                "settings": {"media_config": {"vision_config": {}, "image_token_id": 1}},
-            },
-            "enabled multimodal encoders",
+            "single pipeline stage",
         ),
     ],
 )
@@ -1039,15 +1087,23 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
     )
+    config = ModelConfig(
+        pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+        multimodal_config=MultimodalConfig(vision_gpu_normalize=True),
+    )
+    _check_encoder_features(config, target)
     cases = [
         (
             MultimodalConfig(encoder_data_parallel_size=2),
             "does not support encoder_data_parallel_size",
         ),
-        (MultimodalConfig(vision_gpu_normalize=True), "vision_gpu_normalize"),
         (
             MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"}),
             "attention backend cannot be changed",
+        ),
+        (
+            MultimodalConfig(encoder_attention_backend={"audio": "TRTLLM"}),
+            "Unknown encoder",
         ),
     ]
     for multimodal_config, match in cases:
@@ -1604,6 +1660,25 @@ def test_rejects_incompatible_vision_before_encoder_construction():
     }
     with pytest.raises(NoTarget, match="Pixtral axial image tower"):
         _route(None, 4, 2, settings={"media_config": media})
+
+    oversized_frame = {
+        "vision_config": {
+            "model_type": "pixtral",
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "head_dim": 4,
+            "num_channels": 3,
+            "hidden_act": "silu",
+            "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+            "image_size": 364,
+            "patch_size": 2,
+        },
+        "vision_feature_layer": -1,
+        "multimodal_projector_bias": False,
+        "projector_hidden_act": "gelu",
+    }
+    with pytest.raises(NoTarget, match="max_call_tokens"):
+        _route(None, 4, 2, settings={"media_config": oversized_frame})
 
 
 def test_served_archs_sets_agree(monkeypatch: pytest.MonkeyPatch) -> None:

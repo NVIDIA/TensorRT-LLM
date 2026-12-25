@@ -27,7 +27,6 @@ from _torch.moe.quantize_utils import (
     NVFP4RefMegaMoECuteDsl,
 )
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
@@ -41,6 +40,7 @@ from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
 from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import get_sm_version, mpi_allgather, mpi_rank, mpi_world_size
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
@@ -925,7 +925,7 @@ def test_megamoe_e2e(worker) -> None:
         pytest.skip("Spawns its own worker processes")
     outputs = {}
     for one_round in (False, True):
-        with MPIPoolExecutor(
+        with create_mpi_pool_executor(
             max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
         ) as executor:
             futures = [executor.submit(worker, one_round) for _ in range(_WORLD_SIZE)]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
@@ -12,9 +13,18 @@ from unittest.mock import patch
 
 import pytest
 
+from test_common.llm_data import get_checkpoint
+
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.args import VisualGenArgs
     from tensorrt_llm.visual_gen.visual_gen import VisualGen
+
+
+def minimax_h3_checkpoint_path() -> str:
+    override = os.environ.get("MINIMAX_H3_CHECKPOINT")
+    if override and not Path(override).is_dir():
+        raise FileNotFoundError(override)
+    return override or get_checkpoint("MiniMax-H3")
 
 
 def _record_worker_pipeline(

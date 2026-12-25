@@ -515,6 +515,8 @@ exclude = [
     "tensorrt_llm/serve/__init__.py",
     "tensorrt_llm/serve/_base/msgspec_route.py",
     "tensorrt_llm/serve/_base/serving.py",
+    "tensorrt_llm/serve/_base/sse.py",
+    "tensorrt_llm/serve/api/anthropic/serving.py",
     "tensorrt_llm/serve/api/visual_gen/media.py",
     "tensorrt_llm/serve/api/visual_gen/protocol.py",
     "tensorrt_llm/serve/api/visual_gen/serving_base.py",
@@ -952,6 +954,8 @@ ignore-missing-imports = [
     "cosmos_guardrail.*",
     "torchaudio",
     "torchaudio.*",
+    "torch._native",
+    "torch._native.*",
     "av",
     "av.*",
     "smg_grpc_proto",
@@ -1029,11 +1033,9 @@ enable-fallback-search-path = true
 
 # Diagnostics for dynamically loaded modules and unresolved names.
 [tool.pyrefly-exclusions]
+modules = ["cutlass", "tensorrt_llm.bindings", "triton"]
 symbols = [
     "etcd3.*",
-    # CuTe exports these symbols at runtime.
-    "cutlass._mlir.dialects.llvm.StructType",
-    "cutlass.cute.math.rsqrt",
     # Transformers generates config constructors and exports these tokenizer aliases lazily.
     "transformers.configuration_utils.PreTrainedConfig.__init__",
     "transformers.GemmaTokenizerFast",
