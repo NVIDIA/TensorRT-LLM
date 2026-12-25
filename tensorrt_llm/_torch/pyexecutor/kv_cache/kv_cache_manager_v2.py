@@ -3112,9 +3112,10 @@ class KVCacheManagerV2(BaseResourceManager):
     independent_draft_layer_ids: frozenset[int] = frozenset()
     # Block width of a drafter whose layers share this manager, else 0.
     _shared_draft_block_width: int = 0
-    # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);
-    # __init__ gives each instance its own queue.
+    # Deferred KvCache closes of finished generation-only requests, and optionally of finished
+    # context-only requests (enable_deferred_close); __init__ gives each instance its own queue.
     _defer_close_enabled: bool = False
+    _defer_context_only_close: bool = False
     _deferred_closes: "deque[tuple[int, _KVCache]] | tuple[()]" = ()
     # Local layer id -> storage of the draft-owned layers a subclass appends
     # after the layers it describes itself (KimiK3HybridCacheManager).
@@ -4828,9 +4829,10 @@ class KVCacheManagerV2(BaseResourceManager):
             index_mapper_capacity, max_beam_width, self.max_copy_beam_width
         )
         self._early_freed_index_requests: set[int] = set()
-        # Finished generation-only requests whose KvCache.close() (a host-side
-        # page release) waits for flush_deferred_closes, oldest first.
+        # Finished requests whose KvCache.close() (a host-side page release)
+        # waits for flush_deferred_closes, oldest first.
         self._defer_close_enabled = False
+        self._defer_context_only_close = False
         self._deferred_closes: deque[tuple[int, _KVCache]] = deque()
         # Requests whose pages a connector is still reading from, so the
         # release half of `preempt_request` has to wait.
@@ -14418,12 +14420,14 @@ class KVCacheManagerV2(BaseResourceManager):
 
             publish_donation_failure(planned, error)
 
-    def enable_deferred_close(self, enabled: bool) -> None:
-        """Turn the deferred close of finished generation-only requests on or off
-        (the overlap executor's switch). Turning it off runs any closes still pending."""
+    def enable_deferred_close(self, enabled: bool, *, include_context_only: bool = False) -> None:
+        """Turn the deferred close of finished generation-only requests, and with
+        ``include_context_only`` of finished context-only requests, on or off (the overlap
+        executor's switch). Turning it off runs any closes still pending."""
         if not enabled:
             self.flush_deferred_closes()
         self._defer_close_enabled = bool(enabled) and not self.is_draft
+        self._defer_context_only_close = self._defer_close_enabled and include_context_only
 
     def _defer_remove_kv_cache(self, request_id: int) -> bool:
         """`_remove_kv_cache` except for the close, which `flush_deferred_closes` runs later.
@@ -14531,7 +14535,10 @@ class KVCacheManagerV2(BaseResourceManager):
         # Dummies reuse request ids, so their closes stay immediate.
         if (
             self._defer_close_enabled
-            and request.is_generation_only_request
+            and (
+                request.is_generation_only_request
+                or (self._defer_context_only_close and request.is_context_only_request)
+            )
             and not pin_on_release
             and not request.is_dummy
             # Host history reservations back admission; keep their release with the close.
