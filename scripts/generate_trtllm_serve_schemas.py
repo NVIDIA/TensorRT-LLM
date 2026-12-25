@@ -578,6 +578,7 @@ def _serve_schema() -> dict:
         _NVFP4_COLD_PAGE_OPTIONS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
+        CheckpointIOPolicy,
         MoeAdaptiveLoadBalancerConfig,
         MoeLoadBalancerConfig,
         MoePerLayerDynamicLoadBalancerConfig,
@@ -782,6 +783,12 @@ def _serve_schema() -> dict:
         "".join(f"[{char}{char.lower()}]" for char in name) for name in encoder_backend.pop("enum")
     ]
     encoder_backend["pattern"] = "^(?:" + "|".join(alternatives) + r")$(?![\s\S])"
+    # The generated enum lists the value of the alias member RANK_STRIPED_READ_AHEAD again.
+    # List each value one time, then add the name that CheckpointIOPolicy._missing_() accepts.
+    schema["$defs"][CheckpointIOPolicy.__name__]["enum"] = [
+        *(policy.value for policy in CheckpointIOPolicy),
+        "rank_striped_read_ahead",
+    ]
     schema["$defs"][_DYNAMIC_EPLB_PREFILL_SCHEMA] = _dynamic_eplb_prefill_schema(inline_dynamic)
 
     # Mirror ColdPageQuantizationCompressionConfig._validate_format_options(): the options of the

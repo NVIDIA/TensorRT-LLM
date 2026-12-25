@@ -220,14 +220,16 @@ def test_is_partial_model_loading(model_kwargs: dict[str, Any] | None,
         },
     ],
 )
+@pytest.mark.parametrize("policy_name",
+                         ["read_ahead", "rank_striped_read_ahead"])
 def test_rank_striped_checkpoint_io_accepts_best_effort_config(
-        kwargs: dict[str, Any]) -> None:
+        kwargs: dict[str, Any], policy_name: str) -> None:
     args = TorchLlmArgs(
         model=llama_model_path,
-        checkpoint_io_policy="rank_striped_read_ahead",
+        checkpoint_io_policy=policy_name,
         **kwargs,
     )
-    assert args.checkpoint_io_policy == "rank_striped_read_ahead"
+    assert args.checkpoint_io_policy is CheckpointIOPolicy.READ_AHEAD
 
 
 @pytest.mark.cpu_only

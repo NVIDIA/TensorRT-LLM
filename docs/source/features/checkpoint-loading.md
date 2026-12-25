@@ -408,18 +408,21 @@ The experimental `checkpoint_io_policy` option controls how the built-in HF
 loader reads SafeTensors files from storage into GPU memory. It provides
 options to speed up weight loading via efficient streaming from storage.
 
-- `native`: It starts no background reader threads. It reads the checkpoint
-  files into the OS page cache if there is enough CPU memory. It then maps
-  each file one time, and loads each tensor to GPU through a view of that
-  mapping. There could be many read contentions. For the model families that
-  load their checkpoint lazily, each rank then reads only the tensors that it
-  loads. It does not read the files first for a model that drops the page
-  cache of its checkpoint files while it loads them.
-- `rank_striped_read_ahead`: It divides the checkpoint files into pieces and
+- `native`: It reads nothing in advance. It maps each file one time, and loads
+  each tensor to GPU through a view of that mapping. Each rank reads the bytes
+  of a tensor from storage when it loads that tensor, so there could be many
+  read contentions. For the model families that load their checkpoint lazily,
+  each rank reads only the tensors that it loads.
+- `prefetch`: It reads the checkpoint files into the OS page cache, and then
+  loads the weights as `native` does. The ranks of a node read different files
+  at the same time. It reads the files only when they fit in the available
+  host memory, minus some headroom, and `TLLM_OVERRIDE_LAYER_NUM` is not set.
+  Otherwise it loads the weights as `native` does.
+- `read_ahead`: It divides the checkpoint files into pieces and
   reads each piece into the OS page cache while copying tensors to GPU at the
   same time. This assumes most tensors being copied are from the OS page cache.
   It runs only when the bytes that a node reads fit in the available host
-  memory, minus some headroom. Otherwise it falls back to `native`. The bytes
+  memory, minus some headroom. Otherwise it falls back to `prefetch`. The bytes
   that a node reads are as follows:
   - Whole files, when the whole checkpoint fits in that memory.
   - Whole files, when a rank on the node loads the full model, with no
@@ -438,20 +441,23 @@ options to speed up weight loading via efficient streaming from storage.
   On cgroup v2, page cache that a child of a limited cgroup protects with
   `memory.min` or `memory.low` does not count under that limit, because
   reclaim for the limit keeps it or takes it last.
-- `auto` (default): use `rank_striped_read_ahead` when the load supports it,
-  and `native` I/O otherwise.
+  `prefetch` uses the same available host memory and headroom.
+
+  `rank_striped_read_ahead` is another name for `read_ahead`.
+- `auto` (default): use `read_ahead` when the load supports it, and `prefetch`
+  otherwise.
 - `model_streamer` (prototype): It streams the SafeTensors files that each
   node needs to GPU using NVIDIA DSX AI Factory
   [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). See
   [Model Streamer](#model-streamer) for more details.
 
 Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
-non-native I/O policy, the following must all be true:
+`read_ahead`, the following must all be true:
 - `load_format` is `auto`.
 - All of the model is set to be loaded (no partial model loading).
 - The checkpoint uses SafeTensors files.
 
-### Re-reads in `rank_striped_read_ahead`
+### Re-reads in `read_ahead`
 
 The OS can drop read-ahead pages from the page cache before their tensors are
 copied to GPU, for example when a Lustre client cancels its aged DLM locks.
@@ -493,8 +499,8 @@ Two modes of Model Streamer are supported:
 - Intra-node distributed mode (the default): the GPUs of a node collaborate on
   weight streaming via a `torch.distributed` group.
 
-`model_streamer` does not fall back to `native` or `rank_striped_read_ahead`
-if the policy fails due to an unsupported configuration or an I/O error.
+`model_streamer` does not fall back to another policy if the policy fails due
+to an unsupported configuration or an I/O error.
 
 ### Logs
 
@@ -502,17 +508,19 @@ Each rank logs one line per checkpoint read (draft checkpoint loading has
 its own line):
 
 ```text
-Checkpoint I/O policy: requested=auto, selected=rank_striped_read_ahead, activated=True, effective=rank_striped_read_ahead, fallback_reason=none.
+Checkpoint I/O policy: requested=auto, selected=read_ahead, activated=True, effective=read_ahead, fallback_reason=none.
 ```
 
 - `requested`: the configured policy.
 - `selected`: the policy chosen by TRTLLM before loading started. Various checks like
-config incompatibility could lead to `native` fallback.
-- `activated`: whether the background reader threads in `rank_striped_read_ahead`
+config incompatibility could lead to a `prefetch` or `native` fallback.
+- `activated`: whether the background reader threads in `read_ahead`
 started.
 - `effective`: the final policy that read the checkpoint. If there is a runtime issue
-like communication error, it could fall back to `native`.
-- `fallback_reason`: why loading switched to native I/O.
+like communication error, it could fall back to `native`. It is also `native` when
+`prefetch` did not read the files first.
+- `fallback_reason`: why loading used a different policy, or why `prefetch` did
+not read the files first.
 
 Prototype use of Model Streamer has its own logs for debugging:
 
@@ -603,9 +611,9 @@ The primary model's finalized policy is also published as
 This detached snapshot is captured after weight-session finalization, before a
 separate draft checkpoint can reuse the loader. It preserves activation even
 when a subsequent advisory read failure makes the effective policy native.
-HF-derived formats such as Mistral and MX also report observed native disk
-loads; this does not enable rank-striped read-ahead for those formats.
-GMS writers using the built-in HF disk path capture the native policy after
+HF-derived formats such as Mistral and MX also report observed `prefetch` or
+`native` disk loads; this does not enable rank-striped read-ahead for those formats.
+GMS writers using the built-in HF disk path capture the observed policy after
 target materialization, before draft loading; GMS readers remain unknown.
 Unsupported, preloaded, or unobserved paths report an explicit unknown (`null`),
 not an inferred native policy. The collector prefers this structured primary

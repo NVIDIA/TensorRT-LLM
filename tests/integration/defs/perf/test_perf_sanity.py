@@ -1145,6 +1145,12 @@ class CheckpointIoExperimentAssignment(NamedTuple):
     root_build_number: Optional[int]
 
 
+# The checkpoint I/O policy that each experiment arm writes into the generated configs.
+# The native arm is the control arm. It prefetches the checkpoint files into the page cache
+# when they fit in host memory, and it does not use rank-striped read-ahead.
+CHECKPOINT_IO_EXPERIMENT_ARM_POLICIES = {"auto": "auto", "native": "prefetch"}
+
+
 def _unassigned_checkpoint_io_experiment(
     assignment_source: str,
 ) -> CheckpointIoExperimentAssignment:
@@ -1244,7 +1250,9 @@ def assign_checkpoint_io_experiment(
             return _unassigned_checkpoint_io_experiment("unknown_pipeline")
 
     for config in config_data:
-        config["checkpoint_io_policy"] = assignment.assigned_arm
+        config["checkpoint_io_policy"] = CHECKPOINT_IO_EXPERIMENT_ARM_POLICIES[
+            assignment.assigned_arm
+        ]
     return assignment
 
 
@@ -1313,7 +1321,7 @@ def _normalize_checkpoint_io_policy(policy: object) -> Optional[dict]:
     """
     if not isinstance(policy, dict):
         return None
-    policies = ("native", "rank_striped_read_ahead")
+    policies = ("native", "prefetch", "read_ahead")
     if (
         policy.get("requested") not in (*policies, "auto")
         or policy.get("selected") not in policies
@@ -1323,8 +1331,8 @@ def _normalize_checkpoint_io_policy(policy: object) -> Optional[dict]:
         or not isinstance(policy["fallback_reason"], (str, type(None)))
     ):
         return None
-    if (policy["activated"] and policy["selected"] != "rank_striped_read_ahead") or (
-        policy["effective"] == "rank_striped_read_ahead" and not policy["activated"]
+    if (policy["activated"] and policy["selected"] != "read_ahead") or (
+        policy["effective"] == "read_ahead" and not policy["activated"]
     ):
         return None
     reason = policy["fallback_reason"] or "none"
@@ -1546,14 +1554,14 @@ def classify_checkpoint_io_experiment(
         return "mixed"
     requested_policy = next(iter(values["requested"]))
     effective_policy = next(iter(values["effective"]))
-    if requested_policy != assignment.assigned_arm:
+    if requested_policy != CHECKPOINT_IO_EXPERIMENT_ARM_POLICIES[assignment.assigned_arm]:
         return "mixed"
     if assignment.assigned_arm == "auto":
-        if effective_policy == "rank_striped_read_ahead":
+        if effective_policy == "read_ahead":
             return "rank_striped_activated"
-        if effective_policy == "native":
+        if effective_policy in ("native", "prefetch"):
             return "auto_fallback"
-    elif effective_policy == "native":
+    elif effective_policy in ("native", "prefetch"):
         return "native_control"
     return "mixed"
 

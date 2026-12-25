@@ -155,7 +155,8 @@ def checkpoint_io_policy_metadata(
         return None
     status = checkpoint_loader.weight_loader.last_checkpoint_io_status
     if status.effective not in (CheckpointIOPolicy.NATIVE,
-                                CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD):
+                                CheckpointIOPolicy.PREFETCH,
+                                CheckpointIOPolicy.READ_AHEAD):
         return None
     return {
         "requested": status.requested,

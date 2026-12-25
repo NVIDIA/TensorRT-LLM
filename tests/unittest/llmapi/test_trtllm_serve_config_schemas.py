@@ -312,6 +312,8 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"enable_mix_precision": "nvfp4"}}, False),
         (generator.SERVE_SCHEMA, {"checkpoint_loader": {}}, False),
         (generator.SERVE_SCHEMA, {"tokenizer": 42}, False),
+        (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "prefetch"}, True),
+        (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "read_ahead"}, True),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "rank_striped_read_ahead"}, True),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "model_streamer"}, True),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "unknown"}, False),
@@ -488,6 +490,11 @@ _COLD_PAGE_FORMAT_CASES = [
         (
             generator.DISAGG_SCHEMA,
             {"context_servers": {"checkpoint_io_policy": "model_streamer"}},
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {"generation_servers": {"checkpoint_io_policy": "rank_striped_read_ahead"}},
             True,
         ),
         (generator.DISAGG_SCHEMA, {"context_servers": {"checkpoint_io_policy": "unknown"}}, False),

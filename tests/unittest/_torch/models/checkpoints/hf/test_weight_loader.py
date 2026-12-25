@@ -131,8 +131,8 @@ def test_load_weights_ignores_consolidated_ckpt_when_sharded_ckpt_exists(
     assert set(loaded_weight_files) == expected_safetensor_filenames
 
 
-def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path, monkeypatch):
-    # Native prefetch is gated on cgroup-aware availability: a checkpoint
+def test_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path, monkeypatch):
+    # The prefetch policy is gated on cgroup-aware availability: a checkpoint
     # that fits host-wide memory but exceeds the cgroup budget skips
     # prefetch while normal weight loading proceeds.
     from types import SimpleNamespace
@@ -142,6 +142,7 @@ def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path,
 
     GiB = 1 << 30
     monkeypatch.delenv("TRTLLM_HF_WEIGHT_CACHE", raising=False)
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
     monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", False)
     monkeypatch.setattr(
         read_ahead.psutil,
@@ -157,7 +158,7 @@ def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path,
     os.truncate(sparse_file, 64 * GiB)
     assert os.path.getsize(sparse_file) == 64 * GiB
 
-    # The native getter must observe the cgroup-aware budget, not host-wide.
+    # The prefetch getter must observe the cgroup-aware budget, not host-wide.
     assert HfWeightLoader._get_local_available_host_memory() == 32 * GiB
 
     loader = HfWeightLoader()
@@ -174,12 +175,16 @@ def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path,
     prefetch_files.assert_not_called()
     load_weights_in_parallel.assert_called_once()
     assert set(weights.keys()) == {"foo.weight"}
+    status = loader.last_checkpoint_io_status
+    assert status.selected == "prefetch"
+    assert status.effective == "native"
+    assert "exceed available host memory" in status.fallback_reason
 
 
-def test_rank_striped_fallback_skips_native_prefetch_on_cgroup_budget(tmp_path, monkeypatch):
-    # Rank-striped admission rejects the load on its cgroup budget, native
-    # fallback runs, and native prefetch stays skipped while normal loading
-    # proceeds to completion.
+def test_rank_striped_fallback_skips_prefetch_on_cgroup_budget(tmp_path, monkeypatch):
+    # Rank-striped admission rejects the load on its cgroup budget. The
+    # prefetch fallback runs, skips the prefetch, and normal loading proceeds
+    # to completion.
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead as read_ahead
@@ -201,7 +206,7 @@ def test_rank_striped_fallback_skips_native_prefetch_on_cgroup_budget(tmp_path, 
     sparse_file.touch()
     os.truncate(sparse_file, 64 * GiB)
 
-    loader = HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
+    loader = HfWeightLoader(checkpoint_io_policy="read_ahead")
     with (
         mock.patch.object(
             loader,
@@ -216,6 +221,7 @@ def test_rank_striped_fallback_skips_native_prefetch_on_cgroup_budget(tmp_path, 
     prefetch_files.assert_not_called()
     load_weights_in_parallel.assert_called_once()
     status = loader.last_checkpoint_io_status
+    assert status.selected == "prefetch"
     assert status.effective == "native"
     assert "exceed available host memory" in status.fallback_reason
 
@@ -676,16 +682,9 @@ def test_prefetch_files_emits_progress_heartbeat(tmp_path, monkeypatch):
     assert len(progress_logs) >= 12
 
 
-@pytest.mark.parametrize(
-    ("model_type", "prefetches"),
-    [
-        pytest.param("kimi_k3", False, id="kimi_k3"),
-        pytest.param("glm5_next", True, id="glm5_next"),
-        pytest.param("glm5_next_text", True, id="glm5_next_text"),
-        pytest.param("inkling2", True, id="inkling2"),
-    ],
-)
-def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type, prefetches):
+@pytest.mark.parametrize("policy", ["native", "prefetch"])
+@pytest.mark.parametrize("model_type", ["kimi_k3", "glm5_next"])
+def test_lazy_load_records_the_checkpoint_dir(tmp_path, monkeypatch, model_type, policy):
     """A model that re-opens shards itself needs the directory back.
 
     Kimi K3 streams its rank-local experts per shard file to avoid holding
@@ -694,19 +693,22 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type, prefetches):
     without this the model silently fell back to the shared mapping and the
     step was OOM-killed.
 
-    The native load prefetches a lazy checkpoint as it does the other
-    checkpoints, but not for a model that drops the page cache itself.
+    The prefetch policy reads a lazy checkpoint into the page cache first,
+    as it does the other checkpoints. The native policy reads nothing in
+    advance.
     """
 
     import safetensors.torch
     import torch
 
+    # The prefetch decision must not depend on the memory of the test host.
+    monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 40)
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     stored = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     shard = tmp_path / "model-00001-of-00001.safetensors"
     safetensors.torch.save_file({"w": stored}, shard)
 
-    loader = HfWeightLoader()
+    loader = HfWeightLoader(checkpoint_io_policy=policy)
     try:
         with mock.patch.object(loader, "prefetch_files") as prefetch_files:
             weights = loader.load_weights(str(tmp_path), Mapping())
@@ -714,10 +716,11 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type, prefetches):
         assert weights.checkpoint_dir == str(tmp_path)
         assert not torch.is_tensor(weights["w"])
         torch.testing.assert_close(weights["w"][:], stored, rtol=0, atol=0)
-        if prefetches:
+        if policy == "prefetch":
             prefetch_files.assert_called_once_with([str(shard)])
         else:
             prefetch_files.assert_not_called()
+        assert loader.last_checkpoint_io_status.effective == policy
     finally:
         loader.cleanup()
 

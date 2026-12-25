@@ -646,7 +646,8 @@ def _checkpoint_io_incompatibility_reason(
 ) -> Optional[str]:
     """Return the first unmet requirement for optimized checkpoint I/O.
 
-    This function is called only when requested_policy is not CheckpointIOPolicy.NATIVE.
+    This function is called only when requested_policy is AUTO, READ_AHEAD
+    or MODEL_STREAMER.
     """
     if checkpoint_loader is not None:
         return "an explicit checkpoint loader was provided"
@@ -687,10 +688,11 @@ def _resolve_checkpoint_io_policy(
           handle. Model Streamer has no fallback.
     """
 
-    if requested_policy == CheckpointIOPolicy.NATIVE:
-        return CheckpointIOPolicy.NATIVE, None
+    if requested_policy in (CheckpointIOPolicy.NATIVE,
+                            CheckpointIOPolicy.PREFETCH):
+        return requested_policy, None
 
-    # requested_policy can be AUTO, RANK_STRIPED_READ_AHEAD or MODEL_STREAMER:
+    # requested_policy can be AUTO, READ_AHEAD or MODEL_STREAMER:
     reason = _checkpoint_io_incompatibility_reason(checkpoint_loader,
                                                    checkpoint_format,
                                                    load_format,
@@ -703,19 +705,19 @@ def _resolve_checkpoint_io_policy(
         return CheckpointIOPolicy.MODEL_STREAMER, None
 
     if reason is None:
-        # Compatible: AUTO and RANK_STRIPED_READ_AHEAD both use read-ahead.
-        return CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD, None
+        # Compatible: AUTO and READ_AHEAD both use read-ahead.
+        return CheckpointIOPolicy.READ_AHEAD, None
 
-    # Not compatible: fall back to native I/O.
+    # Not compatible: fall back to the prefetch policy.
     message = ("Checkpoint I/O policy resolved before loading: "
                f"requested={requested_policy}, "
-               f"selected={CheckpointIOPolicy.NATIVE}, "
+               f"selected={CheckpointIOPolicy.PREFETCH}, "
                f"reason={reason}.")
-    if requested_policy == CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD:
+    if requested_policy == CheckpointIOPolicy.READ_AHEAD:
         logger.warning(message)
     else:
         logger.info(message)
-    return CheckpointIOPolicy.NATIVE, reason
+    return CheckpointIOPolicy.PREFETCH, reason
 
 
 def construct_checkpoint_loader(
@@ -723,7 +725,7 @@ def construct_checkpoint_loader(
     checkpoint_format: CheckpointFormat | str | None,
     *,
     mx_config: Optional[ModelExpressConfig] = None,
-    checkpoint_io_policy: CheckpointIOPolicy = CheckpointIOPolicy.NATIVE,
+    checkpoint_io_policy: CheckpointIOPolicy = CheckpointIOPolicy.PREFETCH,
     load_format: LoadFormat = LoadFormat.AUTO,
     partial_model_loading: bool = False,
 ) -> BaseCheckpointLoader:
@@ -755,9 +757,10 @@ def construct_checkpoint_loader(
         # Model Streamer streams the target weights into the model itself
         # (see `load_model_from_auto_load_format`). The HF loader still loads
         # the config, the weight mapper and a separate draft checkpoint, with
-        # native I/O. It keeps model_streamer as the requested policy, so the
-        # policy line of a draft read shows what the user requested.
-        checkpoint_io_policy = CheckpointIOPolicy.NATIVE
+        # the prefetch policy. It keeps model_streamer as the requested
+        # policy, so the policy line of a draft read shows what the user
+        # requested.
+        checkpoint_io_policy = CheckpointIOPolicy.PREFETCH
 
     checkpoint_weight_loader_cls = get_checkpoint_weight_loader(
         checkpoint_format)
@@ -1055,8 +1058,8 @@ def _load_checkpoint_into_model(
     """Load weights from one main or draft checkpoint, under auto load format.
 
     If enabled and compatible, use rank-striped read-ahead IO policy for a
-    faster load. Otherwise, use the native loading solution by calling
-    `checkpoint_loader.load_weights()`.
+    faster load. Otherwise, call `checkpoint_loader.load_weights()`, which
+    uses the native or the prefetch policy of the built-in HF weight loader.
 
     Args:
         checkpoint_loader: checkpoint loader of this load
@@ -1095,12 +1098,12 @@ def _load_checkpoint_into_model(
     # If possible, use rank-striped read-ahead IO policy to faster reading:
     # - Must be HfCheckpointLoader, not its derived class
     # - weight_loader must be HfWeightLoader, not its derived class
-    # - checkpoint_io_policy is RANK_STRIPED_READ_AHEAD
+    # - checkpoint_io_policy is READ_AHEAD
     # - no context only lazy loading
     if (type(checkpoint_loader) is HfCheckpointLoader
             and type(checkpoint_loader.weight_loader) is HfWeightLoader
             and checkpoint_loader.weight_loader.checkpoint_io_policy
-            == CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
+            == CheckpointIOPolicy.READ_AHEAD
             and not checkpoint_loader.uses_context_only_lazy_loading(
                 load_weights_kwargs.get("model"))):
         # read ahead, and copy the weights inside the weight loader's session
@@ -1121,7 +1124,8 @@ def _load_checkpoint_into_model(
         # ``load_weights()`` function to load them into GPU.
 
         # Situations that go into this branch:
-        # - Hf checkpoint loader with native IO policy or context-only lazy loading
+        # - Hf checkpoint loader with the native or the prefetch IO policy, or
+        #   with context-only lazy loading
         # - MX or Mistral checkpoint loader
         # - 3rd-party custom checkpoint loader or weight loader
         with timing_metric(preparation_metric.value, metrics):

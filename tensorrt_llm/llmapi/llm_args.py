@@ -9593,8 +9593,19 @@ class CheckpointIOPolicy(StrEnum):
 
     AUTO = "auto"
     NATIVE = "native"
-    RANK_STRIPED_READ_AHEAD = "rank_striped_read_ahead"
+    PREFETCH = "prefetch"
+    READ_AHEAD = "read_ahead"
+    # Another name of READ_AHEAD. `_missing_` accepts the value
+    # "rank_striped_read_ahead" for it.
+    RANK_STRIPED_READ_AHEAD = "read_ahead"
     MODEL_STREAMER = "model_streamer"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "CheckpointIOPolicy | None":
+        """Accept "rank_striped_read_ahead" as a name of READ_AHEAD."""
+        if value == "rank_striped_read_ahead":
+            return cls.READ_AHEAD
+        return None
 
 
 class LoadFormat(Enum):
@@ -10511,17 +10522,18 @@ class TorchLlmArgs(BaseLlmArgs):
         default=CheckpointIOPolicy.AUTO,
         description=
         "Controls checkpoint storage I/O independently of checkpoint format. "
-        "'auto' selects rank-striped read-ahead for compatible built-in "
-        "PyTorch/HF loads and selects native I/O otherwise. "
-        "'native' starts no background readers: it prefetches the checkpoint "
-        "into the page cache when host memory allows, then maps each "
-        "SafeTensors file one time. "
-        "'rank_striped_read_ahead' lets node-local ranks read disjoint "
-        "SafeTensors extents while native mapping, materialization, and H2D "
-        "continue. For 'auto' and 'rank_striped_read_ahead', incompatible "
-        "configurations select native I/O before optimized reader or "
-        "collective setup, and runtime-ineligible loads fall back to native "
-        "before model mutation. 'model_streamer' streams the SafeTensors "
+        "'native' reads nothing in advance: each rank reads the bytes that it "
+        "loads when it loads them. "
+        "'prefetch' reads the SafeTensors files into the page cache when they "
+        "fit in the available host memory, then loads the weights. "
+        "'read_ahead' lets node-local ranks read disjoint SafeTensors extents "
+        "into the page cache while the weights are copied to GPU. It needs a "
+        "compatible built-in PyTorch/HF load, and the bytes that a node reads "
+        "must fit in the available host memory. "
+        "'auto' uses 'read_ahead', then 'prefetch', then 'native': the first "
+        "one that the load supports. An explicit 'read_ahead' falls back in "
+        "the same way. 'rank_striped_read_ahead' is another name for "
+        "'read_ahead'. 'model_streamer' streams the SafeTensors "
         "tensors that each node needs to GPU with Run:ai Model Streamer. It "
         "requires a model that implements plan_model_streamer_load(), "
         "load_format='AUTO', the built-in HF checkpoint loader, and "

@@ -67,12 +67,27 @@ def _write_checkpoint(tmp_path: Path) -> tuple[Path, dict[str, torch.Tensor]]:
 
 def _rank_striped_loader(*, partial_model_loading: bool = False) -> HfWeightLoader:
     return HfWeightLoader(
-        checkpoint_io_policy="rank_striped_read_ahead",
+        checkpoint_io_policy="read_ahead",
         partial_model_loading=partial_model_loading,
     )
 
 
-def test_subclass_without_super_init_uses_native_compatibility_defaults(
+def _native_load_mock(loader: HfWeightLoader, weights: dict) -> mock.Mock:
+    """Mock `_load_weights_native` for checkpoint files that fit in host memory.
+
+    As `_load_weights_native` does, the mock records the policy that read the
+    checkpoint: `prefetch` when the load can prefetch, else `native`.
+    """
+
+    def load(*args, _allow_prefetch: bool = False, **kwargs) -> dict:
+        del args, kwargs
+        loader._last_checkpoint_io_status.effective = "prefetch" if _allow_prefetch else "native"
+        return weights
+
+    return mock.Mock(side_effect=load)
+
+
+def test_subclass_without_super_init_uses_prefetch_compatibility_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class _LegacyLoader(HfWeightLoader):
@@ -81,14 +96,14 @@ def test_subclass_without_super_init_uses_native_compatibility_defaults(
 
     loader = _LegacyLoader()
     initial_status = loader.last_checkpoint_io_status
-    assert loader.checkpoint_io_policy == "native"
-    assert initial_status.requested == "native"
-    assert initial_status.selected == "native"
+    assert loader.checkpoint_io_policy == "prefetch"
+    assert initial_status.requested == "prefetch"
+    assert initial_status.selected == "prefetch"
     assert initial_status.effective == "none"
     assert loader._partial_model_loading is False
 
     native_weights = {"native": object()}
-    native_load = mock.Mock(return_value=native_weights)
+    native_load = _native_load_mock(loader, native_weights)
     reader_start = mock.Mock(side_effect=AssertionError("must not start"))
     monkeypatch.setattr(loader, "_load_weights_native", native_load)
     monkeypatch.setattr(read_ahead.RankStripedReadAheadSession, "start", reader_start)
@@ -97,16 +112,20 @@ def test_subclass_without_super_init_uses_native_compatibility_defaults(
 
     assert weights is native_weights
     native_load.assert_called_once()
-    assert loader.last_checkpoint_io_status.effective == "native"
+    assert native_load.call_args.kwargs["_allow_prefetch"] is True
+    assert loader.last_checkpoint_io_status.effective == "prefetch"
     reader_start.assert_not_called()
 
 
-def test_sessionless_rank_striped_load_uses_native_io(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("policy", ["read_ahead", "rank_striped_read_ahead"])
+def test_sessionless_rank_striped_load_uses_prefetch_io(
+    monkeypatch: pytest.MonkeyPatch, policy: str
 ) -> None:
-    loader = _rank_striped_loader()
+    # "rank_striped_read_ahead" is another name for "read_ahead".
+    loader = HfWeightLoader(checkpoint_io_policy=policy)
+    assert loader.checkpoint_io_policy == "read_ahead"
     native_weights = {"native": object()}
-    native_load = mock.Mock(return_value=native_weights)
+    native_load = _native_load_mock(loader, native_weights)
     reader_start = mock.Mock(side_effect=AssertionError("must not start"))
     open_weight_session = mock.Mock(side_effect=AssertionError("must not open a session"))
     warning = mock.Mock(side_effect=AssertionError("must not warn"))
@@ -121,19 +140,19 @@ def test_sessionless_rank_striped_load_uses_native_io(
     weights = loader.load_weights("/unused", mapping=mapping)
 
     assert weights is native_weights
-    native_load.assert_called_once_with("/unused", mapping, False)
+    native_load.assert_called_once_with("/unused", mapping, False, _allow_prefetch=True)
     status = loader.last_checkpoint_io_status
-    assert status.requested == "rank_striped_read_ahead"
-    assert status.selected == "native"
+    assert status.requested == "read_ahead"
+    assert status.selected == "prefetch"
     assert status.activated is False
-    assert status.effective == "native"
+    assert status.effective == "prefetch"
     assert "open_weight_session" in status.fallback_reason
     open_weight_session.assert_not_called()
     reader_start.assert_not_called()
     warning.assert_not_called()
     assert any(
-        "requested=rank_striped_read_ahead" in message
-        and "selected=native" in message
+        "requested=read_ahead" in message
+        and "selected=prefetch" in message
         and "open_weight_session" in message
         for message, *_ in (call.args for call in log_info.call_args_list)
     )
@@ -441,7 +460,7 @@ def test_mapping_mismatch_coordinates_fallback_before_reader_setup(monkeypatch):
 
     loader = _rank_striped_loader()
     native_weights = {"native": object()}
-    native_load = mock.Mock(return_value=native_weights)
+    native_load = _native_load_mock(loader, native_weights)
     reader_start = mock.Mock(side_effect=AssertionError("must not start"))
     warning = mock.Mock()
     monkeypatch.setattr(loader, "_load_weights_native", native_load)
@@ -486,7 +505,7 @@ def test_communicator_failure_does_not_fall_back_locally(monkeypatch):
 
 
 @pytest.mark.parametrize("enable_multi_device", [True, False])
-def test_mpi_disabled_distributed_fallback_preserves_native_prefetch(
+def test_mpi_disabled_distributed_fallback_preserves_prefetch(
     monkeypatch: pytest.MonkeyPatch, enable_multi_device: bool
 ) -> None:
     monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", enable_multi_device)
@@ -498,11 +517,11 @@ def test_mpi_disabled_distributed_fallback_preserves_native_prefetch(
     )
 
     loader = HfWeightLoader(
-        checkpoint_io_policy="rank_striped_read_ahead",
+        checkpoint_io_policy="read_ahead",
         requested_checkpoint_io_policy="auto",
     )
     native_weights = {"native": object()}
-    native_load = mock.Mock(return_value=native_weights)
+    native_load = _native_load_mock(loader, native_weights)
     reader_start = mock.Mock(side_effect=AssertionError("must not start"))
     monkeypatch.setattr(loader, "_load_weights_native", native_load)
     monkeypatch.setattr(read_ahead.RankStripedReadAheadSession, "start", reader_start)
@@ -515,13 +534,13 @@ def test_mpi_disabled_distributed_fallback_preserves_native_prefetch(
     assert native_load.call_args.kwargs["_local_communicator"] is None
     status = loader.last_checkpoint_io_status
     assert status.requested == "auto"
-    assert status.selected == "native"
-    assert status.effective == "native"
+    assert status.selected == "prefetch"
+    assert status.effective == "prefetch"
     assert "active MPI communicator" in status.fallback_reason
     reader_start.assert_not_called()
 
 
-def test_collective_native_fallback_failure_escapes_without_cleanup(
+def test_collective_prefetch_fallback_failure_escapes_without_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     active_communicator = mock.Mock()
@@ -537,28 +556,29 @@ def test_collective_native_fallback_failure_escapes_without_cleanup(
     monkeypatch.setattr(weight_loader_module, "close_node_communicator", close_node_communicator)
 
     with pytest.raises(OSError, match="rank-local prefetch failure"):
-        loader._fallback_to_native(
+        loader._fallback_from_read_ahead(
             "/unused",
             Mapping(world_size=2, tp_size=2),
             False,
             "runtime fallback",
             active_communicator,
             node_communicator,
-            allow_native_prefetch=True,
+            allow_prefetch=True,
         )
 
     native_load.assert_called_once()
     assert native_load.call_args.kwargs["_local_communicator"] is node_communicator
     assert native_load.call_args.kwargs["_allow_prefetch"] is True
-    # The only active consensus happens before native loading, while every rank
-    # is still known to be in the same fallback phase.
+    assert loader.last_checkpoint_io_status.selected == "prefetch"
+    # The only active consensus happens before the fallback load, while every
+    # rank is still known to be in the same fallback phase.
     active_communicator.allgather.assert_called_once_with(None)
     close_node_communicator.assert_not_called()
 
 
-@pytest.mark.parametrize("requested_policy", ["auto", "rank_striped_read_ahead"])
+@pytest.mark.parametrize("requested_policy", ["auto", "read_ahead"])
 @pytest.mark.parametrize("partial,available", [(True, 1 << 40), (False, 0)])
-def test_ineligible_request_uses_exact_native_fallback(
+def test_ineligible_request_uses_exact_prefetch_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requested_policy: str,
@@ -567,12 +587,12 @@ def test_ineligible_request_uses_exact_native_fallback(
 ) -> None:
     checkpoint_dir, _ = _write_checkpoint(tmp_path)
     loader = HfWeightLoader(
-        checkpoint_io_policy="rank_striped_read_ahead",
+        checkpoint_io_policy="read_ahead",
         requested_checkpoint_io_policy=requested_policy,
         partial_model_loading=partial,
     )
     native_weights = {"native": object()}
-    native_load = mock.Mock(return_value=native_weights)
+    native_load = _native_load_mock(loader, native_weights)
     reader_start = mock.Mock(side_effect=AssertionError("must not start"))
     warning = mock.Mock()
     info = mock.Mock()
@@ -586,16 +606,18 @@ def test_ineligible_request_uses_exact_native_fallback(
         assert weights is native_weights
 
     native_load.assert_called_once()
+    assert native_load.call_args.kwargs["_allow_prefetch"] is True
     status = loader.last_checkpoint_io_status
-    assert status.selected == "native"
+    assert status.selected == "prefetch"
     assert not status.activated
-    assert status.effective == "native"
+    # The fallback keeps the policy that the load records.
+    assert status.effective == "prefetch"
     assert status.fallback_reason
     # The fallback load is preparation; without read-ahead there is nothing to finish.
     assert status.preparation_seconds > 0
     assert status.finalization_seconds == 0.0
     reader_start.assert_not_called()
-    if requested_policy == "rank_striped_read_ahead":
+    if requested_policy == "read_ahead":
         warning.assert_called_once()
         assert "falling back before model materialization" in warning.call_args.args[0]
     else:
@@ -622,7 +644,7 @@ def test_reader_start_failure_cleans_up_and_falls_back(tmp_path, monkeypatch):
     checkpoint_dir, _ = _write_checkpoint(tmp_path)
     loader = _rank_striped_loader()
     native_weights = {"native": object()}
-    native_load = mock.Mock(return_value=native_weights)
+    native_load = _native_load_mock(loader, native_weights)
     monkeypatch.setattr(loader, "_load_weights_native", native_load)
     close_file_descriptors = []
     original_close = read_ahead.RankStripedReadAheadSession._close_file_descriptors
@@ -648,10 +670,11 @@ def test_reader_start_failure_cleans_up_and_falls_back(tmp_path, monkeypatch):
     assert weights is native_weights
     assert close_file_descriptors
     native_load.assert_called_once()
+    assert native_load.call_args.kwargs["_allow_prefetch"] is True
     status = loader.last_checkpoint_io_status
-    assert status.selected == "rank_striped_read_ahead"
+    assert status.selected == "prefetch"
     assert not status.activated
-    assert status.effective == "native"
+    assert status.effective == "prefetch"
     assert "start failed" in status.fallback_reason
 
 
@@ -676,7 +699,7 @@ def test_session_overlaps_materialization_and_cancels_tail(tmp_path, monkeypatch
 
     assert stopped.is_set()
     status = loader.last_checkpoint_io_status
-    assert status.effective == "rank_striped_read_ahead"
+    assert status.effective == "read_ahead"
     # Preparation started the readers; finalization waited for them to stop.
     assert status.preparation_seconds > 0
     assert status.finalization_seconds > 0
@@ -1170,17 +1193,27 @@ def test_native_and_rank_striped_outputs_match(tmp_path, monkeypatch):
     monkeypatch.setattr(weight_loader_module, "local_mpi_barrier", lambda: None)
 
     checkpoint_dir, expected = _write_checkpoint(tmp_path)
-    native_loader = HfWeightLoader()
+    native_loader = HfWeightLoader(checkpoint_io_policy="native")
+    monkeypatch.setattr(
+        native_loader, "prefetch_files", mock.Mock(side_effect=AssertionError("must not prefetch"))
+    )
     native = native_loader.load_weights(str(checkpoint_dir), mapping=Mapping())
+    prefetch_loader = HfWeightLoader()
+    prefetch_files = mock.Mock(wraps=prefetch_loader.prefetch_files)
+    monkeypatch.setattr(prefetch_loader, "prefetch_files", prefetch_files)
+    prefetched = prefetch_loader.load_weights(str(checkpoint_dir), mapping=Mapping())
     striped_loader = _rank_striped_loader()
     with striped_loader.open_weight_session(str(checkpoint_dir), mapping=Mapping()) as striped:
         pass
 
     assert native_loader.last_checkpoint_io_status.effective == "native"
-    assert striped_loader.last_checkpoint_io_status.effective == "rank_striped_read_ahead"
-    assert set(native) == set(striped) == set(expected)
+    prefetch_files.assert_called_once()
+    assert prefetch_loader.last_checkpoint_io_status.effective == "prefetch"
+    assert striped_loader.last_checkpoint_io_status.effective == "read_ahead"
+    assert set(native) == set(prefetched) == set(striped) == set(expected)
     for name, expected_tensor in expected.items():
         assert torch.equal(native[name], expected_tensor)
+        assert torch.equal(prefetched[name], expected_tensor)
         assert torch.equal(striped[name], expected_tensor)
 
     # The lazy loader's pread slices (whole, rows, a column shard); only partial row reads drop pages.
@@ -1451,22 +1484,23 @@ def test_real_mpi_success_and_rank_local_failures(tmp_path, mpi_pool_executor):
 
     expected_sum = float(expected["model.norm.weight"].sum())
     assert {result["rank"] for result in results} == {0, 1}
-    assert all(result["success"] == "rank_striped_read_ahead" for result in results)
+    assert all(result["success"] == "read_ahead" for result in results)
     assert all(result["sum"] == expected_sum for result in results)
     assert all(
         "rank-local native fallback failure" in result["fallback_failure_error"]
         for result in results
     )
+    # The partial rank falls back to prefetch; the other rank reads ahead.
     assert {result["subgroup_effective"] for result in results} == {
-        "native",
-        "rank_striped_read_ahead",
+        "prefetch",
+        "read_ahead",
     }
     assert all(result["subgroup_sum"] == expected_sum for result in results)
     assert all(result["body_error"] is not None for result in results)
     assert all(result["read_effective"] == "native" for result in results)
     assert all("rank-local read failure" in result["read_reason"] for result in results)
     assert all(result["read_sum"] == expected_sum for result in results)
-    assert all(result["header_effective"] == "native" for result in results)
+    assert all(result["header_effective"] == "prefetch" for result in results)
     assert all("rank-local header failure" in result["header_reason"] for result in results)
     assert all(result["header_sum"] == expected_sum for result in results)
     assert {result["rank"]: result["header_read_both_files"] for result in results} == {
