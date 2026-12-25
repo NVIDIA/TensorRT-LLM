@@ -15,6 +15,8 @@
 """DeCo-Attention kernels in CuTe DSL: NVFP4 or MXFP8 QK with FP8 PV on B200, GB300 and Rubin, NVFP4 QK with NVFP4 PV
 or FP8 PV on RTX PRO 6000 (README.md)."""
 
+import math
+
 import torch
 
 from .api import (
@@ -76,7 +78,8 @@ def run_attention(
     token_tags: torch.Tensor | None = None,
     kv_token_tags: torch.Tensor | None = None,
     shared_sequence: bool = True,
-) -> torch.Tensor:
+    with_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Validate operands, allocate a per-call workspace, prepare operands, and run DeCo attention.
 
     Args:
@@ -99,9 +102,11 @@ def run_attention(
         kv_token_tags: Optional 1-D ``[SK]`` key modality tags for cross-attention.
         shared_sequence: Whether Q and K belong to the same sequence (uses ``valid_seq_lens`` and
             shared ``token_tags``; ``False`` uses ``valid_kv_lens`` and separate key tags).
+        with_lse: Whether to also return the FP32 natural-log LSE ``[B, H, SQ]`` of every query row.
 
     Returns:
-        BF16 attention output of shape ``[B, SQ, H, 128]``. Allocates a fresh workspace per call.
+        BF16 attention output of shape ``[B, SQ, H, 128]``, or ``(output, lse)`` when ``with_lse``
+        is ``True``. Allocates a fresh workspace per call.
     """
     capture_graph(q.device)
     batch_size, seq_len, num_heads, _ = q.shape
@@ -175,7 +180,25 @@ def run_attention(
             k_mean=k_mean,
             valid_kv_lens=None if shared_sequence else valid_lengths,
         )
-        return attention(operands, torch.empty_like(q))
+        if not with_lse:
+            return attention(operands, torch.empty_like(q))
+        lse = torch.empty(q.shape[:3], dtype=torch.float32, device=q.device)
+        out = attention(operands, torch.empty_like(q), lse=lse)
+        # the kernels write log2 units in [B, SQ, H] order
+        lse = lse.transpose(1, 2) * math.log(2.0)
+        if operands.k_mean is not None:
+            # The scores of the centered K lack q k_mean^T / sqrt(D). Split k_mean / sqrt(D) into
+            # BF16 hi/lo parts and accumulate in FP32 via bmm to avoid an FP32 copy of Q.
+            scaled = operands.k_mean / math.sqrt(q.shape[3])
+            hi = scaled.bfloat16()
+            lo = (scaled - hi.float()).bfloat16()
+            k_pair = torch.stack((hi, lo), dim=-1)
+            empty = lse == -math.inf
+            for b in range(q.shape[0]):
+                shift = torch.bmm(q[b].transpose(0, 1), k_pair[b], out_dtype=torch.float32)
+                lse[b].add_(shift.sum(dim=-1))
+            lse.masked_fill_(empty, -math.inf)
+        return out, lse
 
 
 def run_self_attention(

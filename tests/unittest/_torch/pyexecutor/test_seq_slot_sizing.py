@@ -840,8 +840,13 @@ def test_sampler_args_require_the_resolved_pool():
     assert "max_batch_size" not in params
 
 
-@pytest.mark.parametrize("pp_size, share_beam_state", [(1, False), (2, True)])
-def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_state: bool) -> None:
+@pytest.mark.parametrize(
+    "pp_size, rank, share_beam_state, is_sampling_rank",
+    [(1, 0, False, True), (2, 0, True, False), (2, 1, True, True)],
+)
+def test_instantiate_sampler_shares_beam_state_for_pp(
+    pp_size: int, rank: int, share_beam_state: bool, is_sampling_rank: bool
+) -> None:
     engine = SimpleNamespace(
         max_seq_len=16,
         spec_config=None,
@@ -853,7 +858,7 @@ def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_s
         enable_speculative_beam_history_d2h=False,
         load_format=util_module.LoadFormat.AUTO,
     )
-    mapping = Mapping(world_size=pp_size, tp_size=1, pp_size=pp_size)
+    mapping = Mapping(world_size=pp_size, rank=rank, tp_size=1, pp_size=pp_size)
     with patch.object(util_module.TorchSampler, "__init__", return_value=None) as initialize:
         sampler = util_module.instantiate_sampler(
             engine,
@@ -866,6 +871,7 @@ def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_s
         )
     sampler_args = initialize.call_args.args[0]
     assert sampler_args.share_beam_search_state is share_beam_state
+    assert sampler_args.is_sampling_rank is is_sampling_rank
     assert sampler.fail_nonfinite_logits is True
 
 
@@ -1156,6 +1162,86 @@ def test_kv_estimation_reserves_the_headroom_penalty_workspace(enable_overlap_he
     assert creator._get_penalty_workspace_reserve(SimpleNamespace(sampler=SimpleNamespace())) == 0
     # Nor does a mocked executor, as the KV-estimation tests pass in.
     assert creator._get_penalty_workspace_reserve(Mock()) == 0
+
+
+def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypatch):
+    """TorchSampler.__init__ allocates BeamSearchStore.cba only when is_sampling_rank=True."""
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.sampler import sampler as sampler_mod
+    from tensorrt_llm._torch.pyexecutor.sampler.beam_search import BeamSearchStore
+
+    orig_empty = torch.empty
+    orig_create = BeamSearchStore.create
+    orig_penalty = sampler_mod.PenaltyHandler
+
+    class _CpuFinishHandler:
+        def __init__(self, *, max_num_sequences, max_beam_width, max_tokens, max_seq_len):
+            self.store = SimpleNamespace(
+                finish_reasons_cuda=orig_empty(
+                    (max_tokens, max_num_sequences, max_beam_width), dtype=torch.int32
+                )
+            )
+
+    class _CpuSeedManager:
+        def __init__(self, **_kw):
+            pass
+
+    def _cpu_empty(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return orig_empty(*args, **kwargs)
+
+    def _cpu_int_tensor(shape, device="cuda"):
+        return orig_empty(shape, device="cpu", dtype=torch.int32)
+
+    def _cpu_beam_create(
+        *, cache_indirection_shape, max_num_sequences, max_beam_width, device="cuda"
+    ):
+        return orig_create(
+            cache_indirection_shape=cache_indirection_shape,
+            max_num_sequences=max_num_sequences,
+            max_beam_width=max_beam_width,
+            device="cpu",
+        )
+
+    monkeypatch.setattr(sampler_mod, "IS_FLASHINFER_AVAILABLE", True)
+    monkeypatch.setattr(sampler_mod.torch, "empty", _cpu_empty)
+    monkeypatch.setattr(sampler_mod, "int_tensor", _cpu_int_tensor)
+    monkeypatch.setattr(BeamSearchStore, "create", staticmethod(_cpu_beam_create))
+    monkeypatch.setattr(sampler_mod, "TopPDecayHandler", lambda n: SimpleNamespace())
+    monkeypatch.setattr(
+        sampler_mod, "SlotSamplingParams", lambda n, device="cuda": SimpleNamespace()
+    )
+    monkeypatch.setattr(sampler_mod, "FinishReasonsHandler", _CpuFinishHandler)
+    monkeypatch.setattr(
+        sampler_mod, "PenaltyHandler", lambda **kw: orig_penalty(**{**kw, "device": "cpu"})
+    )
+    monkeypatch.setattr(sampler_mod, "_SeedManager", _CpuSeedManager)
+    monkeypatch.setattr(
+        sampler_mod.TorchSampler,
+        "_async_worker_init",
+        lambda self, enable_async_worker: setattr(self, "_enable_async_worker", False),
+    )
+
+    for is_sampling_rank in (True, False):
+        sampler = sampler_mod.TorchSampler(
+            sampler_mod.TorchSampler.Args(
+                max_seq_len=16,
+                max_draft_len=0,
+                max_num_sequences=2,
+                max_beam_width=4,
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=True,
+                is_sampling_rank=is_sampling_rank,
+            )
+        )
+        assert sampler._is_sampling_rank is is_sampling_rank
+        assert sampler.store.beam_search_store is not None
+        if is_sampling_rank:
+            assert sampler.store.beam_search_store.cba is not None
+            assert sampler.store.beam_search_store.cba.cba_tokens.shape == (2, 4, 16)
+        else:
+            assert sampler.store.beam_search_store.cba is None
 
 
 def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):

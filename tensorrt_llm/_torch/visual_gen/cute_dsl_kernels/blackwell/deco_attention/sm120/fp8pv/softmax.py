@@ -50,7 +50,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32
 
-from ...common.expmath import RN, scale_bf16x2
+from ...common.expmath import RN, quad_max, scale_bf16x2
 from ..ptx.fp8pv import compare, expcast_guard, land_finish, land_pack, landed_flags
 from .layout import KT, key_grp, key_rot
 
@@ -81,10 +81,7 @@ def tile_max(acc, sc):
             if nt > 0 or e > 0:
                 m0 = cute.arch.fmax(m0, acc[nt][e])
                 m1 = cute.arch.fmax(m1, acc[nt][2 + e])
-    m0 = cute.arch.fmax(m0, cute.arch.shuffle_sync_bfly(m0, offset=1))
-    m1 = cute.arch.fmax(m1, cute.arch.shuffle_sync_bfly(m1, offset=1))
-    m0 = cute.arch.fmax(m0, cute.arch.shuffle_sync_bfly(m0, offset=2))
-    m1 = cute.arch.fmax(m1, cute.arch.shuffle_sync_bfly(m1, offset=2))
+    m0, m1 = quad_max(m0, m1)
     # The maxima are multiplied by sc, so the anchors are in log2 units for every positive scale.
     return cute.math.mul(m0, sc, rounding=RN), cute.math.mul(m1, sc, rounding=RN)
 

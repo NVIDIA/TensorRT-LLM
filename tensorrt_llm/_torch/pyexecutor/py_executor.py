@@ -98,6 +98,7 @@ from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
+from ..host_completion import host_completion_event, synchronize_stream
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import triggers as monitor_triggers
@@ -10057,10 +10058,10 @@ class PyExecutor:
             ranks pulled in        8.1 ms  = 0.3 drain + 7.3 sync/agree +  0.5 rebalance
 
         So an uninvolved rank pays ~8 ms, not the 0.04 ms its no-op ``adjust()``
-        suggests, and the dominant term is the pre-existing
-        ``torch.cuda.current_stream().synchronize()`` below rather than anything
-        this agreement adds -- a check that decides *not* to rebalance, which
-        skips that sync, costs 0.1-1.5 ms.
+        suggests, and the dominant term is the pre-existing wait for the
+        current stream below (``synchronize_stream``) rather than anything this
+        agreement adds -- a check that decides *not* to rebalance, which skips
+        that wait, costs 0.1-1.5 ms.
 
         Note the cooldown couples too: ``adjust()`` stamps
         ``_last_adjustment_time`` unconditionally, so a rank dragged into a peer's
@@ -10171,7 +10172,7 @@ class PyExecutor:
         if not self._agreed_need_adjustment():
             return
 
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         self._consume_previous_batch_for_rebalance()
         self._rebalance_kv_pools_now()
 
@@ -10289,11 +10290,11 @@ class PyExecutor:
             self._pp_rebalance_drain_iters = None
             return
 
-        torch.cuda.current_stream().synchronize()
+        synchronize_stream(torch.cuda.current_stream(), "result")
         if self.pp_multi_stream_sample:
             # Sampling for the last microbatch runs on its own stream; its
             # writes must land before pages move underneath them.
-            self.sample_stream.synchronize()
+            synchronize_stream(self.sample_stream, "result")
         self._rebalance_kv_pools_now()
         self._pp_rebalance_drain_iters = None
 
@@ -11078,7 +11079,7 @@ class PyExecutor:
         with self.perf_manager.record_perf_events(gpu_forward_start,
                                                   gpu_forward_end):
             self._forward_step(scheduled_batch, microbatch_id=microbatch_id)
-        sampler_event = torch.cuda.Event()
+        sampler_event = host_completion_event("result")
         sampler_event.record()
         self._update_request_states(scheduled_batch)
         sampling_requests = scheduled_batch.context_requests_last_chunk + scheduled_batch.generation_requests
@@ -13996,7 +13997,7 @@ class PyExecutor:
                     resource_manager=self.resource_manager,
                 ))
 
-        ready_event = torch.cuda.Event()
+        ready_event = host_completion_event("result")
         ready_event.record(self.encoder_stream)
         return EncoderStepResult(
             hidden_states=encoder_hidden_states,

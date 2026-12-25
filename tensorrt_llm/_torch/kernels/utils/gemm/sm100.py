@@ -543,9 +543,9 @@ def epilogue(
             #
             tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
             cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
-            # Async arrive accumulator buffer empty
-            # Release early for perf
             if subtile_idx == subtile_cnt - 1:
+                # Complete all TMEM reads before the next MMA reuses this stage.
+                cute.arch.fence_view_async_tmem_load()
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()

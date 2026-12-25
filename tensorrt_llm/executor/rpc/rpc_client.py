@@ -17,8 +17,8 @@ import zmq
 from tensorrt_llm._utils import (customized_gc_thresholds, nvtx_mark_debug,
                                  nvtx_range_debug)
 
-from ...llmapi.utils import (AsyncQueue, _SyncQueue, enable_llmapi_debug,
-                             logger_debug)
+from ...llmapi.utils import (AsyncQueue, _SyncQueue, logger_debug,
+                             logger_debug_enabled)
 from ...logger import logger
 from ..ipc import ZeroMqQueue
 from .rpc_common import (RPCCancelled, RPCParams, RPCRequest, RPCResponse,
@@ -315,7 +315,7 @@ class RPCClient:
             # put to the sync queue, as the current event loop is
             # different from the one in call_async or call_streaming
             assert isinstance(queue, AsyncQueue)
-            if enable_llmapi_debug() or logger.level == 'debug':
+            if logger_debug_enabled():
                 logger_debug(
                     f"[client] RPC Client putting response to AsyncQueue: status={response.stream_status}, request_id={response.request_id}"
                 )
@@ -347,24 +347,24 @@ class RPCClient:
                     except asyncio.InvalidStateError:
                         # Future was cancelled or completed between the check and set
                         # This is expected in high-load scenarios, just log and continue
-                        if enable_llmapi_debug() or logger.level == 'debug':
+                        if logger_debug_enabled():
                             logger_debug(
                                 f"[client] Future already done for request_id: {response.request_id}, skipping"
                             )
 
-                if enable_llmapi_debug() or logger.level == 'debug':
+                if logger_debug_enabled():
                     if response.error is None:
                         logger_debug(
                             f"[client] Setting result for request_id: {response.request_id}"
                         )
                     else:
                         logger_debug(
-                            f"[client] Setting exception for request_id: {response.request_id}, error: {response.error}"
+                            f"[client] Setting exception for request_id: {response.request_id}"
                         )
 
                 target_loop.call_soon_threadsafe(safe_set_result)
         else:
-            if enable_llmapi_debug() or logger.level == 'debug':
+            if logger_debug_enabled():
                 logger_debug(
                     f"[client] No future found for request_id: {response.request_id}"
                 )
@@ -444,9 +444,10 @@ class RPCClient:
                                           category="RPC"):
                         try:
                             response = await self._wait_for_response()
-                            logger_debug(
-                                f"[client] [{datetime.now().isoformat()}] Received response: {response}"
-                            )
+                            if logger_debug_enabled():
+                                logger_debug(
+                                    f"[client] [{datetime.now().isoformat()}] Received response: {response}"
+                                )
 
                             nvtx_mark_debug(
                                 f"RPC.response.{'streaming' if response.is_streaming else 'sync'}",
@@ -455,7 +456,7 @@ class RPCClient:
 
                             # Optimize: Check debug flag before expensive string operations
                             # This avoids holding GIL for f-string evaluation when debug is disabled
-                            if enable_llmapi_debug() or logger.level == 'debug':
+                            if logger_debug_enabled():
                                 logger_debug(
                                     f"[client] [{datetime.now().isoformat()}] RPC Client received response: request_id={response.request_id}, "
                                     f"is_streaming={response.is_streaming}, "
@@ -655,7 +656,7 @@ class RPCClient:
                 cancel_event=cancel_event,
             )
 
-        if enable_llmapi_debug() or logger.level == 'debug':
+        if logger_debug_enabled():
             logger_debug(
                 f"[client] [{datetime.now().isoformat()}] RPC client calling method: {method_name}"
             )
@@ -740,7 +741,8 @@ class RPCClient:
                     except BaseException:
                         pass
                     raise
-            logger_debug(f"[client] RPC Client sent request: {request}")
+            if logger_debug_enabled():
+                logger_debug(f"[client] RPC Client sent request: {request}")
             with self._call_lock:
                 if self._is_closing():
                     raise RPCCancelled("RPC client closed")
@@ -816,7 +818,7 @@ class RPCClient:
 
     def _call_sync(self, method_name, *args, **kwargs):
         """Synchronous version of RPC call."""
-        if enable_llmapi_debug() or logger.level == 'debug':
+        if logger_debug_enabled():
             logger_debug(f"[client] RPC Client calling method: {method_name}")
         nvtx_mark_debug(f"RPC.sync.{method_name}",
                         color="green",
@@ -1007,7 +1009,7 @@ class RPCClient:
                     response = await asyncio.wait_for(queue.get(),
                                                       timeout=timeout)
 
-                if enable_llmapi_debug() or logger.level == 'debug':
+                if logger_debug_enabled():
                     logger_debug(
                         f"[client] [{datetime.now().isoformat()}] RPC Client _call_streaming received [{response.stream_status}] response",
                         color="green")
@@ -1061,11 +1063,11 @@ class RPCClient:
                         chunk_index=0,
                         stream_status='error',
                     ))
-            except Exception as e:
+            except Exception:
                 # Best-effort; log and continue
-                if enable_llmapi_debug() or logger.level == 'debug':
+                if logger_debug_enabled():
                     logger_debug(
-                        f"[client] [{datetime.now().isoformat()}] Failed to broadcast streaming error for {request_id}: {e}"
+                        f"[client] [{datetime.now().isoformat()}] Failed to broadcast streaming error for {request_id}"
                     )
 
     def get_server_attr(self, name: str):
