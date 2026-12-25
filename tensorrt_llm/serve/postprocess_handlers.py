@@ -16,6 +16,7 @@ import json
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import (Any, Awaitable, Callable, List, Literal, Optional, Set,
                     Tuple, Union)
 
@@ -1000,8 +1001,16 @@ def create_echo_prompt_logprobs(
     tokens = []
     offsets = []
     offset = 0
+    decode = tokenizer.decode
+    if num_truncated_tokens:
+        # Avoid cache misses on high-diversity prefixes. Limit both the
+        # duplicate check and the per-prompt cache to one window.
+        window = 1024
+        sample = prompt_token_ids[:min(unscored, window)]
+        if len(set(sample)) < len(sample):
+            decode = lru_cache(maxsize=window)(decode)
     for i in range(unscored):
-        token = tokenizer.decode(prompt_token_ids[i])
+        token = decode(prompt_token_ids[i])
         tokens.append(token)
         offsets.append(offset)
         offset += len(token)

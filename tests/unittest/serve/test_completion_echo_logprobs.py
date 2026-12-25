@@ -467,6 +467,18 @@ def test_echo_prompt_logprobs_with_flat_floats_keeps_top_logprobs_empty(
     assert result.top_logprobs == []
 
 
+def test_truncated_echo_reuses_decoding_without_merging_positions():
+    tokenizer = _Tokenizer()
+    with patch.object(tokenizer, "decode", wraps=tokenizer.decode) as decode:
+        result = create_echo_prompt_logprobs(
+            [10, 11, 10, 11, 12], tokenizer, [-0.5], num_truncated_tokens=3
+        )
+        assert decode.call_count == 3
+    assert result.tokens == ["The", " sky", "The", " sky", " is"]
+    assert result.text_offset == [0, 3, 7, 10, 14]
+    assert result.token_logprobs == [None, None, None, None, -0.5]
+
+
 def test_echo_prompt_logprobs_single_token_with_dicts_reports_none_top_logprob():
     result = create_echo_prompt_logprobs([1], _Tokenizer(), [{20: Logprob(logprob=-0.25, rank=1)}])
     assert result.tokens == ["<s>"]
