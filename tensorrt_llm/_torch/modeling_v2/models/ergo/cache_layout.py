@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Target KV storage for workers exchanging unit-scale E4M3 global pages."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -32,9 +32,6 @@ class GlobalAttentionMetadata(Protocol):
 
 class MixedAttentionMetadata(GlobalAttentionMetadata, Protocol):
     @property
-    def kv_cache_manager(self) -> object: ...
-
-    @property
     def num_tokens(self) -> int: ...
 
     @property
@@ -45,9 +42,6 @@ class MixedAttentionMetadata(GlobalAttentionMetadata, Protocol):
 
     @property
     def kv_lens_runtime(self) -> torch.Tensor: ...
-
-    @property
-    def request_ids(self) -> Sequence[int] | None: ...
 
 
 class GlobalAttention(Protocol):
@@ -68,8 +62,8 @@ class GlobalAttention(Protocol):
 class GlobalAttentionPaths:
     """Load-fixed implementations for mixed/context steps and for generation-only steps."""
 
-    bind_prefill: Callable[[MixedAttentionMetadata, tuple[int, ...]], GlobalAttention]
-    bind_generation: Callable[[MixedAttentionMetadata, tuple[int, ...]], GlobalAttention]
+    bind_prefill: Callable[[MixedAttentionMetadata], GlobalAttention]
+    bind_generation: Callable[[MixedAttentionMetadata], GlobalAttention]
 
 
 def global_e4m3_layer_specs(

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 import torch
@@ -13,26 +12,18 @@ import torch
 from tensorrt_llm._torch.model_config import ModelConfig, _get_kv_cache_layer_specs
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
-    _RESERVED_REQUEST_IDS,
-    ContextCacheFactory,
-    ContextCachePlan,
-    ContextCachePolicy,
-    DraftContextWriteSpan,
     KVCacheLayerOwner,
     KVCacheLayerSpec,
     KVCacheManagerV2,
     Role,
     _raise_on_every_rank,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
-from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, PageIndexMode, _KVCache
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, PageIndexMode
 
 
 class _CopySite(device_copy.CopySiteEnum):
-    BASE_ROWS = ("ergo.cache.base_rows", device_copy.Direction.H2D)
     TABLE = ("ergo.cache.table", device_copy.Direction.D2D)
 
 
@@ -45,13 +36,12 @@ class E4m3AttentionPages:
 
 
 class ErgoKVCacheManager(KVCacheManagerV2):
-    """Build mixed storage and bind optional window recovery to its physical pages."""
+    """Bind global attention to the E4M3 pages of a mixed KV cache."""
 
     requires_unified_layer_specs = True
     native_per_layer_copy = True
     _supports_defer_decode_resize = True
     _e4m3_attention_pages: tuple[E4m3AttentionPages | None, ...] = ()
-    _context_cache_policy: ContextCachePolicy | None = None
     # Only the last single-row destination can still have the known invalid suffix.
     _per_layer_extent: tuple[weakref.ReferenceType[torch.Tensor], int, int] | None = None
     _captured_per_layer_copy = False
@@ -90,14 +80,8 @@ class ErgoKVCacheManager(KVCacheManagerV2):
             result.append(spec)
         return tuple(result)
 
-    @property
-    def context_cache_policy(self) -> ContextCachePolicy | None:
-        return self._context_cache_policy
-
-    def bind_unified_layer_specs(self, plan: ContextCachePlan | None) -> None:
+    def bind_unified_layer_specs(self) -> None:
         if not self.is_disagg:
-            if plan is not None:
-                raise ValueError("Window recovery needs a disaggregated context worker")
             return
         if self.layer_specs is None:
             raise ValueError("Disaggregated Ergo requires explicit layer specs")
@@ -106,30 +90,6 @@ class ErgoKVCacheManager(KVCacheManagerV2):
                 spec.global_layer_id for spec in self.layer_specs if spec.dtype == DataType.FP8
             )
         )
-        if plan is not None:
-            self.bind_context_cache_plan(plan)
-
-    def bind_context_cache_plan(self, plan: ContextCachePlan) -> None:
-        """Publish the per-worker policy only after every rank accepts the native layout."""
-        error = None
-        policy = None
-        try:
-            if self._context_cache_policy is not None:
-                raise ValueError("A context cache plan is already bound")
-            if self.kv_cache_map.keys() - _RESERVED_REQUEST_IDS:
-                raise ValueError("Bind context cache plans before serving any requests")
-            policy = plan.bind(self)
-            # A failed first chunk releases the cache, but the request survives to retry.
-            self._refused_windows: weakref.WeakSet[LlmRequest] = weakref.WeakSet()
-            device = self._device_attention_op_converters.device
-            self._window_rows = torch.empty_like(self.host_kv_cache_block_offsets, device=device)
-            self._window_indices = torch.arange(
-                self.host_kv_cache_block_offsets.size(1), device=device, dtype=torch.int32
-            )
-        except Exception as exc:  # noqa: BLE001 - agree on binding failures before using the worker
-            error = exc
-        _raise_on_every_rank(error, self.mapping, "Binding context cache plan")
-        self._context_cache_policy = policy
 
     def prepare_e4m3_attention_pages(self, global_layers: frozenset[int]) -> None:
         """Publish page views only when every participating rank can bind its layout."""
@@ -282,7 +242,6 @@ class ErgoKVCacheManager(KVCacheManagerV2):
             or len(request_ids) != 1
             or self.max_beam_width != 1
             or self.kv_cache_type == CacheTypeCpp.CROSS
-            or self._context_cache_policy is not None
             or self.enable_swa_scratch_reuse
             or self._page_table_materializer.uses_device_staging
             or dst_tensor.shape[1:] != (1, 2, self.max_blocks_per_seq)
@@ -315,24 +274,6 @@ class ErgoKVCacheManager(KVCacheManagerV2):
             dst_tensor, request_ids, copy_idx, num_seqs, max_blocks
         ):
             return
-        policy = self._context_cache_policy
-        if policy is not None and policy.has_live_windows(request_ids):
-            width = self.max_blocks_per_seq if max_blocks is None else max_blocks
-            # The transfer source keeps its stable slot order. Only the attention
-            # input needs the active rows, with the recovery windows overlaid.
-            host = self._page_table_materializer._prepare_host_rows(num_seqs)
-            torch.index_select(self.host_kv_cache_block_offsets, 1, copy_idx, out=host)
-            rows = self._window_rows.view(-1)[: host.numel()].view_as(host)
-            device_copy.copy(_CopySite.BASE_ROWS, rows, host)
-            policy.stage_base_rows(request_ids, num_contexts, copy_idx, rows)
-            self._write_per_layer_block_offsets(
-                rows,
-                self._window_indices[:num_seqs],
-                dst_tensor,
-                width,
-                torch.cuda.current_stream(),
-            )
-            return
         super()._copy_batch_block_offsets_per_layer(
             dst_tensor, request_ids, copy_idx, num_contexts, num_seqs, max_blocks
         )
@@ -358,74 +299,6 @@ class ErgoKVCacheManager(KVCacheManagerV2):
                 output[..., :num_blocks],
             )
 
-    def _match_context_cache(
-        self, req: LlmRequest, reuse_limit: int | None, create: ContextCacheFactory
-    ) -> tuple[_KVCache | None, int | None]:
-        if self._context_cache_policy is not None and self.enable_block_reuse and not req.is_dummy:
-            return self._context_cache_policy.match(req, reuse_limit, create)
-        return super()._match_context_cache(req, reuse_limit, create)
-
-    def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
-        if self._context_cache_policy is not None:
-            resumed = self._context_cache_policy.resume(req, kv_cache)
-            if resumed is not None:
-                return resumed
-        return super()._resume_context_cache(req, kv_cache)
-
-    def prepare_context_cache(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
-        if self._context_cache_policy is not None:
-            self._context_cache_policy.check_reuse_limit(req, reuse_limit)
-        return super().prepare_context_cache(req, reuse_limit)
-
-    def resize_context(self, req: LlmRequest, num_tokens: int) -> bool:
-        resized = super().resize_context(req, num_tokens)
-        if (
-            not resized
-            and self._context_cache_policy is not None
-            and req.is_first_context_chunk
-            and self._context_cache_policy.context_replay_tokens(req) is not None
-        ):
-            self._refused_windows.add(req)
-        return resized
-
-    def _first_context_position(self, req: LlmRequest, matched: int) -> int:
-        if self._context_cache_policy is not None:
-            return self._context_cache_policy.first_position(req, matched)
-        return matched
-
-    def context_replay_tokens(self, req: LlmRequest) -> int | None:
-        if self._context_cache_policy is not None:
-            return self._context_cache_policy.context_replay_tokens(req)
-        return None
-
-    def draft_context_write_spans(
-        self, request_ids: Sequence[int] | None, num_contexts: int
-    ) -> dict[int, DraftContextWriteSpan] | None:
-        if self._context_cache_policy is not None:
-            return self._context_cache_policy.draft_context_write_spans(request_ids, num_contexts)
-        return None
-
-    def update_forward_resources(
-        self, scheduled_batch: ScheduledRequests, *, wait_for_input_copy: Callable[[], None]
-    ) -> None:
-        if self._context_cache_policy is not None:
-            self._context_cache_policy.after_forward(scheduled_batch)
-
-    def free_resources(self, request: LlmRequest, pin_on_release: bool = False) -> None:
-        if self._context_cache_policy is not None:
-            self._context_cache_policy.check_request_owner(request)
-            if request.is_finished:
-                self._refused_windows.discard(request)
-        super().free_resources(request, pin_on_release=pin_on_release)
-
-    def _remove_kv_cache(self, request_id: int) -> None:
-        if self._context_cache_policy is not None:
-            self._context_cache_policy.before_remove(request_id)
-        super()._remove_kv_cache(request_id)
-
     def _shutdown_caches(self) -> None:
         self._e4m3_attention_pages = ()
-        if self._context_cache_policy is not None:
-            self._context_cache_policy.close()
-            self._refused_windows.clear()
         super()._shutdown_caches()

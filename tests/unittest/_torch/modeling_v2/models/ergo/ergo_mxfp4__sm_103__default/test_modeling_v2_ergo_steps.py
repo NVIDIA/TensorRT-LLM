@@ -138,45 +138,6 @@ def test_target_setup_reports_peer_failure(monkeypatch: pytest.MonkeyPatch) -> N
     comm.allgather.assert_called_once_with(None)
 
 
-def test_refused_window_retries_the_common_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
-    import weakref
-
-    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default.window_manager import (
-        ErgoContextWindows,
-        WindowRing,
-    )
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
-    from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
-
-    owner = MagicMock(
-        is_estimating_kv_cache=False,
-        enable_swa_scratch_reuse=False,
-        _refused_windows=weakref.WeakSet(),
-    )
-    req = LlmRequest(
-        request_id=1,
-        max_new_tokens=1,
-        input_tokens=[1] * 128,
-        sampling_config=SamplingConfig(1),
-        is_streaming=False,
-        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
-    )
-    cache = MagicMock(id=1, manager=owner.impl, num_committed_tokens=96)
-    owner.kv_cache_map = {1: cache}
-    policy = ErgoContextWindows(owner)
-    matches = policy._window_matches = MagicMock(manager=owner.impl)
-    claim = matches.open.return_value.claim
-    claim.cache, claim.matched, claim.selection.recovery.start = cache, 96, 32
-    monkeypatch.setattr(WindowRing, "try_admit", lambda *args: None)
-
-    policy.match(req, None, owner._create_kv_cache)
-    assert matches.open.call_args.kwargs["eligible"] is True
-    assert policy.resume(req, cache) is False
-    policy.before_remove(1)
-    policy.match(req, None, owner._create_kv_cache)
-    assert matches.open.call_args.kwargs["eligible"] is False
-
-
 # --- the row counts of the ranks under attention DP
 
 

@@ -163,10 +163,8 @@ class DecodeTarget(PagedTarget):
         if not all(balance for _, _, balance in votes):
             self._balance_plan = None
 
-    def _step_attention(
-        self, md: TrtllmAttentionMetadata, write_floors: tuple[int, ...] | None = None
-    ) -> tuple[Callable, Callable]:
-        global_attention, local = super()._step_attention(md, write_floors)
+    def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
+        global_attention, local = super()._step_attention(md)
         return global_attention, ergo_sliding_attention.bind_verify(self._sliding, md, local)
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:

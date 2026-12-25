@@ -46,8 +46,7 @@ ergo/
 ├── kernels/                   # kernels and launch plans
 ├── ops/                       # attention, projections, MoE, residuals and collectives
 ├── ergo_mxfp4__sm_103__default/
-│   ├── modeling.py            # single-node deployments and the TP4 context worker
-│   └── window_*.py            # TP4 window recovery, page tables and temporary ring
+│   └── modeling.py            # single-node deployments and the TP4 context worker
 ├── ergo_mxfp4__sm_103__tep8/  # two-tray attention TP8 with EP8
 ├── ergo_mxfp4__sm_103__tep16/ # four-tray attention TP16 with EP16
 ├── ergo_mxfp4__sm_103__dep8/  # two-tray attention DP8 with EP8
@@ -76,7 +75,7 @@ Each GB300 tray contains four GPUs. Attention TP across trays requires one NVLin
 
 The `tep8` ModelCore serves aggregate deployments and the mixed-KV TP8 generation worker.
 The `dep8` and `dep16` ModelCores serve aggregate deployments and the mixed-KV
-context and generation workers, respectively. TP4 window recovery stays in `default`.
+context and generation workers, respectively. The TP4 context worker uses `default`.
 
 Set the expert parallelism to the rank count: `trtllm-serve --tp_size N --ep_size N`, or
 `tensor_parallel_size` and `moe_expert_parallel_size` in the LLM API. Add
@@ -136,7 +135,7 @@ Workers using a c10d process group widen the input to FP32 before reduce-scatter
 
 ### Load-time cache policy for disaggregated workers
 
-By default, workers use the engine's uniform BF16 or FP8 KV cache without window recovery.
+By default, workers use the engine's uniform BF16 or FP8 KV cache.
 The loader reads these controls at model selection. Use the same settings on all ranks of a worker.
 
 * `TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8` stores only the target's global layers in
@@ -144,16 +143,6 @@ The loader reads these controls at model selection. Use the same settings on all
   Keep `kv_cache_config.dtype: auto` with a BF16 checkpoint default. Unset or
   `auto` selects uniform storage. [Aggregate DSpark](#global-target-kv-storage-for-aggregate-dspark)
   also supports mixed storage, with different layout requirements.
-* `TRTLLM_ERGO_WINDOW_RECOVERY=1` enables recovery of target and draft sliding windows
-  during serving on a mixed-storage TP4 context worker. Enable block reuse and
-  partial reuse. Disable scheduler overlap and SWA scratch reuse. Leave this
-  control unset or `0` on all other workers. Each recovery reserves temporary
-  pages only in the target sliding-window group. The worker reuses matched
-  global pages. It rebuilds the draft window if it does not cover the prefix.
-  If recovery cannot reserve or resume its pages,
-  or the first replay chunk cannot grow its cache, subsequent admissions of
-  that request use the prefix shared by all three groups. This includes a
-  refusal at the cache utilization limit.
 
 Disaggregated mixed storage requires SM103, TRTLLM attention, Python NIXL
 and fixed native V2 pools with 32-token pages. Use standalone DSpark with
@@ -206,7 +195,7 @@ For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
 **Attention DP.** Set `enable_attention_dp: true` and
 `prefill_cuda_graph_backend: disabled` on both DP8 context and DP16 generation
 workers. Each rank holds all eight KV heads for its requests.
-Size the host cache per rank. Keep window recovery disabled.
+Size the host cache per rank.
 
 For KV-aware routing on the DP8 context worker, use these settings in `context.yaml`.
 
@@ -491,7 +480,7 @@ Decode reduces split outputs and log-normalizers in FP32.
 Use standalone eight-token DSpark with breakable prefill, the TRTLLM attention
 backend for target and draft, and a fixed V2 cache with 32-token pages and
 `kv_cache_config.dtype: auto`. Aggregate workers have no cache transceiver or
-disaggregated role. Sliding-window recovery requires a context worker.
+disaggregated role.
 
 On four-GPU trays, the 64 query heads and eight KV heads map as follows.
 

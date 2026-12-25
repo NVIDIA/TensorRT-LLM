@@ -34,7 +34,6 @@ from typing import (
     Literal,
     NamedTuple,
     Optional,
-    Protocol,
     Sequence,
     Tuple,
     TypeVar,
@@ -709,49 +708,6 @@ class BlockReusePolicy(StrEnum):
     PER_CONVERSATION = "per_conversation"
 
 
-class ContextCacheFactory(Protocol):
-    """Create one native prefix match with the request's fixed scope and allocation options."""
-
-    def __call__(
-        self, tokens: Sequence[TokenIdExt] | None, /, *, optional_reuse_max_backtrack: int = 0
-    ) -> _KVCache | None: ...
-
-
-class DraftContextWriteSpan(NamedTuple):
-    """Absolute bounds of an executed context chunk and its first writable draft token."""
-
-    start: int
-    stop: int
-    write_from: int
-
-
-class ContextCachePolicy(Protocol):
-    """Per-allocator owner of model-specific context matches and their temporary pages."""
-
-    def match(
-        self, req: LlmRequest, reuse_limit: int | None, create: ContextCacheFactory
-    ) -> tuple[_KVCache | None, int | None]: ...
-    def check_reuse_limit(self, req: LlmRequest, reuse_limit: int | None) -> None: ...
-    def resume(self, req: LlmRequest, kv_cache: _KVCache) -> bool | None: ...
-    def first_position(self, req: LlmRequest, matched: int) -> int: ...
-    def context_replay_tokens(self, req: LlmRequest) -> int | None: ...
-    def draft_context_write_spans(
-        self, request_ids: Sequence[int] | None, num_contexts: int
-    ) -> dict[int, DraftContextWriteSpan] | None: ...
-    def has_live_windows(self, request_ids: list[int]) -> bool: ...
-    def stage_base_rows(
-        self,
-        request_ids: list[int],
-        num_contexts: int,
-        copy_idx: torch.Tensor,
-        device_rows: torch.Tensor,
-    ) -> None: ...
-    def after_forward(self, scheduled_batch: ScheduledRequests) -> None: ...
-    def check_request_owner(self, request: LlmRequest) -> None: ...
-    def before_remove(self, request_id: int) -> None: ...
-    def close(self) -> None: ...
-
-
 class KVCacheLayerOwner(StrEnum):
     """Model component that reads and writes a cache layer."""
 
@@ -845,13 +801,6 @@ class KVCacheLayerSpec:
     def kv_factor(self) -> int:
         """Number of data planes exposed by the layer's paged tensor view."""
         return 2 if Role.VALUE in self.buffer_roles else 1
-
-
-class ContextCachePlan(Protocol):
-    """Declare recoverable layers at sizing time and bind their owner after allocation."""
-
-    def optional_layer_ids(self, layers: Sequence[KVCacheLayerSpec]) -> frozenset[int]: ...
-    def bind(self, manager: "KVCacheManagerV2") -> ContextCachePolicy: ...
 
 
 # Page eviction priorities of the V2 cache backend: [0, 100], default 35. Lower values are
@@ -7901,10 +7850,8 @@ class KVCacheManagerV2(BaseResourceManager):
         """Select the rank-local storage used by both cost estimation and allocation."""
         return layers
 
-    def bind_unified_layer_specs(self, plan: ContextCachePlan | None) -> None:
-        """Bind a model's combined target and draft layout after the native manager allocates the pools."""
-        if plan is not None:
-            raise ValueError(f"{type(self).__name__} does not support context recovery")
+    def bind_unified_layer_specs(self) -> None:
+        """Bind the combined target and draft layout after native pool allocation."""
 
     def get_layer_owner(self, global_layer_id: int) -> KVCacheLayerOwner:
         if self.layer_specs is not None:
@@ -9852,38 +9799,6 @@ class KVCacheManagerV2(BaseResourceManager):
             directory=config.directory,
         )
 
-    def _match_context_cache(
-        self, req: LlmRequest, reuse_limit: int | None, create: ContextCacheFactory
-    ) -> tuple[_KVCache | None, int | None]:
-        """Create a suspended first-chunk match and report the length of its lookup evidence."""
-        # An empty key stream still permits future commits; None disables lookup.
-        tokens = self._context_reuse_tokens(req, reuse_limit) if self.enable_block_reuse else None
-        cache = create(tokens)
-        if cache is None:
-            return None, None
-        # Recompute and disaggregated context requests need the last N tokens in the
-        # window. The draft pool backs off only to the block boundary and follows
-        # the target's claimed depth.
-        back_off = (
-            self.last_n
-            if (self.mixed_precision_reuse == "recompute" or req.is_context_only_request)
-            and not self.is_draft
-            else 0
-        )
-        while True:
-            # Reclaim at a block boundary so the missing window contains only this request's KV.
-            limit = self._mixed_precision_reuse_limit(req, cache, back_off)
-            if limit is None:
-                break
-            self._remove_kv_cache(req.py_request_id)
-            tokens = self._context_reuse_tokens(req, limit)
-            cache = create(tokens)
-            if cache is None:
-                return None, None
-            back_off = 0
-        # Multimodal augmentation can change the lookup length independently of prompt length.
-        return cache, len(tokens) if tokens is not None else None
-
     def prepare_context_cache(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
         """Create/resume a context cache without touching request cursors. ``reuse_limit``
         caps the claimed depth while retaining its lookahead evidence; the returned
@@ -9898,6 +9813,16 @@ class KVCacheManagerV2(BaseResourceManager):
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
             if kv_cache is None:
+                if self.enable_block_reuse:
+                    # Empty (not None) for a zero limit: lookup is off, but
+                    # newly computed blocks may still be committed.
+                    tokens = self._context_reuse_tokens(req, reuse_limit)
+                else:
+                    tokens = None
+                # Taken from the augmented sequence rather than derived as
+                # prompt_len - 1, because augmentation can change the length
+                # for multimodal requests.
+                num_lookup_tokens = len(tokens) if tokens is not None else None
                 locality_domain_id = self._request_locality_domain_id(req)
                 create = functools.partial(
                     self._create_kv_cache,
@@ -9911,9 +9836,31 @@ class KVCacheManagerV2(BaseResourceManager):
                     custom_priority_callback=self._context_priority_callback(req),
                     locality_domain_id=locality_domain_id,
                 )
-                kv_cache, num_lookup_tokens = self._match_context_cache(req, reuse_limit, create)
+                kv_cache = create(tokens)
                 if kv_cache is None:
                     return None
+                # Stop at a block boundary so the window pages after it hold only what this request
+                # computes; a rematch pruned inside a block backs off to the block's start.
+                # "recompute" stops N tokens earlier, and so does a disaggregated context request:
+                # the window it sends must hold computed tokens, not empty pages. A paired draft
+                # pool stops at the boundary only; the target backs off further, and the draft
+                # then claims the target's depth.
+                back_off = (
+                    self.last_n
+                    if (self.mixed_precision_reuse == "recompute" or req.is_context_only_request)
+                    and not self.is_draft
+                    else 0
+                )
+                while (
+                    window_limit := self._mixed_precision_reuse_limit(req, kv_cache, back_off)
+                ) is not None:
+                    self._remove_kv_cache(req.py_request_id)
+                    tokens = self._context_reuse_tokens(req, window_limit)
+                    num_lookup_tokens = len(tokens)
+                    kv_cache = create(tokens)
+                    if kv_cache is None:
+                        return None
+                    back_off = 0
                 if locality_domain_id is not None:
                     # Only localized placement has a domain to honor; the non-localized
                     # path leaves locality_domain_id None and has nothing to check.
@@ -9961,12 +9908,6 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
         return kv_cache.num_committed_tokens
 
-    def draft_context_write_spans(
-        self, request_ids: Sequence[int] | None, num_contexts: int
-    ) -> dict[int, DraftContextWriteSpan] | None:
-        """Protected chunks by request ID, or None when the manager tracks no protected contexts."""
-        return None
-
     def context_replay_tokens(self, req: LlmRequest) -> int | None:
         """Pending recovery rows fixed at resume; None keeps ordinary budgeting."""
         return None
@@ -10007,10 +9948,6 @@ class KVCacheManagerV2(BaseResourceManager):
             is_draft=self.is_draft,
         )
 
-    def _first_context_position(self, req: LlmRequest, matched: int) -> int:
-        """The first prompt row to execute; normally the end of the native match."""
-        return matched
-
     def prepare_context(self, req: LlmRequest) -> bool:
         """Create/resume the cache and expose local or reserved reuse before budgeting."""
         assert not req.is_disagg_generation_init_state, (
@@ -10022,9 +9959,6 @@ class KVCacheManagerV2(BaseResourceManager):
         # First chunk only: num_committed_tokens holds at the initial prefix
         # until context end, so reapplying later would rewind the cursor.
         if req.is_first_context_chunk and self.enable_block_reuse:
-            # Only a matched prefix can require an earlier restart to recover a sliding window.
-            if reused:
-                reused = self._first_context_position(req, reused)
             _settle_context_cursor(req, reused, self.tokens_per_block)
         self._prepare_connector_prefix_reservation(req)
         return True

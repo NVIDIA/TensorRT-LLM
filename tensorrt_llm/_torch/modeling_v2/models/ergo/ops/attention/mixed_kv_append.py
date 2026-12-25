@@ -22,7 +22,6 @@ class ContextRows:
     start: int
     count: int
     kv_length: int
-    write_floor: int
 
 
 @dataclass(frozen=True)
@@ -50,32 +49,25 @@ class MixedAppendPlan:
         query_lengths: Sequence[int],
         kv_lengths: Sequence[int],
         *,
-        write_floors: Sequence[int],
         generations: int,
         generation_width: int,
         device: torch.device,
     ) -> MixedAppendPlan:
-        if (
-            not query_lengths
-            or len(query_lengths) != len(kv_lengths)
-            or len(write_floors) != len(query_lengths)
-        ):
-            raise ValueError(
-                "Need a query length, KV length and explicit write floor per context request"
-            )
+        if not query_lengths or len(query_lengths) != len(kv_lengths):
+            raise ValueError("Need a query length and KV length per context request")
         if generations < 0 or generation_width < 1:
             raise ValueError("Invalid generation shape")
         rows = []
         start = 0
-        for q, kv, floor in zip(query_lengths, kv_lengths, write_floors):
-            if not 0 < q <= kv < 2**31 or not 0 <= floor < 2**31:
-                raise ValueError("Invalid context length or write floor")
-            rows.append(ContextRows(start, q, kv, floor))
+        for q, kv in zip(query_lengths, kv_lengths, strict=True):
+            if not 0 < q <= kv < 2**31:
+                raise ValueError("Invalid context length")
+            rows.append(ContextRows(start, q, kv))
             start += q
         if start + generations * generation_width >= 2**31:
             raise ValueError("Mixed step exceeds the row-index range")
         source = torch.tensor(
-            [(r.start, r.count, r.kv_length, r.write_floor) for r in rows],
+            [(r.start, r.count, r.kv_length) for r in rows],
             dtype=torch.int32,
             device="cpu",
             pin_memory=device.type == "cuda" and prefer_pinned(),
@@ -116,24 +108,15 @@ class MixedKvAppend(OpWrapper):
     CELLS = (
         Cell(
             why="cross-page context and generation share a batch",
-            spec={"queries": (18, 6), "kv": (43, 32), "floors": (0, 0), "gen": (35,)},
-        ),
-        Cell(
-            why="warm-up below, at and across the protected boundary",
-            spec={
-                "queries": (18, 4, 19),
-                "kv": (43, 36, 41),
-                "floors": (50, 36, 34),
-                "gen": (9, 0),
-            },
+            spec={"queries": (18, 6), "kv": (43, 32), "gen": (35,)},
         ),
         Cell(
             why="one KV head with context V-tail clear and generation on another page",
-            spec={"kv_heads": 1, "queries": (4,), "kv": (33,), "floors": (0,), "gen": (35,)},
+            spec={"kv_heads": 1, "queries": (4,), "kv": (33,), "gen": (35,)},
         ),
         Cell(
             why="TP4 generation-only batch beside an inactive lane",
-            spec={"width": 1, "queries": (), "kv": (), "floors": (), "gen": (33, 0)},
+            spec={"width": 1, "queries": (), "kv": (), "gen": (33, 0)},
         ),
     )
 
@@ -206,9 +189,9 @@ class MixedKvAppend(OpWrapper):
         result = pages.clone()
         hkv = pages.size(1)
         for r, item in enumerate(_rows(plan, lengths)):
-            first = max(item.write_floor, item.kv_length - item.count)
+            first = item.kv_length - item.count
             for pos in range(first, item.kv_length):
-                row = item.start + pos - (item.kv_length - item.count)
+                row = item.start + pos - first
                 kv = (
                     qkv[row, 8 * hkv * HEAD_DIM :]
                     .view(2, hkv, HEAD_DIM)
@@ -219,11 +202,7 @@ class MixedKvAppend(OpWrapper):
                 for plane, src in enumerate(kv):
                     block = int(table[r, plane, pos // PAGE])
                     result[block, :, pos % PAGE].copy_(src)
-            if (
-                r < len(plan.contexts)
-                and item.kv_length >= item.write_floor
-                and item.kv_length % PAGE
-            ):
+            if r < len(plan.contexts) and item.kv_length % PAGE:
                 last_v = int(table[r, 1, (item.kv_length - 1) // PAGE])
                 result[last_v, :, item.kv_length % PAGE :].zero_()
         return result
@@ -247,20 +226,14 @@ class MixedKvAppend(OpWrapper):
             if n == 0:
                 continue
             assert item.count <= n <= table.size(2) * PAGE
-            first = max(n - item.count, item.write_floor)
+            first = n - item.count
             for plane, lane in enumerate(table[r, :, : triton.cdiv(n, PAGE)].tolist()):
                 for page, block in enumerate(lane):
                     assert 0 <= block < pages.size(0)
-                    end = min(PAGE, max(n, item.write_floor) - page * PAGE)
-                    start = min(PAGE, max(0, first - page * PAGE)) if first < n else PAGE
-                    if (
-                        plane == 1
-                        and r < len(plan.contexts)
-                        and n >= item.write_floor
-                        and page == (n - 1) // PAGE
-                    ):
-                        if n % PAGE:
-                            start, end = min(start, n % PAGE), PAGE
+                    end = min(PAGE, n - page * PAGE)
+                    start = min(PAGE, max(0, first - page * PAGE))
+                    if plane == 1 and r < len(plan.contexts) and n % PAGE and page == n // PAGE:
+                        start, end = min(start, n % PAGE), PAGE
                     prev_end, prev_start = touched.get(block, (0, PAGE))
                     assert start >= prev_end and prev_start >= end, "shared writable KV slots"
                     touched[block] = max(end, prev_end), min(start, prev_start)
@@ -269,9 +242,7 @@ class MixedKvAppend(OpWrapper):
 def _rows(plan: MixedAppendPlan, lengths: torch.Tensor) -> Iterator[ContextRows]:
     yield from plan.contexts
     for i, n in enumerate(plan.active_lengths(lengths)[len(plan.contexts) :].tolist()):
-        yield ContextRows(
-            plan.context_tokens + i * plan.generation_width, plan.generation_width, n, 0
-        )
+        yield ContextRows(plan.context_tokens + i * plan.generation_width, plan.generation_width, n)
 
 
 mixed_kv_append = MixedKvAppend()

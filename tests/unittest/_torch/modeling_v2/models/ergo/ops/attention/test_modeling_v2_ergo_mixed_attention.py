@@ -108,7 +108,7 @@ def test_bf16_context_read(cell, device, certifying):  # noqa: F811
     heads = cell.spec.get("kv_heads", 2)
     rows, start = [], 0
     for n, length in zip(cell.spec["queries"], cell.spec["kv"], strict=True):
-        rows.append(ContextRows(start, n, length, 0))
+        rows.append(ContextRows(start, n, length))
         start += n
     (group,) = scratch.plan_groups(tuple(rows), frozenset(), 4, 152, kv_heads=heads)
     (call,) = scratch.PreparedScratchGroup.prepare(group, device).calls
@@ -146,7 +146,6 @@ def test_kv_append(op, cell, device, certifying):  # noqa: F811
             plan = MixedAppendPlan.prepare(
                 queries,
                 kv,
-                write_floors=spec["floors"],
                 generations=len(gen),
                 generation_width=width,
                 device=device,
