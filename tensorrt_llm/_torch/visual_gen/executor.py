@@ -76,6 +76,9 @@ WORKER_SPAWN_SHUTDOWN_TIMEOUT = 5.0
 # readable response or an enqueued request) instead of polling the request queue and the
 # response socket with POLL_TIMEOUT each.
 _CLIENT_WAKE_ENV = "TLLM_VISUAL_GEN_CLIENT_WAKE"
+# TLLM_VISUAL_GEN_CLIENT_SEND_WAIT_MS=N: while the background loop waits for traffic,
+# ``enqueue_requests`` returns when the loop has sent the requests to the workers, or after N ms.
+_CLIENT_SEND_WAIT_ENV = "TLLM_VISUAL_GEN_CLIENT_SEND_WAIT_MS"
 # A dedicated CPU group keeps request completion signals separate from model collectives.
 # A healthy rank may wait through a long video decode on a peer, so use the
 # same timeout as the executor's other distributed rendezvous.
@@ -564,6 +567,24 @@ def _client_wakes_on_traffic() -> bool:
     ``TLLM_VISUAL_GEN_LOG_CUDA_MEMORY`` is.
     """
     return os.environ.get(_CLIENT_WAKE_ENV, "0").strip().lower() in ("1", "true", "yes")
+
+
+def _client_send_wait_seconds() -> float:
+    """Return the ``TLLM_VISUAL_GEN_CLIENT_SEND_WAIT_MS`` value in seconds, zero when it is unset.
+
+    Raises:
+        ValueError: The value is not a non-negative number.
+    """
+    raw = os.environ.get(_CLIENT_SEND_WAIT_ENV, "").strip()
+    if not raw:
+        return 0.0
+    try:
+        wait_ms = float(raw)
+    except ValueError:
+        wait_ms = -1.0
+    if not 0.0 <= wait_ms < float("inf"):
+        raise ValueError(f"{_CLIENT_SEND_WAIT_ENV} must be a non-negative number, got {raw!r}")
+    return wait_ms / 1000.0
 
 
 @dataclass
@@ -1440,9 +1461,21 @@ class DiffusionRemoteClient:
     # response may be readable or a request was enqueued, and the loop waits on it between passes.
     _traffic: Optional[asyncio.Event] = None
 
+    # Set by ``__init__``. The longest time ``enqueue_requests`` waits for the background
+    # loop to send the requests; zero means no wait.
+    _send_wait_s: float = 0.0
+
     def _waits_for_traffic(self) -> bool:
         """Whether the background loop waits for traffic instead of polling with ``POLL_TIMEOUT``."""
         return _client_wakes_on_traffic()
+
+    def _send_wait_seconds(self) -> float:
+        """The longest time ``enqueue_requests`` waits for the background loop to send a request.
+
+        The wait applies only when the loop waits for traffic. A polling loop can
+        send a request up to ``POLL_TIMEOUT`` late.
+        """
+        return _client_send_wait_seconds() if self._waits_for_traffic() else 0.0
 
     def __init__(
         self,
@@ -1451,6 +1484,8 @@ class DiffusionRemoteClient:
         self.args = args
         self.n_workers = args.parallel_config.n_workers
         self._rendezvous_store: dist.TCPStore | None = None
+        # Read before the workers start, so that a bad value stops the engine at once.
+        self._send_wait_s = self._send_wait_seconds()
 
         # --- Detect external launcher (torchrun / srun) ---
         ext = _detect_external_launch()
@@ -1694,7 +1729,12 @@ class DiffusionRemoteClient:
             raise RuntimeError(self._worker_failure)
 
         req_ids = []
+        sent_events = []
         for req in requests:
+            if self._send_wait_s > 0:
+                sent = threading.Event()
+                self._get_sent_events()[req.request_id] = sent
+                sent_events.append((req.request_id, sent))
             self.pending_requests.put(req)
             req_ids.append(req.request_id)
         # Record one snapshot per enqueue so a /metrics consumer sees the
@@ -1703,7 +1743,25 @@ class DiffusionRemoteClient:
         if req_ids:
             self._iter_stats.record_enqueue(self._queued_request_count())
             self._wake_loop()
+        if sent_events:
+            self._wait_sent(sent_events)
         return req_ids
+
+    def _get_sent_events(self) -> Dict[int, threading.Event]:
+        """The event of each request that ``enqueue_requests`` waits on, by request ID."""
+        return self.__dict__.setdefault("_sent_events", {})
+
+    def _wait_sent(self, sent_events: List[Tuple[int, threading.Event]]) -> None:
+        """Wait until the background loop has sent each request, ``_send_wait_s`` at most in all.
+
+        The caller does not hold the GIL while it waits, so the loop can send at once.
+        A request that is not sent in this time stays in the queue, and the loop sends it later.
+        """
+        deadline = time.monotonic() + self._send_wait_s
+        events = self._get_sent_events()
+        for request_id, sent in sent_events:
+            sent.wait(max(0.0, deadline - time.monotonic()))
+            events.pop(request_id, None)
 
     def _wake_loop(self) -> None:
         """Any thread: the background loop has something new to send."""
@@ -2008,10 +2066,15 @@ class DiffusionRemoteClient:
                 self.requests_ipc.put_nowait(req)
                 self._request_to_send = None
                 self._mark_ce_request_sent(req)
+                request_ids = req.batch_info.request_ids if req.batch_info else (req.request_id,)
+                if self._send_wait_s > 0:
+                    events = self._get_sent_events()
+                    for request_id in request_ids:
+                        sent = events.pop(request_id, None)
+                        if sent is not None:
+                            sent.set()
                 # The client tracks requests handed to workers as in flight.
-                for request_id in (
-                    req.batch_info.request_ids if req.batch_info else (req.request_id,)
-                ):
+                for request_id in request_ids:
                     self._iter_stats.record_request_started(
                         request_id, self._queued_request_count()
                     )

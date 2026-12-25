@@ -391,6 +391,9 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
     def _waits_for_traffic(self) -> bool:
         return True
 
+    def _send_wait_seconds(self) -> float:
+        return 0.0  # the request pass of this client does not report its sends
+
     def _init_ipc(self) -> bool:
         """Initialize IPC queues."""
         if not super()._init_ipc():

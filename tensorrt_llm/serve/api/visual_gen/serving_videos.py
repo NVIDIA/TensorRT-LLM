@@ -32,6 +32,7 @@ from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm.logger import logger
 from tensorrt_llm.media.encoding import _resolve_batch_paths, _video_container, resolve_video_format
 from tensorrt_llm.media.tensor_payload import is_tensor_format
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.api.visual_gen.errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.api.visual_gen.metrics import (
     build_visual_gen_server_timings,
@@ -435,6 +436,10 @@ def _release_references(params: VisualGenParams) -> None:
         setattr(params, field, None)
 
 
+def _log_video_request(video_id: str, params: VisualGenParams, prompt: object) -> None:
+    logger.info(f"Generating video: {video_id} with params: {params} and prompt: {prompt}")
+
+
 def _log_engine_request(video_id: str, handle: "VisualGenResult") -> None:
     """Name the engine request that runs this job; the worker's per-request lines carry its id."""
     logger.info(
@@ -706,30 +711,40 @@ class VideoServing(VisualGenBaseServing):
                 return path_error
 
             params = await self._parse_visual_gen_params(request)
-            # Synchronously validate the resolved params against the
-            # loaded pipeline's extra-param specs / declared defaults
-            # so unknown ``extra_params`` keys and similar engine-side
-            # rejections surface as HTTP 400 here instead of becoming
-            # a queued job whose background task later fails.
-            from tensorrt_llm.visual_gen.params import validate_visual_gen_params
-
-            validate_visual_gen_params(
-                params,
-                declared_defaults=self.generator.executor.default_generation_params,
-                extra_param_specs=self.generator.executor.extra_param_specs,
-                ref_slot_specs=self.generator.executor.ref_slot_specs,
+            # Without reference media, ``generate_async`` does little work
+            # before it queues the request, so it can run on the event loop.
+            inline = envs.TRTLLM_VIDEO_SUBMIT_INLINE and all(
+                getattr(params, field, None) is None for field in _REFERENCE_FIELDS
             )
+            if not inline:
+                # Synchronously validate the resolved params against the
+                # loaded pipeline's extra-param specs / declared defaults
+                # so unknown ``extra_params`` keys and similar engine-side
+                # rejections surface as HTTP 400 here instead of becoming
+                # a queued job whose background task later fails.
+                from tensorrt_llm.visual_gen.params import validate_visual_gen_params
+
+                validate_visual_gen_params(
+                    params,
+                    declared_defaults=self.generator.executor.default_generation_params,
+                    extra_param_specs=self.generator.executor.extra_param_specs,
+                    ref_slot_specs=self.generator.executor.ref_slot_specs,
+                )
             request_format = _resolve_tensor_only_format(
                 request.format, params.extra_params, self.generator.extra_param_specs
             )
             _check_request_x264(request, request_format, _preflight_encoder_format(request_format))
-            logger.info(
-                f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
-            )
 
             # Awaited before the 202, so bad media / unknown extra_params are a
             # 400 rather than a queued job that later fails.
-            handle = await self._generate(request.prompt, params)
+            if inline:
+                # ``generate_async`` runs the same check of ``params`` before it
+                # queues the request. The log line comes after the submit.
+                handle = self.generator.generate_async(request.prompt, params)
+                _log_video_request(video_id, params, request.prompt)
+            else:
+                _log_video_request(video_id, params, request.prompt)
+                handle = await self._generate(request.prompt, params)
             _log_engine_request(video_id, handle)
             _release_references(params)
 

@@ -3722,12 +3722,17 @@ class TestRouteEngineValidationError:
         finally:
             os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
 
-    def test_async_video_route_rejects_validation_error_synchronously(self, tmp_path):
+    @pytest.mark.parametrize("inline", ["0", "1"], ids=["thread-submit", "inline-submit"])
+    def test_async_video_route_rejects_validation_error_synchronously(
+        self, tmp_path, monkeypatch, inline
+    ):
         """``/v1/videos`` calls ``validate_visual_gen_params`` against the
         mock's executor metadata before queuing; the mock's
         ``extra_param_specs={}`` causes any unknown extra to be rejected
         with a stock ``ValueError`` which the route's ``except ValueError``
-        arm renders as HTTP 400."""
+        arm renders as HTTP 400. With ``TRTLLM_VIDEO_SUBMIT_INLINE=1`` the
+        check in ``generate_async`` gives the same 400 before the job is queued."""
+        monkeypatch.setenv("TRTLLM_VIDEO_SUBMIT_INLINE", inline)
         os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
         try:
             gen = MockVisualGen(video_output=_make_dummy_video_tensor())
@@ -6827,3 +6832,47 @@ class TestVisualGenGenerateEntryPoint:
         loop_thread, output = asyncio.run(submit())
         assert output.image is not None
         assert seen["thread"] is not loop_thread
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_reference", [False, True], ids=["text-only", "image-reference"])
+    async def test_inline_video_submit_runs_on_the_event_loop_without_reference_media(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_reference: bool
+    ) -> None:
+        """``TRTLLM_VIDEO_SUBMIT_INLINE=1`` submits an async job without reference
+        media on the event loop. A job with reference media still uses a worker thread."""
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setenv("TRTLLM_VIDEO_SUBMIT_INLINE", "1")
+        gen = MockVisualGen(video_output=_make_dummy_video_tensor())
+        threads = []
+        original = gen.generate_async
+
+        def recording_generate_async(
+            inputs: str | None = None, params: VisualGenParams | None = None
+        ) -> MockVisualGenResult:
+            threads.append(threading.current_thread())
+            return original(inputs=inputs, params=params)
+
+        monkeypatch.setattr(gen, "generate_async", recording_generate_async)
+        client = _create_async_client(gen)
+        try:
+            if with_reference:
+                reference = BytesIO()
+                Image.new("RGB", (4, 4), (16, 16, 16)).save(reference, format="PNG")
+                resp = await client.post(
+                    "/v1/videos",
+                    data={"prompt": "A sunset", "size": "64x64", "seconds": "1.0", "fps": "8"},
+                    files={"image_reference": ("ref.png", reference.getvalue(), "image/png")},
+                )
+            else:
+                resp = await client.post(
+                    "/v1/videos",
+                    json={"prompt": "A sunset", "size": "64x64", "seconds": 1.0, "fps": 8},
+                )
+            assert resp.status_code == 202, resp.text
+            assert await _adrive_job_to_completion(client, resp.json()["id"]) == "completed"
+        finally:
+            await client.aclose()
+
+        assert len(threads) == 1
+        assert (threads[0] is threading.current_thread()) is not with_reference
