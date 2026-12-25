@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from _torch.attention.sparse.csa2._utils import _FakeMetadata
+from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoConfig
 from utils.util import skip_blackwell_geforce, skip_pre_blackwell
@@ -48,6 +49,7 @@ from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv4 as v4
 from tensorrt_llm._torch.models import modeling_deepseekv41 as v41
+from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
 from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     DeepseekV4Attention,
     DeepseekV4Gate,
@@ -1519,6 +1521,67 @@ def test_context_only_checkpoint_filter_never_reads_decoder_tensors(precompute):
     assert forwarded.census.ignored_count == len(omitted)
     assert forwarded.census.checked_pairs == 0
     forwarded.census.verify()
+
+
+def _is_mapped_from(tensor: torch.Tensor, path: Path) -> bool:
+    """Whether the memory of `tensor` is in a mapping of the file `path`."""
+    address = tensor.data_ptr()
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and fields[5].endswith(f"/{path.name}"):
+            start, end = (int(bound, 16) for bound in fields[0].split("-"))
+            if start <= address < end:
+                return True
+    return False
+
+
+@pytest.mark.cpu_only
+def test_context_only_load_maps_retained_tensors_and_reads_no_decoder_tensor(tmp_path):
+    """A context-only load keeps its tensors in the file mapping and reads no decoder tensor."""
+    retained = {
+        "embed.weight": ("model.embed_tokens.weight", torch.arange(48.0).reshape(6, 8)),
+        "layers.1.engram.embed.weight": (
+            "model.layers.1.engram.multi_head_embedding.weight",
+            torch.arange(4096.0).reshape(64, 64),
+        ),
+        "layers.19.attn_norm.weight": (
+            "model.layers.19.input_layernorm.weight",
+            torch.arange(16.0),
+        ),
+    }
+    omitted = {
+        "head.weight": torch.ones(6, 8),
+        "layers.20.attn_norm.weight": torch.ones(16),
+        "layers.39.ffn.gate.weight": torch.ones(4, 16),
+    }
+    path = tmp_path / "v41-context-only.safetensors"
+    save_file({**omitted, **{key: tensor for key, (_, tensor) in retained.items()}}, str(path))
+    model = SimpleNamespace(model=SimpleNamespace(disagg_context_only=True))
+    lazy = HfCheckpointLoader().load_weights(str(tmp_path), mapping=Mapping(), model=model)
+    assert set(lazy.keys()) == set(retained) | set(omitted)
+
+    read = []
+
+    class RecordedSlice:
+        def __init__(self, key, lazy_slice):
+            self.key, self.lazy_slice = key, lazy_slice
+
+        def __getitem__(self, index):
+            read.append(self.key)
+            return self.lazy_slice[index]
+
+    forwarded = v41._remap_deepseek_v41_checkpoint_keys(
+        {key: RecordedSlice(key, lazy_slice) for key, lazy_slice in lazy.items()},
+        num_hidden_layers=40,
+        context_only_split=20,
+    )
+
+    assert sorted(read) == sorted(retained)
+    assert set(forwarded) == {model_key for model_key, _ in retained.values()}
+    for model_key, tensor in retained.values():
+        assert torch.equal(forwarded[model_key], tensor)
+        # A private copy for each rank of an Engram table can exhaust host memory.
+        assert _is_mapped_from(forwarded[model_key], path)
 
 
 def test_context_only_checkpoint_filter_preserves_default_full_load():
@@ -3463,12 +3526,14 @@ class _MHC(nn.Module):
         pre: torch.Tensor,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        **kwargs,
+    ) -> tuple:
         post = torch.ones_like(pre)
         comb = torch.eye(residual.shape[1], device=residual.device).expand(
             residual.shape[0], -1, -1
         )
-        return pre, post, comb, self._norm(residual[:, 0, :], norm_weight, norm_eps)
+        outputs = pre, post, comb, self._norm(residual[:, 0, :], norm_weight, norm_eps)
+        return (*outputs, None) if kwargs.get("return_coeff_event") else outputs
 
     def post_mapping(
         self,
@@ -3491,16 +3556,18 @@ class _MHC(nn.Module):
         norm_eps: float = 0.0,
         nvfp4_scale: torch.Tensor | None = None,
         fp8_1x128: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        **kwargs,
+    ) -> tuple:
         updated = self.post_mapping(x=x, residual=residual, post_layer_mix=post, comb_res_mix=comb)
         pre_own, post_own, comb_own = self.hc_coeffs(updated)
-        return (
+        outputs = (
             updated,
             pre_own,
             post_own,
             comb_own,
             self._norm(updated[:, 0], norm_weight, norm_eps),
         )
+        return (*outputs, None) if kwargs.get("return_coeff_event") else outputs
 
 
 def _build_layer(
@@ -3789,6 +3856,12 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
     )
 
     seen_skip: list[bool] = []
+    attn_ready, ffn_ready = object(), object()
+    waited = []
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: SimpleNamespace(wait_event=waited.append)
+    )
+    layer._v41_defer_post_mapping = path == "deferred"
     residual = torch.ones((4, 4, 8), dtype=torch.bfloat16)
     pre = torch.full((4, 4, 1), 0.25)
     post = torch.ones((4, 4, 1))
@@ -3798,24 +3871,39 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
 
     def fake_split(*args, **kwargs):
         seen_skip.append(bool(kwargs["skip_bf16"]))
-        return residual, pre, post, comb, x_prev, None, dummy_mxfp8
+        return residual, pre, post, comb, x_prev, attn_ready, dummy_mxfp8
 
     def fake_fused(*args, **kwargs):
         seen_skip.append(bool(kwargs["skip_bf16"]))
-        return residual, pre, post, comb, x_prev, dummy_mxfp8
+        assert kwargs["return_coeff_event"]
+        return residual, pre, post, comb, x_prev, dummy_mxfp8, attn_ready
+
+    def traced_ffn_boundary(*args, **kwargs):
+        assert waited == [attn_ready]
+        return residual, pre, post, comb, x_prev, ffn_ready
+
+    def traced_post(*args, **kwargs):
+        assert waited == [attn_ready, ffn_ready]
+        return residual
 
     monkeypatch.setattr(layer.hc_attn, "split_hc_lagged", fake_split, raising=False)
     monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", fake_fused, raising=False)
 
+    monkeypatch.setattr(layer.hc_ffn, "fused_hc_lagged", traced_ffn_boundary)
+    monkeypatch.setattr(layer.hc_ffn, "post_mapping", traced_post)
     state = HCState.deferred(residual, pre_mix=pre, x_prev=x_prev, post_mix=post, comb_mix=comb)
     metadata = SimpleNamespace(num_ctx_tokens=num_ctx_tokens, all_rank_num_tokens=[4])
-    layer(torch.arange(4), state, metadata, **extra_kw)
+    output = layer(torch.arange(4), state, metadata, **extra_kw)
     assert seen_skip == [expected_skip]
+    if path == "deferred":
+        assert waited == [attn_ready] and output.coeff_event is ffn_ready
+        output.wait_coefficients()
+    assert waited == [attn_ready, ffn_ready]
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "case", ["pair", "fallback", "mixed", "row_split", "live_rows", "breakable"]
+    "case", ["pair", "fallback", "mixed", "row_split", "live_rows", "breakable", "resolved"]
 )
 def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     """Forward a swizzled pair only for pure context and always retain the BF16 input."""
@@ -3846,12 +3934,16 @@ def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: s
                 torch.zeros(rows, dtype=torch.uint8),
             )
             refs.extend(weakref.ref(tensor) for tensor in pair)
-        return residual, pre, post, comb, x, pair
+        outputs = residual, pre, post, comb, x
+        return (*outputs, pair, None) if kwargs["mxfp8"] else (*outputs, None)
 
     forward = layer.self_attn.forward
 
     def attention(**kwargs):
-        assert kwargs["hidden_states"] is x
+        if case == "resolved":
+            refs.append(weakref.ref(kwargs["hidden_states"]))
+        else:
+            assert kwargs["hidden_states"] is x
         supplied = kwargs["hidden_states_mxfp8"]
         if has_pair:
             assert isinstance(supplied, v41.MhcPrefillInput) and supplied.pair is not None
@@ -3867,7 +3959,9 @@ def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: s
 
     monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", boundary, raising=False)
     monkeypatch.setattr(layer.self_attn, "forward", attention)
-    state = HCState.deferred(residual, pre_mix=pre, x_prev=x, post_mix=post, comb_mix=comb)
+    state = HCState.resolved(residual, pre_mix=pre)
+    if case != "resolved":
+        state = HCState.deferred(residual, pre_mix=pre, x_prev=x, post_mix=post, comb_mix=comb)
     layer(
         torch.arange(rows),
         state,
@@ -4558,3 +4652,36 @@ def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):
     )
     with torch.no_grad():
         assert torch.equal(table(indices), ref3(indices))
+
+
+@pytest.mark.cpu_only
+def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObPartials
+
+    layer, _ = _build_layer(monkeypatch, tp_size=1, attention_dp=False, eager_fusion=True)
+    attn = v41.DeepseekV41Attention.__new__(v41.DeepseekV41Attention)
+    torch.nn.Module.__init__(attn)
+    attn.o_b_proj = SimpleNamespace(reduce_output=False)
+    layer.self_attn = attn
+    layer._v41_defer_post_mapping = True
+    layer._mhc_split = lambda *args, ffn=False, **kwargs: ffn
+    layer.forward_MoE = lambda **kwargs: kwargs["hidden_states"]
+
+    def project(_, hidden_states, positions, metadata, *, hidden_states_mxfp8, streamk_mhc):
+        expected = v41.Csa2ObMhc(layer.post_attention_layernorm.variance_epsilon, True, False)
+        assert streamk_mhc == (expected if len(positions) == 64 else None)
+        return projected
+
+    def split(x, r, *args, **kwargs):
+        assert x is projected
+        return r, None, None, None, r[:, 0], None
+
+    monkeypatch.setattr(v41.CSA2Attention, "forward", project)
+    monkeypatch.setattr(layer.hc_ffn, "split_hc_lagged", split, raising=False)
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: False)
+    for rows in (64, 63):
+        residual = torch.randn(rows, 4, 8)
+        projected = object.__new__(Csa2ObPartials) if rows == 64 else residual[:, 0]
+        pre = layer.hc_attn.hc_coeffs(residual)[0]
+        state = layer(torch.arange(rows), HCState.resolved(residual, pre_mix=pre), None)
+        torch.testing.assert_close(state.x_prev, residual[:, 0])

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from tensorrt_llm._torch.modeling_v2._features import AdvancedFeature
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl import routing
 from tensorrt_llm.mapping import Mapping
@@ -46,6 +47,10 @@ _ULL_RECIPE = (
     "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_"
     "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
 )
+_ULL_GSM8K_RECIPE = (
+    "vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx12_dwdp12_"
+    "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
+)
 
 # Recipe file stem -> (context target, generation target).
 _RECIPE_TARGETS = {
@@ -65,6 +70,10 @@ _RECIPE_TARGETS = {
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
     ),
+    _ULL_GSM8K_RECIPE: (
+        "kimi_k3_nvfp4__sm_107__tp1",
+        "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
+    ),
 }
 
 _TARGET_CLASSES = {
@@ -79,9 +88,17 @@ _TARGET_CLASSES = {
 _MLA_LAYERS = (*range(3, 91, 4), 91, 92)
 
 
+@pytest.fixture
+def _rubin_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate the deployment in routing without enabling Rubin kernel imports on the CPU host."""
+    monkeypatch.setattr(routing, "_rubin_helpers_available", lambda: True)
+
+
 def _text_config():
     return SimpleNamespace(
         model_type="kimi_k3",
+        routed_expert_hidden_size=3584,
+        moe_intermediate_size=3072,
         mla_use_output_gate=True,
         attn_res_block_size=12,
         linear_attn_config={"full_attn_layers": [i + 1 for i in _MLA_LAYERS]},
@@ -110,6 +127,7 @@ def _model_config(mapping: Mapping, *, spec: str = "DSPARK", expert_algo: str = 
         ),
         mapping=mapping,
         spec_config=spec_config,
+        moe_load_balancer=None,
         quant_config=SimpleNamespace(kv_cache_quant_algo=None),
         extra_attrs={},
     )
@@ -161,6 +179,10 @@ def _llm_args(worker: dict, **overrides):
         "guided_decoding_backend": worker.get("guided_decoding_backend"),
         "disable_overlap_scheduler": worker.get("disable_overlap_scheduler", False),
         "cuda_graph_config": worker.get("cuda_graph_config"),
+        "prefill_cuda_graph_backend": "disabled",
+        "env_overrides": None,
+        "sleep_config": None,
+        "enable_return_routed_experts": False,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -170,6 +192,7 @@ def _route_name(model_config, llm_args) -> str:
     return routing._check_sm107(model_config, llm_args)
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 @pytest.mark.parametrize("stem", sorted(_RECIPE_TARGETS))
 @pytest.mark.parametrize("role", ["ctx", "gen"])
 def test_each_recipe_role_routes_to_its_target(stem, role):
@@ -179,6 +202,7 @@ def test_each_recipe_role_routes_to_its_target(stem, role):
     assert _route_name(_model_config(_mapping(worker)), args) == expected
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 def test_context_servers_of_a_dwdp12_recipe_route_to_tp1():
     """A recipe with 12 context servers (DWDP12): the layout of each is still one rank."""
     worker = _worker(_HELIX8_TP2EP4_RECIPE, "ctx")
@@ -206,6 +230,59 @@ _FC12 = SimpleNamespace(
     dwdp_config=None,
     kv_cache_config=SimpleNamespace(dtype="nvfp4"),
 )
+
+
+@pytest.mark.usefixtures("_rubin_helpers")
+@pytest.mark.parametrize(
+    "tp, hidden, intermediate, reason",
+    [
+        (2, 3584, 3056, "16 .* MoE TP"),
+        (2, 3584, 3200, "padded intermediate=1600"),
+        (1, 3456, 3072, "hidden_size=3456"),
+        (2, 3584, 448, None),
+        (1, 3584, 3056, None),
+    ],
+)
+def test_helix8_cutedsl_expert_widths(
+    tp: int, hidden: int, intermediate: int, reason: str | None
+) -> None:
+    config = _model_config(_helix8(tp, 8 // tp))
+    text = config.pretrained_config.text_config
+    text.routed_expert_hidden_size = hidden
+    text.moe_intermediate_size = intermediate
+    if reason:
+        with pytest.raises(NoTarget, match=reason):
+            _route_name(config, _FC12)
+    else:
+        recipe = _HELIX8_TP2EP4_RECIPE if tp == 2 else _HELIX8_EP8_RECIPE
+        assert _route_name(config, _FC12) == _RECIPE_TARGETS[recipe][1]
+
+
+@pytest.mark.parametrize("role", ["ctx", "gen"])
+def test_cutedsl_declines_missing_rubin_helpers(role: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same recipe uses grouped GEMM on TP1 and fused FC12 on Helix8."""
+    from tensorrt_llm._torch import cute_dsl_utils
+
+    worker = _worker(_HELIX8_TP2EP4_RECIPE, role)
+    config, args = _model_config(_mapping(worker)), _llm_args(worker)
+    expected = _RECIPE_TARGETS[_HELIX8_TP2EP4_RECIPE][0 if role == "ctx" else 1]
+
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", False)
+    with pytest.raises(NoTarget, match="Rubin CuTe DSL helpers"):
+        _route_name(config, args)
+
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
+    assert _route_name(config, args) == expected
+
+
+@pytest.mark.usefixtures("_rubin_helpers")
+def test_tp1_declines_partial_rubin_activation_scale_rows() -> None:
+    worker = _worker(_HELIX8_TP2EP4_RECIPE, "ctx")
+    config = _model_config(_mapping(worker))
+    config.pretrained_config.text_config.routed_expert_hidden_size = 3456
+    with pytest.raises(NoTarget, match="256-aligned hidden_size"):
+        _route_name(config, _llm_args(worker))
 
 
 @pytest.mark.parametrize(
@@ -331,6 +408,7 @@ def test_constructor_unsupported_configs_get_no_target(model_fields, llm_fields,
         _route_name(model_config, llm_args)
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 def test_route_returns_the_target_class_only_on_sm107():
     worker = _worker(_HELIX8_EP8_RECIPE, "gen")
     model_config, llm_args = _model_config(_mapping(worker)), _llm_args(worker)
@@ -339,6 +417,35 @@ def test_route_returns_the_target_class_only_on_sm107():
     assert cls.__module__ == f"{_FAMILY}.kimi_k3_nvfp4__sm_107__helix8_moeep8.modeling"
     with pytest.raises(NoTarget):
         routing.route(model_config, llm_args, (10, 3))
+
+
+def test_dep16_advanced_features(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = _worker(_DEP16_RECIPE, "gen")
+    config = _model_config(_mapping(worker))
+    monkeypatch.delenv("ENABLE_PERFECT_ROUTER", raising=False)
+    args = _llm_args(worker, sleep_config={}, enable_return_routed_experts=True)
+    target = routing.route(config, args, _SM107)
+    assert target.__name__ == _TARGET_CLASSES[_RECIPE_TARGETS[_DEP16_RECIPE][1]]
+    refusals, warnings = AdvancedFeature.partition_gaps(target, config, args)
+    assert not warnings
+    assert len(refusals) == 2
+    assert any("enable_return_routed_experts" in why for why in refusals)
+    assert any("sleep_config" in why and "MegaMoE symmetric workspace" in why for why in refusals)
+    assert AdvancedFeature.partition_gaps(target, config, _llm_args(worker)) == ([], [])
+
+
+def test_dep16_declines_perfect_router_on_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = _worker(_DEP16_RECIPE, "gen")
+    config = _model_config(_mapping(worker))
+    name = "ENABLE_PERFECT_ROUTER"
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(NoTarget, match="ENABLE_PERFECT_ROUTER='expert_ids'"):
+        _route_name(config, _llm_args(worker, env_overrides={name: "expert_ids"}))
+    monkeypatch.setenv(name, "1")
+    with pytest.raises(NoTarget, match="ENABLE_PERFECT_ROUTER='1'"):
+        _route_name(config, _llm_args(worker))
+    args = _llm_args(worker, env_overrides={name: "0"})
+    assert _route_name(config, args) == "kimi_k3_nvfp4__sm_107__dep16"
 
 
 def test_pdl_off_gets_no_target(monkeypatch):
@@ -849,3 +956,12 @@ def test_route_returns_the_ull_target(monkeypatch):
     assert cls.__name__ == _TARGET_CLASSES["kimi_k3_nvfp4__sm_107__helix16_moetp16ep1"]
     assert cls.__module__ == f"{_FAMILY}.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1.modeling"
     assert model_config.extra_attrs["kimi_k3_ull_pin_executor"] is False
+
+
+def test_ull_gsm8k_recipe_runs_natural_acceptance_accuracy_only():
+    cfg = yaml.safe_load((_RECIPES / f"{_ULL_GSM8K_RECIPE}.yaml").read_text())
+    assert cfg["benchmark"]["only_run_accuracy"] is True
+    assert cfg["accuracy"]["enable_accuracy_test"] is True
+    env = cfg["environment"]
+    for key in ("worker_env_var", "ctx_worker_env_var", "gen_worker_env_var"):
+        assert "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in str(env.get(key, ""))

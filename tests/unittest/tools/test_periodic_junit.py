@@ -14,8 +14,9 @@
 # limitations under the License.
 """CPU-only tests for PeriodicJUnitXML reporting and hang tracebacks.
 
-These exercise the pure-Python wiring only, including timeout resolution and the watchdog
-that writes output-dir/hang_traceback.txt with stderr as a fallback.
+These exercise periodic XML reporting, timeout resolution, fork isolation, and the
+watchdog that writes ``<xml-stem>.hang_traceback[.<workerid>].txt`` with stderr as
+a fallback.
 
 The module under test lives in the integration-test helper package, which is not
 importable as a package here (its ``__init__`` pulls in torch), so it is imported
@@ -23,6 +24,7 @@ by directory the same way ``test_test_to_stage_mapping.py`` imports from
 ``scripts/``.
 """
 
+import ctypes
 import faulthandler
 import json
 import os
@@ -31,18 +33,21 @@ import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from io import StringIO
 from pathlib import Path
 from textwrap import dedent
+from types import SimpleNamespace
 from typing import Callable
 
 import pytest
 from _pytest.reports import TestReport
 
 __extra_import_path__ = ["~/tests/integration/defs/utils"]
-from periodic_junit import PeriodicJUnitXML
+import periodic_junit
+from periodic_junit import PeriodicJUnitXML, _PytestTimeoutEvidencePlugin
 
 pytestmark = pytest.mark.cpu_only
 
@@ -2638,3 +2643,725 @@ def test_cancellation_after_alternative_collection(
         )
         assert not (tmp_path / "test-active").exists(), output
         assert not (tmp_path / "fixture-started").exists(), output
+
+
+def _make_dummy_config(
+    *,
+    xml_path: Path | None = None,
+    worker_id: str | None = None,
+    hang_traceback: bool = False,
+) -> SimpleNamespace:
+    class _PM:
+        def getplugin(self, name: str):
+            return None
+
+        def hasplugin(self, name: str) -> bool:
+            return False
+
+    opts: dict[str, object] = {}
+    if hang_traceback:
+        opts["--periodic-hang-traceback"] = True
+    if xml_path is not None:
+        opts["--periodic-junit-xmlpath"] = str(xml_path)
+    attrs: dict[str, object] = {
+        "pluginmanager": _PM(),
+        "getoption": lambda name, default=None: opts.get(name, default),
+    }
+    if worker_id is not None:
+        attrs["workerinput"] = {"workerid": worker_id}
+    return SimpleNamespace(**attrs)
+
+
+def _watchdog_subprocess_preamble(xml_path: Path, worker_id: str = "gw0") -> str:
+    repo_root = Path(__file__).resolve().parents[3]
+    return f"""
+import ctypes, faulthandler, os, signal, sys, time, types
+signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests")!r})
+
+stub_timeout = types.ModuleType("pytest_timeout")
+stub_timeout.Settings = object
+stub_timeout.is_debugging = lambda: False
+stub_timeout.timeout_timer = lambda item, settings: os._exit(99)
+sys.modules["pytest_timeout"] = stub_timeout
+
+import periodic_junit
+from periodic_junit import _PytestTimeoutEvidencePlugin
+
+class _PM:
+    def getplugin(self, name):
+        return None
+    def hasplugin(self, name):
+        return False
+
+class _Cfg:
+    workerinput = {{"workerid": {worker_id!r}}}
+    pluginmanager = _PM()
+    def getoption(self, name, default=None):
+        opts = {{
+            "--periodic-hang-traceback": True,
+            "--periodic-junit-xmlpath": {str(xml_path)!r},
+        }}
+        return opts.get(name, default)
+
+cfg = _Cfg()
+plugin = _PytestTimeoutEvidencePlugin()
+plugin.pytest_configure(cfg)
+"""
+
+
+def _run_gil_watchdog_subprocess(
+    tmp_path: Path,
+    *,
+    hang_fn_name: str,
+    before_hang_code: str = "",
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    xml_path = tmp_path / "results.xml"
+    hang_path = tmp_path / "results.hang_traceback.gw0.txt"
+    script = (
+        _watchdog_subprocess_preamble(xml_path)
+        + f"""
+_c_sleep = ctypes.PyDLL(None).sleep
+item = types.SimpleNamespace(
+    nodeid="pkg/test_gil.py::test_hold_gil",
+    config=cfg,
+    get_closest_marker=lambda name: None,
+)
+settings = types.SimpleNamespace(
+    timeout=0.4, method="thread", disable_debugger_detection=True, func_only=False
+)
+plugin.pytest_timeout_set_timer(item, settings)
+if periodic_junit._POSIX_TIMER_API is not None:
+    assert plugin._c_watchdog._mode == "posix_timer"
+else:
+    assert plugin._c_watchdog._mode == "faulthandler"
+{before_hang_code}
+def {hang_fn_name}():
+    # PyDLL keeps the GIL held across the native C sleep() call.
+    _c_sleep(10)
+{hang_fn_name}()
+"""
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    return proc, hang_path
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX sleep and signals")
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "plain",
+        pytest.param(
+            "clobber_and_cancel",
+            marks=pytest.mark.skipif(
+                periodic_junit._POSIX_TIMER_API is None,
+                reason="POSIX timer isolation requires 64-bit Linux",
+            ),
+        ),
+    ],
+)
+def test_thread_timeout_c_watchdog_fires_while_gil_is_held(tmp_path: Path, mode: str) -> None:
+    """The native watchdog dumps stacks and exits even when native code holds the GIL."""
+    before_hang = (
+        "faulthandler.dump_traceback_later(0.05, exit=False)\n"
+        "faulthandler.cancel_dump_traceback_later()\n"
+        if mode == "clobber_and_cancel"
+        else ""
+    )
+    fn_name = (
+        "hold_gil_after_inner_faulthandler"
+        if mode == "clobber_and_cancel"
+        else "hold_gil_in_native_call"
+    )
+    proc, hang_path = _run_gil_watchdog_subprocess(
+        tmp_path,
+        hang_fn_name=fn_name,
+        before_hang_code=before_hang,
+    )
+    if periodic_junit._POSIX_TIMER_API is not None:
+        assert proc.returncode == -signal.SIGUSR2, proc.stderr
+    else:
+        assert proc.returncode != 0
+        assert "faulthandler fallback" in proc.stderr
+    assert hang_path.is_file()
+    hang_text = hang_path.read_text(encoding="utf-8")
+    if periodic_junit._POSIX_TIMER_API is not None:
+        assert "Current thread " in hang_text
+    else:
+        assert "Timeout (" in hang_text
+        assert "Thread 0x" in hang_text
+    assert fn_name in hang_text
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX sleep and signals")
+def test_thread_timeout_c_watchdog_dumps_under_pytest_fd_capture(tmp_path: Path) -> None:
+    """Fallback watchdog dumps reach stderr under pytest --capture=fd when hang files are off."""
+    repo_root = Path(__file__).resolve().parents[3]
+    conftest = tmp_path / "conftest.py"
+    conftest.write_text(
+        f"""
+import signal, sys
+signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests")!r})
+from periodic_junit import register_pytest_timeout_evidence
+
+def pytest_configure(config):
+    register_pytest_timeout_evidence(config)
+""",
+        encoding="utf-8",
+    )
+    test_file = tmp_path / "test_fd_capture_hang.py"
+    test_file.write_text(
+        """
+import ctypes
+
+_c_sleep = ctypes.PyDLL(None).sleep
+
+def test_gil_hang_under_fd_capture():
+    _c_sleep(10)
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--capture=fd",
+            "--timeout=0.8",
+            "--timeout-method=thread",
+            "-o",
+            "addopts=",
+            str(test_file),
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    if periodic_junit._POSIX_TIMER_API is not None:
+        assert proc.returncode == -signal.SIGUSR2, (proc.stdout, proc.stderr)
+    else:
+        assert proc.returncode != 0, (proc.stdout, proc.stderr)
+    assert "test_gil_hang_under_fd_capture" in proc.stderr
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="trt_test_alternative.call requires Linux"
+)
+def test_thread_timeout_does_not_record_hung_subprocess_test_as_passed(tmp_path: Path) -> None:
+    """Thread-mode timeout exits via pytest-timeout without recording a hung subprocess test as PASSED."""
+    pytest.importorskip("psutil")
+    repo_root = Path(__file__).resolve().parents[3]
+    xml_path = tmp_path / "results.xml"
+    unfinished_path = tmp_path / "unfinished_test.txt"
+    child_pid_file = tmp_path / "child.pid"
+    conftest = tmp_path / "conftest.py"
+    conftest.write_text(
+        f"""
+import sys, time
+sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests/integration/defs")!r})
+sys.path.insert(0, {str(repo_root / "tests")!r})
+import pytest_timeout
+import periodic_junit
+import trt_test_alternative
+from periodic_junit import PeriodicJUnitXML, register_pytest_timeout_evidence
+
+sys.modules.setdefault("defs.trt_test_alternative", trt_test_alternative)
+sys.modules.setdefault("integration.defs.trt_test_alternative", trt_test_alternative)
+
+periodic_junit._gil_watchdog_grace = lambda _timeout: 5.0
+_orig_timeout_timer = pytest_timeout.timeout_timer
+
+def _delayed_timeout_timer(item, settings):
+    time.sleep(0.2)
+    return _orig_timeout_timer(item, settings)
+
+pytest_timeout.timeout_timer = _delayed_timeout_timer
+
+def pytest_configure(config):
+    register_pytest_timeout_evidence(config)
+    reporter = PeriodicJUnitXML(
+        {str(xml_path)!r},
+        batch_size=1,
+        save_unfinished_test=True,
+        unfinished_test_path={str(unfinished_path)!r},
+        dump_hang_traceback=True,
+    )
+    config.pluginmanager.register(reporter, "periodic_junit")
+""",
+        encoding="utf-8",
+    )
+    test_file = tmp_path / "test_hung_subproc.py"
+    test_file.write_text(
+        f"""
+import trt_test_alternative
+
+def test_hangs_in_subprocess():
+    trt_test_alternative.call(
+        ["sh", "-c", 'echo "$$" > "$1"; exec sleep 60', "sh", {str(child_pid_file)!r}]
+    )
+""",
+        encoding="utf-8",
+    )
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--timeout=1.0",
+                "--timeout-method=thread",
+                "-o",
+                "addopts=",
+                str(test_file),
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert proc.returncode != 0, (proc.stdout, proc.stderr)
+        assert "TRTLLM_PYTEST_TIMEOUT " in proc.stderr
+        assert unfinished_path.is_file()
+        assert "test_hangs_in_subprocess" in unfinished_path.read_text(encoding="utf-8")
+        if xml_path.is_file():
+            root = ET.parse(xml_path).getroot()
+            for tc in root.findall(".//testcase"):
+                if tc.attrib.get("name") == "test_hangs_in_subprocess":
+                    assert tc.find("failure") is not None or tc.find("error") is not None
+    finally:
+        if child_pid_file.is_file():
+            try:
+                os.kill(int(child_pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+
+
+def test_thread_timeout_cancel_disarms_c_watchdog_and_closes_worker_hang_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    xml_path = tmp_path / "results.xml"
+    hang_path = tmp_path / "results.hang_traceback.gw0.txt"
+    armed: list[tuple[float, object]] = []
+    cancelled: list[bool] = []
+    closed: list[bool] = []
+
+    monkeypatch.setattr(faulthandler, "register", lambda *a, **kw: None)
+    monkeypatch.setattr(faulthandler, "unregister", lambda *a, **kw: None)
+
+    stub_timeout = SimpleNamespace(
+        __name__="pytest_timeout",
+        is_debugging=lambda: False,
+        timeout_timer=lambda item, settings: None,
+    )
+    monkeypatch.setitem(sys.modules, "pytest_timeout", stub_timeout)
+
+    cfg = _make_dummy_config(xml_path=xml_path, worker_id="gw0", hang_traceback=True)
+    plugin = _PytestTimeoutEvidencePlugin()
+    monkeypatch.setattr(
+        plugin._c_watchdog,
+        "arm",
+        lambda delay, target: (armed.append((delay, target)) or True),
+    )
+    monkeypatch.setattr(plugin._c_watchdog, "cancel", lambda: cancelled.append(True))
+    monkeypatch.setattr(plugin._c_watchdog, "close", lambda: closed.append(True))
+
+    item = SimpleNamespace(
+        nodeid="pkg/test_ok.py::test_fast",
+        config=cfg,
+        get_closest_marker=lambda name: None,
+    )
+    cancelled_item = False
+    try:
+        plugin.pytest_configure(cfg)
+        assert plugin._worker_hang_file is not None
+        assert hang_path.is_file()
+
+        settings = SimpleNamespace(
+            timeout=5.0, method="thread", disable_debugger_detection=True, func_only=False
+        )
+        plugin.pytest_timeout_set_timer(item, settings)
+        assert len(armed) == 1
+        assert armed[0][0] == pytest.approx(5.5)
+        assert armed[0][1] is plugin._worker_hang_file
+
+        item.cancel_timeout()
+        cancelled_item = True
+        assert cancelled == [True]
+
+        worker_file = plugin._worker_hang_file
+    finally:
+        if not cancelled_item and hasattr(item, "cancel_timeout"):
+            item.cancel_timeout()
+        plugin.pytest_unconfigure(cfg)
+    assert closed == [True]
+    assert plugin._worker_hang_file is None
+    assert worker_file.closed
+
+
+def test_thread_timeout_expire_extends_watchdog_and_respects_debugger_suppression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """expire() extends the watchdog by max(15s, grace) and cancels when a debugger attaches."""
+    captured_timers: list[tuple[float, Callable[[], None]]] = []
+
+    class _FakeTimer:
+        def __init__(self, interval: float, fn: Callable[[], None]) -> None:
+            self.name = ""
+            captured_timers.append((interval, fn))
+
+        def start(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            pass
+
+        def join(self) -> None:
+            pass
+
+    monkeypatch.setattr(threading, "Timer", _FakeTimer)
+
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        periodic_junit,
+        "_emit_timeout_event",
+        lambda marker, item, attempt, timeout=None: events.append(("emit", timeout)),
+    )
+
+    debugging = {"active": False}
+    stub_timeout = SimpleNamespace(
+        __name__="pytest_timeout",
+        is_debugging=lambda: debugging["active"],
+        timeout_timer=lambda item, settings: events.append(("timeout_timer", item.nodeid)),
+    )
+    monkeypatch.setitem(sys.modules, "pytest_timeout", stub_timeout)
+
+    cfg = _make_dummy_config()
+    plugin = _PytestTimeoutEvidencePlugin()
+    monkeypatch.setattr(
+        plugin._c_watchdog,
+        "arm",
+        lambda delay, target: (events.append(("arm", delay)) or True),
+    )
+    monkeypatch.setattr(
+        plugin._c_watchdog,
+        "extend",
+        lambda delay: (events.append(("extend", delay)) or True),
+    )
+    monkeypatch.setattr(plugin._c_watchdog, "cancel", lambda: events.append(("cancel", None)))
+
+    try:
+        item = SimpleNamespace(
+            nodeid="pkg/test_expire.py::test_cleanup",
+            config=cfg,
+            get_closest_marker=lambda name: None,
+        )
+        short_settings = SimpleNamespace(
+            timeout=2.0, method="thread", disable_debugger_detection=False, func_only=False
+        )
+        plugin.pytest_timeout_set_timer(item, short_settings)
+        _, expire_fn = captured_timers.pop()
+        expire_fn()
+        assert events == [
+            ("arm", 2.2),
+            ("extend", periodic_junit._TIMEOUT_CLEANUP_WATCHDOG_S),
+            ("emit", 2.0),
+            ("timeout_timer", "pkg/test_expire.py::test_cleanup"),
+        ]
+
+        events.clear()
+        long_settings = SimpleNamespace(
+            timeout=600.0, method="thread", disable_debugger_detection=False, func_only=False
+        )
+        plugin.pytest_timeout_set_timer(item, long_settings)
+        _, expire_fn = captured_timers.pop()
+        expire_fn()
+        assert events == [
+            ("arm", 660.0),
+            ("extend", 60.0),
+            ("emit", 600.0),
+            ("timeout_timer", "pkg/test_expire.py::test_cleanup"),
+        ]
+
+        events.clear()
+        plugin.pytest_timeout_set_timer(item, short_settings)
+        _, expire_fn = captured_timers.pop()
+        debugging["active"] = True
+        expire_fn()
+        assert events == [
+            ("arm", 2.2),
+            ("cancel", None),
+        ]
+    finally:
+        plugin.pytest_unconfigure(cfg)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
+def test_native_watchdog_falls_back_when_sigusr2_has_custom_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Preserve custom SIGUSR2 handlers by falling back to faulthandler's timer."""
+    armed: list[tuple[float, object, bool]] = []
+    cancelled: list[bool] = []
+    monkeypatch.setattr(
+        faulthandler,
+        "dump_traceback_later",
+        lambda timeout, repeat=False, file=sys.stderr, exit=False: armed.append(
+            (timeout, file, exit)
+        ),
+    )
+    monkeypatch.setattr(
+        faulthandler,
+        "cancel_dump_traceback_later",
+        lambda: cancelled.append(True),
+    )
+
+    prev = signal.getsignal(signal.SIGUSR2)
+    custom = lambda signum, frame: None  # noqa: E731
+    signal.signal(signal.SIGUSR2, custom)
+    wd = periodic_junit._NativeWatchdog()
+    try:
+        assert wd.arm(3.0, 2)
+        assert wd._timer_ref[0] is None
+        assert armed == [(3.0, 2, True)]
+        assert wd.extend(15.0)
+        assert armed == [(3.0, 2, True), (15.0, 2, True)]
+        wd.cancel()
+        assert cancelled == [True]
+        assert signal.getsignal(signal.SIGUSR2) is custom
+    finally:
+        wd.close()
+        signal.signal(signal.SIGUSR2, prev)
+    assert "faulthandler fallback" in capfd.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
+def test_native_watchdog_logs_posix_error_and_falls_back_to_faulthandler(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """POSIX timer creation failure unregisters SIGUSR2, logs errno, and falls back."""
+    armed: list[tuple[float, object, bool]] = []
+    sig_events: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        faulthandler,
+        "dump_traceback_later",
+        lambda timeout, repeat=False, file=sys.stderr, exit=False: armed.append(
+            (timeout, file, exit)
+        ),
+    )
+    monkeypatch.setattr(faulthandler, "cancel_dump_traceback_later", lambda: None)
+    monkeypatch.setattr(
+        faulthandler,
+        "register",
+        lambda signum, *a, **kw: sig_events.append(("register", signum)),
+    )
+    monkeypatch.setattr(
+        faulthandler,
+        "unregister",
+        lambda signum: sig_events.append(("unregister", signum)),
+    )
+
+    def _fail_create(clockid, sevp, timer_id_ptr):
+        ctypes.set_errno(12)
+        return -1
+
+    monkeypatch.setattr(
+        periodic_junit,
+        "_POSIX_TIMER_API",
+        (_fail_create, lambda *a: 0, lambda *a: 0),
+    )
+    prev = signal.getsignal(signal.SIGUSR2)
+    signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+    wd = periodic_junit._NativeWatchdog()
+    try:
+        assert wd.arm(2.0, 2)
+        assert wd._mode == "faulthandler"
+        assert armed == [(2.0, 2, True)]
+        assert sig_events == [
+            ("register", signal.SIGUSR2),
+            ("unregister", signal.SIGUSR2),
+        ]
+    finally:
+        wd.close()
+        signal.signal(signal.SIGUSR2, prev)
+    err = capfd.readouterr().err
+    assert "timer_create failed" in err
+    assert "errno=12" in err
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
+def test_thread_timeout_c_watchdog_cancel_prevents_signal_past_deadline(tmp_path: Path) -> None:
+    """Real watchdog cancellation keeps the process alive past the cancelled deadline."""
+    xml_path = tmp_path / "results.xml"
+    script = (
+        _watchdog_subprocess_preamble(xml_path)
+        + """
+try:
+    item = types.SimpleNamespace(
+        nodeid="pkg/test_ok.py::test_cancelled",
+        config=cfg,
+        get_closest_marker=lambda name: None,
+    )
+    settings = types.SimpleNamespace(
+        timeout=0.5, method="thread", disable_debugger_detection=True, func_only=False
+    )
+    plugin.pytest_timeout_set_timer(item, settings)
+    if periodic_junit._POSIX_TIMER_API is not None:
+        assert plugin._c_watchdog._mode == "posix_timer"
+    item.cancel_timeout()
+    time.sleep(0.85)
+    assert not faulthandler.unregister(signal.SIGUSR2)
+finally:
+    plugin.pytest_unconfigure(cfg)
+"""
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
+def test_native_watchdog_posix_timer_handles_zero_id_and_disarms_before_unregister(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX timer backend supports timer_t == 0 and disarms/deletes before unregistering."""
+    events: list[tuple[str, object]] = []
+    assert ctypes.sizeof(periodic_junit._SigEvent) == 64
+
+    def _fake_create(clockid, sevp, timer_id_ptr):
+        sev = sevp._obj
+        events.append(("create", (clockid, sev.sigev_signo, sev.sigev_notify)))
+        timer_id_ptr._obj.value = 0
+        return 0
+
+    def _fake_settime(timer_id, flags, spec_ptr, old_ptr):
+        spec = spec_ptr._obj
+        events.append(("settime", (timer_id.value, spec.it_value.tv_sec, spec.it_value.tv_nsec)))
+        return 0
+
+    def _fake_delete(timer_id):
+        events.append(("delete", timer_id.value))
+        return 0
+
+    monkeypatch.setattr(
+        periodic_junit, "_POSIX_TIMER_API", (_fake_create, _fake_settime, _fake_delete)
+    )
+    monkeypatch.setattr(
+        faulthandler, "register", lambda *a, **kw: events.append(("register", a[0]))
+    )
+    monkeypatch.setattr(
+        faulthandler, "unregister", lambda signum: events.append(("unregister", signum))
+    )
+
+    prev = signal.getsignal(signal.SIGUSR2)
+    signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+    wd = periodic_junit._NativeWatchdog()
+    try:
+        assert wd.arm(1.5, 2)
+        assert wd._mode == "posix_timer"
+        assert wd.extend(15.0)
+        events.clear()
+        wd.cancel()
+        assert [ev[0] for ev in events] == ["settime", "unregister"]
+        assert events[0] == ("settime", (None, 0, 0))
+
+        events.clear()
+        assert wd.arm(2.0, 2)
+        assert any(ev == ("settime", (None, 2, 0)) for ev in events)
+        assert all(ev[0] != "create" for ev in events)
+
+        events.clear()
+        wd.close()
+        assert events == [("delete", None), ("unregister", signal.SIGUSR2)]
+
+        events.clear()
+        assert wd.arm(3.0, 2)
+        wd._reset_after_fork()
+        assert wd._timer_ref[0] is None
+        assert all(ev[0] != "delete" for ev in events)
+    finally:
+        wd.close()
+        signal.signal(signal.SIGUSR2, prev)
+
+
+def test_hang_traceback_paths_isolate_controller_and_xdist_workers(tmp_path: Path) -> None:
+    """Controller, xdist workers, and distinct XML stems write to separate hang files."""
+    main_xml = tmp_path / "results.xml"
+    parallel_xml = tmp_path / "parallel-sub-results.xml.intermediate"
+    assert periodic_junit._config_hang_traceback_path(
+        _make_dummy_config(xml_path=main_xml, hang_traceback=True)
+    ) == str(tmp_path / "results.hang_traceback.txt")
+    assert periodic_junit._config_hang_traceback_path(
+        _make_dummy_config(xml_path=parallel_xml, worker_id="gw0", hang_traceback=True)
+    ) == str(tmp_path / "parallel-sub-results.xml.hang_traceback.gw0.txt")
+    assert periodic_junit._config_hang_traceback_path(
+        _make_dummy_config(xml_path=parallel_xml, worker_id="gw1", hang_traceback=True)
+    ) == str(tmp_path / "parallel-sub-results.xml.hang_traceback.gw1.txt")
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX os.fork")
+def test_forked_child_unregisters_hang_dump_and_skips_parent_sigterm_handler(
+    tmp_path: Path,
+) -> None:
+    """Forked children do not write to the parent's hang file or run its SIGTERM reporter."""
+    repo_root = Path(__file__).resolve().parents[3]
+    xml_path = tmp_path / "results.xml"
+    hang_path = tmp_path / "results.hang_traceback.txt"
+    script = f"""
+import os, signal, sys
+import pytest
+sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests")!r})
+from periodic_junit import PeriodicJUnitXML
+
+reporter = PeriodicJUnitXML({str(xml_path)!r}, dump_hang_traceback=True)
+config = pytest.Config.fromdictargs({{}}, ["-c", os.devnull, "--noconftest"])
+reporter.pytest_configure(config)
+reporter.pending_reports.append(
+    pytest.TestReport(
+        nodeid="pkg/test_ok.py::test_pending",
+        location=("pkg/test_ok.py", 1, "test_pending"),
+        keywords={{}},
+        outcome="passed",
+        longrepr=None,
+        when="call",
+    )
+)
+
+pid = os.fork()
+if pid == 0:
+    signal.raise_signal(signal.SIGTERM)
+    os._exit(0)
+
+_, status = os.waitpid(pid, 0)
+assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, status
+config._ensure_unconfigure()
+if reporter._hang_file is not None:
+    reporter._hang_file.close()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert hang_path.is_file()
+    assert hang_path.read_text(encoding="utf-8") == ""
+    assert not xml_path.exists()
+    assert "Saving test results" not in proc.stdout

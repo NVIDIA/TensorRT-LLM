@@ -15,9 +15,9 @@ import torch
 import tensorrt_llm.bindings.internal.runtime as _tbr
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2.catalog.moe import eplb as eplb_mod
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, EplbSlots
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
+from tensorrt_llm._torch.modeling_v2.eplb import eplb as eplb_runtime
+from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbLayers, EplbSlots
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     WeightLayout,
@@ -189,8 +189,10 @@ def _tiny_model_config(
         mtp_use_repeated_layer=True,
         moe_shortcut_disable_mtp=True,
     )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+
     spec = MTPDecodingConfig(max_draft_len=2)
-    update_spec_config_from_model_config(spec, cfg)
+    update_spec_config_from_model_config(spec, cfg, ShortcutForCausalLM)
     # 12 slots across 4 EP ranks -> 3 slots per rank, reversed with replicas.
     placement = [7, 6, 7, 5, 4, 6, 3, 2, 5, 1, 0, 4]
     lb = MoeLoadBalancerConfig(
@@ -240,7 +242,7 @@ def _patch_cpu_decoder_init(monkeypatch: pytest.MonkeyPatch, balancer: _Recordin
         lambda device: SimpleNamespace(multi_processor_count=1, major=10, minor=3),
     )
     monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: MagicMock())
-    monkeypatch.setattr(eplb_mod, "get_moe_load_balancer", lambda: balancer)
+    monkeypatch.setattr(eplb_runtime, "get_moe_load_balancer", lambda: balancer)
 
 
 def _assert_host_copies_match_slots(core: dec_mod.ShortcutDecoder) -> None:
@@ -390,7 +392,7 @@ def test_forward_scope_releases_trunk_and_mtp(monkeypatch: pytest.MonkeyPatch) -
     mtp = _RecordingLayer(online=True, load_expert_ids=[0, 1, 2, 3], repeat_count=2)
     eplb_trunk = layers.add(EplbLayer(trunk, slots))
     eplb_mtp = layers.add(EplbLayer(mtp, slots))
-    monkeypatch.setattr(eplb_mod, "eplb_route", lambda ids, layer, offset: ids)
+    monkeypatch.setattr(eplb_runtime, "eplb_route", lambda ids, layer, offset: ids)
 
     core = SimpleNamespace(
         eplb=layers,
@@ -555,8 +557,10 @@ def test_nvfp4_real_online_balancer_migrates_weights_and_derived_scales() -> Non
         core = SimpleNamespace(
             eplb_host_copies=set(),
             expert_placements={"l0_": eplb},
+            num_experts=experts,
             projections={f"l0_experts_{plane}": [part] for plane, part in parts.items()},
             slot_weights=lambda prefix: slot_weights,
+            uniform_expert_scales={},
         )
         nvfp4_share_experts(core, ckpt)
         eplb.bind_slots(slot_weights)

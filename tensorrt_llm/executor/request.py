@@ -204,6 +204,7 @@ class GenerationRequest:
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
         prompt_embeds: Optional[PromptEmbeds] = None,
+        keep_prompt_int32: bool = False,
     ):
         if prompt_adapter_request is not None:
             warnings.warn(
@@ -255,6 +256,21 @@ class GenerationRequest:
         self.conversation_params = conversation_params
         self.kv_hints = snapshot_kv_hints(kv_hints)
         self.prompt_embeds = prompt_embeds
+        if keep_prompt_int32:
+            # The caller relays the prompt as int32 bytes (a disaggregated
+            # context server's prompt_token_ids_b64). Encode it once, here: on
+            # the pickle transport __getstate__ sends these immutable bytes to
+            # the worker, and the relay reads the same bytes through
+            # _prompt_int32_bytes. The proto/ZMQ codec encodes the prompt
+            # itself.
+            buf = self.__dict__.get("_prompt_token_ids_i32")
+            if buf is not None:
+                self._prompt_token_ids_wire = buf.tobytes()
+            else:
+                encoded = GenerationRequest._enc_tokens(
+                    self.__dict__.get("_prompt_token_ids"))
+                if type(encoded) is tuple:
+                    self._prompt_token_ids_wire = encoded[1]
         self._checkpoint_validation_token: str | None = None
         if cache_salt is not None:
             if not isinstance(cache_salt, str):
@@ -318,6 +334,7 @@ class GenerationRequest:
     _I32 = "\x00i32be"
     _I32_ARRAY_TYPECODE: Optional[str] = ("i" if array.array("i").itemsize == 4
                                           else None)
+    _accepts_external_tensor_results: bool = False
 
     # Prompt-tail transport (llmapi/engine_client/prompt_tail.py): a frontend sets
     # ``_prompt_tail_tokens`` on an eligible request so that ``__getstate__``
@@ -351,16 +368,20 @@ class GenerationRequest:
             if buf is not None:
                 ptids = buf.tolist()
                 self._prompt_token_ids = ptids  # cache
-        # Callers that mutate this returned list in place must clear
-        # `_prompt_token_ids_i32`; base_worker assumes both forms stay synced.
+        # Writers assign a new list through the setter, which drops the int32
+        # buffer and the kept bytes, the forms the worker and the relay read
+        # first. No code edits this list in place, so neither goes stale:
+        # test_no_code_edits_a_prompt_list_in_place pins that.
         return ptids
 
     @prompt_token_ids.setter
     def prompt_token_ids(self, value):
         self._prompt_token_ids = value
-        # base_worker hands the int32 buffer to the engine when it exists, so a
-        # replaced prompt must not leave the old tokens behind in it.
+        # base_worker hands the int32 buffer to the engine when it exists, and
+        # __getstate__ sends the kept bytes, so a replaced prompt must not leave
+        # the old tokens behind in either.
         self._prompt_token_ids_i32 = None
+        self.__dict__.pop("_prompt_token_ids_wire", None)
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -374,6 +395,24 @@ class GenerationRequest:
             return self._prompt_trimmed_prefix + len(ptids)
         buf = self.__dict__.get("_prompt_token_ids_i32")
         return self._prompt_trimmed_prefix + (0 if buf is None else len(buf))
+
+    def _prompt_int32_bytes(self) -> Optional[bytes]:
+        """The flat prompt as int32 bytes, without converting Python ints.
+
+        A disaggregated context server relays the prompt to the generation
+        server as these bytes (``prompt_token_ids_b64``). A request built with
+        ``keep_prompt_int32`` returns the bytes pickling sends its worker. A
+        request that holds its prompt as an int32 buffer returns its bytes.
+        Any other request, and one that holds only its prompt's tail, returns
+        None.
+        """
+        if self._prompt_trimmed_prefix:
+            return None
+        wire = self.__dict__.get("_prompt_token_ids_wire")
+        if wire is not None:
+            return wire
+        buf = self.__dict__.get("_prompt_token_ids_i32")
+        return None if buf is None else buf.tobytes()
 
     @staticmethod
     def _enc_tokens(v):
@@ -401,6 +440,7 @@ class GenerationRequest:
     def __getstate__(self):
         state = self.__dict__.copy()
         buf = state.pop("_prompt_token_ids_i32", None)
+        wire = state.pop("_prompt_token_ids_wire", None)
         tail = state.pop("_prompt_tail_tokens", 0)
         ptids = state.get("_prompt_token_ids")
         if tail:
@@ -410,6 +450,10 @@ class GenerationRequest:
             state["_prompt_token_ids"] = (GenerationRequest._I32,
                                           tail_ids.tobytes())
             state["_prompt_trimmed_prefix"] = len(ids) - tail
+        elif wire is not None:
+            # The bytes kept at construction for the relay: the worker gets the
+            # same immutable bytes, and pickling does not convert the prompt.
+            state["_prompt_token_ids"] = (GenerationRequest._I32, wire)
         elif ptids is not None:
             state["_prompt_token_ids"] = GenerationRequest._enc_tokens(ptids)
         elif buf is not None:

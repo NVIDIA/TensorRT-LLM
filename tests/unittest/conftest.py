@@ -23,6 +23,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Generator
 
+# Disable Ray OpenTelemetry before importing ray so ray_constants caches it.
+os.environ.setdefault("RAY_enable_open_telemetry", "0")
+
 try:
     import ray
 except ModuleNotFoundError:
@@ -32,7 +35,6 @@ import _pytest.outcomes
 import pytest
 import torch
 import tqdm
-from mpi4py.futures import MPIPoolExecutor
 from packaging.version import Version
 from utils.cpp_paths import llm_root  # noqa: F401
 from utils.util import get_current_process_gpu_memory, skip_num_gpus_less_than
@@ -52,7 +54,7 @@ from integration.defs.utils import periodic_junit
 # is harmless.
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
-from test_common import xdist_phase
+from test_common import subtest_lastfailed, xdist_phase
 from test_common.pre_merge_cells import pytest_make_collect_report  # noqa: F401
 from test_common.waive import waive_candidates
 
@@ -81,6 +83,8 @@ def pytest_configure(config):
     # unfinished_test.txt and races out cleanup entries.
     if hasattr(config, "workerinput"):
         return
+
+    subtest_lastfailed.register(config)
 
     # Register PeriodicJUnitXML when invoked from integration test_unittests.py
     periodic_junit_xmlpath = config.getoption("--periodic-junit-xmlpath",
@@ -283,8 +287,8 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help=
-        "Dump every thread's stack to hang_traceback.txt shortly before a test timeout. "
-        "Only used with --periodic-junit.",
+        "Dump every thread's stack to <xml-stem>.hang_traceback[.<workerid>].txt "
+        "shortly before a test timeout. Only used with --periodic-junit.",
     )
     # S3 upload options — must be registered here so they are recognized when
     # pytest is run with unittest paths (integration test_unittests.py spawns such a run).
@@ -485,8 +489,10 @@ def mpi_pool_executor(request):
     Consumers must set the worker count via indirect parametrization, e.g.
     ``@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)``.
     """
+    from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
+
     num_workers = request.param
-    with MPIPoolExecutor(num_workers) as executor:
+    with create_mpi_pool_executor(num_workers) as executor:
         # mpi4py exposes this as a read-only property in current releases.
         # Fall back to the requested value for older releases, but reject a
         # not-yet-populated or mismatched property before a test can submit
@@ -593,6 +599,7 @@ def setup_ray_cluster() -> Generator[int, None, None]:
     import time
 
     os.environ.setdefault("RAY_raylet_start_wait_time_s", "120")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
     runtime_env = {
         "env_vars": {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1"

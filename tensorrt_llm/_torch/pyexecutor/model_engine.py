@@ -5,9 +5,12 @@ import functools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager, nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import MultistepDecodeGraph
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
@@ -251,11 +254,11 @@ class ModelEngine:
         if (
             spec_config is not None
             and getattr(spec_config, "use_dynamic_tree", False)
-            and getattr(spec_config, "dynamic_tree_max_topK", 0) > 0
+            and (draft_top_k := getattr(spec_config, "dynamic_tree_max_topK", 0)) > 0
         ):
             self.max_draft_loop_tokens = max(
                 self.original_max_total_draft_tokens,
-                spec_config.dynamic_tree_max_topK * spec_config.max_draft_len,
+                draft_top_k * spec_config.max_draft_len,
             )
         else:
             self.max_draft_loop_tokens = self.original_max_total_draft_tokens
@@ -699,6 +702,14 @@ class ModelEngine:
         """See ``DecoderRunner.replays_final_windows_only``."""
         return isinstance(self._runner, DecoderRunner) and self._runner.replays_final_windows_only()
 
+    def prepare_multistep_decode(
+        self, request: LlmRequest, outputs: dict[str, Any], followups: int
+    ) -> "MultistepDecodeGraph | None":
+        """Ask the decoder to bind the current replay to the follow-up graph."""
+        if isinstance(self._runner, DecoderRunner):
+            return self._runner.prepare_multistep_decode(request, outputs, followups)
+        return None
+
     @property
     def cuda_graph_runner(self) -> CUDAGraphRunner | None:
         # PyExecutor suspends the padding dummies around a KV pool rebalance.
@@ -949,11 +960,15 @@ class ModelEngine:
             outputs["encoder_seq_lens"],
         )
 
+    def warmup_without_kv_cleanup(self, resource_manager: ResourceManager | None = None) -> None:
+        """Run model warmup without the full-pool KV cache scrub (for keep-cache reloads)."""
+        with self.warmup_scope():
+            self._warmup_impl(resource_manager)
+
     @warmup_with_kv_cache_cleanup
     def warmup(self, resource_manager: ResourceManager | None = None) -> None:
         """Run model warmup and record its total wall-clock duration."""
-        with self.warmup_scope():
-            self._warmup_impl(resource_manager)
+        self.warmup_without_kv_cleanup(resource_manager)
 
     def _configure_allreduce_tuning(self) -> None:
         """Configure profiling buckets from the resolved budget before runner warmup."""
@@ -1190,17 +1205,24 @@ class ModelEngine:
             )
 
     def release_executor_resources(self, *, release_model_owned_graphs: bool) -> None:
-        """Release CUDA graphs and attention metadata bound to the executor's
-        resource managers, before those managers shut down.
+        """Release CUDA graphs and metadata bound to the executor's resource managers.
 
-        ``release_model_owned_graphs`` also clears graphs captured inside the
-        model's own modules; the KV cache estimation shutdown keeps them.
+        Always clears ``attn_metadata`` on the decoder runner. When
+        ``release_model_owned_graphs`` is True (terminal teardown), also clears
+        model-owned graphs, ``spec_metadata``, and spec-worker context buffers;
+        KV-cache estimation passes False so ``spec_metadata`` stays available
+        for the context-KV-only drafter reserve calculation.
         """
         if release_model_owned_graphs:
             self._release_model_owned_cuda_graphs()
         self._release_cuda_graphs()
         if isinstance(self._runner, DecoderRunner):
             self._runner.attn_metadata = None
+            if release_model_owned_graphs:
+                self._runner.spec_metadata = None
+                spec_worker = self._get_spec_worker()
+                if spec_worker is not None:
+                    spec_worker.release_ctx_buffers()
 
     def unwrap_compiled_model_for_refit(self) -> None:
         """Release compiled state before refit.
@@ -1351,7 +1373,8 @@ class ModelEngine:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        execution_batch = runner._graphs.attention_dp_execution_batch(scheduled_requests)
+        decoder: DecoderRunner = runner
+        execution_batch = decoder._graphs.attention_dp_execution_batch(scheduled_requests)
         return make(
             execution_batch,
             kv_cache_manager,

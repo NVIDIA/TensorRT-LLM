@@ -23,7 +23,7 @@ from tensorrt_llm.quantization.modelopt_config import (
     read_modelopt_quant_config,
 )
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, require_checkpoint_router, routes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -112,7 +112,7 @@ def _nvfp4_with_bf16_mtp_layer(pretrained_config: Any) -> Tuple[bool, str]:
     keeps the whole MTP layer (layer ``num_hidden_layers``) in bf16; the draft
     fast paths read bf16 weights there.
     """
-    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.models.modeling_utils import module_name_matches
 
     declared = getattr(pretrained_config, "quantization_config", None)
     if declared is None:
@@ -134,9 +134,7 @@ def _nvfp4_with_bf16_mtp_layer(pretrained_config: Any) -> Tuple[bool, str]:
     ):
         return False, f"modelopt {quant_algo.name} with unreadable excluded modules"
     mtp_layer = f"model.layers.{pretrained_config.num_hidden_layers}"
-    unquantized = QuantConfig(exclude_modules=excluded).is_module_excluded_from_quantization(
-        mtp_layer
-    )
+    unquantized = excluded is not None and module_name_matches(mtp_layer, excluded)
     if quant_algo == QuantAlgo.MIXED_PRECISION and unquantized:
         served, layers = _nvfp4_experts_mixed_precision(normalized, pretrained_config)
         return served, f"{layers} with the MTP layer unquantized"
@@ -343,19 +341,34 @@ def route(
         and kv_cache_quant_algo == QuantAlgo.NVFP4
         and model_config.moe_backend == "MEGAMOE_CUTEDSL"
     ):
-        if (
-            llm_args.moe_config.load_balancer is not None
-            or model_config.moe_load_balancer is not None
-        ):
-            raise NoTarget(
-                "GLM high-throughput requires fixed expert placement; "
-                "moe_config.load_balancer (EPLB) is not supported"
-            )
+        require_checkpoint_router(llm_args)
         if os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1":
             raise NoTarget(
                 "MEGAMOE_TACTIC_AUTOTUNE=1 is not supported by the "
                 "GLM high-throughput MegaMoE kernels"
             )
+        if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
+            raise NoTarget("GLM high-throughput requires MEGAMOE_UGPU_LAYOUT=none")
+        groups = getattr(pretrained_config, "n_group", None)
+        selected = getattr(pretrained_config, "topk_group", None)
+        top_k = getattr(pretrained_config, "num_experts_per_tok", None)
+        _, _, experts, _ = shape
+        # The grouped noaux_tc kernel has eight warps, each responsible for one group.
+        if (
+            groups not in (1, 8)
+            or not isinstance(selected, int)
+            or not isinstance(top_k, int)
+            or not 1 <= selected <= groups
+            or not 1 <= top_k <= min(16, selected * (experts // groups))
+            or (groups > 1 and top_k > 8)
+        ):
+            raise NoTarget(
+                f"GLM high-throughput cannot route {experts} experts with n_group={groups}, "
+                f"topk_group={selected}, top_k={top_k}"
+            )
+        from .glm_5_2_nvfp4__sm_107__high_throughput._mtp_config import check_moe_config
+
+        check_moe_config(model_config, llm_args)
         # Its MLA RoPE runs only in the built-in kernels, so it follows TRTLLM_MLA_ROPE_HADAMARD.
         # fmt: off
         # isort: off
@@ -409,6 +422,11 @@ def route(
     ):
         served, tep4_checkpoint = _tep4_checkpoint(model_config)
         if served:
+            if model_config.moe_disable_finalize_fusion:
+                raise NoTarget(
+                    "ModelingV2Glm52Nvfp4Sm103Tep4 requires the fused MoE finalize "
+                    "(moe_disable_finalize_fusion / FORCE_DETERMINISTIC is not supported)"
+                )
             _decline_unmixed_mla_rope(
                 "ModelingV2Glm52Nvfp4Sm103Tep4",
                 "its CuTe DSL prefill and decode RoPE kernels (cute_dsl_mla_rope_append_prefill, "

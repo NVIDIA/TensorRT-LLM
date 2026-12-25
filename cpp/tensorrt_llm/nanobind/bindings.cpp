@@ -33,10 +33,14 @@
 #include <vector>
 
 #include "direct_grpc/ringBridge.h"
+#if defined(TRTLLM_ENABLE_ENGINE_GRPC) && TRTLLM_ENABLE_ENGINE_GRPC
+#include "direct_grpc/grpcServer.h"
+#endif
 #include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/optionalGilRelease.h"
 #include "tensorrt_llm/common/quantization.h"
 #if defined(TORCH_CUDA)
 #include "tensorrt_llm/common/profiler.h"
@@ -54,6 +58,8 @@
 #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
 #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 #include "tensorrt_llm/nanobind/executor/bindings.h"
+#include "tensorrt_llm/nanobind/executor/shmRing.h"
+#include "tensorrt_llm/nanobind/genHost/genHost.h"
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
 #include "tensorrt_llm/nanobind/runtime/bindings.h"
@@ -82,6 +88,33 @@ using SizeType32 = tr::SizeType32;
 using TokenIdType = tr::TokenIdType;
 template <typename T>
 using OptVec = std::optional<std::vector<T>>;
+
+namespace
+{
+// Check Py_IsInitialized() and the current thread state instead of PyGILState_Check().
+// After any subinterpreter runs, PyGILState_Check() returns 1 on threads without the GIL,
+// which makes PyEval_SaveThread() abort the process.
+void* releaseGilIfHeld() noexcept
+{
+    if (Py_IsInitialized() == 0)
+    {
+        return nullptr;
+    }
+#if PY_VERSION_HEX >= 0x030D0000
+    PyThreadState* const tstate = PyThreadState_GetUnchecked();
+#else
+    PyThreadState* const tstate = _PyThreadState_UncheckedGet();
+#endif
+    return tstate != nullptr ? PyEval_SaveThread() : nullptr;
+}
+
+void restoreGil(void* token) noexcept
+{
+    PyEval_RestoreThread(static_cast<PyThreadState*>(token));
+}
+
+constexpr tc::GilHooks kGilHooks{&releaseGilIfHeld, &restoreGil};
+} // namespace
 
 #if not defined(TRTLLM_NB_MODULE)
 #error "TRTLLM_NB_MODULE must be defined"
@@ -118,6 +151,7 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 #endif
     m.doc() = "TensorRT LLM Python bindings for C++ runtime";
     nb::set_leak_warnings(false);
+    tc::setGilHooks(&kGilHooks);
 
     // Create MpiComm binding first since it's used in the executor bindings
     nb::class_<tensorrt_llm::mpi::MpiComm>(m, "MpiComm")
@@ -208,6 +242,7 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto buildInfo = m.def_submodule("BuildInfo");
     buildInfo.attr("ENABLE_MULTI_DEVICE") = nb::int_(ENABLE_MULTI_DEVICE);
+    buildInfo.attr("ENABLE_TORCH_DIST_NVLS") = nb::bool_(ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM);
     buildInfo.attr("ENABLE_NCCL_PROFILING") = nb::bool_(TRTLLM_ENABLE_NCCL_PROFILING);
     buildInfo.attr("ENABLE_NANOBIND_PROFILING") = nb::bool_(TRTLLM_ENABLE_NANOBIND_PROFILING != 0);
 
@@ -580,10 +615,20 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mDirectRing = mInternal.def_submodule("_direct_ring", "Lock-free ring bridge for direct rank-0 gRPC");
     tensorrt_llm::nanobind::direct_ring::initDirectRingBindings(mDirectRing);
+#if defined(TRTLLM_ENABLE_ENGINE_GRPC) && TRTLLM_ENABLE_ENGINE_GRPC
+    auto mDirectEngineService
+        = mInternal.def_submodule("_direct_engine_service", "Zero-GIL C++20 gRPC server for direct rank-0 serving");
+    tensorrt_llm::nanobind::direct_grpc_service::initDirectEngineServiceBindings(mDirectEngineService);
+#endif
 
     auto mCsa2HostPrep
         = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");
     tensorrt_llm::nanobind::csa2_host_prep::initBindings(mCsa2HostPrep);
+    auto mGenHost = mInternal.def_submodule("gen_host", "Generation host scheduling");
+    tensorrt_llm::nanobind::gen_host::initBindings(mGenHost);
+
+    auto mShmRing = mInternal.def_submodule("shm_ring", "POSIX shared-memory SPSC ring internal bindings");
+    tensorrt_llm::nanobind::shm_ring::initBindings(mShmRing);
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")
@@ -601,6 +646,10 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
         "ipc_nvls_allocate", nb::overload_cast<size_t, std::set<int>>(&tr::ipcNvlsAllocate), nb::rv_policy::reference);
     m.def("ipc_nvls_free", &tr::ipcNvlsFree);
     m.def("ipc_nvls_supported", &tr::ipcNvlsSupported);
+    m.def("set_nccl_env_defaults", &tr::setNcclEnvDefaults,
+        "Set TRTLLM's NCCL environment defaults, keeping any value that is already set. Call it before the "
+        "first NCCL communicator of the process is created.\n It caches default value computation, "
+        "so OK to call it a second time with no perf impact.");
 
     m.def("steady_clock_now", []() { return std::chrono::steady_clock::now(); });
     // Global (offset-normalized) steady clock, matching what

@@ -38,6 +38,28 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 CONTRACTS = (
     Contract(
+        name="reasoning parsers are shared by LLM and serving",
+        importers=("tensorrt_llm.llmapi.reasoning", "tensorrt_llm.llmapi._name_registry"),
+        forbidden=("tensorrt_llm.serve", "tensorrt_llm.commands"),
+        fix="Keep reasoning parsers independent of serving.",
+    ),
+    Contract(
+        name="protocol conversion receives the selected constraint builder",
+        importers=("tensorrt_llm.serve.openai_protocol",),
+        forbidden=("tensorrt_llm.llmapi.reasoning", "tensorrt_llm.serve.serving_extensions"),
+        fix="Resolve structured output in the serving layer.",
+    ),
+    Contract(
+        name="tool parsers do not depend on request handlers",
+        importers=("tensorrt_llm.serve.parsers",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.responses_utils",
+        ),
+        fix="Keep request handling outside the parser package.",
+    ),
+    Contract(
         name="render core has no HTTP or executor dependency",
         importers=(
             "tensorrt_llm.serve.render.chat",
@@ -127,6 +149,18 @@ CONTRACTS = (
         ),
     ),
     Contract(
+        name="the Anthropic package does not import a server",
+        importers=("tensorrt_llm.serve.api.anthropic",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+        ),
+        fix=(
+            "serve/api/anthropic/ serves both servers; take the chat backend and other "
+            "dependencies through constructors and never import a server module."
+        ),
+    ),
+    Contract(
         name="serve/api/ and serve/_base/ do not import the composition root",
         importers=("tensorrt_llm.serve.api", "tensorrt_llm.serve._base"),
         forbidden=("tensorrt_llm.serve.openai_server", "tensorrt_llm.serve.app"),
@@ -174,7 +208,6 @@ CONTRACTS = (
             "tensorrt_llm.serve.openai_disagg_service",
             "tensorrt_llm.serve.openai_server",
             "tensorrt_llm.serve.openai_service",
-            "tensorrt_llm.serve.openai_video_routes",
             "tensorrt_llm.serve.perf_metrics",
         ),
         fix=(
@@ -210,6 +243,40 @@ CONTRACTS = (
             "Keep tensorrt_llm.llmapi.engine_client.grpc_proxy free of serving, CLI, local "
             "runtime, and engine-server imports; reuse tensorrt_llm.llmapi.engine_client.grpc "
             "and tensorrt_llm.executor contracts instead."
+        ),
+    ),
+    Contract(
+        name="serve/exception_handling/ imports no server, VisualGen or Responses module",
+        importers=("tensorrt_llm.serve.exception_handling",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.api.visual_gen",
+            "tensorrt_llm.serve._visual_gen_errors",
+            "tensorrt_llm.serve.openai_video_routes",
+            "tensorrt_llm.serve.responses_utils",
+        ),
+        fix=(
+            "The error registry is shared by both apps and every role: the composition root "
+            "injects what it needs, and VisualGen code registers the VisualGen renderer on "
+            "app.state.error_renderers from its own route registration, which only the "
+            "VisualGen role runs."
+        ),
+    ),
+    Contract(
+        name="serve/exception_handling/ and serve/_base/errors.py import no VisualGen module",
+        importers=("tensorrt_llm.serve.exception_handling", "tensorrt_llm.serve._base.errors"),
+        forbidden=(
+            "tensorrt_llm.serve.api.visual_gen",
+            "tensorrt_llm.serve._visual_gen_errors",
+            "tensorrt_llm.serve.openai_video_routes",
+        ),
+        include_type_checking=True,
+        fix=(
+            "The error registry and serve/_base/errors.py serve every role, and only the "
+            "VisualGen role may load VisualGen code, not even for type checking: VisualGen "
+            "code registers its renderer from its own route registration."
         ),
     ),
 )
@@ -466,12 +533,16 @@ def test_serve_base_contract_rejects_server_and_endpoint_imports(tmp_path):
         textwrap.dedent(
             """
             import tensorrt_llm.serve.coordinator_server
-            import tensorrt_llm.serve.openai_video_routes
+            import tensorrt_llm.serve.api.ops.system.serving
             import tensorrt_llm.serve.perf_metrics
             """
         )
     )
     edges = build_import_graph(tmp_path, "tensorrt_llm")
     problems = check_contracts(edges, CONTRACTS)
-    assert len(problems) == 3
-    assert all("serve/_base depends on no server or endpoint module" in p for p in problems)
+    base_problems = [
+        problem
+        for problem in problems
+        if "serve/_base depends on no server or endpoint module" in problem
+    ]
+    assert len(base_problems) == 3

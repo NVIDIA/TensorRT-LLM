@@ -475,6 +475,10 @@ def test_decoder_capture_and_replay_named_capacity(
     monkeypatch.setattr(
         cuda_graph_runner, "make_weak_ref", lambda value: lambda: value, raising=False
     )
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda value: nullcontext())
     graph = SimpleNamespace(replay=lambda: None, pool=lambda: None, reset=lambda: None)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
     capturing: list[bool] = []
@@ -517,6 +521,7 @@ def test_decoder_capture_and_replay_named_capacity(
         config=SimpleNamespace(
             use_mrope=False, prioritize_decode_graphs=False, stage_decode_inputs=False
         ),
+        _capture_stream=None,
         sparse_config=None,
         max_beam_width=1,
         padding_enabled=True,
@@ -884,7 +889,7 @@ def test_pp_loop_call_propagates_actual_slot(
     owner._forward_step_inter_pp = lambda *args, **kwargs: (
         py_executor.PyExecutor._forward_step_inter_pp(owner, *args, **kwargs)
     )
-    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None))
+    monkeypatch.setattr(torch.cuda, "Event", lambda **flags: SimpleNamespace(record=lambda: None))
     monkeypatch.setattr(py_executor, "SamplerEvent", lambda **kwargs: None, raising=False)
     with (
         execution_trace_observer(tmp_path / "pp.json") as observer,

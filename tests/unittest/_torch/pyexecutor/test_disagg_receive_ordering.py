@@ -55,7 +55,7 @@ def _coordinator(manager: Mock, receive: Mock) -> DisaggTransferCoordinator:
 
 def _manager() -> Mock:
     """Run the real admission and resource hooks with mocked cache allocation."""
-    manager = Mock(spec=KVCacheManagerV2)
+    manager = Mock(spec=KVCacheManagerV2, dkv=None)
     # A spec'd mock answers class attributes with truthy mocks; this manager keeps no ledger.
     manager._reserves_completion = False
     manager._sharing = None  # no lender: free_resources closes and removes the cache itself
@@ -78,6 +78,9 @@ def _manager() -> Mock:
     manager.kv_connector_manager = None
     manager.enable_block_reuse = False
     manager._has_cp_helix = False
+    manager._sparse_kv_offload = None
+    manager.kv_compression_manages_history = False
+    manager._get_disagg_prealloc_tokens.return_value = 0
     manager.num_locality_domains = 1
     manager._keep_growth_block = False
     manager.num_extra_kv_tokens = 0
@@ -113,6 +116,7 @@ def _request(manager: Mock, request_id: int = 1) -> SimpleNamespace:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.usefixtures("host_completion_mode")
 def test_disagg_receive_waits_for_admission_event(
     transfer_mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -121,7 +125,8 @@ def test_disagg_receive_waits_for_admission_event(
     manager = _manager()
     request = _request(manager)
     ready = Mock()
-    monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=ready))
+    create_event = Mock(return_value=ready)
+    monkeypatch.setattr(torch.cuda, "Event", create_event)
     manager.prepare_context_cache.side_effect = lambda _: events.append("admit") or 0
     manager._fill_fresh_kv_pages.side_effect = lambda _: events.append("fill")
     ready.record.side_effect = lambda _: events.append("record")
@@ -143,6 +148,8 @@ def test_disagg_receive_waits_for_admission_event(
     ready.synchronize.assert_called_once_with()
     assert manager._disagg_receive_ready == {}
     manager._stream.synchronize.assert_not_called()
+    # The host waits on this event, so it blocks under auto.
+    create_event.assert_called_once_with(blocking=True)
 
 
 @pytest.mark.cpu_only

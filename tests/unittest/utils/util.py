@@ -496,6 +496,7 @@ def stage_headerless_trtllm_package(
             "fmha_sm100",
             "fmha_sm100_prefill_bf16x",
             "fmha_sm100_q8kv8",
+            "msa_v1_q8kv4",
             "nccl",
     ):
         sibling_src = real_pkg.parent / sibling

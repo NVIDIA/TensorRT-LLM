@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import json
 from enum import Enum
 from typing import Any, Dict, List
@@ -10,9 +12,9 @@ from tensorrt_llm.scaffolding.scaffolding_llm import ScaffoldingLlm
 from tensorrt_llm.scaffolding.task import (
     AssistantMessage,
     ChatTask,
+    GenerationTask,
     MCPCallTask,
     SystemMessage,
-    Task,
     UserMessage,
 )
 from tensorrt_llm.scaffolding.task_collection import (
@@ -112,7 +114,7 @@ class IterResearchController(Controller):
             max_observation_length=self.max_observation_length,
         )
 
-    def process(self, tasks: List[Task], **kwargs):  # noqa: C901
+    def process(self, tasks: List[GenerationTask], **kwargs):  # noqa: C901
         assert len(tasks) >= 1, "IterResearchController requires at least one task"
         question = tasks[0].input_str
         date = random_date()

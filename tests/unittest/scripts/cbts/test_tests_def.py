@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Stage, YAMLIndex, parse_stages_from_groovy, write_filtered_test_db
+from cbts.blocks import Stage, YAMLIndex, parse_stages, write_filtered_test_db
 from cbts.rules._helpers import strip_noop_diff_lines
 from cbts.rules.base import PRInputs, RuleResult
 from cbts.rules.tests_def import (
@@ -800,6 +800,29 @@ def _make_cohort_rule(
     return CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path)
 
 
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "indirect"])
+def test_moe_shared_helper_selection(tmp_path: Path, indirect: bool) -> None:
+    moe = "unittest/_torch/moe"
+    root = tmp_path / "tests" / moe
+    helper = "megamoe_ugpu_test_utils.py"
+    import_helper = "from _torch.moe.megamoe_ugpu_test_utils import VALUE\n"
+    consumers = {f"{moe}/features/test_feature.py", f"{moe}/impls/test_impl.py"}
+    for consumer in consumers:
+        path = tmp_path / "tests" / consumer
+        path.parent.mkdir(parents=True)
+        path.write_text(import_helper, encoding="utf-8")
+    (root / helper).write_text("VALUE = 1\n", encoding="utf-8")
+    if indirect:
+        (root / "bridge.py").write_text(import_helper, encoding="utf-8")
+        (root / "test_gpu.py").write_text("from .bridge import VALUE\n", encoding="utf-8")
+
+    entries = {"l0_cpu": consumers, "l0_b200": {f"{moe}/test_gpu.py"}}
+    rule = _make_cohort_rule(tmp_path, entries)
+    result = rule.apply(PRInputs(changed_files=[f"tests/{moe}/{helper}"], diffs={}))
+    assert result is not None
+    assert _entries_by_stem(result) == (entries if indirect else {"l0_cpu": consumers})
+
+
 @pytest.mark.parametrize("register_shared_module", [True, False])
 def test_shared_test_module_selects_b200_tp1_importer(
     tmp_path: Path, register_shared_module: bool
@@ -854,6 +877,25 @@ def test_shared_test_module_selects_b200_tp1_importer(
     assert tp1 in rendered
     assert unrelated not in rendered
     assert (shared in rendered) is register_shared_module
+
+
+def test_visual_gen_pool_keeps_distributed_and_cudnn_consumers(tmp_path: Path) -> None:
+    vg = "unittest/_torch/visual_gen"
+    components = f"{vg}/modeling_v2/models/minimax_h3/components"
+    h3 = f"{components}/test_distributed_transformer_and_vae.py"
+    consumers = {
+        f"{vg}/multi_gpu/test_ring_attention.py",
+        f'{h3} -k "test_h3_ulysses_and_parallel_vae"',
+        f"{h3}::test_h3_partial_vae_groups",
+    }
+    entries = consumers | {f"{components}/test_unrelated.py"}
+    wino = f"{vg}/test_wino_vae_kernels.py"
+    rule = _make_cohort_rule(tmp_path, {"l0_dgx_b200": entries, "l0_b200": {wino}})
+
+    result = rule.apply(PRInputs(changed_files=[f"tests/{vg}/multi_gpu/_worker_pool.py"], diffs={}))
+
+    assert result is not None
+    assert _selected_entries(result) == {("l0_dgx_b200", 0): consumers, ("l0_b200", 0): {wino}}
 
 
 def _m3_target(tp_size: int, sm: int = 107) -> str:
@@ -1108,7 +1150,9 @@ def modeling_v2_cohort_real_rule() -> CbtsTestsDefRule:
     repo_root = Path(__file__).resolve().parents[4]
     return CbtsTestsDefRule(
         YAMLIndex.load(repo_root / "tests/integration/test_lists/test-db"),
-        parse_stages_from_groovy(repo_root / "jenkins/L0_Test.groovy", include_post_merge=True),
+        parse_stages(
+            repo_root / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+        ),
         repo_root,
     )
 

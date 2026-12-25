@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     TRTLLM_MM_EMBEDS_MAX_BYTES: Optional[str]
     TRTLLM_PROMPT_EMBEDS_MAX_BYTES: Optional[str]
     TLLM_TORCH_PROFILER_DIR: Optional[str]
+    TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE: Optional[str]
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -110,7 +111,9 @@ if TYPE_CHECKING:
     TRTLLM_DISAGG_WORKER_PROCESS_ID: str
     TLLM_DISAGG_INSTANCE_IDX: Optional[str]
     TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT: Optional[str]
+    TLLM_DISAGG_COLOCATED_INSTANCES: Optional[str]
     TLLM_EXECUTOR_ATTACH_INFO: bool
+    TLLM_REMOTE_FRONTEND_ATTACHED: bool
     TLLM_EXECUTOR_FRONTEND_ID: int
     TLLM_FRONTEND_READY_FD: Optional[str]
     TLLM_FRONTEND_AFFINITY_FD: Optional[str]
@@ -636,6 +639,23 @@ _DEPLOY: tuple[EnvVar, ...] = (
         ),
         also_read_by=("tensorrt_llm/_torch/pyexecutor/profiling.py",),
     ),
+    EnvVar(
+        "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE",
+        "deploy",
+        _raw("TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"),
+        default=(
+            "unset ('auto' for trtllm-serve; '0' for co-located disaggregated MPI workers and "
+            "direct ModelLoader)"
+        ),
+        description=(
+            "Checkpoint page-cache release mode ('0', '1', or 'auto') forwarded by trtllm-serve "
+            "via env_overrides so MPI workers share the effective policy."
+        ),
+        also_read_by=(
+            "tensorrt_llm/_torch/pyexecutor/model_loader.py",
+            "tests/integration/defs/perf/test_perf_sanity.py",
+        ),
+    ),
 )
 
 _INTERNAL: tuple[EnvVar, ...] = (
@@ -723,6 +743,17 @@ _INTERNAL: tuple[EnvVar, ...] = (
         description="1 when the relaunched MPI worker serves through a remote MPI session client.",
     ),
     EnvVar(
+        "TLLM_DISAGG_COLOCATED_INSTANCES",
+        "internal",
+        _raw("TLLM_DISAGG_COLOCATED_INSTANCES"),
+        default="unset",
+        description=(
+            "Set to '1' by the disaggregated MPI leader when another disaggregated server "
+            "instance shares a physical host with this instance, opting launch_server out of "
+            "auto page-cache release unless overridden."
+        ),
+    ),
+    EnvVar(
         "TLLM_EXECUTOR_ATTACH_INFO",
         "internal",
         lambda: os.getenv("TLLM_EXECUTOR_ATTACH_INFO") is not None,
@@ -736,6 +767,17 @@ _INTERNAL: tuple[EnvVar, ...] = (
         also_read_by=(
             "tensorrt_llm/llmapi/engine_client/executor.py",
             "tensorrt_llm/llmapi/llm.py",
+        ),
+    ),
+    EnvVar(
+        "TLLM_REMOTE_FRONTEND_ATTACHED",
+        "internal",
+        _flag("TLLM_REMOTE_FRONTEND_ATTACHED", "0"),
+        default="0",
+        description=(
+            "The multi-frontend launcher sets this to '1' for attached frontends under "
+            "TLLM_ENGINE_ENDPOINT. Child frontends then connect to the remote engine directly "
+            "without classic IPC attach info."
         ),
     ),
     EnvVar(

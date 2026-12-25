@@ -59,7 +59,8 @@ UPLOAD_PATH = env.uploadPath ? env.uploadPath : "sw-tensorrt-generic/llm-artifac
 
 // Credential with which the read helper reads from artifactory.nvidia.com: the publishing
 // credential, the one the pipelines publish build artifacts and test results with and that
-// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
+// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc. The Release Check binds the
+// same credential for confidentiality-scan.
 LLM_ARTIFACTS_CREDENTIALS_ID = trtllm_utils.llmArtifactsLocation("aws").credential
 
 // The exit status of jenkins/scripts/read_test_results.sh when a listing failed or a name could
@@ -114,7 +115,8 @@ def getContainerURIs()
         "LLM_SBSA_DOCKER_IMAGE",
         "LLM_SBSA_WHEEL_DOCKER_IMAGE",
         "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE",
-        "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE"
+        "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE",
+        "LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE"
     ]
     for (key in keys) {
         uris[key] = tagProps[key]
@@ -228,6 +230,11 @@ def CBTS_COVERAGE = "cbts_coverage"
 def DISABLE_CBTS = "disable_cbts"
 @Field
 def INFRA_DRY_RUN = "infra_dry_run"
+// Dynamic split-count overrides for L0_Test.groovy's sharded stage families,
+// propagated downstream via the `testFilter` job parameter.
+// See computeDynamicSplitCounts.
+@Field
+def DYNAMIC_SPLIT_COUNTS = "dynamic_split_counts"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
@@ -285,6 +292,7 @@ def testFilter = [
     (CBTS_COVERAGE): false,
     (DISABLE_CBTS): gitlabParamsFromBot.get((DISABLE_CBTS), false),
     (INFRA_DRY_RUN): (params.InfraDryRun?.toString()?.toBoolean() ?: false),
+    (DYNAMIC_SPLIT_COUNTS): null,
 ]
 
 String reuseBuild = gitlabParamsFromBot.get('reuse_build', null)
@@ -461,11 +469,11 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
+                        cpu: '1'
                         memory: 5Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
@@ -480,11 +488,11 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     resources:
                       requests:
                         cpu: '2'
-                        memory: 20Gi
+                        memory: 8Gi
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '2'
-                        memory: 20Gi
+                        memory: 8Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -527,12 +535,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                 qosClass: Guaranteed
                 volumes:
@@ -612,6 +620,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(MULTI_GPU_FILE_CHANGED)] = getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
+        testFilter[(DYNAMIC_SPLIT_COUNTS)] = computeDynamicSplitCounts(pipeline)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
@@ -898,15 +907,25 @@ def launchReleaseCheck(pipeline, globalVars)
                     "*/tensorrt_llm_internal_cutlass_kernels_static.tar.xz",
                     "*/triton_kernels/*.py"
                 ]
-                sh """#!/bin/bash
-                    set -eo pipefail
-                    cd ${LLM_ROOT}
-                    # Batch files below ARG_MAX; pipefail propagates scan failures to prevent false greens.
-                    find . -type f \\
-                        ${ignoreList.collect { "-not -path \"${it}\"" }.join(' ')} \\
-                        -not -path "./scan.log" \\
-                        -exec confidentiality-scan {} + 2>&1 | tee scan.log
-                """.stripIndent()
+                // confidentiality-scan reads AWS_ARTIFACTORY_USER and AWS_ARTIFACTORY_PASS to
+                // authenticate when it downloads its scanning tools from artifactory.nvidia.com.
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: LLM_ARTIFACTS_CREDENTIALS_ID,
+                        usernameVariable: 'AWS_ARTIFACTORY_USER',
+                        passwordVariable: 'AWS_ARTIFACTORY_PASS'
+                    )
+                ]) {
+                    sh """#!/bin/bash
+                        set -eo pipefail
+                        cd ${LLM_ROOT}
+                        # Batch files below ARG_MAX; pipefail propagates scan failures to prevent false greens.
+                        find . -type f \\
+                            ${ignoreList.collect { "-not -path \"${it}\"" }.join(' ')} \\
+                            -not -path "./scan.log" \\
+                            -exec confidentiality-scan {} + 2>&1 | tee scan.log
+                    """.stripIndent()
+                }
             } catch (InterruptedException e) {
                 throw e
             } catch (Exception e) {
@@ -1450,6 +1469,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         def inputJson = groovy.json.JsonOutput.toJson([
             changed_files: changedFiles,
             diffs: diffs,
+            dynamic_split_counts: testFilter[(DYNAMIC_SPLIT_COUNTS)] ?: [:],
         ])
         def inputPath = "${LLM_ROOT}/cbts_input.json"
         writeFile file: inputPath, text: inputJson
@@ -1518,6 +1538,36 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         throw e
     } catch (Exception e) {
         pipeline.echo("CBTS failed, falling back to command-selected stages: ${e}")
+        return null
+    }
+}
+
+// Computes dynamic split counts for L0_Test.groovy's sharded stage families by
+// shelling out to scripts/test_to_stage_mapping.py --emit-splits, which sizes
+// every stage family from its actual (mako-filtered) test set using
+// block_matches_stage()/derive_mako_from_stage() from blocks.py -- the same
+// matching trt-test-db performs at runtime via L0_Test.groovy's
+// getMakoArgsFromStageName(). Delegating keeps that matching logic in exactly
+// one place instead of a second Groovy port that could drift out of sync.
+def computeDynamicSplitCounts(pipeline)
+{
+    try {
+        // pyyaml is needed by jenkins/scripts/cbts/blocks.py (used by test_to_stage_mapping.py)
+        // to parse test-db YAMLs. Retry so that a transient apt failure does not drop the
+        // dynamic split sizing.
+        trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update -qq && apt-get install -y -qq python3-yaml")
+        def output = sh(
+            label: "Compute dynamic split counts",
+            script: "cd ${LLM_ROOT} && python3 -B scripts/test_to_stage_mapping.py --emit-splits",
+            returnStdout: true,
+        ).trim()
+        return output ? readJSON(text: output, returnPojo: true) : [:]
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("computeDynamicSplitCounts: failed to size splits via test_to_stage_mapping.py " +
+                      "(${e.class.simpleName}: ${e.message}); L0_Test.groovy will keep hardcoded splits " +
+                      "from test_stage_configs.json")
         return null
     }
 }
@@ -1890,6 +1940,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
         "jenkins/L0_Test.groovy",
+        "jenkins/scripts/test_stage_configs.json",
         "requirements.txt",
         "security_scanning/pyproject.toml",
         "tensorrt_llm/_ipc_utils.py",
@@ -1946,10 +1997,15 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/parameter.py",
         "tensorrt_llm/serve/__init__.py",
         "tensorrt_llm/serve/_base/",
+        // The disaggregated /v1/messages runs through the Anthropic serving class.
+        "tensorrt_llm/serve/api/anthropic/api_router.py",
+        "tensorrt_llm/serve/api/anthropic/serving.py",
         "tensorrt_llm/serve/api/ops/",
         "tensorrt_llm/serve/cluster_storage.py",
         "tensorrt_llm/serve/disagg_auto_scaling.py",
         "tensorrt_llm/serve/envs.py",
+        // The error renderers both apps install; the disaggregated frontend runs them.
+        "tensorrt_llm/serve/exception_handling/",
         "tensorrt_llm/serve/extensions/",
         "tensorrt_llm/serve/metadata_server.py",
         "tensorrt_llm/serve/middleware/",
@@ -1990,9 +2046,12 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/features/halo_r_reference.py",
         "tests/unittest/_torch/moe/features/test_halo_r_breakable_graph.py",
         "tests/unittest/_torch/moe/features/test_halo_r_relay.py",
-        "tests/unittest/_torch/moe/multi_gpu/",
-        "tests/unittest/_torch/moe/test_megamoe_before_launch.py",
-        "tests/unittest/_torch/moe/test_megamoe_live_rows_gpu.py",
+        "tests/unittest/_torch/moe/communication/test_moe_a2a_workspace.py",
+        "tests/unittest/_torch/moe/communication/test_nvlink_one_sided.py",
+        "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
+        "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
+        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",
@@ -2838,8 +2897,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 // and post-merge consumers; case-level narrowing happens later
                 // in L0_Test.groovy::launchTestJobs (Layer 2) and renderTestDB
                 // (Layer 3).
-                // Nightly publishes the PackageSanityCheck wheel, while this
-                // build still provides the source tar consumed by test runners.
+                // Build provides the source tarballs and release wheels consumed below.
                 def testStageName = "[Build-x86_64] Remote Run"
                 def buildInfraIncomplete = false
                 stage(testStageName) {

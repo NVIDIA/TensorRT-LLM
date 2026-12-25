@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import contextlib
 import itertools
-from typing import TYPE_CHECKING, NamedTuple
+from enum import Enum
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 
@@ -35,13 +36,47 @@ from .flashinfer_chunk import invalidate_int32_cu_seqlens_cache
 from .inforward_snapshot import InforwardSnapshotEntry
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.fla.cache_manager import GDNReplayManagerMixin
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import GdnIterationContext
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+        CppMambaHybridCacheManager,
+        MambaCacheManager,
+    )
+
+
+class GDNVerifyMode(str, Enum):
+    """Speculative verification variant selected for a GDN cache manager."""
+
+    INTERMEDIATE = "intermediate"
+    CACHED_REPLAY = "cached_replay"
+    FLASHINFER_RING_REPLAY = "flashinfer_ring_replay"
+    MTP_REPLAY = "mtp_replay"
 
 
 class GdnCopySite(CopySiteEnum):
     """GDN metadata uploads."""
 
     INFORWARD_SPLIT = ("recurrent.gdn_inforward_split", Direction.H2D)
+
+
+def validate_replay_active_width(
+    active_width: int, capacity: int, *, supports_dynamic_draft_len: bool
+) -> None:
+    """Check a step's width against capacity and the backend's width contract.
+
+    Args:
+        active_width: Number of tokens verified per request, including the target.
+        capacity: Maximum number of tokens reserved per request.
+        supports_dynamic_draft_len: Whether the backend accepts a width below capacity.
+    """
+    if not 1 <= active_width <= capacity:
+        raise RuntimeError(
+            f"GDN replay active width exceeds allocated capacity: {active_width} not in 1..{capacity}"
+        )
+    if not supports_dynamic_draft_len and active_width != capacity:
+        raise RuntimeError(
+            f"GDN replay requires a fixed verification width: {active_width} != {capacity}"
+        )
 
 
 class InforwardSnapshotSplit(NamedTuple):
@@ -63,6 +98,10 @@ class InforwardSnapshotSplit(NamedTuple):
     cu_tail: torch.Tensor
     tail_slots: torch.Tensor
     conv_win: torch.Tensor
+    # Host ints, set when exactly one request is split: its tail tokens are the
+    # packed rows [tail_lo, tail_hi), so a consumer can slice instead of gather.
+    tail_lo: int = -1
+    tail_hi: int = -1
 
 
 # Fields of InforwardSnapshotSplit, in upload order.
@@ -186,6 +225,7 @@ class GDNMambaMetadata(Mamba2Metadata):
         # Decode rows of the step the work items were prepared for; the
         # all-layer checkpoint commit checks it.
         self.replay_num_decodes = 0
+        self.replay_active_width = 0
 
     def prepare(self, attn_metadata: AttentionMetadata) -> None:
         # The cu_seqlens buffers are rewritten in place: drop the GDN launch
@@ -238,7 +278,7 @@ class GDNMambaMetadata(Mamba2Metadata):
             )
         else:
             self.replay_state_indices = self.state_indices
-        self._prepare_replay_work_items(kv_cache_manager, batch_size, num_contexts)
+        self._prepare_replay_work_items(attn_metadata)
 
     def prepare_steady_gen_step(self, attn_metadata: AttentionMetadata) -> None:
         # The replay slots stay in place with the state slots; the work items follow the
@@ -247,30 +287,47 @@ class GDNMambaMetadata(Mamba2Metadata):
         self.state_reset_done = False
         self.gdn_iteration_context = None
         super().prepare_steady_gen_step(attn_metadata)
-        batch_size = attn_metadata.seq_lens.shape[0]
-        self._prepare_replay_work_items(attn_metadata.kv_cache_manager, batch_size, 0)
+        self._prepare_replay_work_items(attn_metadata)
 
-    def _prepare_replay_work_items(
-        self, kv_cache_manager, batch_size: int, num_contexts: int
-    ) -> None:
+    def _prepare_replay_work_items(self, attn_metadata: AttentionMetadata) -> None:
         self.replay_num_decodes = 0
-        get_replay_metadata = getattr(kv_cache_manager, "get_replay_state_update_metadata", None)
-        replay_metadata = get_replay_metadata() if get_replay_metadata is not None else None
+        self.replay_active_width = 0
+        kv_cache_manager = attn_metadata.kv_cache_manager
+        mode = getattr(kv_cache_manager, "gdn_verify_mode", None)
+        if mode in (None, GDNVerifyMode.INTERMEDIATE):
+            return
+        manager = cast(
+            "GDNReplayManagerMixin | CppMambaHybridCacheManager | MambaCacheManager",
+            kv_cache_manager,
+        )
+        replay_metadata = manager.get_replay_state_update_metadata()
         if replay_metadata is None:
             return
+        batch_size = attn_metadata.seq_lens.shape[0]
+        num_contexts = attn_metadata.num_contexts
         num_decodes = batch_size - num_contexts
         self.replay_num_decodes = num_decodes
         if num_decodes == 0:
             return
+        num_decode_tokens = attn_metadata.num_tokens - attn_metadata.num_ctx_tokens
+        width, remainder = divmod(num_decode_tokens, num_decodes)
+        if remainder:
+            raise RuntimeError("GDN replay requires one verification width for all decode rows")
+        validate_replay_active_width(
+            width,
+            replay_metadata.replay_step_width,
+            supports_dynamic_draft_len=manager.supports_dynamic_draft_len,
+        )
+        self.replay_active_width = width
         # FlashInfer ring replay folds in-kernel and never reads work items.
-        if getattr(kv_cache_manager, "use_gdn_flashinfer_ring_replay", False):
+        if mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
             return
-        use_mtp = getattr(kv_cache_manager, "use_gdn_mtp_replay", False)
+        use_mtp = mode is GDNVerifyMode.MTP_REPLAY
         # Fused small-batch replay reads the slots directly in the forward.
         if (
             not use_mtp
-            and getattr(kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False)
-            and not kv_cache_manager.gdn_replay_partitioned(num_decodes)
+            and manager.use_gdn_cached_replay_all_layer_commit
+            and not manager.gdn_replay_partitioned(num_decodes)
         ):
             return
         if device_copy.CHECK_MODE:
@@ -290,7 +347,22 @@ class GDNMambaMetadata(Mamba2Metadata):
             self.replay_state_indices[num_contexts:batch_size],
             self.replay_work_items,
             self.replay_n_writes,
+            step_width=width,
         )
+
+    def replay_step_width(self, runtime_draft_len: int) -> int:
+        """Return the prepared width for the runtime draft length.
+
+        Args:
+            runtime_draft_len: Number of draft tokens selected for the step.
+        """
+        width = self.replay_active_width
+        if width != runtime_draft_len + 1:
+            raise RuntimeError(
+                f"GDN replay metadata width {width} does not match runtime draft length "
+                f"{runtime_draft_len} plus the target token"
+            )
+        return width
 
     def _prepare_inforward_split(
         self,
@@ -329,6 +401,14 @@ class GDNMambaMetadata(Mamba2Metadata):
         vals["cu_tail"].append(0)
         start = 0
         for rid, length, entry in zip(request_ids, lens, entries):
+            if entry is not None:
+                before, after = entry.num_before, entry.num_after
+                if before + after != length or before < width or after <= 0:
+                    raise RuntimeError(
+                        f"In-forward Mamba snapshot: request {rid} chunk of "
+                        f"{length} tokens does not match the plan ({before} + "
+                        f"{after}, window {width})"
+                    )
             slot = kv_cache_manager.state_index(rid)
             vals["live"].append(slot)
             vals["main_rows"].append(len(vals["gather"]))
@@ -337,12 +417,6 @@ class GDNMambaMetadata(Mamba2Metadata):
                 vals["cu"].append(start + length)
             else:
                 before, after = entry.num_before, entry.num_after
-                if before + after != length or before < width:
-                    raise RuntimeError(
-                        f"In-forward Mamba snapshot: request {rid} chunk of "
-                        f"{length} tokens does not match the plan ({before} + "
-                        f"{after}, window {width})"
-                    )
                 vals["split_rows"].append(len(vals["gather"]) - 1)
                 vals["stage_rows"].append(entry.row)
                 vals["cu"].append(start + before)
@@ -394,7 +468,11 @@ class GDNMambaMetadata(Mamba2Metadata):
             name: self._inforward_split_buf[start : start + len(vals[name])]
             for name, start in zip(_INFORWARD_SPLIT_FIELDS, offsets)
         }
-        self.inforward_split = InforwardSnapshotSplit(k=k, num_tail_tokens=num_tail_tokens, **views)
+        tail_lo = vals["tail_tok"][0] if k == 1 and vals["tail_tok"] else -1
+        tail_hi = vals["tail_tok"][-1] + 1 if k == 1 and vals["tail_tok"] else -1
+        self.inforward_split = InforwardSnapshotSplit(
+            k=k, num_tail_tokens=num_tail_tokens, **views, tail_lo=tail_lo, tail_hi=tail_hi
+        )
 
     @staticmethod
     def _warmup_inforward_split_plan(
@@ -441,6 +519,7 @@ def gdn_metadata_for_batch(attn_metadata: AttentionMetadata) -> GDNMambaMetadata
 
 __all__ = [
     "GDNMambaMetadata",
+    "GDNVerifyMode",
     "GdnCopySite",
     "InforwardSnapshotSplit",
     "gdn_metadata_for_batch",

@@ -15,7 +15,7 @@
 """DeCo-Attention for sm_120a (RTX PRO 6000): the kernel family built on the warp-level MMAs (mma.sync).
 
     workspace_size(b, s, sk, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the workspace of a call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
+    prepare(q, k, v, workspace, pv, lens, comp, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
     attention(buffers, o, sk, pv, rank, ...)              # the buffers -> BF16 o [B, SQ, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
@@ -35,7 +35,7 @@ Compensation (rank = (r_q, r_k) and the bases kind; prep/chain.py):
     * The basis of a call (runtime.Basis) is FP32 [B, H, directions, 128], the leading direction last: one tensor
       of max(r_q, r_k) directions for bases "shared", the two of r_q and r_k directions for "separate".
 Calls:
-    * prepare and attention also take valid_seq_lens: int32 [B] on the device, read in place; None: all elements full.
+    * prepare and attention also take lens: the valid lengths (constants.Lens) on the device, read in place, or None.
     * The buffers of a call (the operands and the scratch of its launches) are views into the caller's workspace, laid
       out by the kernel package. A call writes every byte it reads: the workspace may hold anything.
     * Both calls enqueue their launches on the current stream. The rule of a CUDA graph capture is that of
@@ -46,7 +46,7 @@ Calls:
 
 import torch
 
-from ..constants import COMP_CHANNELS, DEFAULT_QK, KEY_TILE
+from ..constants import COMP_CHANNELS, DEFAULT_QK, KEY_TILE, Lens
 from ..inputs import Compensation
 from ..runtime import Basis, Layout, carve, check_caller_basis, num_sms, workspace_bytes
 from . import fp8pv, nvfp4pv
@@ -130,7 +130,7 @@ def prepare(
     v: torch.Tensor,
     workspace: torch.Tensor,
     pv: str,
-    valid_seq_lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
 ) -> dict[str, torch.Tensor]:
@@ -143,7 +143,7 @@ def prepare(
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, chain.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, valid_seq_lens, comp)
+    kernel.prepare(q, k, v, buffers, lens, comp)
     return buffers
 
 
@@ -153,13 +153,14 @@ def attention(
     sk: int,
     pv: str,
     rank: tuple[int, int],
-    valid_seq_lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Write BF16 o [B, SQ, H, 128] from the buffers of prepare, with the lengths prepare took, on the current stream.
-    sk: the sequence length of k and v."""
-    _KERNELS[pv].attention(buffers, o, sk, valid_seq_lens, rescale_threshold)
+    sk: the sequence length of k and v; lse: None, or FP32 [B, SQ, H] for the log2 LSE of every query row."""
+    _KERNELS[pv].attention(buffers, o, sk, lens, rescale_threshold, lse)
 
 
 def basis(buffers: dict[str, torch.Tensor], pv: str, bases: str) -> Basis:

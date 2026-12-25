@@ -14,7 +14,7 @@
 # limitations under the License.
 """Skip-softmax parameter and calibration types."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional, Union
 
 from pydantic import ConfigDict, model_validator
@@ -22,7 +22,7 @@ from pydantic import Field as PydanticField
 
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 
-from ..params import SparseParams, SparseRuntimeParams
+from ..params import SparseParams
 from ..timestep_phase import graph_phase_for_timestep
 
 _RESERVED_FORMULA_KEYS = frozenset({"formula", "target_sparsity"})
@@ -352,38 +352,25 @@ class SkipSoftmaxScheduler:
             disabled_until_timestep=disabled_until_timestep,
         )
 
-    def get_runtime_params(
+    def resolve_thresholds(
         self,
         *,
-        runtime_params: Optional[SparseRuntimeParams] = None,
         timestep: Any = None,
         graph_phase: Optional[int] = None,
-    ) -> SparseRuntimeParams:
-        """Return runtime parameters with skip-softmax thresholds.
+    ) -> tuple[float, float]:
+        """Return the prefill and decode thresholds for this step.
 
-        ``graph_phase`` lets a caller that already resolved the dense-prefix
-        phase host-side (the CUDA-graph runner does, to build its key) pass it
-        in, so this never has to read ``timestep`` -- a ``.item()`` on a CUDA
-        tensor -- while a graph is being captured.
+        Use the caller's graph phase when available. Reading the timestep
+        tensor during CUDA graph capture would synchronize the device.
         """
-        if runtime_params is None:
-            runtime_params = SparseRuntimeParams()
         if graph_phase is None:
             graph_phase = graph_phase_for_timestep(
                 timestep,
                 disabled_until_timestep=self.disabled_until_timestep,
             )
         if graph_phase == 0:
-            return replace(
-                runtime_params,
-                threshold_scale_factor_prefill=0.0,
-                threshold_scale_factor_decode=0.0,
-            )
-        return replace(
-            runtime_params,
-            threshold_scale_factor_prefill=self.threshold_scale_factor_prefill,
-            threshold_scale_factor_decode=self.threshold_scale_factor_decode,
-        )
+            return 0.0, 0.0
+        return self.threshold_scale_factor_prefill, self.threshold_scale_factor_decode
 
 
 @dataclass(frozen=True)
