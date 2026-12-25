@@ -33,7 +33,8 @@ from tensorrt_llm._torch.distributed.symm_mem_allreduce import \
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._torch.utils import get_model_extra_attrs
-from tensorrt_llm._utils import mpi_comm, mpi_disabled, torch_pybind11_abi
+from tensorrt_llm._utils import (mpi_comm, mpi_disabled, mpi_world_size,
+                                 torch_pybind11_abi)
 from tensorrt_llm.bindings import internal as _tllm_internal
 from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
 from tensorrt_llm.bindings.internal.thop import BufferKind
@@ -69,6 +70,7 @@ if _MNNVL_ONE_SHOT_THRESHOLD_BYTES < 0:
 _allreduce_workspaces: Dict[Mapping, Tuple[list, torch.Tensor]] = {}
 _lowprecision_allreduce_workspaces: Dict[Mapping, Tuple[list,
                                                         torch.Tensor]] = {}
+_tp_nvlink_support: Dict[Mapping, bool] = {}
 _allreduce_workspace_locks: Dict[Mapping, threading.Lock] = {}
 _allreduce_workspace_locks_guard = threading.Lock()
 
@@ -203,6 +205,20 @@ def _local_devices_support_nvlink(local_devices: Tuple[int, ...]) -> bool:
     return True
 
 
+def _agree_tp_nvlink_support(mapping: Mapping, local_support: bool) -> bool:
+    """Coordinate the NVLink workspace decision across mapping.tp_group."""
+    if mpi_disabled():
+        if (not torch.distributed.is_initialized()
+                or torch.distributed.get_world_size() < mapping.world_size):
+            return local_support
+    elif mpi_world_size() < mapping.world_size:
+        return local_support
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    gathered = Distributed.get(mapping).tp_allgather(local_support,
+                                                     small_payload=True)
+    return all(bool(flag) for flag in gathered)
+
+
 def _tp_group_supports_nvlink(mapping: Mapping) -> bool:
     """Return whether intra-node NVLink P2P is available across mapping.tp_group."""
     if mapping.tp_size <= 1:
@@ -211,10 +227,17 @@ def _tp_group_supports_nvlink(mapping: Mapping) -> bool:
             mapping.get_node_rank(rank) != mapping.node_rank
             for rank in mapping.tp_group):
         return False
-    local_devices = tuple(
-        sorted({mapping.get_local_rank(rank)
-                for rank in mapping.tp_group}))
-    return _local_devices_support_nvlink(local_devices)
+    with _get_allreduce_workspace_lock(mapping):
+        cached = _tp_nvlink_support.get(mapping)
+        if cached is not None:
+            return cached
+        local_devices = tuple(
+            sorted({mapping.get_local_rank(rank)
+                    for rank in mapping.tp_group}))
+        supported = _agree_tp_nvlink_support(
+            mapping, _local_devices_support_nvlink(local_devices))
+        _tp_nvlink_support[mapping] = supported
+        return supported
 
 
 def get_allreduce_workspace(mapping: Mapping) -> torch.LongTensor:
@@ -1767,6 +1790,10 @@ class AllReduce(nn.Module):
         if allreduce_strategy in (AllReduceStrategy.MNNVL,
                                   AllReduceStrategy.SYMM_MEM):
             allreduce_strategy = AllReduceStrategy.AUTO
+        if (self.workspace is None and allreduce_strategy
+                in (AllReduceStrategy.ONESHOT, AllReduceStrategy.TWOSHOT,
+                    AllReduceStrategy.MIN_LATENCY)):
+            allreduce_strategy = AllReduceStrategy.NCCL
         # Without NCCL_SYMMETRIC, an explicit NCCL_SYMMETRIC runs NCCL, and AUTO keeps the Python tactic
         # selection, whose cache-miss fallback is NCCL rather than the native lookup's NCCL_SYMMETRIC.
         exclude_nccl_symmetric = self._exclude_nccl_symmetric

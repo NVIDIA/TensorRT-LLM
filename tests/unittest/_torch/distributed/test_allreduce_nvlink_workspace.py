@@ -19,9 +19,12 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.fixture(autouse=True)
 def _clear_nvlink_cache():
-    ops._local_devices_support_nvlink.cache_clear()
+    fn = ops._local_devices_support_nvlink
+    fn.cache_clear()
+    ops._tp_nvlink_support.clear()
     yield
-    ops._local_devices_support_nvlink.cache_clear()
+    fn.cache_clear()
+    ops._tp_nvlink_support.clear()
 
 
 class _FakeNvmlError(Exception):
@@ -52,11 +55,13 @@ def test_tp_group_supports_nvlink_detects_pcie_and_nvlink(monkeypatch: pytest.Mo
     assert ops._tp_group_supports_nvlink(tp2) is False
 
     ops._local_devices_support_nvlink.cache_clear()
+    ops._tp_nvlink_support.clear()
     _install_fake_nvml(monkeypatch, {(0, 1): 0})
     assert ops._tp_group_supports_nvlink(tp2) is True
 
     # Partial NVLink islands (0-1 and 2-3 linked, 0-2 PCIe) return False.
     ops._local_devices_support_nvlink.cache_clear()
+    ops._tp_nvlink_support.clear()
     _install_fake_nvml(
         monkeypatch,
         {
@@ -142,3 +147,67 @@ def test_allreduce_runner_omits_custom_tactics_without_workspace(
     assert AllReduceStrategy.NCCL.value in tactics
     assert (AllReduceStrategy.ONESHOT.value in tactics) is workspace_present
     assert (AllReduceStrategy.TWOSHOT.value in tactics) is workspace_present
+
+
+@pytest.mark.parametrize(
+    "gathered,expected",
+    [
+        ([False, True], False),
+        ([True, True], True),
+        ([False, False], False),
+    ],
+)
+def test_tp_group_supports_nvlink_coordinates_across_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+    gathered: list[bool],
+    expected: bool,
+) -> None:
+    tp2 = Mapping(world_size=2, rank=0, gpus_per_node=2, tp_size=2)
+    gather_calls: list[bool] = []
+
+    class _FakeDist:
+        def tp_allgather(self, obj, *, small_payload: bool = False):
+            assert small_payload is True
+            gather_calls.append(bool(obj))
+            return list(gathered)
+
+    from tensorrt_llm._torch.distributed import communicator
+
+    monkeypatch.setattr(ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(ops, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(ops, "_local_devices_support_nvlink", lambda _devs: gathered[0])
+    monkeypatch.setattr(communicator.Distributed, "get", staticmethod(lambda _m: _FakeDist()))
+
+    assert ops._tp_group_supports_nvlink(tp2) is expected
+    assert ops._tp_group_supports_nvlink(tp2) is expected
+    assert gather_calls == [gathered[0]]
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    [AllReduceStrategy.ONESHOT, AllReduceStrategy.TWOSHOT, AllReduceStrategy.MIN_LATENCY],
+)
+def test_allreduce_forward_falls_back_to_nccl_without_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    strategy: AllReduceStrategy,
+) -> None:
+    tp2 = Mapping(world_size=2, rank=0, gpus_per_node=2, tp_size=2)
+    seen_strategies: list[AllReduceStrategy] = []
+
+    monkeypatch.setattr(ops, "_tp_group_supports_nvlink", lambda _m: False)
+    monkeypatch.setattr(ops.MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: False))
+    monkeypatch.setattr(ops, "get_model_extra_attrs", lambda: None)
+
+    ar = ops.AllReduce(mapping=tp2, strategy=strategy)
+    assert ar.workspace is None
+
+    def _fake_all_reduce_op(*, input, strategy, workspace, **_kwargs):
+        assert workspace is None
+        seen_strategies.append(strategy)
+        return [input]
+
+    ar.all_reduce_op = _fake_all_reduce_op
+    x = torch.zeros((4, 16), dtype=torch.bfloat16)
+    out = ar(x)
+    assert out is x
+    assert seen_strategies == [AllReduceStrategy.NCCL]
