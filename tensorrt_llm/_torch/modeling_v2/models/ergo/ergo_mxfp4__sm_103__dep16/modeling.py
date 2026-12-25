@@ -367,9 +367,46 @@ def _shared_expert_group(config: ModelConfig) -> list[int] | None:
     return list(range(first, first + 2))
 
 
+# One padded decode row costs the step as much as this many global KV tokens on the heaviest rank.
+_ROW_TOKENS = 262_144  # 256K
+
+
+def _place_by_step_cost(
+    candidate_tokens: list[int],
+    rank_tokens: list[int],
+    rank_num_requests: list[int],
+    max_requests_per_rank: int,
+    max_new_requests: int,
+) -> list[tuple[int, int]]:
+    """Admit the queue head up to the free slots, placing each request (largest first) where
+    ``_ROW_TOKENS * max(requests) + max(tokens)`` rises least; ties keep both terms level."""
+    requests = list(rank_num_requests)
+    tokens = list(rank_tokens)
+    free_slots = sum(max(0, max_requests_per_rank - n) for n in requests)
+    budget = min(max_new_requests, free_slots, len(candidate_tokens))
+    plan: list[tuple[int, int]] = []
+    for idx in sorted(range(max(0, budget)), key=lambda i: (-candidate_tokens[i], i)):
+        size = candidate_tokens[idx]
+        top_requests, top_tokens = max(requests), max(tokens)
+        _, _, rank = min(
+            (
+                _ROW_TOKENS * max(0, requests[r] + 1 - top_requests)
+                + max(0, tokens[r] + size - top_tokens),
+                _ROW_TOKENS * _ROW_TOKENS * requests[r] + size * tokens[r],
+                r,
+            )
+            for r in range(len(requests))
+            if requests[r] < max_requests_per_rank
+        )
+        plan.append((idx, rank))
+        requests[rank] += 1
+        tokens[rank] += size
+    return plan
+
+
 @dataclass(frozen=True)
 class _GenerationAdmission:
-    """Keep space for output growth in the fixed full-attention pool."""
+    """Place admissions by step cost and keep space for output growth in the full-attention pool."""
 
     capacity: int = 0
     max_seq_len: int = 0
@@ -470,17 +507,14 @@ class _GenerationAdmission:
         max_new_requests: int,
         candidate_groups: list[int],
     ) -> list[tuple[int, int]]:
-        """Keep the regular placements that fit. Defer a blocked group before taking a later one."""
-        from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import plan_kv_balanced_admission
-
-        selected = plan_kv_balanced_admission(
+        """Keep the step-cost plan if it fits, else place by load; a blocked group holds later ones.
+        The step-cost plan admits in queue order, so it needs no groups or forced flags."""
+        selected = _place_by_step_cost(
             candidate_tokens,
-            candidate_forced,
             rank_tokens,
             rank_num_requests,
             max_requests_per_rank,
             max_new_requests,
-            candidate_groups,
         )
         loads = rank_tokens.copy()
         for idx, rank in selected:
@@ -532,6 +566,7 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
         PagedModel.runtime_hooks,
         kv_fabric_write=True,
         kv_balanced_admission_planner=_GenerationAdmission(),
+        kv_balanced_benchmark_fill=True,
     )
 
     def post_load_weights(self) -> None:

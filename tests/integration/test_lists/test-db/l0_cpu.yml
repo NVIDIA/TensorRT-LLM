@@ -493,7 +493,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_modeling.py
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_weights.py
   # Ergo: routing, the attention layout ErgoConfig derives, the weight table's per-rank shares at every
-  # layout, and the ModelCore's row bookkeeping for a step.
+  # layout, the ModelCore's row bookkeeping for a step, and the DEP16 generation worker's admission.
   # Its op tests need a GPU and run in l0_b300, except the multi-node NVLink sum's reference and guard.
   - unittest/_torch/modeling_v2/models/ergo/test_modeling_v2_ergo_routing.py
   - unittest/_torch/modeling_v2/models/ergo/test_modeling_v2_ergo_config.py

@@ -2502,6 +2502,8 @@ class PyExecutor:
         if router_hooks.kv_balanced_admission_planner is not None:
             router_hook_kwargs[
                 "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner
+        if router_hooks.kv_balanced_benchmark_fill:
+            router_hook_kwargs["kv_balanced_benchmark_fill"] = True
         adp_cfg = self.llm_args.attention_dp_config
         conv_router_cls = router_hooks.conversation_adp_router_cls
         if (conv_router_cls is not None and adp_cfg is not None
@@ -13185,8 +13187,10 @@ class PyExecutor:
         max_new_requests = admission_capacity - total_num_active_requests
 
         # Benchmark disagg fill-phase admission throttle (slow-start ramp).
-        if (self.is_benchmark_disagg and self._benchmark_fill_phase_active
-                and not self.is_warmup):
+        benchmark_fill = (self.is_benchmark_disagg
+                          and self._benchmark_fill_phase_active
+                          and not self.is_warmup)
+        if benchmark_fill:
             if self._fill_admit_cap == 0:
                 self._fill_admit_cap = self.dist.tp_size
             else:
@@ -13204,11 +13208,25 @@ class PyExecutor:
 
         if self.enable_attention_dp:
             # FIFO in warmup and the benchmark fill phase, where every request
-            # must fit at once.
+            # must fit at once. A router that plans the fill admits in queue
+            # order too, with at most each rank's share of the stage. While the
+            # stage is short, a round it cannot place admits FIFO instead.
             kv_balance = not (self.is_warmup or
                               (self.is_benchmark_disagg
                                and self._benchmark_fill_phase_active))
             assert all_rank_states is not None
+            if benchmark_fill and self.adp_router.plans_benchmark_fill:
+                share = math.ceil(self.benchmark_req_queues_size /
+                                  self.dist.tp_size)
+                planned, placement = self.adp_router.pop_requests(
+                    waiting_queue, all_rank_states, max_new_requests,
+                    min(self.max_num_active_requests, share))
+                if planned or not waiting_queue or (
+                        self._benchmark_stage_fetched()
+                        >= self.benchmark_req_queues_size):
+                    return planned, _AdpRouting(all_rank_states,
+                                                self.max_num_active_requests,
+                                                placement)
             queue = waiting_queue
             rank_states = all_rank_states
             rank_cap = self.max_num_active_requests

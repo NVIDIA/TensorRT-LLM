@@ -658,6 +658,8 @@ class RuntimeHooks:
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
+    # The planner above admits in queue order, so the router also lets it place the benchmark fill.
+    kv_balanced_benchmark_fill: bool = field(default=False, kw_only=True)
     # Prefer a cached prefix over the soft request quota when routing prefill work.
     prefer_cached_prefix: bool = field(default=False, kw_only=True)
     # Let runnable requests use the slots and tokens of requests waiting for an active prefix.
