@@ -104,6 +104,19 @@ def float_as_uint32(float_val):
     return llvm.bitcast(cutlass.Uint32.mlir_type, float_val.ir_value())
 
 
+def _get_max_smem_per_block(device=None) -> int | None:
+    """Return the CUDA device's opt-in shared memory limit per block, or None on CPU."""
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(
+        device if device is not None else torch.cuda.current_device()
+    ).shared_memory_per_block_optin
+
+
+def _align128(n: int) -> int:
+    return ((n + 127) // 128) * 128
+
+
 class FilteredTopKKernelVarlen:
     def __init__(
         self,
@@ -120,6 +133,8 @@ class FilteredTopKKernelVarlen:
         num_threads_override: int = 0,
         cache_smem_values: bool = False,
         single_pass_multi_cta: bool = False,
+        key_cache_vectors: int = 0,
+        max_smem_per_block: int | None = None,
     ):
         """
         Args:
@@ -239,6 +254,12 @@ class FilteredTopKKernelVarlen:
             self.num_refine_rounds = 1
 
         self.cache_smem_values = cache_smem_values
+        # Vectors whose least coarse key the coarse histogram pass keeps in SMEM (0: none),
+        # so the filter pass loads only the vectors that reach the threshold bin.
+        # Must be set before _compute_smem_input_size() so fixed SMEM estimation accounts for it.
+        self.key_cache_vectors = key_cache_vectors
+        self.max_smem_per_block = max_smem_per_block
+        self.blocks_per_sm = getattr(self, "blocks_per_sm", 1)
 
         # num_threads_per_cta must be set before _compute_smem_input_size() since
         # _compute_smem_input_size_for_occupancy() uses it to derive num_warps.
@@ -266,18 +287,48 @@ class FilteredTopKKernelVarlen:
         # Subclasses set to True to subtract row_start from absolute indices before
         # writing output (used in prefill where row_start may be non-zero).
         self.subtract_row_start_on_output = False
-        # Vectors whose least coarse key the coarse histogram pass keeps in SMEM (0: none),
-        # so the filter pass loads only the vectors that reach the threshold bin.
-        self.key_cache_vectors = 0
+
+    def _estimate_fixed_smem_bytes(self, idx_sz: int) -> int:
+        """Estimate non-candidate SMEM usage (128-byte aligned allocations + safety margin)."""
+        fixed = _align128((self.radix + 1) * 4)  # s_histogram
+        fixed += 7 * 128  # scalar and warp-sum buffers
+        fixed += _align128(self.top_k * idx_sz)  # s_indices
+        if self.single_pass_multi_cta:
+            fixed += _align128((self.radix + 1) * 4)  # s_hist_merged
+        if self.key_cache_vectors > 0:
+            fixed += _align128(self.key_cache_vectors) + 128  # s_vec_key + s_list_count
+        fixed += 1024  # alignment and runtime safety margin
+        return fixed
 
     def _compute_smem_input_size(self) -> int:
-        return self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=1)
+        target = getattr(self, "blocks_per_sm", 1)
+        max_smem_per_block = (
+            self.max_smem_per_block
+            if self.max_smem_per_block is not None
+            else _get_max_smem_per_block()
+        )
+        size = self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=target)
+        if max_smem_per_block is not None and target > 1:
+            # When a smaller per-block SMEM limit (e.g. SM120) shrinks the candidate
+            # buffer to 0 or below top_k under TRUNCATE, step occupancy down (4 -> 2 -> 1)
+            # before failing validation or compiling a zero-width buffer.
+            min_required = self.top_k if self.overflow_policy == "TRUNCATE" else 1
+            while target > 1 and size < min_required:
+                target = max(1, target // 2)
+                size = self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=target)
+            self.blocks_per_sm = target
+        return size
 
     def _compute_smem_input_size_for_occupancy(self, target_blocks_per_sm: int) -> int:
         """Compute max candidate-buffer size (S) for a given occupancy target.
 
             input_idx_budget = 128 KB // target_blocks_per_sm
             S = input_idx_budget // (num_buffer * idx_sz)
+
+        When a CUDA device is available, input_idx_budget is also capped so that
+        candidate SMEM plus fixed SMEM fits within max_smem_per_block // target_blocks_per_sm.
+        On SM90/SM100 (232448 B) this leaves the 128 KB budget unchanged; on SM120
+        (101376 B) it prevents exceeding the hardware per-block SMEM limit.
 
         This keeps total SMEM ≈ 38 KB/block at 4 blocks/SM, preserving ~104 KB
         of unified L1 per SM for LDG caching. Using the full per-block budget
@@ -288,23 +339,25 @@ class FilteredTopKKernelVarlen:
                        Uint32/nb=2→4096  Uint32/nb=1→8192
           1 block/SM:  Uint16/nb=2→32768 Uint16/nb=1→65536
                        Uint32/nb=2→16384 Uint32/nb=1→32768
-
-        NOTE (large top_k): this budget only accounts for the s_input_idx
-        candidate buffer. The separate s_indices staging is sized to top_k
-        (top_k * idx_sz bytes) and stacks on top of the 128 KB reserved here,
-        without being subtracted from it. That extra term is negligible at
-        top_k<=2048 (4-8 KB) but grows to 32 KB (Uint16) / 64 KB (Uint32) at
-        the top_k=16384 limit, eroding the ~104 KB L1 assumption above (L1 can
-        drop to ~90 KB / ~60 KB respectively) and, together with s_input_val
-        when cache_smem_values=True, risks exceeding the 228 KB SMEM cap. If
-        large top_k is exercised in practice, subtract top_k * idx_sz from
-        input_idx_budget here so S leaves room for s_indices.
         """
         idx_sz = 2 if self.index_type == cutlass.Uint16 else 4
+        INPUT_IDX_BUDGET_BASE = 128 * 1024  # 128 KB at 1 block/SM
+        input_idx_budget = INPUT_IDX_BUDGET_BASE // target_blocks_per_sm
+        max_smem_per_block = (
+            self.max_smem_per_block
+            if self.max_smem_per_block is not None
+            else _get_max_smem_per_block()
+        )
+        if max_smem_per_block is not None:
+            input_idx_budget = min(
+                input_idx_budget,
+                max(
+                    0,
+                    (max_smem_per_block // target_blocks_per_sm)
+                    - self._estimate_fixed_smem_bytes(idx_sz),
+                ),
+            )
         if not self.cache_smem_values:
-            # cache_smem_values=False: reserve ~104 KB L1 for LDG caching.
-            INPUT_IDX_BUDGET_BASE = 128 * 1024  # 128 KB at 1 block/SM
-            input_idx_budget = INPUT_IDX_BUDGET_BASE // target_blocks_per_sm
             max_S = input_idx_budget // (self.num_buffer_smem_input_idx * idx_sz)
         else:
             # cache_smem_values=True: same 128 KB budget as csv=False, with slot_sz
@@ -312,8 +365,6 @@ class FilteredTopKKernelVarlen:
             # unchanged. A device-budget formula that maximises S (→4864 for fp32)
             # was tried but caused 5-9% regressions on large-num_tokens single-CTA
             # configs; root cause not yet confirmed, kept in git history.
-            INPUT_IDX_BUDGET_BASE = 128 * 1024  # 128 KB at 1 block/SM
-            input_idx_budget = INPUT_IDX_BUDGET_BASE // target_blocks_per_sm
             val_sz = self.ordered_type.width // 8  # fp32→Uint32=4B, fp16/bf16→Uint16=2B
             slot_sz = idx_sz + val_sz
             max_S = input_idx_budget // (self.num_buffer_smem_input_idx * slot_sz)
