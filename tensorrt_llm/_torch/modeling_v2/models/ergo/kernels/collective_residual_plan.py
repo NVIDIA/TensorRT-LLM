@@ -47,6 +47,8 @@ _SCATTER = ((_MAX_ROWS + 7) // 8) * 8 * 2 * HIDDEN * 2
 _REGION = _SCATTER + _MAX_ROWS * 2 * HIDDEN * 2
 _FOLD_LIMIT = 27
 _ONE_SHOT_MESSAGE_ROWS = 9
+# One verification block: above it, every rank would receive all ranks' routed rows at once.
+_ONE_SHOT_ROUTED_ROWS = 9
 _VB = THREADS * 16
 _TIMEOUT = CommTimeout("ErgoCollectiveResidual", 30)
 _Fold = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -61,6 +63,8 @@ class _Arena:
     region: int
     offset: int
     control_offset: int
+    # Byte offset of the one-shot routed slots in each region (0: none).
+    oneshot: int = 0
 
     @property
     def bytes(self) -> int:
@@ -71,7 +75,7 @@ class _Arena:
         return self.tokens * CTAS * STATE_STRIDE
 
 
-def _arenas(ranks: int) -> tuple[_Arena, ...]:
+def _arenas(ranks: int, oneshot_routed: bool) -> tuple[_Arena, ...]:
     result = []
     data = control = 0
     for kind, segments in ((KIND_ATTN, 1), (KIND_MOE, 2)):
@@ -80,8 +84,13 @@ def _arenas(ranks: int) -> tuple[_Arena, ...]:
             tokens = MAX_JOIN_TOKENS if two else _ONE_SHOT_MESSAGE_ROWS // segments
             scatter = tokens * ranks * segments * _VB if two else 0
             region = scatter + tokens * CTAS * (1 if two else ranks) * segments * _VB
+            oneshot = 0
+            if oneshot_routed and kind == KIND_MOE and two and ranks == CTAS:
+                # Every rank's routed slice of each (token, column part), multicast by its rank.
+                oneshot = region
+                region += tokens * CTAS * ranks * _VB
             region = ((region + 4095) // 4096) * 4096
-            arena = _Arena(kind, two, tokens, scatter, region, data, control)
+            arena = _Arena(kind, two, tokens, scatter, region, data, control, oneshot)
             result.append(arena)
             data += arena.bytes
             control += arena.control_bytes
@@ -166,14 +175,17 @@ class CollectiveResidualPlan:
     storage: tuple
     device: torch.device
     addresses: ReadOnlyMapping[tuple[int, bool], _Addresses]
-    # Keyed by kind, two-shot, fold, quantized output and early shared read.
-    launchers: ReadOnlyMapping[tuple[int, bool, bool, bool, bool], Callable]
+    # Keyed by kind, two-shot, fold, quantized output, early shared read and one-shot routed
+    # partial.
+    launchers: ReadOnlyMapping[tuple[int, bool, bool, bool, bool, bool], Callable]
     whole_rows: _WholeRows | None = None
     max_tokens: int = MAX_JOIN_TOKENS
     # MoE joins up to this many tokens normalize and sum the expert routes themselves.
     fold_limit: int = _FOLD_LIMIT
     # MoE joins of these token counts read the shared rows before the PDL wait.
     early_rows: frozenset[int] = frozenset()
+    # Early MoE joins up to this many tokens multicast their routed partial to every rank.
+    oneshot_rows: int = 0
 
     @classmethod
     def build(
@@ -189,10 +201,11 @@ class CollectiveResidualPlan:
         fold_all: bool = False,
         early_shared: bool = False,
         fold_preload: bool = False,
+        oneshot_routed: bool = False,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
-        """`early_shared` compiles MoE joins that send the shared partial first, for the counts
-        `with_early_rows` names; `fold_preload` reads fold inputs early. Whole rows do both."""
+        """`early_shared` (with `oneshot_routed`, its one-request variant) and `fold_preload`
+        compile MoE join paths; `with_early_rows` picks the early counts. Whole rows do both."""
         if comm is None:
             comm = _get_mnnvl_workspace_comm(mapping)
         rank = mapping.tp_rank
@@ -227,7 +240,7 @@ class CollectiveResidualPlan:
             and torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
             == ROW_GRID,
         )
-        arenas = _arenas(ranks)
+        arenas = _arenas(ranks, oneshot_routed and early_shared)
         data = sum(a.bytes for a in arenas)
         control = sum(a.control_bytes for a in arenas)
         if wide:
@@ -292,10 +305,13 @@ class CollectiveResidualPlan:
                         modes = ((False, False), (False, True))
                     else:
                         modes = ((True, False), (False, False)) if a.two_shot else ((True, False),)
-                    # Only TP8 two-shot MoE joins can send the shared partial first.
-                    early = early_shared and a.kind == KIND_MOE and a.two_shot and ranks == CTAS
+                    # (early shared read, one-shot routed partial); only TP8 two-shot MoE joins can
+                    # send the shared partial first.
+                    variants = ((False, False),)
+                    if early_shared and a.kind == KIND_MOE and a.two_shot and ranks == CTAS:
+                        variants += ((True, False), (True, True)) if a.oneshot else ((True, False),)
                     for fold, quant in modes:
-                        for first in (False, True) if early else (False,):
+                        for first, send in variants:
                             kernel = ErgoCollectiveResidualKernel(
                                 a.kind,
                                 a.two_shot,
@@ -311,8 +327,9 @@ class CollectiveResidualPlan:
                                 short_pdl=short_pdl,
                                 early_shared=first,
                                 preload=fold_preload,
+                                oneshot_offset=a.oneshot if send else 0,
                             )
-                            launchers[a.kind, a.two_shot, fold, quant, first] = cute.compile(
+                            launchers[a.kind, a.two_shot, fold, quant, first, send] = cute.compile(
                                 kernel, *signature
                             )
                 if row_arena is not None:
@@ -352,6 +369,7 @@ class CollectiveResidualPlan:
                     MappingProxyType(launchers),
                     row_plan,
                     fold_limit=MAX_JOIN_TOKENS if fold_all else _FOLD_LIMIT,
+                    oneshot_rows=_ONE_SHOT_ROUTED_ROWS if any(a.oneshot for a in arenas) else 0,
                 )
             except (
                 DSLBaseError,
@@ -391,6 +409,7 @@ class CollectiveResidualPlan:
                     fold_all=fold_all,
                     early_shared=early_shared,
                     fold_preload=fold_preload,
+                    oneshot_routed=oneshot_routed,
                     comm=comm,
                 )
             raise RuntimeError(
@@ -514,7 +533,8 @@ class CollectiveResidualPlan:
             two = self._route(kind, tokens)
             arena = self.addresses[kind, two]
             early = two and kind == KIND_MOE and tokens in self.early_rows
-            fn = self.launchers[kind, two, fold is not None, quant, early]
+            send = early and tokens <= self.oneshot_rows
+            fn = self.launchers[kind, two, fold is not None, quant, early, send]
         if tokens > arena.max_tokens:
             raise ValueError("join exceeds its selected multicast arena")
         out = torch.empty_like(res)

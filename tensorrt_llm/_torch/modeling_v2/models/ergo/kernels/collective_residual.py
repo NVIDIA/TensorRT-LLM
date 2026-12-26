@@ -5,6 +5,7 @@
 The tensor-parallel cluster kernel uses three regions: publish in the current region, clear the one two
 steps ahead, and wait for every peer before advancing. One-shot transport broadcasts each
 partial; two-shot transport assigns each column tile to an owner that broadcasts its sum.
+The early-shared MoE join's one-shot routed slots are cleared by their reader on consumption.
 The TP8 whole-row kernel uses two regions and clears each slot on consumption.
 All ranks must run the tensor-parallel joins in the same order on the device.
 The local attention join does not synchronize ranks.
@@ -261,6 +262,7 @@ class ErgoCollectiveResidualKernel:
         short_pdl: bool = False,
         early_shared: bool = False,
         preload: bool = False,
+        oneshot_offset: int = 0,
     ) -> None:
         assert ranks in (CTAS, 2 * CTAS)
         assert not whole_rows or (ranks == 8 and enable_pdl and two_shot)
@@ -269,6 +271,8 @@ class ErgoCollectiveResidualKernel:
         self.early = (
             kind == KIND_MOE and two_shot and ranks == CTAS and (early_shared or whole_rows)
         )
+        # Short early joins at `oneshot_offset` multicast the routed partial to every rank.
+        self.oneshot_offset = oneshot_offset if self.early and not whole_rows else 0
         # Folds can read routing ids, weights and expert norms before the PDL wait; whole rows do.
         self.preload = fold and (preload or whole_rows)
         self.whole_rows = whole_rows
@@ -1201,15 +1205,22 @@ class ErgoCollectiveResidualKernel:
                 + (Int64(bid) * Int64(NR)) * vb
                 + Int64(tidx) * Int64(16)
             )
-            # With the shared row already sent, only the routed row remains.
-            for row in cutlass.range_constexpr(1 if self.early else NR):
-                _st_v4(
-                    peer + sc + (Int64(rank) * Int64(NR) + Int64(row)) * vb,
-                    words[4 * row],
-                    words[4 * row + 1],
-                    words[4 * row + 2],
-                    words[4 * row + 3],
-                )
+            OS: cutlass.Constexpr = self.oneshot_offset
+            if const_expr(OS > 0):
+                # Slots [column part][rank] of every rank's routed slice for this CTA, in region n.
+                osd = Int64(n) * Int64(REGION) + Int64(OS) + (Int64(bid) * Int64(W)) * vb
+                osd = osd + Int64(tidx) * Int64(16)
+                _st_v4(mcast + osd + Int64(rank) * vb, words[0], words[1], words[2], words[3])
+            else:
+                # With the shared row already sent, only the routed row remains.
+                for row in cutlass.range_constexpr(1 if self.early else NR):
+                    _st_v4(
+                        peer + sc + (Int64(rank) * Int64(NR) + Int64(row)) * vb,
+                        words[4 * row],
+                        words[4 * row + 1],
+                        words[4 * row + 2],
+                        words[4 * row + 3],
+                    )
             if const_expr(self.use_pdl):
                 self._release_inputs(fl, tidx, msg, (r0, r1, r2, r3, r4, r5, r6, r7))
             if tidx == Int32(0):
@@ -1241,20 +1252,28 @@ class ErgoCollectiveResidualKernel:
                         shsum[j] = got[j]
                 # The shared norm runs while the routed rows are in flight.
                 scaled = self._scaled_shared(shsum, red_addr, csum_addr, mb_addr, part, tidx)
-                if owner == rank:
-                    self.poll(own + sc, Int64(NR) * vb, W, got, timeout_ns)
-                    for i in cutlass.range_constexpr(4):
-                        lo = Float32(0.0)
-                        hi = Float32(0.0)
-                        for r in cutlass.range_constexpr(W):
-                            lo = _add(lo, _lo(got[r * 4 + i]))
-                            hi = _add(hi, _hi(got[r * 4 + i]))
-                        sumw[i] = _sanitize(_pack_bf16(lo, hi))
-                    _st_v4(mcast + bc, sumw[0], sumw[1], sumw[2], sumw[3])
+                if const_expr(OS > 0):
+                    # This rank's own slice is in registers; only the other ranks' are polled.
+                    self.poll_others(own + osd, vb, W, rank, got, timeout_ns)
+                    self.sum_ranks(got, words[:4], rank, sumw)
+                    for j in cutlass.range_constexpr(W):
+                        if Int32(j) != rank:
+                            _st_v4(own + osd + Int64(j) * vb, neg0, neg0, neg0, neg0)
                 else:
-                    self.poll(own + bc, vb, 1, got, timeout_ns)
-                    for j in cutlass.range_constexpr(4):
-                        sumw[j] = got[j]
+                    if owner == rank:
+                        self.poll(own + sc, Int64(NR) * vb, W, got, timeout_ns)
+                        for i in cutlass.range_constexpr(4):
+                            lo = Float32(0.0)
+                            hi = Float32(0.0)
+                            for r in cutlass.range_constexpr(W):
+                                lo = _add(lo, _lo(got[r * 4 + i]))
+                                hi = _add(hi, _hi(got[r * 4 + i]))
+                            sumw[i] = _sanitize(_pack_bf16(lo, hi))
+                        _st_v4(mcast + bc, sumw[0], sumw[1], sumw[2], sumw[3])
+                    else:
+                        self.poll(own + bc, vb, 1, got, timeout_ns)
+                        for j in cutlass.range_constexpr(4):
+                            sumw[j] = got[j]
             else:
                 if owner == rank:
                     sclr = (

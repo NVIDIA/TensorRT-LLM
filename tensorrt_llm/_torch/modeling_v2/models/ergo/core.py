@@ -780,6 +780,8 @@ class LayerTarget:
     _early_shared_joins = False
     # Folding joins read their routing ids, weights and expert norms before the PDL wait.
     _fold_preload = False
+    # TP8 MoE joins of one verification block multicast the routed partial to every rank.
+    _oneshot_routed = False
     # Captured Q/K norms launch with programmatic dependent launch.
     _pdl_qk_norm = False
     # The decode target moves online expert replicas between steps.
@@ -891,6 +893,7 @@ class LayerTarget:
                     fold_all=self._fold_short_joins,
                     early_shared=self._early_shared_joins,
                     fold_preload=self._fold_preload,
+                    oneshot_routed=self._oneshot_routed,
                     whole_rows=self._use_row_join
                     and d.replica_offset is not None
                     and d.local_slots > d.local_experts
