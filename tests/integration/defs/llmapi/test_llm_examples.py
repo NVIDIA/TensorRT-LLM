@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 
 import pytest
-from defs.common import venv_check_call
+from defs.common import venv_check_call, venv_check_output
 from defs.conftest import llm_models_root, unittest_path
 
 
@@ -143,6 +143,9 @@ def test_llmapi_quickstart_atexit(llm_root, engine_dir, llm_venv):
         llm_root
     ) / "tests/integration/defs/examples/run_llm_quickstart_atexit.py"
     llm_venv.run_cmd([str(script_path)])
+    output = venv_check_output(llm_venv, [str(script_path), "--atexit"],
+                               timeout=300)
+    assert "ATEXIT_SHUTDOWN_VERIFIED" in output, output
 
 
 @pytest.mark.skip_less_device_memory(80000)
