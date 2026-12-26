@@ -2047,6 +2047,7 @@ class PyExecutor:
         self._event_loop_completed = False
         self._fatal_error: Optional[BaseException] = None
         self._kv_connector_failed = False
+        self._kv_connector_shutdown_done = False
         self._kv_connector_has_pending = False
         self._kv_connector_deadlines: dict[int,
                                            _KvConnectorTransferDeadline] = {}
@@ -2607,8 +2608,35 @@ class PyExecutor:
                 key=(switch, threshold))
         return threshold
 
+    def _cleanup_unregistered_kv_connector(self) -> None:
+        if (self.kv_connector_manager is None
+                or getattr(self, "_kv_connector_failed", False)
+                or getattr(self, "_kv_connector_shutdown_done", False)):
+            return
+        try:
+            drained = self.kv_connector_manager.shutdown() is not False
+            reason = "it did not drain its transfers"
+        except KvCacheConnectorShutdownIncomplete as exc:
+            drained, reason = False, str(exc)
+        except BaseException as exc:
+            drained, reason = False, f"{type(exc).__name__}: {exc}"
+        if drained:
+            self._kv_connector_shutdown_done = True
+            return
+        self._kv_connector_failed = True
+        _failed_kv_connector_executors[id(self)] = self
+        logger.error(
+            f"KV connector start-up cleanup incomplete ({reason}); retaining "
+            "DMA resources until process exit. Process restart is required.")
+
     def _maybe_init_kv_connector_manager(self) -> None:
-        if self.kv_connector_manager is not None:
+        if self.kv_connector_manager is None:
+            return
+        defers_wb_admission = getattr(self.kv_connector_manager,
+                                      "defers_staging_wb_admission",
+                                      False) is True
+        registration_started = False
+        try:
             # A connector that moves no KV cannot contend with the transceiver
             # for it, which is the normal arrangement on a generation server.
             capacity_only = self.kv_connector_manager.capacity_only
@@ -2766,11 +2794,9 @@ class PyExecutor:
                 accepts_lower_tiers = getattr(self.kv_connector_manager,
                                               "accepts_cache_tiers_below_gpu",
                                               False) is True
-                sync_pre_layout = (
-                    getattr(self.kv_connector_manager,
-                            "defers_staging_wb_admission", False) is True
-                    and getattr(self.dist, "mapping", None) is not None
-                    and self.dist.mapping.world_size > 1)
+                sync_pre_layout = (defers_wb_admission and getattr(
+                    self.dist, "mapping", None) is not None
+                                   and self.dist.mapping.world_size > 1)
                 layout: Optional[KvCacheLayout] = None
                 pre_layout_error: Optional[BaseException] = None
                 try:
@@ -2784,12 +2810,6 @@ class PyExecutor:
                         self.kv_connector_manager.worker.bind_kv_cache_manager(
                             self.kv_cache_manager)
                     layout = build_kv_cache_layout_v2(self.kv_cache_manager)
-                    self.kv_connector_manager.reject_flat_only_scheduler(
-                        len(layout.groups))
-                    window = (layout.groups[0].window_size
-                              if len(layout.groups) == 1 else None)
-                    self.kv_connector_manager.warn_flat_scheduler_under_swa(
-                        window)
                 except BaseException as error:
                     if not sync_pre_layout:
                         raise
@@ -2800,6 +2820,12 @@ class PyExecutor:
                     _raise_on_every_rank(pre_layout_error, self.dist.mapping,
                                          "KV connector layout setup")
                 assert layout is not None
+                self.kv_connector_manager.reject_flat_only_scheduler(
+                    len(layout.groups))
+                window = (layout.groups[0].window_size
+                          if len(layout.groups) == 1 else None)
+                self.kv_connector_manager.warn_flat_scheduler_under_swa(window)
+                registration_started = True
                 try:
                     self.kv_connector_manager.worker.register_kv_cache_layout(
                         layout)
@@ -2815,6 +2841,7 @@ class PyExecutor:
                     raise
             else:
                 kv_tensor = self.kv_cache_manager.get_unique_primary_pool()
+                registration_started = True
                 self.kv_connector_manager.worker.register_kv_caches(kv_tensor)
 
             # For each of our layers, we need to register the pre/post hooks.
@@ -2833,6 +2860,10 @@ class PyExecutor:
                 self.kv_connector_manager.register_load_layers(load_layers)
 
             self.kv_connector_manager.wait_for_initialization()
+        except BaseException:
+            if defers_wb_admission and not registration_started:
+                self._cleanup_unregistered_kv_connector()
+            raise
 
     def _attach_cancel_ctx_phase_params(self, request: LlmRequest) -> None:
         """Give a cancelled context-only request the params its response reads.
@@ -4251,7 +4282,9 @@ class PyExecutor:
             pin_stop = getattr(self, "_pin_remask_stop", None)
             if pin_stop is not None:
                 pin_stop.set()
-            if self.kv_connector_manager is not None and not self._kv_connector_failed:
+            if (self.kv_connector_manager is not None
+                    and not self._kv_connector_failed and
+                    not getattr(self, "_kv_connector_shutdown_done", False)):
                 try:
                     drained = self.kv_connector_manager.shutdown() is not False
                     reason = "it did not drain its transfers"
@@ -4267,6 +4300,8 @@ class PyExecutor:
                         f"KV connector shutdown incomplete ({reason}); retaining "
                         "DMA resources until process exit. Process restart is "
                         "required.")
+                else:
+                    self._kv_connector_shutdown_done = True
             # The worker loop has exited; nothing in this process uses the
             # lent memory, so its registrations can be retired now.
             self._retire_store_host_donor()

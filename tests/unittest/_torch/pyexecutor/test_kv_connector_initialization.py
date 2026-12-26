@@ -13,16 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+from tensorrt_llm._torch.pyexecutor.connectors import kv_cache_connector as kv_connector_module
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+    KvCacheConnectorManager,
     KvCacheConnectorSchedulerOutputRequest,
     KvCacheConnectorShutdownIncomplete,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     CppMambaHybridCacheManager,
@@ -449,3 +453,235 @@ def test_a_connector_start_up_that_leaves_memory_registered_retains_the_executor
 
     assert executor._kv_connector_failed
     assert py_executor_module._failed_kv_connector_executors == {id(executor): executor}
+
+
+class _StrictTwoRankComm:
+    """Two-rank collective barrier that fails immediately on op-kind mismatch."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._arrived: dict[int, tuple[str, object]] = {}
+        self._mismatch: str | None = None
+        self._round = 0
+        self._result: object = None
+        self.history: list[str] = []
+
+    def _exchange(self, rank: int, kind: str, value: object) -> object:
+        with self._cond:
+            my_round = self._round
+            self._arrived[rank] = (kind, value)
+            if len(self._arrived) == 2:
+                kinds = {entry[0] for entry in self._arrived.values()}
+                if len(kinds) > 1:
+                    self._mismatch = f"collective mismatch: {self._arrived!r}"
+                    self._cond.notify_all()
+                    raise AssertionError(self._mismatch)
+                self.history.append(kind)
+                if kind == "allreduce":
+                    self._result = max(int(entry[1]) for entry in self._arrived.values())
+                else:
+                    self._result = self._arrived[0][1]
+                self._arrived.clear()
+                self._round += 1
+                self._cond.notify_all()
+                return self._result
+            if not self._cond.wait_for(
+                lambda: self._round != my_round or self._mismatch is not None, timeout=2.0
+            ):
+                raise TimeoutError(f"rank {rank} timed out in {kind}")
+            if self._mismatch is not None:
+                raise AssertionError(self._mismatch)
+            return self._result
+
+    def allreduce(self, rank: int, value: object) -> object:
+        return self._exchange(rank, "allreduce", value)
+
+    def broadcast(self, rank: int, value: object) -> object:
+        return self._exchange(rank, "broadcast", value)
+
+
+@pytest.mark.parametrize(
+    "windows,fail_rank",
+    [
+        pytest.param((64, None), 1, id="multi-group-follower-fails"),
+        pytest.param((64,), 0, id="single-swa-leader-fails"),
+        pytest.param((64, None), None, id="multi-group-normal-order"),
+    ],
+)
+def test_v2_deferred_connector_syncs_layout_error_before_scheduler_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+    windows: tuple[int | None, ...],
+    fail_rank: int | None,
+) -> None:
+    comm = _StrictTwoRankComm()
+    rank_tls = threading.local()
+    layout = SimpleNamespace(groups=[SimpleNamespace(window_size=window) for window in windows])
+
+    monkeypatch.setattr(kv_connector_module, "mpi_rank", lambda: rank_tls.rank)
+    monkeypatch.setattr(
+        kv_connector_module,
+        "mpi_broadcast",
+        lambda obj, root=0: comm.broadcast(rank_tls.rank, obj),
+    )
+    monkeypatch.setattr(
+        kv_cache_v2_module.Distributed,
+        "get",
+        staticmethod(
+            lambda mapping: SimpleNamespace(
+                allreduce=lambda obj, op=None: comm.allreduce(mapping.rank, obj)
+            )
+        ),
+    )
+
+    events: dict[int, list[str]] = {0: [], 1: []}
+    errors: dict[int, BaseException | None] = {0: None, 1: None}
+    executors: dict[int, PyExecutor] = {}
+
+    def build_layout(manager: Mock) -> SimpleNamespace:
+        rank = rank_tls.rank
+        events[rank].append("build_layout")
+        if rank == fail_rank:
+            raise ValueError(f"rank {rank} layout failed")
+        return layout
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2", build_layout
+    )
+
+    def make_rank_executor(rank: int) -> PyExecutor:
+        connector = _connector(capacity_only=False, enable_attention_dp=False)
+        connector.defers_staging_wb_admission = True
+        connector.scheduler = object() if rank == 0 else None
+        connector.shutdown.return_value = True
+        connector._GROUPED_SCHEDULER_METHODS = KvCacheConnectorManager._GROUPED_SCHEDULER_METHODS
+        connector._run_on_leader = KvCacheConnectorManager._run_on_leader.__get__(connector)
+        connector._missing_grouped_scheduler_methods = (
+            KvCacheConnectorManager._missing_grouped_scheduler_methods.__get__(connector)
+        )
+        real_reject = KvCacheConnectorManager.reject_flat_only_scheduler.__get__(connector)
+        real_warn = KvCacheConnectorManager.warn_flat_scheduler_under_swa.__get__(connector)
+
+        def reject_spy(num_groups: int) -> None:
+            events[rank].append("reject_flat")
+            real_reject(num_groups)
+
+        def warn_spy(window: int | None) -> None:
+            events[rank].append("warn_swa")
+            real_warn(window)
+
+        connector.reject_flat_only_scheduler = Mock(side_effect=reject_spy)
+        connector.warn_flat_scheduler_under_swa = Mock(side_effect=warn_spy)
+        connector.worker.register_kv_cache_layout.side_effect = lambda _layout: events[rank].append(
+            "register_layout"
+        )
+        executor = _connector_executor(_v2_cache(AttentionLayerConfig), connector=connector)
+        executor.dist = SimpleNamespace(
+            pp_size=1, cp_size=1, mapping=SimpleNamespace(world_size=2, rank=rank)
+        )
+        executor._kv_connector_failed = False
+        executor._kv_connector_shutdown_done = False
+        return executor
+
+    def run_rank(rank: int) -> None:
+        rank_tls.rank = rank
+        executor = make_rank_executor(rank)
+        executors[rank] = executor
+        try:
+            executor._maybe_init_kv_connector_manager()
+        except BaseException as exc:
+            errors[rank] = exc
+
+    threads = [threading.Thread(target=run_rank, args=(r,)) for r in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    if fail_rank is not None:
+        peer = 1 - fail_rank
+        assert isinstance(errors[fail_rank], ValueError)
+        assert isinstance(errors[peer], RuntimeError)
+        assert "KV connector layout setup" in str(errors[peer])
+        assert comm.history == ["allreduce"]
+        for rank in (0, 1):
+            connector = executors[rank].kv_connector_manager
+            connector.reject_flat_only_scheduler.assert_not_called()
+            connector.warn_flat_scheduler_under_swa.assert_not_called()
+            connector.worker.register_kv_cache_layout.assert_not_called()
+            connector.shutdown.assert_called_once_with()
+            assert executors[rank]._kv_connector_shutdown_done is True
+    else:
+        assert errors == {0: None, 1: None}
+        assert comm.history == ["allreduce", "broadcast"]
+        for rank in (0, 1):
+            assert events[rank] == ["build_layout", "reject_flat", "warn_swa", "register_layout"]
+            connector = executors[rank].kv_connector_manager
+            connector.wait_for_initialization.assert_called_once()
+            connector.shutdown.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "shutdown_outcome",
+    [
+        pytest.param(KvCacheConnectorShutdownIncomplete("store close failed"), id="incomplete-exc"),
+        pytest.param(False, id="returns-false"),
+    ],
+)
+def test_v2_deferred_connector_unregistered_cleanup_retains_dma_and_preserves_error(
+    monkeypatch: pytest.MonkeyPatch,
+    shutdown_outcome: object,
+) -> None:
+    layout = SimpleNamespace(groups=[SimpleNamespace(window_size=None)])
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: layout,
+    )
+    retained: dict[int, PyExecutor] = {}
+    monkeypatch.setattr(py_executor_module, "_failed_kv_connector_executors", retained)
+
+    connector = _connector()
+    connector.defers_staging_wb_admission = True
+    connector.reject_flat_only_scheduler.side_effect = NotImplementedError("flat scheduler")
+    if isinstance(shutdown_outcome, BaseException):
+        connector.shutdown.side_effect = shutdown_outcome
+    else:
+        connector.shutdown.return_value = shutdown_outcome
+    executor = _connector_executor(_v2_cache(AttentionLayerConfig), connector=connector)
+    executor._kv_connector_failed = False
+    executor._kv_connector_shutdown_done = False
+
+    with pytest.raises(NotImplementedError, match="flat scheduler"):
+        executor._maybe_init_kv_connector_manager()
+
+    connector.shutdown.assert_called_once_with()
+    connector.worker.register_kv_cache_layout.assert_not_called()
+    assert executor._kv_connector_failed is True
+    assert retained == {id(executor): executor}
+
+
+def test_v2_connector_skips_unregistered_cleanup_after_registration_or_for_legacy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout = SimpleNamespace(groups=[SimpleNamespace(window_size=None)])
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: layout,
+    )
+
+    # Once layout registration starts, the worker owns rollback; no duplicate manager shutdown.
+    deferred = _connector()
+    deferred.defers_staging_wb_admission = True
+    deferred.worker.register_kv_cache_layout.side_effect = ValueError("wb rejected")
+    deferred_exec = _connector_executor(_v2_cache(AttentionLayerConfig), connector=deferred)
+    with pytest.raises(ValueError, match="wb rejected"):
+        deferred_exec._maybe_init_kv_connector_manager()
+    deferred.shutdown.assert_not_called()
+
+    # Legacy connectors keep their existing pre-registration error path unchanged.
+    legacy = _connector()
+    legacy.reject_flat_only_scheduler.side_effect = NotImplementedError("flat scheduler")
+    legacy_exec = _connector_executor(_v2_cache(AttentionLayerConfig), connector=legacy)
+    with pytest.raises(NotImplementedError, match="flat scheduler"):
+        legacy_exec._maybe_init_kv_connector_manager()
+    legacy.shutdown.assert_not_called()
