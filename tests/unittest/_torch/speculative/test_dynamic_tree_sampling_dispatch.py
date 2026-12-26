@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.speculative.eagle3_dynamic_tree import Eagle3OneModelDynamicTreeWorker
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._torch.speculative.mtp_dynamic_tree import MTPEagleDynamicTreeWorker
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
@@ -137,7 +138,13 @@ def test_rejection_target_probs_use_each_request_params() -> None:
         torch.tensor([[4, 5], [6, 7]], dtype=torch.int32, device=DEV),
     )
     worker._relocate_kv_eagerly = MagicMock()
-    metadata = SimpleNamespace(
+    metadata = SpecMetadata(
+        max_num_requests=num_gens,
+        max_draft_len=worker.spec_config.max_draft_len,
+        max_total_draft_tokens=NODES - 1,
+        num_generations=num_gens,
+        is_spec_dec_tree=True,
+        is_spec_dec_dynamic_tree=True,
         advanced_sampling_mode=AdvancedSamplingMode.FULL,
         is_cuda_graph=False,
         request_temperatures=torch.ones(num_gens, dtype=torch.float32, device=DEV),
@@ -146,7 +153,6 @@ def test_rejection_target_probs_use_each_request_params() -> None:
         request_min_ps=min_ps,
         request_seeds=torch.zeros(num_gens, dtype=torch.int64, device=DEV),
         request_offsets=torch.zeros(num_gens, dtype=torch.int64, device=DEV),
-        rng_accept_slot=0,
         draft_tokens=torch.tensor([8, 9, 10, 11], dtype=torch.int32, device=DEV),
         real_draft_rows=torch.tensor([False, True], device=DEV),
         use_rejection_sampling=True,

@@ -215,24 +215,12 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
     assert row_seeds[n] == row_offsets[n] == -1
 
 
-def _rng_meta():
-    """Just enough of SpecMetadata to run _populate_request_rng_state."""
-    from tensorrt_llm._torch.pyexecutor.sampler.seed_manager import (
-        DEFAULT_SAMPLING_SEED,
-        _SeedManager,
-    )
-
-    return types.SimpleNamespace(
-        is_all_greedy_sample=False,
+def _rng_meta(rows_per_request: int) -> SpecMetadata:
+    return SpecMetadata(
         max_num_requests=BATCH,
-        request_seeds=None,
-        request_offsets=None,
-        seeds=None,
-        offsets=None,
-        temperatures=None,
-        pack_rng_uploads=False,
-        _rng_state=_SeedManager(global_seed=DEFAULT_SAMPLING_SEED),
-        rng_accept_slot=3,
+        max_draft_len=rows_per_request - 1,
+        max_total_draft_tokens=rows_per_request - 1,
+        is_all_greedy_sample=False,
     )
 
 
@@ -243,11 +231,7 @@ def test_populate_before_stage_matches_the_upload(uniform):
     unseeded requests, the same buffers and window counters as the uploads of the full pass. A batch whose requests'
     rows differ is uploaded."""
     from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import request_random_seed
-    from tensorrt_llm._torch.speculative.interface import (
-        _RNG_SLOT_SPAN,
-        OneModelSamplingParams,
-        SpecMetadata,
-    )
+    from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN, OneModelSamplingParams
 
     t = 4
     seeds = [None, 123, None, (1 << 63) + 5]
@@ -273,7 +257,7 @@ def test_populate_before_stage_matches_the_upload(uniform):
     b = len(requests)
     rows = [t] * b if uniform else [t, 1, t, t]
     normalized = [(1.0, 0, 1.0, 0.0, n) for n in rows]
-    staged, uploaded = _rng_meta(), _rng_meta()
+    staged, uploaded = _rng_meta(t), _rng_meta(t)
     dev = _device_tensors(torch.Generator().manual_seed(3))
     slab = torch.tensor([0, 1, 2, 3] + list(range(b * t)), dtype=torch.int32, device="cuda")
     for step in range(3):

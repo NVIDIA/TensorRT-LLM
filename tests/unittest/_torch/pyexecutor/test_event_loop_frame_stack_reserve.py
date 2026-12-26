@@ -20,6 +20,7 @@ import threading
 import types
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm import _utils
 from tensorrt_llm._torch.pyexecutor import py_executor as pe
@@ -38,7 +39,10 @@ def test_event_loop_runs_directly_under_the_reserve_frame(monkeypatch):
     ex.is_shutdown = False
     ex._event_loop_completed = False
     ex._event_loop_error_delivered = threading.Event()
-    ex._executor_loop_cleanup = lambda: None
+    ex._executor_loop_cleanup = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._executor_loop_cleanup",
+        bound=True,
+    )(lambda: None)
     callers = []
     ex.event_loop = lambda: callers.append(sys._getframe(1).f_code)
 

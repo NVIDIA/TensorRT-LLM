@@ -23,6 +23,7 @@ import pytest
 from openai.types.responses import ResponseFunctionToolCall
 
 from tensorrt_llm.serve.openai_protocol import DisaggregatedParams, ResponsesRequest
+from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.responses_utils import (
     ConversationHistoryStore,
     _create_input_messages,
@@ -589,7 +590,6 @@ def test_a_stored_harmony_turn_keeps_its_history_without_reasoning(
 def _server_up_to_preprocess(monkeypatch):
     """An OpenAIServer whose /v1/responses handler stops at preprocessing."""
     import tensorrt_llm.serve.openai_server as server_module
-    from tensorrt_llm.serve.openai_server import OpenAIServer
 
     server = object.__new__(OpenAIServer)
     server.model = "test-model"

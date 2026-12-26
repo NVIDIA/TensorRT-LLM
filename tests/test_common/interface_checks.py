@@ -45,5 +45,5 @@ def verify_instance(
     members_only: bool = False,
     members: tuple[str, ...] | None = None,
 ) -> _T:
-    """Check instance structure, direct members, or explicitly selected members."""
+    """Mark a static check of an instance's declared interface and setup."""
     return value

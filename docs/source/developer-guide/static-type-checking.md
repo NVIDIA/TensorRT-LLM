@@ -298,13 +298,22 @@ argument counts, missing arguments, and unexpected keyword or positional
 arguments. Argument-type checking is disabled, so an incompatible mock member
 type can pass both checks.
 
-A missing field or incompatible signature should normally be fixed in the test
-double to reflect the real interface. Do not change production interfaces just
-to accommodate a mock. `unverified` means that source resolution or
-static analysis could not establish the required structure; it is not a successful match. These checks
-are static and do not execute the registered classes/functions. Unregistered
-mocks are not automatically verified, and compiled `tensorrt_llm.bindings`
-interfaces remain excluded.
+Use the registration status to decide what to do.
+
+- **`mismatched`** means the checker found a definite difference.
+  Fix the test double to match the production interface.
+- **`unverified`** means the source leaves part of the interface uncertain.
+  For example, a patch can change the function that `types.MethodType` binds.
+  If the replacement needs no receiver, register it with `bound=True` and
+  assign it directly to the instance.
+- **`matched`** covers the requested interface at the registration point.
+  Use pytest to check how calls change the fixture.
+- **`skipped`** indicates an excluded compiled `tensorrt_llm.bindings` interface.
+  For a Python subclass, the checker still checks its Python declarations.
+
+The checker reads source without executing the registered code.
+It checks only registered test doubles. Keep the production interface unchanged
+when correcting a test double.
 
 See the [mock interface helper guide](source:tests/test_common/interface_checks.md)
 for registration examples, supported patterns, and analysis limits.

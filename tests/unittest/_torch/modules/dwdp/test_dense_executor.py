@@ -22,11 +22,13 @@ attributes a method reads, as the executor tests do.
 """
 
 import os
+import threading
 from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from test_common.interface_checks import mock_target
 from torch import nn
 
 from tensorrt_llm._torch.cute_dsl_utils import sm_reserve
@@ -119,8 +121,16 @@ def test_shutdown_exits_the_manager_it_holds_once_after_the_kv_caches(
     executor.kv_connector_manager = None
     executor._kv_connector_failed = False
     executor.dist = SimpleNamespace(pp_size=1)
-    executor._shutdown_sleep_wakeup_listeners = lambda: None
-    executor.model_engine = SimpleNamespace(release_executor_resources=lambda **_kwargs: None)
+    executor._shutdown_sleep_wakeup_listeners = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._shutdown_sleep_wakeup_listeners",
+        bound=True,
+    )(lambda: None)
+    executor.model_engine = SimpleNamespace(
+        release_executor_resources=mock_target(
+            "tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine.release_executor_resources",
+            bound=True,
+        )(lambda *, release_model_owned_graphs: None)
+    )
     executor.draft_model_engine = None
     executor.kv_cache_transceiver = None
     executor.resource_manager = SimpleNamespace(
@@ -130,6 +140,12 @@ def test_shutdown_exits_the_manager_it_holds_once_after_the_kv_caches(
     executor.sampler = SimpleNamespace()
     executor.dwdp_manager = manager if mode == "attached" else None
     executor.dense_dwdp_manager = manager if mode == "standalone" else None
+    executor._pp_mpi_progress_stop = threading.Event()
+    executor._pp_mpi_progress_quiesced = threading.Event()
+    executor._mpi_progress_thread = None
+    executor._mpi_progress_thread_exit_hook = None
+    executor.executed_batch_queue = None
+    executor.broadcast_sample_state_handler = None
 
     executor.shutdown()
     executor.shutdown()

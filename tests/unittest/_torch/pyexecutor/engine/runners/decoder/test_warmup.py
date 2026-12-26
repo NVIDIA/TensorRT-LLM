@@ -56,6 +56,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import Decod
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import (
     AutotunerWarmupMode,
     DecoderWarmup,
+    WarmupAgreement,
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledInputs
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
@@ -883,7 +884,11 @@ def _context_only_cache_resources(cache_flag: str, context_only: bool) -> Simple
         cache = object.__new__(Fp4MlaKVCacheManagerV2)
         cache.fp4_mla_layout = Fp4MlaCacheLayout(cache)
         cache.fp4_mla_layout.fp4_mla_context_only_cache = context_only
-    cache.get_num_available_tokens = lambda **_: 16
+    cache.get_num_available_tokens = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "get_num_available_tokens",
+        bound=True,
+    )(lambda *, token_num_upper_bound, batch_size=1, max_num_draft_tokens=0: 16)
     return SimpleNamespace(
         get_resource_manager=lambda key: (
             cache if key == ResourceManagerType.KV_CACHE_MANAGER else None
@@ -1645,16 +1650,14 @@ def test_prims_ts_prewarm_prepares_metadata_and_barriers(cp_size: int, tp_size: 
         return metadata
 
     dist = Mock()
-    owner = SimpleNamespace(
-        _config=SimpleNamespace(
-            attention_backend=SimpleNamespace(Metadata=DeepseekV4TrtllmAttentionMetadata),
-            spec_config=MTPDecodingConfig(max_draft_len=5),
-        ),
-        _metadata=SimpleNamespace(setup_attention=Mock(side_effect=build_metadata)),
-        model=object(),
-        mapping=SimpleNamespace(cp_size=cp_size, tp_size=tp_size),
-        dist=dist,
+    config = decoder_config(
+        attention_backend=SimpleNamespace(Metadata=DeepseekV4TrtllmAttentionMetadata),
+        spec_config=MTPDecodingConfig(max_draft_len=5),
     )
+    mapping = SimpleNamespace(cp_size=cp_size, tp_size=tp_size)
+    owner = decoder_warmup(config, mapping=mapping, agreement=WarmupAgreement(dist, mapping))
+    setup_attention = Mock(side_effect=build_metadata)
+    owner._metadata.setup_attention = setup_attention
     gather = dist.tp_cp_allgather if cp_size > 1 else dist.tp_allgather
     gather.side_effect = lambda status: events.append("gather") or [status, None]
     manager, draft_manager = Mock(spec=KVCacheManagerV2), Mock(spec=KVCacheManagerV2)
@@ -1672,7 +1675,7 @@ def test_prims_ts_prewarm_prepares_metadata_and_barriers(cp_size: int, tp_size: 
         gather.assert_called_once_with(None)
         assert metadata.cu_seq_lens.is_inference()
         warm.assert_called_once_with(owner.model, metadata)
-        owner._metadata.setup_attention.assert_called_once_with(manager, draft_manager)
+        setup_attention.assert_called_once_with(manager, draft_manager)
 
         if cp_size > 1:
             local_error = FileNotFoundError("missing kernel")
@@ -1726,13 +1729,13 @@ def test_lowm_row_bucket_prewarm_always_meets_its_peers(
         if spec_mode is None
         else SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode[spec_mode])
     )
-    owner = SimpleNamespace(
-        _config=SimpleNamespace(
-            max_num_tokens=8, spec_config=spec_config, is_spec_decode=spec_config is not None
-        ),
-        mapping=SimpleNamespace(cp_size=cp_size, tp_size=2, enable_attention_dp=attention_dp),
-        dist=Mock(),
+    config = replace(
+        decoder_config(max_num_tokens=8),
+        spec_config=spec_config,
+        is_spec_decode=spec_config is not None,
     )
+    mapping = SimpleNamespace(cp_size=cp_size, tp_size=2, enable_attention_dp=attention_dp)
+    owner = decoder_warmup(config, mapping=mapping, agreement=WarmupAgreement(Mock(), mapping))
     prewarm = Mock(side_effect=RuntimeError("no compiler")) if fails else Mock(return_value=(0, 0))
     with (
         patch("tensorrt_llm._torch.modules.low_m_gemm.prewarm_mma_row_buckets", prewarm),

@@ -23,6 +23,7 @@ from _torch.modeling.test_modeling_multimodal import (
     tiny_text_config,
 )
 from PIL import Image
+from test_common.interface_checks import mock_target
 from transformers import PretrainedConfig, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
@@ -4493,7 +4494,9 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
     assert expected.shape == (4 * output_length, 16)
     status_groups = set()
 
-    def communicator(mapping):
+    @mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")
+    @staticmethod
+    def communicator(mapping: Mapping):
         def gather_status(values, *, prefer_cpu):
             assert prefer_cpu
             status_groups.add(tuple(mapping.tp_group))
