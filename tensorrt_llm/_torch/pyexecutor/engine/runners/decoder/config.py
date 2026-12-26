@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from tensorrt_llm.llmapi.llm_args import CudaGraphConfig, PrefillCudaGraphBackend, SpeculativeConfig
+from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
+    CudaGraphConfig,
+    PrefillCudaGraphBackend,
+    SpeculativeConfig,
+)
 
 from ..interface import RunnerConfig
 
@@ -65,3 +70,5 @@ class DecoderRunnerConfig(RunnerConfig):
     is_disagg: bool = field(kw_only=True)
     # The model opts into loads-first MTP staging, CUDA graph padding and admissions.
     steady_decode_prepare: bool = field(default=False, kw_only=True)
+    free_gpu_memory_fraction: float | None = field(default=None, kw_only=True)
+    capacity_scheduler_policy: CapacitySchedulerPolicy | None = field(default=None, kw_only=True)
