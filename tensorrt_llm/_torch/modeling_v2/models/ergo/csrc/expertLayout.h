@@ -30,7 +30,8 @@ struct ExpertLayout
 //! BF16 shared expert operands, (out, in) row-major projections. A context launch takes `x` and `out` as [rows,
 //! kHidden] and [kHidden, kHidden] `up` and `down`; a decode launch takes both ranks' rows of a pair, [2 x rows,
 //! kHidden], and this rank's halves, [kIntermediate, kHidden] up and [kHidden, kIntermediate] down. `inter` holds
-//! relu(x)^2 rows.
+//! relu(x)^2 rows. A decode launch with the pair return takes `out` in this rank's symmetric workspace; the partner's
+//! rows of this rank's half go to the same offset of the partner's.
 struct SharedOperands
 {
     void const* x;

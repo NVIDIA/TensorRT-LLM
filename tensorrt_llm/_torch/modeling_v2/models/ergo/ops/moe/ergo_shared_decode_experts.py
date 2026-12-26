@@ -85,6 +85,9 @@ class ErgoSharedDecodeExperts(OpWrapper):
     rank across trays, so `ops/moe/_ergo_shared_decode_experts_rank_job.py` runs them by hand
     under srun. It also checks the routed rows bit for bit against the decode kernel without the
     shared expert, and the shared rows against `cublas_mm`, `ergo_relu2` and `cublas_mm`.
+
+    The generation worker runs `ergo_paired_decode_experts`, which also returns the partner's
+    rows. This op followed by `ergo_pair_exchange` is the bitwise reference of that op.
     """
 
     def __call__(

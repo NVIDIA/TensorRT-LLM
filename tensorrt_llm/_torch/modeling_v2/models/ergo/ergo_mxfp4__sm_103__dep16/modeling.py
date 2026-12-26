@@ -38,8 +38,8 @@ from ..ops.comm.ergo_pair_exchange import ergo_pair_exchange
 from ..ops.moe.context_experts import DecodeExperts
 from ..ops.moe.decode_placement import DecodePlacement
 from ..ops.moe.ergo_mxfp4_experts import DEP16_MAX_VERIFY_BATCH, ergo_mxfp4_experts
+from ..ops.moe.ergo_paired_decode_experts import ergo_paired_decode_experts
 from ..ops.moe.ergo_router import DOT_ROWS, ergo_router
-from ..ops.moe.ergo_shared_decode_experts import ergo_shared_decode_experts
 from ..ops.residual.ergo_gated_residual import VerifyResidualPlan, ergo_feed_forward_join
 
 if TYPE_CHECKING:
@@ -159,7 +159,7 @@ class DecodeTarget(StagedDecodeTarget):
 
     def _decode_expert_layout(self) -> tuple[list[int], Callable] | None:
         """Check the optional kernel and the paired exchange before allocating either. The kernel
-        also runs this rank's half of the paired shared expert."""
+        also runs this rank's half of the paired shared expert and returns the partner's rows."""
         from . import native_ops
 
         core = self.core
@@ -188,12 +188,12 @@ class DecodeTarget(StagedDecodeTarget):
             if L.router is not None
         ):
             return None
-        layout = native_ops.shared_decode_expert_layout()
+        layout = native_ops.paired_decode_expert_layout()
         if not DecodeExperts.eligible(
             core.model_config.mapping, device, self._layers, core.checkpoint.rms_norm_eps, layout
         ):
             return None
-        return layout, native_ops.shared_decode_experts
+        return layout, native_ops.paired_decode_experts
 
     def _bind_expert_step(
         self,
@@ -233,7 +233,7 @@ class DecodeTarget(StagedDecodeTarget):
         layer_index: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather the pair's rows beside the router. One expert launch runs this rank's half of the
-        paired shared expert over them and skips the id -1 `padding` gives padding requests."""
+        paired shared expert over them, sends the partner its rows and skips padding routes."""
         core, side = self.core, self._shared_stream
         assert side is not None and layer.owner is not None
         assert layer.shared_up is not None and layer.shared_down is not None
@@ -278,7 +278,7 @@ class DecodeTarget(StagedDecodeTarget):
         # The pair exchange waits for the partner, so it must not run beside the cooperative grid.
         main.wait_stream(side)
         expert = layer.owner
-        routed, partial = ergo_shared_decode_experts(
+        routed, shared = ergo_paired_decode_experts(
             inputs,
             ids,
             weights,
@@ -293,7 +293,6 @@ class DecodeTarget(StagedDecodeTarget):
             layer.shared_down.t(),
             exchange=plan,
         )
-        shared = self._return_partial(plan, partial, index, rows)
         return ergo_feed_forward_join(
             routed,
             shared,
@@ -305,27 +304,6 @@ class DecodeTarget(StagedDecodeTarget):
             next_norm,
             cfg.rms_norm_eps,
         )
-
-    @staticmethod
-    def _return_partial(
-        plan: DecodeExperts, partial: torch.Tensor, index: int, rows: int
-    ) -> torch.Tensor:
-        """Send the partner its rows of this rank's projection and keep this rank's own. Block j
-        of the `[2, rows, H]` result is rank j's BF16 contribution to this rank's rows."""
-        pair = plan.pair
-        mine = slice(index * rows, (index + 1) * rows)
-        theirs = slice((1 - index) * rows, (2 - index) * rows)
-        received = pair.partials[: 2 * rows]
-        ergo_pair_exchange(
-            partial[mine],
-            partial[theirs],
-            received[mine],
-            pair.peer_partials[mine],
-            pair.counters,
-            pair.peer_counters,
-            plan.timeout.timeout_ns,
-        )
-        return received.view(2, rows, -1)
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         global_attention, local = super()._step_attention(md)

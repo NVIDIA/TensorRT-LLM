@@ -40,6 +40,26 @@ struct SharedDecodeExperts : ExpertGroup<16, 256, 3>
         void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon, unsigned timeoutSeconds,
         void* output, SharedOperands const& shared, cudaStream_t stream);
 };
+
+//! SharedDecodeExperts that also returns the partner's partial: the launch stores both ranks' rows of this rank's half
+//! into the pair partials of both ranks, so the feed-forward join reads them without an exchange.
+struct PairedDecodeExperts : ExpertGroup<16, 256, 4>
+{
+    static constexpr int kAlignment = DecodeExperts::kAlignment;
+    static constexpr bool kAllowExtraSpace = DecodeExperts::kAllowExtraSpace;
+    static constexpr int kSharedRowsPerRow = SharedDecodeExperts::kSharedRowsPerRow;
+    static constexpr int kSharedInter = SharedDecodeExperts::kSharedInter;
+
+    static bool accepts(int64_t rows) noexcept
+    {
+        return DecodeExperts::accepts(rows);
+    }
+
+    //! `shared.out` is this rank's [2 x rows, kHidden] pair partials, at the same offset of every rank's workspace.
+    static cudaError_t launchShared(Peers const& addresses, int rank, void const* fc1, void const* fc1Scales,
+        void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon, unsigned timeoutSeconds,
+        void* output, SharedOperands const& shared, cudaStream_t stream);
+};
 } // namespace kernels
 
 TRTLLM_MV2_NAMESPACE_END

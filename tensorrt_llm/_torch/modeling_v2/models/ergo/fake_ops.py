@@ -42,3 +42,23 @@ def routed_and_shared_experts(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # A decode launch's shared rows cover both ranks of a pair.
     return x.new_empty((rows, 8192)), x.new_empty((x.shape[0], 8192))
+
+
+def routed_experts_with_pair_partials(
+    buffers: list[torch.Tensor],
+    rank: int,
+    fc1_w: torch.Tensor,
+    fc1_s: torch.Tensor,
+    fc2_w: torch.Tensor,
+    fc2_s: torch.Tensor,
+    gamma: torch.Tensor,
+    rows: int,
+    eps: float,
+    timeout_seconds: int,
+    x: torch.Tensor,
+    shared_up: torch.Tensor,
+    shared_down: torch.Tensor,
+    partials: torch.Tensor,
+) -> torch.Tensor:
+    # The shared rows land in `partials` and the partner's workspace.
+    return x.new_empty((rows, 8192))

@@ -34,6 +34,21 @@ cudaError_t SharedDecodeExperts::launchShared(Peers const& addresses, int rank, 
     return Launch<kRanks, kMaxRows, kVariant>::run(
         addresses, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, epsilon, timeoutSeconds, output, stream, &shared);
 }
+
+template <>
+struct Schedule<16, 4> : Schedule<16>
+{
+};
+
+template struct ExpertGroup<PairedDecodeExperts::kRanks, PairedDecodeExperts::kMaxRows, PairedDecodeExperts::kVariant>;
+
+cudaError_t PairedDecodeExperts::launchShared(Peers const& addresses, int rank, void const* fc1, void const* fc1Scales,
+    void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon, unsigned timeoutSeconds,
+    void* output, SharedOperands const& shared, cudaStream_t stream)
+{
+    return Launch<kRanks, kMaxRows, kVariant>::run(
+        addresses, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, epsilon, timeoutSeconds, output, stream, &shared);
+}
 } // namespace kernels
 
 TRTLLM_MV2_NAMESPACE_END

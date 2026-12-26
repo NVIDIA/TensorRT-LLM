@@ -10,7 +10,8 @@
 // rank's 4096-wide half of the paired BF16 shared expert over both ranks' gathered rows (2 x num_tokens) as tasks of
 // its scheduler: up projection tiles (BF16 rounding, then relu(x)^2 in FP32, rounded once) first, down projection tiles
 // interleaved with the routed tasks. Both write BF16 rows to the caller's buffers through TMA; the routed tasks, the
-// combine and the routed output are unchanged.
+// combine and the routed output are unchanged. With kPairReturn the down projection instead stores this rank's rows
+// into its pair partials and the partner's rows into the partner's, before the readiness signal the combine acquires.
 #pragma once
 
 #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
@@ -105,7 +106,7 @@ template <uint32_t kNumMaxTokensPerRank, uint32_t kHidden, uint32_t kIntermediat
     uint32_t kNumSFRingTokens, uint32_t kNumStages, uint32_t kNumBytesPerPull, uint32_t kNumDispatchThreads,
     uint32_t kNumNonEpilogueThreads, uint32_t kNumEpilogueThreads, uint32_t kNumSMs, uint32_t kNumRanks,
     float kActivationClamp, bool kFastMath, bool kUseSiTU, float kSiTUBeta, float kSiTULinearBeta,
-    typename weight_dtype_t, bool kRelu2 = false, bool kTrtllmWeights = false,
+    typename weight_dtype_t, bool kRelu2 = false, bool kTrtllmWeights = false, bool kPairReturn = false,
     bool kHasShared = (kNumSharedExperts > 0), uint32_t L1_SHAPE_N = kIntermediateHidden*(kRelu2 ? 1 : 2),
     uint32_t L1_SHAPE_K = kHidden, uint32_t L2_SHAPE_N = kHidden, uint32_t L2_SHAPE_K = kIntermediateHidden,
     uint32_t SHARED_L2_SHAPE_K = L2_SHAPE_K* kNumSharedExperts, uint32_t kNumDispatchWarps = kNumDispatchThreads / 32,
@@ -142,7 +143,7 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
     const __grid_constant__ cute::TmaDescriptor tensor_map_bf16_shared_inter_store,
     const __grid_constant__ cute::TmaDescriptor tensor_map_bf16_shared_inter_load,
     const __grid_constant__ cute::TmaDescriptor tensor_map_bf16_shared_out,
-    const __grid_constant__ cute::TmaDescriptor tensor_map_bf16_shared_down)
+    const __grid_constant__ cute::TmaDescriptor tensor_map_bf16_shared_down, void* pair_partials)
 {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
@@ -166,6 +167,8 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
         "The decode kernel's shared expert is one BF16 half of the pair");
 
     constexpr bool kCountReady = kRelu2 and kTrtllmWeights and kNumRanks == 16;
+    // `pair_partials` [2 x num_tokens, kHidden] BF16 sits at the same offset of every rank's symmetric buffer.
+    DG_STATIC_ASSERT(not kPairReturn or (kBf16Shared and kCountReady), "The pair return needs the paired shared half");
 
     // Thread indices
     bool const is_leader_cta = cute::block_rank_in_cluster() == 0;
@@ -1438,6 +1441,39 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
                         }
                         cutlass::arch::fence_view_async_shared();
                         ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                        if constexpr (kPairReturn)
+                        {
+                            if (not up)
+                            {
+                                // A half-warp stores one 256-byte row: this rank's rows into its own partials, the
+                                // partner's rows over NVLink into the partner's, as the block of this rank's half.
+                                // The gathered rows are the even rank's, then the odd rank's.
+                                bool const odd = sym_buffer.rank_idx & 1;
+                                const uint32_t chunk = lane_idx % 16;
+#pragma unroll
+                                for (uint32_t j = 0; j < STORE_BLOCK_M / 8; ++j)
+                                {
+                                    const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
+                                    const uint32_t m_idx_in_block
+                                        = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
+                                    if (m_idx_in_block >= valid_m)
+                                        break;
+                                    auto const smem_ptr = reinterpret_cast<uint8_t*>(tile)
+                                        + (chunk / 8) * STORE_BLOCK_M * kSwizzleCDMode + row_in_store * kSwizzleCDMode
+                                        + ((chunk % 8) ^ (row_in_store % 8)) * kNumBankGroupBytes;
+                                    auto const packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
+                                    const uint32_t row = m_idx + m_idx_in_block;
+                                    bool const own = (row >= num_tokens) == odd;
+                                    const uint32_t dst_row = own ? row : (odd ? row + num_tokens : row - num_tokens);
+                                    auto* dst = math::advance_ptr<float4>(pair_partials,
+                                        (static_cast<uint64_t>(dst_row) * kHidden + n_idx) * sizeof(nv_bfloat16)
+                                            + chunk * sizeof(float4));
+                                    *(own ? dst : sym_buffer.map(dst, sym_buffer.rank_idx ^ 1)) = packed;
+                                }
+                                __syncwarp();
+                                continue;
+                            }
+                        }
                         if (warp_idx_in_wg == 0 and cute::elect_one_sync())
                         {
                             const uint32_t row_idx = m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M;
@@ -2121,6 +2157,20 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_decode_mega_
                 cute::tma_store_arrive();
             }
             __syncwarp();
+        }
+
+        if constexpr (kPairReturn)
+        {
+            // The next kernel reads the partner's rows of this rank's partials, stored before the partner's readiness
+            // signal. The combine acquires only the ranks its tokens route to; the cleanup barrier also orders them,
+            // and this acquire keeps the join's order explicit. The last warp has no combine chunk. A timeout traps
+            // like the combine's wait, without a message: a new string shifts every kernel's constants.
+            if (sm_idx == 0 and epilogue_thread_idx == kNumEpilogueThreads - 32)
+            {
+                auto const partner_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx ^ 1);
+                comm::wait_until(
+                    barrier_timeout_seconds, [&]() { return ptx::ld_acq_sys(partner_ready_ptr) == grid_idx; }, []() {});
+            }
         }
     }
 #else

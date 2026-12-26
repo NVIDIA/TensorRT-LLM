@@ -60,17 +60,10 @@ struct ExpertBinding
         constexpr int64_t kInter = Group::kSharedInter;
         c10::cuda::CUDAGuard const deviceGuard(fc1.device());
         auto const peers = validate(buffers, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, eps, timeoutSeconds);
-        auto const check = [&](at::Tensor const& tensor, int64_t height, int64_t width)
-        {
-            TORCH_CHECK(tensor.device() == fc1.device() && tensor.scalar_type() == at::kBFloat16
-                    && tensor.is_contiguous() && tensor.dim() == 2 && tensor.size(0) == height
-                    && tensor.size(1) == width && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 128 == 0,
-                "Expected contiguous, aligned BF16 on ", fc1.device(), " with shape [", height, ", ", width, "]");
-        };
         int64_t const sharedRows = rows * Group::kSharedRowsPerRow;
-        check(x, sharedRows, kHidden);
-        check(up, kInter, kHidden);
-        check(down, kHidden, kInter);
+        checkRows(fc1, x, sharedRows, kHidden);
+        checkRows(fc1, up, kInter, kHidden);
+        checkRows(fc1, down, kHidden, kInter);
         auto const stream = at::cuda::getCurrentCUDAStream(fc1.get_device());
         auto const options = fc1.options().dtype(at::kBFloat16);
         auto out = at::empty({rows, kHidden}, options);
@@ -85,7 +78,54 @@ struct ExpertBinding
         return {out, shared};
     }
 
+    //! `runShared` for a pair: write this rank's half for both ranks' rows `x` into `partials` [2 x rows, kHidden] of
+    //! this rank's workspace (its own rows) and of the partner's (the partner's rows, as the block of this rank), then
+    //! return this rank's weighted BF16 sums.
+    static at::Tensor runPaired(at::TensorList buffers, int64_t rank, at::Tensor const& fc1,
+        at::Tensor const& fc1Scales, at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma,
+        int64_t rows, double eps, int64_t timeoutSeconds, at::Tensor const& x, at::Tensor const& up,
+        at::Tensor const& down, at::Tensor const& partials)
+    {
+        using kernels::kHidden;
+        constexpr int64_t kInter = Group::kSharedInter;
+        c10::cuda::CUDAGuard const deviceGuard(fc1.device());
+        auto const peers = validate(buffers, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, eps, timeoutSeconds);
+        int64_t const sharedRows = rows * Group::kSharedRowsPerRow;
+        checkRows(fc1, x, sharedRows, kHidden);
+        checkRows(fc1, up, kInter, kHidden);
+        checkRows(fc1, down, kHidden, kInter);
+        checkRows(fc1, partials, sharedRows, kHidden);
+        // The partner's partials sit at the same offset of its workspace, past the expert arena.
+        auto const base = reinterpret_cast<uintptr_t>(buffers[rank].const_data_ptr());
+        auto const start = reinterpret_cast<uintptr_t>(partials.const_data_ptr());
+        auto const end = start + static_cast<uintptr_t>(partials.nbytes());
+        auto const input = reinterpret_cast<uintptr_t>(x.const_data_ptr());
+        TORCH_CHECK(start >= base + static_cast<uintptr_t>(Group::layout().bytes)
+                && end <= base + static_cast<uintptr_t>(buffers[rank].numel())
+                && (end <= input || input + static_cast<uintptr_t>(x.nbytes()) <= start),
+            "Pair partials must lie in this rank's workspace past the expert arena, apart from the rows");
+        auto const stream = at::cuda::getCurrentCUDAStream(fc1.get_device());
+        auto const options = fc1.options().dtype(at::kBFloat16);
+        auto out = at::empty({rows, kHidden}, options);
+        auto inter = at::empty({sharedRows, kInter}, options);
+        kernels::SharedOperands const operands{x.const_data_ptr(), up.const_data_ptr(), down.const_data_ptr(),
+            inter.mutable_data_ptr(), partials.mutable_data_ptr()};
+        auto const result = Group::launchShared(peers, rank, fc1.const_data_ptr(), fc1Scales.const_data_ptr(),
+            fc2.const_data_ptr(), fc2Scales.const_data_ptr(), gamma.const_data_ptr<float>(), static_cast<int>(rows),
+            static_cast<float>(eps), static_cast<unsigned>(timeoutSeconds), out.mutable_data_ptr(), operands, stream);
+        TORCH_CHECK(result == cudaSuccess, "Ergo expert launch failed: ", cudaGetErrorString(result));
+        return out;
+    }
+
 private:
+    static void checkRows(at::Tensor const& like, at::Tensor const& tensor, int64_t height, int64_t width)
+    {
+        TORCH_CHECK(tensor.device() == like.device() && tensor.scalar_type() == at::kBFloat16 && tensor.is_contiguous()
+                && tensor.dim() == 2 && tensor.size(0) == height && tensor.size(1) == width
+                && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 128 == 0,
+            "Expected contiguous, aligned BF16 on ", like.device(), " with shape [", height, ", ", width, "]");
+    }
+
     static typename Group::Peers validate(at::TensorList buffers, int64_t rank, at::Tensor const& fc1,
         at::Tensor const& fc1Scales, at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma,
         int64_t rows, double eps, int64_t timeoutSeconds)
