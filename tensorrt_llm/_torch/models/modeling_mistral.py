@@ -3,7 +3,8 @@
 
 import copy
 import dataclasses
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence,
+                    Tuple)
 
 import numpy as np
 import torch
@@ -11,41 +12,32 @@ import torchvision
 from mistral_common.tokens.tokenizers.multimodal import ImageEncoder
 from PIL import Image
 from torch import nn
-from transformers import (
-    AutoProcessor,
-    AutoTokenizer,
-    Mistral3Config,
-    MistralConfig,
-    PretrainedConfig,
-    PreTrainedModel,
-)
+from transformers import (AutoProcessor, AutoTokenizer, Mistral3Config,
+                          MistralConfig, PretrainedConfig, PreTrainedModel)
 from transformers.activations import ACT2FN
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
+from tensorrt_llm._torch.attention.backends.interface import (
+    PositionalEmbeddingParams, RopeParams)
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_pixtral
-from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer
-from tensorrt_llm._torch.models.checkpoints.mistral.weight_mapper import MistralWeightMapper
+from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import \
+    MistralTokenizer
+from tensorrt_llm._torch.models.checkpoints.mistral.weight_mapper import \
+    MistralWeightMapper
 from tensorrt_llm._torch.models.modeling_mistral_large3 import (
-    Mistral3Gate,
-    MistralLarge3ForCausalLM,
-)
+    Mistral3Gate, MistralLarge3ForCausalLM)
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
-    EncoderGroup,
-    MultimodalModelMixin,
-    PreparedLlmInputs,
-    make_multimodal_encoder_model_config,
-)
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _MULTIMODAL_ENV_NAME, _is_mm_disagg
-from tensorrt_llm._torch.models.modeling_utils import (
-    DecoderModel,
-    DecoderModelForCausalLM,
-    _load_weights_impl,
-    filter_weights,
-    register_auto_model,
-)
+    EncoderGroup, MultimodalModelMixin, PreparedLlmInputs,
+    make_multimodal_encoder_model_config)
+from tensorrt_llm._torch.models.modeling_multimodal_utils import (
+    _MULTIMODAL_ENV_NAME, _is_mm_disagg)
+from tensorrt_llm._torch.models.modeling_utils import (DecoderModel,
+                                                       DecoderModelForCausalLM,
+                                                       _load_weights_impl,
+                                                       filter_weights,
+                                                       register_auto_model)
 from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
@@ -55,30 +47,24 @@ from tensorrt_llm._torch.peft.lora.ownership import DecoderLoraOwner
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
-from tensorrt_llm.inputs import (
-    BaseMultimodalDummyInputsBuilder,
-    BaseMultimodalInputProcessor,
-    ContentFormat,
-    ExtraProcessedInputs,
-    MultimodalPlaceholderMetadata,
-    MultimodalPlaceholderPlacement,
-    TextPrompt,
-    register_input_processor,
-)
+from tensorrt_llm.inputs import (BaseMultimodalDummyInputsBuilder,
+                                 BaseMultimodalInputProcessor, ContentFormat,
+                                 ExtraProcessedInputs,
+                                 MultimodalPlaceholderMetadata,
+                                 MultimodalPlaceholderPlacement, TextPrompt,
+                                 register_input_processor)
 from tensorrt_llm.inputs.media_io import convert_image_mode
 from tensorrt_llm.inputs.multimodal import (
-    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
-    MultimodalItemMetadata,
-    MultimodalItemPartition,
-    MultimodalParams,
-)
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
+    MultimodalItemPartition, MultimodalParams)
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from mistral_common.tokens.tokenizers.instruct import InstructTokenizerBase
-    from transformers.models.pixtral.image_processing_pixtral import PixtralImageProcessor
+    from transformers.models.pixtral.image_processing_pixtral import \
+        PixtralImageProcessor
     from transformers.models.pixtral.processing_pixtral import PixtralProcessor
 
     class _PixtralProcessor(PixtralProcessor):
@@ -504,7 +490,8 @@ class MistralCommonImageProcessor:
         """
         from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
         from mistral_common.protocol.instruct.messages import UserMessage
-        from mistral_common.protocol.instruct.request import ChatCompletionRequest
+        from mistral_common.protocol.instruct.request import \
+            ChatCompletionRequest
 
         images = self.image_list(images)
         image_chunks = [
