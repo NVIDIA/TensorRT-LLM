@@ -87,6 +87,16 @@ class Csa2SharedPlan:
     keep: torch.Tensor
 
 
+def has_full_swa_window(
+    segs: list[tuple[int, int, int, int]], window: int, read_floor: int
+) -> bool:
+    """Check readable history on the host. Staging also reserves rows below the recovery floor."""
+    if len(segs) != 1:
+        return False
+    begin, end, _, span = segs[0]
+    return span - (end - begin) - read_floor >= window - 1
+
+
 def _host_layout(segs, nreq: int, n: int, window: int, ratio: int) -> Dict[str, np.ndarray]:
     """The plan's host arrays (vectorised over requests)."""
     lens, spans, first = (np.zeros(nreq, dtype=np.int64) for _ in range(3))

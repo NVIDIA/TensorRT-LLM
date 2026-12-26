@@ -458,6 +458,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     # Compute-tile metadata only: the shared converted-KV plan of an eager
     # context phase, or None for independent-query staging.
     shared_plan: CSA2SharedKVPlan | None = None
+    csa2_full_swa_window: bool = False
     # Compute-tile metadata only: the decoded MAIN bank of an eager PrimTS
     # context phase, or None to decode each selected row inside the kernel.
     prims_ts_main_bank: CSA2PrimsTSMainBank | None = None
@@ -2738,6 +2739,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 for start, floor in zip(replay_starts, self._csa2_pending_swa_floors)
             ]
             del self._csa2_pending_swa_floors
+        # A cold prefix clusters partial windows on a few CTAs under contiguous scheduling.
+        self.csa2_full_swa_window = (
+            self.num_contexts == 1 and int(starts[0]) - int(replay_starts[0]) >= _SWA_TILE - 1
+        )
         self.csa2_replay_signature = (
             None
             if replay is None

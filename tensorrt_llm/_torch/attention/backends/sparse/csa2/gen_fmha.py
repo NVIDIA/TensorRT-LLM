@@ -32,8 +32,8 @@ def gen_fmha_device_supported(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) == (10, 3)
 
 
-def _gen_fmha_sm103_op_supported(device_index: int) -> bool:
-    """Whether the precompiled SM103 exact-softmax ``csa2_sparse_gen_fmha`` op is available.
+def sm103_engine_supported(device_index: int) -> bool:
+    """Whether the SM103 exact-softmax engine shared by context and generation is available.
 
     Relies on the C++ per-(device, CUDA context generation) cache rather than a duplicate Python cache.
     """
@@ -160,7 +160,7 @@ def _can_use_sm103_op(
     but the native epilogue rejects (16B-only ``out_fp8`` or 4B-only ``rope_table``).
     C++ ``TORCH_CHECK`` validates all other operands so invalid inputs fail closed.
     """
-    if not _gen_fmha_sm103_op_supported(device_index):
+    if not sm103_engine_supported(device_index):
         return False
     if mxfp8 is not None:
         out_fp8, _out_scale, _positions, rope_table = mxfp8

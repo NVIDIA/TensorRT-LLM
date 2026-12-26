@@ -937,6 +937,174 @@ def _ref_attention_fp32(
     return out_fp32, out_e4m3p
 
 
+def _require_sm103_context_mxfp8() -> None:
+    if not torch.cuda.is_available() or not gen_fmha.sm103_engine_supported(
+        torch.cuda.current_device()
+    ):
+        pytest.skip("Requires the native SM103 CSA2 image")
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("tokens", [127, 128])
+def test_sm103_context_mxfp8_scale_boundaries(tokens: int) -> None:
+    """Zero logit scale still masks padding. Tiny outputs follow the native block-32 quantizer."""
+    _require_sm103_context_mxfp8()
+    bank, q, idx, lens, bmm1, bmm2, _ = _sm103_exact_inputs(tokens, 128, 520)
+    pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    cs = torch.zeros(tokens, 2, 32, device="cuda")
+    cs[:, 0].fill_(1)
+    data = torch.empty((8, tokens, 4096), device="cuda", dtype=q.dtype)
+    sf = torch.empty(8 * 128 * 128, device="cuda", dtype=torch.uint8)
+    ctx = torch.ops.trtllm.csa2_sparse_context
+    # All valid scores are zero. The ordinary scale and zero scale must give identical probabilities.
+    q.zero_()
+    ctx(bank, q, None, idx, lens, bmm1, bmm2, None, data, sf, pos, cs)
+    ref_data, ref_sf = data.clone(), sf.clone()
+    ctx(bank, q, None, idx, lens, bmm1.zero_(), bmm2, None, data, sf, pos, cs)
+    assert torch.equal(data.view(torch.uint8), ref_data.view(torch.uint8))
+    assert torch.equal(sf, ref_sf)
+
+    def check_single_key(expected_row: torch.Tensor) -> None:
+        expected = expected_row.to(torch.bfloat16).repeat(tokens, 8)
+        ref_data, ref_sf = torch.ops.trtllm.mxfp8_quantize(expected, True)
+        assert torch.equal(data.view(torch.uint8), ref_data.view(torch.uint8).expand_as(data))
+        assert torch.equal(sf.view(8, -1), ref_sf.expand(8, -1))
+
+    idx.fill_(1)
+    lens.fill_(1)
+    # The sink dominates, but the final scaled value is representable. Compute it in FP64.
+    bank[1].fill_(448.0)
+    bmm1.copy_(bmm1.new_tensor([2.0, 2.0 * math.log2(math.e)]))
+    bmm2.fill_(2.0**110)
+    sinks = bmm1.new_full((HEADS,), 90.0)
+    ctx(bank, q, None, idx, lens, bmm1, bmm2, sinks, data, sf, pos, cs)
+    check_single_key(torch.full((DIM,), 448.0 * 2.0**110 / (1 + math.exp(90)), device="cuda"))
+
+    # Without a sink, a single key returns V even when its scaled logit exceeds 2**27.
+    q.fill_(448.0)
+    bank[1, 502:].fill_(416.0)
+    bmm2.fill_(1.0)
+    ctx(bank, q, None, idx, lens, bmm1, bmm2, None, data, sf, pos, cs)
+    check_single_key(bank[1])
+
+    # Straddle the UE8M0 code 0/1 and 1/2 boundaries with exactly representable BF16 values.
+    values = torch.tensor([0, 1, 3.5, 3.75, 7, 7.5, 8, 16], device="cuda") / 4
+    row = values.repeat_interleave(32).repeat(2)
+    row[63::32] = -(2.0**-9)  # A subnormal BF16 component in a block with a normal maximum.
+    bank[1].copy_(row)
+    bmm2.fill_(2.0**-118)
+    q.zero_()
+    ctx(bank, q, None, idx, lens, bmm1.zero_(), bmm2, None, data, sf, pos, cs)
+    check_single_key(row * bmm2)
+
+
+@torch.inference_mode()
+def test_sm103_context_full_pv_reuse() -> None:
+    """Reuse both PV completion phases and compare with the BF16-query schedule."""
+    _require_sm103_context_mxfp8()
+    tokens = (
+        2 * torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count + 1
+    )
+    bank, q, idx, lens, bmm1, bmm2, sinks = _sm103_exact_inputs(tokens, 640, 523)
+    pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    cs = torch.randn(tokens, 2, 32, device="cuda")
+    ctx = torch.ops.trtllm.csa2_sparse_context
+    data = torch.empty((8, tokens, 4096), device="cuda", dtype=q.dtype)
+    sf = torch.empty((8, 32, (tokens + 3) // 4 * 4), device="cuda")
+    ref_data, ref_sf = torch.empty_like(data), torch.empty_like(sf)
+    unit = torch.ones(1, device="cuda")
+    ctx(bank, q.bfloat16(), unit, idx, lens, bmm1, bmm2, sinks, ref_data, ref_sf, pos, cs)
+    ctx(bank, q, None, idx, lens, bmm1, bmm2, sinks, data, sf, pos, cs)
+    assert torch.equal(data.view(torch.uint8), ref_data.view(torch.uint8))
+    assert torch.equal(sf, ref_sf)
+
+
+@torch.inference_mode()
+def test_sm103_context_swa_ring() -> None:
+    """Check the sliding window against independent, short launches with the same projection."""
+    _require_sm103_context_mxfp8()
+    # Reach the first reuse after the 32-query reset on every CTA and exercise scale padding.
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    tokens = max(3072, 36 * sms) + 1
+    bank, q, idx, lens, bmm1, bmm2, sinks = _sm103_exact_inputs(tokens, 128, 521)
+    pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    gen = torch.Generator(device="cuda").manual_seed(522)
+    cs = torch.randn(tokens, 2, 32, device="cuda", generator=gen)
+    # Slide through an irregular bank. A changed middle key must invalidate all reuse of that row.
+    rows = torch.randint(
+        1, bank.size(0), (tokens + 127,), device="cuda", dtype=torch.int32, generator=gen
+    )
+    rows[127] = idx[0, -1]  # Keep the spiky key in the first sliding window.
+    idx.copy_(rows.unfold(0, 128, 1))
+    idx[17::37, 70] = -1
+    lens[19::43] = 0
+    lens[21::47] = 91
+    ctx = torch.ops.trtllm.csa2_sparse_context
+    data = torch.empty((8, tokens, 4096), device="cuda", dtype=q.dtype)
+    scales = torch.empty((8, 32, (tokens + 3) // 4 * 4), device="cuda")
+    mx = torch.empty_like(data)
+    sf = torch.empty(8 * ((tokens + 127) // 128) * 128 * 128, device="cuda", dtype=torch.uint8)
+
+    def run() -> None:
+        args = (bank, q, None, idx, lens, bmm1, bmm2, sinks)
+        ctx(*args, data, scales, pos, cs, full_swa_window=True)
+        ctx(*args, mx, sf, pos, cs)
+
+    def check() -> None:
+        for start in range(0, tokens, 1024):
+            stop = min(start + 1024, tokens)
+            part = slice(start, stop)
+            ref = torch.empty_like(data[:, part])
+            scale = torch.empty_like(scales[:, :, start : (stop + 3) // 4 * 4])
+            ctx(
+                bank,
+                q[part],
+                None,
+                idx[part],
+                lens[part],
+                bmm1,
+                bmm2,
+                sinks,
+                ref,
+                scale,
+                pos[part],
+                cs,
+            )
+            assert torch.equal(data[:, part].view(torch.uint8), ref.view(torch.uint8))
+            assert torch.equal(scales[:, :, start : start + scale.size(2)], scale)
+        # Use the same stable softmax with a separate BF16 output, inverse RoPE and quantizer.
+        # Context clamps empty rows to one key. Decode otherwise returns zero for these rows.
+        bf16 = torch.empty_like(q, dtype=torch.bfloat16)
+        torch.ops.trtllm.csa2_sparse_gen_fmha(
+            bank, q, idx, lens.clamp_min(1), bmm1, bmm2, sinks, bf16
+        )
+        torch.ops.trtllm.mla_rope_inplace(bf16, pos, cs, HEADS, 448, 64, True, False)
+        pairs = [
+            torch.ops.trtllm.mxfp8_quantize(group.contiguous(), True)
+            for group in bf16.view(tokens, 8, 4096).unbind(1)
+        ]
+        expected = torch.stack([pair[0] for pair in pairs])
+        expected_sf = torch.cat([pair[1] for pair in pairs])
+        assert torch.equal(mx.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(sf, expected_sf)
+
+    run()
+    check()
+    # Both schedules produce the same bytes. Check the kRing template argument as well.
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        run()
+        torch.cuda.synchronize()
+    kernels = [event.key for event in prof.key_averages() if "csa2Sm103Swa2EpiKernel" in event.key]
+    assert any(",false,true>" in name.replace(" ", "") for name in kernels), kernels
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    idx.copy_(pos[:, None] % 64 + pos[:128] + 1)
+    lens.fill_(128)
+    graph.replay()
+    check()
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or not gen_fmha.gen_fmha_device_supported(torch.cuda.current_device()),
@@ -1001,6 +1169,7 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     ref_fp32, ref_e4m3p = _ref_attention_fp32(
         bank, q[check_rows], idx[check_rows], lens[check_rows], sinks
     )
+    assert _snr_db(ctx_out[check_rows], ref_e4m3p) > 45.0
     assert _snr_db(dec_out[check_rows], ref_e4m3p) > 45.0
     assert _snr_db(dec_out[check_rows], ref_fp32) >= _snr_db(ref[check_rows], ref_fp32) - 0.1
     assert _snr_db(ctx_out, ref) > 100.0
@@ -1027,6 +1196,12 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     # Unselected bank[0] = NaN must not poison partial-tile outputs (padding repeats first live key).
     bank_nan = bank.clone()
     bank_nan[0].view(torch.uint8).fill_(0x7F)  # E4M3 NaN
+    ctx_nan = torch.empty_like(ctx_fp8)
+    ctx_nan_s = torch.empty_like(ctx_s)
+    ctx_op(bank_nan, q, None, idx, lens, bmm1, bmm2, sinks, ctx_nan, ctx_nan_s, pos, cs)
+    assert torch.equal(ctx_nan.view(torch.uint8), ctx_fp8.view(torch.uint8))
+    assert torch.equal(ctx_nan_s, ctx_s)
+
     dec_nan = torch.empty_like(dec_out)
     gen_op(bank_nan, q, idx, lens, bmm1, bmm2, sinks, dec_nan)
     torch.cuda.synchronize()
@@ -1415,7 +1590,7 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
 
             # Pure CuTe fallback must also reject padded BF16, empty rope_table, negated/CPU sinks,
             # strided lens, and aliased MXFP8 outputs without launching CuTe.
-            mp.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _dev: False)
+            mp.setattr(gen_fmha, "sm103_engine_supported", lambda _dev: False)
             with pytest.raises(ValueError, match="packed contiguous BF16"):
                 gen_fmha.validate_gen_fmha_output(
                     q, tokens, HEADS, pad_view, fake_meta, sinks=sinks
