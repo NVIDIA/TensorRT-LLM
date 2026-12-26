@@ -2088,8 +2088,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self.new_async_requests.saving[req.request_id] = req
             req.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
 
-        if self.enable_attention_dp:
-            self.scheduler_output_manager.reset_request(req.request_id)
+        self.scheduler_output_manager.reset_request(req.request_id)
 
         return saving_async
 

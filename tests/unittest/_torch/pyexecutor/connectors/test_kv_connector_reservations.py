@@ -497,3 +497,14 @@ def test_get_finished_joins_the_allgather_before_raising(manager, monkeypatch, o
     with pytest.raises(RuntimeError, match=expected):
         manager.get_finished()
     assert [failed for _, _, failed in gathered] == [own_fails]
+
+
+def test_request_finished_clears_scheduler_output_state_without_attention_dp(manager, req):
+    assert not manager.enable_attention_dp
+    manager.scheduler_output_manager.requests[req.request_id] = object()
+    manager.scheduler_output_manager.external_loads[req.request_id] = 64
+
+    assert not manager.request_finished(req, [0, 1])
+
+    assert req.request_id not in manager.scheduler_output_manager.requests
+    assert req.request_id not in manager.scheduler_output_manager.external_loads
