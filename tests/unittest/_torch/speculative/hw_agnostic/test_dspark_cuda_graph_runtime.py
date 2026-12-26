@@ -311,6 +311,7 @@ def test_decoder_selects_confidence_graph_subclass_only_when_enabled(
         enable_encoder_decoder_mixed_cuda_graph=False,
         enable_in_graph_sampling=False,
         max_num_tokens=16,
+        num_seq_slots=4,
         use_mrope=False,
         original_max_total_draft_tokens=0,
         enable_attention_dp=False,

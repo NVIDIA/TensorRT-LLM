@@ -125,9 +125,9 @@ Qwen3.5-0.8B, 2B, and 4B, quantized checkpoints such as the FP8 and NVFP4
 variants, the Qwen3.5 MoE vision-language root (which has its own profile
 below), the text-only `Qwen3_5ForCausalLM` root, and the Qwen3-VL roots do not
 match this profile.
-The root sizes its M-RoPE buffers by `max_num_tokens` (and the PP size), and
-`SourceIdentity` hashes every realized buffer shape, so a donor and a receiver
-must use the same `max_num_tokens` to share weights. The vision configuration
+The registered M-RoPE rotary workspace is sized by `max_num_tokens`. Since
+`SourceIdentity` hashes its shape, donor and receiver need the same token limit.
+Each engine owns its per-request M-RoPE deltas. The vision configuration
 is bound by the checkpoint artifact identity and the realized vision parameter
 shapes rather than by the model fingerprint, which hashes the text
 configuration.
