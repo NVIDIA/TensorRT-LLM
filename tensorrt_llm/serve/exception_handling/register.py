@@ -41,7 +41,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from tensorrt_llm.serve._base.errors import DialectNeutralError, ServingError, error_body
-from tensorrt_llm.serve.disagg_auth import redact_validation_error, sanitize_opaque_state_text
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+from tensorrt_llm.serve.openai_protocol.common import (
+    summarize_validation_errors,
+    validation_error_envelope,
+)
 
 __all__ = [
     "ANTHROPIC",
@@ -162,20 +166,24 @@ def _renderer_for(
 
 
 def openai_validation_error_renderer(detail_limit: Optional[int] = None) -> ErrorRenderer:
-    """The OpenAI rendering of a request-validation error: 400 with ``{"error": <text>}``.
+    """The OpenAI rendering of a request-validation error: 400 with the OpenAI error envelope.
 
-    ``<text>`` is ``redact_validation_error(exc)``. With ``detail_limit``, a longer text is cut at
-    that many characters and the cut is noted so many validation errors cannot produce an
-    unbounded error body. The aggregated server sets a limit; the disaggregated frontend sets none.
+    Uses ``summarize_validation_errors(exc.errors())`` and ``validation_error_envelope`` so input
+    dumps and rejected discriminator tags are omitted. With ``detail_limit``, a longer summary
+    message is cut at that many characters and the cut is noted.
     """
 
     def render(request: Optional[Request], exc: RequestValidationError) -> Response:
-        detail = redact_validation_error(exc)
-        if detail_limit is not None and len(detail) > detail_limit:
-            detail = detail[:detail_limit] + " ... [truncated %d bytes]" % (
-                len(detail) - detail_limit
+        del request
+        message, param = summarize_validation_errors(exc.errors())
+        message = sanitize_opaque_state_text(message)
+        if param is not None:
+            param = sanitize_opaque_state_text(param)
+        if detail_limit is not None and len(message) > detail_limit:
+            message = message[:detail_limit] + " ... [truncated %d bytes]" % (
+                len(message) - detail_limit
             )
-        return JSONResponse(status_code=400, content={"error": detail})
+        return JSONResponse(status_code=400, content=validation_error_envelope(message, param))
 
     return _renderer_for(RequestValidationError, render)
 
@@ -204,7 +212,9 @@ def _anthropic_error(message: str, status: int) -> Response:
 def _render_anthropic_validation_error(
     request: Optional[Request], exc: RequestValidationError
 ) -> Response:
-    return _anthropic_error(redact_validation_error(exc), 400)
+    del request
+    message, _ = summarize_validation_errors(exc.errors())
+    return _anthropic_error(sanitize_opaque_state_text(message), 400)
 
 
 def _render_anthropic_serving_error(request: Optional[Request], error: ServingError) -> Response:

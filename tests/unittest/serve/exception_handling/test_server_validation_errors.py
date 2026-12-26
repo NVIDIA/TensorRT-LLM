@@ -37,8 +37,12 @@ from test_common.serve.app_factory import AggConfig, DisaggConfig
 from test_common.serve.routes import effective_routes
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.disagg_auth import redact_validation_error, redact_validation_errors
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 from tensorrt_llm.serve.exception_handling.register import ANTHROPIC, OPENAI, dialect_of
+from tensorrt_llm.serve.openai_protocol.common import (
+    summarize_validation_errors,
+    validation_error_envelope,
+)
 
 # threadleak is off: TestClients are created in the test body and closed by the serve_env
 # fixture's teardown, which runs after the leak check.
@@ -58,12 +62,23 @@ AGG_DETAIL_LIMIT = 4096
 KEEP = "today's answer must be kept (status, body and side effects)"
 
 
-def _openai_body(text):
-    return {"error": text}
+def _openai_body(exc):
+    message, param = summarize_validation_errors(exc.errors())
+    message = sanitize_opaque_state_text(message)
+    if param is not None:
+        param = sanitize_opaque_state_text(param)
+    return validation_error_envelope(message, param)
 
 
-def _anthropic_body(text):
-    return {"type": "error", "error": {"type": "invalid_request_error", "message": text}}
+def _anthropic_body(exc):
+    message, _ = summarize_validation_errors(exc.errors())
+    return {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": sanitize_opaque_state_text(message),
+        },
+    }
 
 
 def _absent_collector():
@@ -154,38 +169,33 @@ def test_agg_llm_bodies_and_metrics(serve_env, raised_validation_errors, path, b
 
     response = client.post(path, json=INVALID_BODY)
 
-    text = redact_validation_error(raised_validation_errors[-1])
-    assert (response.status_code, response.json()) == (400, body_of(text)), f"{path}: {KEEP}"
+    exc = raised_validation_errors[-1]
+    assert (response.status_code, response.json()) == (400, body_of(exc)), f"{path}: {KEEP}"
     if metrics == "collector":
         collector.log_request_error.assert_called_once_with(http_code=400)
     else:
         collector.log_request_error.assert_not_called()
 
 
-def test_agg_caps_only_the_openai_validation_text(serve_env, raised_validation_errors):
+def test_agg_bounds_validation_text_for_long_requests(serve_env, raised_validation_errors):
     server = serve_env.build_openai_server(AggConfig())
     client = serve_env.client(server.app)
 
     response = client.post("/v1/chat/completions", json=LONG_INVALID_BODY)
     exc = raised_validation_errors[-1]
     assert "m" * 100 in str(exc.errors())
-    text = redact_validation_error(exc)
-    assert len(text) > AGG_DETAIL_LIMIT, "the long body must make the validation text long"
-    assert "m" * 100 not in text
-    cut = text[:AGG_DETAIL_LIMIT] + " ... [truncated %d bytes]" % (len(text) - AGG_DETAIL_LIMIT)
-    assert (response.status_code, response.json()) == (400, _openai_body(cut)), (
-        f"OpenAI cap: {KEEP}"
-    )
+    expected = _openai_body(exc)
+    assert len(expected["error"]["message"]) <= AGG_DETAIL_LIMIT
+    assert "m" * 100 not in expected["error"]["message"]
+    assert (response.status_code, response.json()) == (400, expected), f"OpenAI summary: {KEEP}"
 
     response = client.post("/v1/messages", json=LONG_INVALID_BODY)
     exc = raised_validation_errors[-1]
     assert "m" * 100 in str(exc.errors())
-    text = redact_validation_error(exc)
-    assert len(text) > AGG_DETAIL_LIMIT
-    assert "m" * 100 not in text
-    assert (response.status_code, response.json()) == (400, _anthropic_body(text)), (
-        f"the Anthropic envelope carries the whole text: {KEEP}"
-    )
+    expected = _anthropic_body(exc)
+    assert len(expected["error"]["message"]) <= AGG_DETAIL_LIMIT
+    assert "m" * 100 not in expected["error"]["message"]
+    assert (response.status_code, response.json()) == (400, expected), f"Anthropic summary: {KEEP}"
 
 
 # ---------------------------------------------------------------------------
@@ -201,24 +211,21 @@ def test_disagg_bodies_counter_and_throttled_log(
     counter = server._perf_metrics_collector.validation_exceptions
     rejected_before = _counter_value(counter)
 
-    # An OpenAI route: the whole text (no cap), counted, logged as the first rejection with
-    # the compact error list rather than the echoed input.
+    # An OpenAI route: summarized envelope, counted, logged as the first rejection with
+    # the bounded summary rather than the echoed input.
     response = client.post("/v1/chat/completions", json=LONG_INVALID_BODY)
     exc = raised_validation_errors[-1]
     assert "m" * 100 in str(exc.errors())
-    text = redact_validation_error(exc)
-    assert len(text) > AGG_DETAIL_LIMIT
-    assert (response.status_code, response.json()) == (400, _openai_body(text)), (
-        f"OpenAI body: {KEEP}"
-    )
+    expected = _openai_body(exc)
+    assert (response.status_code, response.json()) == (400, expected), f"OpenAI body: {KEEP}"
     assert _counter_value(counter) == rejected_before + 1
     warnings = _validation_warnings(warning_records)
     assert len(warnings) == 1, warnings
-    expected_brief = redact_validation_errors(exc, limit=8)
+    expected_brief = expected["error"]["message"]
     assert f"[validation] POST /v1/chat/completions 400 (n=1): {expected_brief}" in warnings[0], (
         warnings
     )
-    assert "m" * 100 not in warnings[0], "the log carries the error list, not the echoed input"
+    assert "m" * 100 not in warnings[0], "the log carries the bounded summary, not the echoed input"
 
     # Throttled: the 1000th rejection is logged, the 1001st is not.
     server._val_err_n = 999
@@ -234,8 +241,8 @@ def test_disagg_bodies_counter_and_throttled_log(
     # Anthropic rejection neither logs nor advances that counter.
     server._val_err_n = 0
     response = client.post("/v1/messages", json=INVALID_BODY)
-    text = redact_validation_error(raised_validation_errors[-1])
-    assert (response.status_code, response.json()) == (400, _anthropic_body(text)), (
+    exc = raised_validation_errors[-1]
+    assert (response.status_code, response.json()) == (400, _anthropic_body(exc)), (
         f"Anthropic body: {KEEP}"
     )
     assert _counter_value(counter) == rejected_before + 4

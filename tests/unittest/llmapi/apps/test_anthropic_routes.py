@@ -258,9 +258,9 @@ def test_malformed_known_block_is_a_400_against_its_own_type(block, tag, field, 
     the adapter's dispatch on `type`, and raise AttributeError on an attribute
     the block never had -- a 500 for a plain client error.
 
-    Errors carry `loc` as a tuple, so the tag and field appear adjacent. The
-    400 and the Anthropic envelope come from the server's own validation
-    handler, which the real app carries.
+    The error names the block's location in the body, so the tag and then
+    the field appear in it as path segments. The 400 and the Anthropic envelope
+    come from the server's own validation handler, which the real app carries.
     """
     with isolated_serve_env(tmp_path) as env:
         client, core = _route_client(env, "standard", _chat_response())
@@ -273,9 +273,9 @@ def test_malformed_known_block_is_a_400_against_its_own_type(block, tag, field, 
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
     message = response.json()["error"]["message"]
-    assert f"'{tag}', '{field}'" in message
+    assert f".{tag}.{field}'" in message
     # The catch-all must not have absorbed it; that is the regression itself.
-    assert "'unknown'," not in message
+    assert ".unknown." not in message
     core.assert_not_awaited()
 
 

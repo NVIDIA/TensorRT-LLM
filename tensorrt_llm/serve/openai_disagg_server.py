@@ -59,8 +59,6 @@ from tensorrt_llm.serve.conversation_id import (extract_subagent_parent_id,
 from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
 from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
                                             redact_response_opaque_state,
-                                            redact_validation_error,
-                                            redact_validation_errors,
                                             sanitize_opaque_state_text)
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
@@ -77,6 +75,8 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest, ChatCompletionResponse, CompletionRequest,
     ConversationParams, ErrorResponse, ResponsesRequest, UCompletionRequest,
     UCompletionResponse, ensure_request_chat_template_allowed)
+from tensorrt_llm.serve.openai_protocol.common import \
+    summarize_validation_errors
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
@@ -509,16 +509,14 @@ class OpenAIDisaggServer:
         # flooding the event loop when every request fails identically.
         self._val_err_n += 1
         if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
-            sanitized_detail = redact_validation_error(exc)
-            projected = redact_validation_errors(exc, limit=8)
-            brief: list[dict[str, object]] | str = (
-                projected if projected is not None else
-                sanitized_detail[:500].translate(_LOG_CONTROL_CHARACTERS))
+            message, _ = summarize_validation_errors(exc.errors())
+            sanitized = sanitize_opaque_state_text(message).translate(
+                _LOG_CONTROL_CHARACTERS)
             method = request.method.translate(_LOG_CONTROL_CHARACTERS)
             path = request.url.path.translate(_LOG_CONTROL_CHARACTERS)
             logger.warning(
                 f"[validation] {method} {path} 400 "
-                f"(n={self._val_err_n}): {brief}")
+                f"(n={self._val_err_n}): {sanitized}")
 
     def _install_routes(self, app: FastAPI) -> None:
         self.app = app
