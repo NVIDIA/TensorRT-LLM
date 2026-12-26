@@ -95,7 +95,9 @@ def test_balanced_slots(
     tokens = cell.spec["tokens"]
     replicas = cell.spec.get("replicas")
     device = torch.device("cuda", torch.cuda.current_device())
-    plan = BalancedSlotPlan.build(device, replicas is not None)
+    # Like the TEP8 generation target, the plan for eight-row tiles uses the full carveout.
+    short = replicas is not None and tokens <= 36
+    plan = BalancedSlotPlan.build(device, replicas is not None, carveout=100 if short else 0)
     rng = torch.Generator(device=device).manual_seed(cell.seed_base())
     ids = torch.randn(tokens, 256, device=device, generator=rng).topk(8).indices.int()
     table, tile = None, 16

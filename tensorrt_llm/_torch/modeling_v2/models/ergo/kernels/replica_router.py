@@ -27,6 +27,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch.kernels.blackwell.utils import set_smem_carveout
+
 EXPERTS = 256
 TOP_K = 8
 NCAND = 8
@@ -1067,22 +1069,25 @@ _BalancedSlots.kernel.set_name_prefix(
 
 @dataclass(frozen=True)
 class BalancedSlotPlan:
-    """Compile once per paged TP8 decoder before graph capture."""
+    """Compile on the paged TP8 decoder before graph capture."""
 
     launch: Callable
     dynamic: bool = False
 
     @classmethod
-    def build(cls, device: torch.device, dynamic: bool = False) -> "BalancedSlotPlan":
+    def build(
+        cls, device: torch.device, dynamic: bool = False, carveout: int = 0
+    ) -> "BalancedSlotPlan":
+        """`carveout`: shared-memory carveout percent of the CTA (0: the driver's choice)."""
         with torch.cuda.device(device):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             z = Int64(0)
-            return cls(
-                cute.compile(
-                    _BalancedSlots(dynamic), z, z, z, z, Int32(1), Int32(0), Int32(16), stream
-                ),
-                dynamic,
+            launch = cute.compile(
+                _BalancedSlots(dynamic), z, z, z, z, Int32(1), Int32(0), Int32(16), stream
             )
+            if carveout:
+                set_smem_carveout(launch, carveout)
+            return cls(launch, dynamic)
 
     def run(
         self,
