@@ -197,6 +197,9 @@ public:
 
     void destroy();
 
+    //! Retire staged write-behind pages on disk pool groups that currently have no live slot owners.
+    void discardUnusedDiskStaging();
+
     //! A fresh Page::visitStamp value; callers hold the manager's exclusive API lock.
     uint64_t nextVisitStamp() noexcept
     {
@@ -673,6 +676,13 @@ private:
     //! The same floor for a level that exists, reading its sizes, grain, second budget and
     //! slot floors off it.
     [[nodiscard]] size_t minQuotaForLevel(CacheLevel level) const;
+
+    //! Minimum physical GPU bytes the hot tier needs for `config` (summed across effective
+    //! locality domains), using the exact same pool grouping, sparse-pool exclusion,
+    //! constraint/SWA/fixed-slot floors, and per-pool rounding as construction, with zero
+    //! pool allocations or CUDA calls.
+    [[nodiscard]] static size_t hotTierMinQuotaBytes(
+        KVCacheManagerConfig const& config, size_t granularity = 0, int numLocalityDomains = 1);
 
     //! Slot counts `quota` buys at `ratio`, for a level that exists. Fixed hot-tier groups keep
     //! their fixed slot count.

@@ -479,14 +479,15 @@ allowed, but the options below that involve the host tier then have no effect.
 `disk_prefetch_num_reqs` starts copying the disk-resident prefix blocks of that many queued context
 requests to host memory ahead of time (0 disables it; it requires block reuse).
 
-Four prototype options reduce the cost of disk I/O. The first three are off by default:
+Five prototype options reduce the cost of disk I/O. Four of them are off by default:
 
 | Option | Effect |
 |---|---|
-| `disk_io_threads` | Runs disk reads and writes on this many worker threads instead of in a CUDA host callback, so several transfers proceed at once and a restore does not wait behind an eviction write. Reads are served first, then eviction writes, then background (write-through) writes; a write that has waited too long is served ahead of that order. Range 0-256. |
+| `disk_io_threads` | Runs disk reads and writes on this many worker threads instead of in a CUDA host callback, so several transfers proceed at once and a restore does not wait behind an eviction write. Queue priority serves write-behind staging copies and overdue writes first, then reads, then eviction writes and flushes, then background (write-through) writes. Range 0-256. The optional environment variable `TLLM_KV_DISK_IO_MAX_WRITE_THREADS` (non-negative integer, default `0` = unlimited; invalid values log a warning and fall back to `0`) caps concurrent physical disk writers; setting `0 < cap < disk_io_threads` keeps workers available for reads. |
 | `disk_keep_copy_after_restore` | When a block is restored from disk, its disk copy is kept. If the block is evicted to disk again, it takes that copy back instead of being written again. |
 | `disk_write_through` | When a block is evicted from GPU to host memory, it is also copied to disk in the background, so its later host-to-disk eviction writes nothing. These copies use free disk space only: on a full disk the copy is skipped and the block is written when it is evicted, as without this option. If the block is evicted to disk while its copy is still being written, the eviction takes the copy and waits for that write, which then runs ahead of other background writes, instead of writing the block again. Requires `disk_io_threads` > 0 and a host tier (`host_cache_size` > 0); without a host tier it is turned off with a warning. |
 | `disk_protected_copy_fraction` | Share of the disk tier, 0.0-1.0 (default 1.0), that the copies kept by the two options above may hold ahead of blocks whose only copy is on disk. See below. |
+| `disk_write_behind_mib` | Process-wide host memory budget, in MiB (0 to 1,048,576; default 0 = disabled), for asynchronous disk write-behind staging. Evictions from host memory to disk copy as many leading pages of each batch as fit in the remaining quota into staged host buffers so host slots can be reused without waiting for disk writes to finish when the whole batch fits; any remaining pages fall back to direct disk writes and the mixed batch shares one completion barrier, so input host buffers are released only after the direct suffix also completes. The first positive value sets the process cap for the process lifetime; later positive instances share it up to `min(declared, cap)`, idle staging buffers may remain pooled while positive-quota instances are live, and instances with `0` bypass write-behind. Requires `disk_cache_size` > 0, `disk_io_threads` > 0, and an explicit non-negative `host_cache_size`. |
 
 `disk_keep_copy_after_restore` and `disk_write_through` are independent; either can be used alone. They act
 only on blocks that are fully computed and reusable, so they have no effect when block reuse is disabled.
@@ -514,6 +515,23 @@ value is ignored).
 
 Setting any of these options to a non-default value without `disk_cache_size` > 0, or with KV cache manager
 V1, is rejected, and `disk_write_through` without `disk_io_threads` > 0 is rejected.
+
+**Failure handling and container memory limits.** The disk tier separates recoverable preflight
+rejections from fatal storage corruption: reading a page already marked failed raises
+`DiskPageFailedError` without poisoning a healthy manager, whereas fatal invariant or I/O
+corruption latches a process-wide `CorruptedError`. Within a microbatch, `PyExecutor` uses its
+per-step TP/CP vote and PP poison relay to detect disk faults before publishing responses or
+starting disaggregated KV transfers. Failures detected later during finalization or request
+release still block unpublished responses, but cannot retract responses already delivered to
+callers (there is no cross-PP atomic publish guarantee). Symmetric ordinary forward errors follow
+the normal per-batch error path, while asymmetric rank-local fatal failures may terminate the
+worker (including watchdog hard-kill controlled by `TLLM_RANK_CRASH_HARD_KILL_GRACE` when peers
+diverge). In-flight disaggregated KV transfers are not guaranteed to return normal per-request
+errors if a peer fails and rely on transfer timeouts, watchdogs, or caller health checks. When
+`disk_write_behind_mib` > 0 runs inside a private cgroup namespace or bind-mounted cgroup view
+where parent limits are not directly visible, admission fails closed on any provably tighter or
+unreadable limit and otherwise enforces all visible cgroup and node headroom; the deployment is
+responsible for ensuring sufficient headroom in hidden ancestor cgroups.
 
 ```yaml
 kv_cache_config:

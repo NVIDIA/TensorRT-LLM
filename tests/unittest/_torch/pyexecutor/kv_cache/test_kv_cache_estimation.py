@@ -3458,6 +3458,9 @@ def test_indexer_reserve_uses_estimated_max_seq_len() -> None:
 
 def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     """KVCacheManagerV2 estimation manager expands in place without teardown/rebuild."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        _unregister_live_host_tier_quota,
+    )
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         CACHE_LEVEL1,
@@ -3519,6 +3522,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         mgr.impl = SimpleNamespace(
             resize=Mock(side_effect=_resize),
             get_quota=lambda level: quotas[level],
+            committed_bytes=lambda level: quotas[level],
             clear_reusable_blocks=Mock(),
             clamp_max_seq_len_for_mem=lambda _bs, upper: upper,
         )
@@ -3588,6 +3592,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     mgr._prepare_page_table_tensor.assert_called_once_with(4)
     mgr.check_invalid_values_in_kv_cache.assert_called_once_with(fill_with_zero=True)
     mgr.shutdown.assert_not_called()
+    _unregister_live_host_tier_quota(mgr)
 
     # 2b. Integrated GPU auto host tier sizing does not double-charge gpu_quota
     #     and credits back the resident host allocation before sizing.
@@ -3610,6 +3615,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         igpu_mgr.expand_from_estimation(igpu_cfg, max_seq_len=2048)
     expected_igpu_host = int(((32 << 30) + (64 << 20)) * 0.5)
     igpu_mgr.impl.resize.assert_any_call(CACHE_LEVEL1, expected_igpu_host)
+    _unregister_live_host_tier_quota(igpu_mgr)
 
     # 2c. Host-resize rejection after successful GPU growth restores both GPU and
     #     host quotas, keeps estimation mode enabled, returns False (so caller
@@ -3747,7 +3753,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         kv_cache_compression_config=None,
         kv_cache_config=SimpleNamespace(kv_events_config=None),
     )
-    creator._kv_cache_config = base_cfg
+    creator._kv_cache_config = base_cfg.model_copy(update={"host_cache_size": 0})
     creator._fp8_ctx_mla_kv_len_cap = 4096
     creator._max_seq_len = 256
     creator._warn_if_admitted_concurrency_outruns_graph_capture = Mock()

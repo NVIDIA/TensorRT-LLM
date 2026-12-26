@@ -520,22 +520,30 @@ class Distributed(ABC):
         gathered = self.tp_allgather(vec.tolist(), small_payload=True)
         return np.asarray(gathered, dtype=np.int64).reshape(len(gathered), -1)
 
-    def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
         """All-gather a fixed-size int64 vector across the CP group; rows are
-        ordered by CP rank."""
+        ordered by CP rank. ``prefer_cpu`` keeps it on the CPU transport."""
         vec = np.asarray(values, dtype=np.int64).reshape(-1)
         gathered = self.cp_allgather(vec.tolist(), small_payload=True)
         return np.asarray(gathered, dtype=np.int64).reshape(len(gathered), -1)
 
-    def tp_cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def tp_cp_allgather_int64(self,
+                              values: ArrayLike,
+                              *,
+                              prefer_cpu: bool = False) -> np.ndarray:
         """Fixed-size int64 all-gather across TP x CP; rows are ordered like
         :meth:`tp_cp_allgather` (tp-major, cp-minor)."""
         vec = np.asarray(values, dtype=np.int64).reshape(-1)
         n = vec.size
         if self.cp_size > 1:
-            vec = self.cp_allgather_int64(vec).reshape(-1)
+            vec = (self.cp_allgather_int64(vec, prefer_cpu=True)
+                   if prefer_cpu else self.cp_allgather_int64(vec)).reshape(-1)
         if self.tp_size > 1:
-            vec = self.tp_allgather_int64(vec).reshape(-1)
+            vec = (self.tp_allgather_int64(vec, prefer_cpu=True)
+                   if prefer_cpu else self.tp_allgather_int64(vec)).reshape(-1)
         return vec.reshape(-1, n)
 
     def broadcast_int64(self,
@@ -1335,7 +1343,11 @@ class MPIDist(Distributed):
         with self._record_mpi("tp_allgather_int64", "tp", payload=values):
             return self._allgather_int64_comm(self.tp_comm, values)
 
-    def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        # prefer_cpu is a no-op here: MPI buffer collectives are host-side.
         with self._record_mpi("cp_allgather_int64", "cp", payload=values):
             return self._allgather_int64_comm(self.cp_comm, values)
 
@@ -2247,6 +2259,31 @@ class TorchDist(Distributed):
                                    obj,
                                    group=self.mapping.cp_group_pg)
             return output_list
+
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        """Fixed-size int64 CP all-gather; see :meth:`tp_allgather_int64`."""
+        if prefer_cpu:
+            vote_pg = None
+        else:
+            vote_pg = self._cuda_obj_pg("cp")
+            if vote_pg is None:
+                return super().cp_allgather_int64(values)
+        vec = torch.from_numpy(
+            np.ascontiguousarray(
+                np.asarray(values, dtype=np.int64).reshape(-1)))
+        if vote_pg is None:
+            rows = [
+                torch.empty_like(vec)
+                for _ in range(self.mapping.cp_group_pg.size())
+            ]
+            dist.all_gather(rows, vec, group=self.mapping.cp_group_pg)
+        else:
+            rows = self._cuda_allgather_cpu_tensor(vec, vote_pg)
+        return torch.stack(rows).numpy().astype(np.int64, copy=False).reshape(
+            len(rows), -1)
 
     @log_op
     def pp_allgather(self, obj):

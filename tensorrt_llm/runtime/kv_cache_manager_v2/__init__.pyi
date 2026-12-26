@@ -51,6 +51,9 @@ class CuError(Exception):
 
     error_code: Any
 
+class DiskPageFailedError(CuError):
+    """Synchronous preflight rejected a disk read whose source page is already known failed."""
+
 class OutOfMemoryError(Exception): ...
 
 class HostOOMError(OutOfMemoryError):
@@ -328,6 +331,7 @@ class DiskCacheTierConfig:
     keep_copy_after_restore: bool = False
     write_through: bool = False
     protected_copy_fraction: float = 1.0
+    write_behind_bytes: int = 0
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -2111,6 +2115,11 @@ class KVCacheManager:
         True if the level reached ``quota`` or made progress toward it.
         """
     def get_quota(self, cache_level: CacheLevel) -> int: ...
+    def committed_bytes(self, cache_level: CacheLevel) -> int:
+        """Return resident physical host-payload bytes for a HOST_MEM cache level.
+
+        Raises RuntimeError for levels whose own medium is not HOST_MEM (such as GPU_MEM, DISK, or REMOTE).
+        """
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
     def set_gil_fast_path(self, enabled: bool) -> None: ...
     @property

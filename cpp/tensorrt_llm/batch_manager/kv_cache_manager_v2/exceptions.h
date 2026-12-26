@@ -137,6 +137,13 @@ public:
     {
     }
 
+protected:
+    CuError(CUresult result, std::string message)
+        : std::runtime_error(std::move(message))
+        , errorCode(result)
+    {
+    }
+
 private:
     static std::string makeMessage(CUresult result)
     {
@@ -146,6 +153,28 @@ private:
             errStr = "<Failed to get error string with cuGetErrorString>";
         }
         return "CUDA driver error: " + std::to_string(static_cast<int>(result)) + " (" + errStr + ")";
+    }
+};
+
+// Synchronous preflight rejected a disk read because the source page is already known failed
+// (no in-flight corruption or global poison). Subclass of CuError so callers that catch CuError
+// stay compatible while speculative paths (such as prefetch) can recognize it without swallowing
+// unrelated CUDA driver errors.
+class DiskPageFailedError : public CuError
+{
+public:
+    explicit DiskPageFailedError(CUresult result = CUDA_ERROR_UNKNOWN)
+        : CuError(result, makeMessage(result))
+    {
+    }
+
+private:
+    static std::string makeMessage(CUresult result)
+    {
+        char const* errStr = nullptr;
+        cuGetErrorString(result, &errStr);
+        return "Disk read preflight rejected known-failed KV cache page (CUDA driver error: "
+            + std::to_string(static_cast<int>(result)) + " (" + (errStr ? errStr : "unknown") + "))";
     }
 };
 

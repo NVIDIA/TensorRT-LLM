@@ -84,6 +84,14 @@ CoalescedBuffer = _cpp.CoalescedBuffer
 CacheTier = _cpp.CacheTier
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
+if hasattr(_cpp, "DiskPageFailedError"):
+    DiskPageFailedError = _cpp.DiskPageFailedError
+else:
+
+    class DiskPageFailedError(CuError):
+        """Distinct fallback subclass so catching DiskPageFailedError never catches arbitrary CuError."""
+
+
 CuOOMError = _cpp.CuOOMError
 DiskCacheTierConfig = _cpp.DiskCacheTierConfig
 DiskOOMError = _cpp.DiskOOMError
@@ -326,6 +334,7 @@ __all__ = [
     "AttnLifeCycle",
     "CorruptedError",
     "CuError",
+    "DiskPageFailedError",
     "CuOOMError",
     "DiskOOMError",
     "HostOOMError",

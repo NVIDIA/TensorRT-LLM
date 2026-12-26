@@ -956,27 +956,22 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     static nb::object sResourceBusyError = nb::exception<kv::ResourceBusyError>(m, "ResourceBusyError");
     static nb::object sOutOfPagesError = nb::exception<kv::OutOfPagesError>(m, "OutOfPagesError");
     static nb::object sCuError = nb::exception<kv::CuError>(m, "CuError");
+    static nb::object sDiskPageFailedError = nb::exception<kv::DiskPageFailedError>(m, "DiskPageFailedError", sCuError);
     static nb::object sCorruptedError = nb::exception<kv::CorruptedError>(m, "CorruptedError");
     static nb::object sRemoteMemError = nb::exception<kv::RemoteMemError>(m, "RemoteMemError");
     // Default attribute so the class mirrors the pure-Python CuError surface.
     sCuError.attr("error_code") = nb::none();
+    sDiskPageFailedError.attr("error_code") = nb::none();
 
-    // Translate kv::CuError so the Python instance carries the numeric CUDA
-    // error code (mirrors the pure-Python CuError.error_code). Registered after
-    // the nb::exception<kv::CuError> auto-translator so it is tried first.
+    // Translate kv::CuError (and its subclass kv::DiskPageFailedError) so the Python
+    // instance carries the numeric CUDA error code (mirrors the pure-Python CuError.error_code).
+    // Registered after the nb::exception auto-translators so it is tried first.
     nb::register_exception_translator(
         [](std::exception_ptr const& p, void*)
         {
-            try
+            auto setCuErrorObject = [](nb::object const& excType, kv::CuError const& e)
             {
-                if (p)
-                {
-                    std::rethrow_exception(p);
-                }
-            }
-            catch (kv::CuError const& e)
-            {
-                nb::object inst = sCuError(nb::str(e.what()));
+                nb::object inst = excType(nb::str(e.what()));
                 // Match Python's error_code type (cuda.bindings.driver.CUresult)
                 // when available; fall back to a plain int otherwise.
                 nb::object code;
@@ -991,7 +986,22 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     code = nb::cast(static_cast<int>(e.errorCode));
                 }
                 inst.attr("error_code") = code;
-                PyErr_SetObject(sCuError.ptr(), inst.ptr());
+                PyErr_SetObject(excType.ptr(), inst.ptr());
+            };
+            try
+            {
+                if (p)
+                {
+                    std::rethrow_exception(p);
+                }
+            }
+            catch (kv::DiskPageFailedError const& e)
+            {
+                setCuErrorObject(sDiskPageFailedError, e);
+            }
+            catch (kv::CuError const& e)
+            {
+                setCuErrorObject(sCuError, e);
             }
         });
 
@@ -1822,15 +1832,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("validate", &kv::HostMemBackingConfig::validate) DEF_COPY(kv::HostMemBackingConfig);
 
     nb::class_<kv::DiskCacheTierConfig>(m, "DiskCacheTierConfig")
-        .def(nb::init<size_t, std::string, int, bool, bool, float>(), nb::arg("quota"), nb::arg("path"),
+        .def(nb::init<size_t, std::string, int, bool, bool, float, int64_t>(), nb::arg("quota"), nb::arg("path"),
             nb::arg("num_io_threads") = 0, nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
-            nb::arg("protected_copy_fraction") = 1.0F)
+            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("write_behind_bytes") = int64_t{0})
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
         .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)
         .def_rw("keep_copy_after_restore", &kv::DiskCacheTierConfig::keepCopyAfterRestore)
         .def_rw("write_through", &kv::DiskCacheTierConfig::writeThrough)
         .def_rw("protected_copy_fraction", &kv::DiskCacheTierConfig::protectedCopyFraction)
+        .def_rw("write_behind_bytes", &kv::DiskCacheTierConfig::writeBehindBytes)
         .def_prop_ro("tier", &kv::DiskCacheTierConfig::tier)
         .def("validate", &kv::DiskCacheTierConfig::validate) DEF_COPY(kv::DiskCacheTierConfig);
 
@@ -2514,6 +2525,84 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         "delay_background_disk_writes_for_testing",
         [](double seconds) { kv::delayBackgroundDiskWritesForTesting(seconds); }, nb::arg("seconds"),
         "The async disk I/O pool starts a background write piece only once it has been queued for `seconds`.");
+    mIntrospection.def(
+        "disk_io_write_cap_stats_for_testing",
+        [](bool reset)
+        {
+            kv::DiskIoWriteCapStats const stats = kv::diskIoWriteCapStatsForTesting(reset);
+            nb::dict out;
+            out["threads"] = stats.threads;
+            out["max_writers"] = stats.maxWriters;
+            out["peak_writers"] = stats.peakWriters;
+            out["reads_past_capped_writes"] = stats.readsPastCappedWrites;
+            out["expired_write_holds"] = stats.expiredWriteHolds;
+            return out;
+        },
+        nb::arg("reset") = false, "Return async disk I/O writer concurrency cap statistics.");
+    mIntrospection.def(
+        "set_disk_io_max_write_threads_for_testing",
+        [](size_t maxWriters) { return kv::setDiskIoMaxWriteThreadsForTesting(maxWriters); }, nb::arg("max_writers"),
+        "Set the maximum number of concurrent async disk write workers (0: unlimited).");
+    mIntrospection.def(
+        "hold_disk_write_pieces_for_testing", [](double seconds) { kv::holdDiskWritePiecesForTesting(seconds); },
+        nb::arg("seconds"),
+        "Hold async disk write pieces before writing for up to `seconds` (0: release immediately).");
+    mIntrospection.def(
+        "disk_write_behind_pages_for_testing", []() { return kv::diskWriteBehindPagesForTesting(); },
+        "Number of pages currently held in disk write-behind staging.");
+    mIntrospection.def(
+        "disk_write_behind_stats_for_testing",
+        [](bool reset)
+        {
+            kv::DiskWriteBehindStats const stats = kv::diskWriteBehindStatsForTesting(reset);
+            nb::dict out;
+            out["process_capacity_bytes"] = stats.processCapacityBytes;
+            out["logical_reserved_bytes"] = stats.logicalReservedBytes;
+            out["live_allocated_bytes"] = stats.liveAllocatedBytes;
+            out["allocating_bytes"] = stats.allocatingBytes;
+            out["free_bytes"] = stats.freeBytes;
+            out["releasing_bytes"] = stats.releasingBytes;
+            out["peak_physical_bytes"] = stats.peakPhysicalBytes;
+            out["buffer_allocations"] = stats.bufferAllocations;
+            out["buffer_reuses"] = stats.bufferReuses;
+            out["staged_pages"] = stats.stagedPages;
+            out["failed_pages"] = stats.failedPages;
+            out["tracked_pages"] = stats.trackedPages;
+            out["active_positive_instances"] = stats.activePositiveInstances;
+            out["flush_permanent_failures"] = stats.flushPermanentFailures;
+            out["rejected_failed_reads"] = stats.rejectedFailedReads;
+            return out;
+        },
+        nb::arg("reset") = false, "Return disk write-behind staging, buffer-pool, quota, and failure statistics.");
+    mIntrospection.def(
+        "disk_write_behind_process_capacity_bytes", []() { return kv::diskWriteBehindProcessCapacityBytes(); },
+        "Active process-wide disk write-behind staging cap in bytes (0 when unconfigured or disabled).");
+    mIntrospection.def(
+        "disk_write_behind_host_budget_snapshot",
+        []()
+        {
+            kv::DiskWriteBehindHostBudgetSnapshot const snap = kv::diskWriteBehindHostBudgetSnapshot();
+            nb::dict out;
+            out["process_capacity_bytes"] = snap.processCapacityBytes;
+            out["active_positive_instances"] = snap.activePositiveInstances;
+            out["resident_bytes"] = snap.residentBytes;
+            out["releasing_bytes"] = snap.releasingBytes;
+            out["release_begin_epoch"] = snap.releaseBeginEpoch;
+            return out;
+        },
+        "Return production disk write-behind host-budget snapshot (process cap, active positive instances, physically "
+        "resident bytes excluding in-flight allocating/releasing transient bytes).");
+    mIntrospection.def(
+        "set_disk_write_behind_for_testing", [](size_t bytes) { kv::setDiskWriteBehindForTesting(bytes); },
+        nb::arg("bytes"),
+        "Override the process-wide disk write-behind staging cap in bytes (0: off, resets process cap).");
+    mIntrospection.def(
+        "delay_disk_write_behind_flushes_for_testing",
+        [](double seconds) { kv::delayDiskWriteBehindFlushesForTesting(seconds); }, nb::arg("seconds"),
+        "Delay write-behind flushes by `seconds` (0: no delay).");
+    mIntrospection.def(
+        "wait_for_disk_io_for_testing", []() { kv::waitForDiskIo(); }, nb::call_guard<nb::gil_scoped_release>(),
+        "Wait until the process-wide async disk I/O pool has no queued or running work.");
 
     nb::class_<EventManagerTestBlock>(mIntrospection, "TestBlock").def("close", &EventManagerTestBlock::close);
 
@@ -3051,6 +3140,20 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             return groups;
         },
         nb::arg("manager"), nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>());
+    mIntrospection.def(
+        "level_host_committed_bytes",
+        [](kv::KvCacheManager const& manager, int cacheLevel)
+        { return kv::KvCacheIntrospection::levelHostCommittedBytes(manager, kv::CacheLevel{cacheLevel}); },
+        nb::arg("manager"), nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>(),
+        "Resident HOST_MEM payload bytes held by host-backed pools at `cache_level` (for example "
+        "sparse host-backed pools inside GPU_LEVEL). Never includes GPU, disk, or remote bytes.");
+    mIntrospection.def("gpu_physical_bytes", &kv::KvCacheIntrospection::gpuPhysicalBytes, nb::arg("manager"),
+        nb::call_guard<nb::gil_scoped_release>(),
+        "Total physical GPU VMM bytes currently owned by `manager`'s allocator (mapped + cached).");
+    mIntrospection.def("hot_tier_min_quota_bytes", &kv::KvCacheIntrospection::hotTierMinQuotaBytes, nb::arg("config"),
+        nb::arg("granularity") = size_t{0}, nb::arg("num_domains") = 1, nb::call_guard<nb::gil_scoped_release>(),
+        "Minimum physical GPU bytes required by `config`'s hot tier across effective locality domains, "
+        "computed without allocating pools or calling CUDA.");
     mIntrospection.def(
         "disk_copy_counters",
         [](kv::KvCacheManager& manager)
@@ -3969,6 +4072,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "get_quota",
             [](kv::KvCacheManager const& self, int cacheLevel) { return self.getQuota(kv::CacheLevel{cacheLevel}); },
             nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "committed_bytes",
+            [](kv::KvCacheManager const& self, int cacheLevel)
+            { return self.committedBytes(kv::CacheLevel{cacheLevel}); },
+            nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>(),
+            "Return resident physical host-payload bytes for a HOST_MEM cache level. "
+            "Raises RuntimeError for levels whose own medium is not HOST_MEM (e.g. GPU_MEM, DISK, REMOTE).")
         .def("get_committed_stats", &kv::KvCacheManager::getCommittedStats, nb::call_guard<nb::gil_scoped_release>())
         .def("get_and_reset_iteration_stats",
             [](kv::KvCacheManager& self)

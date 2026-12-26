@@ -55,6 +55,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         CudaStream,
         DataRole,
         DiskCacheTierConfig,
+        DiskPageFailedError,
         GpuCacheTierConfig,
         HostCacheTierConfig,
         IndexTableSpec,
@@ -120,6 +121,7 @@ else:
         CudaStream,
         DataRole,
         DiskCacheTierConfig,
+        DiskPageFailedError,
         GpuCacheTierConfig,
         HostCacheTierConfig,
         IndexTableSpec,
@@ -12414,7 +12416,18 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
             assert req.kv_cache.resume(cast(CudaStream, s.handle))
             self._run_by_block(req)
             req.kv_cache.close()
-        s.take_finish_event()
+        s.take_finish_event().synchronize()
+
+    @staticmethod
+    @contextmanager
+    def _deadlock_watchdog(timeout_s: float = 120.0):
+        import faulthandler
+
+        faulthandler.dump_traceback_later(timeout_s, exit=True)
+        try:
+            yield
+        finally:
+            faulthandler.cancel_dump_traceback_later()
 
     def _run_by_block(self, req: "TestNoBatching.Request", block: int = 32) -> None:
         # run_request with refcheck, but decoding a block of tokens per engine step instead of one: the pages
@@ -12869,6 +12882,209 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
                 held.close()
         s.take_finish_event()
         self.manager.clear_reusable_blocks()
+
+    def test_disk_write_behind_writer_cap_and_staged_resume_contents(self) -> None:
+        # Cross-layer GPU regression (T7 + T8 + T9): capped disk writers with write-behind
+        # staging held in memory still serve exact KV contents on real resume(), drain cleanly,
+        # respect the process physical cap, and keep a subsequent zero-quota manager isolated.
+        if not hasattr(_introspection, "disk_write_behind_stats_for_testing"):
+            self.skipTest("native disk write-behind introspection unavailable")
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = None
+        reuse = None
+        zero_first = None
+        zreuse = None
+        prev_writer_cap = None
+        with self._deadlock_watchdog():
+            try:
+                self.disk_tier_options = {
+                    "num_io_threads": 4,
+                    "write_behind_bytes": 64 << 20,
+                }
+                self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+                self.assertTrue(_introspection.async_disk_io_enabled())
+                prev_writer_cap = _introspection.set_disk_io_max_write_threads_for_testing(1)
+                _introspection.delay_disk_write_behind_flushes_for_testing(60.0)
+
+                first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+                self._run_and_close(first)
+                for _ in range(5):
+                    self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+                self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
+
+                # Real resume while flushes are held and writers are capped; FakeEngine refcheck verifies KV.
+                prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+                reuse = self.Request(
+                    next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32
+                )
+                self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+                self._run_and_close(reuse)
+
+                _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
+                _introspection.wait_for_disk_io_for_testing()
+                self.assertEqual(_introspection.disk_write_behind_pages_for_testing(), 0)
+                stats = _introspection.disk_write_behind_stats_for_testing(False)
+                self.assertGreater(stats["process_capacity_bytes"], 0)
+                self.assertLessEqual(stats["peak_physical_bytes"], stats["process_capacity_bytes"])
+                self.manager.clear_reusable_blocks()
+                first = None
+                reuse = None
+                self.manager.shutdown()
+                del self.manager
+                gc.collect()
+                self.assertEqual(
+                    _introspection.disk_write_behind_stats_for_testing(False)[
+                        "active_positive_instances"
+                    ],
+                    0,
+                )
+
+                # Zero-quota manager in the same process must bypass staging even with flush delay armed.
+                _introspection.delay_disk_write_behind_flushes_for_testing(60.0)
+                self.disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": 0}
+                self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+                zero_first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+                self._run_and_close(zero_first)
+                for _ in range(5):
+                    self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+                self.assertEqual(_introspection.disk_write_behind_pages_for_testing(), 0)
+                zprompt = zero_first.kv_cache.committed_tokens[: seq_len // 2]
+                zreuse = self.Request(
+                    next(req_ids), self.manager.create_kv_cache(None, zprompt), zprompt, 32
+                )
+                self.assertGreater(zreuse.kv_cache.num_committed_tokens, 0)
+                self._run_and_close(zreuse)
+                self.manager.clear_reusable_blocks()
+            finally:
+                _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
+                if prev_writer_cap is not None:
+                    _introspection.set_disk_io_max_write_threads_for_testing(prev_writer_cap)
+                _introspection.wait_for_disk_io_for_testing()
+                first = None
+                reuse = None
+                zero_first = None
+                zreuse = None
+
+    def test_disk_write_behind_shrink_drain_and_write_failure_rejected(self) -> None:
+        # Cross-layer GPU regression (T8 + shrink): shrinking a disk tier with staged write-behind
+        # pages drains safely, and a normal restore read after a failed disk eviction surfaces an
+        # explicit error instead of silently serving stale disk contents.
+        if not hasattr(_introspection, "disk_write_behind_stats_for_testing"):
+            self.skipTest("native disk write-behind introspection unavailable")
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = None
+        victim = None
+        restore = None
+        main_exc: BaseException | None = None
+        with self._deadlock_watchdog():
+            try:
+                # Part A: shrink drains staged pages cleanly while flushes are delayed.
+                self.disk_tier_options = {
+                    "num_io_threads": 4,
+                    "write_behind_bytes": 64 << 20,
+                }
+                self.prepare(32 << 20, 32 << 20, 256 << 20, 36, 128, 1, kv_buf_size=32768)
+                self.assertGreaterEqual(self.manager.committed_bytes(CacheLevel(1)), 0)
+                with self.assertRaises(RuntimeError):
+                    self.manager.committed_bytes(CacheLevel(0))
+                with self.assertRaises(RuntimeError):
+                    self.manager.committed_bytes(CacheLevel(2))
+                flush_delay_sec = 60.0
+                delay_started_at = time.monotonic()
+                _introspection.delay_disk_write_behind_flushes_for_testing(flush_delay_sec)
+                first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+                self._run_and_close(first)
+                for _ in range(5):
+                    self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+                staged_before_shrink = _introspection.disk_write_behind_pages_for_testing()
+                self.assertGreater(staged_before_shrink, 0)
+                # Shrink while flushes are still delayed to prove tail discard completes before
+                # the 60s flush gate opens (I15).
+                self.assertTrue(self.manager.resize(CacheLevel(2), 64 << 20))
+                self.assertLess(time.monotonic() - delay_started_at, flush_delay_sec)
+                self.assertLessEqual(self.manager.get_quota(CacheLevel(2)), 64 << 20)
+                _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
+                _introspection.wait_for_disk_io_for_testing()
+                self.assertEqual(_introspection.disk_write_behind_pages_for_testing(), 0)
+                self.manager.clear_reusable_blocks()
+                first = None
+                self.manager.shutdown()
+                del self.manager
+                gc.collect()
+
+                # Part B: normal restore read rejects a page whose disk eviction write failed.
+                _introspection.disk_write_behind_stats_for_testing(True)
+                self.disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": 0}
+                self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+                victim = self.new_request(next(req_ids), None, 256, seq_len - 256)
+                self._run_and_close(victim)
+                _introspection.wait_for_disk_io_for_testing()
+                _introspection.inject_disk_write_failures_for_testing(1 << 30)
+                try:
+                    for _ in range(5):
+                        self._run_and_close(
+                            self.new_request(next(req_ids), None, 256, seq_len - 256)
+                        )
+                    _introspection.wait_for_disk_io_for_testing()
+                finally:
+                    _introspection.inject_disk_write_failures_for_testing(0)
+
+                prompt = victim.kv_cache.committed_tokens[: seq_len // 2]
+                restore = self.Request(
+                    next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32
+                )
+                self.assertGreater(restore.kv_cache.num_committed_tokens, 0)
+                with self.assertRaises(DiskPageFailedError):
+                    self._run_and_close(restore)
+                self.assertGreaterEqual(
+                    _introspection.disk_write_behind_stats_for_testing(False)[
+                        "rejected_failed_reads"
+                    ],
+                    1,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                main_exc = exc
+                raise
+            finally:
+                cleanup_errors: list[str] = []
+                for step_name, fn in (
+                    (
+                        "reset_write_failures",
+                        lambda: _introspection.inject_disk_write_failures_for_testing(0),
+                    ),
+                    (
+                        "reset_flush_delay",
+                        lambda: _introspection.delay_disk_write_behind_flushes_for_testing(0.0),
+                    ),
+                    ("wait_disk_io", _introspection.wait_for_disk_io_for_testing),
+                ):
+                    try:
+                        fn()
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"{step_name}: {type(exc).__name__}: {exc}")
+                if restore is not None:
+                    try:
+                        restore.kv_cache.close()
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"restore.close: {type(exc).__name__}: {exc}")
+                first = None
+                victim = None
+                restore = None
+                if hasattr(self, "manager"):
+                    try:
+                        self.manager.shutdown()
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"manager.shutdown: {type(exc).__name__}: {exc}")
+                    del self.manager
+                gc.collect()
+                poison = poison_reason()
+                if poison is not None:
+                    take_poison()
+                    cleanup_errors.append(f"unexpected KVCM2 poison: {poison}")
+                if cleanup_errors and main_exc is None:
+                    self.fail("; ".join(cleanup_errors))
 
 
 class TestResizeQuotaDiskOptions(TestResizeQuota):

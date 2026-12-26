@@ -2620,6 +2620,56 @@ class TestKvCacheManagerV2AutoResolution:
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is True
 
+    def test_auto_v1_rejects_v2_only_disk_options(self, tmp_path):
+        base = dict(disk_cache_path=str(tmp_path),
+                    disk_cache_size=1 << 20,
+                    host_cache_size=0)
+        wb_opts = dict(base, disk_io_threads=4, disk_write_behind_mib=64)
+
+        with pytest.raises(ValidationError,
+                           match="enable_disagg_completion_reservation"):
+            KvCacheConfig(**wb_opts,
+                          enable_disagg_completion_reservation=True,
+                          use_kv_cache_manager_v2="auto")
+
+        for kv_opts, model_cls, transceiver, pattern in (
+            (wb_opts, None, None, "disk_io_threads, disk_write_behind_mib"),
+            (wb_opts, self._PreferV2,
+             CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP"),
+             "disk_io_threads, disk_write_behind_mib"),
+            (dict(base, disk_io_threads=4), None, None, "disk_io_threads"),
+        ):
+            args = TorchLlmArgs(
+                model="/tmp/dummy_model",
+                kv_cache_config=KvCacheConfig(**kv_opts,
+                                              use_kv_cache_manager_v2="auto"),
+                cache_transceiver_config=transceiver,
+            )
+            with pytest.raises(
+                    ValueError,
+                    match=
+                    f"{pattern} requires KV cache manager v2.*resolved to V1"):
+                _resolve_kv_cache_manager_v2_auto(args, model_cls)
+            assert args.kv_cache_config.use_kv_cache_manager_v2 == "auto"
+
+        v2_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(**wb_opts,
+                                          use_kv_cache_manager_v2="auto"),
+        )
+        assert _resolve_kv_cache_manager_v2_auto(v2_args,
+                                                 self._PreferV2) is True
+        assert v2_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
+        default_zero_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(**base,
+                                          disk_write_behind_mib=0,
+                                          use_kv_cache_manager_v2="auto"),
+        )
+        assert _resolve_kv_cache_manager_v2_auto(default_zero_args) is False
+        assert default_zero_args.kv_cache_config.use_kv_cache_manager_v2 is False
+
     @pytest.mark.parametrize(
         "cache_transceiver_config",
         [
@@ -3837,6 +3887,50 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
             ValidationError,
             match="disk_protected_copy_fraction requires disk_cache_size"):
         KvCacheConfig(disk_protected_copy_fraction=0.5)
+
+    assert default.disk_write_behind_mib == 0
+    config = KvCacheConfig(**disk,
+                           disk_io_threads=4,
+                           host_cache_size=0,
+                           disk_write_behind_mib=64)
+    assert config.disk_write_behind_mib == 64
+    KvCacheConfig(**disk,
+                  disk_io_threads=4,
+                  host_cache_size=1 << 20,
+                  disk_write_behind_mib=1 << 20)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=-1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=(1 << 20) + 1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=True)
+    with pytest.raises(ValidationError,
+                       match="disk_write_behind_mib requires disk_io_threads"):
+        KvCacheConfig(**disk, host_cache_size=0, disk_write_behind_mib=64)
+    with pytest.raises(ValidationError,
+                       match="disk_write_behind_mib requires an explicit"):
+        KvCacheConfig(**disk, disk_io_threads=4, disk_write_behind_mib=64)
+    with pytest.raises(ValidationError,
+                       match="disk_write_behind_mib requires disk_cache_size"):
+        KvCacheConfig(disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=64)
+    with pytest.raises(ValidationError,
+                       match="requires use_kv_cache_manager_v2"):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=64,
+                      use_kv_cache_manager_v2=False)
     # Without retained copies it only warns: there is nothing for it to limit.
     KvCacheConfig(**disk, disk_protected_copy_fraction=0.5)
 
@@ -3879,6 +3973,38 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                                 str(tmp_path),
                                 protected_copy_fraction=fraction).validate()
     DiskCacheTierConfig(2048, str(tmp_path), num_io_threads=256).validate()
+    assert tier.write_behind_bytes == 0
+    for write_behind_bytes, num_io_threads in (
+        (0, 0),
+        (64 << 20, 4),
+        (1 << 40, 4),
+    ):
+        wb_tier = DiskCacheTierConfig(2048,
+                                      str(tmp_path),
+                                      num_io_threads=num_io_threads,
+                                      write_behind_bytes=write_behind_bytes)
+        assert wb_tier.write_behind_bytes == write_behind_bytes
+        wb_tier.validate()
+
+    for write_behind_bytes, num_io_threads, error_match in (
+        (-1, 4, "writeBehindBytes must be between 0 and"),
+        ((1 << 40) + 1, 4, "writeBehindBytes must be between 0 and"),
+        (1 << 40, 0, "writeBehindBytes requires numIoThreads"),
+    ):
+        bad_tier = DiskCacheTierConfig(2048,
+                                       str(tmp_path),
+                                       num_io_threads=num_io_threads,
+                                       write_behind_bytes=write_behind_bytes)
+        assert bad_tier.write_behind_bytes == write_behind_bytes
+        with pytest.raises(ValueError, match=error_match):
+            bad_tier.validate()
+
+    mutated = DiskCacheTierConfig(2048, str(tmp_path), num_io_threads=4)
+    mutated.write_behind_bytes = -1
+    assert mutated.write_behind_bytes == -1
+    with pytest.raises(ValueError,
+                       match="writeBehindBytes must be between 0 and"):
+        mutated.validate()
 
 
 @pytest.mark.cpu_only

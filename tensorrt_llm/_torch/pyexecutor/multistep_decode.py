@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError, poison_reason
 
 from ..speculative.interface import OneModelSamplingParams
 from ..speculative.spec_sampler_base import SampleStateSpec, SpecSampler
@@ -39,6 +40,26 @@ def _eligible_request(request: LlmRequest) -> bool:
 def _cancelled(executor: PyExecutor, request: LlmRequest) -> bool:
     request_id = request.parent_request_id if request.is_child else request.py_request_id
     return request_id in executor.canceled_req_ids
+
+
+def _raise_multistep_corrupted(
+    votes_col: Any,
+    fault_val: int,
+    local_poison: str | None,
+    local_corrupted_error: CorruptedError | None,
+) -> None:
+    if local_poison is not None:
+        if local_corrupted_error is not None:
+            raise CorruptedError(
+                f"KV cache manager is poisoned: {local_poison}"
+            ) from local_corrupted_error
+        raise CorruptedError(f"KV cache manager is poisoned: {local_poison}")
+    if local_corrupted_error is not None:
+        raise local_corrupted_error
+    poisoned_ranks = [rank for rank, val in enumerate(votes_col.tolist()) if val == fault_val]
+    raise CorruptedError(
+        f"KV cache manager is poisoned: disk KV cache poisoned on TP peer rank(s) {poisoned_ranks}"
+    )
 
 
 class MultistepDecode:
@@ -111,59 +132,92 @@ class MultistepDecode:
     ) -> tuple[bool, int]:
         """Align the batch and KV admission before any rank starts the forward."""
         # Pure TP shares the previous forward. Let the ordinary overlap path
-        # publish the first token before adding a vote.
+        # publish the first token before adding a vote, unless disk-backed KV
+        # cache sync is active and per-rank eviction/fault asymmetry can arise
+        # on prefill or post-harvest resume steps too.
         previous = executor.previous_batch
+        stage_disk_sync = getattr(executor, "_has_stage_disk_poison_sync", False) is True
+        eligible_previous = (
+            previous is not None
+            and not previous.scheduled_requests.context_requests
+            and (
+                bool(previous.multistep_prefix)
+                or (
+                    previous.sample_state is not None
+                    and bool(previous.sample_state.requests)
+                    and _eligible_request(previous.sample_state.requests[0])
+                )
+            )
+        )
         # Harvest clears previous_batch even when one rank could not schedule
         # the next step. Keep voting until all ranks can launch the retry.
-        if previous is None:
-            if not self.retry_pending:
+        if not stage_disk_sync:
+            if previous is None:
+                if not self.retry_pending:
+                    return can_queue, 0
+            elif not eligible_previous:
+                # Every rank ran the previous forward. Local scheduling can disagree.
                 return can_queue, 0
-        elif previous.scheduled_requests.context_requests:
-            return can_queue, 0
-
-        elif not previous.multistep_prefix and (
-            previous.sample_state is None
-            or not previous.sample_state.requests
-            or not _eligible_request(previous.sample_state.requests[0])
-        ):
-            # Every rank ran the previous forward. Local scheduling can disagree.
-            return can_queue, 0
 
         request = next(iter(batch.all_requests())) if can_queue else None
         reserved = 0
-        if request is not None:
+        local_corrupted_error: CorruptedError | None = None
+        if request is not None and (eligible_previous or not stage_disk_sync):
             try:
                 reserved = self.reserve(executor, batch)
+            except CorruptedError as error:
+                local_corrupted_error = error
             except RuntimeError as error:
                 logger.warning(f"Could not reserve Multi-step KV space: {error}")
+        local_poison = poison_reason() if stage_disk_sync else None
+        vote_reserved = (
+            -2 if (local_corrupted_error is not None or local_poison is not None) else reserved
+        )
         context_tokens = (
             batch.context_requests[0].context_chunk_size if batch.context_requests else 0
         )
-        votes = executor.dist.tp_allgather_int64(
-            [
-                int(can_queue),
-                request.py_request_id if request is not None else -1,
-                context_tokens,
-                reserved,
-            ],
-            prefer_cpu=True,
-        )
-        aligned = bool((votes[:, :3] == votes[0, :3]).all())
+        vote_row = [
+            int(can_queue),
+            request.py_request_id if request is not None else -1,
+            context_tokens,
+        ]
+        if stage_disk_sync:
+            context_start_pos = (
+                batch.context_requests[0].context_current_position if batch.context_requests else 0
+            )
+            vote_row.append(context_start_pos)
+        vote_row.append(vote_reserved)
+        votes = executor.dist.tp_allgather_int64(vote_row, prefer_cpu=True)
+        if bool((votes[:, -1] == -2).any()):
+            _raise_multistep_corrupted(votes[:, -1], -2, local_poison, local_corrupted_error)
+        aligned = bool((votes[:, :-1] == votes[0, :-1]).all())
         # An ordinary idle pass after a completed request needs no retry.
         self.retry_pending = not aligned or (
             not can_queue and (previous is None or bool(previous.multistep_prefix))
         )
-        if aligned and reserved and bool((votes[:, 3] == reserved).all()):
+        if aligned and reserved and bool((votes[:, -1] == reserved).all()):
             logger.info_once(
                 "Multi-step graph reserved the full KV window", key="multistep_kv_window_reserved"
             )
             return True, reserved
+        release_error: CorruptedError | None = None
         if request is not None and reserved:
-            self.release(executor, request, reserved)
+            try:
+                self.release(executor, request, reserved)
+            except CorruptedError as error:
+                release_error = error
             logger.info_once(
                 "Multi-step graph could not reserve the full KV window",
                 key="multistep_kv_window_unavailable",
             )
+        if stage_disk_sync and bool((votes[:, -1] > 0).any()):
+            post_poison = poison_reason()
+            post_fault = int(release_error is not None or post_poison is not None)
+            post_votes = executor.dist.tp_allgather_int64([post_fault], prefer_cpu=True)
+            if bool((post_votes[:, 0] != 0).any()):
+                _raise_multistep_corrupted(post_votes[:, 0], 1, post_poison, release_error)
+        elif release_error is not None:
+            raise release_error
         return can_queue and aligned, 0
 
     @classmethod
@@ -218,11 +272,15 @@ class MultistepDecode:
         batch_outputs: dict[str, Any],
         sample_state: SampleState | None,
         reservation: int,
+        *,
+        local_corrupted_error: CorruptedError | None = None,
     ) -> list[SampleStateSpec]:
         """Launch only after every rank prepares its parent graph."""
+        stage_disk_sync = getattr(executor, "_has_stage_disk_poison_sync", False) is True
         chain = None
         if (
-            isinstance(sample_state, SampleStateSpec)
+            local_corrupted_error is None
+            and isinstance(sample_state, SampleStateSpec)
             and request.state == LlmRequestState.GENERATION_IN_PROGRESS
             and not _cancelled(executor, request)
             and sample_state.runtime_draft_len == executor.max_draft_len
@@ -231,19 +289,37 @@ class MultistepDecode:
                 chain = executor.model_engine.prepare_multistep_decode(
                     request, batch_outputs, cls.FOLLOWUPS
                 )
+            except CorruptedError as error:
+                local_corrupted_error = error
             except Exception as error:
                 # Even a rank-local compiler failure must reach the TP vote.
                 # Replay itself is outside this recoverable preparation step.
                 logger.warning(f"Could not prepare Multi-step replay: {error}")
-        else:
+        elif local_corrupted_error is None:
             logger.info_once(
                 "Multi-step graph requires a uniform generation sample",
                 key="multistep_requires_uniform_sample",
             )
-        if not bool(
-            executor.dist.tp_allgather_int64([int(chain is not None)], prefer_cpu=True)[:, 0].all()
-        ):
-            cls.release(executor, request, reservation)
+        local_poison = poison_reason() if stage_disk_sync else None
+        local_corrupted = local_corrupted_error is not None or local_poison is not None
+        vote_val = -1 if local_corrupted else int(chain is not None)
+        votes = executor.dist.tp_allgather_int64([vote_val], prefer_cpu=True)
+        if bool((votes[:, 0] == -1).any()):
+            _raise_multistep_corrupted(votes[:, 0], -1, local_poison, local_corrupted_error)
+        if not bool((votes[:, 0] == 1).all()):
+            release_error: CorruptedError | None = None
+            try:
+                cls.release(executor, request, reservation)
+            except CorruptedError as error:
+                release_error = error
+            if stage_disk_sync:
+                post_poison = poison_reason()
+                post_fault = int(release_error is not None or post_poison is not None)
+                post_votes = executor.dist.tp_allgather_int64([post_fault], prefer_cpu=True)
+                if bool((post_votes[:, 0] != 0).any()):
+                    _raise_multistep_corrupted(post_votes[:, 0], 1, post_poison, release_error)
+            elif release_error is not None:
+                raise release_error
             return []
         assert chain is not None
         assert isinstance(sample_state, SampleStateSpec)
@@ -265,11 +341,17 @@ class MultistepDecode:
         width = first.runtime_draft_len + 1
         unused = 0
         for state in batch.multistep_prefix:
-            executor._update_requests(state)
+            executor._update_requests(state, defer_disk_poison_check=True)
+            if getattr(executor, "_deferred_multistep_corrupted_error", None) is not None:
+                return
             # Only the final sample reaches the overlap failure handler.
             if state.nonfinite_requests:
                 assert batch.sample_state is not None
                 batch.sample_state.nonfinite_requests.extend(state.nonfinite_requests)
             unused += width - int(state.host.new_tokens_lens[0])
-        cls.release(executor, request, unused)
+        try:
+            cls.release(executor, request, unused)
+        except CorruptedError as error:
+            executor._deferred_multistep_corrupted_error = error
+            return
         batch.multistep_prefix = ()

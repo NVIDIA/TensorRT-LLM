@@ -76,6 +76,15 @@ if TYPE_CHECKING:
     )
 
 
+def effective_donation_bytes(size: int, chunk_bytes: int = REMOTE_CACHE_CHUNK_BYTES) -> int:
+    """Whole-chunk host memory a donor actually allocates for ``size`` bytes."""
+    size_int = int(size)
+    chunk_int = int(chunk_bytes)
+    if chunk_int <= 0 or size_int < chunk_int:
+        return 0
+    return size_int - size_int % chunk_int
+
+
 def _nvml_gpu_index(device: int) -> int:
     """NVML's index (nvidia-smi's numbering) of CUDA device `device`, found by its PCI bus id."""
     import pynvml
@@ -515,7 +524,7 @@ class RemoteMemDonor:
         self.transport = transport
         self.directory = directory
         # Whole chunks only: a client never sees a partial chunk.
-        self.nbytes = nbytes - nbytes % chunk_bytes
+        self.nbytes = effective_donation_bytes(nbytes, chunk_bytes)
         self.chunk_bytes = chunk_bytes
         self.numa_node = numa_node
         self.device = device

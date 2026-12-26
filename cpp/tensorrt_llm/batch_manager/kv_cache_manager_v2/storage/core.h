@@ -28,17 +28,22 @@
 #include "kv_cache_manager_v2/utils/smallObjectPool.h"
 #include "tensorrt_llm/common/assert.h"
 
+#include <cassert>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <queue>
 #include <ranges>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
+
+struct DiskFileHandle;
+struct DiskWriteBehindInstance;
 
 // ---------------------------------------------------------------------------
 // Slot — represents ownership of one allocated slot in a pool group.
@@ -242,8 +247,14 @@ public:
     void release(Slot slot);
 
     void expand(SlotCount newNumSlots);
+    void reserveOverflowForShrink(SlotCount newNumSlots);
     void prepareForShrink(SlotCount newNumSlots);
+    void abortShrink() noexcept;
+    void prepareFinishShrink();
+    void commitShrinkNoexcept() noexcept;
+    void compactRecycledStorage() noexcept;
     bool finishShrink();
+    void scrubEvents();
 
     [[nodiscard]] bool shrinkInProgress() const noexcept
     {
@@ -271,7 +282,111 @@ public:
     void synchronize();
 
 private:
-    void scrubEvents();
+    class RecycledSlotRing
+    {
+    public:
+        static_assert(std::is_nothrow_move_constructible_v<Slot> && std::is_nothrow_move_assignable_v<Slot>);
+
+        void reserve(size_t newCapacity)
+        {
+            if (newCapacity <= mBuf.capacity())
+            {
+                return;
+            }
+            reallocate(newCapacity);
+        }
+
+        void shrinkToBound(size_t maxNeeded) noexcept
+        {
+            size_t const target
+                = (maxNeeded == 0 && mSize == 0) ? size_t{0} : std::max(size_t{16}, std::max(mSize, maxNeeded));
+            if (mBuf.capacity() <= target)
+            {
+                return;
+            }
+            if (target == 0)
+            {
+                std::vector<Slot>().swap(mBuf);
+                mHead = 0;
+                return;
+            }
+            try
+            {
+                reallocate(target);
+            }
+            catch (std::bad_alloc const&)
+            {
+            }
+        }
+
+        [[nodiscard]] size_t size() const noexcept
+        {
+            return mSize;
+        }
+
+        [[nodiscard]] size_t capacity() const noexcept
+        {
+            return mBuf.capacity();
+        }
+
+        [[nodiscard]] bool empty() const noexcept
+        {
+            return mSize == 0;
+        }
+
+        [[nodiscard]] Slot& operator[](size_t index) noexcept
+        {
+            return mBuf[(mHead + index) % mBuf.capacity()];
+        }
+
+        void push_back_noexcept(Slot&& slot) noexcept
+        {
+            size_t const cap = mBuf.capacity();
+            assert(mSize < cap);
+            size_t const idx = (mHead + mSize) % cap;
+            assert(idx <= mBuf.size());
+            if (idx == mBuf.size())
+            {
+                mBuf.emplace_back(std::move(slot));
+            }
+            else
+            {
+                mBuf[idx] = std::move(slot);
+            }
+            ++mSize;
+        }
+
+        Slot pop_front() noexcept
+        {
+            assert(mSize > 0);
+            Slot out = std::move(mBuf[mHead]);
+            mHead = (mHead + 1) % mBuf.capacity();
+            --mSize;
+            return out;
+        }
+
+    private:
+        void reallocate(size_t newCapacity)
+        {
+            std::vector<Slot> next;
+            next.reserve(newCapacity);
+            size_t const oldCap = mBuf.capacity();
+            for (size_t i = 0; i < mSize; ++i)
+            {
+                next.emplace_back(std::move(mBuf[(mHead + i) % oldCap]));
+            }
+            mBuf.swap(next);
+            mHead = 0;
+        }
+
+        std::vector<Slot> mBuf;
+        size_t mHead = 0;
+        size_t mSize = 0;
+    };
+
+    // Ensures recycled ring capacity covers `targetIssued` slots before issuing new IDs,
+    // keeping release() and abortShrink() allocation-free.
+    void ensureRecycledCapacityForIssued(SlotCount targetIssued);
     // Takes one free slot, preferring ready recycled ones; the caller has scanned readiness.
     Slot takeFreeSlot();
     [[nodiscard]] bool check() const noexcept;
@@ -290,7 +405,7 @@ private:
     SlotCount mTargetCapacity;
     SlotCount mNumActiveSlots;
     SlotCount mNumReadyRecycledSlots;
-    std::deque<Slot, PoolAllocator<Slot>> mRecycledSlots;
+    RecycledSlotRing mRecycledSlots;
     std::vector<Slot> mOverflowSlots;
     DynamicBitset mOccupiedMask; // indexed by local index
     SlotIdMap const* mSlotMap;
@@ -369,6 +484,12 @@ public:
     //! What this pool's pages are. A group asks its pools rather than holding the answer,
     //! so a group of one tier may still hold a pool of another.
     [[nodiscard]] virtual CacheTier medium() const noexcept = 0;
+
+    //! Physical bytes currently committed in this pool's backing.
+    [[nodiscard]] virtual size_t committedBytes() const noexcept
+    {
+        return 0;
+    }
 
     //! Block until the backing for every slot up to `slot` exists.
     //!
@@ -488,6 +609,11 @@ public:
         return CacheTier::HOST_MEM;
     }
 
+    [[nodiscard]] size_t committedBytes() const noexcept override
+    {
+        return mHostMem.committedBytes();
+    }
+
     //! Blocks until `slot` is backed by physical memory, rethrowing the fill worker's
     //! exception if the fill failed.
     void waitSlotUsable(SlotId slot) const override;
@@ -510,7 +636,8 @@ class DiskSlotPool : public SlotPoolBase
 {
 public:
     // directory: path under which to create the temp file.
-    DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots);
+    DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots,
+        std::shared_ptr<DiskWriteBehindInstance> writeBehindInstance = nullptr);
     ~DiskSlotPool() override;
 
     SlotCount numSlots() const noexcept override;
@@ -533,8 +660,16 @@ public:
         return mFd;
     }
 
+    [[nodiscard]] uint64_t fileGeneration() const noexcept
+    {
+        return mFileGeneration;
+    }
+
 private:
     int mFd = kBadFileDescriptor;
+    uint64_t mFileGeneration = 0;
+    std::shared_ptr<DiskFileHandle> mFileHandle;
+    std::shared_ptr<DiskWriteBehindInstance> mWriteBehindInstance;
     // Tracks the file size, which only resize() changes: the file is created unlinked and owned
     // solely by this pool, so nothing else can grow or shrink it behind us. Held here because
     // slotAddress() bounds-checks against it on every call, and querying the file would make that
@@ -758,6 +893,19 @@ public:
         return roundedBytesWith(numSlots(), medium);
     }
 
+    [[nodiscard]] size_t committedBytes(CacheTier medium) const noexcept
+    {
+        size_t total = 0;
+        for (auto const& pool : mPools)
+        {
+            if (pool->medium() == medium)
+            {
+                total += pool->committedBytes();
+            }
+        }
+        return total;
+    }
+
 protected:
     friend class KvCacheIntrospection;
 
@@ -888,7 +1036,11 @@ public:
 class DiskPoolGroup : public PoolGroupBase
 {
 public:
-    DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory);
+    DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory,
+        std::shared_ptr<DiskWriteBehindInstance> writeBehindInstance = nullptr);
+
+    //! After clearing reusable blocks, retire staged pages only if no slot has a live owner.
+    void discardUnusedStaging();
 
     [[nodiscard]] CacheTier cacheTier() const noexcept override
     {
@@ -1033,6 +1185,16 @@ public:
         size_t total = 0;
         for (auto const& pg : mPoolGroups)
             total += pg->roundedNumBytes(medium);
+        return total;
+    }
+
+    [[nodiscard]] size_t committedBytes(CacheTier medium) const noexcept
+    {
+        size_t total = 0;
+        for (auto const& pg : mPoolGroups)
+        {
+            total += pg->committedBytes(medium);
+        }
         return total;
     }
 
@@ -1287,7 +1449,16 @@ class DiskCacheLevelStorage : public CacheLevelStorage
 {
 public:
     DiskCacheLevelStorage(TypedVec<PoolGroupIndex, SlotDesc> const& slotDescList,
-        TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, std::string directory);
+        TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, std::string directory, size_t writeBehindBytes = 0);
+    ~DiskCacheLevelStorage() override;
+
+    void destroy() override;
+
+    //! Retire staged write-behind pages for pool groups with no live slot owners.
+    void discardUnusedStaging();
+
+    //! Deactivate this level's write-behind staging owner while retaining registered files and sticky process cap.
+    void disableWriteBehind() noexcept;
 
     CacheTier cacheTier() const noexcept override
     {
@@ -1301,6 +1472,7 @@ public:
 
 private:
     std::string mDirectory;
+    std::shared_ptr<DiskWriteBehindInstance> mWriteBehindInstance;
 };
 
 //! A level whose slots are memory other processes donate, reached through one client (remoteMem.h).
