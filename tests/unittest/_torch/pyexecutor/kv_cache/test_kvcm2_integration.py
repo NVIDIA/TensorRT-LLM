@@ -5004,6 +5004,50 @@ def test_preempt_request_gives_a_full_pool_back_its_pages(
             _free_if_active(manager, request)
 
 
+def test_a_preempted_request_counts_as_placed_until_it_is_readmitted(monkeypatch) -> None:
+    """Placement balances locality domains by live and placed requests, so re-admitting a
+    preempted request must not take the place of another request still waiting."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    monkeypatch.setenv("TRT_LLM_MOCK_LOCALIZATION_SUPPORT", "1")
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_gpu_total_bytes=16 << 20, host_cache_size=0),
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=64,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=MAX_SEQ_LEN,
+        max_batch_size=4,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        vocab_size=16,
+        enable_locality_domains=True,
+    )
+    victim = _make_context_request(
+        1, list(range(MAX_SEQ_LEN)), "conv-1", use_conversation_params=False
+    )
+    try:
+        assert manager.num_locality_domains == 2
+        # Round-robin placement puts the victim and a request still waiting on one domain.
+        domain = manager.pick_locality_domain()
+        manager.pick_locality_domain()
+        assert manager.pick_locality_domain() == domain
+        victim.py_locality_domain_id = domain
+        assert _try_run_context(manager, victim)
+        assert manager._locality_domain_pending[domain] == 1
+
+        assert manager.preempt_request(victim) is True
+        victim.context_current_position = 0
+        assert _try_run_context(manager, victim)
+
+        assert manager._locality_domain_pending[domain] == 1
+    finally:
+        _free_if_active(manager, victim)
+        manager.shutdown()
+
+
 def test_preemption_waits_for_a_connector_still_reading_the_victims_pages(
     manager: KVCacheManagerV2,
 ) -> None:
