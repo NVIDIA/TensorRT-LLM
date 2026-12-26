@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Static coverage for the Pixtral head-size-104 FMHA v2 kernel."""
+"""Static coverage for the Pixtral head-size-104 and SM89 FP8-input/BF16-output FMHA v2 kernels."""
 
 import importlib.util
 import pathlib
