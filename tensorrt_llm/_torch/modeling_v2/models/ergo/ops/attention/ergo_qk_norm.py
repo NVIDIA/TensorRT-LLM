@@ -8,8 +8,8 @@ each `head_dim` wide. Every q head and every k head is normalized on its own:
     head = weight * head / rms(head)                       (eps), back to the activation dtype
 
 with one fp32 `[head_dim]` weight for all q heads and another for all k heads. v is not read.
-One program normalizes a head in one or four rows. This replaces two slices, two norms, two
-casts and the concatenation that would rebuild the row.
+One program normalizes a head in one or four rows, or `heads_k` heads in four rows. This
+replaces two slices, two norms, two casts and the concatenation that would rebuild the row.
 """
 
 from __future__ import annotations
@@ -202,6 +202,76 @@ def _norm_head(
     return normed
 
 
+@triton.jit
+def _qk_norm_group_kernel(
+    qkv_ptr,
+    weight_ptr,
+    eps,
+    row_stride,
+    rows,
+    pos_ptr,
+    pos_stride,
+    base,
+    TILE: tl.constexpr,
+    HEADS_Q: tl.constexpr,
+    GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    """`_norm_head`'s math for GROUP heads of a TILE-row tile, all q or all k. A program
+    computes the rotation angles once and keeps the next heads' loads in flight."""
+    _start_row(USE_PDL)
+    row = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)[:, None]
+    first = tl.program_id(1) * GROUP
+    valid = row < rows
+    offs = tl.arange(0, HEAD_DIM)
+    ptr = qkv_ptr + row * row_stride + first * HEAD_DIM + offs
+    weight = tl.load(weight_ptr + tl.where(first < HEADS_Q, 0, HEAD_DIM) + offs)
+    if pos_ptr is not None:
+        pairs = tl.broadcast_to((offs ^ 1)[None, :], (TILE, HEAD_DIM))
+        pair = (offs // 2).to(tl.float32)
+        pos = tl.load(pos_ptr + row * pos_stride, mask=valid, other=0).to(tl.float32)
+        log_base = tl.inline_asm_elementwise(
+            "lg2.approx.f32 $0, $1;", "=f,f", [base], dtype=tl.float32, is_pure=True, pack=1
+        )
+        exponent = pair * (log_base * (-2.0 / HEAD_DIM))
+        freq = tl.inline_asm_elementwise(
+            "ex2.approx.f32 $0, $1;", "=f,f", [exponent], dtype=tl.float32, is_pure=True, pack=1
+        )
+        theta = pos * freq
+        cos = tl.inline_asm_elementwise(
+            "cos.approx.f32 $0, $1;", "=f,f", [theta], dtype=tl.float32, is_pure=True, pack=1
+        )
+        sin = tl.inline_asm_elementwise(
+            "sin.approx.f32 $0, $1;", "=f,f", [theta], dtype=tl.float32, is_pure=True, pack=1
+        )
+    # Up to three heads ahead: a head's load is otherwise one round trip per head.
+    ahead_1 = tl.load(ptr, mask=valid, other=0)
+    ahead_2 = tl.load(ptr + HEAD_DIM, mask=valid, other=0) if GROUP > 1 else ahead_1
+    ahead_3 = tl.load(ptr + 2 * HEAD_DIM, mask=valid, other=0) if GROUP > 2 else ahead_1
+    for head in tl.static_range(GROUP):
+        x = ahead_1.to(tl.float32)
+        ahead_1 = ahead_2
+        ahead_2 = ahead_3
+        if head + 3 < GROUP:
+            ahead_3 = tl.load(ptr + (head + 3) * HEAD_DIM, mask=valid, other=0)
+        mean_square = tl.sum(x * x, axis=1)[:, None] / HEAD_DIM
+        normed = x * tl.rsqrt(mean_square + eps) * weight
+        if pos_ptr is not None:
+            value = normed.to(tl.bfloat16).to(tl.float32)
+            partner = tl.gather(value, pairs, 1)
+            ps = tl.inline_asm_elementwise(
+                "mul.rn.f32 $0, $1, $2;",
+                "=f,f,f",
+                [partner, sin],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+            normed = tl.fma(value, cos, tl.where((offs & 1) == 1, ps, -ps))
+        tl.store(ptr + head * HEAD_DIM, normed, mask=valid)
+
+
 class ErgoQkNorm(OpWrapper):
     """`qkv` `[T, (heads_q + heads_k + heads_v) * head_dim]` in the activation dtype,
     `qk_weight` `[2, head_dim]` fp32 (the q weight, then the k weight) -> `qkv`, its q and k
@@ -248,11 +318,38 @@ class ErgoQkNorm(OpWrapper):
                 group_rows=True,
             ),
         ),
+        Cell(
+            why="a DEP8 context global layer: one program per four-row tile and k-head group",
+            spec=dict(
+                tokens=1_026,
+                heads_q=64,
+                heads_k=8,
+                heads_v=8,
+                head_dim=128,
+                group_rows=True,
+                head_groups=True,
+            ),
+        ),
+        Cell(
+            why="a DEP8 context local layer: each k-head group of a four-row tile also rotates",
+            spec=dict(
+                tokens=47,
+                heads_q=64,
+                heads_k=8,
+                heads_v=8,
+                head_dim=128,
+                rotate=True,
+                group_rows=True,
+                head_groups=True,
+            ),
+        ),
     )
 
     note = """
     In place: the caller's tensor is the result, and the v heads are never touched. `head_dim`
-    must be a power of two, which is what a program loads without a mask.
+    must be a power of two, which is what a program loads without a mask. `head_groups` (with
+    `group_rows`) runs one program per four-row tile and `heads_k` heads. It writes the same
+    bits as one program per head and tile.
     """
 
     def __call__(
@@ -268,9 +365,30 @@ class ErgoQkNorm(OpWrapper):
         base: float = 1_000_000.0,
         group_rows: bool = False,
         enable_pdl: bool = False,
+        head_groups: bool = False,
     ) -> torch.Tensor:
         heads = heads_q + heads_k
         tile = 4 if group_rows else 1
+        if head_groups:
+            # The q heads in groups of heads_k, then the k heads.
+            _qk_norm_group_kernel[(triton.cdiv(qkv.shape[0], tile), heads // heads_k)](
+                qkv,
+                qk_weight,
+                eps,
+                qkv.stride(0),
+                qkv.shape[0],
+                position_ids,
+                position_ids.stride(0) if position_ids is not None else 0,
+                base,
+                TILE=tile,
+                HEADS_Q=heads_q,
+                GROUP=heads_k,
+                HEAD_DIM=head_dim,
+                USE_PDL=enable_pdl,
+                launch_pdl=enable_pdl,
+                num_warps=_HEAD_WARPS,
+            )
+            return qkv
         _qk_norm_kernel[(triton.cdiv(qkv.shape[0], tile) * heads,)](
             qkv,
             qk_weight,
@@ -309,6 +427,7 @@ class ErgoQkNorm(OpWrapper):
         base: float = 1_000_000.0,
         group_rows: bool = False,
         enable_pdl: bool = False,
+        head_groups: bool = False,
     ) -> torch.Tensor:
         """Normalize each Q and K head in FP64, then round to the input dtype.
 
@@ -352,8 +471,12 @@ class ErgoQkNorm(OpWrapper):
         base: float = 1_000_000.0,
         group_rows: bool = False,
         enable_pdl: bool = False,
+        head_groups: bool = False,
     ) -> None:
         assert qkv.dim() == 2 and qkv.stride(1) == 1, "qkv is [T, row] with dense rows"
+        assert not head_groups or (group_rows and heads_q % heads_k == 0), (
+            "head groups keep the four-row tile and never mix q and k heads"
+        )
         assert qkv.shape[0] <= 1 or qkv.stride(0) >= qkv.shape[1], (
             "rows do not overlap: a program writes its head while the others read theirs"
         )

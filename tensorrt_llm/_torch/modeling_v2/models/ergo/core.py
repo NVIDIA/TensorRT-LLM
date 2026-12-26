@@ -769,6 +769,7 @@ class LayerTarget:
     _decode: bool
     _single_request_prefill = False
     _bind_context_batch = False
+    # Full-head context-only steps normalize q/k per four-row tile and k-head group.
     _group_context_qk = False
     _use_prefill_experts = False
     _verify_residual: VerifyResidualPlan | None = None
@@ -1291,6 +1292,7 @@ class LayerTarget:
                             base=core.theta,
                             group_rows=group_qk_rows,
                             enable_pdl=captured and pdl and self._pdl_qk_norm,
+                            head_groups=group_qk_rows and self._group_context_qk,
                         )
                     if L.is_local and not fuse_local_rope:
                         qkv = fused_qk_norm_rope(

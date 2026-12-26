@@ -63,7 +63,11 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     positions = (
         torch.arange(len(qkv), device=qkv.device, dtype=torch.int32) if spec.get("rotate") else None
     )
-    kwargs = dict(group_rows=spec.get("group_rows", False), enable_pdl=spec.get("pdl", False))
+    kwargs = dict(
+        group_rows=spec.get("group_rows", False),
+        enable_pdl=spec.get("pdl", False),
+        head_groups=spec.get("head_groups", False),
+    )
     ref = op.reference(qkv, *args, position_ids=positions, **kwargs)
     before = qkv.clone()
     out = op(qkv, *args, position_ids=positions, **kwargs)
@@ -83,6 +87,24 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     torch.testing.assert_close(
         q.square().mean(-1), mean_square / (mean_square + EPS), rtol=2e-2, atol=0.0
     )
+
+
+# MV2-EXCEPTION(unit-test): head groups promise the per-head programs' bits, not only the ULP band
+@pytest.mark.parametrize("rotate", [False, True], ids=["global", "local"])
+def test_head_groups_match_per_head_programs(rotate) -> None:
+    """A 16K-row DEP8 context step: head-group programs write the per-head programs' bits."""
+    spec = dict(tokens=16_383, heads_q=64, heads_k=8, heads_v=8, head_dim=128)
+    qkv, qk_weight = _inputs(spec, _seed(f"head groups {rotate}"))
+    positions = None
+    if rotate:
+        g = torch.Generator(device="cuda").manual_seed(_seed("positions"))
+        positions = torch.randint(
+            0, 1 << 19, (len(qkv),), generator=g, device="cuda", dtype=torch.int32
+        )
+    args = (qk_weight, EPS, spec["heads_q"], spec["heads_k"], spec["head_dim"])
+    per_head = op(qkv.clone(), *args, position_ids=positions, group_rows=True)
+    grouped = op(qkv.clone(), *args, position_ids=positions, group_rows=True, head_groups=True)
+    assert torch.equal(grouped.view(torch.int16), per_head.view(torch.int16))
 
 
 def test_a_zero_head_stays_zero() -> None:
