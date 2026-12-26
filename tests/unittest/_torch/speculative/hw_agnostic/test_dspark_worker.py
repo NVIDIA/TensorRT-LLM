@@ -989,6 +989,54 @@ def test_dspark_worker_policies_come_from_the_drafter():
     assert worker._refine_block_logits(legacy, logits, {}, None) is logits
 
 
+def test_the_in_tree_worker_runs_the_step_inputs_kernel():
+    """Only the in-tree worker installs the one-launch drafter step inputs."""
+    from tensorrt_llm._torch.speculative import dspark
+    from tensorrt_llm.mapping import Mapping
+
+    worker = DSparkWorker(_routing_config(False), Mapping())
+    assert worker._fused_drafter_inputs is dspark._fused_drafter_step_inputs
+
+    class ModelWorker(DSparkWorker):
+        pass
+
+    subclassed = ModelWorker(_routing_config(False), Mapping())
+    assert subclassed._fused_drafter_inputs is None
+
+
+def test_the_step_inputs_hook_matches_the_stock_lines():
+    """A hand-checked step through the in-tree embedding, and the stock lines when it is sharded."""
+    from tensorrt_llm._torch.modules.embedding import Embedding
+    from tensorrt_llm._torch.speculative import dspark
+    from tensorrt_llm._torch.speculative.dflash import dflash_noise_block_embedding
+
+    vocab, block_size, width, max_ctx = 64, 5, 4, 100
+    emb = Embedding(num_embeddings=vocab, embedding_dim=HIDDEN, dtype=torch.bfloat16).cuda()
+    with torch.no_grad():
+        emb.weight.copy_(torch.randn((vocab, HIDDEN), device="cuda").to(torch.bfloat16))
+    accepted = torch.tensor(
+        [[3, 9, -1, 4], [7, vocab, 2, 1], [5, 6, 8, 0]], dtype=torch.int32, device="cuda"
+    )
+    num_accepted = torch.tensor([2, 2, 0], dtype=torch.int32, device="cuda")
+    slots = torch.tensor([4, 0, 2], device="cuda")
+    ctx_len = torch.tensor([10, 0, 99, 0, 98], device="cuda")
+    args = (accepted, num_accepted, slots, ctx_len, max_ctx, 1, None, block_size, width)
+
+    bonus, query_positions, ctx_positions, noise = dspark._fused_drafter_step_inputs(emb, *args)
+
+    # Bonus: column max(count - 1, 0); the id `vocab` is outside the table.
+    assert bonus.tolist() == [9, vocab, 5]
+    # Query positions start at min(ctx_len + count, max_ctx); context positions at ctx_len.
+    assert query_positions.tolist() == [list(range(s, s + block_size)) for s in (100, 12, 99)]
+    assert ctx_positions.tolist() == [list(range(s, s + width)) for s in (98, 10, 99)]
+    expected = dflash_noise_block_embedding(emb, bonus, 1, block_size, None)
+    assert torch.equal(noise.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.count_nonzero(noise[1, 0]) == 0
+
+    emb.tp_size = 2  # a vocabulary shard: the stock lines run
+    assert dspark._fused_drafter_step_inputs(emb, *args) is None
+
+
 def test_lazy_init_publishes_the_runtime_position_ceiling():
     """The RoPE table must be sized from the engine's bound, not model_config's."""
     worker = _make_worker()

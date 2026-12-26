@@ -24,10 +24,13 @@ from _torch.helpers import triton_num_compiled
 from torch import nn
 
 from tensorrt_llm._torch.models.modeling_dspark import _build_mla_block_fixup
-from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.modules.embedding import Embedding
+from tensorrt_llm._torch.speculative.dflash import DFlashWorker, dflash_noise_block_embedding
 from tensorrt_llm._torch.speculative.spec_tail_kernels import (
+    _drafter_step_inputs_kernel,
     _paged_latent_prepare_kernel,
     decode_draft_block_table,
+    dflash_drafter_step_inputs,
     dflash_paged_latent_prepare,
     strict_accept,
 )
@@ -390,3 +393,201 @@ def test_paged_latent_prepare_reuses_the_compiled_kernel_across_batches():
     for batch in batches[1:]:
         prepare(*batch)
     assert triton_num_compiled(_paged_latent_prepare_kernel) == compiled
+
+
+def _same_bits(actual, expected):
+    """Same dtype, shape and bytes: a float compare would let -0.0 match +0.0 and fail on NaN."""
+    return (
+        actual.dtype == expected.dtype
+        and actual.shape == expected.shape
+        and torch.equal(
+            actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+        )
+    )
+
+
+def _eager_step_inputs(
+    embed, accepted, num_accepted, slots, ctx_len, max_ctx, mask_id, trained, block_size, width
+):
+    """The stock lines of DFlashWorker.prepare_1st_drafter_inputs' generation branch."""
+    bonus_idx = (num_accepted - 1).clamp_min(0).long().unsqueeze(1)
+    bonus = accepted.gather(1, bonus_idx).squeeze(1).long()
+    ctx_len_gen = ctx_len[slots]
+    j_block = torch.arange(block_size, dtype=torch.long, device="cuda")
+    ctx_len_now = (ctx_len_gen + num_accepted.long()).clamp_(max=max_ctx)
+    query_positions = ctx_len_now.unsqueeze(1) + j_block.unsqueeze(0)
+    offsets = torch.arange(width, dtype=torch.long, device="cuda")
+    ctx_positions = ctx_len_gen.unsqueeze(1) + offsets.unsqueeze(0)
+    noise = dflash_noise_block_embedding(embed, bonus, mask_id, block_size, trained)
+    return bonus, query_positions, ctx_positions, noise
+
+
+def _embedding(vocab, hidden, dtype, variant, gen):
+    emb = Embedding(
+        num_embeddings=vocab,
+        embedding_dim=hidden,
+        dtype=dtype,
+        use_gather_kernel=variant == "gather",
+        use_masked_embedding_kernel=variant == "masked_kernel",
+    ).cuda()
+    with torch.no_grad():
+        emb.weight.copy_(torch.randn((vocab, hidden), generator=gen, device="cuda").to(dtype))
+        # Values a float conversion could change: a negative zero and a NaN.
+        emb.weight[1, 0] = -0.0
+        emb.weight[2, 1] = float("nan")
+    return emb
+
+
+_STEP_SHAPES = [
+    # num_ctx, num_gens, width (K + 1), block_size, hidden, accepted / count / slot dtypes
+    (0, 1, 4, 4, 64, torch.int32, torch.int32, torch.int64),
+    (3, 5, 8, 8, 1040, torch.int64, torch.int32, torch.int64),
+    (2, 17, 4, 7, 100, torch.int32, torch.int64, torch.int32),
+    (1, 64, 8, 16, 256, torch.int64, torch.int64, torch.int64),
+]
+
+
+@pytest.mark.parametrize("variant", ["masked", "gather", "masked_kernel"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("trained", [False, True], ids=["mask_token", "trained_row"])
+@pytest.mark.parametrize("shape", _STEP_SHAPES)
+def test_drafter_step_inputs_match_the_stock_lines(shape, trained, dtype, variant):
+    num_ctx, num_gens, width, block_size, hidden, acc_dtype, count_dtype, slot_dtype = shape
+    vocab, num_slots, max_ctx = 1000, 80, 500
+    gen = torch.Generator(device="cuda").manual_seed(num_gens * 100 + hidden)
+    emb = _embedding(vocab, hidden, dtype, variant, gen)
+    rows = num_ctx + num_gens
+    # The generation rows of wider per-batch buffers, as the worker passes them. Tokens
+    # include -1 and vocab (zero rows); counts include 0 (clamped) and the full width.
+    accepted = torch.randint(-1, vocab + 1, (rows, width + 3), device="cuda", generator=gen)
+    accepted = accepted.to(acc_dtype)[num_ctx:, :width]
+    num_accepted = torch.randint(0, width + 1, (rows,), device="cuda", generator=gen)
+    num_accepted = num_accepted.to(count_dtype)[num_ctx:]
+    slots = ((torch.arange(rows, device="cuda") * 7 + 3) % num_slots).to(slot_dtype)[num_ctx:]
+    ctx_len = torch.randint(0, max_ctx + 1, (num_slots,), device="cuda", generator=gen)
+    ctx_len[slots[0].long()] = max_ctx
+    trained_row = torch.randn(hidden, device="cuda", generator=gen).to(dtype) if trained else None
+    # Without a trained row, an id outside the table gives zero rows.
+    mask_id = 7 if trained or num_gens % 2 else vocab + 5
+
+    fused = dflash_drafter_step_inputs(
+        accepted,
+        num_accepted,
+        slots,
+        ctx_len,
+        max_ctx,
+        emb.weight,
+        trained_row,
+        mask_id,
+        block_size,
+        width,
+    )
+    expected = _eager_step_inputs(
+        emb,
+        accepted,
+        num_accepted,
+        slots,
+        ctx_len,
+        max_ctx,
+        mask_id,
+        trained_row,
+        block_size,
+        width,
+    )
+    assert fused is not None
+    for name, actual, ref in zip(("bonus", "query", "ctx", "noise"), fused, expected):
+        assert _same_bits(actual, ref), name
+
+
+def test_drafter_step_inputs_one_variant_for_all_batches():
+    """Request counts, context offsets, block sizes and widths change; one kernel serves them."""
+    vocab, hidden, num_slots, max_rows = 1000, 256, 80, 80
+    table = torch.randn((vocab, hidden), device="cuda").to(torch.bfloat16)
+    accepted = torch.randint(0, vocab, (max_rows, 9), device="cuda", dtype=torch.int32)
+    num_accepted = torch.randint(1, 5, (max_rows,), device="cuda", dtype=torch.int32)
+    slots = (torch.arange(max_rows, device="cuda") * 7 + 3) % num_slots
+    ctx_len = torch.randint(0, 100, (num_slots,), device="cuda")
+
+    def run(num_ctx, num_gens, width, block_size):
+        rows = slice(num_ctx, num_ctx + num_gens)
+        out = dflash_drafter_step_inputs(
+            accepted[rows, :width],
+            num_accepted[rows],
+            slots[rows],
+            ctx_len,
+            4096,
+            table,
+            None,
+            3,
+            block_size,
+            width,
+        )
+        assert out is not None
+
+    # An odd first row misaligns the accepted, count and slot views.
+    run(0, 1, 4, 4)
+    compiled = triton_num_compiled(_drafter_step_inputs_kernel)
+    for num_ctx, num_gens in [(0, 16), (1, 16), (3, 12), (16, 1), (17, 33), (2, 64)]:
+        for width, block_size in [(4, 4), (8, 8), (5, 7), (8, 16)]:
+            run(num_ctx, num_gens, width, block_size)
+    assert triton_num_compiled(_drafter_step_inputs_kernel) == compiled
+
+
+def test_drafter_step_inputs_in_a_cuda_graph():
+    vocab, hidden, block_size, width, n, max_ctx = 1000, 128, 8, 8, 6, 4096
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    emb = _embedding(vocab, hidden, torch.bfloat16, "masked", gen)
+    accepted = torch.zeros((n, width), dtype=torch.int32, device="cuda")
+    num_accepted = torch.ones(n, dtype=torch.int32, device="cuda")
+    slots = torch.arange(n, device="cuda")
+    ctx_len = torch.zeros(n, dtype=torch.int64, device="cuda")
+    args = (accepted, num_accepted, slots, ctx_len, max_ctx, emb.weight, None, 3, block_size, width)
+    dflash_drafter_step_inputs(*args)  # compiles outside the capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = dflash_drafter_step_inputs(*args)
+    for seed in range(3):
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        accepted.copy_(torch.randint(-1, vocab + 1, (n, width), device="cuda", generator=g))
+        num_accepted.copy_(torch.randint(0, width + 1, (n,), device="cuda", generator=g))
+        ctx_len.copy_(torch.randint(0, 5000, (n,), device="cuda", generator=g))
+        graph.replay()
+        expected = _eager_step_inputs(
+            emb, accepted, num_accepted, slots, ctx_len, max_ctx, 3, None, block_size, width
+        )
+        for actual, ref in zip(out, expected):
+            assert _same_bits(actual, ref)
+
+
+def test_drafter_step_inputs_decline_what_they_do_not_take():
+    """None, and the worker runs its stock lines."""
+    table = torch.randn((100, 64), device="cuda").to(torch.bfloat16)
+    accepted = torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+    num_accepted = torch.ones(4, dtype=torch.int32, device="cuda")
+    slots = torch.arange(4, device="cuda")
+    ctx_len = torch.zeros(4, dtype=torch.int64, device="cuda")
+    taken = (accepted, num_accepted, slots, ctx_len, 4096, table, None, 3, 8, 8)
+    assert dflash_drafter_step_inputs(*taken) is not None
+
+    def swap(index, value):
+        args = list(taken)
+        args[index] = value
+        return args
+
+    cases = {
+        "no request": [accepted[:0], num_accepted[:0], slots[:0], *taken[3:]],
+        "strided accepted columns": swap(0, accepted[:, ::2]),
+        "float counts": swap(1, num_accepted.float()),
+        "int32 ctx_len": swap(3, ctx_len.int()),
+        "tensor max_ctx": swap(4, torch.tensor(4096)),
+        "cpu table": swap(5, table.cpu()),
+        "int8 table": swap(5, table.to(torch.int8)),
+        "strided table": swap(5, table[:, ::2]),
+        "mask row dtype": swap(6, torch.zeros(64, dtype=torch.float32, device="cuda")),
+        "mask row shape": swap(6, torch.zeros((1, 64), dtype=torch.bfloat16, device="cuda")),
+        "block wider than 64": swap(8, 65),
+        "more than 64 target tokens": swap(9, 65),
+    }
+    for name, args in cases.items():
+        assert dflash_drafter_step_inputs(*args) is None, name
