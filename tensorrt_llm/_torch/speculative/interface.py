@@ -1373,7 +1373,9 @@ class SpecMetadata:
         unchanged = (last[0] is self.batch_slot_ids and last[1] == key
                      and not (self.batch_slot_ids.is_cuda
                               and torch.cuda.is_current_stream_capturing()))
-        last[0], last[1] = self.batch_slot_ids, key
+        # Recorded only once the copy is handed over: if building or staging
+        # it raises, the next upload copies again.
+        last[0] = last[1] = None
         device_copy.copy(
             CopySite.SPEC_BATCH_SLOT_IDS,
             dst,
@@ -1386,6 +1388,7 @@ class SpecMetadata:
             unchanged=unchanged,
             on_drop=self.forget_batch_slot_ids_upload,
         )
+        last[0], last[1] = self.batch_slot_ids, key
 
     def _populate_request_rng_state(
         self,

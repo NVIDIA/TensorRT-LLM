@@ -7432,9 +7432,10 @@ def _make_aging_scheduler(from_progress, max_wait_passes):
 
 
 def _aging_pass(sched, reqs):
-    """One scheduling pass of the aging clock; the request ids in context order."""
+    """One scheduling pass of the aging clock; the request ids in context order, without the ones aging holds back."""
     sched._advance_ctx_srpt_clock(reqs)
-    return ids(sched._order_ctx_shortest_first(reqs))
+    order = sched._order_ctx_shortest_first(reqs)
+    return [r.py_request_id for r in order if r.py_request_id not in sched._ctx_srpt_held_ids]
 
 
 @pytest.mark.parametrize("from_progress", [False, True])
@@ -7492,9 +7493,9 @@ def test_aging_from_progress_keeps_the_wait_of_a_request_that_moved_back():
 
 
 def test_aging_from_progress_starts_one_aged_prefill_at_a_time():
-    """Four aged prompts that have not started: one goes ahead, and the others wait until no aged prefill that
-    has started is left, so aging never holds several partial prefills at once. Unaged requests keep their
-    shortest-first order behind it."""
+    """Four aged prompts that have not started: aging promotes one, and the others wait until it has finished, so
+    aging never holds several partial prefills of its own. Unaged requests keep their shortest-first order behind
+    it."""
     sched = _make_aging_scheduler(True, max_wait_passes=2)
     prompts = [make_ctx_request(n, context_remaining_length=4096) for n in range(4)]
     _aging_pass(sched, prompts)
@@ -7509,6 +7510,127 @@ def test_aging_from_progress_starts_one_aged_prefill_at_a_time():
     assert _aging_pass(sched, [*prompts, short]) == [0, 10]
     # It completed and left the context state; the next aged prompt goes ahead.
     assert _aging_pass(sched, prompts[1:]) == [1]
+
+
+def test_aging_from_progress_holds_back_only_behind_its_own_promotion():
+    """A request that started in the shortest-first order and then aged goes ahead, but does not hold back an
+    aged request that has not started: aging promotes that one too. The held requests stay at the end of the
+    order, where the starvation limit still sees them."""
+    sched = _make_aging_scheduler(True, max_wait_passes=2)
+    started = make_ctx_request(0, context_remaining_length=40000, is_first_context_chunk=False)
+    started.context_current_position = 4096
+    waiting = [make_ctx_request(n, context_remaining_length=4096) for n in (1, 2)]
+    reqs = [started, *waiting]
+    for _ in range(3):
+        order = _aging_pass(sched, reqs)
+    assert order == [0, 1]
+    assert sched._ctx_srpt_held_ids == {2}
+    assert ids(sched._order_ctx_shortest_first(reqs))[-1] == 2
+
+
+def test_aging_from_progress_waits_for_a_promotion_that_is_out_of_the_pass():
+    """A promoted request that is not in this pass's list (in flight, or waiting for a connector load) still
+    holds back the next promotion until it leaves the context state."""
+    sched = _make_aging_scheduler(True, max_wait_passes=2)
+    prompts = [make_ctx_request(n, context_remaining_length=4096) for n in range(3)]
+    for _ in range(3):
+        order = _aging_pass(sched, prompts)
+    assert order == [0]
+    prompts[0].is_first_context_chunk = False
+    prompts[0].context_current_position = 1024
+    # Prompt 0 is still a context request, but not in this pass's list.
+    sched._advance_ctx_srpt_clock(prompts)
+    order = sched._order_ctx_shortest_first(prompts[1:])
+    assert sched._ctx_srpt_held_ids == {1, 2}
+    # It finished: the next one is promoted.
+    assert _aging_pass(sched, prompts[1:]) == [1]
+
+
+def _replay_ctx(sched, arrivals, passes, budget, until=None, capacity=None, preage=0):
+    """Run `passes` scheduling passes as the executor would: requests arrive by pass, each scheduled chunk runs,
+    and a finished prefill leaves. With `capacity`, a chunk that does not fit in the pool's tokens fails. The
+    requests of pass 0 first wait `preage` passes without a chunk. Returns the pass each request finished,
+    stopping early once `until` has."""
+    mgr = sched.kv_cache_manager
+    held_tokens: dict[int, int] = {}
+    if capacity is not None:
+
+        def resize(req, num_tokens):
+            if sum(held_tokens.values()) + num_tokens > capacity:
+                return False
+            held_tokens[req.py_request_id] = held_tokens.get(req.py_request_id, 0) + num_tokens
+            return True
+
+        mgr.resize_context.side_effect = resize
+    active, done = [], {}
+    for p in range(passes):
+        active += [
+            make_ctx_request(rid, context_remaining_length=n) for rid, n in arrivals.get(p, ())
+        ]
+        if p == 0:
+            for _ in range(preage):
+                sched._advance_ctx_srpt_clock(list(active))
+        if not active:
+            continue
+        for req in active:
+            req.is_last_context_chunk = req.context_remaining_length <= budget
+        for req in sched.schedule_request(list(active), set()).context_requests:
+            req.context_current_position += req.context_chunk_size
+            req.context_remaining_length -= req.context_chunk_size
+            req.is_first_context_chunk = False
+            if req.context_remaining_length == 0:
+                active.remove(req)
+                done[req.py_request_id] = p
+                held_tokens.pop(req.py_request_id, None)
+                mgr.kv_cache_map.pop(req.py_request_id, None)
+        if until is not None and until in done:
+            break
+    return done
+
+
+@pytest.mark.parametrize("from_progress", [None, False, True])
+def test_an_old_prompt_progresses_under_sustained_arrivals(from_progress):
+    """Four cold prompts, then a 65,536-token prompt every 512 passes from pass 128 (128-token budget, 64-token
+    chunk unit, context_starvation_iterations=127). The 65,536-token second prompt finishes at pass 1151 with no
+    aging, with aging from arrival and with aging from progress: the prompts that start in the shortest-first
+    order and age while running do not keep aging from promoting it."""
+    aging = (
+        {}
+        if from_progress is None
+        else dict(srpt_aging=True, srpt_max_wait_passes=128, srpt_aging_from_progress=from_progress)
+    )
+    sched = make_scheduler(
+        make_kv_cache_manager(tokens_per_block=64),
+        max_num_tokens=128,
+        ctx_chunk_config=(None, 64),
+        context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        context_starvation_iterations=127,
+        enable_recompute_pause=False,
+        **aging,
+    )
+    arrivals = {0: [(0, 32768), (1, 65536), (2, 8192), (3, 8192)]}
+    for n, p in enumerate(range(128, 1536, 512)):
+        arrivals[p] = [(100 + n, 65536)]
+    assert _replay_ctx(sched, arrivals, 1536, 128, until=1).get(1) == 1151
+
+
+def test_aging_from_progress_finishes_aged_prompts_in_a_five_chunk_pool():
+    """Four aged four-chunk prompts in a five-chunk pool with a one-chunk cap per request: aging promotes them
+    one at a time, so each finishes before the next starts, with no completion reservation or preemption."""
+    sched = make_scheduler(
+        make_kv_cache_manager(tokens_per_block=64),
+        max_num_tokens=256,
+        ctx_chunk_config=(None, 64),
+        context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        context_chunk_cap=ContextChunkCapConfig(max_tokens_per_request=64, min_waiting_requests=0),
+        enable_recompute_pause=False,
+        srpt_aging=True,
+        srpt_max_wait_passes=2,
+        srpt_aging_from_progress=True,
+    )
+    arrivals = {0: [(n, 256) for n in range(4)]}
+    done = _replay_ctx(sched, arrivals, 32, 256, capacity=5 * 64, preage=3)
+    assert done == {0: 3, 1: 7, 2: 11, 3: 15}
 
 
 def test_aging_from_progress_bounds_the_total_wait():

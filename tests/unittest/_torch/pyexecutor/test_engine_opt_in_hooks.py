@@ -76,16 +76,21 @@ def test_the_reap_is_not_armed_where_the_send_status_check_is_a_collective(
     assert py_executor_module._kv_send_reap_armed(dist) is armed
 
 
+@pytest.mark.parametrize("only_with_context_sends", [False, True])
 @pytest.mark.parametrize("armed", [False, True])
-def test_finished_sends_are_reaped_before_the_timeout_check_only_with_the_opt_in(armed):
+def test_finished_sends_are_reaped_before_the_timeout_check_only_with_the_opt_in(
+    armed, only_with_context_sends
+):
+    """Both the schedule's check and the loop-tail check (only_with_context_sends) reap first when armed."""
     executor = _reap_executor(armed)
     calls = []
     executor._disagg_coordinator = SimpleNamespace(
         poll_progress_when_idle=lambda: calls.append("reap"),
-        check_transfer_timeouts=lambda: calls.append("timeouts"),
+        check_transfer_timeouts=lambda **kwargs: calls.append(("timeouts", kwargs)),
     )
-    executor._check_transfer_timeouts()
-    assert calls == (["reap", "timeouts"] if armed else ["timeouts"])
+    executor._check_transfer_timeouts(only_with_context_sends=only_with_context_sends)
+    check = ("timeouts", {"only_with_context_sends": True} if only_with_context_sends else {})
+    assert calls == (["reap", check] if armed else [check])
 
 
 # ---- spec_slot_ids_changed_only ------------------------------------------------------------------
@@ -137,6 +142,33 @@ def test_slot_ids_of_a_dropped_copy_are_copied_again(monkeypatch):
     metadata._upload_batch_slot_ids([3, 1])
 
     assert _issued(copies) == [[3, 1], [3, 1]]
+
+
+@pytest.mark.parametrize("fails", ["tensor", "copy"])
+def test_slot_ids_whose_copy_failed_are_copied_again(monkeypatch, fails):
+    """If building or staging the copy raises, the ids are not recorded: the retry copies them."""
+    metadata, copies = _slot_metadata(monkeypatch, changed_only=True)
+    metadata._upload_batch_slot_ids([1, 3])
+    stock_tensor, stock_copy = torch.tensor, spec_interface.device_copy.copy
+
+    def failing_tensor(*args, **kwargs):
+        raise RuntimeError("injected")
+
+    def failing_copy(*args, **kwargs):
+        raise RuntimeError("injected")
+
+    if fails == "tensor":
+        monkeypatch.setattr(spec_interface.torch, "tensor", failing_tensor)
+    else:
+        monkeypatch.setattr(spec_interface.device_copy, "copy", failing_copy)
+    with pytest.raises(RuntimeError, match="injected"):
+        metadata._upload_batch_slot_ids([3, 1])
+    monkeypatch.setattr(spec_interface.torch, "tensor", stock_tensor)
+    monkeypatch.setattr(spec_interface.device_copy, "copy", stock_copy)
+    metadata._upload_batch_slot_ids([3, 1])
+    metadata._upload_batch_slot_ids([3, 1])
+
+    assert _issued(copies) == [[1, 3], [3, 1]]
 
 
 # ---- block verification override -----------------------------------------------------------------

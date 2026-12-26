@@ -5135,17 +5135,22 @@ class PyExecutor:
                 break
         return kept
 
-    def _check_transfer_timeouts(self) -> None:
+    def _check_transfer_timeouts(self,
+                                 only_with_context_sends: bool = False) -> None:
         """Flag KV transfers past their timeout.
 
         With RuntimeHooks.kv_send_reap, sends that finished while the loop
         waited are reaped first, so they are not measured as still running.
         The hook is not armed where that status check is a collective
-        (_kv_send_reap_armed).
+        (_kv_send_reap_armed). Every timeout check of the loops goes through
+        here, except the pipeline-parallel retry, which reaps just before it.
         """
         if self._kv_send_reap and self.kv_cache_transceiver is not None:
             self.disagg.poll_progress_when_idle()
-        self.disagg.check_transfer_timeouts()
+        if only_with_context_sends:
+            self.disagg.check_transfer_timeouts(only_with_context_sends=True)
+        else:
+            self.disagg.check_transfer_timeouts()
 
     def _take_adp_early_fetch(self) -> List[LlmRequest]:
         """Apply the pending early fetch; return its requests that are still active."""
@@ -7374,7 +7379,7 @@ class PyExecutor:
 
                 self._remove_inflight_ids(scheduled_requests)
 
-        self.disagg.check_transfer_timeouts(only_with_context_sends=True)
+        self._check_transfer_timeouts(only_with_context_sends=True)
 
         if self._disagg_pp_termination_handler is not None:
             self._disagg_pp_termination_handler.terminate_pending_requests()
@@ -9887,8 +9892,7 @@ class PyExecutor:
                 # (unconsumed padding hint on a forward-less pass).
                 self._adp_clear_packed_sync_state()
 
-                self.disagg.check_transfer_timeouts(
-                    only_with_context_sends=True)
+                self._check_transfer_timeouts(only_with_context_sends=True)
 
                 if not self.enable_attention_dp:
                     self._kv_connector_terminate_requests()
@@ -11300,8 +11304,7 @@ class PyExecutor:
                     self.previous_batch
                     if not can_queue and can_queue_this_rank else None)
 
-                self.disagg.check_transfer_timeouts(
-                    only_with_context_sends=True)
+                self._check_transfer_timeouts(only_with_context_sends=True)
 
                 if not self.enable_attention_dp:
                     self._kv_connector_terminate_requests()

@@ -816,6 +816,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         self._ctx_srpt_arrived_pass: dict[int, int] = {}
         self._ctx_srpt_aged_pass: dict[int, int] = {}
+        # Aged requests that aging put ahead before they started (one is unfinished at a time), and the aged
+        # requests the last ordering held back (see _order_ctx_aged_from_progress).
+        self._ctx_srpt_promoted: set[int] = set()
+        self._ctx_srpt_held_ids: frozenset[int] = frozenset()
         # Aged requests that go ahead of the shortest-first order when aging from arrival.
         self._ctx_srpt_aged_slots = 1 if ctx_srpt_aging else 0
         # Context fill: a first chunk whose store probe predicts a connector-served prefix is
@@ -1827,11 +1831,17 @@ class KVCacheV2Scheduler(RequestScheduler):
             else frozenset()
         )
 
+        held_ids: frozenset[int] = frozenset()
         if self._ctx_shortest_first and len(pending_ctx) > 1:
             pending_ctx = self._order_ctx_shortest_first(pending_ctx)
+            held_ids = self._ctx_srpt_held_ids
         starved_ctx: RequestList = []
         if self._ctx_starvation_iterations is not None:
             pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
+        if held_ids:
+            # Aged requests that aging holds back wait for a later pass, unless the starvation limit
+            # above took them.
+            pending_ctx = [req for req in pending_ctx if req.py_request_id not in held_ids]
         # After any reordering: pre-grown requests go first in each pass so no
         # other request takes the budget their replay needs (stable sort).
         if self._swa_scratch_reuse:
@@ -2485,6 +2495,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 del positions[request_id]
                 self._ctx_srpt_arrived_pass.pop(request_id, None)
                 self._ctx_srpt_aged_pass.pop(request_id, None)
+                self._ctx_srpt_promoted.discard(request_id)
         if arrival is not None and len(arrival) > len(seen):
             for request_id in [rid for rid in arrival if rid not in seen]:
                 del arrival[request_id]
@@ -2538,6 +2549,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         The sort is stable, so requests with equal counts keep their arrival
         order. A list with encoder requests keeps arrival order.
         """
+        self._ctx_srpt_held_ids = frozenset()
         if any(req.state_value != self._context_init_state_value for req in pending_ctx):
             return pending_ctx
         if self._ctx_srpt_positions is not None:
@@ -2572,30 +2584,48 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Shortest-uncached-first order with aging from progress.
 
         A request that aged (see _is_ctx_srpt_aged) stays aged until its
-        prefill completes. Aged requests that have started go first, in the
-        order they aged, so every prefill that holds pages is finished first.
-        Aging starts one prefill at a time: when no aged request has started,
-        the one that aged first goes ahead; the other aged requests that have
-        not started wait for a later pass. The rest follow, fewest uncached
-        tokens first. Aged requests are not probed.
+        prefill completes, and aged requests go ahead of the rest in the order
+        they aged. Aging starts one prefill at a time: an aged request that has
+        not started goes ahead only as the one aging promotes, and aging
+        promotes the next one only once the last one it promoted has finished.
+        The other aged requests that have not started are held back: they come
+        last in the list, and the scheduler leaves them out of the pass
+        (``_ctx_srpt_held_ids``) unless the starvation limit
+        (context_starvation_iterations) takes them. Requests that started in
+        the shortest-first order and then aged are not promoted by aging, so
+        they never hold anyone back. The rest follow the aged requests, fewest
+        uncached tokens first. Aged requests are not probed.
         """
         aged_pass = self._ctx_srpt_aged_pass
-        started = []
-        unstarted = []
+        # Unfinished promotions, including one outside this pass's list (in flight, or waiting for a load): the
+        # clock drops a request once it leaves the context state.
+        promoted = self._ctx_srpt_promoted
+        ahead = []
+        waiting = []
         fresh = []
         for pos, req in enumerate(pending_ctx):
             request_id = req.py_request_id
             if request_id in aged_pass or self._is_ctx_srpt_aged(req):
                 entry = (aged_pass.setdefault(request_id, self._ctx_srpt_pass), pos, req)
-                (unstarted if req.is_first_context_chunk else started).append(entry)
+                if request_id in promoted or not req.is_first_context_chunk:
+                    ahead.append(entry)
+                else:
+                    waiting.append(entry)
             else:
                 fresh.append(((self._uncached_tokens(req), pos), req))
-        started.sort(key=lambda item: item[:2])
+        waiting.sort(key=lambda item: item[:2])
+        if waiting and not promoted:
+            first = waiting.pop(0)
+            promoted.add(first[2].py_request_id)
+            ahead.append(first)
+        ahead.sort(key=lambda item: item[:2])
         fresh.sort(key=lambda item: item[0])
-        ahead = [req for _, _, req in started]
-        if not started and unstarted:
-            ahead.append(min(unstarted, key=lambda item: item[:2])[2])
-        return ahead + [req for _, req in fresh]
+        self._ctx_srpt_held_ids = frozenset(req.py_request_id for _, _, req in waiting)
+        return (
+            [req for _, _, req in ahead]
+            + [req for _, req in fresh]
+            + [req for _, _, req in waiting]
+        )
 
     def _split_starved_ctx(self, pending_ctx: RequestList) -> tuple[RequestList, RequestList]:
         """Split off requests pending beyond the starvation limit: ``(others, starved)``, oldest first.
