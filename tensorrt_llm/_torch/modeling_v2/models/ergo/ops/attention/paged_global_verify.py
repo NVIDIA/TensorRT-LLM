@@ -13,14 +13,16 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.paged_verify_launch import HEAD_DIM, HEADS, PAGE, QUERY_ROWS, VerifyPlan
-from .verify_kv_append import verify_kv_append
+from .ergo_qk_norm import ergo_qk_norm, qk_norm_append
+from .verify_kv_append import check_verify_kv_append, verify_kv_append_reference
 
 if TYPE_CHECKING:
     from ...cache_layout import GlobalAttentionMetadata
 
 
 class PagedGlobalVerify(OpWrapper):
-    """Append BF16 K/V to unit-scale E4M3 pages and attend over them with BF16 queries."""
+    """Normalize q and k, append BF16 K/V to unit-scale E4M3 pages and attend over them with BF16
+    queries. `qk_norm` holds the layer's `[2, head_dim]` FP32 q/k norm weights and eps."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
@@ -42,6 +44,7 @@ class PagedGlobalVerify(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
         *,
+        qk_norm: tuple[torch.Tensor, float],
         width: int = QUERY_ROWS,
         enable_pdl: bool = False,
     ) -> torch.Tensor:
@@ -65,7 +68,10 @@ class PagedGlobalVerify(OpWrapper):
             HEAD_DIM**-0.5,
             width=width,
         )
-        verify_kv_append(qkv, pages, table, lengths, width=width, enable_pdl=enable_pdl)
+        weight, eps = qk_norm
+        qk_norm_append(
+            qkv, weight, eps, HEADS, pages, table, lengths, width=width, enable_pdl=enable_pdl
+        )
         read()
         return out
 
@@ -78,11 +84,14 @@ class PagedGlobalVerify(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
         *,
+        qk_norm: tuple[torch.Tensor, float],
         width: int = QUERY_ROWS,
         enable_pdl: bool = False,
     ) -> torch.Tensor:
-        """Append to a private pool, then compute bottom-right causal attention in FP64."""
-        state = verify_kv_append.reference(qkv, pages, table, lengths, width=width)
+        """Normalize q and k, append to a private pool, then compute bottom-right causal
+        attention in FP64."""
+        qkv = ergo_qk_norm.reference(qkv, qk_norm[0], qk_norm[1], HEADS, 1, HEAD_DIM)
+        state = verify_kv_append_reference(qkv, pages, table, lengths, width=width)
         result = torch.zeros_like(out)
         for r, n in enumerate(lengths.tolist()):
             if not n:
@@ -113,10 +122,12 @@ class PagedGlobalVerify(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
         *,
+        qk_norm: tuple[torch.Tensor, float],
         width: int = QUERY_ROWS,
         enable_pdl: bool = False,
     ) -> None:
-        verify_kv_append.is_valid(qkv, pages, table, lengths, width=width)
+        check_verify_kv_append(qkv, pages, table, lengths, width=width)
+        ergo_qk_norm.is_valid(qkv, qk_norm[0], qk_norm[1], HEADS, 1, HEAD_DIM)
         assert plan.partials.dtype == torch.float32 and plan.counters.dtype == torch.int32
         assert plan.partials.device == plan.counters.device == qkv.device
         assert out.untyped_storage().data_ptr() != qkv.untyped_storage().data_ptr()
@@ -141,7 +152,9 @@ class GlobalVerifyStep:
         table: torch.Tensor,
         metadata: GlobalAttentionMetadata,
         rows_per_generation: int,
+        qk_norm: tuple[torch.Tensor, float] | None = None,
     ) -> torch.Tensor:
+        """`qk_norm`: the layer's q/k norm, which the append's launch applies first."""
         batch = metadata.num_seqs
         if (
             metadata.num_contexts
@@ -151,6 +164,8 @@ class GlobalVerifyStep:
             or metadata.effective_beam_width != 1
         ):
             raise ValueError("No TP8 FP32-partial tactic for this generation step")
+        if qk_norm is None:
+            raise ValueError("TP8 verification normalizes q and k in its KV append launch")
         lengths = metadata.kv_lens_cuda_runtime[:batch]
         if lengths.numel() != batch or table.size(0) < batch:
             raise ValueError("Missing active request lengths or page table rows")
@@ -161,6 +176,7 @@ class GlobalVerifyStep:
             pages,
             table[:batch],
             lengths,
+            qk_norm=qk_norm,
             width=rows_per_generation,
             enable_pdl=self.enable_pdl,
         )

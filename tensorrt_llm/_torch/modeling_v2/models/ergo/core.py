@@ -787,6 +787,8 @@ class LayerTarget:
     _join_carveout = 0
     # Captured Q/K norms launch with programmatic dependent launch.
     _pdl_qk_norm = False
+    # Global layers hand the q/k norm to the attention's KV append launch.
+    _fold_global_qk_norm = False
     # The decode target moves online expert replicas between steps.
     _online_replicas = False
     _pdl_join_rows = range(0)
@@ -1062,7 +1064,7 @@ class LayerTarget:
         ):
             local_step = thop_attention.bind_context(attention_window_size=core.window, **fixed)
 
-        def attend(qkv: torch.Tensor, out: torch.Tensor, layer: int) -> torch.Tensor:
+        def attend(qkv: torch.Tensor, out: torch.Tensor, layer: int, **extra) -> torch.Tensor:
             local = self._layers[layer].is_local
             if local and local_step is not None:
                 return local_step(qkv, out, layer)
@@ -1072,6 +1074,7 @@ class LayerTarget:
                 local_layer_idx=layer,
                 attention_window_size=core.window if local else full_window,
                 **fixed,
+                **extra,
             )
 
         return attend
@@ -1260,18 +1263,24 @@ class LayerTarget:
                 if projected is not None:
                     attn_out = projected(x, attn_out, i)
                 else:
-                    qkv = ergo_qk_norm(
-                        self._project(x, L.qkv, "qkv", captured, pdl),
-                        self._qk_weight[i],
-                        eps,
-                        d.heads_q,
-                        d.heads_kv,
-                        head_dim,
-                        position_ids=pos if L.is_local and fuse_local_rope else None,
-                        base=core.theta,
-                        group_rows=group_qk_rows,
-                        enable_pdl=captured and pdl and self._pdl_qk_norm,
-                    )
+                    qkv = self._project(x, L.qkv, "qkv", captured, pdl)
+                    extra = {}
+                    if self._fold_global_qk_norm and not L.is_local:
+                        # The attention's KV append launch normalizes q and k first.
+                        extra = dict(qk_norm=(self._qk_weight[i], eps))
+                    else:
+                        qkv = ergo_qk_norm(
+                            qkv,
+                            self._qk_weight[i],
+                            eps,
+                            d.heads_q,
+                            d.heads_kv,
+                            head_dim,
+                            position_ids=pos if L.is_local and fuse_local_rope else None,
+                            base=core.theta,
+                            group_rows=group_qk_rows,
+                            enable_pdl=captured and pdl and self._pdl_qk_norm,
+                        )
                     if L.is_local and not fuse_local_rope:
                         qkv = fused_qk_norm_rope(
                             qkv,
@@ -1288,7 +1297,7 @@ class LayerTarget:
                             position_ids=pos,
                             is_qk_norm=False,
                         )
-                    attn_out = attention(qkv, attn_out, i)
+                    attn_out = attention(qkv, attn_out, i, **extra)
                 partial = self._project(attn_out, L.o, "o", captured, pdl)
                 if projections is not None and L.router is not None:
                     projections.prefetch(num_tokens, L.shared_up, L.router, L.shared_down)
@@ -1850,11 +1859,13 @@ class PagedTarget(LayerTarget):
             local_layer_idx: int,
             predicted_tokens_per_seq: int,
             kv_cache_block_offsets: torch.Tensor,
+            qk_norm: tuple[torch.Tensor, float] | None = None,
             **_,
         ) -> torch.Tensor:
             binding = manager.get_e4m3_attention_pages(local_layer_idx)
             table = kv_cache_block_offsets[binding.table_index, : md.num_seqs]
-            return attend(q, output, binding.blocks, table, md, predicted_tokens_per_seq)
+            extra = {} if qk_norm is None else dict(qk_norm=qk_norm)
+            return attend(q, output, binding.blocks, table, md, predicted_tokens_per_seq, **extra)
 
         return global_attention, thop_attention
 

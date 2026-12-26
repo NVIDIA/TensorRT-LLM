@@ -20,6 +20,7 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify_launch import VerifyPlan
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention import context_scratch as scratch
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_qk_norm import ergo_qk_norm
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.mixed_kv_append import (
     ContextRows,
     MixedAppendPlan,
@@ -38,7 +39,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.paged_global_veri
     paged_global_verify,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.verify_kv_append import (
-    verify_kv_append,
+    verify_kv_append_reference,
 )
 
 __extra_import_path__ = ["../../../.."]
@@ -124,38 +125,32 @@ def test_bf16_context_read(cell, device, certifying):  # noqa: F811
     torch.testing.assert_close(op(*args), expected, atol=0.012, rtol=0.012)
 
 
-@pytest.mark.parametrize(
-    "op,cell",
-    [pytest.param(op, c, id=c.why) for op in (mixed_kv_append, verify_kv_append) for c in op.CELLS],
-)
-def test_kv_append(op, cell, device, certifying):  # noqa: F811
-    certifying(op)
+@pytest.mark.parametrize("cell", mixed_kv_append.CELLS, ids=lambda c: c.why)
+def test_kv_append(cell, device, certifying):  # noqa: F811
+    certifying(mixed_kv_append)
     spec = cell.spec
     width = spec.get("width", 9)
-    queries, kv = spec.get("queries", ()), spec.get("kv", ())
-    gen = spec.get("gen", spec.get("lengths"))
-    heads = spec.get("kv_heads", 2 if op is mixed_kv_append else 1)
+    queries, kv, gen = spec.get("queries", ()), spec.get("kv", ()), spec["gen"]
+    heads = spec.get("kv_heads", 2)
     rows = sum(queries) + width * len(gen)
     qkv, pages, table, lengths = _paged_inputs(cell, device, rows, heads, kv + gen)
     # Test E4M3 saturation and ties at both rounding directions.
     qkv[:, heads * 1024 : heads * 1024 + 4] = qkv.new_tensor([512, -512, 1.0625, 1.1875])
     before = qkv.clone()
-    args, kwargs = (qkv, pages, table, lengths), {"width": width}
-    if op is mixed_kv_append:
-        if queries:
-            plan = MixedAppendPlan.prepare(
-                queries,
-                kv,
-                generations=len(gen),
-                generation_width=width,
-                device=device,
-            )
-            lengths[: len(kv)] += 8  # Reserved device lengths exceed the logical context lengths.
-        else:
-            plan = MixedAppendPlan.generation_only(width, lengths)
-        args, kwargs = (plan, *args), {}
-    expected = op.reference(*args, **kwargs)
-    assert op(*args, **kwargs) is pages
+    if queries:
+        plan = MixedAppendPlan.prepare(
+            queries,
+            kv,
+            generations=len(gen),
+            generation_width=width,
+            device=device,
+        )
+        lengths[: len(kv)] += 8  # Reserved device lengths exceed the logical context lengths.
+    else:
+        plan = MixedAppendPlan.generation_only(width, lengths)
+    args = plan, qkv, pages, table, lengths
+    expected = mixed_kv_append.reference(*args)
+    assert mixed_kv_append(*args) is pages
     assert torch.equal(pages.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(qkv, before)
 
@@ -164,7 +159,7 @@ def test_kv_append(op, cell, device, certifying):  # noqa: F811
     "op,cell",
     [
         pytest.param(op, c, id=c.why)
-        for op in (paged_context_read, paged_generation_read, paged_global_verify)
+        for op in (paged_context_read, paged_generation_read)
         for c in op.CELLS
     ],
 )
@@ -172,7 +167,7 @@ def test_paged_attention(op, cell, device, plans, certifying):  # noqa: F811
     certifying(op)
     context, generation = plans
     spec = cell.spec
-    heads = spec.get("kv_heads", 1 if op is paged_global_verify else 2)
+    heads = spec.get("kv_heads", 2)
     width = spec.get("width", 9)
     lengths = (spec["length"],) if op is paged_context_read else spec["lengths"]
     rows = spec.get("rows", len(lengths) * width)
@@ -180,24 +175,44 @@ def test_paged_attention(op, cell, device, plans, certifying):  # noqa: F811
     q = qkv[:, : heads * 1024].view(rows, heads * 8, 128)
     out = torch.full(q.shape, torch.nan, device=device, dtype=q.dtype)
     plan = context if op is paged_context_read else generation[heads]
-    kwargs = {}
-    if op is paged_global_verify:
-        out = out.flatten(1)
-        args = plan, qkv, out, pages, table, lens
-        # TP8 generation workers launch the append with the plan's dependency mode.
-        kwargs = {"width": width, "enable_pdl": get_env_enable_pdl()}
-        expected_pages = verify_kv_append.reference(qkv, pages, table, lens, width=width)
+    expected_pages = pages.clone()
+    if op is paged_context_read:
+        args = plan, ContextRequest.prepare(**spec, device=device), q, out, pages, table[0]
     else:
-        expected_pages = pages.clone()
-        if op is paged_context_read:
-            args = plan, ContextRequest.prepare(**spec, device=device), q, out, pages, table[0]
-        else:
-            args = plan, width, q, out, pages, table, lens
-    expected = op.reference(*args, **kwargs)
-    assert op(*args, **kwargs) is out
+        args = plan, width, q, out, pages, table, lens
+    expected = op.reference(*args)
+    assert op(*args) is out
     if not any(lengths):
         assert torch.count_nonzero(out) == 0
     error = (out.float() - expected.float()).abs()
     assert error.max() <= 0.015 and error.mean() <= 0.002
     assert torch.equal(pages.view(torch.uint8), expected_pages.view(torch.uint8))
+    assert not plan.counters.any()
+
+
+@pytest.mark.parametrize("cell", paged_global_verify.CELLS, ids=lambda c: c.why)
+def test_global_verify(cell, device, plans, certifying):  # noqa: F811
+    certifying(paged_global_verify)
+    width = cell.spec.get("width", 9)
+    lengths = cell.spec["lengths"]
+    plan = plans[1][1]
+    qkv, pages, table, lens = _paged_inputs(cell, device, len(lengths) * width, 1, lengths)
+    rng = torch.Generator().manual_seed(cell.seed_base() + 1)
+    weight = (1.0 + 0.2 * torch.randn(2, 128, generator=rng)).to(device)
+    # The separate norm op gives the q/k heads that the append's launch stores and appends.
+    normed = ergo_qk_norm(qkv.clone(), weight, 1e-12, 8, 1, 128)
+    expected_pages = verify_kv_append_reference(normed, pages, table, lens, width=width)
+    out = torch.full((len(qkv), 1024), torch.nan, device=device, dtype=qkv.dtype)
+    args = plan, qkv, out, pages, table, lens
+    # TP8 generation workers launch the append with the plan's dependency mode.
+    kwargs = dict(qk_norm=(weight, 1e-12), width=width, enable_pdl=get_env_enable_pdl())
+    expected = paged_global_verify.reference(*args, **kwargs)
+    assert paged_global_verify(*args, **kwargs) is out
+    assert torch.equal(qkv, normed)
+    assert torch.equal(pages.view(torch.uint8), expected_pages.view(torch.uint8))
+    if not any(lengths):
+        assert torch.count_nonzero(out) == 0
+    # Within one BF16 rounding: rows over a few keys reach magnitudes of 2-4.
+    torch.testing.assert_close(out.float(), expected.float(), atol=0.015, rtol=2**-7)
+    assert (out.float() - expected.float()).abs().mean() <= 0.002
     assert not plan.counters.any()

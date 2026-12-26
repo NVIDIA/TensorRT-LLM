@@ -97,6 +97,8 @@ class DecodeTarget(PagedTarget):
     # An SM takes their CTAs beside a short join's CTAs only if the join uses the same carveout.
     _join_carveout = 100
     _pdl_qk_norm = True
+    # The global verify's KV append launch also normalizes q and k: one launch less per layer.
+    _fold_global_qk_norm = True
     _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
     # Up to three requests the expert units are few and unequal, so CTAs claim them dynamically.
     _short_expert_rows = 3 * QUERY_ROWS

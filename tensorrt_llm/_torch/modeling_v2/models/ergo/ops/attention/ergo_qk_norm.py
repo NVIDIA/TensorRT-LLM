@@ -27,6 +27,36 @@ _HEAD_WARPS = 4
 
 
 @triton.jit
+def _append_e4m3(
+    value,
+    pool,
+    table,
+    ts,
+    vs,
+    seq,
+    row,
+    offs,
+    KV: tl.constexpr,
+    GEN_Q: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE: tl.constexpr,
+):
+    """`paged_kv._append_kernel`'s store of one verify row's BF16 head to its unit-scale E4M3 page."""
+    request = row // GEN_Q
+    length = tl.load(seq + request)
+    pos = length - GEN_Q + row % GEN_Q
+    # Padding has no writable page.
+    if length >= GEN_Q:
+        page = tl.load(table + request * ts + KV * vs + pos // PAGE).to(tl.int64)
+        tl.store(
+            pool + (page * PAGE + pos % PAGE) * HEAD_DIM + offs,
+            tl.clamp(value.to(tl.float32), -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL).to(
+                tl.float8e4nv, fp_downcast_rounding="rtne"
+            ),
+        )
+
+
+@triton.jit
 def _qk_norm_kernel(
     qkv_ptr,  # [T, ROW] activation dtype: q heads, then k heads, then v; q and k normalized in place
     weight_ptr,  # [2, HEAD_DIM] fp32: the q weight, then the k weight
@@ -36,20 +66,92 @@ def _qk_norm_kernel(
     pos_ptr,
     pos_stride,
     base,
+    pool,  # APPEND: E4M3 [blocks, 1, PAGE, HEAD_DIM] global pages
+    table,  # APPEND: int32 [requests, 2, pages] K and V page tables
+    ts,
+    vs,
+    seq,  # APPEND: int32 [requests] KV lengths including the verify rows
     TILE: tl.constexpr,
     HEADS_Q: tl.constexpr,
     HEADS: tl.constexpr,  # q heads + k heads
     HEAD_DIM: tl.constexpr,
+    ROW_PROGRAMS: tl.constexpr,  # HEADS, or HEADS + 1 with APPEND
     USE_PDL: tl.constexpr = False,
+    APPEND: tl.constexpr = False,
+    GEN_Q: tl.constexpr = 1,
+    PAGE: tl.constexpr = 32,
 ):
-    """Normalize the same head across a row tile. The reduction order can differ by tile size."""
+    """Normalize the same head across a row tile. The reduction order can differ by tile size.
+    APPEND (one KV head, TILE 1): the K head's program and one more program a row (V) also
+    store the verify append's E4M3 bytes."""
     _start_row(USE_PDL)
     pid = tl.program_id(0)
     # 64-bit after the 32-bit division: `row * row_stride` passes 2**31 elements on a long
     # prefill step.
-    row = (pid // HEADS).to(tl.int64)
-    head = pid % HEADS
+    row = (pid // ROW_PROGRAMS).to(tl.int64)
+    head = pid % ROW_PROGRAMS
     offs = tl.arange(0, HEAD_DIM)
+    if APPEND:
+        if head == HEADS:
+            value = tl.load(qkv_ptr + row * row_stride + HEADS * HEAD_DIM + offs)
+            _append_e4m3(value, pool, table, ts, vs, seq, row, offs, 1, GEN_Q, HEAD_DIM, PAGE)
+        else:
+            normed = _norm_head(
+                qkv_ptr,
+                weight_ptr,
+                eps,
+                row_stride,
+                rows,
+                pos_ptr,
+                pos_stride,
+                base,
+                row,
+                head,
+                offs,
+                TILE,
+                HEADS_Q,
+                HEAD_DIM,
+            )
+            if head >= HEADS_Q:
+                # The append converts the BF16 head the norm stored.
+                key = normed.to(tl.bfloat16)
+                _append_e4m3(key, pool, table, ts, vs, seq, row, offs, 0, GEN_Q, HEAD_DIM, PAGE)
+    else:
+        _norm_head(
+            qkv_ptr,
+            weight_ptr,
+            eps,
+            row_stride,
+            rows,
+            pos_ptr,
+            pos_stride,
+            base,
+            row,
+            head,
+            offs,
+            TILE,
+            HEADS_Q,
+            HEAD_DIM,
+        )
+
+
+@triton.jit
+def _norm_head(
+    qkv_ptr,
+    weight_ptr,
+    eps,
+    row_stride,
+    rows,
+    pos_ptr,
+    pos_stride,
+    base,
+    row,
+    head,
+    offs,
+    TILE: tl.constexpr,
+    HEADS_Q: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
     if TILE > 1:
         row = row * TILE + tl.arange(0, TILE)[:, None]
     valid = row < rows if TILE > 1 else True
@@ -97,6 +199,7 @@ def _qk_norm_kernel(
         )
         normed = tl.fma(value, cos, tl.where((offs & 1) == 1, ps, -ps))
     tl.store(ptr, normed, mask=valid)
+    return normed
 
 
 class ErgoQkNorm(OpWrapper):
@@ -177,10 +280,16 @@ class ErgoQkNorm(OpWrapper):
             position_ids,
             position_ids.stride(0) if position_ids is not None else 0,
             base,
+            None,
+            None,
+            0,
+            0,
+            None,
             TILE=tile,
             HEADS_Q=heads_q,
             HEADS=heads,
             HEAD_DIM=head_dim,
+            ROW_PROGRAMS=heads,
             USE_PDL=enable_pdl,
             launch_pdl=enable_pdl,
             num_warps=_HEAD_WARPS,
@@ -264,6 +373,50 @@ class ErgoQkNorm(OpWrapper):
             assert position_ids.shape == (qkv.shape[0],) and position_ids.device == qkv.device
             assert position_ids.dtype in (torch.int32, torch.int64)
             assert qkv.dtype == torch.bfloat16 and head_dim == 128 and base > 0
+
+
+def qk_norm_append(
+    qkv: torch.Tensor,
+    qk_weight: torch.Tensor,
+    eps: float,
+    heads_q: int,
+    pool: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    width: int,
+    enable_pdl: bool = False,
+) -> None:
+    """`ergo_qk_norm` of a global layer's verify rows (one KV head, no positions) that also
+    appends their E4M3 K/V bytes to the pages in the same launch."""
+    head_dim = pool.shape[-1]
+    heads = heads_q + 1
+    _qk_norm_kernel[(qkv.shape[0] * (heads + 1),)](
+        qkv,
+        qk_weight,
+        eps,
+        qkv.stride(0),
+        qkv.shape[0],
+        None,
+        0,
+        1_000_000.0,
+        pool,
+        table,
+        table.stride(0),
+        table.stride(1),
+        lengths,
+        TILE=1,
+        HEADS_Q=heads_q,
+        HEADS=heads,
+        HEAD_DIM=head_dim,
+        ROW_PROGRAMS=heads + 1,
+        USE_PDL=enable_pdl,
+        APPEND=True,
+        GEN_Q=width,
+        PAGE=pool.shape[2],
+        launch_pdl=enable_pdl,
+        num_warps=_HEAD_WARPS,
+    )
 
 
 ergo_qk_norm = ErgoQkNorm()
