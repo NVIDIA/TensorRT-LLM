@@ -490,10 +490,10 @@ def parse_quantization_layout(
                 f"{scale_dtype!r}."
             )
         layout[DeepseekV41QuantRole.ENGRAM_EMBED] = _ENGRAM_EMBED_MXFP4
-    elif engram_quant is not None:
+    elif engram_quant not in (None, "fp8"):
         raise ValueError(
-            "DeepSeek-V4.1 expects quantization_config.engram_embed_quant 'mxfp4', or none for "
-            f"fp8 Engram tables, got {engram_quant!r}."
+            "DeepSeek-V4.1 expects quantization_config.engram_embed_quant 'fp8', 'mxfp4', "
+            f"or None, got {engram_quant!r}."
         )
 
     return layout
