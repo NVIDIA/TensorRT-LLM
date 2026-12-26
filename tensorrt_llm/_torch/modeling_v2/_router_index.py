@@ -223,6 +223,23 @@ def get_recurrent_state_dtype_policy(pretrained_config: Any) -> RecurrentStateDt
     return _RECURRENT_STATE_DTYPES_BY_ARCH.get(architectures[0])
 
 
+_SHARED_MTP_KV_CACHE_MODEL_TYPES: set[str] = set()
+
+
+def register_shared_mtp_kv_cache(*model_types: str) -> None:
+    """Declare checkpoint types whose MTP layers share the target's cache."""
+    _SHARED_MTP_KV_CACHE_MODEL_TYPES.update(model_types)
+
+
+def requires_shared_mtp_kv_cache(pretrained_config: Any) -> bool:
+    """Check the checkpoint policy even when the config omits its architecture."""
+    model_type = getattr(pretrained_config, "model_type", None)
+    if not model_type:
+        return False
+    registered_routes()
+    return model_type in _SHARED_MTP_KV_CACHE_MODEL_TYPES
+
+
 _RECURRENT_KV_CACHE_MANAGERS: Dict[str, Callable[..., type]] = {}
 
 

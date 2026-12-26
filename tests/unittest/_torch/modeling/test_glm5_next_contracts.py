@@ -33,6 +33,7 @@ from tensorrt_llm._torch.models.modeling_glm5_next_vision import (
     Glm5NextVisionModelBase,
     Glm5NextVLM,
 )
+from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.config_utils import get_glm5_next_layer_masks, is_glm5_next
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_cuda_graphs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
@@ -927,21 +928,37 @@ def test_mtp_rejects_unsupported_attention_dp_lm_head_sharding():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("model_config", "separate"),
+    ("model_config", "target_cls", "separate"),
     [
-        (_config(), False),
-        (_config().text_config, False),
-        (PretrainedConfig(model_type="deepseek_v3", num_nextn_predict_layers=1), True),
+        (_config(), None, False),
+        (_config().text_config, None, False),
+        (_config(), DecoderModelForCausalLM, False),
+        (SimpleNamespace(architectures=["Glm5NextForCausalLM"]), None, False),
+        (SimpleNamespace(architectures=["Glm5NextForConditionalGeneration"]), None, False),
+        (SimpleNamespace(model_type="glm5_next_text", num_nextn_predict_layers=1), None, False),
+        (SimpleNamespace(model_type="glm5_next", text_config=_config().text_config), None, False),
+        (PretrainedConfig(model_type="deepseek_v3", num_nextn_predict_layers=1), None, True),
     ],
-    ids=["glm5_next", "glm5_next_text", "deepseek_v3"],
+    ids=[
+        "glm5_next",
+        "glm5_next_text",
+        "target_without_hook",
+        "text_without_model_type",
+        "composite_without_model_type",
+        "text_without_architecture",
+        "composite_without_architecture",
+        "deepseek_v3",
+    ],
 )
-def test_mtp_draft_layers_share_the_target_kv_cache(model_config, separate):
+def test_mtp_draft_layers_share_the_target_kv_cache(
+    model_config: PretrainedConfig | SimpleNamespace, target_cls: type | None, separate: bool
+) -> None:
     from tensorrt_llm._torch.speculative import update_spec_config_from_model_config
     from tensorrt_llm._torch.speculative.interface import should_use_separate_draft_kv_cache
     from tensorrt_llm.llmapi import MTPDecodingConfig
 
     spec_config = MTPDecodingConfig(max_draft_len=3)
-    update_spec_config_from_model_config(spec_config, model_config)
+    update_spec_config_from_model_config(spec_config, model_config, target_cls)
     assert should_use_separate_draft_kv_cache(spec_config) is separate
 
 
