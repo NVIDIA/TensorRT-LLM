@@ -5,6 +5,7 @@
 Run from this directory with MASTER_ADDR and MASTER_PORT set for rank zero.
 Use NODES=2 for TEP8 or NODES=4 for TEP16. On 152-SM GPUs, the TP8 child
 checks the whole-row projection and balanced experts with PDL enabled.
+With PDL, the TP8 child also replays captured joins whose shared rows land late.
 
     TLLM_DISABLE_MPI=1 TRTLLM_ENABLE_PDL=1 srun --nodes=$NODES --ntasks-per-node=4 --kill-on-bad-exit=1 \\
         python _ergo_collective_join_op_matrix.py
@@ -21,6 +22,8 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+import triton
+import triton.language as tl
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.collective_residual_plan import (
@@ -226,6 +229,113 @@ def check_experts(
         _compare(out, ref, moe=True)
 
 
+@triton.jit
+def _globaltimer():
+    zero = tl.zeros([1], dtype=tl.int32)
+    now = tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer; // $1", "=l,r", [zero], dtype=tl.int64, is_pure=False, pack=1
+    )
+    return tl.max(now, axis=0)
+
+
+@triton.jit
+def _late_copy(src, dst, n, delay_ns, BLOCK: tl.constexpr):
+    """Release dependent grids, then copy `src` to `dst` after `delay_ns`: a shared expert whose
+    epilogue runs after its programmatic launch trigger."""
+    tl.extra.cuda.gdc_launch_dependents()
+    start = _globaltimer()
+    now = start
+    while now - start < delay_ns:
+        now = _globaltimer()
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(dst + offs, tl.load(src + offs, mask=mask), mask=mask)
+
+
+def check_captured_shared(plan: CollectiveResidualPlan, on_main: bool) -> list:
+    """Replay captured static-replica joins whose shared rows land late, from a side stream or
+    with `on_main` right before the join. Return this rank's wrong (tokens, replay) pairs."""
+    import flashinfer
+
+    n = plan.local_experts
+    packed, checkpoint = _expert_shards(n, plan.rank)
+    expert_plan = DecodeExpertPlan.build(plan.device, n, enable_pdl=True, short_rows=SHORT_ROWS)
+    capture = torch.cuda.Stream()
+    side = torch.cuda.Stream()
+    failures = []
+    for t in (9, 18, 36):
+        x = torch.ones(t, HIDDEN, device="cuda", dtype=torch.bfloat16)
+        x[1::2, 0] = 2
+        data, sf = flashinfer.mxfp8_quantize(x, False)
+        xq = (data, sf.reshape(-1))
+        experts = (
+            torch.arange(8, device="cuda")[None, :] * 32
+            + torch.arange(t, device="cuda")[:, None] % 2
+        ).int()
+        ids = replica_slots_reference(experts, plan.rank, plan.ranks)
+        weights = (
+            ((torch.arange(8, device="cuda", dtype=torch.float32) + 1) / 32)
+            .expand(t, -1)
+            .contiguous()
+        )
+        stream = _weights_and_stream(t, 1000 + t)
+        shared_norm = torch.linspace(0.8, 1.2, HIDDEN, device="cuda")
+        src = torch.zeros((t, HIDDEN), device="cuda", dtype=torch.bfloat16)
+        shared = torch.zeros_like(src)
+        args = (plan, expert_plan, xq, ids, weights)
+
+        def produce() -> None:
+            # Longer than the expert launch that the join also waits for.
+            _late_copy[(triton.cdiv(src.numel(), 1024),)](
+                src, shared, src.numel(), 2_000_000, BLOCK=1024, launch_pdl=True
+            )
+
+        def step() -> tuple[torch.Tensor, ...]:
+            if on_main:
+                return ergo_collective_experts(
+                    *args, packed, shared, shared_norm, *stream, prefetch=produce
+                )
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                produce()
+            return ergo_collective_experts(
+                *args, packed, shared, shared_norm, *stream, shared_stream=side
+            )
+
+        capture.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(capture):
+            step()
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture):
+            out = step()
+        for replay in range(3):
+            gen = torch.Generator(device="cuda").manual_seed(2000 + 17 * replay + plan.rank)
+            src.copy_(torch.randn((t, HIDDEN), generator=gen, device="cuda").bfloat16())
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert not expert_plan.counters.any(), (t, replay, plan.rank)
+            ref = ergo_collective_experts.reference(*args, checkpoint, src, shared_norm, *stream)
+            # Every rank finishes every replay: the reference gathers from all ranks.
+            try:
+                _compare(out, ref, moe=True)
+            except AssertionError:
+                failures.append((t, replay))
+        del graph
+        torch.cuda.synchronize()
+        dist.barrier()
+    return failures
+
+
+def _on_any_rank(flag: bool) -> bool:
+    value = torch.tensor([int(flag)], device="cuda")
+    dist.all_reduce(value, op=dist.ReduceOp.MAX)
+    return bool(value.item())
+
+
 @torch.no_grad()
 def check_pair_exchange(plan: CollectiveResidualPlan) -> None:
     """Trade two neighboring ranks' inputs, then their partial outputs, through the inactive
@@ -351,6 +461,15 @@ def check_rank(rank: int) -> None:
         check_experts(plan, True, enable_pdl, short_rows=SHORT_ROWS, twin=twin)
         torch.cuda.synchronize()
         dist.barrier()
+        if enable_pdl:
+            # Captured blocks whose shared rows land late: reads after the PDL wait stay correct
+            # with the producer on the side stream or right before the join, and an early read
+            # right after it returns stale rows (the check's sensitivity).
+            for on_main in (False, True):
+                failures = check_captured_shared(plan, on_main)
+                assert not _on_any_rank(bool(failures)), (on_main, failures, rank)
+            stale = check_captured_shared(plan.with_early_rows(early), True)
+            assert _on_any_rank(bool(stale)), "the late producer no longer precedes an early read"
         # The generation target's online replicas: 16 slots of the left neighbor's experts.
         window = (0, local + len(ONLINE))
         plan = CollectiveResidualPlan.build(mapping, EPS, *window, whole_rows=True, **target)
