@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import math
 import os
 import re
 from types import SimpleNamespace
@@ -1131,3 +1132,66 @@ def test_mistral_attention_llama_4_scaling_matches_hf(fused_qkv, dtype):
         torch.testing.assert_close(noop_q, q_orig, rtol=0, atol=0)
         torch.testing.assert_close(noop_k, k_orig, rtol=0, atol=0)
         torch.testing.assert_close(noop_v, v_orig, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_mistral_attention_llama_4_scaling_dynamic_tree_spec_dec_fused_rope(monkeypatch):
+    beta = 0.1
+    orig_max_pos = 16384
+    q_size, kv_size = 16, 8
+
+    attn = modeling_mistral.MistralAttention.__new__(modeling_mistral.MistralAttention)
+    torch.nn.Module.__init__(attn)
+    attn.q_size = q_size
+    attn.kv_size = kv_size
+    attn.rope_fusion = True
+    attn.attention_window_size = None
+    attn.llama_4_scaling_beta = beta
+    attn.llama_4_scaling_original_max_position_embeddings = orig_max_pos
+
+    # Sequential position_ids cross 16384 ([16384, 16385]), while dynamic-tree
+    # effective positions are past_seq_len (16383) + offsets ([0, 1]) = [16383, 16384].
+    seq_positions = torch.tensor([16384, 16385], dtype=torch.int32)
+    orig_positions = seq_positions.clone()
+    attn_metadata = SimpleNamespace(
+        is_spec_dec_dynamic_tree=True,
+        use_spec_decoding=True,
+        spec_decoding_position_offsets=torch.tensor([0, 1], dtype=torch.int32),
+        num_contexts=0,
+        num_seqs=1,
+        num_ctx_tokens=0,
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        kv_lens_cuda=torch.tensor([16385], dtype=torch.int32),
+    )
+
+    torch.manual_seed(0)
+    qkv = torch.randn((2, q_size + 2 * kv_size), dtype=torch.float32)
+    q_orig, k_orig, v_orig = qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+    captured = {}
+
+    def fake_super_forward(self, position_ids, hidden_states, attn_metadata, **kwargs):
+        captured["position_ids"] = position_ids
+        out_q, out_k, out_v = self.apply_rope(hidden_states.clone(), None, None, position_ids)
+        return out_q
+
+    monkeypatch.setattr(modeling_mistral.Attention, "forward", fake_super_forward)
+
+    out_qkv = attn.forward(seq_positions, qkv, attn_metadata)
+    scaled_q, scaled_k, scaled_v = out_qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+    # Caller's position_ids must not be mutated in place.
+    torch.testing.assert_close(seq_positions, orig_positions, rtol=0, atol=0)
+    # Effective tree positions passed to Attention.forward / apply_rope are [16383, 16384].
+    torch.testing.assert_close(
+        captured["position_ids"],
+        torch.tensor([16383, 16384], dtype=torch.int32),
+        rtol=0,
+        atol=0,
+    )
+    # Token 0 (tree pos 16383 < 16384) has scale 1.0; token 1 (tree pos 16384) is scaled.
+    torch.testing.assert_close(scaled_q[0], q_orig[0], rtol=0, atol=0)
+    expected_scale_1 = 1.0 + beta * math.log(2.0)
+    torch.testing.assert_close(scaled_q[1], q_orig[1] * expected_scale_1, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(scaled_k, k_orig, rtol=0, atol=0)
+    torch.testing.assert_close(scaled_v, v_orig, rtol=0, atol=0)

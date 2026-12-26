@@ -210,6 +210,19 @@ class MistralAttention(Attention):
         attn_metadata: AttentionMetadata,
         **kwargs,
     ) -> torch.Tensor:
+        if (
+            self.rope_fusion
+            and self.llama_4_scaling_beta is not None
+            and getattr(attn_metadata, "is_spec_dec_dynamic_tree", False)
+            and getattr(attn_metadata, "use_spec_decoding", False)
+            and getattr(attn_metadata, "spec_decoding_position_offsets", None)
+            is not None
+            and attn_metadata.spec_decoding_position_offsets.dim() == 1
+            and position_ids is not None
+        ):
+            position_ids = self._adjust_position_ids_for_spec_dec(
+                position_ids.clone(), attn_metadata
+            )
         return super().forward(
             position_ids=position_ids,
             hidden_states=hidden_states,
