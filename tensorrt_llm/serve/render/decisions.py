@@ -819,6 +819,9 @@ async def _render_messages(
         add_generation_prompt=add_generation_prompt,
         chat_template_kwargs=kwargs,
         injected_chat_template_kwargs=injected or None,
+        # The readouts need the prompt as text, and client text is escaped before it gets here
+        # (``_escape_text``); encoding control-token text as text would return token ids.
+        control_tokens_as_text=False,
     )
     return rendered.text
 
