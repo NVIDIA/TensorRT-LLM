@@ -2277,9 +2277,13 @@ def test_prepare_request_rejects_partial_canvas_override() -> None:
         pipeline.prepare_request(request)
 
 
-def test_prepare_request_applies_exif_orientation_for_implicit_canvas(tmp_path: Path) -> None:
+def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import base64
     from io import BytesIO
+
+    from tensorrt_llm.inputs import utils as inputs_utils
 
     pipeline = _SyntheticMiniMaxH3Pipeline()
 
@@ -2473,6 +2477,45 @@ def test_prepare_request_applies_exif_orientation_for_implicit_canvas(tmp_path: 
     assert data_url_frame.getpixel((2, 2)) == (255, 255, 255)
     assert data_url_frame.getpixel((2, 37)) == (0, 0, 255)
     assert data_url_frame.getpixel((27, 37)) == (0, 0, 255)
+
+    # EXIF-oriented HTTP JPEG URL routed through load_image (only _safe_request_get mocked)
+    def _fake_safe_request_get(url: str, *, stream: bool = False, **kwargs: object) -> object:
+        assert url == "https://example.com/rotated.jpg"
+        assert stream is True
+        del kwargs
+        return SimpleNamespace(raw=BytesIO(exif_rotated_bytes))
+
+    monkeypatch.setattr(inputs_utils, "_safe_request_get", _fake_safe_request_get)
+    http_exif_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(
+                    content="https://example.com/rotated.jpg", format="url", role="first_frame"
+                )
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    pipeline.prepare_request(http_exif_request)
+    http_frame = http_exif_request.prepared_inputs["keyframes"][0]
+    assert http_frame.size == (30, 40)
+    _assert_top_right_red_only(http_frame)
+    assert (
+        http_exif_request.params.height,
+        http_exif_request.params.width,
+    ) == portrait_canvas
+    assert portrait_canvas == (1024, 768)
+    http_prepared = pipeline._prepare_keyframes(
+        http_exif_request.prepared_inputs["keyframes"],
+        http_exif_request.prepared_inputs["keyframe_anchors"],
+        http_exif_request.params.height,
+        http_exif_request.params.width,
+    )
+    assert http_prepared[0].size == (portrait_canvas[1], portrait_canvas[0])
+    _assert_top_right_red_only(http_prepared[0])
 
 
 @pytest.mark.parametrize(
