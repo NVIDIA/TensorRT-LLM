@@ -30,7 +30,8 @@ moves more than its manifest holds.
 Probe arguments: the probe tests check how a row's probe becomes
 `mx_e2e_worker.py` arguments, including missing probe images, and that the
 worker rejects inconsistent probe arguments and sizes every role of an
-image-probe row alike.
+image-probe row alike. A row's long prompt adds one token-ID prompt, and the
+engine limits of every role fit it.
 
 Donor snapshot: a row that loads only the first decoder layers of a sharded
 checkpoint links only the shards those layers need, and its snapshot is named
@@ -612,6 +613,48 @@ def test_image_probe_without_test_images_skips_or_fails(
         probe_worker_args(_image_probe_case())
 
 
+def test_long_prompt_case_builds_worker_args() -> None:
+    """A text row with a long prompt passes its length to every role."""
+    case = dataclasses.replace(_case(), long_prompt_tokens=129)
+
+    assert probe_worker_args(case) == ("--long-prompt-tokens", "129")
+
+
+def test_mx_e2e_case_rejects_a_long_prompt_without_the_text_probe() -> None:
+    with pytest.raises(ValueError, match="long prompt needs the text probe"):
+        dataclasses.replace(_image_probe_case(), long_prompt_tokens=129)
+
+
+# The second length exceeds the worker's default token budget, so only a budget that grows
+# with the long prompt admits it.
+@pytest.mark.parametrize("long_tokens", [129, mx_e2e_worker._MAX_NUM_TOKENS + 1])
+def test_worker_long_prompt_extends_the_text_probe_and_its_limits(long_tokens: int) -> None:
+    """The long prompt joins the fixed prompts, and every role sizes its engine for it alike."""
+    kwargs = {}
+    for role, role_args in (
+        ("baseline", []),
+        ("donor", ["--mx-url", "http://mx"]),
+        ("receiver", ["--mx-url", "http://mx"]),
+    ):
+        args = mx_e2e_worker._parse_args(
+            ["--role", role, "--model", "m", "--tp-size", "1", "--output", "o.json"]
+            + role_args
+            + ["--long-prompt-tokens", str(long_tokens)]
+        )
+        kwargs[role] = mx_e2e_worker._llm_kwargs(args)
+        prompts = mx_e2e_worker._probe_prompts(None, args)
+        assert prompts[:-1] == [list(prompt) for prompt in mx_e2e_worker._PROMPT_TOKEN_IDS]
+        assert len(prompts[-1]) == long_tokens
+        assert all(0 < token_id < 30000 for token_id in prompts[-1])
+
+    for role_kwargs in kwargs.values():
+        assert role_kwargs["max_batch_size"] == len(mx_e2e_worker._PROMPT_TOKEN_IDS) + 1
+        assert role_kwargs["max_seq_len"] >= long_tokens + mx_e2e_worker._MAX_NEW_TOKENS
+        assert role_kwargs["max_num_tokens"] >= long_tokens
+        for key in ("max_batch_size", "max_num_tokens", "max_seq_len"):
+            assert role_kwargs[key] == kwargs["baseline"][key]
+
+
 def test_mx_e2e_case_rejects_unknown_probe() -> None:
     """A row cannot request a probe that the worker does not implement."""
     with pytest.raises(ValueError, match="Unknown MX E2E probe"):
@@ -650,6 +693,28 @@ _WORKER_ARGS = ["--role", "baseline", "--model", "m", "--tp-size", "1", "--outpu
                 "1",
             ],
             id="image-probe-with-eval",
+        ),
+        pytest.param(
+            ["--probe", "image", "--image", "a.png", "--long-prompt-tokens", "129"],
+            id="long-prompt-with-image-probe",
+        ),
+        pytest.param(["--long-prompt-tokens", "12"], id="long-prompt-not-longer"),
+        pytest.param(
+            [
+                "--long-prompt-tokens",
+                "129",
+                "--eval-task",
+                "GSM8K",
+                "--eval-num-samples",
+                "1",
+                "--eval-dataset-path",
+                "d",
+                "--eval-max-input-len",
+                "1",
+                "--eval-max-output-len",
+                "1",
+            ],
+            id="long-prompt-with-eval",
         ),
     ],
 )
@@ -748,14 +813,28 @@ _SHARDED_WEIGHT_MAP = {
 }
 
 
-def _sharded_checkpoint(root: Path) -> Path:
+# The same layout in DeepSeek's own tensor names. The decoder layers sit at the
+# root as `layers.N.`, and the MTP layer under `mtp.0.` has its own shard.
+_DEEPSEEK_SHARDED_WEIGHT_MAP = {
+    "embed.weight": "model-00001-of-00004.safetensors",
+    "layers.0.attn.wq_a.weight": "model-00001-of-00004.safetensors",
+    "layers.1.attn.wq_a.weight": "model-00002-of-00004.safetensors",
+    "layers.1.ffn.gate.weight": "model-00002-of-00004.safetensors",
+    "layers.2.attn.wq_a.weight": "model-00003-of-00004.safetensors",
+    "norm.weight": "model-00003-of-00004.safetensors",
+    "head.weight": "model-00003-of-00004.safetensors",
+    "mtp.0.attn.wq_a.weight": "model-00004-of-00004.safetensors",
+}
+
+
+def _sharded_checkpoint(root: Path, weight_map: dict[str, str] = _SHARDED_WEIGHT_MAP) -> Path:
     root.mkdir()
     (root / "config.json").write_text(json.dumps({"num_hidden_layers": 3}), encoding="utf-8")
     (root / SAFETENSORS_INDEX).write_text(
-        json.dumps({"metadata": {"total_size": 8}, "weight_map": _SHARDED_WEIGHT_MAP}),
+        json.dumps({"metadata": {"total_size": 8}, "weight_map": weight_map}),
         encoding="utf-8",
     )
-    for shard in sorted(set(_SHARDED_WEIGHT_MAP.values())):
+    for shard in sorted(set(weight_map.values())):
         (root / shard).write_bytes(shard.encode())
     return root
 
@@ -783,6 +862,31 @@ def test_first_layers_keep_only_the_shards_those_layers_need(tmp_path: Path) -> 
         name: shard
         for name, shard in _SHARDED_WEIGHT_MAP.items()
         if shard in ("model-00001-of-00004.safetensors", "model-00003-of-00004.safetensors")
+    }
+
+
+def test_first_layers_read_the_deepseek_layout_and_leave_out_its_mtp_layers(
+    tmp_path: Path,
+) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model", _DEEPSEEK_SHARDED_WEIGHT_MAP)
+
+    kept_files, index = first_layers_checkpoint_files(
+        model_path, tuple(sorted(model_path.iterdir())), num_hidden_layers=1
+    )
+
+    # Layer 0 and the embedding share shard 1, and shard 3 holds the norm and
+    # LM head. A target-only load builds no MTP layer, so shard 4 is left out.
+    assert {path.name for path in kept_files} == {
+        "config.json",
+        "model-00001-of-00004.safetensors",
+        "model-00003-of-00004.safetensors",
+    }
+    assert set(json.loads(index)["weight_map"]) == {
+        "embed.weight",
+        "layers.0.attn.wq_a.weight",
+        "layers.2.attn.wq_a.weight",
+        "norm.weight",
+        "head.weight",
     }
 
 
