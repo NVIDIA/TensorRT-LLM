@@ -97,6 +97,7 @@ AgentConnection::AgentConnection(
     , mRemoteAgentName(mRemoteAgentName)
     , mAgentConnectionManager(mAgentConnectionManager)
     , mCacheTransBufferManagers(mAgentConnectionManager->getCacheTransBufferManagers())
+    , mBackendType(mAgentConnectionManager->getBackendType())
     , mNeedSendMetadata(true)
 {
     TLLM_CHECK(mAgentConnectionManager != nullptr);
@@ -143,13 +144,15 @@ void AgentConnection::send(DataContext const& ctx, void const* data, size_t size
     TLLM_LOG_DEBUG(
         "send dstDesc: %p, size: %ld ,validSegmentIdx: %ld", dstDesc.getAddr(), size, mSenderState.validSegmentIdx);
     MemoryDescs dstDescs{MemoryType::kVRAM, {dstDesc}};
-    TransferRequest request{TransferOp::kWRITE, srcDescs, dstDescs, mRemoteAgentName};
-    auto status = mAgentConnectionManager->getAgent()->submitTransferRequests(request);
     NotificationSyncInfo syncInfo{mRemoteAgentName, ctx};
     NotificationInfo notificationInfo{syncInfo};
     std::stringstream ss;
     NotificationInfo::serialize(notificationInfo, ss);
     bool const inflightCancelEnabled = common::getEnvDisaggEnableInflightCancel();
+    bool const requestBoundCompletion = common::getEnvNixlEnableRequestBoundCompletion() && !inflightCancelEnabled;
+    TransferRequest request{TransferOp::kWRITE, srcDescs, dstDescs, mRemoteAgentName,
+        mBackendType == "nixl" && requestBoundCompletion ? std::make_optional(ss.str()) : std::nullopt};
+    auto status = mAgentConnectionManager->getAgent()->submitTransferRequests(request);
     TransferState transferState;
     if (!inflightCancelEnabled)
     {
@@ -188,8 +191,10 @@ void AgentConnection::send(DataContext const& ctx, void const* data, size_t size
             released, "AgentConnection::send pre-notify cancel could not release the backend transfer handle");
         TLLM_THROW("AgentConnection::send cancelled pre-notify");
     }
-    // TODO: there is a bug in request_with_notify https://github.com/ai-dynamo/nixl/pull/252
-    mAgentConnectionManager->getAgent()->notifySyncMessage(mRemoteAgentName, ss.str());
+    if (!request.getSyncMessage().has_value())
+    {
+        mAgentConnectionManager->getAgent()->notifySyncMessage(mRemoteAgentName, ss.str());
+    }
 }
 
 void AgentConnection::recv(DataContext const& ctx, void* data, size_t size) const
@@ -341,10 +346,12 @@ std::optional<size_t> AgentConnection::getPreAssignedBufferId(uint8_t kind) cons
 
 AgentConnectionManager::AgentConnectionManager(
     std::vector<batch_manager::BaseTransBufferManager*> cacheTransBufferManagers, CacheState cacheState,
-    std::string const& backendType, std::optional<CacheState::RnnCacheState> rnnCacheState)
+    std::string const& backendType, std::optional<CacheState::RnnCacheState> rnnCacheState,
+    std::function<std::unique_ptr<BaseTransferAgent>(BaseAgentConfig const*)> makeAgent)
     : mCacheState(std::move(cacheState))
     , mRnnCacheState(std::move(rnnCacheState))
     , mCacheTransBufferManagers(std::move(cacheTransBufferManagers))
+    , mBackendType(backendType)
     , mRegMemDescs(MemoryType::kVRAM, {})
 {
     TLLM_CUDA_CHECK(cudaGetDevice(&mDeviceId));
@@ -380,7 +387,7 @@ AgentConnectionManager::AgentConnectionManager(
     BaseAgentConfig config{mAgentName, true, false, true};
     config.rank = mRank;
     config.worldSize = mWorldSize;
-    m_Agent = makeTransferAgent(backendType, &config);
+    m_Agent = makeAgent ? makeAgent(&config) : makeTransferAgent(backendType, &config);
     TLLM_CHECK(!mCacheTransBufferManagers.empty());
     mBufferKinds.reserve(mCacheTransBufferManagers.size());
     std::vector<MemoryDesc> memDescs;
@@ -881,6 +888,11 @@ bool AgentConnectionManager::waitForReadySignal(
 std::string const& AgentConnectionManager::getAgentName() const
 {
     return mAgentName;
+}
+
+std::string const& AgentConnectionManager::getBackendType() const
+{
+    return mBackendType;
 }
 
 AgentConnectionManager::~AgentConnectionManager()
