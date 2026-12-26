@@ -104,12 +104,12 @@ def float_as_uint32(float_val):
     return llvm.bitcast(cutlass.Uint32.mlir_type, float_val.ir_value())
 
 
-def _get_max_smem_per_block() -> int | None:
-    """Return the active CUDA device's opt-in shared memory limit per block, or None on CPU."""
+def _get_max_smem_per_block(device=None) -> int | None:
+    """Return the CUDA device's opt-in shared memory limit per block, or None on CPU."""
     if not torch.cuda.is_available():
         return None
     return torch.cuda.get_device_properties(
-        torch.cuda.current_device()
+        device if device is not None else torch.cuda.current_device()
     ).shared_memory_per_block_optin
 
 
@@ -134,6 +134,7 @@ class FilteredTopKKernelVarlen:
         cache_smem_values: bool = False,
         single_pass_multi_cta: bool = False,
         key_cache_vectors: int = 0,
+        max_smem_per_block: int | None = None,
     ):
         """
         Args:
@@ -257,6 +258,7 @@ class FilteredTopKKernelVarlen:
         # so the filter pass loads only the vectors that reach the threshold bin.
         # Must be set before _compute_smem_input_size() so fixed SMEM estimation accounts for it.
         self.key_cache_vectors = key_cache_vectors
+        self.max_smem_per_block = max_smem_per_block
 
         # num_threads_per_cta must be set before _compute_smem_input_size() since
         # _compute_smem_input_size_for_occupancy() uses it to derive num_warps.
@@ -324,7 +326,11 @@ class FilteredTopKKernelVarlen:
         idx_sz = 2 if self.index_type == cutlass.Uint16 else 4
         INPUT_IDX_BUDGET_BASE = 128 * 1024  # 128 KB at 1 block/SM
         input_idx_budget = INPUT_IDX_BUDGET_BASE // target_blocks_per_sm
-        max_smem_per_block = _get_max_smem_per_block()
+        max_smem_per_block = (
+            self.max_smem_per_block
+            if self.max_smem_per_block is not None
+            else _get_max_smem_per_block()
+        )
         if max_smem_per_block is not None:
             input_idx_budget = min(
                 input_idx_budget,

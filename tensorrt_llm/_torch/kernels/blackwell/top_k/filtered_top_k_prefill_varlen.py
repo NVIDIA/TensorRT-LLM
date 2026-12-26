@@ -27,6 +27,7 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     griddepcontrol_wait,
 )
 
+from . import filtered_top_k_varlen_util
 from .filtered_top_k_varlen_util import (
     FilteredTopKKernelVarlen,
     compare_top_k_results,
@@ -68,6 +69,7 @@ class FilteredTopKKernelVarlenPrefill(FilteredTopKKernelVarlen):
         return_val: bool = False,
         overflow_policy: str = "REREAD",
         cache_smem_values: bool = False,
+        max_smem_per_block: int | None = None,
     ):
         super().__init__(
             dtype,
@@ -82,6 +84,7 @@ class FilteredTopKKernelVarlenPrefill(FilteredTopKKernelVarlen):
             overflow_policy=overflow_policy,
             num_threads_override=512,  # always 512 threads for large-occupancy path
             cache_smem_values=cache_smem_values,
+            max_smem_per_block=max_smem_per_block,
         )
 
         # Output local indices: subtract row_start before writing to output.
@@ -278,6 +281,9 @@ def cute_dsl_topk_prefill_wrapper(
     dtype = _TORCH_TO_CUTLASS_DTYPE[torch_dtype_]
     num_rows, num_cols = input_values.shape
     bucketed_num_cols = _bucket_num_cols(num_cols)
+    max_smem_per_block = filtered_top_k_varlen_util._get_max_smem_per_block(
+        input_values.device if input_values.is_cuda else None
+    )
 
     key = (
         dtype,
@@ -287,6 +293,7 @@ def cute_dsl_topk_prefill_wrapper(
         num_copy_bits,
         overflow_policy,
         cache_smem_values,
+        max_smem_per_block,
     )
     if key not in compiled_filter_topk_prefill_dict:
         n_rows = cute.sym_int()
@@ -328,6 +335,7 @@ def cute_dsl_topk_prefill_wrapper(
             return_val=return_val,
             overflow_policy=overflow_policy,
             cache_smem_values=cache_smem_values,
+            max_smem_per_block=max_smem_per_block,
         )
         compiled_kernel = cute.compile(
             filtered_topk_func,

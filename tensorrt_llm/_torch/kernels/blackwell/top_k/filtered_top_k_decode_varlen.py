@@ -28,6 +28,7 @@ from ....kernels.blackwell.utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
 )
+from . import filtered_top_k_varlen_util
 from .block_scan import block_prefix_sum_kernel
 from .filtered_top_k_varlen_util import (
     FilteredTopKKernelVarlen,
@@ -182,6 +183,7 @@ class FilteredTopKKernelVarlenDecode(FilteredTopKKernelVarlen):
         max_row_len: int = 0,
         min_row_len: int = 0,
         wide_fp32_rows: bool = False,
+        max_smem_per_block: int | None = None,
     ):
         # With wide_fp32_rows (caller opt-in), single-CTA fp32 rows wide enough to keep a
         # least-coarse-key byte per vector (16 KB key cap) for the filter pass to list its vectors in
@@ -216,6 +218,7 @@ class FilteredTopKKernelVarlenDecode(FilteredTopKKernelVarlen):
             cache_smem_values=cache_smem_values,
             single_pass_multi_cta=single_pass_multi_cta,
             key_cache_vectors=key_cache_vectors,
+            max_smem_per_block=max_smem_per_block,
         )
         self.next_n = next_n
         self.enable_multi_cta = enable_multi_cta
@@ -588,6 +591,9 @@ def cute_dsl_radix_filter_topk_wrapper(
     bucketed_num_cols = _bucket_num_cols(num_cols)
 
     large_occupancy = num_rows > _get_num_sms()
+    max_smem_per_block = filtered_top_k_varlen_util._get_max_smem_per_block(
+        input_values.device if input_values.is_cuda else None
+    )
 
     # Note: don't forget num_cols, which means the maximum columns.
     key = (
@@ -600,6 +606,7 @@ def cute_dsl_radix_filter_topk_wrapper(
         large_occupancy,
         overflow_policy,
         cache_smem_values,
+        max_smem_per_block,
     )
     if key not in compiled_filter_topk_dict:
         # Create fake tensors for compilation
@@ -649,6 +656,7 @@ def cute_dsl_radix_filter_topk_wrapper(
             large_occupancy=large_occupancy,
             overflow_policy=overflow_policy,
             cache_smem_values=cache_smem_values,
+            max_smem_per_block=max_smem_per_block,
         )
 
         # Compile the kernel
@@ -714,6 +722,9 @@ def cute_dsl_radix_filter_topk_single_pass_multi_cta_wrapper(
     num_rows, num_cols = input_values.shape
     bucketed_num_cols = _bucket_num_cols(num_cols)
     chunk_size_per_cta = math.ceil(bucketed_num_cols / cluster_size)
+    max_smem_per_block = filtered_top_k_varlen_util._get_max_smem_per_block(
+        input_values.device if input_values.is_cuda else None
+    )
 
     # single_pass marker + cluster_size / chunk_size in the key to avoid
     # colliding with the single-CTA / 2-pass compiled kernels.
@@ -729,6 +740,7 @@ def cute_dsl_radix_filter_topk_single_pass_multi_cta_wrapper(
         chunk_size_per_cta,
         overflow_policy,
         cache_smem_values,
+        max_smem_per_block,
     )
     if key not in compiled_filter_topk_dict:
         n_rows = cute.sym_int()
@@ -773,6 +785,7 @@ def cute_dsl_radix_filter_topk_single_pass_multi_cta_wrapper(
             overflow_policy=overflow_policy,
             cache_smem_values=cache_smem_values,
             single_pass_multi_cta=True,
+            max_smem_per_block=max_smem_per_block,
         )
 
         compiled_kernel = cute.compile(
@@ -839,6 +852,9 @@ def cute_dsl_radix_filter_topk_multi_cta_wrapper(
     bucketed_num_cols = _bucket_num_cols(num_cols)
 
     large_occupancy = num_rows > _get_num_sms()
+    max_smem_per_block = filtered_top_k_varlen_util._get_max_smem_per_block(
+        input_values.device if input_values.is_cuda else None
+    )
 
     # Note: don't forget num_cols, which means the maximum columns.
     enable_multi_cta = True
@@ -856,6 +872,7 @@ def cute_dsl_radix_filter_topk_multi_cta_wrapper(
         num_ctas_per_row,
         overflow_policy,
         cache_smem_values,
+        max_smem_per_block,
     )
     if key not in compiled_filter_topk_dict:
         # Create fake tensors for compilation
@@ -911,6 +928,7 @@ def cute_dsl_radix_filter_topk_multi_cta_wrapper(
             merge_blocks=False,
             overflow_policy=overflow_policy,
             cache_smem_values=cache_smem_values,
+            max_smem_per_block=max_smem_per_block,
         )
         # Compile the kernel
         compiled_kernel_first = cute.compile(
@@ -958,6 +976,7 @@ def cute_dsl_radix_filter_topk_multi_cta_wrapper(
             merge_blocks=True,
             overflow_policy=overflow_policy,
             cache_smem_values=cache_smem_values,
+            max_smem_per_block=max_smem_per_block,
         )
         # Compile the kernel
         compiled_kernel_second = cute.compile(
