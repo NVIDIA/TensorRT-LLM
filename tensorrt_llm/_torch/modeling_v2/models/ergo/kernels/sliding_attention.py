@@ -563,8 +563,8 @@ class ErgoSlidingAttentionKernel:
                         ]
                     )
                 if const_expr(offset + block_keys == CHUNK):
-                    # No warp in this CTA needs the staged Q and K rows after its final QK.
-                    P.cluster_arrive()
+                    # The arrive releases the Q and K reads before peers fill the inbox over them.
+                    P.cluster_arrive_release_shared()
                 old_lo, old_hi = max_lo, max_hi
                 for nt in cutlass.range_constexpr(score_tiles):
                     max_lo = P.fmax_f32(max_lo, P.fmax_f32(scores[nt][0], scores[nt][1]))
@@ -703,12 +703,14 @@ class ErgoSlidingAttentionKernel:
                                 )
         if const_expr(FUSED):
             if attend == 0:
-                P.cluster_arrive()
+                # Release their staging stores into the Q and K rows before peers fill the inbox.
+                P.cluster_arrive_release_shared()
                 P.cluster_wait()
             P.cta_sync()  # this CTA's own partials are in its inbox
         if rows_mine > 0:
             P.mbar_wait_cluster(mbar, Int32(0))
-        P.cluster_arrive()  # this CTA's inbox has landed: every copy out of a peer's staging into it is done
+        # The barrier only keeps each CTA and its staging alive; the mbarrier wait ordered the data.
+        P.cluster_arrive_relaxed()
         if rows_mine > 0:
             for it in cutlass.range_constexpr(-(-(MERGE_ROWS * (D // 8)) // THREADS)):
                 e = tid + THREADS * it

@@ -462,9 +462,25 @@ def syncwarp(*, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def cluster_arrive(*, loc=None, ip=None) -> None:
-    """barrier.cluster.arrive.release (non-blocking half of the cluster barrier)."""
-    _asm(None, [], "barrier.cluster.arrive.release.aligned;", "~{memory}", True, loc, ip)
+def cluster_arrive_relaxed(*, loc=None, ip=None) -> None:
+    """barrier.cluster.arrive.relaxed, the non-blocking half of the cluster barrier: it orders no
+    memory accesses, so it needs no GPU-scope fence."""
+    _asm(None, [], "barrier.cluster.arrive.relaxed.aligned;", "~{memory}", True, loc, ip)
+
+
+@dsl_user_op
+def cluster_arrive_release_shared(*, loc=None, ip=None) -> None:
+    """Cluster barrier arrive that releases only this CTA's earlier shared-memory accesses, so peers
+    can then write those bytes. Unlike a release arrive, it does not wait for global memory."""
+    _asm(
+        None,
+        [],
+        "fence.release.sync_restrict::shared::cta.cluster;\n\tbarrier.cluster.arrive.relaxed.aligned;",
+        "~{memory}",
+        True,
+        loc,
+        ip,
+    )
 
 
 @dsl_user_op
