@@ -16,9 +16,10 @@
 files. No test of values can see these orderings, so the kernels' sources are read.
 
 Cluster-scope mailbox waits: a barrier that other CTAs complete with st.async releases at cluster scope (complete_tx),
-so the waiting CTA must acquire at cluster scope (``mbarrier.{test,try}_wait.parity.acquire.cluster``, the kernels'
-``_test_wait_cluster`` / ``_try_wait_cluster``); the DSL's ``mbarrier_test_wait`` / ``mbarrier_try_wait`` acquire at
-CTA scope, which the PTX memory model does not let synchronize with another CTA's release.
+so the waiting CTA must acquire at cluster scope (``mbarrier.{test,try}_wait.parity.acquire.cluster`` or a relaxed
+cluster wait with a cluster acquire fence, via ``_test_wait_cluster`` / ``_try_wait_cluster`` /
+``_mbar_wait_cluster_acquire``); the DSL's ``mbarrier_wait`` / ``mbarrier_test_wait`` / ``mbarrier_try_wait`` acquire
+at CTA scope, which the PTX memory model does not let synchronize with another CTA's release.
 
 tcgen05 thread-sync fences (PTX ISA, tcgen05 memory consistency, canonical sync patterns): a tcgen05 operation issued
 after an mbarrier wait follows ``tcgen05.fence::after_thread_sync``, and a thread whose TMEM loads another thread's
@@ -43,8 +44,8 @@ FAMILY_SOURCE = (
 # ---------------------------------------------------------------------------------------------------------------
 # Cluster-scope mailbox waits
 # ---------------------------------------------------------------------------------------------------------------
-CTA_WAIT = re.compile(r"mbarrier_(test|try)_wait\(")
-CLUSTER_WAIT = re.compile(r"_(test|try)_wait_cluster\(")
+CTA_WAIT = re.compile(r"mbarrier_(?:(?:test|try)_)?wait\(")
+CLUSTER_WAIT = re.compile(r"_(?:test|try)_wait_cluster\(|_mbar_wait_cluster_acquire\(")
 
 
 def block_header(code, i):
