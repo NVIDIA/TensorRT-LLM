@@ -97,7 +97,7 @@ class ShardedSampling:
         import cutlass
         import cutlass.cute as cute
 
-        from .sharded_markov_kernel import ShardedMarkovKernel
+        from .sharded_markov_kernel import ShardedDrawKernel, ShardedProbsKernel
 
         self.rank = rank
         self.device = device
@@ -123,19 +123,25 @@ class ShardedSampling:
         self.selected = torch.empty((max_rows,), **f32)
         self.use_residual = torch.empty((max_rows,), **i32)
         self.weights = torch.empty((max_rows, VOCAB), **f32)
-        self.bias = torch.empty((2, max_rows, SHARD), dtype=torch.bfloat16, device=device)
+        # Every position's Markov bias: the proposal launch reads them all after the draws.
+        self.bias = torch.empty((DEPTH, max_rows, SHARD), dtype=torch.bfloat16, device=device)
         self.anchor = torch.empty((2, max_rows, WIDTH), dtype=torch.bfloat16, device=device)
         self.tokens = torch.empty((max_rows, DEPTH), **i32)
+        # Per position and row: the largest score's bits and its index, from the draw.
+        self.stats = torch.empty((DEPTH, max_rows, 2), **i32)
+        stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
         key = (pdl, max_rows, device.index)
-        if key not in _COMPILED:
-            kernel = ShardedMarkovKernel(pdl, GREEDY_TEMPERATURE_THRESHOLD, max_rows)
-            _COMPILED[key] = cute.compile(
-                kernel,
-                *([cutlass.Int64(0)] * 15),
-                *([cutlass.Int32(0)] * 4),
-                cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
-            )
-        self._markov: Callable = _COMPILED[key]
+        for name, kernel_type, words in (
+            ("draw", ShardedDrawKernel, 14),
+            ("probs", ShardedProbsKernel, 11),
+        ):
+            if (name, *key) not in _COMPILED:
+                kernel = kernel_type(pdl, GREEDY_TEMPERATURE_THRESHOLD, max_rows)
+                _COMPILED[(name, *key)] = cute.compile(
+                    kernel, *([cutlass.Int64(0)] * words), *([cutlass.Int32(0)] * 3), stream
+                )
+        self._draw: Callable = _COMPILED[("draw", *key)]
+        self._probs: Callable = _COMPILED[("probs", *key)]
         self.compile_kernels()
 
     @classmethod
@@ -464,17 +470,17 @@ class ShardedSampling:
             metadata.request_offsets, 0, rows, DEPTH, metadata.rng_draft_slot(0), _RNG_SLOT_SPAN
         )
         if first is None or first[1].shape[0] != rows:
-            first = self.first_position(previous)
+            self.first_position(previous)
         i64, i32 = cutlass.Int64, cutlass.Int32
         stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
         capacity = metadata.dummy_slot_row if rows > 1 else out.size(0)
+        region = i64(8 * self.regions["markov"])
         for step in range(DEPTH):
+            # first_position wrote the bias of position 0.
+            bias = self.bias[step, :rows]
             if step:
-                bias = self.bias[step % 2, :rows]
                 torch.mm(self.anchor[step % 2, :rows], self.w2_shard.t(), out=bias)
-            else:
-                bias = first[1]
-            self._markov(
+            self._draw(
                 i64(logits.data_ptr()),
                 i64(bias.data_ptr()),
                 i64(self.w1.data_ptr()),
@@ -485,17 +491,32 @@ class ShardedSampling:
                 i64(temperatures.data_ptr()),
                 i64(seeds.data_ptr()),
                 i64(offsets.data_ptr()),
-                i64(slots.data_ptr()),
-                i64(out.data_ptr()),
                 i64(self.tokens.data_ptr()),
+                i64(self.stats.data_ptr()),
                 i64(_TIMEOUT.timeout_ns),
-                i64(8 * self.regions["markov"]),
+                region,
                 i32(self.rank),
                 i32(step),
-                i32(capacity),
                 i32(rows),
                 stream,
             )
+        self._probs(
+            i64(logits.data_ptr()),
+            i64(self.bias.data_ptr()),
+            i64(self.peers.data_ptr()),
+            i64(self.local),
+            i64(self.ctl.data_ptr()),
+            i64(temperatures.data_ptr()),
+            i64(slots.data_ptr()),
+            i64(out.data_ptr()),
+            i64(self.stats.data_ptr()),
+            i64(_TIMEOUT.timeout_ns),
+            region,
+            i32(self.rank),
+            i32(capacity),
+            i32(rows),
+            stream,
+        )
         return self.tokens[:rows]
 
     def gather_proposals(

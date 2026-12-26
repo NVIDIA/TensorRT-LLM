@@ -463,12 +463,14 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   first draft layer keeps its residual in the step's noise block, not a copy.
   With CUDA graphs and a `max_batch_size` of at most 16, TP8 verifies and
   drafts batches of unseeded temperature-only requests on each rank's vocabulary
-  shard, with the same results as the replicated path. Beside the verification,
-  side streams check the verify rows for non-finite values and decode the draft
-  page table. Once the verification's exchange kernels are launched, a side
-  stream projects the captured target rows and their context K/V for the
-  drafter. Beside the drafter layers, it computes the Markov bias of the first
-  draft position. Other sampled batches
+  shard. The verification gives the same results as the replicated path. One
+  exchange round draws each draft position. Greedy rows get the replicated
+  path's tokens, and sampled rows follow the same distributions. Beside the
+  verification, side streams check the verify rows for non-finite values and
+  decode the draft page table. Once the verification's exchange kernels are
+  launched, a side stream projects the captured target rows and their context
+  K/V for the drafter. Beside the drafter layers, it computes the Markov bias of
+  the first draft position. Other sampled batches
   stay replicated and first gather their requests' proposal columns from every
   rank. Guided decoding, `watermark_config`, deterministic mode
   (`FORCE_DETERMINISTIC=1` or deterministic PyTorch algorithms) and a

@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The TP8 vocabulary-sharded verify and draft chain against the replicated one, bit for bit: eight
-ranks on one GPU, each on its own stream and receive buffer."""
+"""The TP8 vocabulary-sharded verify and draft chain against the replicated one: eight ranks on one
+GPU, each on its own stream and receive buffer."""
 
 from types import SimpleNamespace
 
@@ -199,6 +199,22 @@ def _on_ranks(streams, fn):
     return out
 
 
+def _defer_proposals(plans):
+    """Hold each rank's proposal launch for ``_draft_on_ranks``."""
+    deferred = [None] * len(plans)
+    for r, plan in enumerate(plans):
+        plan._probs = lambda *args, r=r, launch=plan._probs: deferred.__setitem__(r, (launch, args))
+    return deferred
+
+
+def _draft_on_ranks(streams, deferred, fn):
+    """``fn(r)`` drafts on rank ``r``. One GPU runs every rank: the proposal launches, whose CTAs wait
+    on all ranks, start once every rank has drawn, so their spinning CTAs never stall a rank's draw."""
+    out = _on_ranks(streams, fn)
+    _on_ranks(streams, lambda r: deferred[r][0](*deferred[r][1]))
+    return out
+
+
 # One GPU holds every rank's spinning programs at once, which bounds the batch here.
 @pytest.mark.parametrize("batch", [1, 2])
 def test_sharded_chain_matches_replicated(batch):
@@ -223,6 +239,7 @@ def test_sharded_chain_matches_replicated(batch):
     reference = _metadata(batch, slots, temps, gen, device, penalty, edits)
     sampler = FilteredMarkovSampler(device, False, None, 0, max_rows=10)
     plans = _plans(device, w1, w2, cap=4)
+    deferred = _defer_proposals(plans)
     metas = [_copy_meta(reference) for _ in range(RANKS)]
     streams = [torch.cuda.Stream(device) for _ in range(RANKS)]
     _warm(plans, worker, reference, device)
@@ -238,11 +255,14 @@ def test_sharded_chain_matches_replicated(batch):
         # before the draft, as the worker's side stream does.
         draft = torch.randn((batch, 8, VOCAB), generator=gen, device=device) * 3
         expected = sampler.sample(draft.clone(), previous, w1, w2, reference, filters)
-        drawn = _on_ranks(
+        # The deferred proposal launches read the shards: keep them alive until those run.
+        shards = [draft[..., r * SHARD : (r + 1) * SHARD].clone() for r in range(RANKS)]
+        drawn = _draft_on_ranks(
             streams,
+            deferred,
             lambda r: plans[r]
             .draft(
-                draft[..., r * SHARD : (r + 1) * SHARD].clone(),
+                shards[r],
                 previous,
                 metas[r],
                 temps,
@@ -250,15 +270,26 @@ def test_sharded_chain_matches_replicated(batch):
             )
             .clone(),
         )
+        tokens = drawn[0]
         for r in range(RANKS):
-            assert torch.equal(drawn[r], expected), f"step {step} rank {r} draft tokens"
-            cols = slice(r * SHARD, (r + 1) * SHARD)
-            assert torch.equal(
-                metas[r].draft_probs[slots][..., cols], reference.draft_probs[slots][..., cols]
-            ), f"step {step} rank {r} proposals"
+            assert torch.equal(drawn[r], tokens), f"step {step} rank {r} draft tokens"
+        # The ranks draw by Gumbel-max: their proposals match while their tokens do.
+        for row in range(batch):
+            slot = int(slots[row])
+            for k in range(8):
+                if not torch.equal(tokens[row, :k], expected[row, :k]):
+                    break
+                for r in range(RANKS):
+                    cols = slice(r * SHARD, (r + 1) * SHARD)
+                    assert torch.equal(
+                        metas[r].draft_probs[slot, k, cols], reference.draft_probs[slot, k, cols]
+                    ), f"step {step} rank {r} row {row} position {k} proposals"
 
-        # Verify those drafts against new target logits.
-        tokens = expected
+        # Verify the ranks' drafts against new target logits; the replicated verifier reads every
+        # rank's proposal columns.
+        for r in range(RANKS):
+            cols = slice(r * SHARD, (r + 1) * SHARD)
+            reference.draft_probs[slots, :, cols] = metas[r].draft_probs[slots][..., cols]
         target = torch.randn((9 * batch, VOCAB), generator=gen, device=device) * 4
         # Favor each request's drafts up to a random depth so prefixes of every length occur.
         depth = torch.randint(0, 10, (batch,), generator=gen, device=device)
@@ -297,3 +328,122 @@ def test_sharded_chain_matches_replicated(batch):
             assert torch.equal(got[r][0], want[0]), f"step {step} rank {r} accepted tokens"
             assert torch.equal(got[r][1], want[1]), f"step {step} rank {r} counts"
         previous = want[0][torch.arange(batch, device=device), want[1] - 1].to(torch.int64)
+
+
+def test_one_round_draft():
+    """The Gumbel-max draw: greedy rows and proposals as the replicated sampler gives them, and
+    sampled tokens distributed as the proposals."""
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.filtered_markov import (
+        FilteredMarkovSampler,
+    )
+
+    batch = 2
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(2468)
+    w1 = (torch.randn((VOCAB, 256), generator=gen, device=device) * 0.05).bfloat16()
+    w2 = (torch.randn((VOCAB, 256), generator=gen, device=device) * 0.05).bfloat16()
+    penalty, edits = _edit_tables(device, gen)
+    slots = torch.tensor([3, 6], dtype=torch.int64, device=device)
+    temps = torch.tensor([0.7, 0.0], device=device)
+    worker = _worker()
+    reference = _metadata(batch, slots, temps, gen, device, penalty, edits)
+    sampler = FilteredMarkovSampler(device, False, None, 0, max_rows=10)
+    plans = _plans(device, w1, w2, cap=4)
+    deferred = _defer_proposals(plans)
+    metas = [_copy_meta(reference) for _ in range(RANKS)]
+    streams = [torch.cuda.Stream(device) for _ in range(RANKS)]
+    _warm(plans, worker, reference, device)
+    filters = (
+        temps,
+        torch.full((batch,), 2**31 - 1, dtype=torch.int32, device=device),
+        torch.ones((batch,), device=device),
+        torch.zeros((batch,), device=device),
+    )
+    previous = torch.randint(0, VOCAB, (batch,), generator=gen, device=device)
+
+    def draw(draft):
+        shards = [draft[..., r * SHARD : (r + 1) * SHARD].clone() for r in range(RANKS)]
+        out = _draft_on_ranks(
+            streams,
+            deferred,
+            lambda r: plans[r].draft(shards[r], previous, metas[r], temps).clone(),
+        )
+        for r in range(1, RANKS):
+            assert torch.equal(out[r], out[0]), f"rank {r} drew other tokens"
+        return out[0]
+
+    def proposals():
+        return torch.cat(
+            [metas[r].draft_probs[slots][..., r * SHARD : (r + 1) * SHARD] for r in range(RANKS)],
+            dim=-1,
+        )
+
+    # One dominant token per position: both samplers draw it, so every proposal row must match.
+    draft = torch.randn((batch, 8, VOCAB), generator=gen, device=device) * 3
+    peaks = torch.randint(0, VOCAB, (batch, 8, 1), generator=gen, device=device)
+    draft.scatter_add_(2, peaks, torch.full((batch, 8, 1), 30.0, device=device))
+    expected = sampler.sample(draft.clone(), previous, w1, w2, reference, filters)
+    got = draw(draft)
+    assert torch.equal(got[1], expected[1]), "greedy row"
+    want = reference.draft_probs[slots]
+    have = proposals()
+    for row in range(batch):
+        for k in range(8):
+            if not torch.equal(got[row, :k], expected[row, :k]):
+                break
+            assert torch.equal(have[row, k], want[row, k]), f"row {row} position {k} proposals"
+
+    # Rank 0 alone, its peer table pointing at its own buffer, which holds the other ranks' packets
+    # for shards without a finite score. Eight likely first tokens: draws over many RNG offsets must
+    # follow the first proposal row.
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.sharded_chain import (
+        ShardedSampling,
+        packet_bytes,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.sharded_markov_kernel import (
+        BIG,
+        DEPTH,
+        RA,
+        RB,
+        ROW_PACKETS,
+    )
+
+    buffer = torch.full((packet_bytes(4) // 8,), -1, dtype=torch.int64, device=device)
+    alone = ShardedSampling(
+        0, [buffer.data_ptr()] * RANKS, device, w1, w2, max_rows=4, pdl=False, keepalive=buffer
+    )
+    epoch = int(alone.ctl[0])
+    silent = int(torch.tensor([float("-inf")]).view(torch.int32))
+    index, value = [], []
+    for k in range(DEPTH):
+        for row in range(batch):
+            block = ((epoch & 1) * DEPTH + k) * alone.max_rows + row
+            first = alone.regions["markov"] + block * ROW_PACKETS
+            for sender in range(1, RANKS):
+                index += [first + RA + 4 * sender + q for q in range(4)]
+                value += [silent, BIG, silent, BIG]
+                index += [first + RB + 4 * sender, first + RB + 4 * sender + 2]
+                value += [0, 0]
+    words = buffer.view(torch.int32).view(-1, 2)
+    words[torch.tensor(index, device=device)] = torch.tensor(
+        [[v, epoch] for v in value], dtype=torch.int32, device=device
+    )
+    likely = torch.randperm(SHARD, generator=gen, device=device)[:8]
+    p = torch.tensor([0.3, 0.2, 0.15, 0.1, 0.1, 0.08, 0.04, 0.03], device=device)
+    shard = torch.randn((batch, DEPTH, SHARD), generator=gen, device=device)
+    shard[:, 0, likely] = (p.log() + 40.0) * temps[0]
+    meta = _copy_meta(reference)
+    draws = 1000
+    first = torch.empty((draws,), dtype=torch.int64, device=device)
+    for i in range(draws):
+        meta.request_offsets[0] = 1_000_003 * (i + 1)
+        first[i] = alone.draft(shard.clone(), previous, meta, temps)[0, 0]
+    q = meta.draft_probs[slots[0], 0, likely]
+    observed = (first.view(-1, 1) == likely.view(1, -1)).sum(0).double()
+    assert int(observed.sum()) == draws, "a token outside the likely set"
+    expect = q.double() * draws
+    chi2 = float(((observed - expect) ** 2 / expect).sum())
+    # The 0.1% critical value of chi-square with seven degrees of freedom.
+    assert chi2 < 24.32, (
+        f"chi-square {chi2:.1f}: observed {observed.tolist()}, expected {expect.tolist()}"
+    )
