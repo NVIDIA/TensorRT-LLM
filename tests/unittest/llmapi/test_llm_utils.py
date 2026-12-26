@@ -16,11 +16,13 @@ import asyncio
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from tensorrt_llm.llmapi import llm as llm_module
 from tensorrt_llm.llmapi import mm_encoder as mm_encoder_module
@@ -124,6 +126,8 @@ def test_download_hf_model_fetches_only_the_subfolder(monkeypatch, tmp_path):
     assert snapshot.call_args.args == ("owner/repo", )
     assert snapshot.call_args.kwargs["allow_patterns"] == ["dspark/*"]
     assert snapshot.call_args.kwargs["revision"] == "pinned-revision"
+    assert snapshot.call_count == 2
+    assert snapshot.call_args_list[0].kwargs["local_files_only"] is True
 
     with pytest.raises(FileNotFoundError, match="no subfolder 'missing'"):
         download_hf_model("owner/repo/missing")
@@ -138,6 +142,108 @@ def test_download_hf_model_keeps_whole_repo_download(monkeypatch, tmp_path):
     assert snapshot.call_args.args == ("owner/repo", )
     assert snapshot.call_args.kwargs["ignore_patterns"] == ["original/**/*"]
     assert "allow_patterns" not in snapshot.call_args.kwargs
+    assert snapshot.call_count == 2
+
+
+@pytest.mark.cpu_only
+def test_download_hf_model_warns_before_download_on_cache_miss(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls = []
+    warnings = []
+    events = []
+
+    def snapshot(repo_id: str, **kwargs: object) -> str:
+        calls.append((repo_id, kwargs))
+        events.append("probe" if kwargs["local_files_only"] else "download")
+        if kwargs["local_files_only"]:
+            raise LocalEntryNotFoundError("cache miss")
+        (tmp_path / "dspark").mkdir()
+        return str(tmp_path)
+
+    def warn(message: str) -> None:
+        warnings.append(message)
+        events.append("warning")
+
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.snapshot_download", snapshot)
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.logger.warning",
+                        warn)
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.huggingface_hub.constants.HF_HUB_CACHE",
+                        str(tmp_path / "hf-cache"))
+
+    assert download_hf_model("owner/repo/dspark", "pinned-revision") == (
+        tmp_path / "dspark")
+    assert len(warnings) == 1
+    assert "owner/repo/dspark" in warnings[0]
+    assert "pinned-revision" in warnings[0]
+    assert str(tmp_path / "hf-cache") in warnings[0]
+    assert "GPU allocation" in warnings[0]
+    assert events == ["probe", "warning", "download"]
+    assert calls[0][0] == calls[1][0] == "owner/repo"
+    assert calls[0][1]["revision"] == calls[1][1]["revision"] == "pinned-revision"
+    assert calls[0][1]["allow_patterns"] == calls[1][1]["allow_patterns"] == [
+        "dspark/*"
+    ]
+    assert calls[0][1]["local_files_only"] is True
+    assert calls[1][1]["local_files_only"] is False
+
+
+@pytest.mark.cpu_only
+def test_download_hf_model_warm_cache_does_not_warn(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    snapshot = MagicMock(return_value=str(tmp_path))
+    warning = MagicMock()
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.snapshot_download", snapshot)
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.logger.warning", warning)
+
+    assert download_hf_model("owner/repo") == tmp_path
+    warning.assert_not_called()
+    assert snapshot.call_count == 2
+    assert snapshot.call_args_list[0].kwargs["local_files_only"] is True
+    assert snapshot.call_args_list[1].kwargs["local_files_only"] is False
+
+
+@pytest.mark.cpu_only
+def test_download_hf_model_offline_does_not_warn_about_download(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    snapshot = MagicMock(return_value=str(tmp_path))
+    warnings = MagicMock()
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.snapshot_download", snapshot)
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.logger.warning", warnings)
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.huggingface_hub.constants.HF_HUB_OFFLINE",
+                        True)
+
+    assert download_hf_model("owner/repo") == tmp_path
+    snapshot.assert_called_once()
+    assert snapshot.call_args.kwargs["local_files_only"] is True
+    warnings.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_download_hf_model_propagates_download_error(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def snapshot(repo_id: str, **kwargs: object) -> str:
+        if kwargs["local_files_only"]:
+            return "/cached/snapshot"
+        raise RuntimeError("download failed")
+
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.snapshot_download", snapshot)
+
+    with pytest.raises(RuntimeError, match="download failed"):
+        download_hf_model("owner/repo")
+
+
+@pytest.mark.cpu_only
+def test_local_model_path_bypasses_hub_download(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    loader = CachedModelLoader(TorchLlmArgs(model=str(tmp_path), gpus_per_node=1))
+    model = SimpleNamespace(is_hub_model=False,
+                            model_name=str(tmp_path),
+                            model_dir=tmp_path)
+    download = MagicMock()
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model", download)
+
+    assert loader._download_hf_model_if_needed(model) == tmp_path
+    download.assert_not_called()
 
 
 @pytest.mark.cpu_only
