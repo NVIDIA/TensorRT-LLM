@@ -196,6 +196,9 @@ class FilteredTopKKernelVarlenDecode(FilteredTopKKernelVarlen):
         )
         # CTAs per SM the launch targets (min_blocks_per_mp) and the SMEM budget is sized for.
         self.blocks_per_sm = (2 if wide else 4) if large_occupancy else 1
+        key_cache_vectors = (
+            min(max_num_cols // (num_copy_bits // dtype.width), 16384) if wide else 0
+        )
         super().__init__(
             dtype,
             max_num_cols,
@@ -212,6 +215,7 @@ class FilteredTopKKernelVarlenDecode(FilteredTopKKernelVarlen):
             num_threads_override=512 if large_occupancy and not wide else 0,
             cache_smem_values=cache_smem_values,
             single_pass_multi_cta=single_pass_multi_cta,
+            key_cache_vectors=key_cache_vectors,
         )
         self.next_n = next_n
         self.enable_multi_cta = enable_multi_cta
@@ -225,8 +229,6 @@ class FilteredTopKKernelVarlenDecode(FilteredTopKKernelVarlen):
         assert min_row_len == 0 or single_pass_multi_cta
         self.max_row_len = max_row_len
         self.min_row_len = min_row_len
-        if wide:
-            self.key_cache_vectors = min(max_num_cols // self.vec_size, 16384)
 
         if cutlass.const_expr(self.merge_blocks):
             # Cap vec_size so tile_width (num_threads_per_cta * vec_size) <= max_num_cols,
