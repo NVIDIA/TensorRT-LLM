@@ -27,6 +27,7 @@ from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import (
     merge_llm_args,
     prefix_num_layers,
     select_backend,
+    validate_dspark,
 )
 from tensorrt_llm.tools.layer_wise_benchmarks.mark_utils import mark_ranges
 from tensorrt_llm.tools.layer_wise_benchmarks.runner import BalanceMethod, Runner
@@ -56,7 +57,7 @@ parser.add_argument(
     choices=["auto", "layers", "engine"],
     help='How layers are built and run. "layers": call model.model.layers[i] directly.'
     ' "engine": build the first N layers (layer_indices must be 0..N-1) through the serving'
-    " executor and replay its generation step, for models without per-layer modules"
+    " executor and replay a generation or eager context step for models without per-layer modules"
     ' (modeling_v2 targets). Default "auto": "engine" with modeling_v2: require on a routed'
     ' architecture, or for an architecture with no built-in model; "layers" otherwise.',
 )
@@ -65,6 +66,12 @@ parser.add_argument(
     help="Engine backend only: TorchLlmArgs fields merged over the ones derived from these"
     " options (speculative_config, sparse_attention_config, kv_cache_config, ...). A YAML path"
     " on the command line, or a mapping in the config file.",
+)
+parser.add_argument(
+    "--align-kv-pages",
+    action=argparse.BooleanOptionalAction,
+    default=None,
+    help="Seed the active KV pages by logical position for repeated engine GEN comparisons.",
 )
 parser.add_argument("--scaled-from", type=int)
 # KV cache related args
@@ -78,7 +85,7 @@ group = parser.add_mutually_exclusive_group()
 group.add_argument("--enable-attention-dp", action="store_true", dest="enable_attention_dp")
 group.add_argument("--no-enable-attention-dp", action="store_false", dest="enable_attention_dp")
 parser.set_defaults(enable_attention_dp=None)
-parser.add_argument("--kv-cache-dtype", type=str, choices=["fp8", "nvfp4", "auto"])
+parser.add_argument("--kv-cache-dtype", type=str, choices=["fp8", "fp8_ds_mla", "nvfp4", "auto"])
 parser.add_argument(
     "--mamba-ssm-cache-dtype", type=str, choices=["auto", "float16", "bfloat16", "float32"]
 )
@@ -197,8 +204,6 @@ if config:
 # Set default values
 if args.max_batch_size is None:
     args.max_batch_size = max(args.batch_size_list)
-if args.max_seq_len is None:
-    args.max_seq_len = max(args.seq_len_q_list) + max(args.seq_len_kv_cache_list)
 if args.enable_attention_dp is None:
     args.enable_attention_dp = False
 if args.kv_cache_dtype is None:
@@ -250,12 +255,24 @@ if isinstance(args.llm_args, str):
 elif args.llm_args is None:
     args.llm_args = {}
 args.backend = select_backend(args.backend, args.model, args.llm_args)
+if args.max_seq_len is None:
+    args.max_seq_len = max(args.seq_len_q_list) + max(args.seq_len_kv_cache_list or [0])
+    if args.backend == "engine" and args.run_type == "CTX":
+        args.max_seq_len += 1
+if args.align_kv_pages and (args.backend != "engine" or args.run_type != "GEN"):
+    parser.error("align_kv_pages requires engine GEN")
 if args.load_format is None:
     # modeling_v2 targets finalize their decode weights while loading them, which DUMMY skips.
     args.load_format = "AUTO" if args.backend == "engine" else "DUMMY"
 if args.backend == "engine":
-    if args.run_type != "GEN":
-        parser.error("the engine backend measures --run-type GEN only")
+    if args.run_type == "CTX":
+        if args.seq_len_kv_cache_list not in (None, [0]):
+            parser.error("engine CTX measures uncached prompts only")
+        if args.use_cuda_graph or args.llm_args.get("speculative_config"):
+            parser.error("engine CTX requires eager mode without speculative decoding")
+        args.seq_len_kv_cache_list = [0]
+        if args.max_seq_len <= max(args.seq_len_q_list):
+            parser.error("engine CTX requires max_seq_len >= seq_len_q + 1 for the output token")
     if args.balance_method is None:
         args.balance_method = "NotModified"
     if args.balance_ratio_list is None:
@@ -265,7 +282,10 @@ if args.backend == "engine":
             "the engine backend runs the model as served: no --scaled-from, and"
             " --balance-method NotModified"
         )
-    prefix_num_layers(args.layer_indices)
+    depth = prefix_num_layers(args.layer_indices)
+    spec = args.llm_args.get("speculative_config") or {}
+    if str(spec.get("decoding_type", "")).lower() == "dspark":
+        validate_dspark(args.model, depth, spec.get("max_draft_len", 0), args.seq_len_q_list)
     if not args.use_cuda_graph and args.llm_args.get("cuda_graph_config") is not None:
         parser.error(
             "llm_args.cuda_graph_config is set but use_cuda_graph is false; set use_cuda_graph"
@@ -356,6 +376,7 @@ if args.backend == "engine":
         args.model,
         llm_args=TorchLlmArgs(**merge_llm_args(engine_llm_args, args.llm_args)),
         layer_indices=args.layer_indices,
+        align_kv_pages=bool(args.align_kv_pages),
     )
     kv_cache_manager = runner.kv_cache_manager
 else:

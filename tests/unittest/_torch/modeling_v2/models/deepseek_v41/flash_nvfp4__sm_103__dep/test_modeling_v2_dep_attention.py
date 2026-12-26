@@ -22,6 +22,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from _v41_util import check_prefix_owner_plan
 
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
@@ -60,6 +61,7 @@ rope_mod = importlib.import_module(
 DEV, MAXSEQ = "cuda", 16384
 RATIOS = [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0]
 CFG = NS(
+    num_hidden_layers=40,
     rms_norm_eps=1e-6,
     hidden_size=5120,
     head_dim=512,
@@ -563,3 +565,7 @@ def test_query_gemm_rope_prewarm_avoids_mixed_compile(monkeypatch: pytest.Monkey
     assert rel < 0.35, rel
     assert dispatched
     assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+
+
+def test_prefix_owner_plan() -> None:
+    check_prefix_owner_plan(att, CFG)

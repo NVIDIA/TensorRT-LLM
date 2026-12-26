@@ -3,6 +3,8 @@
 """Shared inputs of the deepseek_v41 entry tests (not a test module)."""
 
 import zlib
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -127,6 +129,34 @@ def check_consumer_picks(picks, q, w, rid, pool, table, ratio, topk, cand_positi
     assert torch.equal(live.sum(1), torch.isfinite(s).sum(1).clamp(max=k))
 
 
+def check_prefix_owner_plan(att: ModuleType, config: SimpleNamespace) -> None:
+    """A prefix has only its built KV owners, even with full-checkpoint source lists."""
+    mapping = SimpleNamespace(tp_size=1, tp_rank=0)
+    for depth, owners in [(2, [1]), (4, [1, 3])]:
+        cfg = SimpleNamespace(**vars(config))
+        cfg.num_hidden_layers = depth
+        cfg.compress_ratios = [0, 1, 1, 1][:depth]
+        cfg.kv_source_layer_ids = [1, 3]
+        with torch.device("meta"):
+            layer = att._Attention(cfg, 1, mapping)
+        tables = {o: torch.tensor([[o]], dtype=torch.int32) for o in owners}
+        ctx = SimpleNamespace(
+            kvm=SimpleNamespace(step_table=lambda layer_id, role, nreq: tables[layer_id]),
+            paged=True,
+            cache={},
+            nreq=1,
+            rows=None,
+            pos=torch.tensor([0]),
+            ce=torch.tensor([1], dtype=torch.int32),
+        )
+        # Keep real source selection, page-table lookup and descriptor construction.
+        with patch.object(att, "csa2_owner_slots"):
+            plan = att._owner_plan(ctx, layer.sources, layer.ratios)
+        assert list(plan["owners"]) == owners
+        for owner in owners:
+            assert plan["owners"][owner][0] is tables[owner]
+
+
 __all__ = [
     "DEV",
     "IS_SM103",
@@ -137,4 +167,5 @@ __all__ = [
     "request_index_pools",
     "overlap",
     "check_consumer_picks",
+    "check_prefix_owner_plan",
 ]

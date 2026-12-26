@@ -11,6 +11,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from _v41_util import check_prefix_owner_plan
 
 TARGET = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2"
 pytestmark = pytest.mark.skipif(
@@ -24,6 +25,7 @@ rope_mod = importlib.import_module(
 DEV, MAXSEQ = "cuda", 16384
 RATIOS = [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0]
 CFG = NS(
+    num_hidden_layers=40,
     rms_norm_eps=1e-6,
     hidden_size=5120,
     head_dim=512,
@@ -177,3 +179,7 @@ def test_generation_step_cuda_graph_replays_the_eager_layers():
         assert torch.equal(g_picks, want_picks)
         for got, ref in zip(g_outs, want):
             assert torch.equal(got, ref)
+
+
+def test_prefix_owner_plan() -> None:
+    check_prefix_owner_plan(att, CFG)
