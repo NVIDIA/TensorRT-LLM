@@ -265,5 +265,5 @@ def test_fp8_kv_paged_context_matches_reference(
     assert all(torch.isfinite(out.float()).all() for out in out_fp8)
     errs_bf16 = _rel_errs(out_bf16, ref_bf16)
     errs_fp8 = _rel_errs(out_fp8, ref_fp8)
-    assert max(errs_bf16) < MAX_REL_ERR_BF16, errs_bf16
-    assert max(errs_fp8) < MAX_REL_ERR_FP8, errs_fp8
+    assert all(err < MAX_REL_ERR_BF16 for err in errs_bf16), errs_bf16
+    assert all(err < MAX_REL_ERR_FP8 for err in errs_fp8), errs_fp8
