@@ -1087,6 +1087,8 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
     )
+    assert target.supports_encoder_cache is True
+
     for multimodal_config in (
         MultimodalConfig(vision_gpu_normalize=True),
         MultimodalConfig(encoder_data_parallel_size=1),

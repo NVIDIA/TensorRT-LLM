@@ -388,6 +388,8 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         )
 
     def _can_gpu_normalize(self, items: Sequence[ImageInput]) -> bool:
+        # Mixed byte/float requests use CPU float32 resize; encoder cache keys
+        # do not split on preprocess mode.
         return bool(self._vision_gpu_normalize) and not any(
             isinstance(item, torch.Tensor) and item.is_floating_point() for item in items
         )
