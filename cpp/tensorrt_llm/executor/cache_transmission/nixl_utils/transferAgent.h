@@ -182,6 +182,15 @@ public:
         return mBounce != nullptr;
     }
 
+    /// Device bytes allocated for the bounce arena (0 when bounce is disabled or shut down).
+    [[nodiscard]] std::size_t getBounceArenaBytes() const;
+
+    /// Device scratch bytes allocated by the bounce ExecPool (0 when disabled, zero-copy, or shut down).
+    [[nodiscard]] std::size_t getBounceExecDeviceBytes() const;
+
+    /// CUDA device ordinal owning the bounce allocations, or -1 when bounce is disabled or shut down.
+    [[nodiscard]] int getBounceDeviceId() const;
+
     /// Enqueue bounce receive scatters on the CUDA stream `stream` (a cudaStream_t passed as an
     /// integer handle; 0 restores the private copy streams), so each scatter runs between the model
     /// forwards queued on that stream instead of concurrently with them. Returns whether the stream is

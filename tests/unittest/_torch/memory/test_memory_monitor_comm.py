@@ -27,8 +27,10 @@ from memory_monitor_test_utils import MB
 from tensorrt_llm._torch.memory.monitor import tagging
 from tensorrt_llm._torch.memory.monitor.providers import default_providers
 from tensorrt_llm._torch.memory.monitor.providers.comm import (
+    EncoderStagingProvider,
     IpcMemoryProvider,
     McastAllReduceProvider,
+    NixlBounceProvider,
     SymmMemProvider,
 )
 from tensorrt_llm._torch.memory.monitor.schema import Basis, Category
@@ -402,3 +404,239 @@ def test_ipc_memory_records_the_size_it_allocated():
         assert used_after - used_before >= 4 * MB
     del ipc
     assert IpcMemory.live_allocations(device).get("unit", (0, 0)) == before
+
+
+@pytest.mark.cpu_only
+def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.disaggregation.nixl import _agent_cpp as agent_cpp
+    from tensorrt_llm._torch.memory.monitor import providers
+
+    class _FakeCppAgent:
+        def __init__(self, *, enabled=True, arena=0, exec_bytes=0, dev=0, raise_on_shutdown=False):
+            self.bounce_enabled = enabled
+            self.bounce_arena_bytes = arena
+            self.bounce_exec_device_bytes = exec_bytes
+            self.bounce_device_id = dev
+            self.numa_node = None
+            self.shutdown_calls = 0
+            self._raise_on_shutdown = raise_on_shutdown
+
+        def shutdown(self):
+            self.shutdown_calls += 1
+            self.bounce_enabled = False
+            self.bounce_arena_bytes = 0
+            self.bounce_exec_device_bytes = 0
+            self.bounce_device_id = -1
+            if self._raise_on_shutdown:
+                raise RuntimeError("injected native shutdown failure")
+
+    fake_agents = [
+        # Use a fabric-aligned arena size (300 MiB) distinct from agent_buffer_size_mb (256)
+        # to prove NixlBounceProvider reports the native allocatedBytes() value.
+        _FakeCppAgent(enabled=True, arena=300 * MB, exec_bytes=16 * MB, dev=0),
+        _FakeCppAgent(enabled=True, arena=140 * MB, exec_bytes=0, dev=1, raise_on_shutdown=True),
+        _FakeCppAgent(enabled=False, arena=0, exec_bytes=0, dev=-1),
+    ]
+    monkeypatch.setattr(agent_cpp, "BaseAgentConfig", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(agent_cpp, "CppNixlTransferAgent", lambda _cfg: fake_agents.pop(0))
+
+    token = providers.begin_executor()
+    try:
+        a0 = agent_cpp.BindingsNixlTransferAgent("ctx-0", agent_buffer_size_mb=256)
+        a1 = agent_cpp.BindingsNixlTransferAgent("ctx-1", agent_buffer_size_mb=128)
+        a_off = agent_cpp.BindingsNixlTransferAgent("ctx-off", agent_buffer_size_mb=0)
+
+        entries_dev0 = [
+            e
+            for e in providers.collect_all(device_index=0)
+            if e.category is Category.COMM_NIXL and e.owner == "NIXL bounce buffer"
+        ]
+        assert len(entries_dev0) == 1
+        assert entries_dev0[0].size_bytes == (300 + 16) * MB
+        assert entries_dev0[0].basis is Basis.REQUESTED
+        assert GROUP_OF[entries_dev0[0].category] is Group.COMMUNICATION
+        assert "16.0 MiB ExecPool scratch" in (entries_dev0[0].note or "")
+
+        entries_dev1 = [
+            e
+            for e in providers.collect_all(device_index=1)
+            if e.category is Category.COMM_NIXL and e.owner == "NIXL bounce buffer"
+        ]
+        assert len(entries_dev1) == 1
+        assert entries_dev1[0].size_bytes == 140 * MB
+
+        def _registered_bounce_devices() -> set[int]:
+            return {
+                p.device_index for p in default_providers() if isinstance(p, NixlBounceProvider)
+            }
+
+        assert _registered_bounce_devices() == {0, 1}
+
+        # shutdown() must unregister the provider group immediately, while the executor is active.
+        a0.shutdown()
+        assert _registered_bounce_devices() == {1}
+        assert not [
+            e
+            for e in providers.collect_all(device_index=0)
+            if e.category is Category.COMM_NIXL and e.owner == "NIXL bounce buffer"
+        ]
+        assert a0.bounce_arena_bytes == 0 and a0.bounce_exec_device_bytes == 0
+
+        # Even if native shutdown() raises, the provider group must still be unregistered.
+        with pytest.raises(RuntimeError, match="injected native shutdown failure"):
+            a1.shutdown()
+        assert _registered_bounce_devices() == set()
+        a_off.shutdown()
+    finally:
+        providers.end_executor(token)
+
+    assert all(not isinstance(p, NixlBounceProvider) for p in default_providers())
+
+
+@pytest.mark.cpu_only
+def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatch):
+    import gc
+    import sys
+    import types
+
+    from tensorrt_llm._torch.disaggregation import encoder_nixl as transport
+
+    assert any(isinstance(p, EncoderStagingProvider) for p in default_providers())
+
+    monkeypatch.setattr(transport, "_LIVE_STAGING", {})
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class _FakeDeviceCtx:
+        def __init__(self, _device):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", _FakeDeviceCtx)
+
+    next_ptr = [0x10000]
+    freed: list[int] = []
+
+    def fake_malloc(size):
+        ptr = next_ptr[0]
+        next_ptr[0] += max(size, 0x1000)
+        return 0, ptr
+
+    def fake_free(ptr):
+        freed.append(ptr)
+        return (0,)
+
+    fake_runtime = types.SimpleNamespace(cudaMalloc=fake_malloc, cudaFree=fake_free)
+    monkeypatch.setitem(sys.modules, "cuda", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "cuda.bindings", types.SimpleNamespace(runtime=fake_runtime))
+    monkeypatch.setitem(sys.modules, "cuda.bindings.runtime", fake_runtime)
+
+    buf0 = transport._CudaStagingBuffer(8 * MB, torch.device("cuda:0"))
+    buf1 = transport._CudaStagingBuffer(4 * MB, torch.device("cuda:1"))
+    assert transport.live_staging_allocations(0) == (1, 8 * MB, 0, 0)
+    assert transport.live_staging_allocations(1) == (1, 4 * MB, 0, 0)
+
+    (entry,) = EncoderStagingProvider().collect()
+    assert entry.category is Category.COMM_NIXL
+    assert GROUP_OF[entry.category] is Group.COMMUNICATION
+    assert entry.size_bytes == 8 * MB
+    assert entry.owner == "NIXL encoder staging"
+    assert "quarantined" not in (entry.note or "")
+
+    # Mark buf0 as quarantined via _record_quarantined_tensors and verify the note surfaces it.
+    ptr0 = buf0.__cuda_array_interface__["data"][0]
+
+    class _FakeCudaTensor(torch.Tensor):
+        is_cuda = True
+
+        @property
+        def device(self):
+            return torch.device("cuda:0")
+
+        def data_ptr(self):
+            return ptr0
+
+        def numel(self):
+            return 8 * MB
+
+        def element_size(self):
+            return 1
+
+    fake_q_tensor = _FakeCudaTensor()
+    transport._record_quarantined_tensors([fake_q_tensor])
+    (q_entry,) = EncoderStagingProvider().collect()
+    assert q_entry.size_bytes == 8 * MB
+    assert "1 of them quarantined (8.0 MiB); requested size" in (q_entry.note or "")
+
+    del buf0, buf1
+    gc.collect()
+    assert len(freed) == 2
+    assert EncoderStagingProvider().collect() == []
+    assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
+    assert transport.live_staging_allocations(1) == (0, 0, 0, 0)
+
+    # Pop-before-cudaFree prevents an old finalizer from clobbering a replacement allocated
+    # at the same address during cudaFree, and a failed cudaFree preserves the record and
+    # its quarantine bit.
+    reused_ptr = 0x50000
+    transport._LIVE_STAGING[(0, reused_ptr)] = (2 * MB, False)
+
+    def _free_with_concurrent_reuse(ptr):
+        transport._LIVE_STAGING[(0, ptr)] = (6 * MB, True)
+        return (0,)
+
+    reuse_rt = types.SimpleNamespace(cudaFree=_free_with_concurrent_reuse)
+    transport._free_staging(reuse_rt, reused_ptr, 0)
+    assert transport.live_staging_allocations(0) == (1, 6 * MB, 1, 6 * MB)
+
+    failing_rt = types.SimpleNamespace(cudaFree=lambda _ptr: (1,))
+    transport._free_staging(failing_rt, reused_ptr, 0)
+    assert transport.live_staging_allocations(0) == (1, 6 * MB, 1, 6 * MB)
+    transport._LIVE_STAGING.pop((0, reused_ptr), None)
+    assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
+
+    # Re-entrant GC finalizing a cyclic _CudaStagingBuffer inside live_staging_allocations()
+    # must run deterministically without deadlocking (lock-free flat dict).
+    gc_error: list[BaseException] = []
+    finalized_during_snapshot: list[bool] = []
+
+    class _ReenteringLedger(dict):
+        def copy(self):
+            before = len(freed)
+            gc.collect()
+            finalized_during_snapshot.append(len(freed) == before + 1)
+            return dict.copy(self)
+
+    reenter_ledger = _ReenteringLedger()
+    monkeypatch.setattr(transport, "_LIVE_STAGING", reenter_ledger)
+
+    def _run_gc_reentrancy():
+        try:
+            cyc = transport._CudaStagingBuffer(2 * MB, torch.device("cuda:0"))
+            # Use a list cycle instead of dynamic attributes on _CudaStagingBuffer.
+            cycle_holder = [cyc]
+            cycle_holder.append(cycle_holder)
+            del cyc, cycle_holder
+            assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
+        except BaseException as exc:
+            gc_error.append(exc)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        worker = threading.Thread(target=_run_gc_reentrancy, daemon=True)
+        worker.start()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive(), "GC finalizer deadlocked inside live_staging_allocations"
+        assert not gc_error, gc_error
+        assert finalized_during_snapshot == [True]
+        assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
+    finally:
+        if was_enabled:
+            gc.enable()

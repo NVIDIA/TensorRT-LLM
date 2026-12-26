@@ -329,6 +329,9 @@ pool, followed by consistency checks between independent readings.
     explicitly named; blocks physically inside a private CUDA graph pool remain
     under *CUDA graphs*.
   * *Communication buffers* name NCCL communicators, NCCL window buffers,
+    NIXL transfer-agent bounce buffers (arena + ExecPool device scratch),
+    in-process NIXL encoder staging buffers (when `NixlEncoderCache` runs in
+    the monitored process, e.g. under `TLLM_WORKER_USE_SINGLE_PROCESS=1`),
     CUDA IPC buffers (such as the custom allreduce workspace and the TP peer
     buffers of the low-latency all-gather and sharded sampling), NVLS and
     multicast workspaces (including the fused GEMM+allreduce and fused
@@ -459,11 +462,12 @@ failure, while unmatched startup OOMs produce no monitor report in default mode
   (`NCCL_RUNTIME_CONNECT=0`); buffers NCCL connects later, including those of
   communicators `torch.distributed` connects after its first collective, land
   in *CUDA and library overhead*.
-* **Some buffers have no row of their own.** The NIXL transfer agent's bounce
-  arena lives in a library that cannot record into the monitor; it is counted
-  in *KV cache transfer buffers*, the step in which it is created. The CUTLASS
-  MoE scratch is PyTorch memory allocated inside a C++ op, so it shows as
-  *PyTorch, unattributed*, or under its allocating code with allocation
+* **Some buffers have no row of their own.** NIXL encoder staging buffers
+  allocated in a separate OpenEngine gRPC server process do not appear in a
+  spawned worker's report (only in-process `NixlEncoderCache` buffers, such as
+  under `TLLM_WORKER_USE_SINGLE_PROCESS=1`, are visible to the worker). The
+  CUTLASS MoE scratch is PyTorch memory allocated inside a C++ op, so it shows
+  as *PyTorch, unattributed*, or under its allocating code with allocation
   stacks on.
 * **Allocation stacks need PyTorch's native allocator.** With
   `PYTORCH_ALLOC_CONF=backend:cudaMallocAsync` or a pluggable allocator,

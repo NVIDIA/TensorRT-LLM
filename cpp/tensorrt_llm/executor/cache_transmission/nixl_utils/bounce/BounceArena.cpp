@@ -41,11 +41,13 @@ BounceArena::BounceArena(std::size_t bytes, int deviceId, bool allowFabric)
     {
         mFabric = std::make_unique<tensorrt_llm::batch_manager::kv_cache_manager::FabricMemory>(bytes);
         mBase = mFabric->getPtr();
-        TLLM_LOG_DEBUG("BounceArena: %zuB backed by fabric memory", bytes);
+        mAllocatedBytes = tensorrt_llm::batch_manager::kv_cache_manager::FabricMemory::getAlignedSize(bytes);
+        TLLM_LOG_DEBUG("BounceArena: %zuB backed by fabric memory (%zuB aligned)", bytes, mAllocatedBytes);
     }
     else
     {
         TLLM_CUDA_CHECK(cudaMalloc(&mBase, bytes));
+        mAllocatedBytes = bytes;
     }
 }
 

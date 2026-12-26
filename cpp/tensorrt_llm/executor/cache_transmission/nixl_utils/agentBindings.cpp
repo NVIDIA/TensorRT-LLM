@@ -322,6 +322,12 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
             nb::call_guard<nb::gil_scoped_release>())
         // Programmatic bounce v2 observability (deployment checks and tests; no log parsing).
         .def_prop_ro("bounce_enabled", &kvc::NixlTransferAgent::isBounceEnabled)
+        .def_prop_ro("bounce_arena_bytes", &kvc::NixlTransferAgent::getBounceArenaBytes,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("bounce_exec_device_bytes", &kvc::NixlTransferAgent::getBounceExecDeviceBytes,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro(
+            "bounce_device_id", &kvc::NixlTransferAgent::getBounceDeviceId, nb::call_guard<nb::gil_scoped_release>())
         .def("set_scatter_order_stream", &kvc::NixlTransferAgent::setScatterOrderStream, nb::arg("stream"),
             nb::call_guard<nb::gil_scoped_release>())
         .def("peer_supports_bounce", &kvc::NixlTransferAgent::peerSupportsBounce, nb::arg("name"),

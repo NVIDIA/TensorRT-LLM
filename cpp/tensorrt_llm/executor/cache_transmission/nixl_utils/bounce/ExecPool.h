@@ -85,6 +85,12 @@ public:
         return static_cast<std::uint32_t>(mCtxs.size());
     }
 
+    /// Total CUDA device scratch bytes allocated across all contexts (0 under zero-copy arguments).
+    [[nodiscard]] std::size_t deviceScratchBytes() const noexcept
+    {
+        return mDeviceScratchBytes;
+    }
+
     [[nodiscard]] std::size_t freeCount();
 
 private:
@@ -93,6 +99,7 @@ private:
     void destroyContexts();
 
     int mDeviceId{0};
+    std::size_t mDeviceScratchBytes{0};
     std::vector<ExecCtx> mCtxs;
     std::mutex mMu;
     std::deque<std::uint32_t> mFree;

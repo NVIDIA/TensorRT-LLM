@@ -81,6 +81,12 @@ public:
         return mBytes;
     }
 
+    /// Device bytes allocated for the arena (may exceed bytes() when fabric-backed due to alignment).
+    [[nodiscard]] std::size_t allocatedBytes() const noexcept
+    {
+        return mAllocatedBytes;
+    }
+
     /// Device address of `offset` bytes into the arena (an arena region's start).
     [[nodiscard]] void* at(std::uint64_t offset) const noexcept
     {
@@ -95,6 +101,7 @@ public:
 private:
     int mDeviceId{0};
     std::size_t mBytes{0};
+    std::size_t mAllocatedBytes{0};
     void* mBase{nullptr}; // the registered RDMA src/dst buffer (offset 0)
     // Non-null on MNNVL when fabric-backed; else null and mBase is cudaMalloc'd.
     std::unique_ptr<tensorrt_llm::batch_manager::kv_cache_manager::FabricMemory> mFabric;
