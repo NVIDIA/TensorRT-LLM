@@ -373,7 +373,7 @@ def _shared_expert_group(config: ModelConfig) -> list[int] | None:
 
 
 # One padded decode row costs the step as much as this many global KV tokens on the heaviest rank.
-_ROW_TOKENS = 262_144  # 256K
+_ROW_TOKENS = 131_072  # 128K
 
 
 def _place_by_step_cost(
