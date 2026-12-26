@@ -17,11 +17,9 @@ In Helix parallelism:
 
 ## When to Use Helix
 
-Helix parallelism provides performance benefits when **all** of the following conditions apply:
+In disaggregated serving, enable Helix on the generation workers. For dense MLA models, you can also use [aggregated Helix](#aggregated-helix), which runs prefill and decode on the same CP ranks.
 
-1. **Disaggregated serving**: Helix is designed for generation servers in a disaggregated (prefill/decode split) deployment architecture. Aggregated Helix, which runs prefill and decode on the same CP ranks, is now supported for dense MLA layers; see [Aggregated Helix](#aggregated-helix)
-2. **Long input sequences**: Performance gains typically appear with input sequence lengths **>64K tokens** or more
-3. **Low batch sizes**: Optimal for latency-sensitive workloads with high tokens/second/user requirements
+Helix is suited to latency-sensitive workloads with low batch sizes and long input sequences. Performance gains typically appear with inputs longer than 64K tokens.
 
 On a typical latency vs. throughput Pareto curve, Helix targets operating points toward the right side (low latency, high per-user throughput).
 
@@ -36,7 +34,7 @@ Helix parallelism currently supports models using **Multi-head Latent Attention 
 
 ### Configuration Parameters
 
-Please set the following parameters for the generation servers in disaggregated mode. Example can be seen in the e2e accuracy test mentioned below. 
+Set the following parameters on a disaggregated generation worker or an aggregated server. For a disaggregated example, see the [end-to-end accuracy test](#end-to-end-accuracy-test).
 
 | Parameter | Description | Required |
 |-----------|-------------|----------|
@@ -73,6 +71,8 @@ requirements:
 - The TRTLLM attention backend.
 - Chunked prefill (`enable_chunked_prefill=True`).
 - KVCacheManagerV2 (`kv_cache_config.use_kv_cache_manager_v2=True`).
+
+For an aggregated server, add `enable_chunked_prefill: true` at the top level of the example configuration and `use_kv_cache_manager_v2: true` inside its existing `kv_cache_config` mapping.
 
 The following are not supported with aggregated Helix:
 
