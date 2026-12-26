@@ -148,10 +148,12 @@ def cutlass_int8_woq_steps() -> tuple[wt.TransformPrimitive, ...]:
 
 def cutlass_wint4_afp8_sm89_steps(
     target_shape: tuple[int, ...],
+    *,
+    packed_axis: int = -1,
 ) -> tuple[wt.TransformPrimitive, ...]:
-    """SM89 CUTLASS WInt4xAFP8 mixed-GEMM weight preprocessing."""
+    """SM89 mixed-GEMM preprocessing for WInt4 bytes packed along ``packed_axis``."""
     return (
-        wt.BitUnpack(4),
+        wt.BitUnpack(4, axis=packed_axis),
         wt.transpose_2d(),
         wt.LutPermute(LDSM_I4_AFP8, axis=-2),
         wt.transpose_2d(),
