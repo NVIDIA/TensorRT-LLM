@@ -89,9 +89,13 @@ def test_turbo_lora_matches_premerged_h3(tmp_path: Path) -> None:
         torch.testing.assert_close(getattr(output, stream), merged)
 
 
+@pytest.mark.parametrize("key_prefix", ["", "transformer.", "diffusion_model."])
 @torch.inference_mode()
-def test_turbo_lora_names_reach_every_h3_projection(tmp_path: Path) -> None:
-    """Turbo names reach the trunk and refiner projections; to_q/to_k/to_v fold into qkv_proj."""
+def test_turbo_lora_names_reach_every_h3_projection(tmp_path: Path, key_prefix: str) -> None:
+    """Turbo names reach the trunk and refiner projections; to_q/to_k/to_v fold into qkv_proj.
+
+    A known checkpoint prefix on every key must map the same way as bare keys.
+    """
     model = MiniMaxH3Transformer3DModel(_make_model_config(num_layers=1, num_refiner_layers=1))
     for parameter in model.parameters():
         parameter.zero_()
@@ -116,8 +120,8 @@ def test_turbo_lora_names_reach_every_h3_projection(tmp_path: Path) -> None:
     def add(adapter_name: str, in_features: int, column: torch.Tensor) -> None:
         a = torch.zeros(1, in_features)
         a[0, 0] = 1
-        pairs[f"{adapter_name}.lora_A.weight"] = a
-        pairs[f"{adapter_name}.lora_B.weight"] = column[:, None]
+        pairs[f"{key_prefix}{adapter_name}.lora_A.weight"] = a
+        pairs[f"{key_prefix}{adapter_name}.lora_B.weight"] = column[:, None]
 
     for value, (adapter_name, module_name) in enumerate(targets.items(), start=1):
         projection = model.get_submodule(module_name)
