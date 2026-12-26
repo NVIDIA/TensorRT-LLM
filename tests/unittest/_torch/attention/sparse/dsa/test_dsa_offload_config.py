@@ -12,6 +12,8 @@ from tensorrt_llm.llmapi.llm_args import (
     SparseKvCacheOffloadConfig,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 _OFFLOAD = {"gpu_cache_factor": 3.0, "host_history_size": 2 * 1024**3}
 
 
