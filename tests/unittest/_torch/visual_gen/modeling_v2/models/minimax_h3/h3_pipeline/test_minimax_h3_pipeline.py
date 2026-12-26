@@ -2276,6 +2276,77 @@ def test_prepare_request_rejects_partial_canvas_override() -> None:
         pipeline.prepare_request(request)
 
 
+def test_prepare_request_applies_exif_orientation_for_implicit_canvas() -> None:
+    from io import BytesIO
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+
+    def _jpeg_bytes(size: tuple[int, int], orientation: int | None = None) -> bytes:
+        buf = BytesIO()
+        image = Image.new("RGB", size, color=(12, 34, 56))
+        save_kwargs: dict[str, Any] = {"format": "JPEG"}
+        if orientation is not None:
+            exif = image.getexif()
+            exif[0x0112] = orientation
+            save_kwargs["exif"] = exif
+        image.save(buf, **save_kwargs)
+        return buf.getvalue()
+
+    exif_rotated_bytes = _jpeg_bytes((40, 30), orientation=6)
+    ordinary_bytes = _jpeg_bytes((40, 30))
+
+    implicit_exif_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=exif_rotated_bytes, format="bytes", role="first_frame")
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    implicit_ordinary_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=ordinary_bytes, format="bytes", role="first_frame")
+            ],
+            height=None,
+            width=None,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+    explicit_exif_request = SimpleNamespace(
+        params=SimpleNamespace(
+            image_reference=[
+                SimpleNamespace(content=exif_rotated_bytes, format="bytes", role="first_frame")
+            ],
+            height=512,
+            width=768,
+            extra_params=None,
+        ),
+        prepared_inputs={},
+    )
+
+    pipeline.prepare_request(implicit_exif_request)
+    pipeline.prepare_request(implicit_ordinary_request)
+    pipeline.prepare_request(explicit_exif_request)
+
+    assert implicit_exif_request.prepared_inputs["keyframes"][0].size == (30, 40)
+    assert (
+        implicit_exif_request.params.height,
+        implicit_exif_request.params.width,
+    ) == resolve_canvas_size(30, 40)
+    assert implicit_ordinary_request.prepared_inputs["keyframes"][0].size == (40, 30)
+    assert (
+        implicit_ordinary_request.params.height,
+        implicit_ordinary_request.params.width,
+    ) == resolve_canvas_size(40, 30)
+    assert explicit_exif_request.prepared_inputs["keyframes"][0].size == (30, 40)
+    assert (explicit_exif_request.params.height, explicit_exif_request.params.width) == (512, 768)
+
+
 @pytest.mark.parametrize(
     ("velocity", "match"),
     [

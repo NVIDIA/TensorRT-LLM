@@ -568,9 +568,11 @@ class H3PipelineBase(BasePipeline):
             if content is not None:
                 if isinstance(content, (bytes, bytearray, memoryview)):
                     with Image.open(BytesIO(bytes(content))) as image:
-                        keyframes.append(image.convert("RGB"))
+                        keyframes.append(ImageOps.exif_transpose(image).convert("RGB"))
+                elif isinstance(content, Image.Image):
+                    keyframes.append(ImageOps.exif_transpose(content).convert("RGB"))
                 else:
-                    keyframes.append(load_image(content))
+                    keyframes.append(ImageOps.exif_transpose(load_image(content)).convert("RGB"))
                 keyframe_anchors.append(anchor)
         return keyframes, tuple(keyframe_anchors)
 
