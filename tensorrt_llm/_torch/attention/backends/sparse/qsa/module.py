@@ -11,6 +11,7 @@ import torch
 from tensorrt_llm._torch.modules.top_k import TopK
 from tensorrt_llm.logger import logger
 
+from ...fmha.combined import generation_rows_uniform
 from ...interface import AttentionMask, PredefinedAttentionMask
 from ..hooks import AttentionSparseHooks, register_attention_sparse_hooks
 from .constants import (
@@ -438,7 +439,7 @@ def select_qsa_paged_tokens(
         logits = prims_ts_qsa_index_scores(
             q,
             index_cache,
-            metadata.qsa_block_table,
+            metadata.qsa_block_table[: metadata.num_seqs],
             query_positions,
             request_indices,
             tokens_per_block=metadata.kv_cache_manager.tokens_per_block,
@@ -733,18 +734,39 @@ class QSASparseHooks(AttentionSparseHooks):
                 num_seqs = attn_metadata.num_seqs
                 assert prims_core is not None
                 prims_ts_sparse_gqa, max_seq_len_kv = prims_core
-                output = prims_ts_sparse_gqa(
-                    q,
-                    k_cache,
-                    v_cache,
-                    attn_metadata.qsa_block_table[:num_seqs],
-                    selected,
-                    page_size=tokens_per_block,
-                    max_seq_len_kv=max_seq_len_kv,
-                    softmax_scale=softmax_scale,
-                    is_decode=True,
-                    seq_lens=attn_metadata.kv_lens_cuda_runtime[:num_seqs],
-                )
+                if generation_rows_uniform(q, attn_metadata, num_tokens):
+                    output = prims_ts_sparse_gqa(
+                        q,
+                        k_cache,
+                        v_cache,
+                        attn_metadata.qsa_block_table[:num_seqs],
+                        selected,
+                        page_size=tokens_per_block,
+                        max_seq_len_kv=max_seq_len_kv,
+                        softmax_scale=softmax_scale,
+                        is_decode=True,
+                        seq_lens=attn_metadata.kv_lens_cuda_runtime[:num_seqs],
+                    )
+                else:
+                    from .prims_ts_core import slice_request_boundaries
+
+                    cu_seq_lens = list(
+                        itertools.accumulate(attn_metadata.seq_lens[:num_seqs].tolist())
+                    )
+                    output = prims_ts_sparse_gqa(
+                        q,
+                        k_cache,
+                        v_cache,
+                        attn_metadata.qsa_block_table,
+                        selected,
+                        req_idx,
+                        logical,
+                        page_size=tokens_per_block,
+                        max_seq_len_kv=max_seq_len_kv,
+                        softmax_scale=softmax_scale,
+                        is_decode=False,
+                        request_boundaries=slice_request_boundaries(cu_seq_lens, 0, num_tokens),
+                    )
             else:
                 if output_gate is not None:
                     from .kernels import can_fuse_qsa_splitk_output_gate
