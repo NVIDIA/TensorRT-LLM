@@ -83,7 +83,9 @@ The following restrictions are enforced:
   `disable_mm_encoder` and no local encoder, keeps the text path: text batches
   replay the plain language model body, and batches with multimodal inputs run
   eagerly.
-- Speculative decoding is supported.
+- Speculative decoding is supported. One-model EAGLE 3 and MTP speculation
+  selects the breakable backend when `prefill_cuda_graph_backend` is left
+  unset; see [Speculative Decoding](./speculative-decoding.md#prefill-steps).
 - Context-logit requests run eagerly instead of replaying a breakable CUDA
   graph.
 
