@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -22,11 +23,12 @@ from transformers import GptOssConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_gpt_oss
+from tensorrt_llm._utils import get_hf_rope_theta
 
 pytestmark = pytest.mark.cpu_only
 
 
-def _make_hf_gpt_oss_config() -> GptOssConfig:
+def _make_hf_gpt_oss_config(**extra_kwargs) -> GptOssConfig:
     hf_cfg = GptOssConfig(
         num_hidden_layers=1,
         hidden_size=256,
@@ -45,8 +47,10 @@ def _make_hf_gpt_oss_config() -> GptOssConfig:
             "beta_slow": 1.0,
             "original_max_position_embeddings": 4096,
             "rope_theta": 150000.0,
+            "truncate": False,
         },
         torch_dtype=torch.bfloat16,
+        **extra_kwargs,
     )
     if not hasattr(hf_cfg, "num_experts"):
         hf_cfg.num_experts = hf_cfg.num_local_experts
@@ -112,3 +116,71 @@ def test_gpt_oss_legacy_config_with_rope_scaling_factor() -> None:
         "beta_slow": 1.0,
         "original_max_position_embeddings": 4096,
     }
+
+
+@pytest.mark.parametrize(
+    "extra_kwargs",
+    [
+        {
+            "rope_scaling_factor": 8.0,
+            "rope_ntk_beta": 16.0,
+            "rope_ntk_alpha": 2.0,
+            "initial_context_length": 2048,
+        },
+        {"experts_per_token": 4, "initial_context_length": 4096},
+        {"experts_per_token": 4, "rope_scaling_factor": 8.0},
+    ],
+    ids=[
+        "all_rope_without_experts_per_token",
+        "official_hf_config_shape",
+        "experts_per_token_with_partial_rope",
+    ],
+)
+def test_incomplete_legacy_gpt_oss_configs_preserve_experts_and_rope(
+    extra_kwargs: dict,
+) -> None:
+    """Native HF configs (including official checkpoints with experts_per_token) stay untouched."""
+    config = _make_hf_gpt_oss_config(**extra_kwargs)
+    before_rope = deepcopy(config.rope_scaling)
+
+    with patch.object(modeling_gpt_oss, "Transformer", return_value=torch.nn.Module()):
+        model = modeling_gpt_oss.GptOssForCausalLM(ModelConfig(pretrained_config=config))
+
+    assert model.config.num_local_experts == 4
+    assert model.config.num_experts_per_tok == 2
+    assert model.config.rope_scaling == before_rope
+    assert get_hf_rope_theta(model.config) == 150000.0
+
+
+def test_legacy_gpt_oss_fields_merge_existing_rope_scaling(tmp_path) -> None:
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRotaryEmbedding
+
+    config = _make_hf_gpt_oss_config(
+        num_experts=32,
+        experts_per_token=4,
+        rope_scaling_factor=8.0,
+        rope_ntk_beta=16.0,
+        rope_ntk_alpha=2.0,
+        initial_context_length=2048,
+    )
+
+    with patch.object(modeling_gpt_oss, "Transformer", return_value=torch.nn.Module()):
+        model = modeling_gpt_oss.GptOssForCausalLM(ModelConfig(pretrained_config=config))
+
+    assert model.config.num_local_experts == 32
+    assert model.config.num_experts_per_tok == 4
+    assert model.config.rope_scaling["rope_type"] == "yarn"
+    assert model.config.rope_scaling["truncate"] is False
+    assert model.config.rope_scaling["factor"] == 8.0
+    assert model.config.rope_scaling["beta_fast"] == 16.0
+    assert model.config.rope_scaling["beta_slow"] == 2.0
+    assert model.config.rope_scaling["original_max_position_embeddings"] == 2048
+    assert get_hf_rope_theta(model.config) == 150000.0
+
+    rotary = GptOssRotaryEmbedding(config=model.config)
+    assert rotary.rope_type == "yarn"
+
+    model.config.save_pretrained(tmp_path)
+    reloaded = GptOssConfig.from_pretrained(tmp_path)
+    assert reloaded.rope_scaling["rope_type"] == "yarn"
+    assert reloaded.rope_scaling["truncate"] is False
