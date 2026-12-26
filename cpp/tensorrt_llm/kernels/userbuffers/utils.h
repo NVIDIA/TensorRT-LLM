@@ -627,14 +627,60 @@ __inline__ __device__ T warpReduceSumV2(T* val)
     return (T) (0.0f);
 }
 
+// Requires 1 <= active_lanes < 32 (1u << 32 is undefined behavior).
+// Only lane 0 is guaranteed to hold the reduced warp sum.
+template <typename T, int NUM>
+__inline__ __device__ void warpReduceSumPartialV2(T* val, int const active_lanes)
+{
+    if (active_lanes <= 1)
+    {
+        return;
+    }
+    unsigned const active_mask = (1u << active_lanes) - 1u;
+    int const lane = threadIdx.x & 0x1f;
+#pragma unroll
+    for (int i = 0; i < NUM; i++)
+    {
+        T sum = val[i];
+        for (int offset = 1; offset < active_lanes; ++offset)
+        {
+            T const peer = __shfl_sync(active_mask, val[i], offset);
+            if (lane == 0)
+            {
+                sum += peer;
+            }
+        }
+        if (lane == 0)
+        {
+            val[i] = sum;
+        }
+    }
+}
+
+// Reduces val[0..NUM-1] across the block; only threadIdx.x == 0 is guaranteed
+// to hold the final block sum.
 template <typename T, int NUM>
 __inline__ __device__ T blockReduceSumV2(T* val)
 {
     static __shared__ T shared[NUM][33];
-    int lane = threadIdx.x & 0x1f;
-    int wid = threadIdx.x >> 5;
+    int const lane = threadIdx.x & 0x1f;
+    int const wid = threadIdx.x >> 5;
+    int const active_lanes = min(32, static_cast<int>(blockDim.x) - (wid << 5));
 
-    warpReduceSumV2<T, NUM>(val);
+    if (active_lanes == 32)
+    {
+        warpReduceSumV2<T, NUM>(val);
+    }
+    else
+    {
+        warpReduceSumPartialV2<T, NUM>(val, active_lanes);
+    }
+
+    int const num_warps = (static_cast<int>(blockDim.x) + 31) >> 5;
+    if (num_warps == 1)
+    {
+        return static_cast<T>(0.0f);
+    }
 
     if (lane == 0)
     {
@@ -647,13 +693,16 @@ __inline__ __device__ T blockReduceSumV2(T* val)
 
     __syncthreads();
 
-    bool is_mask = threadIdx.x < (blockDim.x / 32.f);
-#pragma unroll
-    for (int i = 0; i < NUM; i++)
+    if (wid == 0)
     {
-        val[i] = is_mask ? shared[i][lane] : (T) (0.0f);
+        bool const is_mask = lane < num_warps;
+#pragma unroll
+        for (int i = 0; i < NUM; i++)
+        {
+            val[i] = is_mask ? shared[i][lane] : (T) (0.0f);
+        }
+        warpReduceSumV2<T, NUM>(val);
     }
-    warpReduceSumV2<T, NUM>(val);
     return (T) 0.0f;
 }
 
