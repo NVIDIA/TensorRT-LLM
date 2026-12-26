@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     TRTLLM_RENDER_IGNORED_FIELDS: tuple[str, ...]
     TRTLLM_DISALLOW_LOCAL_MEDIA_PATH: Optional[str]
     TRTLLM_MEDIA_DISABLE_PATH_RESPONSE: str
+    TRTLLM_VIDEO_SUBMIT_INLINE: bool
     TLLM_PREFIX_TOKEN_CACHE_ROUTE_BY_CONVERSATION: Optional[str]
     TRTLLM_WEB_SEARCH: Optional[str]
     TRTLLM_WEB_SEARCH_MAX_RESULTS: Optional[str]
@@ -405,6 +406,17 @@ _DEPLOY: tuple[EnvVar, ...] = (
         description=(
             "Set to 1 to refuse VisualGen path responses. The caller validates the raw value "
             "at startup; empty and 0 allow path responses."
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_VIDEO_SUBMIT_INLINE",
+        "deploy",
+        _flag("TRTLLM_VIDEO_SUBMIT_INLINE", "0"),
+        default="0",
+        description=(
+            "Set to 1 to submit an async VisualGen video job without reference media on the "
+            "event loop, not on a worker thread. The engine checks the parameters before it "
+            "queues the job."
         ),
     ),
     EnvVar(

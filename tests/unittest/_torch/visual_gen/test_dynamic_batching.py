@@ -3,8 +3,10 @@
 """CPU coverage for request batching, independent RNG streams and response routing."""
 
 import asyncio
+import os
 import queue
 import threading
+import time
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -28,6 +30,7 @@ from tensorrt_llm._torch.visual_gen.executor import (
     DiffusionRemoteClient,
     DiffusionRequest,
     DiffusionResponse,
+    _client_send_wait_seconds,
 )
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm.visual_gen import BatchingConfig, MediaRef, VisualGenArgs, VisualGenParams
@@ -679,3 +682,147 @@ def test_coordinator_drains_ready_batch_responses_without_repeated_input_wait():
         client._cleanup_ipc.assert_called_once()
 
     asyncio.run(check())
+
+
+def test_coordinator_waits_for_traffic_when_the_wake_switch_is_on(monkeypatch):
+    """With ``TLLM_VISUAL_GEN_CLIENT_WAKE=1`` no pass blocks on the request queue or the
+    response socket. An enqueue and a response on a real socket each wake the idle loop."""
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+
+    monkeypatch.setenv("TLLM_VISUAL_GEN_CLIENT_WAKE", "1")
+
+    async def check():
+        loop = asyncio.get_running_loop()
+        client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+        client.args = VisualGenArgs(batching_config={"max_batch_size": 2})
+        client.shutdown_event = threading.Event()
+        client._event_loop = loop
+        client._worker_failure = None
+        client._shutdown_started = True
+        client._request_to_send = None
+        client._iter_stats = Mock()
+        client.pending_requests = Mock(wraps=queue.Queue())
+        client.request_queue_addr = client.response_queue_addr = "tcp://127.0.0.1:*"
+        client.req_hmac_key, client.resp_hmac_key = os.urandom(32), os.urandom(32)
+        passes = Mock(return_value=None)
+        client._check_worker_liveness = passes
+        ipc_ready = asyncio.Event()
+        init_ipc = client._init_ipc
+
+        def init_ipc_and_watch_polls():
+            ready = init_ipc()
+            client.responses_ipc.poll = Mock(wraps=client.responses_ipc.poll)
+            ipc_ready.set()
+            return ready
+
+        client._init_ipc = init_ipc_and_watch_polls
+        delivered = asyncio.Queue()
+
+        async def store(response):
+            await delivered.put(response.request_id)
+
+        client._store_response = store
+        serving = asyncio.ensure_future(client._serve_forever())
+        worker_requests = worker_responses = None
+        try:
+            await asyncio.wait_for(ipc_ready.wait(), timeout=10)
+            assert client._traffic is not None
+            worker_requests = ZeroMqQueue(
+                (client.requests_ipc.address_endpoint, client.req_hmac_key),
+                is_server=False,
+                socket_type=zmq.PULL,
+                use_hmac_encryption=True,
+            )
+            worker_responses = ZeroMqQueue(
+                (client.responses_ipc.address_endpoint, client.resp_hmac_key),
+                is_server=False,
+                socket_type=zmq.PUSH,
+                use_hmac_encryption=True,
+            )
+
+            assert client.enqueue_requests([_request(7)]) == [7]
+            sent = await asyncio.to_thread(
+                lambda: worker_requests.poll(10) and worker_requests.get()
+            )
+            assert sent and sent.request_id == 7
+
+            await asyncio.to_thread(worker_responses.put, DiffusionResponse(7))
+            assert await asyncio.wait_for(delivered.get(), timeout=10) == 7
+
+            # An idle loop waits for traffic between passes instead of spinning.
+            idle_start = passes.call_count
+            await asyncio.sleep(0.1)
+            assert passes.call_count - idle_start < 100
+
+            client.pending_requests.put(None)
+            client._wake_loop()
+            await asyncio.wait_for(serving, timeout=10)
+        finally:
+            for worker_queue in (worker_requests, worker_responses):
+                if worker_queue is not None:
+                    worker_queue.close()
+            if not serving.done():
+                client.shutdown_event.set()
+                await asyncio.wait_for(serving, timeout=10)
+
+        assert {c.kwargs["timeout"] for c in client.pending_requests.get.call_args_list} == {0}
+        assert {c.kwargs["timeout"] for c in client.responses_ipc.poll.call_args_list} == {0}
+        assert client._traffic is None
+        assert not loop.remove_reader(client._responses_fd)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("loop_sends", [True, False], ids=["sent", "wait-ran-out"])
+def test_enqueue_waits_for_the_send(loop_sends):
+    """With a send wait, ``enqueue_requests`` returns when the background loop has sent
+    the request. A request that the loop does not send in time stays queued."""
+    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    client._send_wait_s = 30.0 if loop_sends else 0.05
+    client._worker_failure = None
+    client._request_to_send = None
+    client._iter_stats = Mock()
+    client.pending_requests = queue.Queue()
+    sent = []
+    client.requests_ipc = SimpleNamespace(put_nowait=lambda req: sent.append(req.request_id))
+    queued = threading.Event()
+    client._wake_loop = queued.set
+
+    def loop_pass():
+        assert queued.wait(10), "enqueue_requests never woke the loop"
+        client._process_requests(max_requests=1)
+
+    loop = threading.Thread(target=loop_pass, daemon=True)
+    if loop_sends:
+        loop.start()
+    start = time.monotonic()
+    assert client.enqueue_requests([_request(5)]) == [5]
+    waited = time.monotonic() - start
+    if loop_sends:
+        assert sent == [5], "enqueue_requests returned before the loop sent the request"
+        assert waited < 10, "the send did not release the wait"
+        loop.join(10)
+    else:
+        assert sent == [] and client.pending_requests.qsize() == 1
+    assert not client._get_sent_events()
+
+
+@pytest.mark.parametrize(
+    ("wake", "send_wait", "expected"),
+    [("1", "20", 0.02), ("0", "20", 0.0), ("1", "", 0.0)],
+    ids=["traffic-wait", "polling", "unset"],
+)
+def test_send_wait_applies_only_while_the_loop_waits_for_traffic(
+    monkeypatch, wake, send_wait, expected
+):
+    monkeypatch.setenv("TLLM_VISUAL_GEN_CLIENT_WAKE", wake)
+    monkeypatch.setenv("TLLM_VISUAL_GEN_CLIENT_SEND_WAIT_MS", send_wait)
+    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    assert client._send_wait_seconds() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("value", ["-1", "soon", "inf", "nan"])
+def test_send_wait_rejects_a_value_that_is_not_a_non_negative_number(monkeypatch, value):
+    monkeypatch.setenv("TLLM_VISUAL_GEN_CLIENT_SEND_WAIT_MS", value)
+    with pytest.raises(ValueError, match="TLLM_VISUAL_GEN_CLIENT_SEND_WAIT_MS"):
+        _client_send_wait_seconds()
