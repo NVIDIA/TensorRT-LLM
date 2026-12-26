@@ -974,6 +974,7 @@ class TestBenchmarkFillAdmissionFlowControl:
         ex.dist = Mock()
         ex.dist.tp_size = tp_size
         ex.adp_router = Mock()
+        ex.adp_router.pop_requests.return_value = ([], {})
         return ex
 
     @staticmethod
@@ -1798,6 +1799,7 @@ class TestFillPhaseEndToEnd:
         # pulls only tp_size requests per iteration, rather than the full
         # tp_size * max_batch_size queue.
         ex.adp_router = Mock()
+        ex.adp_router.pop_requests.return_value = ([], {})
         ex._pop_from_waiting_queue(
             waiting_queue=Mock(),
             total_num_active_requests=0,
@@ -2007,10 +2009,11 @@ class TestBenchmarkRequestStages:
         ex._benchmark_fill_phase_active = False
         ex._benchmark_stage_base_fetch = 100
         ex.num_fetch_requests = 115
-        ex._pop_from_waiting_queue(Mock(), 0)
+        states = [RankState(rank=r) for r in range(ex.dist.tp_size)]
+        ex._pop_from_waiting_queue(Mock(), 0, states)
         assert TestBenchmarkFillAdmissionFlowControl._admitted_cap(ex) == 1
         ex.num_fetch_requests = 116
-        ex._pop_from_waiting_queue(Mock(), 0)
+        ex._pop_from_waiting_queue(Mock(), 0, states)
         assert TestBenchmarkFillAdmissionFlowControl._admitted_cap(ex) == 0
 
     def test_schedule_rejects_child_requests(self, monkeypatch: pytest.MonkeyPatch) -> None:

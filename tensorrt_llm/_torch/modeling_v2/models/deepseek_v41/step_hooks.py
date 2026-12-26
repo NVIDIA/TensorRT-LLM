@@ -11,6 +11,8 @@ launch work the built-in model skips:
   replay's ids, positions and speculative inputs in one launch each;
 * ``prioritize_decode_graphs``: decode CUDA graphs (at most 256 tokens per step) are captured on a high-priority
   stream;
+* ``disagg_gen_prefetch_requests``: TEP generation workers with ``max_batch_size <= 4`` use up to four
+  overlap slots for KV transfers by default.
 * ``prompts_to_owners``: under multi-rank attention DP, rank 0 sends each admitted prompt only to its owner rank;
 
 and with one-model speculative decoding (DSpark) also
@@ -32,6 +34,8 @@ from tensorrt_llm.logger import logger
 STEP_HOOKS = RuntimeHooks(
     stage_decode_inputs=True,
     prioritize_decode_graphs=True,
+    disagg_gen_prefetch_requests=4,
+    disagg_gen_prefetch_in_headroom=True,
     prompts_to_owners=True,
 )
 SPEC_STEP_HOOKS = dataclasses.replace(

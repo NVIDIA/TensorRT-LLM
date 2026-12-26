@@ -15,18 +15,23 @@
 """Generation-worker KV prefetch for disaggregated serving.
 
 A disaggregated generation worker normally admits at most ``max_batch_size``
-requests, so the next request's KV transfer only starts after a running
-request finishes. With ``TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS=N`` (opt-in; unset
-or 0 keeps the default behavior) the worker admits up to ``N`` more
-generation-only requests. A model opts in with
-``RuntimeHooks.disagg_gen_prefetch_requests`` (``set_model_default``); the
-variable overrides that either way. They receive their KV while the running batch
-decodes; the forward batch is still capped at ``max_batch_size`` by the
-scheduler's request budget (a request that is still receiving its KV is not
-counted in that budget and is not part of the forward batch, and a request
-whose KV has landed is ordered after the running decodes).
+requests. Set ``TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS=N`` to admit up to ``N``
+additional generation-only requests while the current batch decodes. Zero
+disables prefetch. If unset, the worker uses the model default from
+``RuntimeHooks.disagg_gen_prefetch_requests``.
 
-The extra requests need room in three pools, all widened by ``N``:
+The scheduler excludes requests that still receive KV from the forward
+budget. Running decodes take priority over completed receives. The forward
+batch stays within ``max_batch_size``.
+
+A model with ``disagg_gen_prefetch_in_headroom`` uses existing overlap slots.
+By default, only TEP workers with a maximum batch size of four or less use
+these slots. An explicit request count overrides this default.
+The executor limits prefetch to four requests and charges retiring requests
+against this limit. Attention DP also reserves one slot for a padding dummy.
+The engine and KV cache manager add no slots for this policy.
+
+Other models widen three capacities by ``N``:
 
 * the request admission cap (``PyExecutor._get_request_admission_capacity``);
 * the sequence-slot pool (``model_engine.max_num_seq_slots``). A prefetched
@@ -47,6 +52,7 @@ import os
 
 from tensorrt_llm._utils import env_switch
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 
 DISAGG_GEN_PREFETCH_REQUESTS_ENV = "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS"
 # Off unless requested. One request is the useful setting for a small decode
@@ -58,6 +64,7 @@ DISABLE_ENV = "TRTLLM_M31_DISABLE_KVPREFETCH_N1"
 # The loaded model's opt-in (RuntimeHooks.disagg_gen_prefetch_requests), set by the
 # engine before any pool is sized; used when the variable is unset.
 _model_default = DEFAULT_DISAGG_GEN_PREFETCH_REQUESTS
+_use_overlap_headroom = False
 # Read with the same rule as ``scheduler_v2`` so both agree on whether it is on.
 PRIORITIZE_FIRST_TOKEN_ENV = "TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN"  # nosec B105 - env var name
 
@@ -72,12 +79,13 @@ def _explicitly_requested() -> bool:
 
 # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_prefetch.set_model_default: the engine applies
 # RuntimeHooks.disagg_gen_prefetch_requests here before any pool is sized (see that field); no model calls it.
-def set_model_default(requests: int) -> None:
+def set_model_default(requests: int, *, use_overlap_headroom: bool = False) -> None:
     """Use ``requests`` (a model's opt-in) when the variable is unset; call before any pool is sized."""
-    global _model_default
+    global _model_default, _use_overlap_headroom
     if requests < 0:
         raise ValueError(f"disagg_gen_prefetch_requests must be non-negative, got {requests}")
     _model_default = int(requests)
+    _use_overlap_headroom = use_overlap_headroom
 
 
 def get_disagg_gen_prefetch_requests() -> int:
@@ -100,6 +108,22 @@ def get_disagg_gen_prefetch_requests() -> int:
     return value
 
 
+def overlap_prefetch_slots(max_batch_size: int, mapping: Mapping) -> int:
+    """Apply the small-batch TEP default before reserving the attention-DP padding slot."""
+    requested = get_disagg_gen_prefetch_requests()
+    if not _explicitly_requested():
+        # Attention TP and expert parallelism can have different group sizes.
+        if (
+            mapping.enable_attention_dp
+            or mapping.attn_tp_size <= 1
+            or mapping.moe_ep_size <= 1
+            or max_batch_size > 4
+        ):
+            return 0
+    available = max_batch_size - int(mapping.enable_attention_dp)
+    return max(0, min(requested, 4, available))
+
+
 def resolve_disagg_gen_prefetch_requests(
     *,
     is_disagg: bool,
@@ -110,7 +134,7 @@ def resolve_disagg_gen_prefetch_requests(
     kv_cache_manager_is_v2: bool = True,
     warn: bool = True,
 ) -> int:
-    """Return the effective number of prefetch requests for this executor.
+    """Return the additional pool capacity for prefetch.
 
     Prefetch is applied only where widening the sequence-slot pool is known
     to be safe: a disaggregated executor with KV cache manager V2, no
@@ -123,7 +147,7 @@ def resolve_disagg_gen_prefetch_requests(
     prefetch widens is sized from this function, so they agree on the value.
     """
     requested = get_disagg_gen_prefetch_requests()
-    if requested == 0:
+    if _use_overlap_headroom or requested == 0:
         return 0
     reasons = []
     if not is_disagg:
