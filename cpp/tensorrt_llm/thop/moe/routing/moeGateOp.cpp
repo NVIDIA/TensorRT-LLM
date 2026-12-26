@@ -67,12 +67,33 @@ void gate_forward(th::Tensor scores_in, // [batch_size, nExperts] - pre-computed
         TORCH_CHECK(image_mask->numel() == batch_size, "image_mask must contain one value per token");
         TORCH_CHECK(vision_bias->numel() == n_experts, "vision_bias must contain one value per expert");
     }
+
+    int64_t vocab_size = 0;
+    if (is_hash)
+    {
+        // input_ids and tid2eid are dereferenced as raw CUDA int32 pointers in
+        // hash mode; validate device residency, dtype, contiguity and shape
+        // (including non-empty vocabulary) before launching the kernel.
+        TORCH_CHECK(
+            input_ids.is_cuda() && tid2eid.is_cuda(), "input_ids and tid2eid must be CUDA tensors in hash mode");
+        TORCH_CHECK(input_ids.get_device() == scores_in.get_device() && tid2eid.get_device() == scores_in.get_device(),
+            "input_ids and tid2eid must be on the same device as scores_in in hash mode");
+        TORCH_CHECK(input_ids.scalar_type() == torch::kInt32, "input_ids must be int32 in hash mode");
+        TORCH_CHECK(tid2eid.scalar_type() == torch::kInt32, "tid2eid must be int32 in hash mode");
+        TORCH_CHECK(input_ids.is_contiguous(), "input_ids must be contiguous in hash mode");
+        TORCH_CHECK(tid2eid.is_contiguous(), "tid2eid must be contiguous in hash mode");
+        TORCH_CHECK(input_ids.numel() == batch_size, "input_ids must contain one id per token in hash mode");
+        TORCH_CHECK(tid2eid.dim() == 2 && tid2eid.size(0) > 0 && tid2eid.size(1) == topk,
+            "tid2eid must have shape [vocab_size, topk] with vocab_size > 0 in hash mode");
+        vocab_size = tid2eid.size(0);
+    }
+
     auto stream = at::cuda::getCurrentCUDAStream(scores_in.get_device());
 
     // Call the kernel implementation from kernels namespace
     kernels::gate_forward(scores_in.data_ptr<float>(), is_hash ? nullptr : bias.data_ptr<float>(),
         is_hash ? input_ids.data_ptr<int>() : nullptr, is_hash ? tid2eid.data_ptr<int>() : nullptr,
-        out_weights.data_ptr<float>(), out_indices.data_ptr<int>(), batch_size, static_cast<int>(n_experts),
+        out_weights.data_ptr<float>(), out_indices.data_ptr<int>(), batch_size, vocab_size, static_cast<int>(n_experts),
         static_cast<float>(route_scale), is_hash, image_mask.has_value() ? image_mask->data_ptr<bool>() : nullptr,
         vision_bias.has_value() ? vision_bias->data_ptr<float>() : nullptr, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();

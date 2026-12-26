@@ -378,6 +378,201 @@ class TestMoeGate:
         assert out_indices.shape == (batch_size, TOPK)
 
 
+class TestMoeGateHashTid2EidBounds:
+    """Hash-mode gate_forward must stay in bounds for any input_ids or tid2eid content.
+
+    tid2eid is copied verbatim from the checkpoint (see DeepseekV4Gate.load_weights),
+    so both input_ids row lookups and tid2eid expert entries must be bounded before
+    indexing tid2eid or the per-warp score window, and host-side checks must enforce
+    CUDA residency, device match, dtype, contiguity, and non-empty table shape.
+    """
+
+    @staticmethod
+    def clamped_hash_reference(scores, input_ids, tid2eid, n_experts, vocab_size, route_scale=1.5):
+        """Per-slot hash-mode routing weights computed from the clamped lookups.
+
+        Mirrors gate_forward_kernel: each expert score is sqrt(softplus(score)),
+        the topK selected scores are normalized by their sum and scaled by
+        route_scale. The tid2eid row (token_id) and each tid2eid entry (expert_id)
+        are clamped exactly as the kernel clamps them, so every individual weight
+        and index is compared, not only the row sum.
+        """
+        clamped_experts = tid2eid[input_ids.clamp(0, vocab_size - 1).long()].clamp(0, n_experts - 1)
+        expert_scores = torch.sqrt(torch.nn.functional.softplus(scores))
+        values = expert_scores.gather(1, clamped_experts.long())
+        ref_weights = values / (values.sum(dim=-1, keepdim=True) + 1e-20) * route_scale
+        return ref_weights, clamped_experts
+
+    @pytest.mark.parametrize("n_experts", [N_EXPERTS, N_EXPERTS_PRO])
+    def test_valid_tid2eid_table_matches_reference(self, n_experts):
+        """Benign control: valid tables route exactly as the reference does."""
+        batch_size, vocab_size = 8, 128
+        scores = torch.randn(batch_size, n_experts, dtype=torch.float32, device="cuda")
+        input_ids = torch.randint(0, vocab_size, (batch_size,), dtype=torch.int32, device="cuda")
+        tid2eid = torch.randint(0, n_experts, (vocab_size, TOPK), dtype=torch.int32, device="cuda")
+        bias = torch.empty(0, dtype=torch.float32, device="cuda")
+        out_weights = torch.empty(batch_size, TOPK, dtype=torch.float32, device="cuda")
+        out_indices = torch.empty(batch_size, TOPK, dtype=torch.int32, device="cuda")
+
+        torch.ops.trtllm.gate_forward(
+            scores, bias, input_ids, tid2eid, out_weights, out_indices, TOPK, 1.5, True
+        )
+
+        ref_weights, ref_indices = pytorch_gate_forward(
+            scores, input_ids=input_ids, tid2eid=tid2eid, route_scale=1.5, is_hash=True
+        )
+        assert torch.equal(out_indices, ref_indices)
+        assert torch.allclose(out_weights, ref_weights, rtol=1e-4, atol=1e-5)
+
+    @pytest.mark.parametrize(
+        ("n_experts", "bad_id"),
+        [
+            (N_EXPERTS, -1),
+            (N_EXPERTS, N_EXPERTS),
+            (N_EXPERTS, 1 << 30),
+            (N_EXPERTS_PRO, -1),
+            (N_EXPERTS_PRO, N_EXPERTS_PRO),
+            (N_EXPERTS_PRO, 1 << 30),
+        ],
+    )
+    def test_out_of_range_tid2eid_entries_stay_in_bounds(self, n_experts, bad_id):
+        """An out-of-range tid2eid entry must clamp into [0, n_experts)."""
+        batch_size, vocab_size = 8, 128
+        scores = torch.randn(batch_size, n_experts, dtype=torch.float32, device="cuda")
+        input_ids = torch.arange(batch_size, dtype=torch.int32, device="cuda")
+        tid2eid = torch.randint(0, n_experts, (vocab_size, TOPK), dtype=torch.int32, device="cuda")
+        tid2eid[:batch_size, 0] = bad_id
+        bias = torch.empty(0, dtype=torch.float32, device="cuda")
+        out_weights = torch.empty(batch_size, TOPK, dtype=torch.float32, device="cuda")
+        out_indices = torch.empty(batch_size, TOPK, dtype=torch.int32, device="cuda")
+
+        torch.ops.trtllm.gate_forward(
+            scores, bias, input_ids, tid2eid, out_weights, out_indices, TOPK, 1.5, True
+        )
+
+        expected_expert = 0 if bad_id < 0 else n_experts - 1
+        assert torch.all(out_indices[:, 0] == expected_expert)
+        assert out_indices.min() >= 0, f"out_indices has an entry below 0: {out_indices}"
+        assert out_indices.max() < n_experts, f"out_indices has an entry >= {n_experts}: {out_indices}"
+        # Each routing weight must be the normalized score of the clamped expert,
+        # not merely one of many weight sets that happen to sum to route_scale.
+        ref_weights, ref_indices = self.clamped_hash_reference(scores, input_ids, tid2eid, n_experts, vocab_size)
+        assert torch.equal(out_indices, ref_indices)
+        assert torch.allclose(out_weights, ref_weights, rtol=1e-4, atol=1e-5)
+        assert torch.allclose(
+            out_weights.sum(dim=-1),
+            torch.full((batch_size,), 1.5, device="cuda", dtype=torch.float32),
+            rtol=1e-4,
+        )
+
+    @pytest.mark.parametrize("n_experts", [N_EXPERTS, N_EXPERTS_PRO])
+    @pytest.mark.parametrize("bad_token_kind", ["neg", "at_vocab", "large"])
+    def test_out_of_range_input_ids_stay_in_bounds(self, n_experts, bad_token_kind):
+        """A negative or oversized input_id must clamp to a valid tid2eid row."""
+        batch_size, vocab_size = 8, 128
+        scores = torch.randn(batch_size, n_experts, dtype=torch.float32, device="cuda")
+        input_ids = torch.arange(batch_size, dtype=torch.int32, device="cuda")
+        bad_token = -1 if bad_token_kind == "neg" else (vocab_size if bad_token_kind == "at_vocab" else 1 << 30)
+        input_ids[0] = bad_token
+        tid2eid = torch.randint(0, n_experts, (vocab_size, TOPK), dtype=torch.int32, device="cuda")
+        tid2eid[0] = torch.arange(TOPK, dtype=torch.int32, device="cuda")
+        tid2eid[vocab_size - 1] = torch.arange(n_experts - TOPK, n_experts, dtype=torch.int32, device="cuda")
+        bias = torch.empty(0, dtype=torch.float32, device="cuda")
+        out_weights = torch.empty(batch_size, TOPK, dtype=torch.float32, device="cuda")
+        out_indices = torch.empty(batch_size, TOPK, dtype=torch.int32, device="cuda")
+
+        torch.ops.trtllm.gate_forward(
+            scores, bias, input_ids, tid2eid, out_weights, out_indices, TOPK, 1.5, True
+        )
+
+        expected_row = 0 if bad_token < 0 else vocab_size - 1
+        assert torch.equal(out_indices[0], tid2eid[expected_row])
+        assert out_indices.min() >= 0
+        assert out_indices.max() < n_experts
+        # Each routing weight must be the normalized score of the clamped row's expert.
+        ref_weights, ref_indices = self.clamped_hash_reference(scores, input_ids, tid2eid, n_experts, vocab_size)
+        assert torch.equal(out_indices, ref_indices)
+        assert torch.allclose(out_weights, ref_weights, rtol=1e-4, atol=1e-5)
+        assert torch.allclose(
+            out_weights.sum(dim=-1),
+            torch.full((batch_size,), 1.5, device="cuda", dtype=torch.float32),
+            rtol=1e-4,
+        )
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "input_ids_cpu",
+            "tid2eid_cpu",
+            "tid2eid_int64",
+            "input_ids_int64",
+            "input_ids_non_contiguous",
+            "tid2eid_non_contiguous",
+            "input_ids_wrong_numel",
+            "tid2eid_wrong_dim",
+            "tid2eid_empty_vocab",
+            "tid2eid_wrong_last_dim",
+        ],
+    )
+    def test_invalid_hash_mode_inputs_are_rejected(self, case):
+        """Hash-mode device and layout violations fail fast before kernel launch."""
+        batch_size, n_experts, vocab_size = 4, N_EXPERTS, 64
+        scores = torch.randn(batch_size, n_experts, dtype=torch.float32, device="cuda")
+        bias = torch.empty(0, dtype=torch.float32, device="cuda")
+        input_ids = torch.arange(batch_size, dtype=torch.int32, device="cuda")
+        tid2eid = torch.randint(0, n_experts, (vocab_size, TOPK), dtype=torch.int32, device="cuda")
+        if case == "input_ids_cpu":
+            input_ids = input_ids.cpu()
+        elif case == "tid2eid_cpu":
+            tid2eid = tid2eid.cpu()
+        elif case == "tid2eid_int64":
+            tid2eid = tid2eid.to(torch.int64)
+        elif case == "input_ids_int64":
+            input_ids = input_ids.to(torch.int64)
+        elif case == "input_ids_non_contiguous":
+            input_ids = torch.arange(2 * batch_size, dtype=torch.int32, device="cuda")[::2]
+        elif case == "tid2eid_non_contiguous":
+            tid2eid = torch.randint(0, n_experts, (vocab_size, 2 * TOPK), dtype=torch.int32, device="cuda")[
+                :, ::2
+            ]
+        elif case == "input_ids_wrong_numel":
+            input_ids = torch.arange(batch_size + 1, dtype=torch.int32, device="cuda")
+        elif case == "tid2eid_wrong_dim":
+            tid2eid = torch.randint(0, n_experts, (vocab_size * TOPK,), dtype=torch.int32, device="cuda")
+        elif case == "tid2eid_empty_vocab":
+            tid2eid = torch.empty((0, TOPK), dtype=torch.int32, device="cuda")
+        elif case == "tid2eid_wrong_last_dim":
+            tid2eid = torch.randint(0, n_experts, (vocab_size, TOPK + 1), dtype=torch.int32, device="cuda")
+        out_weights = torch.empty(batch_size, TOPK, dtype=torch.float32, device="cuda")
+        out_indices = torch.empty(batch_size, TOPK, dtype=torch.int32, device="cuda")
+
+        with pytest.raises(RuntimeError, match="hash mode"):
+            torch.ops.trtllm.gate_forward(
+                scores, bias, input_ids, tid2eid, out_weights, out_indices, TOPK, 1.5, True
+            )
+
+    @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices")
+    @pytest.mark.parametrize("bad_tensor", ["input_ids", "tid2eid"])
+    def test_cross_device_hash_mode_inputs_are_rejected(self, bad_tensor):
+        """Hash-mode inputs on a different CUDA device fail fast before launch."""
+        batch_size, n_experts, vocab_size = 4, N_EXPERTS, 64
+        scores = torch.randn(batch_size, n_experts, dtype=torch.float32, device="cuda:0")
+        bias = torch.empty(0, dtype=torch.float32, device="cuda:0")
+        input_ids = torch.arange(batch_size, dtype=torch.int32, device="cuda:0")
+        tid2eid = torch.randint(0, n_experts, (vocab_size, TOPK), dtype=torch.int32, device="cuda:0")
+        if bad_tensor == "input_ids":
+            input_ids = input_ids.to("cuda:1")
+        else:
+            tid2eid = tid2eid.to("cuda:1")
+        out_weights = torch.empty(batch_size, TOPK, dtype=torch.float32, device="cuda:0")
+        out_indices = torch.empty(batch_size, TOPK, dtype=torch.int32, device="cuda:0")
+
+        with pytest.raises(RuntimeError, match="same device"):
+            torch.ops.trtllm.gate_forward(
+                scores, bias, input_ids, tid2eid, out_weights, out_indices, TOPK, 1.5, True
+            )
+
+
 if __name__ == "__main__":
     # Run tests with pytest
     pytest.main([__file__, "-v", "-s"])
