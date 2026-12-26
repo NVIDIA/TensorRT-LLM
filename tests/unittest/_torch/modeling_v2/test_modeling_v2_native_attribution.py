@@ -66,6 +66,7 @@ _MARKED_HEADERS = [
         f"{_MODELS}/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/csrc/glmNoAuxTcFp4Quant.h",
         "fastertransformer",
     ),
+    (f"{_MODELS}/ergo/csrc/contextMegaMoe.cuh", "deepgemm"),
 ]
 # Headers in the first-party directories with code of a different project and no mark.
 # They have MXFP8 quantize PTX of FlashInfer, lines of a vLLM kernel, and the tuple

@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: deepgemm
+description: Modified copy of the DeepGEMM MegaMoE kernel (sm100_fp8_fp4_mega_moe.cuh) in the Ergo Modeling V2 sources
+# The copy follows the DeepGEMM commit that 3rdparty/fetch_content.json pins. The scan gives a file of this name the
+# tag of that fetched dependency as its version, so this entry has no version key (README.md, "Version of an entry").
+# tensorrt-llm.yml maps the Modeling V2 source directories. A match on the file name has priority.
+basename_matches:
+- contextMegaMoe.cuh

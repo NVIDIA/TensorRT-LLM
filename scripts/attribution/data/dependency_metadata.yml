@@ -60,6 +60,7 @@ deepgemm/8b1392b978f5a03c828dd1711090d7fb50958b8a:
   license: 452b3ef002dc6ec283fb723f0dd84997
   source: https://github.com/deepseek-ai/DeepGEMM/tree/8b1392b978f5a03c828dd1711090d7fb50958b8a
 deepgemm/b64107f2b9599ca76445b7f62eedf66bae1d095b:
+  copyright: 4fa265b9ed5c3e33f2824de6a4676bfc
   license: 452b3ef002dc6ec283fb723f0dd84997
   source: https://github.com/deepseek-ai/DeepGEMM/tree/b64107f2b9599ca76445b7f62eedf66bae1d095b
 dlpack/v1.0:
