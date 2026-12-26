@@ -242,9 +242,6 @@ class FilteredTopKKernelVarlenDecode(FilteredTopKKernelVarlen):
             self.num_copy_bits = min(self.num_copy_bits, _vec_cap * self.dtype.width)
             self.vec_size = self.num_copy_bits // self.dtype.width
 
-    def _compute_smem_input_size(self) -> int:
-        return self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=self.blocks_per_sm)
-
     @cute.kernel
     def filtered_topk_kernel(
         self,

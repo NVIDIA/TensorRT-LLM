@@ -71,6 +71,8 @@ class FilteredTopKKernelVarlenPrefill(FilteredTopKKernelVarlen):
         cache_smem_values: bool = False,
         max_smem_per_block: int | None = None,
     ):
+        # CTAs per SM the prefill launch targets (may step down when device SMEM is tight).
+        self.blocks_per_sm = 4
         super().__init__(
             dtype,
             max_num_cols,
@@ -89,9 +91,6 @@ class FilteredTopKKernelVarlenPrefill(FilteredTopKKernelVarlen):
 
         # Output local indices: subtract row_start before writing to output.
         self.subtract_row_start_on_output = True
-
-    def _compute_smem_input_size(self) -> int:
-        return self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=4)
 
     @cute.kernel
     def filtered_topk_kernel(
@@ -346,7 +345,7 @@ def cute_dsl_topk_prefill_wrapper(
             output_indices_fake,
             output_values_fake,
             stream=fake_stream,
-            min_blocks_per_mp=4,
+            min_blocks_per_mp=filtered_topk_func.blocks_per_sm,
             options="--enable-tvm-ffi",
         )
         compiled_filter_topk_prefill_dict[key] = compiled_kernel
@@ -475,7 +474,7 @@ def run_filtered_topk_prefill(
         output_indices_fake,
         output_values_fake,
         stream=fake_stream,
-        min_blocks_per_mp=4,
+        min_blocks_per_mp=filtered_topk_func.blocks_per_sm,
         options="--enable-tvm-ffi",
     )
 

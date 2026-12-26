@@ -22,6 +22,9 @@ from tensorrt_llm._torch.kernels.blackwell.top_k import (
 from tensorrt_llm._torch.kernels.blackwell.top_k.filtered_top_k_decode_varlen import (
     FilteredTopKKernelVarlenDecode,
 )
+from tensorrt_llm._torch.kernels.blackwell.top_k.filtered_top_k_prefill_varlen import (
+    FilteredTopKKernelVarlenPrefill,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -233,3 +236,93 @@ def test_wrapper_cache_keys_separate_sm100_and_sm120_smem_limits(
     assert compiled_funcs[0].max_smem_per_block == _SM100_MAX_SMEM
     assert compiled_funcs[1].max_smem_per_block == _SM120_MAX_SMEM
     assert compiled_funcs[1].filtered_topk_smem_input_size < compiled_funcs[0].filtered_topk_smem_input_size
+
+
+def test_sm120_occupancy_fallback_steps_down_blocks_per_sm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SM120 steps blocks_per_sm down (4 -> 2 -> 1) instead of failing or hitting S == 0."""
+    monkeypatch.setattr(
+        filtered_top_k_varlen_util, "_get_max_smem_per_block", lambda device=None: _SM120_MAX_SMEM
+    )
+
+    # Prefill FP16 + TRUNCATE with top_k=8192: 4 blocks/SM leaves 2944 < 8192, steps down to 2.
+    prefill_truncate = FilteredTopKKernelVarlenPrefill(
+        dtype=cutlass.Float16,
+        max_num_cols=16384,
+        top_k=8192,
+        cache_smem_values=False,
+        overflow_policy="TRUNCATE",
+    )
+    assert prefill_truncate.blocks_per_sm == 2
+    assert prefill_truncate.filtered_topk_smem_input_size >= 8192
+    assert (
+        _estimate_total_smem_bytes(prefill_truncate) * prefill_truncate.blocks_per_sm
+        <= _SM120_MAX_SMEM
+    )
+
+    # Prefill FP32 + large top_k=6000: 4 blocks/SM would leave S == 0, steps down to 2.
+    prefill_large_k = FilteredTopKKernelVarlenPrefill(
+        dtype=cutlass.Float32,
+        max_num_cols=131072,
+        top_k=6000,
+        overflow_policy="REREAD",
+    )
+    assert prefill_large_k.blocks_per_sm == 2
+    assert prefill_large_k.filtered_topk_smem_input_size > 0
+    assert (
+        _estimate_total_smem_bytes(prefill_large_k) * prefill_large_k.blocks_per_sm
+        <= _SM120_MAX_SMEM
+    )
+
+    # Decode large_occupancy FP32 + top_k=12000: both 4 and 2 blocks/SM leave S == 0, steps to 1.
+    decode_large_k = FilteredTopKKernelVarlenDecode(
+        dtype=cutlass.Float32,
+        max_num_cols=131072,
+        top_k=12000,
+        large_occupancy=True,
+        overflow_policy="REREAD",
+    )
+    assert decode_large_k.blocks_per_sm == 1
+    assert decode_large_k.filtered_topk_smem_input_size > 0
+    assert _estimate_total_smem_bytes(decode_large_k) <= _SM120_MAX_SMEM
+
+    # Decode wide_fp32_rows large_occupancy (starts at 2) + TRUNCATE top_k=4096: steps 2 -> 1.
+    decode_wide_truncate = FilteredTopKKernelVarlenDecode(
+        dtype=cutlass.Float32,
+        max_num_cols=131072,
+        top_k=4096,
+        wide_fp32_rows=True,
+        large_occupancy=True,
+        overflow_policy="TRUNCATE",
+    )
+    assert decode_wide_truncate.blocks_per_sm == 1
+    assert decode_wide_truncate.filtered_topk_smem_input_size >= 4096
+    assert _estimate_total_smem_bytes(decode_wide_truncate) <= _SM120_MAX_SMEM
+
+    # Verify cute_dsl_topk_prefill_wrapper passes the stepped-down blocks_per_sm to cute.compile.
+    real_empty = torch.empty
+
+    def _cpu_empty(*args, **kwargs):
+        if kwargs.get("device") == "cuda":
+            kwargs["device"] = "cpu"
+        return real_empty(*args, **kwargs)
+
+    seen_min_blocks = []
+
+    def _fake_compile(func, *args, **kwargs):
+        del func, args
+        seen_min_blocks.append(kwargs.get("min_blocks_per_mp"))
+        return lambda *call_args, **call_kwargs: None
+
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+    monkeypatch.setattr(cute, "compile", _fake_compile)
+    monkeypatch.setattr(filtered_top_k_prefill_varlen, "compiled_filter_topk_prefill_dict", {})
+
+    input_fp16 = real_empty((1, 16384), dtype=torch.float16)
+    row_starts = torch.tensor([0], dtype=torch.int32)
+    row_ends = torch.tensor([16384], dtype=torch.int32)
+    filtered_top_k_prefill_varlen.cute_dsl_topk_prefill_wrapper(
+        input_fp16, row_starts, row_ends, top_k=8192, overflow_policy="TRUNCATE"
+    )
+    assert seen_min_blocks == [2]

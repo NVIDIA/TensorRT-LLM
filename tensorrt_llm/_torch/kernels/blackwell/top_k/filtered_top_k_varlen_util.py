@@ -259,6 +259,7 @@ class FilteredTopKKernelVarlen:
         # Must be set before _compute_smem_input_size() so fixed SMEM estimation accounts for it.
         self.key_cache_vectors = key_cache_vectors
         self.max_smem_per_block = max_smem_per_block
+        self.blocks_per_sm = getattr(self, "blocks_per_sm", 1)
 
         # num_threads_per_cta must be set before _compute_smem_input_size() since
         # _compute_smem_input_size_for_occupancy() uses it to derive num_warps.
@@ -300,7 +301,23 @@ class FilteredTopKKernelVarlen:
         return fixed
 
     def _compute_smem_input_size(self) -> int:
-        return self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=1)
+        target = getattr(self, "blocks_per_sm", 1)
+        max_smem_per_block = (
+            self.max_smem_per_block
+            if self.max_smem_per_block is not None
+            else _get_max_smem_per_block()
+        )
+        size = self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=target)
+        if max_smem_per_block is not None and target > 1:
+            # When a smaller per-block SMEM limit (e.g. SM120) shrinks the candidate
+            # buffer to 0 or below top_k under TRUNCATE, step occupancy down (4 -> 2 -> 1)
+            # before failing validation or compiling a zero-width buffer.
+            min_required = self.top_k if self.overflow_policy == "TRUNCATE" else 1
+            while target > 1 and size < min_required:
+                target = max(1, target // 2)
+                size = self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=target)
+            self.blocks_per_sm = target
+        return size
 
     def _compute_smem_input_size_for_occupancy(self, target_blocks_per_sm: int) -> int:
         """Compute max candidate-buffer size (S) for a given occupancy target.
