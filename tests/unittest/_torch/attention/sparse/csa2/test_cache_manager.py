@@ -1009,7 +1009,7 @@ def _declarative_manager(limit: int | None, kv_cache_dtype: str = "auto") -> CSA
     manager.context_swa_layer_limit = limit
     manager.layout = _context_only_layout()
     manager.pp_layers = list(range(40))
-    manager.tokens_per_block = 128
+    manager.tokens_per_block = manager._ledger_tokens_per_block = 128
     manager.max_draft_len = manager.reuse_match_backoff = 0
     manager._decoder_replay_window = 0
     manager._encoder_replay_enabled = False
@@ -1222,6 +1222,34 @@ def test_fresh_fill_uses_physical_roles_and_preserves_relocated_committed_pages(
     for buffer in buffers.values():
         assert torch.all(buffer[[1, 2, 8, 9]] == 9)  # protected or relocated
         assert torch.all(buffer[[10, 11]] == 0)  # newly materialized ordinals
+
+
+@pytest.mark.cpu_only
+def test_fresh_fill_preserves_deferred_generation_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _declarative_manager(20)
+    manager._fresh_page_fill = 0
+    manager._fresh_fill_announced = True
+    manager._fresh_pages_filled = {}
+    manager.kv_cache_map = {1: SimpleNamespace(num_committed_tokens=128)}
+    # The cache counts one block; a deferred commit already wrote a token into the second.
+    manager._deferred_generation_commits = {1: (SimpleNamespace(), 129)}
+    buffers = {
+        identity: torch.full((16, 1, 4), 7, dtype=torch.uint8)
+        for identity in manager._physical_roles.values()
+    }
+    page_tables = {identity: [1, 2, 3, 4, 5, 6] for identity in buffers}
+    manager.get_buffers = lambda layer, role: buffers[manager._cache_role_key(layer, role)]
+    manager.get_cache_indices = lambda request, layer, role: page_tables[
+        manager._cache_role_key(layer, role)
+    ]
+    manager._get_page_index_converter = lambda *args: SimpleNamespace(expansion=1)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    manager._fill_fresh_kv_pages(1)
+
+    for buffer in buffers.values():
+        assert torch.all(buffer[[1, 2]] == 7)  # ceil(129 / 128) blocks, one page each
+        assert torch.all(buffer[[3, 4, 5, 6]] == 0)
 
 
 @skip_pre_blackwell
