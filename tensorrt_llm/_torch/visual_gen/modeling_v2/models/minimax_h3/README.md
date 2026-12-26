@@ -18,6 +18,7 @@ python examples/visual_gen/models/minimax_h3.py \
 | Checkpoint | V2 target | Denoising schedule |
 | --- | --- | --- |
 | Base H3 | [h3_pipeline/](h3_pipeline/) supports BF16, FP8, block-scaled FP8 and NVFP4. | The default 50 sigma points include zero and give 49 updates. |
+| Base H3 (BF16 SM100 Ulysses-8) | [h3_bf16__sm_100__u8/](h3_bf16__sm_100__u8/) routes unquantized dense-attention BF16 `ulysses_size=8` on SM100/SM103 to zero-copy NHD P2P + FlashInfer CuTe-DSL, sharded 49-step execution, and asymmetric wave-overlapped VAE8. | Same 50 sigma points / 49 updates (disable with `TLLM_H3_DISABLE_U8_TARGET=1`). |
 | FastH3 | [fasth3/](fasth3/) uses the checkpoint's learned compression gate and video sparse attention. | The released eight-step checkpoint supplies nine sigma points. |
 
 The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fasth3-` schema selects FastH3, and an ordinary base checkpoint selects the base pipeline. Each worker logs its target in `AutoPipeline: Creating`.

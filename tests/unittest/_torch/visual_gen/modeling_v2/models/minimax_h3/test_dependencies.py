@@ -60,6 +60,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm._utils.get_sm_version",
     "tensorrt_llm._utils.is_sm_100f",
     "tensorrt_llm._utils.mpi_disabled",
+    "tensorrt_llm._utils.prefer_pinned",
     "tensorrt_llm.bindings.internal.thop.BufferKind",
     "tensorrt_llm.functional.AllReduceStrategy",
     "tensorrt_llm.inputs.utils.load_image",

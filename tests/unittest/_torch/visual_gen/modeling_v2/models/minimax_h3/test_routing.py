@@ -14,6 +14,9 @@ from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.fasth3.pipeline import (
     FastH3Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.pipeline import (
+    H3BF16SM100U8Pipeline,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
@@ -210,3 +213,61 @@ def test_fast_checkpoint_rejects_unsupported_cuda_backend(
     )
     with pytest.raises(NotImplementedError, match=expected_match):
         AutoPipeline.resolve_class(config, str(tmp_path))
+
+
+def test_router_selects_bf16_sm100_u8_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import pipeline_registry
+
+    _checkpoint(tmp_path / "base")
+    checkpoint = str(tmp_path / "base")
+    config = DiffusionPipelineConfig.from_pretrained(checkpoint)
+    config.device = "cuda:0"
+    config.visual_gen_mapping = VisualGenMapping(world_size=8, rank=0, ulysses_size=8)
+    monkeypatch.delenv("TLLM_H3_DISABLE_U8_TARGET", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(pipeline_registry, "get_sm_version", lambda: 100)
+
+    assert AutoPipeline.resolve_class(config, checkpoint) is H3BF16SM100U8Pipeline
+
+    # Disable knob cleanly falls back to MiniMaxH3Pipeline for A/B comparison.
+    monkeypatch.setenv("TLLM_H3_DISABLE_U8_TARGET", "1")
+    assert AutoPipeline.resolve_class(config, checkpoint) is MiniMaxH3Pipeline
+
+
+@pytest.mark.parametrize(
+    ("ulysses_size", "sm", "workflow", "quant_algo"),
+    [
+        (4, 100, "fl2va", None),
+        (1, 100, "fl2va", None),
+        (8, 90, "fl2va", None),
+        (8, 100, "ref2va", None),
+        (8, 100, "fl2va", "NVFP4"),
+    ],
+)
+def test_router_keeps_base_pipeline_outside_bf16_sm100_u8(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ulysses_size: int,
+    sm: int,
+    workflow: str,
+    quant_algo: str | None,
+):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import pipeline_registry
+
+    _checkpoint(tmp_path / "base")
+    if quant_algo is not None:
+        (tmp_path / "base/transformer/config.json").write_text(
+            json.dumps({"quantization_config": {"quant_algo": quant_algo}})
+        )
+    checkpoint = str(tmp_path / "base")
+    config = DiffusionPipelineConfig.from_pretrained(checkpoint)
+    config.device = "cuda:0"
+    config.extra_attrs["workflow"] = workflow
+    config.visual_gen_mapping = VisualGenMapping(
+        world_size=ulysses_size, rank=0, ulysses_size=ulysses_size
+    )
+    monkeypatch.delenv("TLLM_H3_DISABLE_U8_TARGET", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(pipeline_registry, "get_sm_version", lambda: sm)
+
+    assert AutoPipeline.resolve_class(config, checkpoint) is MiniMaxH3Pipeline

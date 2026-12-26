@@ -1,0 +1,1052 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""MiniMax-H3 SM100 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE + Coalesced symm_mem P2P Scatter.
+
+Epilogue and tile-scheduler design:
+  1. Zero-bank-conflict cyclic-swizzled 32 KB SMEM staging (one full (128, 128) BF16 head)
+     turning per-row register subtiles into 100% coalesced 512 B/warp (16 threads/row x 16 B)
+     streaming global stores (st.global.cs.v4.u32) — 16x fewer L2/NVLink cache-line transactions
+     per warp than uncoalesced per-row direct register stores, eliminating LSU/NVLink store stalls.
+  2. Early TMEM release immediately after staging Head 1 into SMEM (before draining Head 1 over
+     NVLink) so tcgen05 UMMA starts the next tile in parallel with the peer NVLink drain.
+  3. Full-M sweep (`eff_group_m = num_m_clusters` for `seq_len <= 5120`, falling back to
+     `GROUP_M=8` above 5120) + coprime peer-interleaved stride (`N_TILE_STRIDE=11`,
+     `nl = (nl_raw * 11 + shift_nl + g * 7) % 28`): keeps `x` (~50.75 MB, `EVICT_LAST`)
+     L2-resident on GB200's 126 MB L2 across all 84 N-tiles and streams `W_qkv` (231.2 MB,
+     `EVICT_FIRST`) 1x from HBM instead of 3x while 4 concurrent N-tiles hit 4 distinct peers.
+  4. Per-head single-peer draining ensures even split TILE_N=256 tiles (nl=3,10,17,24) drain
+     each 32 KB head contiguously to one peer with zero straddling and zero weight prepack bloat.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.logger import logger
+
+from .qkv_qk_rope_cute import (
+    AB_STAGES,
+    CLUSTER_M,
+    EPS,
+    HALF_ROT,
+    HEAD_DIM,
+    K_DIM,
+    N_QKV,
+    N_TILES_PER_REGION,
+    NUM_HEADS,
+    NUM_N_TILES,
+    ROT,
+    TILE_M,
+    TILE_N,
+    _ensure_aligned_contiguous,
+    qkv_qk_rope_cute,
+)
+from .ulysses_p2p_scatter import _DEFAULT_TIMEOUT_MS, _get_workspace, h3_ulysses_p2p_qkv
+
+WORLD_SIZE = 8
+HEADS_PER_RANK = NUM_HEADS // WORLD_SIZE  # 7
+P2P_GROUP_M = 8  # Fallback M-cluster group when seq_len > FULL_M_MAX_SEQ_LEN
+FULL_M_MAX_SEQ_LEN = 5120  # <=55 MB x stays L2-resident on GB200's 126 MB L2 (1x W_qkv HBM read)
+N_TILE_STRIDE = 11  # gcd(11, 28) == 1: 4 concurrent N-tiles hit 4 distinct NVLink peers
+
+_CUTE_DSL_AVAILABLE = False
+if IS_CUTLASS_DSL_AVAILABLE:
+    try:
+        import cutlass
+        import cutlass.cute as cute
+        import cutlass.pipeline as pipeline
+        import cutlass.utils as utils
+        import cutlass.utils.blackwell_helpers as sm100_utils
+        import tvm_ffi  # noqa: F401
+        from cutlass import Float32, Int32, Int64, Uint32
+        from cutlass._mlir.dialects import llvm
+        from cutlass.cute.nvgpu import cpasync, tcgen05
+        from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+        from cutlass.cutlass_dsl import T, dsl_user_op
+        from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+        from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
+
+        _CUTE_DSL_AVAILABLE = True
+    except ImportError:
+        _CUTE_DSL_AVAILABLE = False
+
+
+if _CUTE_DSL_AVAILABLE:
+    BF16 = cutlass.BFloat16
+    F32 = cutlass.Float32
+
+    EVICT_FIRST = 0x12F0000000000000
+    EVICT_LAST = 0x14F0000000000000
+
+    _PARTNER_TILES = ((3, 4), (5, 0), (1, 2))
+
+    def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
+        return llvm.inline_asm(
+            ret,
+            args,
+            s,
+            cons,
+            has_side_effects=side,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    def _ext(res, ty, n, cls, loc=None, ip=None):
+        return [cls(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(n)]
+
+    @dsl_user_op
+    def _pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
+        return Uint32(
+            _asm(
+                T.i32(),
+                [Float32(lo).ir_value(loc=loc, ip=ip), Float32(hi).ir_value(loc=loc, ip=ip)],
+                "cvt.rn.bf16x2.f32 $0, $2, $1;",
+                "=r,f,f",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _st_shared_v4(addr: Int32, v, *, loc=None, ip=None):
+        _asm(
+            None,
+            [Int32(addr).ir_value(loc=loc, ip=ip)]
+            + [Uint32(t).ir_value(loc=loc, ip=ip) for t in v],
+            "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
+            "r,r,r,r,r",
+            side=True,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _ld_shared_v4(addr: Int32, *, loc=None, ip=None):
+        res = _asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Int32(addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,r",
+            side=True,
+            loc=loc,
+            ip=ip,
+        )
+        return _ext(res, T.i32(), 4, Uint32, loc=loc, ip=ip)
+
+    @dsl_user_op
+    def _st_v4_cs(addr: Int64, v, *, loc=None, ip=None):
+        _asm(
+            None,
+            [Int64(addr).ir_value(loc=loc, ip=ip)]
+            + [Uint32(t).ir_value(loc=loc, ip=ip) for t in v],
+            "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+            "l,r,r,r,r",
+            side=True,
+            loc=loc,
+            ip=ip,
+        )
+
+    def _tile_coord_swizzled(tile, num_m_clusters, group_m, shift_nl):
+        # Sweep M-clusters within each group_m band (full num_m_clusters when seq_len <= 5120
+        # so W_qkv streams 1x from HBM while x stays L2-resident) and step N-tiles by coprime
+        # stride 11 mod 28 (+ per-rank shift_nl + per-group rotation g*7) across distinct peers.
+        tiles_per_group = group_m * NUM_N_TILES
+        g = tile // tiles_per_group
+        first_m = g * group_m
+        gm = cutlass.min(num_m_clusters - first_m, group_m)
+        r = tile - g * tiles_per_group
+        m_c = first_m + r % gm
+        n_raw = r // gm
+        region = n_raw // N_TILES_PER_REGION
+        nl_raw = n_raw - region * N_TILES_PER_REGION
+        nl = (nl_raw * N_TILE_STRIDE + shift_nl + g * HEADS_PER_RANK) % N_TILES_PER_REGION
+        n_t = region * N_TILES_PER_REGION + nl
+        return m_c, n_t
+
+    def _round_bf16(frag):
+        frag.store(frag.load().to(BF16).to(F32))
+
+    def _clc_next(clc_response_ptr, cluster_m):
+        x_idx, _, _, vld = cute.arch.clc_response(clc_response_ptr)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        return x_idx // cluster_m, vld != 0
+
+    @cute.jit
+    def _stage_subtile_to_smem(rOwn, sc_base: Int32, tidx: Int32, col_sub: cutlass.Constexpr):
+        # Write 32 F32 elements (4 x 16-byte chunks) of row `tidx` into cyclic-swizzled
+        # (128, 128) BF16 SMEM: chunk16 -> (chunk16 + (tidx % 8)) % 16 (0 bank conflicts).
+        row_swiz = tidx % 8
+        row_smem = sc_base + tidx * 256
+        for c in cutlass.range_constexpr(4):
+            chunk16 = col_sub * 4 + c
+            swiz_c = (chunk16 + row_swiz) % 16
+            v4 = [_pack_bf16x2(rOwn[8 * c + 2 * k], rOwn[8 * c + 2 * k + 1]) for k in range(4)]
+            _st_shared_v4(row_smem + swiz_c * 16, v4)
+
+    @cute.jit
+    def _drain_head_to_peer(
+        sc_base: Int32,
+        peer_base: Int64,
+        plane: Int32,
+        s_total: Int32,
+        me_rank: cutlass.Constexpr,
+        seq_len: Int32,
+        cta_m_blk: Int32,
+        tidx: Int32,
+    ):
+        # 128 threads = 8 rows x 16 threads/row (each half-warp writes 256 contiguous bytes,
+        # each warp writes 512 contiguous bytes = 4 full 128B cache lines per st.global.cs.v4).
+        # Because step*8 is a multiple of 8, ((step*8 + row_base) % 8) == row_base is invariant!
+        lane_c = tidx % 16
+        row_base = tidx // 16  # 0..7
+        swiz_c = (lane_c + row_base) % 16
+        smem_ptr = sc_base + row_base * 256 + swiz_c * 16
+        row0 = cta_m_blk * 128 + row_base
+        dst_ptr = (
+            peer_base
+            + (Int64(plane) * Int64(s_total) + Int64(me_rank) * Int64(seq_len) + Int64(row0))
+            * Int64(256)
+            + Int64(lane_c * 16)
+        )
+        for step in cutlass.range_constexpr(16):
+            if row0 + step * 8 < seq_len:
+                v4 = _ld_shared_v4(smem_ptr + step * 2048)
+                _st_v4_cs(dst_ptr + Int64(step * 2048), v4)
+
+    @cute.jit
+    def _drain_head_to_peer_nhd(
+        sc_base: Int32,
+        peer_base: Int64,
+        region: Int32,
+        hloc: Int32,
+        s_total: Int32,
+        me_rank: cutlass.Constexpr,
+        seq_len: Int32,
+        cta_m_blk: Int32,
+        tidx: Int32,
+    ):
+        # Peer layout: [3, 1, S_total, H_loc=7, D=128] (contiguous NHD per Q/K/V plane).
+        lane_c = tidx % 16
+        row_base = tidx // 16  # 0..7
+        swiz_c = (lane_c + row_base) % 16
+        smem_ptr = sc_base + row_base * 256 + swiz_c * 16
+        row0 = cta_m_blk * 128 + row_base
+        row_g0 = Int64(me_rank) * Int64(seq_len) + Int64(row0)
+        dst_ptr = (
+            peer_base
+            + ((Int64(region) * Int64(s_total) + row_g0) * Int64(HEADS_PER_RANK) + Int64(hloc))
+            * Int64(256)
+            + Int64(lane_c * 16)
+        )
+        for step in cutlass.range_constexpr(16):
+            if row0 + step * 8 < seq_len:
+                v4 = _ld_shared_v4(smem_ptr + step * 2048)
+                _st_v4_cs(dst_ptr + Int64(step * (8 * HEADS_PER_RANK * 256)), v4)
+
+    class FusedQKVNormRopeP2P:
+        def __init__(
+            self,
+            *,
+            me_rank: int,
+            num_ab_stage: int = AB_STAGES,
+            group_m: int = P2P_GROUP_M,
+            max_active_clusters: int = 74,
+            cluster_m: int = CLUSTER_M,
+            heads_first: bool = True,
+        ):
+            self.me_rank = int(me_rank)
+            self.heads_first = bool(heads_first)
+            self.shift_nl = (self.me_rank * HEADS_PER_RANK + 1) // 2
+            self.acc_dtype = F32
+            self.cluster_shape_mn = (cluster_m, 1)
+            self.cluster_m = cluster_m
+            self.a_policy = EVICT_LAST
+            self.b_policy = EVICT_FIRST
+            self.cluster_tile_m = 128 * cluster_m
+            self.mma_tiler = (TILE_M, TILE_N, 64)
+            self.num_ab_stage = num_ab_stage
+            self.num_acc_stage = 2
+            self.group_m = group_m
+            self.max_active_clusters = max_active_clusters
+            self.epi_tile = (128, 32)
+            self.epilogue_warp_id = (0, 1, 2, 3)
+            self.mma_warp_id = 4
+            self.tma_warp_id = 5
+            self.sched_warp_id = 6
+            self.threads_per_cta = 32 * 7
+            self.epilog_sync_bar_id = 1
+            self.tmem_alloc_sync_bar_id = 2
+            self.num_tmem_alloc_cols = 512
+
+        @cute.jit
+        def __call__(
+            self,
+            x: cute.Tensor,
+            weight: cute.Tensor,
+            wq: cute.Tensor,
+            wk: cute.Tensor,
+            cos: cute.Tensor,
+            sin: cute.Tensor,
+            peer_ptrs: cute.Tensor,
+            stream,
+        ):
+            a_major = utils.LayoutEnum.from_tensor(x).mma_major_mode()
+            b_major = utils.LayoutEnum.from_tensor(weight).mma_major_mode()
+            tiled_mma = sm100_utils.make_trivial_tiled_mma(
+                BF16,
+                BF16,
+                a_major,
+                b_major,
+                self.acc_dtype,
+                tcgen05.CtaGroup.TWO,
+                self.mma_tiler[:2],
+            )
+            cluster_layout_vmnk = cute.tiled_divide(
+                cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma.thr_id.shape,)
+            )
+
+            a_smem_layout_staged = sm100_utils.make_smem_layout_a(
+                tiled_mma, self.mma_tiler, BF16, self.num_ab_stage
+            )
+            b_smem_layout_staged = sm100_utils.make_smem_layout_b(
+                tiled_mma, self.mma_tiler, BF16, self.num_ab_stage
+            )
+
+            a_op = sm100_utils.cluster_shape_to_tma_atom_A(self.cluster_shape_mn, tiled_mma.thr_id)
+            a_smem_layout = cute.slice_(a_smem_layout_staged, (None, None, None, 0))
+            tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(
+                a_op, x, a_smem_layout, self.mma_tiler, tiled_mma, cluster_layout_vmnk.shape
+            )
+            b_op = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma.thr_id)
+            b_smem_layout = cute.slice_(b_smem_layout_staged, (None, None, None, 0))
+            tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
+                b_op, weight, b_smem_layout, self.mma_tiler, tiled_mma, cluster_layout_vmnk.shape
+            )
+            a_copy_size = cute.size_in_bytes(BF16, a_smem_layout)
+            b_copy_size = cute.size_in_bytes(BF16, b_smem_layout)
+            self.num_tma_load_bytes = (a_copy_size + b_copy_size) * 2
+
+            seq_len = x.shape[0]
+            num_m_clusters = (seq_len + self.cluster_tile_m - 1) // self.cluster_tile_m
+            total_tiles = num_m_clusters * NUM_N_TILES
+
+            self.qkv_qk_rope_p2p_kernel(
+                tiled_mma,
+                tma_atom_a,
+                tma_tensor_a,
+                tma_atom_b,
+                tma_tensor_b,
+                wq,
+                wk,
+                cos,
+                sin,
+                peer_ptrs,
+                cluster_layout_vmnk,
+                a_smem_layout_staged,
+                b_smem_layout_staged,
+                seq_len,
+            ).launch(
+                grid=(self.cluster_m * total_tiles, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(*self.cluster_shape_mn, 1),
+                stream=stream,
+            )
+
+        @cute.kernel
+        def qkv_qk_rope_p2p_kernel(
+            self,
+            tiled_mma: cute.TiledMma,
+            tma_atom_a: cute.CopyAtom,
+            mA: cute.Tensor,
+            tma_atom_b: cute.CopyAtom,
+            mB: cute.Tensor,
+            mWq: cute.Tensor,
+            mWk: cute.Tensor,
+            mCos: cute.Tensor,
+            mSin: cute.Tensor,
+            mPeerPtrs: cute.Tensor,
+            cluster_layout_vmnk: cute.Layout,
+            a_smem_layout_staged: cute.ComposedLayout,
+            b_smem_layout_staged: cute.ComposedLayout,
+            seq_len: Int32,
+        ):
+            warp_idx = cute.arch.warp_idx()
+            warp_idx = cute.arch.make_warp_uniform(warp_idx)
+
+            if warp_idx == self.tma_warp_id:
+                cpasync.prefetch_descriptor(tma_atom_a)
+                cpasync.prefetch_descriptor(tma_atom_b)
+
+            bidx, bidy, bidz = cute.arch.block_idx()
+            mma_tile_coord_v = bidx % 2
+            is_leader_cta = mma_tile_coord_v == 0
+            cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+            block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
+            tidx, _, _ = cute.arch.thread_idx()
+
+            @cute.struct
+            class SharedStorage:
+                ab_full_mbar_ptr: cute.struct.MemRange[Int64, self.num_ab_stage * 2]
+                acc_full_mbar_ptr: cute.struct.MemRange[Int64, self.num_acc_stage * 2]
+                tmem_dealloc_mbar: Int64
+                tmem_holding_buf: Int32
+                clc_mbar_ptr: cute.struct.MemRange[Int64, 2]
+                clc_response: cute.struct.Align[cute.struct.MemRange[Int32, 4], 16]
+
+            smem = utils.SmemAllocator()
+            storage = smem.allocate(SharedStorage)
+
+            ab_producer, ab_consumer = pipeline.PipelineTmaUmma.create(
+                barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
+                num_stages=self.num_ab_stage,
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Warp),
+                tx_count=self.num_tma_load_bytes,
+                cta_layout_vmnk=cluster_layout_vmnk,
+                enable_multicast_signaling=True,
+                defer_sync=True,
+            ).make_participants()
+
+            acc_pipeline = pipeline.PipelineUmmaAsync.create(
+                barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
+                num_stages=self.num_acc_stage,
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+                consumer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, len(self.epilogue_warp_id) * 2
+                ),
+                cta_layout_vmnk=cluster_layout_vmnk,
+                defer_sync=True,
+            )
+
+            clc_pipeline = pipeline.PipelineClcFetchAsync.create(
+                barrier_storage=storage.clc_mbar_ptr.data_ptr(),
+                num_stages=1,
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+                consumer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread,
+                    32 * (1 + self.cluster_m * (2 + len(self.epilogue_warp_id))),
+                ),
+                tx_count=16,
+                cta_layout_vmnk=cluster_layout_vmnk,
+                defer_sync=True,
+            )
+            clc_response_ptr = storage.clc_response.data_ptr()
+
+            tmem_alloc_barrier = pipeline.NamedBarrier(
+                barrier_id=self.tmem_alloc_sync_bar_id,
+                num_threads=self.threads_per_cta,
+            )
+            tmem = utils.TmemAllocator(
+                storage.tmem_holding_buf.ptr,
+                barrier_for_retrieve=tmem_alloc_barrier,
+                allocator_warp_id=self.epilogue_warp_id[0],
+                is_two_cta=True,
+                two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
+            )
+
+            pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
+
+            sA = smem.allocate_tensor(
+                element_type=BF16,
+                layout=a_smem_layout_staged.outer,
+                byte_alignment=128,
+                swizzle=a_smem_layout_staged.inner,
+            )
+            sB = smem.allocate_tensor(
+                element_type=BF16,
+                layout=b_smem_layout_staged.outer,
+                byte_alignment=128,
+                swizzle=b_smem_layout_staged.inner,
+            )
+            # 32 KB cyclic-swizzled staging buffer for one complete (128, 128) BF16 head.
+            sC = smem.allocate_tensor(
+                element_type=Uint32, layout=cute.make_layout(128 * 64), byte_alignment=128
+            )
+            sW = smem.allocate_tensor(
+                element_type=F32, layout=cute.make_layout(2 * HEAD_DIM), byte_alignment=16
+            )
+
+            a_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
+            )
+            b_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=1
+            )
+
+            gA = cute.local_tile(mA, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None))
+            gB = cute.local_tile(mB, cute.slice_(self.mma_tiler, (0, None, None)), (None, None))
+            k_tile_cnt = cute.size(gA, mode=[3])
+
+            thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
+            tCgA = thr_mma.partition_A(gA)
+            tCgB = thr_mma.partition_B(gB)
+
+            a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
+            tAsA, tAgA = cpasync.tma_partition(
+                tma_atom_a,
+                block_in_cluster_coord_vmnk[2],
+                a_cta_layout,
+                cute.group_modes(sA, 0, 3),
+                cute.group_modes(tCgA, 0, 3),
+            )
+            b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
+            tBsB, tBgB = cpasync.tma_partition(
+                tma_atom_b,
+                block_in_cluster_coord_vmnk[1],
+                b_cta_layout,
+                cute.group_modes(sB, 0, 3),
+                cute.group_modes(tCgB, 0, 3),
+            )
+
+            tCrA = tiled_mma.make_fragment_A(sA)
+            tCrB = tiled_mma.make_fragment_B(sB)
+            acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
+            tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_stage))
+
+            pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+
+            if warp_idx < self.mma_warp_id:
+                sW[tidx] = mWq[tidx].to(F32)
+                sW[tidx + HEAD_DIM] = mWk[tidx].to(F32)
+
+            tmem.allocate(self.num_tmem_alloc_cols)
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+            tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
+
+            num_m_clusters = (seq_len + self.cluster_tile_m - 1) // self.cluster_tile_m
+            eff_group_m = Int32(self.group_m)
+            if seq_len <= FULL_M_MAX_SEQ_LEN:
+                eff_group_m = num_m_clusters
+            s_total = seq_len * WORLD_SIZE
+            pair_in_cluster = block_in_cluster_coord_vmnk[1]
+            clc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
+
+            #
+            # TMA producer warp
+            #
+            if warp_idx == self.tma_warp_id:
+                tile = bidx // self.cluster_m
+                tile_valid = cutlass.Boolean(True)
+                while tile_valid:
+                    m_c, n_t = _tile_coord_swizzled(
+                        tile, num_m_clusters, eff_group_m, self.shift_nl
+                    )
+                    tAgA_slice = tAgA[(None, m_c * (self.cluster_m // 2) + pair_in_cluster, None)]
+                    tBgB_slice = tBgB[(None, n_t, None)]
+
+                    ab_producer.reset()
+                    peek_ab_empty_status = ab_producer.try_acquire()
+                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                        handle = ab_producer.acquire_and_advance(peek_ab_empty_status)
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_slice[(None, handle.count)],
+                            tAsA[(None, handle.index)],
+                            tma_bar_ptr=handle.barrier,
+                            mcast_mask=a_full_mcast_mask,
+                            cache_policy=Int64(self.a_policy),
+                        )
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, handle.count)],
+                            tBsB[(None, handle.index)],
+                            tma_bar_ptr=handle.barrier,
+                            mcast_mask=b_full_mcast_mask,
+                            cache_policy=Int64(self.b_policy),
+                        )
+                        peek_ab_empty_status = cutlass.Boolean(1)
+                        if handle.count + 1 < k_tile_cnt:
+                            peek_ab_empty_status = ab_producer.try_acquire()
+                    clc_pipeline.consumer_wait(clc_consumer_state)
+                    tile, tile_valid = _clc_next(clc_response_ptr, self.cluster_m)
+                    clc_pipeline.consumer_release(clc_consumer_state)
+                    clc_consumer_state.advance()
+                ab_producer.tail()
+
+            #
+            # Scheduler warp: CLC dynamic tile stealing
+            #
+            if warp_idx == self.sched_warp_id and cta_rank_in_cluster == 0:
+                clc_producer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.ProducerConsumer, 1
+                )
+                tile_valid = cutlass.Boolean(True)
+                while tile_valid:
+                    clc_pipeline.producer_acquire(clc_producer_state)
+                    mbar = clc_pipeline.producer_get_barrier(clc_producer_state)
+                    with cute.arch.elect_one():
+                        cute.arch.issue_clc_query(mbar, clc_response_ptr)
+                    clc_producer_state.advance()
+                    clc_pipeline.consumer_wait(clc_consumer_state)
+                    tile, tile_valid = _clc_next(clc_response_ptr, self.cluster_m)
+                    clc_pipeline.consumer_release(clc_consumer_state)
+                    clc_consumer_state.advance()
+                clc_pipeline.producer_tail(clc_producer_state)
+
+            #
+            # MMA warp
+            #
+            if warp_idx == self.mma_warp_id:
+                acc_producer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_acc_stage
+                )
+                tile = bidx // self.cluster_m
+                tile_valid = cutlass.Boolean(True)
+                while tile_valid:
+                    tCtAcc = tCtAcc_base[(None, None, None, acc_producer_state.index)]
+                    ab_consumer.reset()
+                    peek_ab_full_status = cutlass.Boolean(1)
+                    if is_leader_cta:
+                        peek_ab_full_status = ab_consumer.try_wait()
+                    if is_leader_cta:
+                        acc_pipeline.producer_acquire(acc_producer_state)
+                    for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                        if is_leader_cta:
+                            handle = ab_consumer.wait_and_advance(peek_ab_full_status)
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                            tile_crd = (None, None, None, handle.index)
+                            cute.gemm(tiled_mma, tCtAcc, tCrA[tile_crd], tCrB[tile_crd], tCtAcc)
+                            handle.release()
+                            peek_ab_full_status = cutlass.Boolean(1)
+                            if handle.count + 1 < k_tile_cnt:
+                                peek_ab_full_status = ab_consumer.try_wait()
+                    if is_leader_cta:
+                        acc_pipeline.producer_commit(acc_producer_state)
+                    acc_producer_state.advance()
+                    clc_pipeline.consumer_wait(clc_consumer_state)
+                    tile, tile_valid = _clc_next(clc_response_ptr, self.cluster_m)
+                    clc_pipeline.consumer_release(clc_consumer_state)
+                    clc_consumer_state.advance()
+                acc_pipeline.producer_tail(acc_producer_state)
+
+            #
+            # Epilogue warps: TMEM -> RMEM -> (RMSNorm + RoPE) -> swizzled sC -> coalesced P2P store
+            #
+            if warp_idx < self.mma_warp_id:
+                sc_base = sC.iterator.toint()
+                tAcc = transform_partitioned_tensor_layout(tCtAcc_base)
+                tAcc_epi = cute.flat_divide(tAcc, self.epi_tile)
+                tAcc_e16 = cute.flat_divide(tAcc, (128, 16))
+
+                copy_atom_t2r = cute.make_copy_atom(
+                    tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition.x32), self.acc_dtype
+                )
+                tiled_copy_t2r = tcgen05.make_tmem_copy(
+                    copy_atom_t2r, tAcc_epi[(None, None, 0, 0, 0)]
+                )
+                thr_copy_t2r = tiled_copy_t2r.get_slice(tidx)
+                tTR_tAcc = thr_copy_t2r.partition_S(tAcc_epi)
+                tTR_cEpi = thr_copy_t2r.partition_D(cute.make_identity_tensor(self.epi_tile))
+
+                copy_atom_t2r16 = cute.make_copy_atom(
+                    tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition.x16), self.acc_dtype
+                )
+                tiled_copy_t2r16 = tcgen05.make_tmem_copy(
+                    copy_atom_t2r16, tAcc_e16[(None, None, 0, 0, 0)]
+                )
+                thr_copy_t2r16 = tiled_copy_t2r16.get_slice(tidx)
+                tTR16_tAcc = thr_copy_t2r16.partition_S(tAcc_e16)
+                tTR16_c = thr_copy_t2r16.partition_D(cute.make_identity_tensor((128, 16)))
+
+                rOwn = cute.make_rmem_tensor(tTR_cEpi.shape, F32)
+                rPlo = cute.make_rmem_tensor(tTR16_c.shape, F32)
+                rPhi = cute.make_rmem_tensor(tTR16_c.shape, F32)
+                rCos = cute.make_rmem_tensor((32,), F32)
+                rSin = cute.make_rmem_tensor((32,), F32)
+
+                epi_barrier = pipeline.NamedBarrier(
+                    barrier_id=self.epilog_sync_bar_id, num_threads=32 * len(self.epilogue_warp_id)
+                )
+                acc_consumer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, self.num_acc_stage
+                )
+
+                tile = bidx // self.cluster_m
+                tile_valid = cutlass.Boolean(True)
+                while tile_valid:
+                    m_c, n_t = _tile_coord_swizzled(
+                        tile, num_m_clusters, eff_group_m, self.shift_nl
+                    )
+                    region = n_t // N_TILES_PER_REGION
+                    nl = n_t - region * N_TILES_PER_REGION
+                    cta_m_blk = (
+                        m_c * (self.cluster_m // 2) + pair_in_cluster
+                    ) * 2 + mma_tile_coord_v
+                    row_ld = cutlass.min(cta_m_blk * 128 + tidx, seq_len - 1)
+                    acc_stage = acc_consumer_state.index
+
+                    # Map the 2 heads in this TILE_N=256 tile to their (peer, plane) targets.
+                    head0 = nl * 2
+                    peer0 = head0 // HEADS_PER_RANK
+                    hloc0 = head0 - peer0 * HEADS_PER_RANK
+                    plane0 = region * HEADS_PER_RANK + hloc0
+                    pbase0 = Int64(mPeerPtrs[peer0])
+
+                    head1 = head0 + 1
+                    peer1 = head1 // HEADS_PER_RANK
+                    hloc1 = head1 - peer1 * HEADS_PER_RANK
+                    plane1 = region * HEADS_PER_RANK + hloc1
+                    pbase1 = Int64(mPeerPtrs[peer1])
+
+                    pbases = [pbase0, pbase1]
+                    planes = [plane0, plane1]
+                    hlocs = [hloc0, hloc1]
+
+                    acc_pipeline.consumer_wait(acc_consumer_state)
+                    if region != 2:
+                        wbase = region * HEAD_DIM
+                        cos_v = cute.logical_divide(mCos[(row_ld, None)], cute.make_layout(32))
+                        sin_v = cute.logical_divide(mSin[(row_ld, None)], cute.make_layout(32))
+
+                        # Process one complete (128, 128) head at a time through 32 KB swizzled sC
+                        # so every peer drain is 100% single-peer and 512 B/warp coalesced.
+                        for h in cutlass.range_constexpr(2):
+                            # Pass 1: per-head 1/rms of the bf16-rounded projection
+                            ss = F32(0.0)
+                            for c in cutlass.range_constexpr(4):
+                                cute.copy(
+                                    tiled_copy_t2r,
+                                    tTR_tAcc[(None, None, None, 0, h * 4 + c, acc_stage)],
+                                    rOwn,
+                                )
+                                v = rOwn.load().to(BF16).to(F32)
+                                ss = ss + (v * v).reduce(cute.ReductionOp.ADD, F32(0.0), 0)
+                            r = cute.math.rsqrt(ss * F32(1.0 / HEAD_DIM) + F32(EPS), fastmath=True)
+
+                            # Pass 2: rotary subtiles (cols 0..95) -> swizzled sC
+                            for s in cutlass.range_constexpr(3):
+                                cute.autovec_copy(cos_v[(None, s)], rCos)
+                                cute.autovec_copy(sin_v[(None, s)], rSin)
+                                cute.copy(
+                                    tiled_copy_t2r,
+                                    tTR_tAcc[(None, None, None, 0, h * 4 + s, acc_stage)],
+                                    rOwn,
+                                )
+                                cute.copy(
+                                    tiled_copy_t2r16,
+                                    tTR16_tAcc[
+                                        (
+                                            None,
+                                            None,
+                                            None,
+                                            0,
+                                            h * 8 + _PARTNER_TILES[s][0],
+                                            acc_stage,
+                                        )
+                                    ],
+                                    rPlo,
+                                )
+                                cute.copy(
+                                    tiled_copy_t2r16,
+                                    tTR16_tAcc[
+                                        (
+                                            None,
+                                            None,
+                                            None,
+                                            0,
+                                            h * 8 + _PARTNER_TILES[s][1],
+                                            acc_stage,
+                                        )
+                                    ],
+                                    rPhi,
+                                )
+                                _round_bf16(rOwn)
+                                _round_bf16(rPlo)
+                                _round_bf16(rPhi)
+                                for i in cutlass.range_constexpr(32):
+                                    j = 32 * s + i
+                                    pj = j + HALF_ROT if j < HALF_ROT else j - HALF_ROT
+                                    xp = rPlo[i] if i < 16 else rPhi[i - 16]
+                                    a = rOwn[i] * r * sW[wbase + j]
+                                    b = xp * r * sW[wbase + pj]
+                                    if cutlass.const_expr(j < HALF_ROT):
+                                        rOwn[i] = a * rCos[i] - b * rSin[i]
+                                    else:
+                                        rOwn[i] = a * rCos[i] + b * rSin[i]
+                                _stage_subtile_to_smem(rOwn, sc_base, tidx, s)
+
+                            # Pass 3: pass-through dims [96, 128) -> swizzled sC
+                            cute.copy(
+                                tiled_copy_t2r,
+                                tTR_tAcc[(None, None, None, 0, h * 4 + 3, acc_stage)],
+                                rOwn,
+                            )
+                            _round_bf16(rOwn)
+                            for i in cutlass.range_constexpr(32):
+                                rOwn[i] = rOwn[i] * r * sW[wbase + 96 + i]
+                            _stage_subtile_to_smem(rOwn, sc_base, tidx, 3)
+
+                            # Release TMEM as soon as Head 1 is staged in sC so UMMA starts next
+                            # tile while epilogue warps drain Head 1 over NVLink!
+                            if cutlass.const_expr(h == 1):
+                                cute.arch.fence_view_async_tmem_load()
+                                with cute.arch.elect_one():
+                                    acc_pipeline.consumer_release(acc_consumer_state)
+
+                            epi_barrier.arrive_and_wait()
+                            if cutlass.const_expr(self.heads_first):
+                                _drain_head_to_peer(
+                                    sc_base,
+                                    pbases[h],
+                                    planes[h],
+                                    s_total,
+                                    self.me_rank,
+                                    seq_len,
+                                    cta_m_blk,
+                                    tidx,
+                                )
+                            else:
+                                _drain_head_to_peer_nhd(
+                                    sc_base,
+                                    pbases[h],
+                                    region,
+                                    hlocs[h],
+                                    s_total,
+                                    self.me_rank,
+                                    seq_len,
+                                    cta_m_blk,
+                                    tidx,
+                                )
+                            epi_barrier.arrive_and_wait()
+                    else:
+                        # V projection: stage each (128, 128) head into sC, release TMEM early
+                        # on h == 1, and drain 512 B/warp coalesced to peer.
+                        for h in cutlass.range_constexpr(2):
+                            for s in cutlass.range_constexpr(4):
+                                cute.copy(
+                                    tiled_copy_t2r,
+                                    tTR_tAcc[(None, None, None, 0, h * 4 + s, acc_stage)],
+                                    rOwn,
+                                )
+                                _stage_subtile_to_smem(rOwn, sc_base, tidx, s)
+
+                            if cutlass.const_expr(h == 1):
+                                cute.arch.fence_view_async_tmem_load()
+                                with cute.arch.elect_one():
+                                    acc_pipeline.consumer_release(acc_consumer_state)
+
+                            epi_barrier.arrive_and_wait()
+                            if cutlass.const_expr(self.heads_first):
+                                _drain_head_to_peer(
+                                    sc_base,
+                                    pbases[h],
+                                    planes[h],
+                                    s_total,
+                                    self.me_rank,
+                                    seq_len,
+                                    cta_m_blk,
+                                    tidx,
+                                )
+                            else:
+                                _drain_head_to_peer_nhd(
+                                    sc_base,
+                                    pbases[h],
+                                    region,
+                                    hlocs[h],
+                                    s_total,
+                                    self.me_rank,
+                                    seq_len,
+                                    cta_m_blk,
+                                    tidx,
+                                )
+                            epi_barrier.arrive_and_wait()
+
+                    acc_consumer_state.advance()
+                    clc_pipeline.consumer_wait(clc_consumer_state)
+                    tile, tile_valid = _clc_next(clc_response_ptr, self.cluster_m)
+                    clc_pipeline.consumer_release(clc_consumer_state)
+                    clc_consumer_state.advance()
+
+                epi_barrier.arrive_and_wait()
+                tmem.relinquish_alloc_permit()
+                tmem.free(tmem_ptr)
+
+
+_cache = {}
+_qkv_qk_rope_p2p_cute_failed = False
+
+
+def qkv_qk_rope_p2p_cute_available() -> bool:
+    """Return True when the SM100+ CuTe-DSL fused QKV+QK-Norm+RoPE+P2P kernel can run."""
+    return (
+        not _qkv_qk_rope_p2p_cute_failed
+        and _CUTE_DSL_AVAILABLE
+        and torch.cuda.is_available()
+        and get_sm_version() >= 100
+    )
+
+
+def _get_compiled(device: torch.device, me_rank: int, heads_first: bool = True):
+    key = (device.index, int(me_rank), bool(heads_first))
+    fn = _cache.get(key)
+    if fn is None:
+        with torch.cuda.device(device):
+            mac = 148 // CLUSTER_M
+            try:
+                mac = utils.HardwareInfo().get_max_active_clusters(CLUSTER_M)
+            except Exception:
+                pass
+            op = FusedQKVNormRopeP2P(
+                me_rank=me_rank,
+                max_active_clusters=mac,
+                cluster_m=CLUSTER_M,
+                group_m=P2P_GROUP_M,
+                heads_first=bool(heads_first),
+            )
+            s_sym = cute.sym_int()
+            x_f = make_fake_compact_tensor(
+                BF16, (s_sym, K_DIM), stride_order=(1, 0), assumed_align=16
+            )
+            w_f = make_fake_compact_tensor(
+                BF16, (N_QKV, K_DIM), stride_order=(1, 0), assumed_align=16
+            )
+            wq_f = make_fake_compact_tensor(BF16, (HEAD_DIM,), assumed_align=16)
+            wk_f = make_fake_compact_tensor(BF16, (HEAD_DIM,), assumed_align=16)
+            cos_f = make_fake_compact_tensor(
+                F32, (s_sym, ROT), stride_order=(1, 0), assumed_align=16
+            )
+            sin_f = make_fake_compact_tensor(
+                F32, (s_sym, ROT), stride_order=(1, 0), assumed_align=16
+            )
+            peer_ptrs_f = make_fake_compact_tensor(Int64, (WORLD_SIZE,), assumed_align=16)
+            stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+            fn = cute.compile(
+                op,
+                x_f,
+                w_f,
+                wq_f,
+                wk_f,
+                cos_f,
+                sin_f,
+                peer_ptrs_f,
+                stream,
+                options="--enable-tvm-ffi",
+            )
+            _cache[key] = fn
+            logger.info(
+                f"H3QkvP2PCute[rank={me_rank}]: compiled coalesced QKV+QK-Norm+RoPE+P2P "
+                f"(world={WORLD_SIZE}, full_m_max={FULL_M_MAX_SEQ_LEN}, "
+                f"group_m={P2P_GROUP_M}, n_stride={N_TILE_STRIDE}, "
+                f"shift_nl={op.shift_nl}, smem_swiz_sC+st.cs.v4+early_tmem_release)."
+            )
+    return fn
+
+
+@torch.library.custom_op(
+    "trtllm::minimax_h3_v2_qkv_qk_rope_p2p_cute",
+    mutates_args=(),
+    device_types="cuda",
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+def qkv_qk_rope_p2p_cute(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_q: torch.Tensor,
+    weight_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    group_name: str,
+    heads_first: bool = True,
+) -> torch.Tensor:
+    """Fused QKV GEMM + QK-Norm + Partial RoPE + Coalesced symm_mem P2P scatter + barrier."""
+    global _qkv_qk_rope_p2p_cute_failed
+    if x.ndim != 2 or x.shape[1] != K_DIM:
+        raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
+    if weight.shape != (N_QKV, K_DIM):
+        raise ValueError(f"Expected weight [{N_QKV}, {K_DIM}], got {tuple(weight.shape)}.")
+    seq_len = x.shape[0]
+    s_total = seq_len * WORLD_SIZE
+    if seq_len == 0:
+        return (
+            x.new_empty((3, 1, HEADS_PER_RANK, 0, HEAD_DIM))
+            if heads_first
+            else x.new_empty((3, 1, 0, HEADS_PER_RANK, HEAD_DIM))
+        )
+
+    n_elems = 3 * 1 * HEADS_PER_RANK * s_total * HEAD_DIM
+    n_bytes = n_elems * 2
+    ws = _get_workspace(group_name, x.device, req_qkv_bytes=n_bytes)
+    if (
+        not _qkv_qk_rope_p2p_cute_failed
+        and _CUTE_DSL_AVAILABLE
+        and ws is not None
+        and ws.world_size == WORLD_SIZE
+        and n_bytes <= ws.qkv_slot_bytes
+        and x.is_cuda
+        and weight.is_cuda
+        and weight_q.is_cuda
+        and weight_k.is_cuda
+        and cos.is_cuda
+        and sin.is_cuda
+        and weight.device == x.device
+        and weight_q.device == x.device
+        and weight_k.device == x.device
+        and cos.device == x.device
+        and sin.device == x.device
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight_q.dtype == torch.bfloat16
+        and weight_k.dtype == torch.bfloat16
+        and weight_q.shape == (HEAD_DIM,)
+        and weight_k.shape == (HEAD_DIM,)
+        and cos.shape == (seq_len, ROT)
+        and sin.shape == (seq_len, ROT)
+        and torch.cuda.get_device_capability(x.device)[0] >= 10
+    ):
+        try:
+            x_c = _ensure_aligned_contiguous(x)
+            w_c = _ensure_aligned_contiguous(weight)
+            wq_c = _ensure_aligned_contiguous(weight_q)
+            wk_c = _ensure_aligned_contiguous(weight_k)
+            cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
+            sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
+            cos_c = _ensure_aligned_contiguous(cos_f32)
+            sin_c = _ensure_aligned_contiguous(sin_f32)
+            fn = _get_compiled(x_c.device, ws.rank, heads_first=bool(heads_first))
+            slot, peer_ptrs, elem_offset = ws.next_qkv_slot()
+            fn(x_c, w_c, wq_c, wk_c, cos_c, sin_c, peer_ptrs)
+            ws.handle.barrier(channel=slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
+            view_shape = (
+                (3, 1, HEADS_PER_RANK, s_total, HEAD_DIM)
+                if heads_first
+                else (3, 1, s_total, HEADS_PER_RANK, HEAD_DIM)
+            )
+            return ws.local_bf16[elem_offset : elem_offset + n_elems].view(*view_shape)
+        except Exception as exc:
+            _qkv_qk_rope_p2p_cute_failed = True
+            logger.warning(f"H3QkvP2PCute failed; falling back to unfused QKV + P2P scatter: {exc}")
+
+    q_2d, k_2d, v_2d = qkv_qk_rope_cute(x, weight, weight_q, weight_k, cos, sin)
+    return h3_ulysses_p2p_qkv(
+        q_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM),
+        k_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM),
+        v_2d.view(1, seq_len, NUM_HEADS, HEAD_DIM),
+        group_name,
+        bool(heads_first),
+        WORLD_SIZE,
+    )
+
+
+@qkv_qk_rope_p2p_cute.register_fake
+def _(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_q: torch.Tensor,
+    weight_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    group_name: str,
+    heads_first: bool = True,
+) -> torch.Tensor:
+    s_total = x.shape[0] * WORLD_SIZE
+    return (
+        x.new_empty((3, 1, HEADS_PER_RANK, s_total, HEAD_DIM))
+        if heads_first
+        else x.new_empty((3, 1, s_total, HEADS_PER_RANK, HEAD_DIM))
+    )
