@@ -26,7 +26,7 @@ import tarfile
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 import torch
 import yaml
@@ -138,7 +138,7 @@ HF_LORA_PATTERN = re.compile(
 
 def iterate_hf_lora(
     iter_fn,
-    lora_weights: Dict[str, torch.Tensor],
+    lora_weights: Mapping[str, Any],
     hf_modules: Set[str],
     component: Optional[str] = None,
     *,
@@ -150,7 +150,8 @@ def iterate_hf_lora(
     Args:
         iter_fn: Function to call for each weight with signature
         (layer_idx, hf_module, expert_idx, inout_or_mag, weights)
-        lora_weights: Dictionary mapping weight keys to tensors from HF checkpoint
+        lora_weights: Mapping from HF checkpoint weight keys to tensors or other per-key values.
+            The returned structure contains the same values without changes.
         hf_modules: Set of supported HF module names
         component: Optional component name to filter by (e.g., 'decoder')
         owner: Decoder module and accepted checkpoint prefixes
@@ -300,6 +301,36 @@ def get_all_hf_lora_weights(
         hf_modules_to_trtllm_modules=hf_modules_to_trtllm_modules,
     )
     return all_weights
+
+
+def get_hf_lora_alphas(
+    adapter_config: Dict[str, Any], lora_keys: Iterable[str]
+) -> Dict[str, float]:
+    """Return the alpha that PEFT applies to each LoRA checkpoint key.
+
+    The keys of ``alpha_pattern`` are module names or regular expressions. A pattern must match
+    the full module name or its last components. The first matching pattern sets the alpha. A
+    module without a match uses ``lora_alpha``.
+
+    Args:
+        adapter_config: Contents of adapter_config.json
+        lora_keys: Weight keys from the HF checkpoint
+
+    Returns:
+        Dictionary mapping each weight key to its alpha
+    """
+    default_alpha = float(adapter_config["lora_alpha"])
+    patterns = [
+        (re.compile(rf"(.*\.)?({pattern})$"), float(alpha))
+        for pattern, alpha in (adapter_config.get("alpha_pattern") or {}).items()
+    ]
+    alphas = {}
+    for key in lora_keys:
+        module_name = key.removeprefix("base_model.model.").partition(".lora_")[0]
+        alphas[key] = next(
+            (alpha for pattern, alpha in patterns if pattern.match(module_name)), default_alpha
+        )
+    return alphas
 
 
 def get_hf_target_modules(
