@@ -31,6 +31,10 @@ from tensorrt_llm.inputs import (
     ExtraProcessedInputs,
     TextPrompt,
 )
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 from tensorrt_llm.inputs.shared_prompt_store import SharedPromptStore
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
@@ -369,19 +373,6 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             self._max_wh_ratio,
         )
 
-    def get_num_tokens_per_image(
-        self, *, image: Image.Image | torch.Tensor | np.ndarray, **kwargs: Any
-    ) -> int:
-        """Return the complete span length, including start, row breaks, and end."""
-        if isinstance(image, torch.Tensor):
-            height, width = image.shape[-2:]
-        elif isinstance(image, np.ndarray):
-            height, width = image.shape[:2]
-        else:
-            width, height = image.size
-        llm_height, llm_width, _, _ = self._plan_grid(width, height)
-        return _num_image_tokens(llm_height, llm_width)
-
     def _process_image(
         self, image: Image.Image | torch.Tensor | np.ndarray
     ) -> tuple[torch.Tensor, tuple[int, int], tuple[int, int]]:
@@ -494,6 +485,9 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         expanded_ids, updates = self.expand_prompt_token_ids_for_mm(token_ids, num_tokens)
         return expanded_ids, {
             "multimodal_data": {
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                    [("image", i) for i in range(len(images))], output_embedding_lengths=num_tokens
+                ),
                 "image": {
                     "pixel_values": pixels,
                     "image_grid_hw": image_grids,
@@ -501,6 +495,6 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
                     "token_types": token_types,
                     "num_tokens": num_tokens,
                     "positions": updates["image"]["positions"],
-                }
+                },
             }
         }

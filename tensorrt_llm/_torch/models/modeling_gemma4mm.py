@@ -100,9 +100,6 @@ from transformers import (  # noqa: E402
     PretrainedConfig,
     PreTrainedModel,
 )
-from transformers.models.gemma4.image_processing_gemma4 import (  # noqa: E402
-    get_aspect_ratio_preserving_size,
-)
 
 
 class RMSNormNoScale(nn.Module):
@@ -412,58 +409,6 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             )
         return torch.tensor(ids, dtype=torch.int32)
 
-    def get_num_tokens_per_audio(self, *, audio, **kwargs) -> int:
-        # Gemma4 audio token count is dynamic: HF Gemma4Processor inserts
-        # placeholders via _compute_audio_num_tokens(waveform, sampling_rate),
-        # which mirrors the audio encoder's mel-frame + 2x SSCP-conv stride
-        # math and caps at audio_seq_length (=750, the 30s window). HF's
-        # `_get_num_multimodal_tokens` evaluates the formula at
-        # `feature_extractor.sampling_rate` (16 kHz), so the predicted count
-        # must use the post-resample length. Run the same
-        # `_normalize_audio_inputs` step that the prompt-side `_preprocess`
-        # path applies (mono downmix + scipy.signal.resample_poly to 16 kHz)
-        # so the predictor and the actual placeholder count agree exactly.
-        target_sr = self.processor.feature_extractor.sampling_rate
-        normalized = _normalize_audio_inputs([audio], target_sr=target_sr)
-        n_samples = len(normalized[0])
-        return self.get_num_multimodal_tokens(audio_lengths=[n_samples])["num_audio_tokens"][0]
-
-    def get_num_tokens_per_video(self, *, video, num_frames: int | None = None, **kwargs) -> int:
-        # Gemma4 uses different token geometry for images and video frames, so the base class's
-        # image-based fallback overestimates video tokens.
-        # We therefore mirror the video processor's resize and patch-grid arithmetic without
-        # materializing the processed pixels a second time.
-        frames = getattr(video, "frames", video)
-        if len(frames) == 0:
-            raise ValueError("Got an empty frame list for a Gemma4 video input.")
-
-        first_frame = frames[0]
-        # MediaIO represents individual torch frames as CHW and NumPy frames as HWC, while PIL
-        # reports `size` as (width, height).
-        if isinstance(first_frame, torch.Tensor):
-            height, width = (int(size) for size in first_frame.shape[-2:])
-        elif isinstance(first_frame, np.ndarray):
-            height, width = (int(size) for size in first_frame.shape[:2])
-        else:
-            width, height = first_frame.size
-
-        video_processor = self._processor.video_processor
-        patch_size = int(video_processor.patch_size)
-        pooling_kernel_size = int(video_processor.pooling_kernel_size)
-        if video_processor.do_resize:
-            height, width = get_aspect_ratio_preserving_size(
-                height=height,
-                width=width,
-                patch_size=patch_size,
-                max_patches=int(video_processor.max_soft_tokens) * pooling_kernel_size**2,
-                pooling_kernel_size=pooling_kernel_size,
-            )
-
-        tokens_per_frame = (height // patch_size // pooling_kernel_size) * (
-            width // patch_size // pooling_kernel_size
-        )
-        return (len(frames) if num_frames is None else num_frames) * tokens_per_frame
-
     @property
     def _video_processor(self):
         return getattr(self._processor, "video_processor", None)
@@ -506,7 +451,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             )
         else:
             encoder_token_lengths, output_embedding_lengths = self._vision_item_lengths(
-                multimodal_data[modality]
+                multimodal_data[modality], modality, mm_item_order if prompt_token_ids else None
             )
         if mm_item_order:
             item_refs = [(entry["modality"], entry["index"]) for entry in mm_item_order]
@@ -524,7 +469,12 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         return metadata
 
     def _vision_item_lengths(
-        self, modality_data: Dict[str, Any], *, pooling_area: int | None = None
+        self,
+        modality_data: Dict[str, Any],
+        modality: str,
+        mm_item_order: list[dict] | None,
+        *,
+        pooling_area: int | None = None,
     ) -> Tuple[List[int], List[int]]:
         """Return the patch cost and soft-token count of every image or video.
 
@@ -554,6 +504,13 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 f"Processed Gemma4 frames must hold a multiple of {pooling_area} valid patches"
             )
         frame_starts = list(accumulate(frames_per_item, initial=0))
+        if self.mm_bidirectional_blocks and mm_item_order:
+            # Each frame attends to its last slot. Reordering embeddings must preserve
+            # the frame boundaries that the processor expanded in payload order.
+            indices = [item["index"] for item in mm_item_order if item["modality"] == modality]
+            frames = [seq_lens[a:b] for a, b in zip(frame_starts, frame_starts[1:])]
+            if [size for i in indices for size in frames[i]] != list(seq_lens):
+                raise ValueError("Multimodal item references do not match the prompt item order")
         encoder_token_lengths = [item_frames * patches_per_frame for item_frames in frames_per_item]
         output_embedding_lengths = [
             sum(int(seq_len) for seq_len in seq_lens[start:end]) // pooling_area

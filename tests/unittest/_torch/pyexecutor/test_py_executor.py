@@ -96,6 +96,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
 )
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
@@ -1307,6 +1308,142 @@ def test_embedding_bias_values_are_checked_without_a_vocabulary_size(bad_value: 
         requests=[requests[1]],
         charge_budget=False,
     )
+
+
+def test_admission_checks_media_identity_of_each_request() -> None:
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+
+    def request(request_id, **options):
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            input_tokens=[5, 7, 5, 7, 5],
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            **options,
+        )
+
+    record = dict(
+        multimodal_hashes=[[1] * 8],
+        multimodal_positions=[1],
+        multimodal_lengths=[2],
+        multimodal_item_run_cu_offsets=[0, 2],
+        multimodal_run_positions=[1, 3],
+        multimodal_run_lengths=[1, 1],
+    )
+    mask = torch.tensor([0, 1, 1, 2, 2])
+    sparse = request(1, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **record)
+    missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
+    wrong_runs = request(
+        4,
+        py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
+        **{**record, "multimodal_run_positions": [1, 2]},
+    )
+    prepared = request(6, py_multimodal_data={"image": {"pixel_values": torch.zeros(1)}}, **record)
+    keyed_conflict = request(13, **record)
+    keyed_conflict.py_disaggregated_params = DisaggregatedParams(
+        request_type="context_only", multimodal_hashes=[[2] * 8]
+    )
+    # Generation uses only the identity on the request.
+    generation = request(
+        14, llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, **record
+    )
+    generation.py_disaggregated_params = DisaggregatedParams(
+        request_type="generation_only", multimodal_hashes=[[2] * 8]
+    )
+    framing = {
+        "special_token_offsets": [0],
+        "multimodal_embed_mask_cumsum": torch.tensor([0, 0, 0, 1, 1]),
+    }
+    framed = request(8, py_multimodal_data=framing, **record)
+    missing_runs = request(10, **{**record, "multimodal_run_lengths": None})
+    # One item that ends past the 5-token prompt, with and without runs.
+    one_run = {"multimodal_item_run_cu_offsets": [0, 1], "multimodal_run_lengths": [2]}
+    past_prompt = request(
+        20, **{**record, **one_run, "multimodal_positions": [4], "multimodal_run_positions": [4]}
+    )
+    in_prompt = request(
+        21, **{**record, **one_run, "multimodal_positions": [3], "multimodal_run_positions": [3]}
+    )
+    legacy = request(
+        22, multimodal_hashes=[[1] * 8], multimodal_positions=[4], multimodal_lengths=[2]
+    )
+    # An item without runs must match the embedding mask as one span.
+    span = {"multimodal_hashes": [[1] * 8], "multimodal_positions": [1], "multimodal_lengths": [2]}
+    span_gap = request(23, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **span)
+    span_mask = {"multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2, 2, 2])}
+    span_ok = request(24, py_multimodal_data=span_mask, **span)
+
+    # The KV key reads such an item as one span, so a handoff layout must agree with it.
+    def with_layout(request_id, data, offsets, starts, sizes, bound=span):
+        bound = request(request_id, py_multimodal_data=data, **bound)
+        bound.py_disaggregated_params = DisaggregatedParams(
+            request_type="context_only",
+            multimodal_input_layout=MultimodalInputLayout(
+                prompt_token_ids=[5, 7, 5, 7, 5],
+                multimodal_lengths=[2],
+                multimodal_positions=[1],
+                multimodal_embedding_lengths=[2],
+                multimodal_item_run_cu_offsets=offsets,
+                multimodal_run_positions=starts,
+                multimodal_run_lengths=sizes,
+            ),
+        )
+        return bound
+
+    span_sparse_layout = with_layout(
+        25, {"multimodal_embed_mask_cumsum": mask}, [0, 2], [1, 3], [1, 1]
+    )
+    span_same_layout = with_layout(26, span_mask, [0, 1], [1], [2])
+    # A layout without runs is one span too, so it differs from a split item.
+    sparse_span_layout = with_layout(
+        27, {"multimodal_embed_mask_cumsum": mask}, None, None, None, bound=record
+    )
+    requests = [
+        sparse,
+        missing,
+        wrong_runs,
+        prepared,
+        keyed_conflict,
+        generation,
+        framed,
+        missing_runs,
+        past_prompt,
+        in_prompt,
+        legacy,
+        span_gap,
+        span_ok,
+        span_sparse_layout,
+        span_same_layout,
+        sparse_span_layout,
+    ]
+    executor = _make_admission_executor(None, requests)
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+    calls = executor._handle_errors.call_args_list
+    errors = {call.kwargs["requests"][0].request_id: call.args[0] for call in calls}
+    rejected = [
+        wrong_runs,
+        keyed_conflict,
+        missing_runs,
+        past_prompt,
+        legacy,
+        span_gap,
+        span_sparse_layout,
+        sparse_span_layout,
+    ]
+    assert admitted == [req for req in requests if req not in rejected], errors
+    assert [call.kwargs for call in calls] == [
+        {"requests": [req], "charge_budget": False} for req in rejected
+    ]
+    assert all("embedding slots" in errors[req.request_id] for req in (wrong_runs, span_gap))
+    assert "multimodal_hashes" in errors[keyed_conflict.request_id]
+    assert all(
+        "multimodal_item_run_cu_offsets" in errors[req.request_id]
+        for req in (span_sparse_layout, sparse_span_layout)
+    )
+    assert "provided together" in errors[missing_runs.request_id]
+    assert all("within the prompt" in errors[req.request_id] for req in (past_prompt, legacy))
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:

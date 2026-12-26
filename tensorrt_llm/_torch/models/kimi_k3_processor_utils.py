@@ -23,6 +23,10 @@ import torch
 from PIL import Image
 
 from tensorrt_llm.inputs import ExtraProcessedInputs, TextPrompt
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
@@ -247,7 +251,13 @@ class KimiK3TokenIdExpansionMixin:
         new_ids = _expand_and_splice(
             prompt_token_ids, pad_positions, blocks, tokens_per_media, pad_id
         )
-        multimodal_data: Dict[str, Any] = {}
+        # Like the text path, report each image's output length so its run can be located.
+        multimodal_data: Dict[str, Any] = {
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("image", index) for index in range(len(images))],
+                output_embedding_lengths=tokens_per_media,
+            )
+        }
         if (pixel_values := processed.get("pixel_values")) is not None:
             multimodal_data["image"] = {"pixel_values": pixel_values, "image_grid_thw": grid_thws}
         return new_ids, {"multimodal_data": multimodal_data}

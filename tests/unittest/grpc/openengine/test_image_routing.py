@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from tensorrt_llm._torch.pyexecutor import kv_cache_events as events
-from tensorrt_llm.inputs.multimodal import apply_mm_hashes
+from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
 from tensorrt_llm.llmapi.llm_args import KVEventsConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -21,7 +21,7 @@ def test_streaming_native_image_uuids_preserve_content_sensitive_keys(monkeypatc
     red = Image.new("RGB", (32, 32), "red")
     blue = Image.new("RGB", (32, 32), "blue")
     hashes = [
-        apply_mm_hashes({"image": [image]}, {"image": [uuid]}).hashes["image"][0]
+        MultimodalHasher.apply_mm_hashes({"image": [image]}, {"image": [uuid]}).hashes["image"][0]
         for image in (red, blue)
     ]
     assert hashes[0] != hashes[1], "routing hints must not replace content-sensitive cache keys"
