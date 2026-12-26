@@ -87,38 +87,39 @@ std::vector<size_t> MLACacheFormatter::pickSendConnections(size_t numConnections
 bool MLACacheFormatter::needSendCache(
     CacheState const& selfConfig, CacheState const& destConfig, runtime::SizeType32 selfIdx)
 {
-    int selfCpSize = selfConfig.getParallelConfig().mContextParallelism;
-    int selfTpRank = (selfIdx % (selfConfig.getParallelConfig().mTensorParallelism * selfCpSize)) / selfCpSize;
+    auto const& selfPar = selfConfig.getParallelConfig();
+    auto const& destPar = destConfig.getParallelConfig();
+    executor::kv_cache::validateParallelConfig(selfPar);
+    executor::kv_cache::validateParallelConfig(destPar);
+    TLLM_CHECK_WITH_INFO(selfIdx >= 0, "Invalid selfIdx: %d (must be non-negative)", selfIdx);
 
-    int destTPNumInDPGroup = destConfig.getParallelConfig().mEnableAttentionDP
-        ? destConfig.getParallelConfig().mTensorParallelism / destConfig.getParallelConfig().mDPsize
-        : destConfig.getParallelConfig().mTensorParallelism;
-    int destDPRank = destConfig.getParallelConfig().mEnableAttentionDP ? destConfig.getParallelConfig().mDPrank : 0;
+    int const selfCpSize = selfPar.mContextParallelism;
+    int const selfTpRank = (selfIdx % (selfPar.mTensorParallelism * selfCpSize)) / selfCpSize;
 
-    if (selfConfig.getParallelConfig().mEnableAttentionDP)
+    int const destTPNumInDPGroup
+        = destPar.mEnableAttentionDP ? destPar.mTensorParallelism / destPar.mDPsize : destPar.mTensorParallelism;
+    int const destDPRank = destPar.mEnableAttentionDP ? destPar.mDPrank : 0;
+
+    if (selfPar.mEnableAttentionDP)
     {
-        int selfTPNumInDPGroup
-            = selfConfig.getParallelConfig().mTensorParallelism / selfConfig.getParallelConfig().mDPsize;
+        int const selfTPNumInDPGroup = selfPar.mTensorParallelism / selfPar.mDPsize;
 
-        int selfTPrankINDPGroup = selfTpRank % selfTPNumInDPGroup;
+        int const selfTPrankINDPGroup = selfTpRank % selfTPNumInDPGroup;
         if (selfTPNumInDPGroup <= destTPNumInDPGroup)
         {
             return true;
         }
 
-        int dupHeadFactor = selfTPNumInDPGroup / destTPNumInDPGroup;
+        int const dupHeadFactor = selfTPNumInDPGroup / destTPNumInDPGroup;
         return selfTPrankINDPGroup % dupHeadFactor == destDPRank % dupHeadFactor;
     }
 
-    int destTPNum = destConfig.getParallelConfig().mEnableAttentionDP
-        ? destConfig.getParallelConfig().mTensorParallelism / destConfig.getParallelConfig().mDPsize
-        : destConfig.getParallelConfig().mTensorParallelism;
-    int selfTPNum = selfConfig.getParallelConfig().mTensorParallelism;
-    if (selfTPNum <= destTPNum)
+    int const selfTPNum = selfPar.mTensorParallelism;
+    if (selfTPNum <= destTPNumInDPGroup)
     {
         return true;
     }
-    int dupHeadFactor = selfTPNum / destTPNum;
+    int const dupHeadFactor = selfTPNum / destTPNumInDPGroup;
     return selfTpRank % dupHeadFactor == destDPRank % dupHeadFactor;
 }
 
@@ -781,16 +782,10 @@ void MLACacheFormatter::unformat(tensorrt_llm::batch_manager::TransferSession& s
         TLLM_LOG_WARNING("MLACacheFormatter::inquireSupport: only support MLA");
         return false;
     }
-    if (selfConfig.getParallelConfig().mEnableAttentionDP
-        && (selfConfig.getParallelConfig().mTensorParallelism % selfConfig.getParallelConfig().mDPsize != 0))
+    if (!executor::kv_cache::isValidParallelConfig(selfConfig.getParallelConfig())
+        || !executor::kv_cache::isValidParallelConfig(destConfig.getParallelConfig()))
     {
-        TLLM_LOG_WARNING("MLACacheFormatter::inquireSupport: TP size must be divisible by DP size");
-        return false;
-    }
-    if (destConfig.getParallelConfig().mEnableAttentionDP
-        && (destConfig.getParallelConfig().mTensorParallelism % destConfig.getParallelConfig().mDPsize != 0))
-    {
-        TLLM_LOG_WARNING("MLACacheFormatter::inquireSupport: TP size must be divisible by DP size");
+        TLLM_LOG_WARNING("MLACacheFormatter::inquireSupport: invalid parallel config");
         return false;
     }
     if ((destConfig.getParallelConfig().mEnableAttentionDP)

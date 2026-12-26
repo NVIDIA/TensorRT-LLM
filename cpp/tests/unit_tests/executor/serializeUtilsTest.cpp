@@ -1491,3 +1491,165 @@ TEST(SerializeUtilsTest, CacheStateIndexerKCache)
     EXPECT_EQ(state.getIndexerLayerNumPerPP(), indexerLayerNumPerPP);
     EXPECT_EQ(state, state2);
 }
+
+TEST(SerializeUtilsTest, CacheStateParallelConfigValidation)
+{
+    using texec::kv_cache::CacheState;
+
+    auto roundTripCacheState = [](texec::SizeType32 tp, texec::SizeType32 pp, texec::SizeType32 cp,
+                                   bool enableAttentionDP, int dpRank, int dpSize)
+    {
+        CacheState state{std::vector<texec::SizeType32>{1}, /*sizePerHead=*/64, /*tokensPerBlock=*/16, tp, pp, cp,
+            std::vector<texec::SizeType32>{1}, tensorrt_llm::DataType::kHALF, CacheState::AttentionType::kMLA,
+            /*kvFactor=*/2, enableAttentionDP, dpRank, dpSize};
+        std::ostringstream oss;
+        texec::Serialization::serialize(state, oss);
+        std::istringstream iss(oss.str());
+        return texec::Serialization::deserializeCacheState(iss);
+    };
+
+    auto roundTripRequestInfo = [](texec::SizeType32 tp, texec::SizeType32 pp, texec::SizeType32 cp,
+                                    bool enableAttentionDP, int dpRank, int dpSize)
+    {
+        CacheState cacheState{std::vector<texec::SizeType32>{1}, /*sizePerHead=*/64, /*tokensPerBlock=*/16, tp, pp, cp,
+            std::vector<texec::SizeType32>{1}, tensorrt_llm::DataType::kHALF, CacheState::AttentionType::kMLA,
+            /*kvFactor=*/2, enableAttentionDP, dpRank, dpSize};
+        texec::DataTransceiverState transState{cacheState, texec::kv_cache::CommState{0, "127.0.0.1"}};
+        tensorrt_llm::batch_manager::RequestInfo requestInfo{42, transState};
+        std::ostringstream oss;
+        tensorrt_llm::batch_manager::RequestInfo::serialize(requestInfo, oss);
+        std::istringstream iss(oss.str());
+        return tensorrt_llm::batch_manager::RequestInfo::deserialize(iss);
+    };
+
+    auto defaultDpOff = roundTripCacheState(2, 1, 1, false, 0, 0);
+    EXPECT_FALSE(defaultDpOff.getParallelConfig().mEnableAttentionDP);
+    EXPECT_EQ(defaultDpOff.getParallelConfig().mDPsize, 0);
+
+    auto validDpEqualTp = roundTripCacheState(2, 1, 1, true, 1, 2);
+    EXPECT_TRUE(validDpEqualTp.getParallelConfig().mEnableAttentionDP);
+    EXPECT_EQ(validDpEqualTp.getParallelConfig().mDPsize, 2);
+    EXPECT_EQ(validDpEqualTp.getParallelConfig().mDPrank, 1);
+
+    auto validDpDividesTp = roundTripCacheState(4, 1, 1, true, 1, 2);
+    EXPECT_EQ(validDpDividesTp.getParallelConfig().mDPsize, 2);
+
+    auto validReq = roundTripRequestInfo(2, 1, 1, true, 0, 2);
+    EXPECT_EQ(validReq.getRequestId(), 42u);
+
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, 0, -1), std::exception);
+    EXPECT_THROW(
+        (void) roundTripCacheState(std::numeric_limits<texec::SizeType32>::min(), 1, 1, true, 0, -1), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, 0, 4), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(4, 1, 1, true, 0, 3), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, -1, 2), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 1, true, 2, 2), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(0, 1, 1, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(-2, 1, 1, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 0, 1, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(2, 1, 0, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripCacheState(65536, 1, 65536, false, 0, 0), std::exception);
+    EXPECT_THROW((void) roundTripRequestInfo(2, 1, 1, true, 0, 0), std::exception);
+
+    auto expectTruncatedCacheState = [](auto&& fn)
+    {
+        try
+        {
+            fn();
+            FAIL() << "Expected Truncated CacheState exception";
+        }
+        catch (std::exception const& err)
+        {
+            EXPECT_NE(std::string(err.what()).find("Truncated CacheState"), std::string::npos) << err.what();
+        }
+    };
+
+    std::istringstream truncatedCacheState(std::string(4, '\0'));
+    expectTruncatedCacheState([&]() { (void) texec::Serialization::deserializeCacheState(truncatedCacheState); });
+
+    std::istringstream truncatedRequestInfo(std::string(12, '\0'));
+    try
+    {
+        (void) tensorrt_llm::batch_manager::RequestInfo::deserialize(truncatedRequestInfo);
+        FAIL() << "Expected Truncated RequestInfo exception";
+    }
+    catch (std::exception const& err)
+    {
+        EXPECT_NE(std::string(err.what()).find("Truncated RequestInfo"), std::string::npos) << err.what();
+    }
+
+    std::ostringstream validWithRnnPrefix;
+    texec::Serialization::serialize(defaultDpOff, validWithRnnPrefix);
+    std::string truncatedRnnPayload = validWithRnnPrefix.str();
+    ASSERT_FALSE(truncatedRnnPayload.empty());
+    truncatedRnnPayload.back() = 1;
+    std::istringstream truncatedRnnStream(truncatedRnnPayload);
+    expectTruncatedCacheState([&]() { (void) texec::Serialization::deserializeCacheState(truncatedRnnStream); });
+
+    std::vector<char> const truncatedOpaqueState{0, 1};
+    expectTruncatedCacheState(
+        [&]()
+        {
+            (void) texec::ContextPhaseParams(texec::VecTokens{1, 2}, 123, truncatedOpaqueState,
+                texec::VecTokens{10, 20, 30}, 1, "disagg_info_endpoint_24680");
+        });
+
+    std::vector<char> const emptyValidState{0, 0, 0};
+    texec::ContextPhaseParams validParams(
+        texec::VecTokens{1, 2}, 123, emptyValidState, texec::VecTokens{10, 20, 30}, 1, "disagg_info_endpoint_24680");
+    EXPECT_EQ(validParams.getSerializedState(), emptyValidState);
+
+    std::vector<char> const emptyBuffer{};
+    texec::ContextPhaseParams emptyParams(
+        texec::VecTokens{1, 2}, 123, emptyBuffer, texec::VecTokens{10, 20, 30}, 1, "disagg_info_endpoint_24680");
+    EXPECT_EQ(emptyParams.getSerializedState(), emptyValidState);
+
+    auto expectTruncatedNotification = [](std::string const& payload)
+    {
+        std::istringstream stream(payload);
+        try
+        {
+            (void) texec::kv_cache::NotificationInfo::deserialize(stream);
+            FAIL() << "Expected Truncated NotificationInfo exception";
+        }
+        catch (std::exception const& err)
+        {
+            EXPECT_NE(std::string(err.what()).find("Truncated NotificationInfo"), std::string::npos) << err.what();
+        }
+    };
+
+    expectTruncatedNotification("");
+
+    texec::kv_cache::NotificationSyncInfo syncInfo{"agent0", texec::kv_cache::DataContext{42}};
+    std::ostringstream syncStream;
+    texec::kv_cache::NotificationInfo::serialize(texec::kv_cache::NotificationInfo{syncInfo}, syncStream);
+    std::string syncPayload = syncStream.str();
+    ASSERT_GT(syncPayload.size(), 1u);
+    expectTruncatedNotification(syncPayload.substr(0, syncPayload.size() - 1));
+    std::istringstream validSyncStream(syncPayload);
+    auto decodedSync = texec::kv_cache::NotificationInfo::deserialize(validSyncStream);
+    ASSERT_TRUE(std::holds_alternative<texec::kv_cache::NotificationSyncInfo>(decodedSync.mInfo));
+    EXPECT_EQ(std::get<texec::kv_cache::NotificationSyncInfo>(decodedSync.mInfo).mContext.getTag(), 42);
+
+    texec::kv_cache::ReadySignalInfo readyInfo{"agent0", texec::kv_cache::DataContext{43}, true};
+    std::ostringstream readyStream;
+    texec::kv_cache::NotificationInfo::serialize(texec::kv_cache::NotificationInfo{readyInfo}, readyStream);
+    std::string readyPayload = readyStream.str();
+    ASSERT_GT(readyPayload.size(), 1u);
+    expectTruncatedNotification(readyPayload.substr(0, readyPayload.size() - 1));
+    std::istringstream validReadyStream(readyPayload);
+    auto decodedReady = texec::kv_cache::NotificationInfo::deserialize(validReadyStream);
+    ASSERT_TRUE(std::holds_alternative<texec::kv_cache::ReadySignalInfo>(decodedReady.mInfo));
+    EXPECT_TRUE(std::get<texec::kv_cache::ReadySignalInfo>(decodedReady.mInfo).mIsReady);
+
+    texec::kv_cache::RequestAndBufferInfo reqNotif{"agent0", "addr0",
+        tensorrt_llm::batch_manager::RequestInfo{
+            7, texec::DataTransceiverState{defaultDpOff, texec::kv_cache::CommState{0, "127.0.0.1"}}},
+        {}, std::nullopt, 0, {1}};
+    std::ostringstream reqNotifStream;
+    texec::kv_cache::NotificationInfo::serialize(texec::kv_cache::NotificationInfo{reqNotif}, reqNotifStream);
+    std::string reqNotifPayload = reqNotifStream.str();
+    ASSERT_GT(reqNotifPayload.size(), 1u);
+    expectTruncatedNotification(reqNotifPayload.substr(0, reqNotifPayload.size() - 1));
+}

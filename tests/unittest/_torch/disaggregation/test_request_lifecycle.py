@@ -106,7 +106,9 @@ def test_both_transfer_owners_finish_before_publication(first_owner: str) -> Non
         has_pending_load=Mock(return_value=False),
         defer_load_termination=Mock(return_value=False),
     )
-    context_params = trtllm.ContextPhaseParams([4], 1, bytes([0, 1]), None, 0, "context-endpoint")
+    context_params = trtllm.ContextPhaseParams(
+        [4], 1, bytes([0, 0, 0]), None, 0, "context-endpoint"
+    )
     opaque_state = context_params.opaque_state
     assert opaque_state is not None
     request = LlmRequest(

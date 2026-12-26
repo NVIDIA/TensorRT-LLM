@@ -198,6 +198,10 @@ void AgentConnection::recv(DataContext const& ctx, void* data, size_t size) cons
     NotificationSyncInfo syncInfo{mAgentName, ctx};
     bool const received
         = mAgentConnectionManager->waitForSyncInfo(mRemoteAgentName, syncInfo, ctx.getTransferTerminate());
+    if (received)
+    {
+        mNeedSendMetadata.store(false, std::memory_order_relaxed);
+    }
     if (common::getEnvDisaggEnableInflightCancel())
     {
         TLLM_CHECK_WITH_INFO(received,
@@ -248,11 +252,10 @@ void AgentConnection::sendRequestAndBufferInfo(batch_manager::RequestInfo& reque
     }
     std::string address = mAgentConnectionManager->getAgent()->getLocalConnectionInfo();
     std::optional<std::string> metadataOpt = std::nullopt;
-    if (mNeedSendMetadata)
+    if (mNeedSendMetadata.load(std::memory_order_relaxed))
     {
         auto metadata = mAgentConnectionManager->getAgent()->getLocalAgentDesc().getBackendAgentDesc();
         metadataOpt = metadata;
-        mNeedSendMetadata = false;
     }
 
     RequestAndBufferInfo requestAndBufferInfo{
@@ -312,6 +315,7 @@ std::optional<bool> AgentConnection::recvReadySignalWithStatus(DataContext const
     {
         return std::nullopt;
     }
+    mNeedSendMetadata.store(false, std::memory_order_relaxed);
     return readySignalInfo.mIsReady;
 }
 
@@ -490,8 +494,20 @@ AgentConnection const* AgentConnectionManager::recvConnectionAndRequestInfo(
             auto notifIt = notifs.begin();
             while (notifIt != notifs.end())
             {
-                std::stringstream ss(*notifIt);
-                NotificationInfo notificationInfo = NotificationInfo::deserialize(ss);
+                std::optional<NotificationInfo> notificationInfoOpt;
+                try
+                {
+                    std::stringstream ss(*notifIt);
+                    notificationInfoOpt.emplace(NotificationInfo::deserialize(ss));
+                }
+                catch (std::exception const& err)
+                {
+                    TLLM_LOG_WARNING("AgentConnectionManager discarding invalid notification from agent '%s': %s",
+                        agent.c_str(), err.what());
+                    notifIt = notifs.erase(notifIt);
+                    continue;
+                }
+                auto const& notificationInfo = *notificationInfoOpt;
                 bool erase = false;
                 if (std::holds_alternative<RequestAndBufferInfo>(notificationInfo.mInfo))
                 {
@@ -800,8 +816,20 @@ bool AgentConnectionManager::waitForNotification(
             auto notifIt = notifs.begin();
             while (notifIt != notifs.end())
             {
-                std::stringstream ss(*notifIt);
-                NotificationInfo notificationInfo = NotificationInfo::deserialize(ss);
+                std::optional<NotificationInfo> notificationInfoOpt;
+                try
+                {
+                    std::stringstream ss(*notifIt);
+                    notificationInfoOpt.emplace(NotificationInfo::deserialize(ss));
+                }
+                catch (std::exception const& err)
+                {
+                    TLLM_LOG_WARNING("AgentConnectionManager discarding invalid notification from agent '%s': %s",
+                        agent.c_str(), err.what());
+                    notifIt = notifs.erase(notifIt);
+                    continue;
+                }
+                auto const& notificationInfo = *notificationInfoOpt;
                 bool erase = false;
                 if constexpr (std::is_same_v<NotificationType, NotificationSyncInfo>)
                 {
