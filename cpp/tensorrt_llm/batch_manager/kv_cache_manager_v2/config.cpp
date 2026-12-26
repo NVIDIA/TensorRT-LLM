@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -358,10 +359,22 @@ void KVCacheManagerConfig::validate() const
     {
         throw AssertionError("KVCacheManagerConfig: first cache tier must be GPU memory");
     }
+    if (cacheTiers.size() > static_cast<size_t>(std::numeric_limits<int8_t>::max()))
+    {
+        throw std::invalid_argument(
+            "KVCacheManagerConfig: cache_tiers count exceeds maximum representable level (127)");
+    }
 
     for (auto const& tier : cacheTiers)
     {
         std::visit([](auto const& cfg) { cfg.validate(); }, tier);
+    }
+
+    // Validate declarative multi-level routes embedded in cacheTiers (no-op on legacy tiers).
+    auto const specs = extractTierLevelSpecs(cacheTiers);
+    if (hasExplicitLevelSpecs(specs))
+    {
+        static_cast<void>(LevelTransitionMatrix(specs));
     }
 
     // Remote migrations cannot reach file-backed disk levels. All remote levels must share a transport

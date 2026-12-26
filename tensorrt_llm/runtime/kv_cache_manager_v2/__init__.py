@@ -82,6 +82,7 @@ SparseCacheConfig = _cpp.SparseCacheConfig
 BufferId = _cpp.BufferId
 CoalescedBuffer = _cpp.CoalescedBuffer
 CacheTier = _cpp.CacheTier
+LayerGroupLayout = _cpp.LayerGroupLayout
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
 CuOOMError = _cpp.CuOOMError
@@ -192,6 +193,7 @@ _KV_CACHE_ITERATION_STATS_DELTA_FIELDS = tuple(KVCacheIterationStatsDelta._field
 
 gen_multimodal_cache_key_tokens = _cpp.gen_multimodal_cache_key_tokens
 num_live_managers = _cpp.num_live_managers
+plan_layer_groups = _cpp.plan_layer_groups
 poison_reason = _cpp.poison_reason
 sequence_to_blockchain_keys = _cpp.sequence_to_blockchain_keys
 take_poison = _cpp.take_poison
@@ -269,6 +271,7 @@ __all__ = [
     "KVCacheEventManager",
     "KVCacheManager",
     "KVCacheManagerConfig",
+    "LayerGroupLayout",
     "KVCacheRemovedData",
     "KVCacheStoredBlockData",
     "KVCacheStoredData",
@@ -335,6 +338,7 @@ __all__ = [
     "exact_div",
     "gen_multimodal_cache_key_tokens",
     "num_live_managers",
+    "plan_layer_groups",
     "poison_reason",
     "sequence_to_blockchain_keys",
     "take_poison",
