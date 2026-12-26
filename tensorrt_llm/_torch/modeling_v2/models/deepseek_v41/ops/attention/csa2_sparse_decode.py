@@ -66,6 +66,29 @@ def csa2_direct_decode_supported(heads: int, rows: int, device, main_width: int 
     )
 
 
+def csa2_direct_decode_carveout(heads: int, main_width: int, device) -> int:
+    """Shared-memory carveout (percent) an SM100/SM103 keys-as-M direct decode of this geometry runs at; 0 otherwise."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import (
+        _ROOM_CARVEOUT,
+        _datacenter_blackwell,
+        _uses_keys_as_m,
+    )
+
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    return _ROOM_CARVEOUT if (_datacenter_blackwell(idx) and _uses_keys_as_m(heads, 128, main_width, idx)) else 0
+
+
+def csa2_direct_decode_rows_bytes(heads: int, swa_width: int, main_width: int, device) -> int:
+    """Bytes per query row of the decoded main-row image (`rows_out` / `rows_in`) for this geometry; 0 when none."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import main_rows_bytes
+
+    dev = torch.device(device)
+    if dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    return main_rows_bytes(heads, swa_width, main_width, dev)
+
+
 def _pad_topk(topk_idx):
     """The selected rows as int32 `[n, k]` with `k` a multiple of 64 (-1 padded); no copy when they already are."""
     k = topk_idx.shape[1]
@@ -474,6 +497,12 @@ class Csa2DirectDecode(OpWrapper):
         q_rope: Optional[tuple] = None,
         slots_out: Optional[torch.Tensor] = None,
         main_slots: Optional[torch.Tensor] = None,
+        inputs_ready: bool = False,
+        main_ready: bool = False,
+        plain_edge: bool = False,
+        output_rope: bool = False,
+        rows_out: Optional[torch.Tensor] = None,
+        rows_in: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import (
             MAX_ROWS,
@@ -506,9 +535,23 @@ class Csa2DirectDecode(OpWrapper):
         n = q.shape[0]
         if n <= MAX_ROWS:
             return direct_sparse_decode(
-                q, swa_flat, swa_idx, mpool, main_idx, sink32, float(scale), main_mapping=mapping,
-                query_rope=None if rope is None else (q_rope[0], rope), slots_out=slots_out,
-            )  # fmt: skip
+                q,
+                swa_flat,
+                swa_idx,
+                mpool,
+                main_idx,
+                sink32,
+                float(scale),
+                main_mapping=mapping,
+                inputs_ready=inputs_ready,
+                main_ready=main_ready,
+                plain_edge=plain_edge,
+                query_rope=None if rope is None else (q_rope[0], rope),
+                output_rope=output_rope,
+                slots_out=slots_out,
+                rows_out=rows_out,
+                rows_in=rows_in,
+            )
         # More rows than one launch serves: static chunks of MAX_ROWS (the row count is a graph constant).
         out = torch.empty_like(q)
         for lo in range(0, n, MAX_ROWS):
@@ -526,8 +569,14 @@ class Csa2DirectDecode(OpWrapper):
                 float(scale),
                 main_mapping=chunk_mapping,
                 output=out[lo:hi],
+                inputs_ready=inputs_ready,
+                main_ready=main_ready,
+                plain_edge=plain_edge,
                 query_rope=None if rope is None else (q_rope[0][lo:hi], rope),
+                output_rope=output_rope,
                 slots_out=None if slots_out is None else slots_out[lo:hi],
+                rows_out=None if rows_out is None else rows_out[lo:hi],
+                rows_in=None if rows_in is None else rows_in[lo:hi],
             )
         return out
 
@@ -550,17 +599,27 @@ class Csa2DirectDecode(OpWrapper):
         q_rope: Optional[tuple] = None,
         slots_out: Optional[torch.Tensor] = None,
         main_slots: Optional[torch.Tensor] = None,
+        inputs_ready: bool = False,
+        main_ready: bool = False,
+        plain_edge: bool = False,
+        output_rope: bool = False,
+        rows_out: Optional[torch.Tensor] = None,
+        rows_in: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """`csa2_sparse_attn` (the plain-torch op); every window row is read from the pool. With `q_rope` the query is
-        rotated first by `csa2_rope_inplace.reference`. The window rows and visible counts are derived from `pos`
-        and the tables: supplied `swa_rows` / `visible` must be the derived ones."""
+        rotated first by `csa2_rope_inplace.reference`, and with `output_rope` the output is rotated back. The window
+        rows and visible counts are derived from `pos` and the tables: supplied `swa_rows` / `visible` must be the
+        derived ones."""
         if q_rope is not None:
             q = csa2_rope_inplace.reference(q, q_rope[0], q_rope[1])
         kv = torch.zeros(q.shape[0], HEAD_DIM, dtype=torch.bfloat16, device=q.device)
-        return csa2_sparse_attn(
+        out = csa2_sparse_attn(
             q, kv, sink, pos, pos.long() + 1, rid, swa_pool, swa_table, window, scale,
             main_pool, main_table, topk_idx, ratio, True,
         )  # fmt: skip
+        if output_rope:
+            out = csa2_rope_inplace.reference(out, q_rope[0], q_rope[1], inverse=True)
+        return out
 
     def is_valid(
         self,
@@ -581,6 +640,12 @@ class Csa2DirectDecode(OpWrapper):
         q_rope: Optional[tuple] = None,
         slots_out: Optional[torch.Tensor] = None,
         main_slots: Optional[torch.Tensor] = None,
+        inputs_ready: bool = False,
+        main_ready: bool = False,
+        plain_edge: bool = False,
+        output_rope: bool = False,
+        rows_out: Optional[torch.Tensor] = None,
+        rows_in: Optional[torch.Tensor] = None,
     ) -> None:
         assert q.dim() == 3 and q.shape[2] == HEAD_DIM and q.dtype == torch.bfloat16
         assert window == 128, "the direct kernel reads a 128-row window"
@@ -592,6 +657,7 @@ class Csa2DirectDecode(OpWrapper):
         ), (
             "q_rope is (positions int32 [n], the engine's float32 [P, 64] table of `csa2_stock_rope_table`)"
         )
+        assert not output_rope or q_rope is not None, "output_rope rotates back with q_rope"
         assert sink.shape == (q.shape[1],) and pos.shape == rid.shape == (q.shape[0],)
         assert csa2_direct_decode_supported(q.shape[1], q.shape[0], q.device), (
             "the direct decode serves 8/16/32/64 heads on a supported GPU"
@@ -608,6 +674,18 @@ class Csa2DirectDecode(OpWrapper):
         assert slots_out is None or main_slots is None, (
             "a launch exports the rows it maps; resolved rows are not mapped"
         )
+        assert rows_out is None or slots_out is not None, "rows_out accompanies slots_out"
+        assert rows_in is None or main_ready, "rows_in requires main_ready"
+        assert rows_out is None or rows_in is None, "a launch exports rows_out or reads rows_in, not both"
+        for t, name in ((rows_out, "rows_out"), (rows_in, "rows_in")):
+            if t is not None:
+                row_bytes = csa2_direct_decode_rows_bytes(q.shape[1], window, k64, q.device)
+                assert (
+                    row_bytes > 0
+                    and t.dtype == torch.uint8
+                    and t.shape == (q.shape[0], row_bytes)
+                    and t.is_contiguous()
+                ), f"{name} is uint8 [n, main_rows_bytes]"
 
 
 csa2_sparse_decode = Csa2SparseDecode()

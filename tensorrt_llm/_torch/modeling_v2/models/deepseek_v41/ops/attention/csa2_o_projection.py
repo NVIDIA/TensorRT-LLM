@@ -72,6 +72,12 @@ def requantize_block128(weight: torch.Tensor):
     return (w / expanded)[:r, :c].to(torch.float8_e4m3fn).contiguous(), scale.contiguous()
 
 
+def csa2_o_a_lowm_fits(m: int, wo_a: torch.Tensor, wo_b: torch.Tensor) -> bool:
+    """Whether `Csa2OProjection` runs the small-M `fp8_grouped_lowm` + `mxfp8_lowm_linear` pair."""
+    g, r, d = wo_a.shape
+    return _lowm_fits(m, g * r, d, wo_a) and _lowm_fits(m, wo_b.shape[0], g * r, wo_b)
+
+
 class Csa2OProjection(OpWrapper):
     """`out = (inverse_rope(att) grouped@ wo_a) @ wo_b.T`, bf16 `[M, N]`.
 
@@ -157,6 +163,7 @@ class Csa2OProjection(OpWrapper):
         att_mxfp8: tuple = None,
         out: torch.Tensor = None,
         native_eager: bool = False,
+        rotated_back: bool = False,
     ) -> torch.Tensor:
         """`att_mxfp8`: the O-A input as the sparse decode's combine already wrote it (E4M3 `[G, M, D]`, swizzled
         scales: `csa2_sparse_decode(mxfp8_out=...)`); `att` is then not read and may be None. `out`: a contiguous bf16
@@ -189,20 +196,25 @@ class Csa2OProjection(OpWrapper):
                 got[0], got[1], wo_b, wo_b_sw, alpha, out, native_eager=native_eager
             )
         m = att.shape[0]
-        if (
-            wo_b_scale is not None
-            and _lowm_fits(m, g * r, d, wo_a)
-            and _lowm_fits(m, wo_b.shape[0], g * r, wo_b)
-        ):
-            from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
+        if wo_b_scale is not None and csa2_o_a_lowm_fits(m, wo_a, wo_b):
+            from tensorrt_llm._torch.modules.low_m_gemm import (
+                fp8_grouped_lowm,
+                lowm_tiles,
+                mxfp8_lowm_linear,
+            )
 
             latent = fp8_grouped_lowm(
-                att if att.is_contiguous() else att.contiguous(), wo_a.view(g * r, d),
-                wo_a_scale.view(g * r // _BLOCK, d // _BLOCK), r,
-                inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
-            )  # fmt: skip
+                att if att.is_contiguous() else att.contiguous(),
+                wo_a.view(g * r, d),
+                wo_a_scale.view(g * r // _BLOCK, d // _BLOCK),
+                r,
+                inverse_rope=None if rotated_back else (pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
+                n_tiles=lowm_tiles(g * r, m, r),
+            )
             y = mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
             return y if out is None else out.copy_(y)
+        if rotated_back:
+            raise ValueError("CSA2 rotated-back attention output needs the small-M O-A")
         if m <= SMALL_M_ROWS:
             data, scales = inverse_rope_block128_small_m(
                 att, pos, cos_sin, wo_a, wo_a_scale, name="csa2_o_a", quantize_output=True
@@ -233,14 +245,17 @@ class Csa2OProjection(OpWrapper):
         att_mxfp8=None,
         out=None,
         native_eager=False,
+        rotated_back=False,
     ) -> torch.Tensor:
         """fp32 product of the inverse-rotated output with the dequantized O-A (block scales) and O-B weights
         (`wo_b_scale` the per-row 1x32 UE8M0 scales of `wo_b`; the test passes them)."""
         m = att.shape[0]
         g, r, d = wo_a.shape
-        table = torch.stack([cos_sin[:, :32], cos_sin[:, 32:]], dim=-1)  # [P, 32, 2] (cos, sin)
         x = att.view(m, g * d // _HEAD_DIM, _HEAD_DIM)
-        x = csa2_rope_tail.reference(x, table, pos, 64, True).reshape(m, g, d).float()
+        if not rotated_back:
+            table = torch.stack([cos_sin[:, :32], cos_sin[:, 32:]], dim=-1)  # [P, 32, 2] (cos, sin)
+            x = csa2_rope_tail.reference(x, table, pos, 64, True)
+        x = x.reshape(m, g, d).float()
         w = wo_a.float() * wo_a_scale.repeat_interleave(_BLOCK, 1).repeat_interleave(_BLOCK, 2)
         latent = torch.einsum("mgd,grd->mgr", x, w).reshape(m, g * r)
         return (latent @ _dequant(wo_b, wo_b_scale).t()).to(torch.bfloat16)
@@ -260,8 +275,12 @@ class Csa2OProjection(OpWrapper):
         att_mxfp8=None,
         out=None,
         native_eager=False,
+        rotated_back=False,
     ) -> None:
         g, r, d = wo_a.shape
+        assert not rotated_back or (att_mxfp8 is None and wo_b_scale is not None), (
+            "rotated_back requires BF16 att on the small-M O-A path"
+        )
         if (
             att_mxfp8 is not None
         ):  # the O-A input as the sparse decode wrote it: `att` is not read (may be None)

@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Step-loop hooks of the DeepSeek-V4.1 targets, on CPU: every target declares the built-in model's hooks
-(``DeepseekV4ForCausalLM.runtime_hooks``), the speculative set exactly when a speculative config is present."""
+(``DeepseekV41ForCausalLM.runtime_hooks``), the speculative set exactly when a speculative config is present."""
 
+import dataclasses
 import importlib
 from types import SimpleNamespace
 
@@ -62,11 +63,21 @@ def test_multistep_requires_opted_in_embedded_dspark(monkeypatch):
         step_hooks(config)
 
 
-def test_hooks_are_the_builtin_models():
-    assert STEP_HOOKS == builtin._DEEPSEEK_V4_RUNTIME_HOOKS
-    assert SPEC_STEP_HOOKS == builtin._DEEPSEEK_V4_SPEC_RUNTIME_HOOKS
-    assert step_hooks(None) is STEP_HOOKS
-    assert step_hooks(object()) is SPEC_STEP_HOOKS
+@pytest.mark.parametrize("blackwell", [False, True])
+def test_hooks_are_the_builtin_models(monkeypatch: pytest.MonkeyPatch, blackwell: bool):
+    module = importlib.import_module(f"{_PKG}.step_hooks")
+    monkeypatch.setattr(module, "is_blackwell_datacenter", lambda: blackwell)
+    monkeypatch.setattr(v41, "is_blackwell_datacenter", lambda: blackwell)
+    assert STEP_HOOKS == dataclasses.replace(
+        builtin._DEEPSEEK_V4_RUNTIME_HOOKS, merge_tuned_tactics_across_ranks=True
+    )
+    assert SPEC_STEP_HOOKS == dataclasses.replace(
+        builtin._DEEPSEEK_V4_SPEC_RUNTIME_HOOKS, merge_tuned_tactics_across_ranks=True
+    )
+    for spec_config in (None, object()):
+        model = object.__new__(v41.DeepseekV41ForCausalLM)
+        model.spec_config = spec_config
+        assert step_hooks(spec_config) == runtime_hooks_of(model)
 
 
 @pytest.mark.parametrize("spec", [False, True])
@@ -81,7 +92,13 @@ def test_builtin_native_generation_admission_defaults_off(
 
 @pytest.mark.parametrize("name", sorted(_TARGETS))
 @pytest.mark.parametrize("spec", [False, True])
-def test_target_declares_the_builtin_hooks(name, spec):
+@pytest.mark.parametrize("blackwell", [False, True])
+def test_target_declares_the_builtin_hooks(
+    monkeypatch: pytest.MonkeyPatch, name: str, spec: bool, blackwell: bool
+):
+    step_hooks_mod = importlib.import_module(f"{_PKG}.step_hooks")
+    monkeypatch.setattr(step_hooks_mod, "is_blackwell_datacenter", lambda: blackwell)
+    monkeypatch.setattr(v41, "is_blackwell_datacenter", lambda: blackwell)
     module, cls_name = _TARGETS[name]
     if name == "tp4":
         # The SM120 package loads native ops that single-architecture SM103 builds omit.
@@ -93,7 +110,10 @@ def test_target_declares_the_builtin_hooks(name, spec):
     # The property reads only `spec_config`; a bare stand-in avoids building the model.
     stub = SimpleNamespace(spec_config=object() if spec else None)
     hooks = cls.runtime_hooks.fget(stub)
-    expected = SPEC_STEP_HOOKS if spec and name not in ("dep2", "cep2", "tp4") else STEP_HOOKS
-    assert hooks == expected
+    builtin_model = object.__new__(v41.DeepseekV41ForCausalLM)
+    builtin_model.spec_config = stub.spec_config if name not in ("dep2", "cep2", "tp4") else None
+    assert hooks == runtime_hooks_of(builtin_model)
+    assert hooks.merge_tuned_tactics_across_ranks is True
+    assert hooks.steady_decode_prepare is blackwell
     assert not hooks.native_generation_admission
     assert runtime_hooks_of(SimpleNamespace(runtime_hooks=hooks)) is hooks

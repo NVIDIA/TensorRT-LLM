@@ -28,12 +28,17 @@ passes alike, so every rank takes the same one.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.moe.fused_moe.communication.pull_combine import (
+    PULL_COMBINE_MIN_TOKENS,
+    PullCombineSync,
+    pull_reduce,
+)
 from tensorrt_llm.bindings import internal as _tllm_internal
 
 INVALID_EXPERT = -1  # the id a dead receive row carries: `moe_sort` routes it nowhere
@@ -49,8 +54,9 @@ def _pad(nbytes: int) -> int:
 @dataclass
 class MoeA2AWorkspace:
     """The symmetric workspace `[ep_size, bytes_per_rank]` uint8, its layout (`metainfo`), the MNNVL allocation
-    that backs it (kept alive with it), the per-rank row capacity it was sized for, and the largest step the sentinel
-    transport carries (`sentinel_max_rows`, 0 where the vote turned it off)."""
+    that backs it (kept alive with it), the per-rank row capacity it was sized for, the largest step the sentinel
+    transport carries (`sentinel_max_rows`, 0 where the vote turned it off), and the EP2 pull-combine handshake
+    (`pull_sync`, when enabled)."""
 
     workspace: torch.Tensor
     metainfo: torch.Tensor
@@ -60,6 +66,7 @@ class MoeA2AWorkspace:
     top_k: int
     max_rows: int
     sentinel_max_rows: int
+    pull_sync: Optional[PullCombineSync] = None
 
 
 def _sentinel_vote(
@@ -110,16 +117,23 @@ def moe_a2a_workspace(
     combine_row_bytes: int,
     hidden: int,
     num_experts: int,
+    *,
+    enable_pull_combine: bool = False,
 ) -> MoeA2AWorkspace:
     """Allocate and initialize the workspace for dispatches of payloads of `row_bytes` bytes per row each (NVFP4 rows
     of `hidden` and their scales first, then ids and weights) and combines of `combine_row_bytes` per row, at most
-    `max_rows` rows per rank, with the sentinel regions where every rank votes for them (`_sentinel_vote`).
+    `max_rows` rows per rank, with the sentinel regions where every rank votes for them (`_sentinel_vote`). When
+    `enable_pull_combine` is set at EP2, also allocates the `PullCombineSync` handshake flags.
 
     **Collective** over the expert-parallel group: the vote gathers every rank's, the MNNVL allocation exchanges
     handles and the initialization ends in a barrier, so every rank calls it once, at build time, never inside a
     forward or a graph capture.
     """
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import _TIMEOUT_PROXY
+    from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import (
+        register_moe_comm_timeout_proxy,
+    )
 
     assert list(row_bytes[:2]) == [hidden // 2, hidden // _SF_VEC], (
         "NVFP4 rows of `hidden` and their scales first"
@@ -138,8 +152,12 @@ def moe_a2a_workspace(
     memory = MnnvlMemory(mapping, size)
     workspace = memory.as_torch_strided_tensor(torch.uint8)
     torch.ops.trtllm.moe_a2a_initialize(workspace, metainfo, rank, ep)  # ends in a barrier
+    pull_sync = None
+    if enable_pull_combine and ep == 2:
+        register_moe_comm_timeout_proxy(_TIMEOUT_PROXY)
+        pull_sync = PullCombineSync(mapping, rank)
     return MoeA2AWorkspace(
-        workspace, metainfo, memory, rank, ep, top_k, max_rows, sentinel_max_rows
+        workspace, metainfo, memory, rank, ep, top_k, max_rows, sentinel_max_rows, pull_sync
     )
 
 
@@ -380,3 +398,132 @@ class MoeA2ACombine(OpWrapper):
 
 
 moe_a2a_combine = MoeA2ACombine()
+
+
+class MoeA2APullCombine(OpWrapper):
+    """EP2 NVLink pull combine with optional fused shared-expert addend (`pull_combine.py`).
+
+    After a fence dispatch whose expert outputs sit in the workspace combine region, releases this rank's FC2 rows
+    and waits for the peer's via `pull_sync`, then pulls both partials straight from symmetric memory and writes
+    `bf16(own + peer)` (plus `addend` rounded once when given) in one Triton kernel. Advances the workspace's native
+    combine flag so later native fence rounds stay in parity.
+    """
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = (
+        Cell(
+            why="dep2 context step at pull threshold: EP2, 4096 rows per rank, fused shared addend",
+            spec=dict(ep=2, rows=(4096, 4096), top_k=6, experts=384, hidden=5120, addend=True),
+        ),
+        Cell(
+            why="dep2 uneven ranks at pull threshold: 4096 and 1 rows, without addend",
+            spec=dict(ep=2, rows=(4096, 1), top_k=6, experts=384, hidden=5120, addend=False),
+        ),
+        Cell(
+            why="dep2 skewed routing at pull threshold: single-rank and unrouted rows with addend",
+            spec=dict(
+                ep=2, rows=(4096, 4096), top_k=6, experts=384, hidden=5120, skew=True, addend=True
+            ),
+        ),
+    )
+    note = """
+    Bitwise identical to `moe_a2a_combine` followed by bf16 addition of `addend`: `own` and `peer` sum in fp32 with
+    one bf16 rounding, and `addend` is added to that bf16 sum in fp32 and rounded once to bf16. Graph-capturable:
+    `pull_sync`'s epoch lives on the device, and the handshake timeout is captured from the process timeout proxy.
+    """
+
+    def __call__(
+        self,
+        partial: torch.Tensor,
+        n: int,
+        workspace: torch.Tensor,
+        metainfo: torch.Tensor,
+        max_rows: int,
+        ep_rank: int,
+        ep_size: int,
+        top_k: int,
+        combine_offset: int,
+        pull_sync: PullCombineSync,
+        addend: Optional[torch.Tensor] = None,
+        addend_ready: Optional[torch.cuda.Event] = None,
+    ) -> torch.Tensor:
+        from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import _TIMEOUT_PROXY
+
+        hidden = partial.shape[-1]
+        nbytes = ep_size * max_rows * hidden * partial.element_size()
+        thop = _tllm_internal.thop
+        flag_off = int(metainfo[int(thop.MOE_A2A_FLAG_VAL_OFFSET_INDEX)])
+        workspace[ep_rank, flag_off : flag_off + 4].view(torch.int32).add_(1)
+        pull_sync.signal_wait(_TIMEOUT_PROXY.handshake_timeout_seconds())
+        own_payload = partial.view(ep_size, max_rows, hidden)
+        peer_payload = (
+            workspace[1 - ep_rank, combine_offset : combine_offset + nbytes]
+            .view(partial.dtype)
+            .view(ep_size, max_rows, hidden)
+        )
+        ranks_off = int(metainfo[int(thop.MOE_A2A_TOPK_TARGET_RANKS_OFFSET_INDEX)])
+        idx_off = int(metainfo[int(thop.MOE_A2A_TOPK_TARGET_INDICES_OFFSET_INDEX)])
+        target_ranks = (
+            workspace[ep_rank, ranks_off : ranks_off + n * top_k * 4]
+            .view(torch.int32)
+            .view(n, top_k)
+        )
+        send_indices = (
+            workspace[ep_rank, idx_off : idx_off + n * top_k * 4]
+            .view(torch.int32)
+            .view(n, top_k)
+        )
+        if addend is not None and addend_ready is not None:
+            torch.cuda.current_stream().wait_event(addend_ready)
+        out = torch.empty((n, hidden), dtype=partial.dtype, device=partial.device)
+        return pull_reduce(
+            own_payload[ep_rank],
+            peer_payload[ep_rank],
+            target_ranks,
+            send_indices,
+            ep_rank,
+            out,
+            addend,
+        )
+
+    def reference(
+        self,
+        all_contributions: Sequence[torch.Tensor],
+        addend: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        out = moe_a2a_combine.reference(all_contributions)
+        if addend is None:
+            return out
+        return (addend.float() + out.float()).to(torch.bfloat16)
+
+    def is_valid(
+        self,
+        partial: torch.Tensor,
+        n: int,
+        workspace: torch.Tensor,
+        metainfo: torch.Tensor,
+        max_rows: int,
+        ep_rank: int,
+        ep_size: int,
+        top_k: int,
+        combine_offset: int,
+        pull_sync: PullCombineSync,
+        addend: Optional[torch.Tensor] = None,
+        addend_ready: Optional[torch.cuda.Event] = None,
+    ) -> None:
+        assert ep_size == 2 and ep_rank in (0, 1), "pull combine requires EP2"
+        assert partial.dtype == torch.bfloat16 and partial.is_contiguous()
+        assert partial.shape[0] == ep_size * max_rows
+        assert 0 < n <= max_rows and max_rows >= PULL_COMBINE_MIN_TOKENS
+        own = workspace[ep_rank, combine_offset:].data_ptr()
+        assert partial.data_ptr() == own, "pull combine reads partials straight from the workspace"
+        assert pull_sync is not None
+        if addend is not None:
+            assert (
+                addend.dtype == torch.bfloat16
+                and addend.shape == (n, partial.shape[-1])
+                and addend.is_contiguous()
+            )
+
+
+moe_a2a_pull_combine = MoeA2APullCombine()

@@ -2,16 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """The engine step-loop hooks every DeepSeek-V4.1 target declares (``runtime_hooks``).
 
-They are the built-in model's: ``DeepseekV4ForCausalLM.runtime_hooks`` (``_DEEPSEEK_V4_RUNTIME_HOOKS`` /
-``_DEEPSEEK_V4_SPEC_RUNTIME_HOOKS`` in ``models/modeling_deepseekv4.py``), which ``DeepseekV41ForCausalLM``
-inherits unchanged. Without them the engine runs its all-off default, so a target would pay the host and
-launch work the built-in model skips:
+They are the built-in model's: ``DeepseekV41ForCausalLM.runtime_hooks`` (``DeepseekV4ForCausalLM``'s hooks plus
+``steady_decode_prepare`` on Blackwell datacenter GPUs and ``merge_tuned_tactics_across_ranks``). Without them the
+engine runs its all-off default, so a target would pay the host and launch work the built-in model skips:
 
 * ``stage_decode_inputs``: a decode step's attention metadata goes up through a private copy stream, and a graph
   replay's ids, positions and speculative inputs in one launch each;
 * ``prioritize_decode_graphs``: decode CUDA graphs (at most 256 tokens per step) are captured on a high-priority
   stream;
 * ``prompts_to_owners``: under multi-rank attention DP, rank 0 sends each admitted prompt only to its owner rank;
+* ``merge_tuned_tactics_across_ranks``: after warmup autotuning, tensor-parallel ranks agree on one tactic per shape
+  so every rank captures the same kernels;
+* ``steady_decode_prepare`` (Blackwell datacenter GPUs): stages one-model speculative decode batches with padding,
+  admissions and same-bucket request changes in one loads-first launch;
 
 and with one-model speculative decoding (DSpark) also
 
@@ -26,13 +29,14 @@ from __future__ import annotations
 import dataclasses
 
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-from tensorrt_llm._utils import env_switch, get_sm_version
+from tensorrt_llm._utils import env_switch, get_sm_version, is_blackwell_datacenter
 from tensorrt_llm.logger import logger
 
 STEP_HOOKS = RuntimeHooks(
     stage_decode_inputs=True,
     prioritize_decode_graphs=True,
     prompts_to_owners=True,
+    merge_tuned_tactics_across_ranks=True,
 )
 SPEC_STEP_HOOKS = dataclasses.replace(
     STEP_HOOKS,
@@ -44,6 +48,8 @@ SPEC_STEP_HOOKS = dataclasses.replace(
 
 def step_hooks(spec_config) -> RuntimeHooks:
     """The built-in model's hooks for a model whose speculative config is ``spec_config`` (None: no speculation)."""
+    base = SPEC_STEP_HOOKS if spec_config is not None else STEP_HOOKS
+    steady = is_blackwell_datacenter()
     # Multi-step replay trades scheduling flexibility for fewer host launches.
     # Keep it off by default. Enable it for dedicated single-request decode.
     if (
@@ -58,5 +64,9 @@ def step_hooks(spec_config) -> RuntimeHooks:
                 key="multistep_embedded_sm103",
             )
             requested = False
-        return dataclasses.replace(SPEC_STEP_HOOKS, multistep_decode_graph=requested)
-    return SPEC_STEP_HOOKS if spec_config is not None else STEP_HOOKS
+        return dataclasses.replace(
+            base,
+            steady_decode_prepare=steady,
+            multistep_decode_graph=requested,
+        )
+    return dataclasses.replace(base, steady_decode_prepare=steady)
