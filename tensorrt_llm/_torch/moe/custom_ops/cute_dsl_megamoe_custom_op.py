@@ -1235,6 +1235,10 @@ def _sm107_genphase_shape_tactic(problem_key: Tuple) -> Optional[Tuple]:
 def _sm107_use_in_kernel_fc2_reduce(
     max_tokens_per_rank: int, apply_topk_in_fc1: bool = True
 ) -> bool:
+    import os
+
+    if "1" in (os.getenv("FORCE_DETERMINISTIC"), os.getenv("FORCE_MOE_KERNEL_DETERMINISTIC")):
+        return False
     bucket = _sm107_tactic_bucket(max_tokens_per_rank)
     return (
         apply_topk_in_fc1 and bucket is not None and bucket in _SM107_IN_KERNEL_FC2_REDUCE_BUCKETS

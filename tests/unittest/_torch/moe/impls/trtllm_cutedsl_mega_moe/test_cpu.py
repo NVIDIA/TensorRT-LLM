@@ -417,6 +417,17 @@ def test_shape_defaults_and_autotune_space_never_select_dedup(op: types.ModuleTy
                 assert candidates and all(len(t) == 12 and t[11] is False for t in candidates)
 
 
+@pytest.mark.parametrize("flag", ["FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC"])
+def test_deterministic_reduce(
+    op: types.ModuleType, flag: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.delenv("FORCE_MOE_KERNEL_DETERMINISTIC", raising=False)
+    assert op._sm107_use_in_kernel_fc2_reduce(32)
+    monkeypatch.setenv(flag, "1")
+    assert not op._sm107_use_in_kernel_fc2_reduce(32)
+
+
 def _dedup_cells(op: types.ModuleType) -> list[tuple[int, int, int]]:
     return [
         (world, experts, tokens)
