@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Declarative registry for cross-job shared CI caches on Enroot Slurm clusters.
+# Read and validated by jenkins/scripts/shared_cache_registry.py.
+# Test mounts are always read-only. Only the post-merge writer can publish.
+apps:
+  - name: kernel_cache
+    owner: "@chenfeiz0326"
+    version: test
+    enabled_clusters: [nsc-lhr, nsc-svg]
+    quota_gb: 30
+    max_files: 300000
+    idle_ttl_days: 10
+    max_ttl_days: 30
+    sub_caches:
+      - name: triton
+        enabled: true

@@ -2150,9 +2150,64 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
         throw new Exception("Unsupported container runtime: ${cluster.containerRuntime}")
     }
 
-    // TODO: Add mounts for different cache directories like pip, triton, etc.
+    // Per-application shared cache mounts are resolved from jenkins/config/shared_cache_registry.yml.
 
     return mounts
+}
+
+// Resolves per-application shared cache mounts and launch exports for a Slurm sbatch stage
+// from jenkins/config/shared_cache_registry.yml. Returns null when disabled or not applicable;
+// any unexpected resolution error logs a warning and falls back to cold start.
+def getSharedCacheLaunch(pipeline, SlurmCluster cluster, String clusterName, String stageName, String llmSrcLocal)
+{
+    if (isInfraDryRun() || !cluster || cluster.containerRuntime.toString() != "ENROOT" || !cluster.scratchPath) {
+        return null
+    }
+    def registryScript = "${llmSrcLocal}/jenkins/scripts/shared_cache_registry.py"
+    def registryFile = "${llmSrcLocal}/jenkins/config/shared_cache_registry.yml"
+    if (!pipeline.fileExists(registryScript) || !pipeline.fileExists(registryFile)) {
+        return null
+    }
+    try {
+        def postMergeBuildNumber = globalVars[POST_MERGE_BUILD_NUMBER]?.toString() ?: ""
+        def disableFlag = env.DISABLE_SHARED_CACHE?.toString() ?: ""
+        def disabledApps = env.DISABLE_SHARED_CACHE_APPS?.toString() ?: ""
+        def jobName = env.JOB_NAME?.toString() ?: ""
+        def resolvedJson = pipeline.sh(
+            returnStdout: true,
+            label: "Resolve shared cache mounts",
+            script: """python3 "${escapeShellDoubleQuoted(registryScript)}" resolve \
+                --registry "${escapeShellDoubleQuoted(registryFile)}" \
+                --cluster "${escapeShellDoubleQuoted(clusterName)}" \
+                --scratch-path "${escapeShellDoubleQuoted(cluster.scratchPath)}" \
+                --container-runtime "${escapeShellDoubleQuoted(cluster.containerRuntime.toString())}" \
+                --stage-name "${escapeShellDoubleQuoted(stageName)}" \
+                --post-merge-build-number "${escapeShellDoubleQuoted(postMergeBuildNumber)}" \
+                --job-name "${escapeShellDoubleQuoted(jobName)}" \
+                --disable-shared-cache "${escapeShellDoubleQuoted(disableFlag)}" \
+                --disabled-apps "${escapeShellDoubleQuoted(disabledApps)}" """
+        ).trim()
+        if (!resolvedJson) {
+            return null
+        }
+        def parsed = pipeline.readJSON(text: resolvedJson, returnPojo: true)
+        // Registry output is data, never a shell fragment or authorization to write.
+        if (!parsed?.version || !parsed?.policy || !(parsed.version ==~ /[a-zA-Z0-9][a-zA-Z0-9_-]*/) ||
+                !(parsed?.policy ==~ /[A-Za-z0-9+\/=]+/) ||
+                !(cluster.scratchPath ==~ /(\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)+/)) {
+            return null
+        }
+        return [
+            root: "${cluster.scratchPath}/users/svc_tensorrt/ci_cache/kernel_cache/${parsed.version}",
+            policy: parsed.policy,
+            postMerge: postMergeBuildNumber ==~ /[1-9][0-9]*/,
+            helper: pipeline.readFile(file: "${llmSrcLocal}/jenkins/scripts/slurm_cache_sbatch.sh"),
+            adapter: pipeline.readFile(file: "${llmSrcLocal}/jenkins/scripts/shared_cache_adapter.py", encoding: "Base64"),
+        ]
+    } catch (Exception e) {
+        echo "WARNING: Failed to resolve shared cache mounts for ${stageName} on ${clusterName}: ${e.message}. Falling back to cold start."
+        return null
+    }
 }
 
 // Returns the path of the read helper, jenkins/scripts/fetch_build_artifact.sh from the run's
@@ -2737,6 +2792,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
+                // An existing Slurm retry can recover from a mount failure after the host check.
+                def sharedCache = (retryContext?.attempt ?: 1) == 1 ?
+                    getSharedCacheLaunch(pipeline, cluster, partition.clusterName, stageName, llmSrcLocal) : null
+                if (sharedCache) {
+                    mounts += '${sharedCacheMounts}'
+                }
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
                 // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
                 String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
@@ -2915,6 +2976,17 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? LLM_DOCKER_IMAGE : env."${varName}"
                     "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
                 }.join('\n')
+                def cacheWriter = ""
+                if (sharedCache) {
+                    // Background servers do not expose a complete rank verdict. Keep those jobs read-only.
+                    def writable = sharedCache.postMerge && !disaggMultiNodeMode && !modelExpress
+                    def role = writable ? "post_merge" : "pre_merge"
+                    envExportStatements += "\n${sharedCache.helper}\ncache_prepare '${sharedCache.root}' '${sharedCache.policy}' ${role}"
+                    if (writable) {
+                        def expectedRanks = aggMultiNodeMode ? '${world_size}' : '${SLURM_NTASKS:-1}'
+                        cacheWriter = "\nset +x\ncache_publish ${expectedRanks} '${sharedCache.adapter}'\n"
+                    }
+                }
 
                 def scriptLaunchPrefix = """#!/bin/bash
                     #SBATCH ${exemptionComment}
@@ -3039,6 +3111,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     pipeline.writeFile(file: scriptLaunchPathLocal, text: scriptContent)
                 }
 
+                // Both generated launch scripts exit on a failed test srun.
+                if (cacheWriter) {
+                    def launch = pipeline.readFile(file: scriptLaunchPathLocal)
+                    pipeline.writeFile(file: scriptLaunchPathLocal, text: launch + cacheWriter)
+                }
                 jobFiles += [[local: scriptLaunchPathLocal, remote: scriptLaunchPathNode, mode: "755", label: "Script for Slurm sbatch job to submit"]]
 
                 def filesToKeepWhenRetry = [

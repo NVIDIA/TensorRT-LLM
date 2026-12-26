@@ -204,6 +204,10 @@ slurm_install_setup() {
         gpuUuids=$(nvidia-smi -q | grep "GPU UUID" | awk '{print $4}' | tr '\n' ',' || true)
         hostNodeName="${HOST_NODE_NAME:-$(hostname -f || hostname)}"
         echo "HOST_NODE_NAME = $hostNodeName ; GPU_UUIDS = $gpuUuids ; STAGE_NAME = $stageName"
+        if [ -f "$llmSrcNode/jenkins/scripts/slurm_shared_cache.sh" ]; then
+            source "$llmSrcNode/jenkins/scripts/slurm_shared_cache.sh"
+            shared_cache_load
+        fi
         echo "(Writing install lock) Current directory: $(pwd)"
         touch "$lock_file"
         _emit_install_phase_event "$_install_start_ms" "$(_phase_now_ms)" "$_fat_sqsh_hit"
