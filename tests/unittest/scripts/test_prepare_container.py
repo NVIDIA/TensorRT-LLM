@@ -23,6 +23,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -544,7 +545,7 @@ def test_uncertain_submission_is_nonfatal(tmp_path: Path, submit_only: bool, fai
     run = stage.run(submit_only=submit_only)
 
     assert "Warning:" in run.stdout
-    assert stage.netrc.exists() == ("lookup" in failure)
+    assert stage.netrc.exists()
     assert not run.called("sbatch") and not run.called("sacct")
     if submit_only:
         _assert_submit_only(run, "failed")
@@ -627,6 +628,23 @@ def _hold_submission(owner: _Stage, *, submit_only: bool):
         pending = pool.submit(owner.run, submit_only=submit_only, gate=left)
         assert right.recv(1) == b"S"
         yield right, pending
+
+
+def test_same_stage_retry_keeps_netrc_during_submission(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path, sacct={"555": ["COMPLETED"]})
+    retry = copy(stage)  # Same wrapper, queue and netrc, separate call log.
+    retry.log = tmp_path / "retry.jsonl"
+
+    with _hold_submission(stage, submit_only=False) as (gate, pending):
+        # The first sbatch holds the lock but has not appeared in squeue yet.
+        retry._executable("flock", 'PATH="${PATH#*:}" exec flock -w 0 "$3"\n')
+        run = retry.run(submit_only=False)
+        assert not pending.done()
+        assert run.called("squeue") and not run.called("sbatch")
+        assert stage.netrc.exists()
+        gate.sendall(b"ready\n")
+
+    assert len(pending.result().called("sbatch")) == 1
 
 
 @pytest.mark.parametrize(

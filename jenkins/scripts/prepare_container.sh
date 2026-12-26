@@ -135,7 +135,8 @@ if ! lookupFatBuilders; then
 elif [ -z "$OWN_BUILDER_ID" ]; then
     if [ -n "$EXISTING" ]; then
         removeUnusedNetrc
-    else
+    elif [ "$maySubmit" = true ]; then
+        # Without the lock, an earlier sbatch may still be invisible to squeue.
         trap removeUnusedNetrc EXIT
     fi
 fi
