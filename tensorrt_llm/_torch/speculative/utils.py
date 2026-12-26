@@ -886,27 +886,35 @@ def get_draft_block_width(spec_config, *, shift_label: bool = True) -> int:
     return 0
 
 
-def get_draft_kv_cache_manager(spec_config, resource_manager):
-    """
-    Return the one-model draft cache manager, including a shared draft KV view
-    when the target manager owns the draft cache storage.
-    """
+def get_draft_request_manager(spec_config, resource_manager):
+    """Only a separately registered one-engine draft cache owns request bookkeeping."""
     from ..pyexecutor.resource_manager import ResourceManagerType
 
-    if spec_config is None:
-        return None
-    if not spec_config.spec_dec_mode.use_one_engine():
+    if spec_config is None or not spec_config.spec_dec_mode.use_one_engine():
         return None
     draft = resource_manager.get_resource_manager(
         ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
+    if draft is not None and draft is resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER):
+        return None
+    return draft
+
+
+def get_draft_kv_for_metadata(spec_config, resource_manager):
+    """Return a separate manager or a backend view with its own attention metadata."""
+    from ..pyexecutor.resource_manager import ResourceManagerType
+
+    if spec_config is None or not spec_config.spec_dec_mode.use_one_engine():
+        return None
+    draft = get_draft_request_manager(spec_config, resource_manager)
     if draft is not None:
         return draft
     target = resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER)
+    if getattr(target, "holds_draft_layers", False) is True:
+        return None
     get_view = getattr(target, "get_draft_kv_cache_view", None)
-    view = get_view() if get_view is not None else None
-    # A unified manager's request resources are already handled through target.
-    return None if view is target else view
+    return get_view() if get_view is not None else None
 
 
 def update_spec_config_from_model_config(spec_config,

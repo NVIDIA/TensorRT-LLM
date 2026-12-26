@@ -15,6 +15,7 @@ pytestmark = pytest.mark.cpu_only
 def _request(request_id, *, streaming, finished=False, perf_metrics=False, decoding_iter=5):
     request = MagicMock()
     request.py_request_id = request_id
+    request.is_child = False
     request.is_attention_dp_dummy = False
     request.py_kv_transfer_timed_out = False
     request.is_generation_only_request = False

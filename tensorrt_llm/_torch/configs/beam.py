@@ -107,8 +107,8 @@ class BeamConfig(PretrainedConfig):
         layer_types: Optional[list[str]] = None,
         mlp_layer_types: Optional[list[str]] = None,
         tie_word_embeddings: bool = False,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         dtype = kwargs.pop("dtype", None)
         torch_dtype = kwargs.pop("torch_dtype", None)
         dtype = dtype if dtype is not None else torch_dtype
@@ -191,10 +191,10 @@ class BeamConfig(PretrainedConfig):
             raise ValueError(f"unsupported mlp_layer_types: {sorted(unsupported)}")
         if self.hidden_act != "silu":
             raise ValueError(f"hidden_act must be 'silu': {self.hidden_act!r}")
-        if self.num_key_value_heads == 0 or self.num_attention_heads % self.num_key_value_heads:
+        if self.num_key_value_heads <= 0 or self.num_attention_heads % self.num_key_value_heads:
             raise ValueError(
                 f"num_attention_heads={self.num_attention_heads} must be divisible by "
-                f"a nonzero num_key_value_heads, got {self.num_key_value_heads}"
+                f"a positive num_key_value_heads, got {self.num_key_value_heads}"
             )
         if "sliding_attention" in self.layer_types and not self.sliding_window:
             raise ValueError(

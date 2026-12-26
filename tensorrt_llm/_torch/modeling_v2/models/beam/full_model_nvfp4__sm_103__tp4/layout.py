@@ -42,8 +42,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any, Mapping, Optional
 
 from tensorrt_llm.quantization.modelopt_config import read_modelopt_quant_config
@@ -260,10 +262,10 @@ def check_recipe(quant_config: Any, specs: Mapping[str, Any]) -> dict:
     if not isinstance(quant_config, Mapping):
         raise ValueError("hf_quant_config.json must be a JSON object")
     if quant_config.get("kv_cache_scheme") is not None:
-        raise ValueError("kv_cache_scheme is not supported; this target requires BF16 KV cache")
+        raise ValueError("kv_cache_scheme is not supported in the checkpoint recipe")
     q = read_modelopt_quant_config(dict(quant_config))
     if q.get("kv_cache_scheme") is not None:
-        raise ValueError("kv_cache_scheme is not supported; this target requires BF16 KV cache")
+        raise ValueError("kv_cache_scheme is not supported in the checkpoint recipe")
     if q.get("quant_algo") != QUANT_ALGO:
         raise ValueError(f"unsupported quant_algo {q.get('quant_algo')!r}; expected {QUANT_ALGO}")
     if q.get("group_size") != GROUP or type(q.get("group_size")) is not int:
@@ -341,3 +343,62 @@ def check_checkpoint(checkpoint_dir: Any) -> dict:
     check_config(config)
     check_recipe(read_quant_config(checkpoint_dir, config), tensor_specs(config))
     return config
+
+
+def check_drafter_config(
+    drafter: Any, target_config: Mapping, target_layer_ids: Sequence[int] | None
+) -> None:
+    """Raise ValueError unless ``drafter`` is a DFlash 2 drafter this target can serve.
+
+    ``drafter`` is the drafter checkpoint's config.json (a mapping, or an object with those
+    fields). The drafter reads the target's completed block outputs at ``target_layer_ids``
+    (zero-based logical layers, ascending), shares the target's vocabulary, embedding and
+    head (no draft to target id map), runs the DFlash 2 recipe (block convolutions and the
+    candidate selector) at the target's hidden size, and declares its own unary logit softcap.
+    """
+    dflash = bf16_layout._get(drafter, "dflash_config")
+    if not isinstance(dflash, Mapping):
+        raise ValueError("dflash_config must be a JSON object")
+    problems = []
+    hidden = bf16_layout._get(drafter, "hidden_size")
+    if hidden != target_config["hidden_size"]:
+        problems.append(f"hidden_size {hidden} != {target_config['hidden_size']}")
+    vocab = target_config["vocab_size"]
+    for key in ("vocab_size", "draft_vocab_size"):
+        value = bf16_layout._get(drafter, key)
+        if value is not None and value != vocab:
+            problems.append(f"{key} {value} != the target's {vocab}")
+    num_layers = bf16_layout.SUPPORTED_CONFIG["num_hidden_layers"]
+    layers = dflash.get("target_layer_ids")
+    if (
+        not isinstance(layers, (list, tuple))
+        or not layers
+        or not all(type(i) is int and 0 <= i < num_layers for i in layers)
+        or list(layers) != sorted(set(layers))
+    ):
+        problems.append(
+            f"dflash_config.target_layer_ids must be a nonempty list of ascending, distinct "
+            f"integers in 0..{num_layers - 1}, got {layers!r}"
+        )
+    # Unset capture layers inherit the checkpoint IDs in DFlashDecodingConfig.
+    elif target_layer_ids is not None and (
+        not isinstance(target_layer_ids, Sequence)
+        or isinstance(target_layer_ids, (str, bytes, bytearray))
+        or not all(type(i) is int for i in target_layer_ids)
+        or list(target_layer_ids) != list(layers)
+    ):
+        problems.append(
+            f"target_layer_ids {target_layer_ids!r} must match dflash_config.target_layer_ids "
+            f"{layers!r} exactly"
+        )
+    for key in ("conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"):
+        value = dflash.get(key)
+        if type(value) is not int or value <= 0:
+            problems.append(f"dflash_config.{key} must be a positive integer, got {value!r}")
+    cap = dflash.get("final_logit_softcapping")
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not (0 < cap < math.inf):
+        problems.append("dflash_config.final_logit_softcapping must be a finite positive number")
+    if problems:
+        raise ValueError(
+            "the drafter is not a DFlash 2 drafter of this target: " + "; ".join(problems)
+        )
