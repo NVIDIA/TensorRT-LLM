@@ -2124,7 +2124,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         TLLM_CHECK_DEBUG(_checkSanity());
         return true;
     }
-    if (enableScratch && newCap != mCapacity)
+    if (enableScratch && (newCap != mCapacity || (hasScratchSlots() && newHist > mHistoryLength)))
     {
         int const maxRewindLen = _swaScratchMaxRewindLen();
         int const minHistoryLength = std::max(0, mCapacity - maxRewindLen);

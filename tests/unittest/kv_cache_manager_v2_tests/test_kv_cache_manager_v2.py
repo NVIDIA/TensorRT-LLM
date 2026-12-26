@@ -10960,6 +10960,50 @@ class TestScratchReuse(TestKVCacheManagerV2):
         s.take_finish_event().synchronize()
         kv.close()
 
+    @parameterized.expand([(0,), (32,)])
+    def test_scratch_same_capacity_history_advance_enforces_rewind_guard(self, reserve: int):
+        self._prepare_scratch(
+            num_layers=8,
+            window_size=64,
+            tokens_per_block=32,
+            max_rewind_len=reserve,
+            gpu_quota=16 << 20,
+        )
+        prompt = [self.next_token() for _ in range(512)]
+        kv = self.manager.create_kv_cache(None, prompt)
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            self.assertTrue(kv.resume(stream))
+            # Without scratch slots, advancing history at unchanged capacity is allowed.
+            self.assertTrue(kv.resize(64))
+            self.assertFalse(kv.has_scratch_slots)
+            self.assertTrue(kv.resize(64, 32))
+            self.assertEqual(kv.history_length, 32)
+
+            # With scratch slots active, advancing history at unchanged capacity must
+            # still enforce the rewind bound.
+            self.assertTrue(kv.resize(len(prompt), 64))
+            self.assertTrue(kv.has_scratch_slots)
+            with self.assertRaisesRegex(
+                (RuntimeError, AssertionError), "old_capacity - max_rewind_len"
+            ):
+                kv.resize(len(prompt), 128)
+            with self.assertRaisesRegex(
+                (RuntimeError, AssertionError), "old_capacity - max_rewind_len"
+            ):
+                kv.resize(None, 128)
+            self.assertEqual(kv.capacity, len(prompt))
+            self.assertEqual(kv.history_length, 64)
+            self.assertTrue(kv.has_scratch_slots)
+
+            # Advancing history within the rewind bound succeeds and releases scratch slots.
+            self.assertTrue(kv.resize(len(prompt), len(prompt) - reserve))
+            self.assertEqual(kv.capacity, len(prompt))
+            self.assertEqual(kv.history_length, len(prompt) - reserve)
+            self.assertFalse(kv.has_scratch_slots)
+        s.take_finish_event().synchronize()
+        kv.close()
+
     def test_excess_scratch_slot_waits_for_ready_event_on_new_stream(self):
         # 8 layers * 2 buffers * 512 KiB = 8 MiB per coalesced slot -> 2-slot 16 MiB pool.
         self._prepare_scratch(
