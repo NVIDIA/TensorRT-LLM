@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import math
 import os
 import re
 from types import SimpleNamespace
@@ -1018,3 +1019,242 @@ def test_mistral_encoder_batches_mixed_sizes_across_requests():
         (pixels[0, :, :2].flatten(), pixels[1, :, :, :2].flatten(), small.flatten())
     )
     torch.testing.assert_close(encoder.encode_multimodal_inputs(params).flatten(), expected)
+
+
+@pytest.mark.cpu_only
+def test_mistral_extract_llama_4_scaling_params():
+    # HF Ministral3Config format (rope_parameters with llama_4_scaling_beta).
+    hf_cfg = SimpleNamespace(
+        rope_parameters={
+            "type": "yarn",
+            "llama_4_scaling_beta": 0.1,
+            "original_max_position_embeddings": 16384,
+        }
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(hf_cfg) == (0.1, 16384)
+
+    # Mistral native params.json format (llama_4_scaling dict and object).
+    native_dict_cfg = SimpleNamespace(
+        llama_4_scaling={"beta": 0.1, "original_max_position_embeddings": 16384}
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(native_dict_cfg) == (0.1, 16384)
+    native_obj_cfg = SimpleNamespace(
+        llama_4_scaling=SimpleNamespace(beta=0.2, original_max_position_embeddings=8192)
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(native_obj_cfg) == (0.2, 8192)
+
+    # HF rope_scaling fallback (Transformers v4 style) and top-level attribute fallback.
+    rope_scaling_cfg = SimpleNamespace(
+        rope_scaling={
+            "type": "yarn",
+            "llama_4_scaling_beta": 0.1,
+            "original_max_position_embeddings": 16384,
+        }
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(rope_scaling_cfg) == (0.1, 16384)
+    top_level_cfg = SimpleNamespace(
+        llama_4_scaling_beta=0.1,
+        original_max_position_embeddings=16384,
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(top_level_cfg) == (0.1, 16384)
+
+    # Standard YaRN / plain Mistral without llama_4_scaling_beta -> disabled.
+    yarn_only_cfg = SimpleNamespace(
+        rope_parameters={"type": "yarn", "original_max_position_embeddings": 16384}
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(yarn_only_cfg) == (None, None)
+    zero_beta_cfg = SimpleNamespace(
+        rope_parameters={
+            "llama_4_scaling_beta": 0.0,
+            "original_max_position_embeddings": 16384,
+        }
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(zero_beta_cfg) == (None, None)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fused_qkv", [True, False], ids=["fused_qkv", "unfused_qkv"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_mistral_attention_llama_4_scaling_matches_hf(fused_qkv, dtype):
+    from transformers.models.ministral3.modeling_ministral3 import get_llama_4_attn_scale
+
+    beta = 0.1
+    orig_max_pos = 16384
+    q_size, kv_size = 16, 8
+
+    attn = modeling_mistral.MistralAttention.__new__(modeling_mistral.MistralAttention)
+    torch.nn.Module.__init__(attn)
+    attn.q_size = q_size
+    attn.kv_size = kv_size
+    attn.rope_fusion = fused_qkv
+    attn.llama_4_scaling_beta = beta
+    attn.llama_4_scaling_original_max_position_embeddings = orig_max_pos
+
+    positions = torch.tensor([0, 1023, 16383, 16384, 24576, 32768], dtype=torch.int32)
+    torch.manual_seed(0)
+    qkv = torch.randn((positions.numel(), q_size + 2 * kv_size), dtype=dtype)
+    q_orig, k_orig, v_orig = qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+    expected_scale = (
+        get_llama_4_attn_scale(positions.unsqueeze(0), beta, orig_max_pos)
+        .reshape(positions.numel(), 1)
+        .to(dtype=dtype)
+    )
+    expected_q = q_orig * expected_scale
+
+    if fused_qkv:
+        out_q, out_k, out_v = attn.apply_rope(qkv.clone(), None, None, positions)
+        assert out_k is None and out_v is None
+        scaled_q, scaled_k, scaled_v = out_q.split([q_size, kv_size, kv_size], dim=-1)
+    else:
+        attn.rotary_emb = lambda pos, tensors: tensors
+        scaled_q, scaled_k, scaled_v = attn.apply_rope(
+            q_orig.clone(), k_orig.clone(), v_orig.clone(), positions
+        )
+
+    # Positions < 16384 must be strictly unchanged (scale == 1.0).
+    torch.testing.assert_close(scaled_q[:3], q_orig[:3], rtol=0, atol=0)
+    # Positions >= 16384 must match HF get_llama_4_attn_scale exactly.
+    torch.testing.assert_close(scaled_q, expected_q, rtol=0, atol=0)
+    assert not torch.equal(scaled_q[3:], q_orig[3:])
+    # K and V slices must remain untouched.
+    torch.testing.assert_close(scaled_k, k_orig, rtol=0, atol=0)
+    torch.testing.assert_close(scaled_v, v_orig, rtol=0, atol=0)
+
+    # Disabled config must be a strict no-op while preserving the base RoPE layout contract.
+    attn.llama_4_scaling_beta = None
+    if fused_qkv:
+        noop_q, noop_k, noop_v = attn.apply_rope(qkv.clone(), None, None, positions)
+        assert noop_k is None and noop_v is None
+        torch.testing.assert_close(noop_q, qkv, rtol=0, atol=0)
+    else:
+        noop_q, noop_k, noop_v = attn.apply_rope(qkv.clone(), None, None, positions)
+        torch.testing.assert_close(noop_q, q_orig, rtol=0, atol=0)
+        torch.testing.assert_close(noop_k, k_orig, rtol=0, atol=0)
+        torch.testing.assert_close(noop_v, v_orig, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_mistral_attention_llama_4_scaling_dynamic_tree_spec_dec_fused_rope(monkeypatch):
+    beta = 0.1
+    orig_max_pos = 16384
+    q_size, kv_size = 16, 8
+    expected_scale = 1.0 + beta * math.log(2.0)
+
+    def make_attn(*, rope_fusion: bool, scaling_beta):
+        attn = modeling_mistral.MistralAttention.__new__(modeling_mistral.MistralAttention)
+        torch.nn.Module.__init__(attn)
+        attn.q_size = q_size
+        attn.kv_size = kv_size
+        attn.rope_fusion = rope_fusion
+        attn.attention_window_size = None
+        attn.llama_4_scaling_beta = scaling_beta
+        attn.llama_4_scaling_original_max_position_embeddings = orig_max_pos
+        if not rope_fusion:
+            attn.rotary_emb = lambda pos, tensors: tensors
+        return attn
+
+    captured = {}
+
+    def fake_super_forward(self, position_ids, hidden_states, attn_metadata, **kwargs):
+        captured["position_ids"] = position_ids
+        out_q, out_k, out_v = self.apply_rope(hidden_states.clone(), None, None, position_ids)
+        return out_q
+
+    monkeypatch.setattr(modeling_mistral.Attention, "forward", fake_super_forward)
+
+    # Sequential position_ids cross 16384 ([16384, 16385]), while dynamic-tree
+    # effective positions are past_seq_len (16383) + offsets ([0, 1]) = [16383, 16384].
+    seq_positions = torch.tensor([16384, 16385], dtype=torch.int32)
+    orig_positions = seq_positions.clone()
+    gen_metadata = SimpleNamespace(
+        is_spec_dec_dynamic_tree=True,
+        use_spec_decoding=True,
+        spec_decoding_position_offsets=torch.tensor([0, 1], dtype=torch.int32),
+        num_contexts=0,
+        num_seqs=1,
+        num_ctx_tokens=0,
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        kv_lens_cuda=torch.tensor([16385], dtype=torch.int32),
+    )
+
+    torch.manual_seed(0)
+    qkv = torch.randn((2, q_size + 2 * kv_size), dtype=torch.float32)
+    q_orig, k_orig, v_orig = qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+    # 1. Fused RoPE generation-only batch with beta set remaps a cloned position_ids tensor.
+    attn = make_attn(rope_fusion=True, scaling_beta=beta)
+    out_qkv = attn.forward(seq_positions, qkv, gen_metadata)
+    scaled_q, scaled_k, scaled_v = out_qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+    torch.testing.assert_close(seq_positions, orig_positions, rtol=0, atol=0)
+    torch.testing.assert_close(
+        captured["position_ids"],
+        torch.tensor([16383, 16384], dtype=torch.int32),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(scaled_q[0], q_orig[0], rtol=0, atol=0)
+    torch.testing.assert_close(scaled_q[1], q_orig[1] * expected_scale, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(scaled_k, k_orig, rtol=0, atol=0)
+    torch.testing.assert_close(scaled_v, v_orig, rtol=0, atol=0)
+
+    # 2. Case A: unfused RoPE (rope_fusion=False) with beta set leaves position_ids untouched.
+    captured.clear()
+    unfused_attn = make_attn(rope_fusion=False, scaling_beta=beta)
+    unfused_attn.forward(seq_positions, qkv, gen_metadata)
+    torch.testing.assert_close(seq_positions, orig_positions, rtol=0, atol=0)
+    torch.testing.assert_close(captured["position_ids"], seq_positions, rtol=0, atol=0)
+
+    # 3. Case B: fused RoPE with beta=None leaves position_ids and QKV untouched.
+    captured.clear()
+    disabled_attn = make_attn(rope_fusion=True, scaling_beta=None)
+    noop_qkv = disabled_attn.forward(seq_positions, qkv, gen_metadata)
+    torch.testing.assert_close(seq_positions, orig_positions, rtol=0, atol=0)
+    torch.testing.assert_close(captured["position_ids"], seq_positions, rtol=0, atol=0)
+    torch.testing.assert_close(noop_qkv, qkv, rtol=0, atol=0)
+
+    # 4. Case C: mixed context + generation batch preserves context positions [0:2]
+    # and remaps only the generation slice [2:4].
+    captured.clear()
+    mixed_positions = torch.tensor([16384, 16385, 16384, 16385], dtype=torch.int32)
+    orig_mixed_positions = mixed_positions.clone()
+    mixed_metadata = SimpleNamespace(
+        is_spec_dec_dynamic_tree=True,
+        use_spec_decoding=True,
+        spec_decoding_position_offsets=torch.tensor([0, 1], dtype=torch.int32),
+        num_contexts=1,
+        num_seqs=2,
+        num_ctx_tokens=2,
+        seq_lens=torch.tensor([2, 2], dtype=torch.int32),
+        kv_lens_cuda=torch.tensor([2, 16385], dtype=torch.int32),
+    )
+    mixed_qkv = torch.randn((4, q_size + 2 * kv_size), dtype=torch.float32)
+    mixed_q_orig, mixed_k_orig, mixed_v_orig = mixed_qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+    mixed_out_qkv = attn.forward(mixed_positions, mixed_qkv, mixed_metadata)
+    mixed_scaled_q, mixed_scaled_k, mixed_scaled_v = mixed_out_qkv.split(
+        [q_size, kv_size, kv_size], dim=-1
+    )
+
+    torch.testing.assert_close(mixed_positions, orig_mixed_positions, rtol=0, atol=0)
+    torch.testing.assert_close(
+        captured["position_ids"],
+        torch.tensor([16384, 16385, 16383, 16384], dtype=torch.int32),
+        rtol=0,
+        atol=0,
+    )
+    # Context tokens (0, 1) and generation token 3 (tree pos 16384) are scaled;
+    # generation token 2 (tree pos 16383 < 16384) has scale 1.0.
+    torch.testing.assert_close(
+        mixed_scaled_q[0], mixed_q_orig[0] * expected_scale, rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(
+        mixed_scaled_q[1], mixed_q_orig[1] * expected_scale, rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(mixed_scaled_q[2], mixed_q_orig[2], rtol=0, atol=0)
+    torch.testing.assert_close(
+        mixed_scaled_q[3], mixed_q_orig[3] * expected_scale, rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(mixed_scaled_k, mixed_k_orig, rtol=0, atol=0)
+    torch.testing.assert_close(mixed_scaled_v, mixed_v_orig, rtol=0, atol=0)

@@ -71,6 +71,46 @@ if TYPE_CHECKING:
         image_processor: PixtralImageProcessor
 
 
+def _extract_llama_4_scaling_params(
+    config: PretrainedConfig,
+) -> Tuple[Optional[float], Optional[int]]:
+    """Extract (beta, original_max_position_embeddings) for Ministral 3 llama_4_scaling."""
+    beta = None
+    orig_max_pos = None
+
+    # Mistral native params.json format (via mistral/config_loader.py).
+    llama_4_scaling = getattr(config, "llama_4_scaling", None)
+    if llama_4_scaling is not None:
+        if isinstance(llama_4_scaling, Mapping):
+            beta = llama_4_scaling.get("beta")
+            orig_max_pos = llama_4_scaling.get("original_max_position_embeddings")
+        else:
+            beta = getattr(llama_4_scaling, "beta", None)
+            orig_max_pos = getattr(
+                llama_4_scaling, "original_max_position_embeddings", None
+            )
+
+    # Hugging Face config.json format (e.g. Ministral3Config / Mistral3Config.text_config).
+    if beta is None or orig_max_pos is None:
+        for attr in ("rope_parameters", "rope_scaling"):
+            rope_cfg = getattr(config, attr, None)
+            if isinstance(rope_cfg, Mapping):
+                if beta is None:
+                    beta = rope_cfg.get("llama_4_scaling_beta")
+                if orig_max_pos is None:
+                    orig_max_pos = rope_cfg.get("original_max_position_embeddings")
+
+    # Fallback if RopeParams.from_config(config) already copied rope keys onto config.
+    if beta is None:
+        beta = getattr(config, "llama_4_scaling_beta", None)
+    if orig_max_pos is None:
+        orig_max_pos = getattr(config, "original_max_position_embeddings", None)
+
+    if beta is None or beta == 0 or orig_max_pos is None or orig_max_pos <= 0:
+        return None, None
+    return float(beta), int(orig_max_pos)
+
+
 class MistralAttention(Attention):
 
     def __init__(
@@ -114,6 +154,55 @@ class MistralAttention(Attention):
         else:
             self.attention_window_size = getattr(config, "sliding_window", None)
 
+        (
+            self.llama_4_scaling_beta,
+            self.llama_4_scaling_original_max_position_embeddings,
+        ) = _extract_llama_4_scaling_params(config)
+
+    def _apply_llama_4_scaling(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        position_ids: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if self.llama_4_scaling_beta is None or position_ids is None:
+            return q, k, v
+
+        positions = position_ids.to(device=q.device, dtype=torch.float32)
+        scale = (
+            1.0
+            + self.llama_4_scaling_beta
+            * torch.log(
+                1.0
+                + torch.floor(
+                    positions / self.llama_4_scaling_original_max_position_embeddings
+                )
+            )
+        ).to(dtype=q.dtype)
+        scale = scale.reshape(*q.shape[:-1], 1)
+
+        if k is None and v is None:
+            # Fused QKV layout: scale only the Q slice. RoPE is linear in Q, so
+            # scaling before fused RoPE in TrtllmAttention matches post-RoPE scaling.
+            if q.requires_grad:
+                q = torch.cat([q[..., :self.q_size] * scale, q[..., self.q_size:]], dim=-1)
+            else:
+                q[..., :self.q_size].mul_(scale)
+        else:
+            q = q * scale
+        return q, k, v
+
+    def apply_rope(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        position_ids: Optional[torch.Tensor],
+    ):
+        q, k, v = super().apply_rope(q, k, v, position_ids)
+        return self._apply_llama_4_scaling(q, k, v, position_ids)
+
     def forward(
         self,
         position_ids: torch.IntTensor,
@@ -121,6 +210,19 @@ class MistralAttention(Attention):
         attn_metadata: AttentionMetadata,
         **kwargs,
     ) -> torch.Tensor:
+        if (
+            self.rope_fusion
+            and self.llama_4_scaling_beta is not None
+            and getattr(attn_metadata, "is_spec_dec_dynamic_tree", False)
+            and getattr(attn_metadata, "use_spec_decoding", False)
+            and getattr(attn_metadata, "spec_decoding_position_offsets", None)
+            is not None
+            and attn_metadata.spec_decoding_position_offsets.dim() == 1
+            and position_ids is not None
+        ):
+            position_ids = self._adjust_position_ids_for_spec_dec(
+                position_ids.clone(), attn_metadata
+            )
         return super().forward(
             position_ids=position_ids,
             hidden_states=hidden_states,
