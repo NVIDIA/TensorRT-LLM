@@ -339,6 +339,8 @@ TEST(BounceMessageCodec, HandshakeTruncatedRejected)
     {
         EXPECT_FALSE(b::decodeHandshake(blob.substr(0, length), out)) << "accepted the first " << length << " bytes";
     }
+    EXPECT_TRUE(b::decodeHandshake(blob, out));
+    EXPECT_EQ(out.endpoint, in.endpoint);
 }
 
 // A peer on another handshake format (format 1 has no token) is rejected and falls back to standard

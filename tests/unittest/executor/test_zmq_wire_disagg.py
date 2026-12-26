@@ -747,6 +747,8 @@ def test_worker_restores_only_valid_bounded_generation_tails(
 
 @pytest.mark.parametrize("mode", ["auto", "strict"])
 def test_proxy_carries_disaggregated_requests(mode: str) -> None:
+    from test_common.executor_wire import EMPTY_DATA_TRANSCEIVER_STATE
+
     from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
     from tensorrt_llm.executor.logprobs import Logprob
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
@@ -778,7 +780,7 @@ def test_proxy_carries_disaggregated_requests(mode: str) -> None:
             ctx_dp_rank=0,
             ctx_info_endpoint="tcp://10.0.0.1:19000",
             schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
-            opaque_state=b"state",
+            opaque_state=EMPTY_DATA_TRANSCEIVER_STATE,
             first_gen_tokens=[44],
             first_gen_log_probs=[{44: Logprob(-0.25, 1)}],
             draft_tokens=[45],
@@ -792,13 +794,14 @@ def test_proxy_carries_disaggregated_requests(mode: str) -> None:
     assert dp.schedule_style is DisaggScheduleStyle.CONTEXT_FIRST
     assert (dp.disagg_request_id, dp.ctx_request_id, dp.ctx_dp_rank) == (1 << 40, 777, 0)
     assert dp.ctx_info_endpoint == "tcp://10.0.0.1:19000"
-    assert dp.opaque_state == b"state"
+    assert dp.opaque_state == EMPTY_DATA_TRANSCEIVER_STATE
     assert dp.first_gen_tokens == [44] and dp.draft_tokens == [45]
     assert dp.ctx_usage["prompt_tokens_details"]["cached_tokens"] == 1
     assert dp.orig_elapsed_s == pytest.approx(0.25)
     (lp,) = dp.first_gen_log_probs
     assert isinstance(lp[44], Logprob) and lp[44].logprob == pytest.approx(-0.25)
     cpp = dp.get_context_phase_params()
+    assert cpp.opaque_state == EMPTY_DATA_TRANSCEIVER_STATE
     assert cpp.req_id == 1 << 40 and list(cpp.first_gen_tokens) == [44]
     assert get_global_wire_stats()["pickle_fallbacks"] == 0
     reset_global_wire_stats()
