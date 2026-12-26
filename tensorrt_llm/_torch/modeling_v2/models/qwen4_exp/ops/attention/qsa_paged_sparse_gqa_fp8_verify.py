@@ -2183,22 +2183,14 @@ def fp8_sparse_gqa_verify_grouped(
     )
     # A launch plan depends on the call's row count: an eager step (a mixed step's
     # generation rows) meeting a new one would compile mid-serving, for seconds. The first
-    # call of a geometry compiles every plan its row counts can reach from the floor instead;
-    # a gated call also compiles the ungated flavour.
+    # call of a geometry compiles every plan its row counts can reach from the floor instead.
     floor = _floor(min_groups)
     if splits_given is None:
-        flavours = [(gated, gate_t, gate_stride)]
-        if gated:
-            flavours.append((False, q, 0))
         max_groups = block_table.shape[0]
-        for f_gated, f_gate, f_stride in flavours:
-            f_key = key[:14] + (f_gated,) + key[15:]
-            plan_key = (floor, use_split_plan) + f_key[:5] + f_key[7:]
-            if plan_key in _PLANNED:
-                continue
-            f_kw = dict(kern_kw, gated=f_gated)
-            f_args = verify_args_of(f_gate, f_stride)
-            f_merge = merge_args_of(f_gate, f_stride)
+        plan_key = (floor, use_split_plan) + key[:5] + key[7:]
+        if plan_key not in _PLANNED:
+            f_args = verify_args_of(gate_t, gate_stride)
+            f_merge = merge_args_of(gate_t, gate_stride)
             for plan_splits_, plan_tail in reachable_plans(
                 max_groups, num_kv_heads, width, _num_sms(q.device.index or 0), floor
             ):
@@ -2214,9 +2206,9 @@ def fp8_sparse_gqa_verify_grouped(
                     is None
                 ):
                     continue
-                _compile_verify(f_key[:5] + (plan_splits_, plan_tail) + f_key[7:], f_kw, f_args)
+                _compile_verify(key[:5] + (plan_splits_, plan_tail) + key[7:], kern_kw, f_args)
                 if plan_tail or plan_splits_ > 1:
-                    _compile_merge(num_q_heads, plan_splits_, f_gated, use_pdl, f_merge)
+                    _compile_merge(num_q_heads, plan_splits_, gated, use_pdl, f_merge)
             _PLANNED.add(plan_key)
     fn = _compile_verify(key, kern_kw, compile_args)
     fn(

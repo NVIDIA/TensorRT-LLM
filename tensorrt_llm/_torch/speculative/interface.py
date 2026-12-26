@@ -2320,7 +2320,7 @@ class AuxiliarySpeculativeStateHandler(Protocol):
         num_accepted_tokens: torch.Tensor,
         state_indices: torch.Tensor,
         num_contexts: int,
-    ) -> None:
+    ) -> Optional[object]:
         ...
 
 
@@ -2695,11 +2695,18 @@ class SpecWorkerBase(nn.Module, ABC):
         num_accepted_tokens: torch.Tensor,
         state_indices: torch.Tensor,
         num_contexts: int,
-    ) -> None:
+        retained: Optional[list[object]] = None,
+    ) -> Optional[list[object]]:
         """Promote registered model-side states using accepted token counts."""
+        keepalive: list[object] = []
         for handler in self._auxiliary_state_handlers:
-            handler.commit_speculative_states(num_accepted_tokens,
-                                              state_indices, num_contexts)
+            handler_keepalive = handler.commit_speculative_states(
+                num_accepted_tokens, state_indices, num_contexts)
+            if handler_keepalive is not None:
+                keepalive.append(handler_keepalive)
+                if retained is not None:
+                    retained.append(handler_keepalive)
+        return keepalive or None
 
     def prepare_capture(self, draft_model: object,
                         spec_metadata: SpecMetadata) -> None:
@@ -2725,19 +2732,25 @@ class SpecWorkerBase(nn.Module, ABC):
                 acceptance, SpeculativeAcceptancePhase.BASE_STATE)
 
     def _commit_accepted_auxiliary_state(
-            self, acceptance: SpeculativeAcceptance) -> None:
+        self,
+        acceptance: SpeculativeAcceptance,
+        retained: Optional[list[object]] = None,
+    ) -> Optional[list[object]]:
         """Commit the state that registered handlers and the cache keep beside it."""
+        keepalive = None
         if self._auxiliary_state_handlers:
             batch_size = acceptance.num_contexts + acceptance.num_gens
             mamba_metadata = acceptance.attn_metadata.mamba_metadata
-            self.commit_auxiliary_speculative_states(
+            keepalive = self.commit_auxiliary_speculative_states(
                 acceptance.num_accepted_tokens,
                 mamba_metadata.state_indices[:batch_size],
-                acceptance.num_contexts)
+                acceptance.num_contexts,
+                retained=retained)
         manager = acceptance.attn_metadata.kv_cache_manager
         if manager is not None:
             manager.on_speculative_acceptance(
                 acceptance, SpeculativeAcceptancePhase.AUXILIARY_STATE)
+        return keepalive
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
