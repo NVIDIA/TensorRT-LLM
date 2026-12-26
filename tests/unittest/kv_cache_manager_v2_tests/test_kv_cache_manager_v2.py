@@ -11001,6 +11001,14 @@ class TestScratchReuse(TestKVCacheManagerV2):
             self.assertEqual(kv.capacity, len(prompt))
             self.assertEqual(kv.history_length, len(prompt) - reserve)
             self.assertFalse(kv.has_scratch_slots)
+            lg_id = LayerGroupId(0)
+            indices = kv.get_base_page_indices(lg_id)
+            for i in range(max(0, (kv.history_length - 64) // 32), len(prompt) // 32):
+                self.assertNotEqual(
+                    indices[i],
+                    BAD_PAGE_INDEX,
+                    f"Active SWA window block {i} should have valid slot_id",
+                )
         s.take_finish_event().synchronize()
         kv.close()
 
