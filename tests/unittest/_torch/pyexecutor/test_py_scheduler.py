@@ -31,6 +31,7 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+    BindMicroBatchScheduler,
     ChunkingPolicy,
     ContextChunkingConfig,
     PyCapacityScheduler,
@@ -39,7 +40,8 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     SimpleUnifiedScheduler,
     drop_decoder_context_requests_waiting_for_encoder_output,
 )
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+from tensorrt_llm.bindings.internal.batch_manager import ReqIdsSet
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -3262,3 +3264,173 @@ class TestPyCapacitySchedulerStaticBatchAdvanced:
         fitting, disagg, paused = scheduler.schedule_request([r0, r1, r2])
         assert len(fitting) == 1
         assert fitting[0].request_id == 0
+
+
+class TestSmallTokenBudgetChunking:
+    """V1 scheduler behavior when max_num_tokens is smaller than chunk_unit_size."""
+
+    @staticmethod
+    def _make_scheduler(
+        kind: str,
+        *,
+        max_num_tokens: int,
+        chunk_unit_size: int,
+        policy: ContextChunkingPolicy = ContextChunkingPolicy.FIRST_COME_FIRST_SERVED,
+        no_schedule_until_state: LlmRequestState = LlmRequestState.CONTEXT_INIT,
+    ):
+        kv = MockKVCacheManager(num_free_blocks=100, blocks_per_request=5)
+        if kind == "unified":
+            return SimpleUnifiedScheduler(
+                max_batch_size=4,
+                max_num_tokens=max_num_tokens,
+                kv_cache_manager=kv,
+                peft_cache_manager=None,
+                scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+                ctx_chunk_config=(policy, chunk_unit_size),
+                no_schedule_until_state=no_schedule_until_state,
+            )
+        capacity = PyCapacityScheduler(
+            max_num_requests=4,
+            kv_cache_manager=kv,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            no_schedule_until_state=no_schedule_until_state,
+        )
+        micro_batch = BindMicroBatchScheduler(
+            max_batch_size=4,
+            max_num_tokens=max_num_tokens,
+            ctx_chunk_config=(policy, chunk_unit_size),
+            no_schedule_until_state=no_schedule_until_state,
+        )
+        return SimpleScheduler(capacity, micro_batch)
+
+    @pytest.mark.parametrize("kind", ["simple", "unified"])
+    def test_fitting_context_schedules_and_unschedulable_rejects_alone(self, kind: str):
+        scheduler = self._make_scheduler(kind, max_num_tokens=64, chunk_unit_size=256)
+        oversized = _make_request(0, prompt_len=81)
+        fitting = _make_request(1, prompt_len=32)
+
+        output = scheduler.schedule_request([oversized, fitting], ReqIdsSet())
+        rejected = scheduler.take_lost_kv_requests()
+
+        assert [req.request_id for req in output.context_requests] == [1]
+        assert output.num_fitting_requests == 1
+        assert fitting.context_chunk_size == 32
+        assert len(rejected) == 1
+        assert rejected[0][0] is oversized
+        assert "max_num_tokens (64)" in rejected[0][1]
+        assert "chunk_unit_size (256)" in rejected[0][1]
+        assert scheduler.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("kind", ["simple", "unified"])
+    def test_prefix_cached_context_fitting_uncached_budget_schedules(self, kind: str):
+        scheduler = self._make_scheduler(kind, max_num_tokens=64, chunk_unit_size=256)
+        req = _make_request(0, prompt_len=96)
+        req.estimated_reusable_tokens = 64
+
+        output = scheduler.schedule_request([req], ReqIdsSet())
+
+        assert [item.request_id for item in output.context_requests] == [0]
+        assert req.context_chunk_size == 96
+        assert scheduler.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("kind", ["simple", "unified"])
+    def test_budget_at_least_chunk_unit_chunks_without_rejection(self, kind: str):
+        scheduler = self._make_scheduler(kind, max_num_tokens=256, chunk_unit_size=256)
+        req = _make_request(0, prompt_len=320)
+
+        output = scheduler.schedule_request([req], ReqIdsSet())
+
+        assert [item.request_id for item in output.context_requests] == [0]
+        assert req.context_chunk_size == 256
+        assert scheduler.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("kind", ["simple", "unified"])
+    def test_equal_progress_multiple_prefix_cached_requests_make_progress(self, kind: str):
+        scheduler = self._make_scheduler(
+            kind,
+            max_num_tokens=64,
+            chunk_unit_size=256,
+            policy=ContextChunkingPolicy.EQUAL_PROGRESS,
+        )
+        first = _make_request(0, prompt_len=96)
+        second = _make_request(1, prompt_len=96)
+        first.estimated_reusable_tokens = 56
+        second.estimated_reusable_tokens = 56
+
+        out1 = scheduler.schedule_request([first, second], ReqIdsSet())
+        assert [item.request_id for item in out1.context_requests] == [0]
+        assert first.context_chunk_size == 96
+        assert scheduler.take_lost_kv_requests() == []
+
+        first.state = LlmRequestState.GENERATION_IN_PROGRESS
+        out2 = scheduler.schedule_request([first, second], ReqIdsSet())
+        assert [item.request_id for item in out2.generation_requests] == [0]
+        assert [item.request_id for item in out2.context_requests] == [1]
+        assert second.context_chunk_size == 96
+        assert scheduler.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("kind", ["simple", "unified"])
+    def test_equal_progress_cached_context_with_draft_tokens_schedules(self, kind: str):
+        scheduler = self._make_scheduler(
+            kind,
+            max_num_tokens=64,
+            chunk_unit_size=256,
+            policy=ContextChunkingPolicy.EQUAL_PROGRESS,
+        )
+        req = _make_request(0, prompt_len=96, draft_tokens_len=40)
+        req.estimated_reusable_tokens = 64
+
+        output = scheduler.schedule_request([req], ReqIdsSet())
+
+        assert [item.request_id for item in output.context_requests] == [0]
+        assert req.context_chunk_size == 96
+        assert req.num_draft_tokens == 32
+        assert scheduler.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("kind", ["simple", "unified"])
+    def test_fit_draft_tokens_preserves_capacity_for_subsequent_context_requests(self, kind: str):
+        scheduler = self._make_scheduler(kind, max_num_tokens=12, chunk_unit_size=8)
+        req0 = _make_request(0, prompt_len=4, draft_tokens_len=3)
+        req1 = _make_request(1, prompt_len=4, draft_tokens_len=3)
+
+        output = scheduler.schedule_request([req0, req1], ReqIdsSet())
+
+        assert [item.request_id for item in output.context_requests] == [0, 1]
+        assert {item.request_id: item.num_draft_tokens for item in output.context_requests} == {
+            0: 3,
+            1: 1,
+        }
+
+    @pytest.mark.parametrize("kind", ["simple", "unified"])
+    def test_generation_only_beam_width_batch_unchanged(self, kind: str):
+        scheduler = self._make_scheduler(
+            kind,
+            max_num_tokens=3,
+            chunk_unit_size=256,
+            policy=ContextChunkingPolicy.EQUAL_PROGRESS,
+        )
+        g0 = make_generation_request(0, beam_width=1)
+        g1 = make_generation_request(1, beam_width=2)
+        g2 = make_generation_request(2, beam_width=1)
+
+        output = scheduler.schedule_request([g0, g1, g2], ReqIdsSet())
+
+        assert [item.request_id for item in output.generation_requests] == [0, 2]
+        assert scheduler.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("kind", ["simple", "unified"])
+    def test_small_budget_preserves_fitting_disagg_gen_init_requests(self, kind: str):
+        scheduler = self._make_scheduler(
+            kind,
+            max_num_tokens=64,
+            chunk_unit_size=256,
+            policy=ContextChunkingPolicy.EQUAL_PROGRESS,
+        )
+        cached_ctx = _make_request(0, prompt_len=96)
+        cached_ctx.estimated_reusable_tokens = 64
+        gen_init = make_disagg_gen_init_request(1)
+
+        out = scheduler.schedule_request([cached_ctx, gen_init], ReqIdsSet())
+        assert [item.request_id for item in out.context_requests] == [0]
+        assert [item.request_id for item in out.fitting_disagg_gen_init_requests] == [1]
+        assert scheduler.take_lost_kv_requests() == []

@@ -1925,7 +1925,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 ):
                     uncount(req)
                     continue
-                if scheduled_ctx and self._first_chunk_waits_for_budget(req, budget):
+                if self._small_budget_waits(req, budget, token_cap) or (
+                    scheduled_ctx and self._first_chunk_waits_for_budget(req, budget)
+                ):
                     uncount(req)
                     continue
                 if req.py_request_id in preempted_ids:
@@ -1966,6 +1968,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if (
                     contributed_blocks is not None
                     and req.state_value == self._context_init_state_value
+                    and (
+                        bool(contributed_blocks) or self._should_probe_first_new_block(budget, req)
+                    )
                     and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
                 ):
                     first_new_block = self.kv_cache_manager.probe_first_new_block_key(req)
@@ -2791,6 +2796,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._ctx_shortest_first
                 and first_chunk
                 and not self._holds_context_cache(req)
+                and not self._is_small_budget_chunking()
                 and not self._first_chunk_fits_budget(req, budget, token_cap)
             ):
                 # Nothing is claimed yet, so there is nothing to release.
@@ -2874,9 +2880,12 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _reject_request(self, req: LlmRequest, message: str) -> None:
         """Hand *req* to the executor to fail alone (``take_lost_kv_requests``); other requests keep scheduling.
 
-        Lock-step peers reject the same request: its completion capacity follows from the GPU quota, which
-        ``KVCacheManagerV2`` min-reduces across ranks at construction, and from padding allocations those peers make
-        alike. A failed remote cache level, by contrast, is seen by one rank only (``_on_lost_kv_cache``).
+        Lock-step TP/CP peers reject the same request from shared sizing inputs
+        (and completion capacity min-reduced across ranks); under pipeline
+        parallelism, the scheduling rank propagates drained rejections to
+        receiving PP ranks via ``SerializableSchedulerOutput``. Under attention
+        DP, only the rank that holds ``req`` decides. A failed remote cache
+        level, by contrast, is seen by one rank only (``_on_lost_kv_cache``).
         """
         logger.error(f"[V2Scheduler] Failing request {req.py_request_id}: {message}")
         if all(rejected is not req for rejected, _ in self._lost_kv_requests):
@@ -2988,6 +2997,138 @@ class KVCacheV2Scheduler(RequestScheduler):
             return None
         return max(self._ctx_req_chunk_cap, self.chunk_unit_size)
 
+    def _is_small_budget_chunking(self) -> bool:
+        return (
+            self.max_num_tokens is not None
+            and self.chunk_unit_size > 0
+            and self.max_num_tokens < self.chunk_unit_size
+        )
+
+    def _small_budget_waits(
+        self, req: LlmRequest, budget: BudgetTracker, token_cap: Optional[int]
+    ) -> bool:
+        if (
+            not self._is_small_budget_chunking()
+            or not self.chunking_enabled
+            or self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
+            or not self.enable_prefix_aware_scheduling
+            or self.kv_cache_manager.kv_connector_manager is not None
+            or (
+                self.kv_cache_manager.enable_block_reuse
+                and (
+                    self.kv_cache_manager.has_context_recovery is True
+                    or (
+                        self.kv_cache_manager.mixed_precision_reuse != "strict"
+                        and req.context_remaining_length > self.max_num_tokens
+                    )
+                )
+            )
+            or self.draft_kv_cache_manager is not None
+            or req.state_value != self._context_init_state_value
+            or not req.is_first_context_chunk
+            or self._holds_context_cache(req)
+        ):
+            return False
+        remaining = budget.remaining_tokens
+        if remaining is None:
+            return False
+        if token_cap is not None:
+            remaining = min(remaining, token_cap)
+        if remaining >= self.max_num_tokens or req.context_remaining_length <= remaining:
+            return False
+        uncached = self._uncached_tokens(req, local_only=True)
+        return remaining < uncached <= self.max_num_tokens
+
+    def _should_probe_first_new_block(self, budget: BudgetTracker, req: LlmRequest) -> bool:
+        remaining = budget.remaining_tokens
+        if (
+            not self.chunking_enabled
+            or remaining is None
+            or self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
+            or remaining >= self.chunk_unit_size
+        ):
+            return True
+        if req.context_remaining_length <= remaining:
+            return True
+        return self.enable_prefix_aware_scheduling and (
+            self._uncached_tokens(req, local_only=True) <= remaining
+        )
+
+    def _fit_context_chunk_size(
+        self,
+        req: LlmRequest,
+        force_chunk: bool,
+        budget_context_remaining: int,
+        budget: Optional[int],
+        preferred_chunk_size: Optional[int] = None,
+    ) -> int:
+        if preferred_chunk_size is None:
+            chunk_size = (
+                _get_forced_context_chunk_size(req) if force_chunk else budget_context_remaining
+            )
+        else:
+            chunk_size = preferred_chunk_size
+        if budget is not None:
+            chunk_size = min(chunk_size, budget)
+        chunk_size = min(chunk_size, budget_context_remaining)
+        if chunk_size <= 0:
+            return 0
+        if chunk_size >= budget_context_remaining:
+            return budget_context_remaining
+        if force_chunk and _is_forced_context_chunk_boundary(req, chunk_size):
+            return chunk_size
+        rounded = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
+        if rounded == 0 and force_chunk and self._is_small_budget_chunking():
+            pos = req.context_current_position
+            limit = min(pos + chunk_size, req.prompt_len)
+            rounded = max(
+                (point - pos for point in req.expect_snapshot_points if pos < point <= limit),
+                default=0,
+            )
+        return rounded
+
+    def _min_small_budget_context_step(
+        self, req: LlmRequest, force_chunk: bool, budget_context_remaining: int
+    ) -> int:
+        min_step = min(budget_context_remaining, self.chunk_unit_size)
+        if not force_chunk:
+            return min_step
+        pos = req.context_current_position
+        next_point = min(
+            (point for point in req.expect_snapshot_points if pos < point <= req.prompt_len),
+            default=req.prompt_len,
+        )
+        return min(min_step, next_point - pos)
+
+    def _format_unschedulable_chunked_context_error(
+        self,
+        req: LlmRequest,
+        needed: int,
+        replay_tokens: int = 0,
+        *,
+        prefix_aware_charge: bool = True,
+    ) -> str:
+        token_label = (
+            "uncached tokens"
+            if prefix_aware_charge
+            else "context tokens (prefix-aware scheduling disabled)"
+        )
+        total_needed = needed + replay_tokens
+        if replay_tokens:
+            return (
+                f"Chunked context request {req.py_request_id} requires {replay_tokens} replay "
+                f"tokens plus {needed} {token_label} ({total_needed} total), which exceeds "
+                f"max_num_tokens ({self.max_num_tokens}) while context chunk_unit_size "
+                f"({self.chunk_unit_size}) is larger than max_num_tokens and cannot form a "
+                "non-empty chunk."
+            )
+        return (
+            f"Chunked context request {req.py_request_id} requires {needed} {token_label}, "
+            f"which exceeds max_num_tokens ({self.max_num_tokens}) while context "
+            f"chunk_unit_size ({self.chunk_unit_size}) is larger than max_num_tokens and "
+            "cannot form a non-empty chunk."
+        )
+
     def _has_context_chunk_budget(self, budget: BudgetTracker) -> bool:
         remaining = budget.remaining_tokens
         return remaining is None or (
@@ -2995,6 +3136,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             and (
                 self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
                 or remaining >= self.chunk_unit_size
+                or self._is_small_budget_chunking()
             )
         )
 
@@ -3120,15 +3262,33 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
         if replay_tokens and self.max_context_length is not None:
             suffix_capacity = self.max_context_length - replay_tokens
-            minimum_suffix = min(context_remaining, self.chunk_unit_size)
-            if force_chunk:
-                minimum_suffix = min(minimum_suffix, _get_forced_context_chunk_size(req))
-            if suffix_capacity < minimum_suffix:
-                raise ValueError(
-                    "Encoder replay cannot make progress: max_num_tokens must fit "
-                    f"{replay_tokens} replay tokens plus at least "
-                    f"{minimum_suffix} new tokens for this suffix"
-                )
+            if self._is_small_budget_chunking():
+                if (
+                    self._fit_context_chunk_size(
+                        req, force_chunk, context_remaining, suffix_capacity
+                    )
+                    <= 0
+                ):
+                    needed = self._min_small_budget_context_step(
+                        req, force_chunk, context_remaining
+                    )
+                    self._reject_request(
+                        req,
+                        self._format_unschedulable_chunked_context_error(
+                            req, needed, replay_tokens, prefix_aware_charge=True
+                        ),
+                    )
+                    return ScheduleAction.SKIP, 0, False
+            else:
+                minimum_suffix = min(context_remaining, self.chunk_unit_size)
+                if force_chunk:
+                    minimum_suffix = min(minimum_suffix, _get_forced_context_chunk_size(req))
+                if suffix_capacity < minimum_suffix:
+                    raise ValueError(
+                        "Encoder replay cannot make progress: max_num_tokens must fit "
+                        f"{replay_tokens} replay tokens plus at least "
+                        f"{minimum_suffix} new tokens for this suffix"
+                    )
         if remaining_budget is not None:
             remaining_budget -= replay_tokens
             if remaining_budget <= 0:
@@ -3188,12 +3348,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = min(chunk_size, sizing_budget)
         oop_gate_budget_chunk = chunk_size
 
-        # Round down to chunk_unit_size boundary only when not hitting the end
-        # or a checkpoint.
-        if chunk_size < budget_context_remaining and not (
-            force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)
-        ):
-            chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
+        # Round down to a chunk_unit_size multiple unless the chunk ends at the
+        # prompt end or a snapshot point; below chunk_unit_size, take the
+        # largest snapshot endpoint within the budget.
+        chunk_size = self._fit_context_chunk_size(
+            req,
+            force_chunk,
+            budget_context_remaining,
+            budget=None,
+            preferred_chunk_size=chunk_size,
+        )
 
         if pregrown > 0:
             if chunk_size < pregrown:
@@ -3201,9 +3365,33 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = pregrown
 
         if chunk_size <= 0:
-            # Out of token budget rather than out of pages, so releasing pages
-            # would not help; the next iteration gets a fresh budget. Not
-            # suspended either, to avoid pathological suspend/resume cycles.
+            if self._is_small_budget_chunking():
+                full_budget = self.max_num_tokens - replay_tokens
+                if (
+                    self._fit_context_chunk_size(
+                        req, force_chunk, budget_context_remaining, full_budget
+                    )
+                    <= 0
+                ):
+                    needed = self._min_small_budget_context_step(
+                        req, force_chunk, budget_context_remaining
+                    )
+                    prefix_aware_charge = (
+                        force_chunk or self.enable_prefix_aware_scheduling or has_recovery
+                    )
+                    self._reject_request(
+                        req,
+                        self._format_unschedulable_chunked_context_error(
+                            req,
+                            needed,
+                            replay_tokens,
+                            prefix_aware_charge=prefix_aware_charge,
+                        ),
+                    )
+            # Out of token budget rather than out of pages (or rejected above
+            # when no step fits even the full budget), so releasing pages would
+            # not help; deferred requests retry on the next iteration's fresh
+            # budget without suspending.
             return ScheduleAction.SKIP, 0, False
 
         # A pre-grown chunk was MM-aligned from this same position when it was

@@ -38,6 +38,10 @@ def test_serializable_scheduler_output_round_trip():
     scheduled_requests.scheduled_mm_encoder_items = {1: [0, 2], 7: [1]}
     scheduled_requests.recompute_paused_requests = [request_pool[7]]
     scheduled_requests.failed_requests = [request_pool[8]]
+    scheduled_requests.rejected_requests = [
+        (request_pool[6], "cannot form chunk"),
+        (_make_request(99), "already dropped on receiver"),
+    ]
     fitting_disagg_gen_init_requests = [request_pool[5], request_pool[6]]
     num_fitting_requests = 3
 
@@ -85,6 +89,9 @@ def test_serializable_scheduler_output_round_trip():
         scheduled_requests.recompute_paused_requests
     )
     assert _request_ids(restored_schedule.failed_requests) == [8]
+    assert [(req.request_id, msg) for req, msg in restored_schedule.rejected_requests] == [
+        (6, "cannot form chunk")
+    ]
     assert _request_ids(restored_fitting) == _request_ids(fitting_disagg_gen_init_requests)
 
 

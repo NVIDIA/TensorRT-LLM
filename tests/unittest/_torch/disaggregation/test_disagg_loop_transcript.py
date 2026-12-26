@@ -227,6 +227,7 @@ def _pp_executor(monkeypatch, calls: list, *, rank: int) -> PyExecutor:
         executor.dist.recv_object = Mock(side_effect=[empty_schedule, 0])
         executor.scheduler = Mock()
         executor.scheduler.can_schedule.return_value = True
+        executor.scheduler.take_lost_kv_requests.return_value = []
         executor.scheduler.schedule_request.return_value = SimpleNamespace(
             fitting_disagg_gen_init_requests=[], failed_requests=[]
         )
@@ -713,3 +714,87 @@ def test_adp_ranks_with_a_transceiver_still_vote_on_timeouts_once_per_iteration(
 
         executor.dist.tp_allgather_int64.assert_called_once_with([False])
         assert ("flush_pending_transfer_responses",) in calls
+
+
+def test_pp_receiving_rank_removes_propagated_rejection_and_preserves_sibling(
+    monkeypatch,
+) -> None:
+    """Receiving PP ranks deserialize the scheduling rank's rejected_requests via
+    SerializableSchedulerOutput, remove only the rejected request from active_requests
+    through _handle_errors, and keep its scheduled sibling active."""
+    import pickle
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+
+    calls: list = []
+    receiver = _pp_executor(monkeypatch, calls, rank=1)
+    receiver._fatal_error = None
+    receiver.gather_all_responses = False
+    receiver._pending_transfer_responses = []
+    receiver._pending_response_terminations = []
+    receiver._terminate_request = Mock()
+    receiver._transfer_owns_request_blocks = Mock(return_value=False)
+
+    oversized = LlmRequest(
+        request_id=20,
+        max_new_tokens=1,
+        input_tokens=list(range(81)),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    sibling = LlmRequest(
+        request_id=10,
+        max_new_tokens=1,
+        input_tokens=list(range(16)),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    receiver.active_requests = [sibling, oversized]
+
+    sender_batch = ScheduledRequests()
+    sender_batch.context_requests_last_chunk = [sibling]
+    sender_batch.rejected_requests = [(oversized, "oversized prompt")]
+    wire = pickle.loads(
+        pickle.dumps(SerializableSchedulerOutput.from_scheduler_result(sender_batch, [], 1))
+    )
+
+    class _StopNextIter(RuntimeError):
+        pass
+
+    receiver.dist.recv_object = Mock(side_effect=[wire, 0, _StopNextIter()])
+
+    with pytest.raises(_StopNextIter):
+        PyExecutor._executor_loop_pp(receiver)
+
+    assert [req.request_id for req in receiver.active_requests] == [10]
+    receiver._terminate_request.assert_called_once_with(oversized)
+    receiver.scheduler.take_lost_kv_requests.assert_called_once()
+
+
+def test_pp_receiving_rank_raises_on_local_rejection_of_scheduled_request(
+    monkeypatch,
+) -> None:
+    import pickle
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+
+    calls: list = []
+    receiver = _pp_executor(monkeypatch, calls, rank=1)
+    sibling = LlmRequest(
+        request_id=10,
+        max_new_tokens=1,
+        input_tokens=list(range(16)),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    receiver.active_requests = [sibling]
+    sender_batch = ScheduledRequests()
+    sender_batch.context_requests_last_chunk = [sibling]
+    wire = pickle.loads(
+        pickle.dumps(SerializableSchedulerOutput.from_scheduler_result(sender_batch, [], 1))
+    )
+    receiver.dist.recv_object = Mock(side_effect=[wire, 0])
+    receiver.scheduler.take_lost_kv_requests.return_value = [(sibling, "diverged rejection")]
+
+    with pytest.raises(RuntimeError, match="rejected request 10"):
+        PyExecutor._executor_loop_pp(receiver)
