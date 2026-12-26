@@ -246,6 +246,18 @@ committed block keeps the previous window. A fork protects the shared window
 from retirement as either branch grows. The metadata limit and cache pressure
 can still evict these windows.
 
+The DP8 context worker also pins the sliding and drafter windows at the depths
+where context requests fork from a shared prefix. The pins need a host or disk
+cache level below the GPU. A pinned page can move down to that level, but
+eviction does not drop it. A request that waits for, or claims, the prefix of a
+prefilling request pins the windows of that request at the shared depth. A
+request whose first claim stops at least 64 blocks short of its match pins the
+windows that it computes at its fork. At most 16 pins hold at most 1/8 of the
+slots of each KV cache life cycle, over all live cache levels. Each prefix wait
+pass releases the pins unused for the last 60 seconds. These passes run only
+while context requests wait to be scheduled. When a remote cache level fails,
+the worker releases all pins.
+
 The DP8 KV-aware router tries explicit ranks and optional cold-start warmup
 first. For remaining requests without children, a rank needs a free slot.
 Its prefix match must be at least 1,024 tokens long and within 4,096 tokens

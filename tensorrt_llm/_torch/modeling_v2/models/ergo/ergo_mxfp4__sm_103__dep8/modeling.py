@@ -178,6 +178,7 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
         prefer_cached_prefix=True,
         lend_prefix_wait_budget=True,
         retain_prefix_windows=True,
+        pin_fork_windows=True,
         kv_fabric_write=True,
         kv_cache_manager_cls=_ContextCacheManager,
     )
