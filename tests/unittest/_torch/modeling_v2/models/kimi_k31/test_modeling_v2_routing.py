@@ -638,6 +638,8 @@ def test_k31_near_misses_do_not_match(monkeypatch, case, mode):
 
 
 _HELIX8_NO_REUSE = dict(config_kwargs=dict(mapping=_helix(8)), kv=dict(enable_block_reuse=False))
+# Helix CP 8 with a MoE TP split: a layout of the Helix perf target (``_HELIX8_CASES``).
+_HELIX8_MOE_TP4 = dict(_helix(8), moe_tp_size=4, moe_ep_size=2)
 _DISAGG = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
 
 # Settings a user sets (the arguments, an environment variable, the layout) that the MXFP4 targets
@@ -971,6 +973,164 @@ def test_k31_dspark_builds_no_separate_draft_kv_cache():
     assert separate_cache_allowed(InstanceHooks)
 
 
+# On sm_103 the tep and dep perf targets take their layouts with DSpark too, on the engine's GQA drafter: under
+# their own checks (the TRTLLM draft attention the family's drafter refuses is theirs), with its context in the
+# engine's separate draft KV cache manager.
+_DSPARK_PERF = ("tep8", "tep16-moetp4ep4", "dep16")
+
+
+@pytest.mark.parametrize("layout", _DSPARK_PERF)
+def test_k31_dspark_keeps_the_sm103_perf_targets(monkeypatch, layout):
+    from tensorrt_llm._torch.pyexecutor.model_loader import disable_unused_separate_draft_kv_cache
+
+    spec_config = _dspark(changes=dict(attention_backend="TRTLLM"))
+    changes = dict(config_kwargs=dict(mapping=_LAYOUTS[layout], spec_config=spec_config))
+    config, args = _deployment(monkeypatch, changes)
+    target = modeling_v2_resolve(config, _llm_args("require", **args))
+    assert _qualified(target) == _SM103_PERF[layout]
+    disable_unused_separate_draft_kv_cache(replace(config, modeling_v2_target=target))
+    assert spec_config._allow_separate_draft_kv_cache
+
+
+# The engine's GQA drafter of the tep and dep perf targets keeps its context as K / V planes, the family's drafter as
+# one row per token and layer. ``TRTLLM_K31_DSPARK_CONTEXT_ROWS=1`` asks a tep perf context server for the rows (for
+# a generation server on the general or the Helix target): it stays on the tep perf target, which builds the
+# family's drafter there, under the family's checks. The TRTLLM draft attention tells the two apart: the perf
+# targets' own checks take it, the family's refuse it.
+_ROWS_ENV = "TRTLLM_K31_DSPARK_CONTEXT_ROWS"
+_CONTEXT = dict(TRTLLM_DISAGG_ROLE="context")
+_ROWS_CONTEXT = dict(_CONTEXT, **{_ROWS_ENV: "1"})
+_DSPARK_TRTLLM = _dspark(changes=dict(attention_backend="TRTLLM"))
+# (``_deployment`` changes, the target).
+_DSPARK_CONTEXT_ROWS = {
+    "tep8-context": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    "tep16-context": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(mapping=_LAYOUTS["tep16-moetp4ep4"], spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    # The arguments' env_overrides ask as the environment does.
+    "tep8-context-env-overrides": (
+        dict(
+            env=_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+            env_overrides={_ROWS_ENV: "1"},
+        ),
+        _TEP_TARGET,
+    ),
+    # Without the switch a tep context server builds the engine's GQA drafter, as before.
+    "tep8-context-unset": (
+        dict(
+            env=_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    "tep8-context-off": (
+        dict(
+            env=dict(_CONTEXT, **{_ROWS_ENV: "0"}),
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    # Generation and aggregated servers ignore the switch.
+    "tep8-generation": (
+        dict(
+            env={"TRTLLM_DISAGG_ROLE": "generation", _ROWS_ENV: "1"},
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TEP_TARGET,
+    ),
+    "tep8-aggregated": (
+        dict(env={_ROWS_ENV: "1"}, config_kwargs=dict(spec_config=_DSPARK_TRTLLM)),
+        _TEP_TARGET,
+    ),
+    "dep16-aggregated": (
+        dict(
+            env={_ROWS_ENV: "1"},
+            config_kwargs=dict(mapping=_DEP16, spec_config=_DSPARK_TRTLLM),
+        ),
+        _DEP_TARGET,
+    ),
+    # A context server on the general target builds the family's drafter with or without it.
+    "general-context": (
+        dict(
+            capability=(10, 7),
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        _TARGET,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case", list(_DSPARK_CONTEXT_ROWS.values()), ids=list(_DSPARK_CONTEXT_ROWS)
+)
+def test_k31_dspark_context_rows_switch(monkeypatch, case):
+    changes, expected = case
+    config, args = _deployment(monkeypatch, changes)
+    target = modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
+    assert _qualified(target) == expected
+
+
+# (``_deployment`` changes, what the NoTarget names): the family's checks on a tep context server asked for the
+# rows, and the perf targets' context servers that have no such build.
+_DSPARK_CONTEXT_ROWS_REFUSED = {
+    "family-checks-draft-attention": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK_TRTLLM),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "decodes its block with its own attention (VANILLA)",
+    ),
+    "family-checks-rejection-sampling": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_dspark(changes=dict(use_rejection_sampling=True))),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server",
+    ),
+    "dep16-context": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(mapping=_DEP16, spec_config=_DSPARK),
+            cache_transceiver_config=_DISAGG,
+        ),
+        f"{_ROWS_ENV}=1 on a context server of the dep perf target",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    list(_DSPARK_CONTEXT_ROWS_REFUSED.values()),
+    ids=list(_DSPARK_CONTEXT_ROWS_REFUSED),
+)
+def test_k31_dspark_context_rows_refusals_name_the_setting(monkeypatch, case):
+    changes, missed = case
+    config, args = _deployment(monkeypatch, changes)
+    with pytest.raises(ValueError, match=re.escape(missed)):
+        modeling_v2_resolve(config, _llm_args("require", **_DSPARK_BATCH, **args))
+
+
 # (``_deployment`` changes, what the NoTarget names).
 _DSPARK_REFUSED = {
     "non-causal-window": (
@@ -1092,6 +1252,38 @@ _DSPARK_REFUSED = {
         ),
         "no max_concurrency",
     ),
+    # The Helix perf target builds the family's drafter, so its layouts are under the same checks.
+    "helix8-perf-attention-backend-trtllm": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_HELIX8_MOE_TP4,
+                spec_config=_dspark(changes=dict(attention_backend="TRTLLM")),
+            ),
+        ),
+        "decodes its block with its own attention (VANILLA)",
+    ),
+    "helix8-perf-query-heads": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_HELIX8_MOE_TP4,
+                spec_config=_dspark(layer=dict(num_attention_heads=36, num_key_value_heads=6)),
+            ),
+        ),
+        "its 36 query heads over the 8 Helix ranks",
+    ),
+    "helix8-perf-disagg-rejection-sampling": (
+        dict(
+            _HELIX8_NO_REUSE,
+            config_kwargs=dict(
+                mapping=_HELIX8_MOE_TP4,
+                spec_config=_dspark(changes=dict(use_rejection_sampling=True)),
+            ),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server",
+    ),
 }
 
 
@@ -1172,8 +1364,9 @@ def test_k31_helix_tp_x_cp_routes_without_a_drafter(tp, cp):
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
 
 
-# (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split, DFlash2
-# and FP8 index keys, as a disaggregated generation server without block reuse, runs the Helix perf target; the
+# (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split, a drafter
+# (DFlash2, or standalone DSpark on the family's drafter) and FP8 index keys, as a disaggregated generation server
+# without block reuse, runs the Helix perf target; the
 # EP-only split, no drafter, FP4 index keys and sm_107 keep the general target.
 _HELIX8_CASES = {
     "moe-tp8-ep1": ((10, 3), (8, 1), _DFLASH2, "fp8", _HELIX8_TARGET),
@@ -1183,6 +1376,12 @@ _HELIX8_CASES = {
     "no-drafter": ((10, 3), (4, 2), None, "fp8", _TARGET),
     "fp4-index-keys": ((10, 3), (4, 2), _DFLASH2, "fp4", _TARGET),
     "sm107": ((10, 7), (4, 2), _DFLASH2, "fp8", _TARGET),
+    "dspark-moe-tp8-ep1": ((10, 3), (8, 1), _DSPARK, "fp8", _HELIX8_TARGET),
+    "dspark-moe-tp4-ep2": ((10, 3), (4, 2), _DSPARK, "fp8", _HELIX8_TARGET),
+    "dspark-moe-tp2-ep4": ((10, 3), (2, 4), _DSPARK, "fp8", _HELIX8_TARGET),
+    "dspark-moe-ep8": ((10, 3), (1, 8), _DSPARK, "fp8", _TARGET),
+    "dspark-fp4-index-keys": ((10, 3), (4, 2), _DSPARK, "fp4", _TARGET),
+    "dspark-sm107": ((10, 7), (4, 2), _DSPARK, "fp8", _TARGET),
 }
 
 
@@ -1317,6 +1516,26 @@ def test_k31_helix8_keeps_the_general_target_on_a_context_server(monkeypatch):
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
     monkeypatch.setattr(routing, "server_role", lambda: "generation")
     assert _qualified(modeling_v2_resolve(config, args)) == _HELIX8_TARGET
+
+
+def test_k31_helix8_dspark_keeps_the_family_drafter(monkeypatch):
+    """The Helix perf target builds the family's DSpark drafter, as the general target does: a disaggregated
+    generation server routes there too, and the model loader builds no separate draft KV cache for it (the
+    drafter's context lives in the unified draft cache; the target keeps the family's hooks)."""
+    from tensorrt_llm._torch.pyexecutor.model_loader import disable_unused_separate_draft_kv_cache
+
+    spec_config = _dspark()
+    changes = dict(
+        _HELIX8_NO_REUSE,
+        config_kwargs=dict(mapping=_HELIX8_MOE_TP4, spec_config=spec_config),
+        cache_transceiver_config=_DISAGG,
+        patch=dict(_mnnvl_missing=lambda *_: False),
+    )
+    config, args = _deployment(monkeypatch, changes)
+    target = modeling_v2_resolve(config, _llm_args("require", **args))
+    assert _qualified(target) == _HELIX8_TARGET
+    disable_unused_separate_draft_kv_cache(replace(config, modeling_v2_target=target))
+    assert not spec_config._allow_separate_draft_kv_cache
 
 
 # --- the ModelOpt NVFP4 export on sm_107: the specialized targets ---

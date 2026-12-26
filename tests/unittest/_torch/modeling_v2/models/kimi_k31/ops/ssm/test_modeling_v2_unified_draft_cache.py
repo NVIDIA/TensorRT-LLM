@@ -16,6 +16,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.disaggregation.native import rank_info
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
+    DSPARK_CONTEXT_LAYOUT_HINT,
+    ENV_DSPARK_CONTEXT_ROWS,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.unified_draft_cache_worker import (
     UnifiedDraftCacheWorkerMixin,
 )
@@ -1146,6 +1150,26 @@ def test_a_distributed_dspark_drafter_gets_draft_layers(deployment):
     kwargs = _declare(draft=_dspark_drafter(), spec=_dspark_spec(), **deployment)
     assert (kwargs["draft_num_layers"], kwargs["draft_kv_factor"]) == (DSPARK_LAYERS, 1)
     assert (kwargs["draft_head_dim"], kwargs["draft_dtype"]) == (DSPARK_ROW, DataType.BF16)
+
+
+def test_a_dspark_role_mismatch_names_the_context_rows_setting():
+    """A disaggregated registration that finds the peer holding the DSpark drafter's layers under other roles (one
+    server keeps rows, the other K / V planes) is told the setting that makes both agree. A mismatch on the
+    target's layers, or under another drafter, adds nothing."""
+    manager = _seamed_manager()
+    assert manager.pool_role_mismatch_hint([61]) is None  # no speculative config
+    manager.spec_config = _dspark_spec()
+    assert manager.pool_role_mismatch_hint([0, 61]) == DSPARK_CONTEXT_LAYOUT_HINT
+    assert f"{ENV_DSPARK_CONTEXT_ROWS}=1 on a tep perf context server" in DSPARK_CONTEXT_LAYOUT_HINT
+    assert manager.pool_role_mismatch_hint([0, 1, 60]) is None
+    # An attention cache layout policy doubles the ids the draft layers are transferred under.
+    manager._attention_cache_layout_policy = object()
+    assert manager.pool_role_mismatch_hint([61, 62]) is None
+    assert manager.pool_role_mismatch_hint([124]) == DSPARK_CONTEXT_LAYOUT_HINT
+    manager.spec_config = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(is_dspark=lambda: False, use_one_engine=lambda: True)
+    )
+    assert manager.pool_role_mismatch_hint([124]) is None
 
 
 # --- An MLA drafter that keeps its context in the unified draft cache when aggregated ---------

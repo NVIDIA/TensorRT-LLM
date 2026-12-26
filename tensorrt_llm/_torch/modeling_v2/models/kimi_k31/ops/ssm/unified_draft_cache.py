@@ -20,7 +20,8 @@ a deployment, or none, and refuses the drafter settings the cache cannot serve. 
 draft cache through the public names below (``has_standalone_draft_cache``, ``get_draft_buffers``,
 ``get_draft_block_table``, ``get_draft_history``, ...). Disaggregated serving moves the draft layers as it moves the
 target's (they share the target's page and helix layout) and checks both peers keep them alike through
-``get_draft_kv_cache_view``.
+``get_draft_kv_cache_view``; where the peers hold a DSpark drafter's layers under different roles, its refusal carries
+``pool_role_mismatch_hint``.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ import numpy as np
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
+    DSPARK_CONTEXT_LAYOUT_HINT,
     is_standalone_dspark,
 )
 from tensorrt_llm._torch.pyexecutor.conversation_activity import request_conversation_key
@@ -1490,12 +1492,35 @@ class UnifiedDraftCacheMixin:
         if local_layer_ids and all(
             lid in self._unified_draft_layer_specs for lid in local_layer_ids
         ):
-            scale = 2 if getattr(self, "_attention_cache_layout_policy", None) is not None else 1
             return [
-                scale * int(self._unified_draft_layer_specs[lid].global_layer_id)
+                self._draft_disagg_global_layer_id(self._unified_draft_layer_specs[lid])
                 for lid in local_layer_ids
             ]
         return super().get_disagg_global_layer_ids(layer_group_id)
+
+    def _draft_disagg_global_layer_id(self, spec: KVCacheLayerSpec) -> int:
+        """A draft layer's global id in disaggregated transfer."""
+        scale = 2 if getattr(self, "_attention_cache_layout_policy", None) is not None else 1
+        return scale * int(spec.global_layer_id)
+
+    def pool_role_mismatch_hint(self, global_layer_ids: Collection[int]) -> Optional[str]:
+        """What a disaggregated registration adds to its refusal when the peer holds these layers (their transfer
+        ids) under other roles than this manager, or None.
+
+        The family's DSpark drafter keeps one row per token and layer (role key); the engine's GQA drafter of the
+        ``tep`` and ``dep`` perf targets keeps K / V planes (roles key and value). A context server and a generation
+        server of different layouts meet on the draft layers, and are told the setting that makes them agree
+        (``ops/spec/dspark_config.ENV_DSPARK_CONTEXT_ROWS``).
+        """
+        if not is_standalone_dspark(getattr(self, "spec_config", None)):
+            return None
+        draft_layers = {
+            self._draft_disagg_global_layer_id(spec)
+            for spec in self._unified_draft_layer_specs.values()
+        }
+        if draft_layers.isdisjoint(int(layer) for layer in global_layer_ids):
+            return None
+        return DSPARK_CONTEXT_LAYOUT_HINT
 
     def _append_standalone_draft_layers(
         self, config: KVCacheManagerConfigPy
