@@ -396,6 +396,7 @@ accuracy/test_llm_api_pytorch.py::TestLagunaXS::test_nvfp4
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_bf16_dflash
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_fp8_dflash
 accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_nvfp4_dflash
+accuracy/test_llm_api_pytorch.py::TestLaraMini4Base::test_auto_dtype
 # DeepSeek-V4.1 DEP8 on one B300 host. The multi-node list covers two GB300 trays.
 accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_mmmu[dep8-b300] TIMEOUT (120)
 # ModelingV2 MiniMax-M3: 4 GB300 GPUs (SM103), piecewise prefill CUDA graphs.
