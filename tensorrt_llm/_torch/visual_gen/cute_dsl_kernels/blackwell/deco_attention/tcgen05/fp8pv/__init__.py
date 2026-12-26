@@ -89,13 +89,14 @@ def prepare(
     buffers: dict[str, torch.Tensor],
     lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
     qk: str = DEFAULT_QK,
 ) -> None:
     """Run the preparation of this kernel on the buffers of a call (layout); the arguments as in prep.run."""
     flags = buffers.get("split_flags")
     if flags is not None:
         flags.zero_()
-    prep.run(q, k, v, buffers, lens, comp, qk)
+    prep.run(q, k, v, buffers, lens, comp, perm, qk)
 
 
 def attention(

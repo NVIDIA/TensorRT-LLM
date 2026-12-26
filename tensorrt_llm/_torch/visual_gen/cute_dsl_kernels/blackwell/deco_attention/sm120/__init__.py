@@ -132,6 +132,7 @@ def prepare(
     pv: str,
     lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
     qk: str = DEFAULT_QK,
 ) -> dict[str, torch.Tensor]:
     """Return the buffers of the call (name -> tensor, views into the workspace), filled from raw BF16 q, k, v."""
@@ -143,7 +144,7 @@ def prepare(
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, chain.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, lens, comp)
+    kernel.prepare(q, k, v, buffers, lens, comp, perm)
     return buffers
 
 

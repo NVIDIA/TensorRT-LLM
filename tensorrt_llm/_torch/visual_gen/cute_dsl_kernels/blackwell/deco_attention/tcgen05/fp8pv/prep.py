@@ -19,20 +19,19 @@ One TVM-FFI host function per device and configuration launches the kernel chain
 chain captures into a CUDA graph; the first call of a configuration compiles its host function (the rule of a
 capture: api.py).
 
-    hot tile launches   with a hot tile: the key order of each K/V head                     common/hot_tile.py
     clear launch        zeroes the per-call words of gmax                                    basis.clear_kernel
     eigensolver launch  one CTA per basis of a (batch, head): the directions of the          basis.eig_kernel,
                         compensation terms and, with qk_smoothing, the smoothing records;    basis.eig_smooth_kernel
                         not launched with a caller's basis, or rank (0, 0) without
                         qk_smoothing
     V scan              128-key means of V (v_mean) and their largest deviation, beside the   v_pass.v_scan_kernel
-                        eigensolver
+                        eigensolver (reads V through the key permutation)
     V encode            E4M3 V minus its means (v8) and the scaled means (v_mean)            v_pass.v_encode_kernel
     Q/K pass            Hadamard rotation, NVFP4 or MXFP8 codes and compensation channels    qk_pass.qk_kernel,
-                        (q4, k4); with MXFP8 also the UE8M0 scale factors (q_sf, k_sf)       qk_pass.qk_smooth_kernel
+                        (q4, k4; K gathered through the key permutation); with MXFP8 also    qk_pass.qk_smooth_kernel
+                        the UE8M0 scale factors (q_sf, k_sf)
     encode launch       NVFP4: UE4M3 scale factors (q_sf, k_sf), score_scale and v8_scale    encode.encode_kernel,
                         MXFP8: score_scale and v8_scale                                      mxfp8_finalize_kernel
-    K swap launch       with a hot tile: the K' rows to the key order of the V pass          k_swap_kernel
 
 The clear, eigensolver and V scan launches are chained by programmatic dependent launch: the eigensolver waits for the
 clear launch, and the V scan starts beside the eigensolver CTAs and ends with a wait for them, so the plain launches
@@ -49,20 +48,6 @@ from cutlass import BFloat16, Float32, Int32, Int64
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack
 
-from ... import target
-from ...common.hot_tile import (
-    Hot,
-    HotShape,
-    hot_buffers,
-    hot_call,
-    hot_sizes,
-    hot_tile,
-    hot_views,
-    launch_k_swap,
-    launch_q_mean,
-    launch_score,
-    launch_select,
-)
 from ...constants import (
     DEFAULT_QK,
     HEAD_DIM,
@@ -71,10 +56,9 @@ from ...constants import (
     Lens,
     key_tiles,
     qk_channels,
-    qk_row_bytes,
     qk_scale_atoms,
 )
-from ...inputs import Compensation, hadamard, hadamard_t, sample_rows
+from ...inputs import Compensation, hadamard, hadamard_t
 from ...runtime import Basis, Layout, compiled, num_sms, pdl_enabled, token_pitches
 from ..prep.basis import (
     EIG_THREADS,
@@ -116,17 +100,14 @@ def _launch_chain(
     k_mean: Int64,
     k_center: Int64,
     rotation_t: Int64,
-    hot: Hot,
-    hot_args: tuple,
+    perm: Int64,
     stream: cuda.CUstream,
     config: tuple,
 ) -> None:
-    """Issue the launches of the chain of a configuration (_make_host), on the tensors and sizes of a call. hot: the
-    hot tile buffers; hot_args: the sampled Q rows of the scores, their count and the hot_sizes."""
+    """Issue the launches of the chain of a configuration (_make_host), on the tensors and sizes of a call."""
     q, k, v, rows_q, rows_k, NK, hadamard = inputs
     q4, k4, q_sf, k_sf, score_scale, v8, v_mean, v8_scale = operands
     gmax, ut_q, ut_k, q_sfv, k_sfv = scratch
-    score_rows, nscore, score_chunks, spans, span = hot_args
     QP, KP, VP = pitches
     v_grid, qgrid, egrid, v_counted = grids
     (
@@ -140,7 +121,6 @@ def _launch_chain(
         qk_dtype,
         qk_smoothing,
         head_groups,
-        with_hot,
     ) = config
     # the shape of the call, and the sizes of its launches that follow from it
     B, SQ, H = (Int32(n) for n in q.shape[:3])
@@ -152,13 +132,6 @@ def _launch_chain(
     ntiles = BH * (NB + NBK)
     min_prod = HEAD_DIM * 2.0**MIN_SCORE_LOG2
     with_lens = rows_mode is not None
-    perm = Int64(hot.perm.iterator.toint())
-    moved = Int64(hot.moved.iterator.toint())
-    shape = HotShape(B, H, SK, head_groups)
-    if with_hot:
-        launch_q_mean(hot, shape, q, SQ, QP, score_rows, nscore, stream)
-        launch_score(hot, shape, k, KP, score_chunks, stream)
-        launch_select(hot, shape, spans, span, stream)
     clear_kernel(gmax).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
     if eig:
         NQ = Int32(rows_q.shape[-1])
@@ -202,9 +175,7 @@ def _launch_chain(
         v_counted,
         lens,
         perm,
-        moved,
         with_lens,
-        with_hot,
         head_groups,
     )
     ve = v_encode_kernel(
@@ -219,9 +190,7 @@ def _launch_chain(
         v_units,
         lens,
         perm,
-        moved,
         with_lens,
-        with_hot,
         head_groups,
     )
     vs.launch(
@@ -249,12 +218,23 @@ def _launch_chain(
     tma_q = cute.nvgpu.make_tiled_tma_atom_A(
         op, _gemm_view(q), a_layout, (128, 128, 128), tiled_mma
     )
-    tma_k = cute.nvgpu.make_tiled_tma_atom_A(
-        op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
-    )
     sf_dst_q = q_sf if qk_dtype == "mxfp8" else q_sfv
     sf_dst_k = k_sf if qk_dtype == "mxfp8" else k_sfv
-    qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, sf_dst_q, sf_dst_k, gmax)
+    qk_args = (
+        tiled_mma,
+        tma_q,
+        Int64(k.iterator.toint()),
+        KP,
+        perm,
+        hadamard,
+        ut_q,
+        ut_k,
+        q4,
+        k4,
+        sf_dst_q,
+        sf_dst_k,
+        gmax,
+    )
     shape_args = (SQ, SK, H, NB, NBK, ntiles, lens)
     if qk_smoothing:
         qkp = qk_smooth_kernel(
@@ -279,16 +259,12 @@ def _launch_chain(
         encode_kernel(
             q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, BH * NBK, v8_scale, min_prod, rank
         ).launch(grid=(egrid, 1, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream)
-    if with_hot:
-        channels = qk_channels(rank, qk_dtype, mxfp8_k=target.mxfp8_mma_k())
-        row_bytes, atoms = qk_row_bytes(channels, qk_dtype), qk_scale_atoms(channels, qk_dtype)
-        launch_k_swap(hot, shape, k4, k_sf, NBK, row_bytes, atoms, stream)
 
 
 def _make_host(config: tuple) -> Callable:
     """Return the host function that launches the chain of a configuration on its `stream` argument.
 
-    config: (rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype, qk_smoothing, head_groups, hot).
+    config: (rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype, qk_smoothing, head_groups).
     head_groups: the Q heads per K/V head; k and v hold H / head_groups heads, and the eigensolver, the V scan and
     encode and the Q/K pass read their head h // head_groups for head h of q. Every operand keeps H heads.
     """
@@ -312,13 +288,6 @@ def _make_host(config: tuple) -> Callable:
         ut_q: cute.Tensor,
         q_sfv: cute.Tensor,
         k_sfv: cute.Tensor,
-        hot_q_sum: cute.Tensor,
-        hot_score: cute.Tensor,
-        hot_perm: cute.Tensor,
-        hot_moved: cute.Tensor,
-        hot_pairs: cute.Tensor,
-        hot_npairs: cute.Tensor,
-        hot_cands: cute.Tensor,
         QP: Int32,
         KP: Int32,
         VP: Int32,
@@ -327,10 +296,6 @@ def _make_host(config: tuple) -> Callable:
         egrid: Int32,
         v_counted: Int32,
         NK: Int32,
-        nscore: Int32,
-        score_chunks: Int32,
-        spans: Int32,
-        span: Int32,
         gram_weight: Float32,
         rows_k: Int64,
         ut_k: Int64,
@@ -339,7 +304,7 @@ def _make_host(config: tuple) -> Callable:
         k_mean: Int64,
         k_center: Int64,
         rotation_t: Int64,
-        score_rows: Int64,
+        perm: Int64,
         stream: cuda.CUstream,
     ):
         _launch_chain(
@@ -354,8 +319,7 @@ def _make_host(config: tuple) -> Callable:
             k_mean,
             k_center,
             rotation_t,
-            Hot(hot_q_sum, hot_score, hot_perm, hot_moved, hot_pairs, hot_npairs, hot_cands, None),
-            (score_rows, nscore, score_chunks, spans, span),
+            perm,
             stream,
             config,
         )
@@ -414,8 +378,6 @@ def scratch(
         out["k_sfv"] = (torch.bfloat16, (B, H, NBK, atoms, 512))
     if qk_smoothing:
         out["transform"] = (torch.uint8, (B, H, TRANSFORM_BYTES))
-    if hot_tile(SK):
-        out.update(hot_buffers(B, H, SK))
     return out
 
 
@@ -433,6 +395,7 @@ def run(
     buffers: dict[str, torch.Tensor],
     lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
     qk: str = DEFAULT_QK,
 ) -> None:
     """Fill the operands of a call (buffers: the buffers of the call, the layout of this package) from raw BF16 q, k, v.
@@ -443,7 +406,7 @@ def run(
     * lens: None, or the valid lengths (constants.Lens) on the device, which the kernels read in place.
     * comp: the compensation of the call (inputs.Compensation). The eigensolver reads supplied grams or samples
       rows. With a caller's basis it is not launched; with rank (0, 0) it runs only when qk_smoothing is enabled.
-    * With a hot tile (hot_call) the key scores take the default draw of sample_rows over SQ.
+    * perm: int32 [1, SK] or [B, SK] key permutation (inputs.key_order).
     """
     B, SQ, H, _ = q.shape
     SK = k.shape[1]
@@ -504,15 +467,6 @@ def run(
     k_sfv = buffers["k_sfv"] if qk == "nvfp4" else gmax
     tensors = (q, k, v, rows_q, hadamard(dev), *(buffers[n] for n in _HOST_OPERANDS))
     tensors += (gmax, ut_q, q_sfv, k_sfv)
-    hot = hot_call(lens, B, H, k.shape[2], SK)
-    nscore, score_rows_addr, score_chunks, spans, span = 0, 0, 1, 1, 0
-    if hot:
-        tensors += hot_views(buffers["hot"], B, H, SK)[:7]
-        score_rows = sample_rows(SQ, dev, rank, qk=qk)
-        nscore, score_rows_addr = score_rows.shape[0], score_rows.data_ptr()
-        score_chunks, spans, span = hot_sizes(B, k.shape[2], SK, nsm)
-    else:
-        tensors += (gmax,) * 7
     pitches = token_pitches(q, k, v)
     # the V pass computes the row offsets in a block, up to (V_BLOCK - 1) * VP, in 32 bits (v_pass.py)
     if (V_BLOCK - 1) * pitches[2] >= 2**31:
@@ -526,10 +480,6 @@ def run(
         egrid,
         v_counted,
         nk,
-        nscore,
-        score_chunks,
-        spans,
-        span,
     )
     lens_addrs = 0 if lens is None else lens.map(torch.Tensor.data_ptr)
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
@@ -548,7 +498,6 @@ def run(
         qk,
         qk_smoothing,
         H // k.shape[2],
-        hot,
     )
     values = (
         gram_weight,
@@ -559,8 +508,8 @@ def run(
         k_mean_addr,
         k_center_addr,
         rot_t_addr,
+        perm.data_ptr(),
     )
-    values += (score_rows_addr,)
 
     # the chain compiles per device and configuration (_make_host)
     def make():

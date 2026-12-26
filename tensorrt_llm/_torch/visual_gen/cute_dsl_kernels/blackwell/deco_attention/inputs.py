@@ -45,8 +45,11 @@ _token_draws = []
 # Four entries hold the Q and K orders of two cross-attention calls.
 _KEPT_ORDERS = 4
 _row_orders = []
-# Recent prefix bool masks derived from caller key_padding_mask tensors, newest first.
+# Recent prefix bool masks and int32 valid lengths derived from caller key_padding_mask tensors.
 _prefix_masks = []
+_prefix_lengths = []
+# Recent key permutations (key_order) for tagged or masked calls, newest first.
+_key_orders = []
 
 
 class Compensation(NamedTuple):
@@ -336,6 +339,104 @@ def _sample_rows(
     rows = _permutation(s, device)[:m].to(torch.int32).contiguous()
     ready = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
     return rows, ready
+
+
+@functools.cache
+def _key_order_unmasked(
+    s: int, device: torch.device
+) -> tuple[torch.Tensor, torch.cuda.Event | None]:
+    """Return the cached seed-0 random permutation [1, s] of all keys and its CUDA ready event."""
+    not_under_capture(device, f"key order of sequence length {s}")
+    perm = _permutation(s, device).to(torch.int32).unsqueeze(0).contiguous()
+    ready = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
+    return perm, ready
+
+
+def key_order(
+    seq_len_kv: int,
+    device: torch.device | str = "cuda",
+    *,
+    key_tags: torch.Tensor | None = None,
+    valid_kv_lens: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return the int32 key permutation ``perm`` for DeCo-Attention preparation.
+
+    * Shape is ``[1, seq_len_kv]`` when ``valid_kv_lens`` is ``None`` (shared across batch and
+      heads) and ``[B, seq_len_kv]`` when ``valid_kv_lens`` is provided (per batch element,
+      shared across heads).
+    * Valid keys are grouped strictly by modality tag (``tag >= 0``, ascending: ``VISUAL = 0``,
+      then ``TEXT = 1``, ``AUDIO = 2``, ``ACTION = 3``, ...) without mixing modalities, and
+      randomly ordered within each modality using the seed-0 permutation rank
+      (``torch.randperm(seq_len_kv, seed=0)``). Without ``key_tags``, all valid keys share one
+      modality.
+    * Padded keys (``pos >= valid_kv_lens[b]``, or ``tag < 0``) remain after valid keys in caller
+      order so prefix masking is preserved.
+    """
+    device = _indexed(device)
+    if key_tags is not None and key_tags.numel() != seq_len_kv:
+        raise ValueError(f"key_tags must hold {seq_len_kv} tags, got {tuple(key_tags.shape)}")
+    if seq_len_kv == 0:
+        batch = 1 if valid_kv_lens is None else valid_kv_lens.shape[0]
+        return torch.empty((batch, 0), dtype=torch.int32, device=device)
+    if key_tags is None and valid_kv_lens is None:
+        return _on_current_stream(_key_order_unmasked(seq_len_kv, device))
+    # Even a cache hit must warm the rank table needed by a subsequent CUDA graph capture.
+    rank_table = _permutation_ranks(seq_len_kv, device)
+    tags_version, lens_version = _version(key_tags), _version(valid_kv_lens)
+    cache_key = None
+    if (
+        capture_graph(device) is None
+        and (key_tags is None or tags_version is not None)
+        and (valid_kv_lens is None or lens_version is not None)
+    ):
+        cache_key = (seq_len_kv, tags_version, lens_version, device)
+        cached = _cached_lookup(_key_orders, (key_tags, valid_kv_lens), cache_key, device)
+        if cached is not None:
+            return cached
+    rank = _on_current_stream(rank_table)
+    if key_tags is None:
+        assert valid_kv_lens is not None
+        clamped = valid_kv_lens.to(device=device, dtype=torch.int32).clamp(0, seq_len_kv)
+        pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
+        keys = torch.where(pos < clamped[:, None], rank[None], seq_len_kv)
+    else:
+        # Pack (tag, seed-0 rank) into int64 so modalities stay disjoint in ascending tag order
+        # while keys within each modality (visual, text, audio, ...) are shuffled by rank.
+        tags64 = key_tags.to(device=device, dtype=torch.int64).reshape(-1)
+        rank64 = rank.to(torch.int64)
+        pad_tag = 1 << 62
+        keys = torch.where(tags64 >= 0, (tags64.clamp(max=(1 << 31) - 1) << 31) | rank64, pad_tag)[
+            None
+        ]
+        if valid_kv_lens is not None:
+            clamped = valid_kv_lens.to(device=device, dtype=torch.int32).clamp(0, seq_len_kv)
+            pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
+            keys = torch.where(pos < clamped[:, None], keys, pad_tag + 1)
+    perm = torch.argsort(keys, dim=-1, stable=True).to(torch.int32).contiguous()
+    if cache_key is not None:
+        _cached_store(_key_orders, _KEPT_ORDERS, (key_tags, valid_kv_lens), cache_key, perm, device)
+    return perm
+
+
+def prefix_lengths(tokens: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Return int32 ``[B]`` valid prefix counts from ``tokens``, cached by mask identity/version."""
+    device = _indexed(device)
+    mask_version = _version(tokens)
+    cache_key = None
+    if capture_graph(device) is None and mask_version is not None:
+        cache_key = (mask_version, device)
+        cached = _cached_lookup(_prefix_lengths, (tokens,), cache_key, device)
+        if cached is not None:
+            return cached
+    if cache_key is not None:
+        # Keep a version counter so downstream caches (key_order) can hit under inference_mode.
+        with torch.inference_mode(False):
+            lengths = (
+                tokens.clone().to(device=device, dtype=torch.bool).sum(dim=1, dtype=torch.int32)
+            )
+        _cached_store(_prefix_lengths, _KEPT_DRAWS, (tokens,), cache_key, lengths, device)
+        return lengths
+    return tokens.to(device=device, dtype=torch.bool).sum(dim=1, dtype=torch.int32)
 
 
 @functools.cache
