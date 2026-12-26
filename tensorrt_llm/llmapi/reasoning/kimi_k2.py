@@ -23,6 +23,7 @@ from .registry import register_reasoning_parser
 @register_reasoning_parser("kimi_k2", model_types=('kimi_k2', ))
 @register_reasoning_parser("kimi_k25",
                            reasoning_at_start=True,
+                           prefilled_reasoning_start=True,
                            model_types=('kimi_k25', ))
 class KimiK2ReasoningParser(DeepSeekR1Parser):
     """Reasoning parser for Kimi-K2 and Kimi-K2.5 models.
@@ -53,6 +54,7 @@ class KimiK2ReasoningParser(DeepSeekR1Parser):
     def __init__(self,
                  *,
                  reasoning_at_start: bool = False,
+                 prefilled_reasoning_start: bool = False,
                  chat_template_kwargs: Optional[dict[str, Any]] = None) -> None:
         # For Kimi-K2.5: chat template defaults to thinking mode unless
         # thinking=False is explicitly passed. Override reasoning_at_start
@@ -62,6 +64,7 @@ class KimiK2ReasoningParser(DeepSeekR1Parser):
             if thinking is False:
                 reasoning_at_start = False
         super().__init__(reasoning_at_start=reasoning_at_start,
+                         prefilled_reasoning_start=prefilled_reasoning_start,
                          chat_template_kwargs=chat_template_kwargs)
         self.tool_section_start = "<|tool_calls_section_begin|>"
 

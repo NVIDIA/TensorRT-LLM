@@ -14,6 +14,7 @@
 # limitations under the License.
 """Contract tests for the per-model serving-extension registry."""
 
+import json
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -100,9 +101,28 @@ class TestRequiredToolChoiceDispatch:
 
 
 class TestStructuredOutputDispatch:
-    @pytest.mark.parametrize("parser", ["nemotron-v3", "nano-v3"])
-    @pytest.mark.parametrize("thinking", [False, True, None])
-    def test_nemotron_prefilled_reasoning_boundary(self, parser, thinking):
+    @pytest.mark.parametrize(
+        "parser,kwargs,prefix",
+        [
+            ("nemotron-v3", {"enable_thinking": False}, None),
+            ("nemotron-v3", {"enable_thinking": True}, ""),
+            ("nemotron-v3", None, "<think>"),
+            ("nano-v3", {"enable_thinking": False}, None),
+            ("nano-v3", {"enable_thinking": True}, ""),
+            ("nano-v3", None, "<think>"),
+            ("deepseek-r1", None, ""),
+            ("kimi_k25", None, ""),
+            ("glm47", {"enable_thinking": True}, ""),
+            ("deepseek_v41", {"thinking": True}, ""),
+            ("poolside_v1", {"thinking": True, "enable_thinking": True}, ""),
+        ],
+    )
+    def test_prefilled_reasoning_boundary(self, parser, kwargs, prefix):
+        """The constraint starts after the reasoning block and opens it only if the prompt did not.
+
+        `prefix` is what the reply writes before its reasoning. None means the prompt closed the
+        block, so the constraint holds from the first token.
+        """
         import xgrammar
 
         from tensorrt_llm.serve.openai_protocol import (
@@ -111,39 +131,46 @@ class TestStructuredOutputDispatch:
             _response_format_to_guided_decoding_params,
         )
 
-        kwargs = None if thinking is None else {"enable_thinking": thinking}
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="regex", regex="answer"),
             structured_output_format=ReasoningParserFactory.structured_output_format(parser),
             chat_template_kwargs=kwargs,
         )
         assert params is not None
-        if thinking is False:
+        if prefix is None:
             assert params.regex == "answer" and params.structural_tag is None
-        else:
-            assert params.structural_tag is not None
-            tokenizer = xgrammar.TokenizerInfo(
-                [bytes([i]) for i in range(256)] + [b"<EOS>"], stop_token_ids=[256]
+            return
+        assert params.structural_tag is not None
+        tokenizer = xgrammar.TokenizerInfo(
+            [bytes([i]) for i in range(256)] + [b"<EOS>"], stop_token_ids=[256]
+        )
+        grammar = xgrammar.GrammarCompiler(tokenizer).compile_structural_tag(params.structural_tag)
+        matcher = xgrammar.GrammarMatcher(grammar)
+        assert matcher.accept_string(f"{prefix}thought</think>answer") and matcher.accept_token(256)
+        matcher.reset()
+        assert not matcher.accept_string(f"{prefix}thought</think>other")
+        if prefix:
+            # Until the server resolves the rendered prompt, the constraint opens the block.
+            resp_params = _response_format_text_config_to_guided_decoding_params(
+                SimpleNamespace(type="json_schema", schema_={"type": "object"}),
+                structured_output_format=ReasoningParserFactory.structured_output_format(parser),
             )
-            grammar = xgrammar.GrammarCompiler(tokenizer).compile_structural_tag(
-                params.structural_tag
-            )
-            matcher = xgrammar.GrammarMatcher(grammar)
-            prefix = "" if thinking is True else "<think>"
-            assert matcher.accept_string(f"{prefix}thought</think>answer") and matcher.accept_token(
-                256
-            )
-            matcher.reset()
-            assert not matcher.accept_string(f"{prefix}thought</think>other")
-            if thinking is None:
-                resp_params = _response_format_text_config_to_guided_decoding_params(
-                    SimpleNamespace(type="json_schema", schema_={"type": "object"}),
-                    structured_output_format=ReasoningParserFactory.structured_output_format(
-                        parser
-                    ),
-                )
-                assert resp_params is not None and resp_params.structural_tag is not None
-                assert '"begin":"<think>"' in resp_params.structural_tag
+            assert resp_params is not None and resp_params.structural_tag is not None
+            assert '"begin":"<think>"' in resp_params.structural_tag
+            return
+        # The prompt opened the block. A reply that opens it again is still allowed.
+        matcher.reset()
+        assert matcher.accept_string("<think>thought</think>answer") and matcher.accept_token(256)
+        # The parser splits the allowed reply the same way, streamed or not.
+        result = ReasoningParserFactory.create_reasoning_parser(parser, kwargs).parse(
+            "thought</think>answer"
+        )
+        assert (result.reasoning_content, result.content) == ("thought", "answer")
+        streaming = ReasoningParserFactory.create_reasoning_parser(parser, kwargs)
+        deltas = [streaming.parse_delta(c) for c in "thought</think>answer"]
+        deltas.append(streaming.finish())
+        assert "".join(d.reasoning_content for d in deltas) == "thought"
+        assert "".join(d.content for d in deltas) == "answer"
 
     @pytest.mark.parametrize("thinking", [False, True, None])
     def test_ergo_constraint_starts_where_the_content_starts(self, thinking):
@@ -250,18 +277,18 @@ class TestStructuredOutputDispatch:
             assert json.loads(params.structural_tag)["format"]["type"] == "sequence"
 
     @pytest.mark.parametrize(
-        "reasoning_parser,reasoning,rendered_prompt,expect_tag",
+        "reasoning_parser,reasoning,rendered_prompt,expect_tag,begin",
         [
-            ("kimi_k31", {"effort": "none"}, None, False),
-            ("kimi_k31", {"effort": "high"}, None, True),
-            ("kimi_k31", None, "<|open|>response<|sep|>", False),
-            ("kimi_k31", {"effort": "none"}, "<|open|>think<|sep|>", True),
-            ("deepseek_v4", {"effort": "none"}, None, False),
-            ("deepseek-r1", {"effort": "none"}, None, True),
+            ("kimi_k31", {"effort": "none"}, None, False, None),
+            ("kimi_k31", {"effort": "high"}, None, True, None),
+            ("kimi_k31", None, "<|open|>response<|sep|>", False, None),
+            ("kimi_k31", {"effort": "none"}, "<|open|>think<|sep|>", True, None),
+            ("deepseek_v4", {"effort": "none"}, None, False, None),
+            ("deepseek-r1", {"effort": "none"}, None, True, ""),
         ],
     )
     def test_responses_preprocess_forwards_thinking_kwargs(
-        self, monkeypatch, reasoning_parser, reasoning, rendered_prompt, expect_tag
+        self, monkeypatch, reasoning_parser, reasoning, rendered_prompt, expect_tag, begin
     ) -> None:
         import asyncio
         from unittest.mock import AsyncMock
@@ -295,6 +322,10 @@ class TestStructuredOutputDispatch:
         assert guided is not None
         assert (guided.structural_tag is not None) is expect_tag
         assert bool(guided.json_object) is (not expect_tag)
+        if begin is not None:
+            # The template opened the reasoning block, so the constraint does not open it again.
+            tag = json.loads(guided.structural_tag)
+            assert tag["format"]["elements"][0]["begin"] == begin
         if not expect_tag:
             parser = ReasoningParserFactory.create_reasoning_parser(
                 reasoning_parser,
@@ -1270,13 +1301,13 @@ class TestOpenAIChatIntegration:
         assert "guided_decoding_backend='llguidance'" in response.json()["message"]
 
     @pytest.mark.parametrize(
-        "reasoning_parser,prompt,expect_tag,request_thinking",
+        "reasoning_parser,prompt,expect_tag,request_thinking,begin",
         [
-            ("kimi_k31", "<|open|>think<|sep|>", True, False),
-            ("kimi_k31", "<|open|>response<|sep|>", False, True),
-            ("glm47", "<think>", True, False),
-            ("glm47", "<think></think>", False, True),
-            ("deepseek-r1", "<think>", True, False),
+            ("kimi_k31", "<|open|>think<|sep|>", True, False, None),
+            ("kimi_k31", "<|open|>response<|sep|>", False, True, None),
+            ("glm47", "<think>", True, False, ""),
+            ("glm47", "<think></think>", False, True, None),
+            ("deepseek-r1", "<think>", True, False, ""),
         ],
     )
     def test_response_format_uses_prompt_resolved_thinking(
@@ -1287,6 +1318,7 @@ class TestOpenAIChatIntegration:
         prompt,
         expect_tag,
         request_thinking,
+        begin,
     ) -> None:
         from unittest.mock import AsyncMock
 
@@ -1314,6 +1346,10 @@ class TestOpenAIChatIntegration:
         assert guided is not None
         assert (guided.structural_tag is not None) is expect_tag
         assert bool(guided.json_object) is (not expect_tag)
+        if begin is not None:
+            # The prompt opened the reasoning block, so the constraint does not open it again.
+            tag = json.loads(guided.structural_tag)
+            assert tag["format"]["elements"][0]["begin"] == begin
 
 
 def _chat_request(**overrides):
