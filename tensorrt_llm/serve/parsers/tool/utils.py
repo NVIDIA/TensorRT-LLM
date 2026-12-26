@@ -4,6 +4,7 @@
 import itertools
 import json
 import re
+import sys
 from json import JSONDecodeError, JSONDecoder
 from typing import Any, Dict, Iterator, Optional
 from urllib.parse import unquote
@@ -80,8 +81,12 @@ def is_complete_json(input_str: str) -> bool:
 # cycle, or fanning out, still resolve in bounded time.
 _MAX_REFS_FOLLOWED = 32
 
+# Combinators can add several levels between two reference hops.
+_MAX_SCHEMA_DEPTH = 64
+
 # A JSON pointer token that indexes an array (RFC 6901, section 4).
 _ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
+_MAX_INDEX_DIGITS = len(str(sys.maxsize))
 
 
 def _resolve_local_ref(ref: Any, root: Any) -> Any:
@@ -118,6 +123,9 @@ def _resolve_local_ref(ref: Any, root: Any) -> Any:
             # and out-of-range indices name nothing.
             if not _ARRAY_INDEX.fullmatch(token):
                 return None
+            # Bound the decimal conversion by the largest possible list index.
+            if len(token) > _MAX_INDEX_DIGITS:
+                return None
             index = int(token)
             if index >= len(node):
                 return None
@@ -128,10 +136,12 @@ def _resolve_local_ref(ref: Any, root: Any) -> Any:
 
 
 # Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/function_call/utils.py
-def infer_type_from_json_schema(
-        schema: Dict[str, Any],
-        root: Optional[Dict[str, Any]] = None,
-        _refs_followed: Optional[Iterator[int]] = None) -> Optional[str]:
+def infer_type_from_json_schema(schema: Dict[str, Any],
+                                root: Optional[Dict[str, Any]] = None,
+                                _refs_followed: Optional[Iterator[int]] = None,
+                                *,
+                                raw_value: Optional[str] = None,
+                                _depth: int = 0) -> Optional[str]:
     """Infer the primary type of a parameter from JSON Schema.
 
     Supports complex JSON Schema structures including:
@@ -145,26 +155,36 @@ def infer_type_from_json_schema(
     - properties: inferred as object type
     - items: inferred as array type
 
-    Returns None when the schema gives no type.
+    A caller can supply the raw value to distinguish null from a string
+    in a mixed enum. Returns None when the schema gives no type.
     """
-    if not isinstance(schema, dict):
+    if _depth >= _MAX_SCHEMA_DEPTH or not isinstance(schema, dict):
         return None
     if _refs_followed is None:
         _refs_followed = itertools.count()
 
-    if "type" in schema:
-        type_value = schema["type"]
-        if isinstance(type_value, str):
-            return type_value
-        elif isinstance(type_value, list) and type_value:
-            non_null_types = [t for t in type_value if t != "null"]
-            if non_null_types:
-                return non_null_types[0]
-            return "string"
+    def infer(branch: Any) -> Optional[str]:
+        return infer_type_from_json_schema(branch,
+                                           root,
+                                           _refs_followed,
+                                           raw_value=raw_value,
+                                           _depth=_depth + 1)
+
+    enum = schema.get("enum")
+    declared = schema.get("type")
+    nullable = declared is None or (isinstance(declared, list)
+                                    and "null" in declared)
+    if (raw_value == "null" and isinstance(enum, list) and None in enum
+            and "null" not in enum and nullable):
+        return "null"
+
+    if isinstance(declared, str):
+        return declared
+    if isinstance(declared, list) and declared:
+        return next((t for t in declared if t != "null"), "string")
 
     if "$ref" in schema and next(_refs_followed) < _MAX_REFS_FOLLOWED:
-        inferred_type = infer_type_from_json_schema(
-            _resolve_local_ref(schema["$ref"], root), root, _refs_followed)
+        inferred_type = infer(_resolve_local_ref(schema["$ref"], root))
         if inferred_type:
             return inferred_type
 
@@ -173,8 +193,7 @@ def infer_type_from_json_schema(
         types = []
         if isinstance(schemas, list):
             for sub_schema in schemas:
-                inferred_type = infer_type_from_json_schema(
-                    sub_schema, root, _refs_followed)
+                inferred_type = infer(sub_schema)
                 if inferred_type:
                     types.append(inferred_type)
         if types:
@@ -184,11 +203,11 @@ def infer_type_from_json_schema(
                 return "string"
             return types[0]
 
-    if "enum" in schema and isinstance(schema["enum"], list):
-        if not schema["enum"]:
+    if isinstance(enum, list):
+        if not enum:
             return "string"
         enum_types = set()
-        for value in schema["enum"]:
+        for value in enum:
             if value is None:
                 enum_types.add("null")
             elif isinstance(value, bool):
@@ -208,9 +227,16 @@ def infer_type_from_json_schema(
         return "string"
 
     if "allOf" in schema and isinstance(schema["allOf"], list):
+        # A properties or items hint cannot override an explicit string
+        # constraint. Check the constraint before following other branches.
+        for branch in schema["allOf"]:
+            declared = branch.get("type") if isinstance(branch, dict) else None
+            if isinstance(declared, list):
+                declared = [t for t in declared if t != "null"]
+            if declared == "string" or declared == ["string"]:
+                return "string"
         for sub_schema in schema["allOf"]:
-            inferred_type = infer_type_from_json_schema(sub_schema, root,
-                                                        _refs_followed)
+            inferred_type = infer(sub_schema)
             if inferred_type and inferred_type != "string":
                 return inferred_type
         return "string"
