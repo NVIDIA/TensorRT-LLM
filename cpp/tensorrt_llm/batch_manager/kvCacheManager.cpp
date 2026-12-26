@@ -67,7 +67,13 @@ SizeType32 getMaterializedUniqueTokenCountForReuse(
     VecUniqueTokens const& uniqueTokens, tensorrt_llm::batch_manager::LlmRequest const& llmRequest)
 {
     auto const totalUniqueTokenCount = static_cast<SizeType32>(uniqueTokens.size());
-    if (llmRequest.getContextRemainingLength() > 0)
+    // Disaggregated generation-only requests receive materialized prompt KV via cache transfer
+    // without advancing contextCurrentPosition; once transmission completes (or generation
+    // runs), all tokens up to totalUniqueTokenCount are materialized.
+    bool const isDisaggGenWithMaterializedKv = llmRequest.isGenerationOnlyRequest()
+        && (llmRequest.isDisaggGenerationTransmissionComplete() || llmRequest.isGenerationInProgressState()
+            || llmRequest.isGenerationToCompleteState() || llmRequest.isGenerationCompleteState());
+    if (!isDisaggGenWithMaterializedKv && llmRequest.getContextRemainingLength() > 0)
     {
         return std::min(totalUniqueTokenCount, llmRequest.getContextCurrentPosition());
     }
@@ -2671,6 +2677,7 @@ std::pair<SizeType32, std::vector<KVCacheBlock::IdType>> WindowBlockManager::sto
         auto const bid = block->getBlockId();
         auto const existing = node->getValue(mWindowSize);
 
+        bool const isFullKey = static_cast<SizeType32>(blockKey.uniqueTokens.size()) == mTokensPerBlock;
         if (existing.has_value())
         {
             // Trie slot already occupied (block previously stored by this or another sequence).
@@ -2679,6 +2686,15 @@ std::pair<SizeType32, std::vector<KVCacheBlock::IdType>> WindowBlockManager::sto
             TLLM_LOG_DEBUG("%s::storeBlocks - Block %d: slot occupied by %d, skipping", mLogPrefix.c_str(), bid,
                 (*existing)->getBlockId());
             prevBlock = *existing;
+        }
+        else if (!isFullKey && block->isFull() && block->getLookupNode() != nullptr)
+        {
+            // Never detach and demote an already-cached full block into a shorter partial trie node
+            // (e.g., when a request that reused full blocks is cancelled before prefill advances,
+            // or when an incomplete multi-window VSWA request stops mid-block for this window).
+            TLLM_LOG_DEBUG("%s::storeBlocks - Block %d: preserving attached full block instead of demoting to partial",
+                mLogPrefix.c_str(), bid);
+            prevBlock = block;
         }
         else
         {
@@ -3061,17 +3077,11 @@ std::vector<KVCacheBlock::IdType> WindowBlockManager::storeBlocksForReuse(
     auto constexpr beamIdx = 0;
     auto const& uniqueTokens = llmRequest->getUniqueTokens(beamIdx);
 
-    // Respect chunked prefill: getUsableUniqueTokenCountForReuse caps at
-    // contextCurrentPosition when prefill is not yet complete.  storeBlocks already
-    // handles trie slots that are already occupied (skips re-insertion and still pins
-    // existing blocks when pinBlocks=true), so callers can invoke storeBlocksForReuse
-    // regardless of whether earlier blocks are already in the trie.  See
-    // storeContextBlocks for the legacy-test fallback used when contextCurrentPosition==0.
+    // Respect chunked prefill and cancellation before prefill: do NOT fall back to
+    // uniqueTokens.size() - 1 when contextCurrentPosition == 0, as cancelling a cold
+    // request before prefill (or a disaggregated generation-only request before KV
+    // transfer completes) would publish uncomputed KV blocks into the global radix cache.
     auto usableUniqueTokenCount = getUsableUniqueTokenCountForReuse(uniqueTokens, *llmRequest);
-    if (usableUniqueTokenCount == 0 && llmRequest->getContextCurrentPosition() == 0 && !uniqueTokens.empty())
-    {
-        usableUniqueTokenCount = static_cast<SizeType32>(uniqueTokens.size()) - 1;
-    }
     if (isRecurrentState())
     {
         usableUniqueTokenCount = std::min(
@@ -3121,12 +3131,8 @@ std::optional<KVCacheBlock::IdType> WindowBlockManager::releaseBlocks(
                 sequence.getRequestId());
         }
         auto const& uniqueTokens = llmRequest->getUniqueTokens(/*beamIdx=*/0);
-        // Respect chunked prefill (see storeContextBlocks for detail + legacy-test fallback).
-        SizeType32 usableUniqueTokenCount = getUsableUniqueTokenCountForReuse(uniqueTokens, *llmRequest);
-        if (usableUniqueTokenCount == 0 && llmRequest->getContextCurrentPosition() == 0 && !uniqueTokens.empty())
-        {
-            usableUniqueTokenCount = static_cast<SizeType32>(uniqueTokens.size()) - 1;
-        }
+        // Respect chunked prefill and cancellation before prefill (see storeBlocksForReuse).
+        SizeType32 const usableUniqueTokenCount = getUsableUniqueTokenCountForReuse(uniqueTokens, *llmRequest);
         auto blockedUniqueTokens = chopVectorIntoBlocks<UniqueToken>(
             uniqueTokens, usableUniqueTokenCount, mTokensPerBlock, /*allowPartial=*/true);
         auto blockKeys = buildBlockKeys(blockedUniqueTokens, *llmRequest);
