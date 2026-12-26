@@ -198,10 +198,14 @@ goes in `mm_processor_kwargs.fps`. Each `mm_processor_kwargs` option above can
 be given directly or in `videos_kwargs`, and both spellings give the same cache
 key. As in HF, a `videos_kwargs` mapping keeps other direct options, such as
 `do_resize`, from applying to videos, and the cache key keeps that difference.
-A clip that arrives already sampled keeps its frames: the options apply
-to encoded videos and to complete clips, which hold every source frame in
-order or carry neither a source frame count nor source indices. A decoded clip
-has no media cap.
+
+A decoded clip has no media cap. Consecutive source indices starting at zero
+are sampled over the delivered duration, even when the clip ends early.
+Sparse clips keep their frames by default. With sampling enabled, an explicit
+`num_frames` or `fps` target or a clip exceeding `max_frames` runs the model's
+rule on the available frames. A rate uses the source duration. For example,
+selecting positions 0 and 2 from source frames 0, 30 and 60 preserves source
+indices 0 and 60 for timestamps.
 
 A rate needs the source clock. A decoded clip whose record has neither FPS nor
 duration keeps its frames under a rate target; the HF rule of the Qwen3-VL

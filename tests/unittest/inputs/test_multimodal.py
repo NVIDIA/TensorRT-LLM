@@ -167,6 +167,95 @@ def test_encoded_and_decoded_videos_share_one_frame_plan(model: str) -> None:
     assert plan_video_frames(component, sampler, off, VideoSource(90, 30.0), 10) == uniform
 
 
+@pytest.mark.parametrize("target", [{"num_frames": 6}, {"fps": 1}])
+@pytest.mark.parametrize("nested", [False, True])
+def test_sparse_video_target_preserves_source_timing(target: dict, nested: bool) -> None:
+    component, sampler = _declared_video_rule("qwen3")
+    indices = [0, 5, 16, 29, 41, 55, 60, 72, 83, 99, 107, 119]
+    record = {"total_num_frames": 120, "fps": 20, "frames_indices": indices}
+    clip = VideoData(np.arange(12).reshape(12, 1, 1, 1), record)
+    options = {"videos_kwargs": target} if nested else target
+
+    frames, prepared = prepare_video_inputs([clip], options, component, sampler)
+
+    scope = prepared["videos_kwargs"] if nested else prepared
+    assert scope["do_sample_frames"] is False
+    positions = [0, 2, 4, 7, 9, 11]
+    assert frames[0].reshape(-1).tolist() == positions
+    metadata = scope["video_metadata"][0]
+    assert metadata["frames_indices"] == [indices[i] for i in positions]
+    assert (metadata["total_num_frames"], metadata["fps"]) == (120, 20)
+    assert clip.metadata["frames_indices"] == indices
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, 768),
+        ({"max_frames": 8}, 8),
+        ({"max_frames": 800}, 800),
+        ({"do_sample_frames": False, "num_frames": 8}, 800),
+    ],
+)
+def test_long_sparse_video_frame_cap(options: dict, expected: int) -> None:
+    component, sampler = _declared_video_rule("qwen3")
+    indices = list(range(0, 16000, 20))
+    record = {"total_num_frames": 16000, "fps": 20, "frames_indices": indices}
+    clip = VideoData(torch.arange(800).reshape(800, 1, 1, 1), record)
+
+    frames, prepared = prepare_video_inputs([clip], options, component, sampler)
+
+    positions = np.linspace(0, 799, expected).round().astype(int).tolist()
+    assert frames[0].flatten().tolist() == positions
+    assert prepared["video_metadata"][0]["frames_indices"] == [indices[i] for i in positions]
+
+
+@pytest.mark.parametrize("options, expected", [({}, 8), ({"fps": 3}, 12)])
+def test_truncated_prefix_uses_only_delivered_duration(options: dict, expected: int) -> None:
+    component, sampler = _declared_video_rule("qwen3")
+    record = {"total_num_frames": 600, "duration": 30, "frames_indices": list(range(80))}
+    clip = VideoData(np.arange(80).reshape(80, 1, 1, 1), record)
+
+    frames, prepared = prepare_video_inputs([clip], options, component, sampler)
+
+    positions = np.linspace(0, 79, expected).round().astype(int).tolist()
+    assert frames[0].reshape(-1).tolist() == positions
+    metadata = prepared["video_metadata"][0]
+    assert metadata["frames_indices"] == positions
+    assert (metadata["total_num_frames"], metadata["fps"], metadata["duration"]) == (600, 20, 30)
+
+
+def test_mixed_decoded_clips_plan_each_timeline_separately() -> None:
+    component, sampler = _declared_video_rule("qwen3")
+    record = {"total_num_frames": 600, "fps": 20}
+    pixels = [torch.tensor(i) for i in range(80)]
+    sparse = VideoData(pixels[:10], {**record, "frames_indices": list(range(0, 600, 60))})
+    prefix = VideoData(pixels[:40], {**record, "frames_indices": list(range(40))})
+    legacy = VideoData(pixels, record)
+
+    frames, prepared = prepare_video_inputs([sparse, prefix, legacy], {}, component, sampler)
+
+    assert frames[0] is sparse.frames and frames[2] is legacy.frames
+    assert [int(frame) for frame in frames[1]] == [0, 13, 26, 39]
+    assert prepared["video_metadata"][0]["frames_indices"] == sparse.metadata["frames_indices"]
+    assert prepared["video_metadata"][1]["frames_indices"] == [0, 13, 26, 39]
+
+
+@pytest.mark.parametrize("total, fps", [(48, 30), (90, 24)])
+def test_sparse_clip_keeps_loader_selection_and_padding(total: int, fps: int) -> None:
+    component, sampler = _declared_video_rule("glm5-next")
+    select = bind_video_frame_plan(component, sampler, VideoSamplingSpec(fps=3))
+    assert select is not None
+    indices = select(total, fps, 32)
+    record = {"total_num_frames": total, "fps": fps, "frames_indices": indices}
+    clip = VideoData(np.array(indices).reshape(-1, 1, 1, 1), record)
+
+    frames, prepared = prepare_video_inputs([clip], {"fps": 3}, component, sampler)
+
+    assert frames[0] is clip.frames
+    assert prepared["video_metadata"][0]["frames_indices"] == indices
+
+
 def test_float_step_rule_keeps_its_own_frame_count() -> None:
     from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
 
