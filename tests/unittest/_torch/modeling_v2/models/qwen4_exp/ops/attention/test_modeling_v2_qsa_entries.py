@@ -3,10 +3,10 @@
 """GPU tests for the QSA attention entries the FP8 ModelCores run (`qsa_paged_index_store__stable_jit`,
 `qsa_paged_kv_store__stable_jit`, `qsa_paged_sparse_gqa__stable_jit` and their kernels in
 `qsa_triton_kernels__stable_jit`, the CuTe decode and prefill kernels, the decode prologue, the
-index split plan, the draft-extend rows, the fp8 page widening and the spec-step metadata): every
-certified cell against the entry's `reference` over the engine's paged state, plus the stable-JIT
-kernels against the shared launchers, captured stores, and the kernels without cells against the
-family's."""
+index split plan, the draft-extend rows, the draft-step advance, the fp8 page widening and the
+spec-step metadata): every certified cell against the entry's `reference` over the engine's paged
+state, plus the stable-JIT kernels against the shared launchers, captured stores, and the kernels
+without cells against the family's."""
 
 import math
 import zlib
@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
+    triton_qsa_decode_token_mapping,
     triton_qsa_generation_token_mapping,
 )
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
@@ -38,6 +39,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (  # 
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.draft_continue_rows__decode import (  # noqa: E501
     draft_continue_select,
     draft_rows_gather,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_draft_step_advance__decode import (  # noqa: E501
+    qsa_draft_step_advance,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_fp8_pages_to_bf16__prefill import (  # noqa: E501
     qsa_fp8_pages_to_bf16 as _f2b_op,
@@ -1087,6 +1091,55 @@ def _check_draft_continue_select(cell, monkeypatch) -> None:
     check(out, accepted, vectors)
 
 
+def _check_draft_step_advance(cell, monkeypatch) -> None:
+    """Bitwise `kv_lens += 1` then the shared one-row mapping (lengths only without
+    `refresh`, the mapping untouched), eager and replayed on new lengths."""
+    n, refresh = cell.spec["n"], cell.spec["refresh"]
+    g = torch.Generator(device=DEV).manual_seed(_seed(cell.why))
+
+    def operands():
+        kv = torch.randint(1, 300000, (n,), generator=g, device=DEV, dtype=torch.int32)
+        seq = torch.ones(n + 2, device=DEV, dtype=torch.int32)
+        mapping = tuple(
+            torch.full((n + 4,), -9, device=DEV, dtype=dt)
+            for dt in (torch.int32, torch.int64, torch.int32, torch.int32)
+        )
+        return kv, seq, mapping
+
+    def copy(ops):
+        return ops[0].clone(), ops[1].clone(), tuple(t.clone() for t in ops[2])
+
+    def composed(kv, seq, mapping):
+        kv += 1
+        if refresh:
+            triton_qsa_decode_token_mapping(
+                kv_lens=kv, seq_lens=seq[:n], request_indices=mapping[0],
+                logical_positions=mapping[1], sequence_lengths=mapping[2],
+                visible_blocks=mapping[3], compress_ratio=4,
+            )  # fmt: skip
+
+    def check(got, want):
+        assert torch.equal(got[0], want[0]), "the KV lengths"
+        for a, b in zip(got[2], want[2]):
+            assert torch.equal(a, b), "the row mapping"
+
+    a = operands()
+    b, c = copy(a), copy(a)
+    qsa_draft_step_advance(a[0], a[1], a[2], 4, refresh)
+    composed(*b)
+    qsa_draft_step_advance.reference(c[0], c[1], c[2], 4, refresh)
+    check(a, b)
+    check(a, c)
+    s, fresh = operands(), operands()
+    want = copy(fresh)
+    _captured(
+        lambda: qsa_draft_step_advance(s[0], s[1], s[2], 4, refresh),
+        lambda: s[0].copy_(fresh[0]),
+    )
+    composed(*want)
+    check(s, want)
+
+
 def _check_draft_rows_gather(cell, monkeypatch) -> None:
     """Bitwise `index_select` of strided and one-column row operands, eager and replayed."""
     rows, widths = cell.spec["rows"], cell.spec["widths"]
@@ -1940,6 +1993,7 @@ _ENTRIES = (
      _check_draft_continue_select),
     (draft_rows_gather, certified_cells(draft_rows_gather, DRAFT_ROWS_GATHER_TARGET_CELLS),
      _check_draft_rows_gather),
+    (qsa_draft_step_advance, qsa_draft_step_advance.CELLS, _check_draft_step_advance),
     (_sgc_op, _sgc_op.CELLS, _check_sparse_gqa_splitk),
     (_sgg_op, _sgg_op.CELLS, _check_sparse_gqa_grouped),
     (_tkc_op, certified_cells(_tkc_op, TOPK_EXPAND_CLUSTER_TARGET_CELLS),

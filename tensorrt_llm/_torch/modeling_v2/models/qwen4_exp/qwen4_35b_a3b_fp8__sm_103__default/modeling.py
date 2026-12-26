@@ -279,6 +279,7 @@ from ..common import pool as _pool
 from ..common import vision as _vision
 from ..common import weight_table as _weight_table
 from ..ops.attention.draft_continue_rows__decode import draft_continue_select, draft_rows_gather
+from ..ops.attention.qsa_draft_step_advance__decode import DraftStepAdvance
 from ..ops.attention.qsa_fp8_pages_to_bf16__prefill import qsa_fp8_pages_to_bf16
 from ..ops.attention.qsa_index_scores_cute__prefill import qsa_index_scores_prefill
 from ..ops.attention.qsa_index_scores_cute__prefill import supports as _index_scores_cute_supports
@@ -981,13 +982,20 @@ def _ssm_state_dtype(model_config: ModelConfig) -> torch.dtype | None:
 
 def _runtime_hooks() -> RuntimeHooks:
     """Step-loop hooks of the fast paths: one execution stream, steady decode prepare, packed spec
-    RNG uploads, and one-launch verify prologue."""
+    RNG uploads, one-launch verify prologue, and one launch for the KV lengths and the QSA row
+    mapping between draft steps (`draft_step_advance`).
+
+    On a disaggregated generation server the first token of a received request goes out with the
+    pass's transfer flush, after the first decode step is launched (`defer_disagg_first_token_flush`)."""
     return RuntimeHooks(
         loop_on_execution_stream=True,
         decode_prologue=SpecStepMetadataPrologue(),
         steady_decode_prepare=True,
         pack_spec_rng_uploads=True,
-        qsa=QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True),
+        defer_disagg_first_token_flush=True,
+        qsa=QsaRuntimePolicy(
+            steady_decode=True, steady_replay_gap=True, draft_step_advance=DraftStepAdvance()
+        ),
     )
 
 

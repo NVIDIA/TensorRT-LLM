@@ -292,6 +292,7 @@ from ..common import pool as _pool
 from ..common import vision as _vision
 from ..common import weight_table as _weight_table
 from ..ops.attention.draft_continue_rows__decode import draft_continue_select, draft_rows_gather
+from ..ops.attention.qsa_draft_step_advance__decode import DraftStepAdvance
 from ..ops.attention.qsa_fp8_pages_to_bf16__prefill import qsa_fp8_pages_to_bf16
 from ..ops.attention.qsa_index_scores_cute__prefill import qsa_index_scores_prefill
 from ..ops.attention.qsa_index_scores_cute__prefill import supports as _index_scores_cute_supports
@@ -1019,14 +1020,22 @@ def _runtime_hooks() -> RuntimeHooks:
     Disaggregated serving writes KV to the generation pool with batched copy-engine copies
     (`kv_fabric_write`) instead of one transfer-agent operation per page. Qwen4's KV fragments are
     above the writer's 64 KiB average-size gate. Peers without fabric handles stay on the transfer
-    agent, and `TRTLLM_KV_FABRIC_WRITE=0` turns the writer off."""
+    agent, and `TRTLLM_KV_FABRIC_WRITE=0` turns the writer off.
+
+    On a disaggregated generation server the first token of a received request goes out with the
+    pass's transfer flush, after the first decode step is launched (`defer_disagg_first_token_flush`).
+    Between draft steps, one launch advances the KV lengths and the QSA row mapping
+    (`draft_step_advance`)."""
     return RuntimeHooks(
         loop_on_execution_stream=True,
         decode_prologue=SpecStepMetadataPrologue(),
         steady_decode_prepare=True,
         pack_spec_rng_uploads=True,
         kv_fabric_write=True,
-        qsa=QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True),
+        defer_disagg_first_token_flush=True,
+        qsa=QsaRuntimePolicy(
+            steady_decode=True, steady_replay_gap=True, draft_step_advance=DraftStepAdvance()
+        ),
     )
 
 

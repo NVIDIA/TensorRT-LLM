@@ -57,6 +57,7 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
     QSA_SIDE_PLANES,
     Qwen4ExpHybridCacheManager,
 )
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import QsaRuntimePolicy
 from tensorrt_llm._torch.speculative.interface import (
     prepare_attn_metadata_for_draft_replay,
     restore_attn_metadata_after_draft_replay,
@@ -2581,3 +2582,43 @@ def test_qsa_draft_table_replays_the_refreshed_draft_pages(monkeypatch) -> None:
 
     torch.testing.assert_close(target_seen, target_slots)
     torch.testing.assert_close(draft_seen, draft_slots)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("takes", [None, False, True], ids=["no_policy", "declines", "takes"])
+def test_qsa_advance_spec_decode_step_runs_the_model_update_or_its_own(monkeypatch, takes) -> None:
+    """``advance_spec_decode_step`` hands the step to ``qsa_policy.draft_step_advance``. With
+    no policy, or when the policy declines, it adds 1 to the KV lengths and runs
+    ``update_for_spec_dec()``, as the draft loop did before."""
+    md = _qsa_metadata_with_draft(monkeypatch, draft_layout=None)
+    updates = []
+    monkeypatch.setattr(
+        QSAAttentionMetadata, "update_for_spec_dec", lambda self: updates.append("own")
+    )
+    monkeypatch.setattr(
+        TrtllmAttentionMetadata, "update_for_spec_dec", lambda self: updates.append("base")
+    )
+    monkeypatch.setattr(
+        TrtllmAttentionMetadata, "on_update_kv_lens", lambda self: updates.append("base_kv")
+    )
+    calls = []
+
+    def advance(metadata, batch_size, *, refresh_mapping):
+        calls.append((metadata, batch_size, refresh_mapping))
+        return takes
+
+    if takes is not None:
+        md.qsa_policy = QsaRuntimePolicy(draft_step_advance=advance)
+    md.kv_lens_cuda = torch.tensor([32, 40, 48], dtype=torch.int32, device="cuda")
+
+    md.advance_spec_decode_step(2, refresh_mapping=False)
+
+    if takes is not None:
+        assert calls == [(md, 2, False)]
+    if takes:
+        # the model wrote the lengths; the metadata runs only the host statements
+        assert md.kv_lens_cuda.tolist() == [32, 40, 48]
+        assert updates == ["base", "base_kv"]
+    else:
+        assert md.kv_lens_cuda.tolist() == [33, 41, 48]
+        assert updates == ["own"]
