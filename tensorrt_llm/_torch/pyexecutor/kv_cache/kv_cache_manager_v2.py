@@ -18,6 +18,7 @@ import hashlib
 import math
 import os
 import sys
+import time
 import weakref
 from collections import OrderedDict, defaultdict, deque
 from contextlib import AbstractContextManager
@@ -184,6 +185,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from ..scheduler.prefix_wait_planner import MIN_GAIN_BLOCKS
 from .dkv import Dkv, PeerRegion, make_dkv, map_peer_regions
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
@@ -961,6 +963,206 @@ class _PrefixWindowRetention:
             window.handle.drop()
         self._windows.clear()
         self._index.clear()
+
+
+# Each pin holds about one window of every windowed layer group.
+_MAX_FORK_PINS = 16
+# Pins take at most 1/8 of the slots of each life cycle over all live cache levels; requests keep the rest.
+_FORK_PIN_SHARE = 8
+# A pin stays a minute after its last use, so siblings that arrive soon after still find it.
+_FORK_PIN_GRACE_S = 60.0
+
+
+@dataclass(slots=True, eq=False)
+class _ForkPin:
+    cache: _KVCache
+    key: bytes | None
+    point: int
+    last_use: float
+    # The (owner request id, depth) entries that lead to this pin.
+    aliases: set[tuple[int, int]] = field(default_factory=set)
+
+
+class _ForkWindows:
+    """Pin the sliding windows at the depths where context requests fork from a shared prefix.
+
+    A pin is a suspended cache matched to such a depth. Its pages can move to a lower tier.
+    """
+
+    def __init__(
+        self,
+        tokens_per_block: int,
+        backoff: int,
+        limits: Callable[[], tuple[int, int]],
+        hold: Callable[[LlmRequest, int], _KVCache],
+        remote_failed: Callable[[], bool],
+    ) -> None:
+        self._block = tokens_per_block
+        self._backoff = backoff
+        # The most pins and pinned prefix tokens. Read them once per pass: pools can grow.
+        self._limits_of = limits
+        self._limits: tuple[int, int] | None = None
+        self._hold = hold
+        # A failed remote level unlinks its pages from the radix tree, pinned pages too.
+        self._remote_failed_of = remote_failed
+        self._remote_failed = False
+        # Owner request id -> depths to pin once the owner has computed them.
+        self._pending: dict[int, set[int]] = {}
+        # (owner request id, depth) -> pin; owners that share the windows share one pin.
+        self._pins: dict[tuple[int, int], _ForkPin] = {}
+        # The live pins, oldest first. A pin outlives the owners that led to it.
+        self._live: list[_ForkPin] = []
+        # Prefix key at the depth of each live pin -> that pin.
+        self._keys: dict[bytes, _ForkPin] = {}
+        # Owner request id -> depths that no pin can hold.
+        self._gone: dict[int, set[int]] = {}
+
+    def _depth(self, fork: int) -> int:
+        # A request that leaves the prefix at `fork` claims this depth after its match backoff.
+        return max(0, fork - self._backoff) // self._block * self._block
+
+    def _ready(self, point: int, committed: int) -> bool:
+        # A match at `point` also needs the backoff tokens after it.
+        return point + self._backoff <= committed // self._block * self._block
+
+    def _bounds(self) -> tuple[int, int]:
+        if self._limits is None:
+            self._limits = self._limits_of()
+        return self._limits
+
+    def note_claim(self, req: LlmRequest, kv_cache: _KVCache) -> None:
+        """At the fresh first-chunk claim of a context request, find its pin and its fork."""
+        block = self._block
+        claimed = kv_cache.num_committed_tokens
+        if self._keys and claimed >= block:
+            key = kv_cache._get_committed_prefix_key(claimed // block * block)
+            pin = self._keys.get(key) if key is not None else None
+            if pin is not None:
+                pin.last_use = time.monotonic()
+        matched = kv_cache._get_num_reusable_tokens_before_pruning()
+        depth = self._depth(matched)
+        # The claim stops far short of its match, so the request computes the windows at its fork.
+        if (
+            matched - claimed >= MIN_GAIN_BLOCKS * block
+            and claimed < depth
+            and matched < req.prompt_len
+        ):
+            self._pending.setdefault(req.py_request_id, set()).add(depth)
+
+    def on_commit(self, req: LlmRequest, end: int) -> None:
+        """Pin the pending depths of ``req`` that its committed ``end`` tokens cover."""
+        pending = self._pending.get(req.py_request_id)
+        if not pending:
+            return
+        for point in sorted(p for p in pending if self._ready(p, end)):
+            pending.discard(point)
+            self._pin(req, point)
+        if not pending:
+            del self._pending[req.py_request_id]
+
+    def request_pin(self, owner: LlmRequest, num_tokens: int, claim: bool = False) -> bool:
+        """Pin the windows at the first ``num_tokens`` of ``owner``; False if no pin can hold them.
+
+        A waiter gets the pin when ``owner`` computes them; a ``claim`` in this pass only if computed.
+        """
+        point = self._depth(num_tokens)
+        rid = owner.py_request_id
+        if not 0 < point < owner.prompt_len or point in self._gone.get(rid, ()):
+            return False
+        pin = self._pins.get((rid, point))
+        if pin is not None:
+            pin.last_use = time.monotonic()
+            return True
+        max_pins, max_tokens = self._bounds()
+        if point > max_tokens or max_pins == 0:
+            self._gone.setdefault(rid, set()).add(point)
+            return False
+        if not self._ready(point, owner.context_current_position):
+            if claim:
+                # The request claims the live window of the owner in this pass.
+                return False
+            self._pending.setdefault(rid, set()).add(point)
+            return True
+        return self._pin(owner, point) is not None
+
+    def _pin(self, req: LlmRequest, point: int) -> _ForkPin | None:
+        self._drop_unlinked_pins()
+        max_pins, max_tokens = self._bounds()
+        if point > max_tokens or max_pins == 0:
+            return None
+        rid = req.py_request_id
+        cache = self._hold(req, point)
+        if cache.num_committed_tokens < point:
+            cache.close()
+            self._gone.setdefault(rid, set()).add(point)
+            return None
+        now = time.monotonic()
+        key = cache._get_committed_prefix_key(point)
+        same = self._keys.get(key) if key is not None else None
+        if same is not None:
+            # The pin of another owner already holds these windows.
+            cache.close()
+            same.last_use = now
+            self._add_alias(rid, point, same)
+            return same
+        live = self._live
+        while live and (
+            len(live) >= max_pins or sum(pin.point for pin in live) + point > max_tokens
+        ):
+            self._release(min(live, key=lambda p: p.last_use))
+        pin = _ForkPin(cache, key, point, now)
+        live.append(pin)
+        self._add_alias(rid, point, pin)
+        if key is not None:
+            self._keys[key] = pin
+        return pin
+
+    def _add_alias(self, rid: int, point: int, pin: _ForkPin) -> None:
+        self._pins[(rid, point)] = pin
+        pin.aliases.add((rid, point))
+
+    def _release(self, pin: _ForkPin) -> None:
+        self._live.remove(pin)
+        for alias in pin.aliases:
+            if self._pins.get(alias) is pin:
+                del self._pins[alias]
+        if pin.key is not None and self._keys.get(pin.key) is pin:
+            del self._keys[pin.key]
+        pin.cache.close()
+
+    def _drop_unlinked_pins(self) -> None:
+        # Pins can hold pages of the failed level, which left the radix tree; the limits counted it.
+        if not self._remote_failed and self._remote_failed_of():
+            self._remote_failed = True
+            self._limits = None
+            for pin in list(self._live):
+                self._release(pin)
+
+    def begin_pass(self) -> None:
+        """At the start of a prefix wait pass, reread the limits and release the idle pins."""
+        self._drop_unlinked_pins()
+        self._limits = None
+        deadline = time.monotonic() - _FORK_PIN_GRACE_S
+        for pin in [pin for pin in self._live if pin.last_use < deadline]:
+            self._release(pin)
+
+    def forget(self, request_id: int) -> None:
+        self._pending.pop(request_id, None)
+        self._gone.pop(request_id, None)
+        for pin in self._live:
+            for alias in [alias for alias in pin.aliases if alias[0] == request_id]:
+                pin.aliases.discard(alias)
+                if self._pins.get(alias) is pin:
+                    del self._pins[alias]
+
+    def clear(self) -> None:
+        for pin in self._live:
+            pin.cache.close()
+        self._live.clear()
+        self._pins.clear()
+        self._keys.clear()
+        self._pending.clear()
+        self._gone.clear()
 
 
 _TOKEN_WORD_BYTES = 8
@@ -3370,9 +3572,13 @@ class KVCacheManagerV2(BaseResourceManager):
     _enable_kv_pool_rebalance: bool = False
 
     _prefix_windows: _PrefixWindowRetention | None = None
+    _fork_windows: _ForkWindows | None = None
 
-    def enable_prefix_window_retention(self) -> None:
-        """Limit stale windows on a context worker that publishes its prompt."""
+    def enable_prefix_window_retention(self, pin_fork_windows: bool = False) -> None:
+        """Limit stale windows on a context worker that publishes its prompt.
+
+        ``pin_fork_windows`` also keeps the windows where its context requests fork.
+        """
         if (
             self.enable_block_reuse
             and self._can_publish_block_reuse
@@ -3385,6 +3591,69 @@ class KVCacheManagerV2(BaseResourceManager):
             self._prefix_windows = _PrefixWindowRetention(
                 self.tokens_per_block, self._swa_endpoint_rewind
             )
+            mapping = self.mapping
+            # Pins follow the requests and the clock of this rank: no use where ranks share a schedule.
+            # A pinned page can move down but never drops, so pins need a lasting level below the GPU.
+            if (
+                pin_fork_windows
+                and self._has_windowed_layer_groups
+                and self.can_share_inflight_prefix
+                and self._has_durable_tier_below_gpu
+                and self.num_locality_domains == 1
+                and mapping.pp_size == 1
+                and mapping.cp_size == 1
+                and (mapping.enable_attention_dp or mapping.tp_size == 1)
+            ):
+                self._fork_windows = _ForkWindows(
+                    self.tokens_per_block,
+                    self.reuse_match_backoff,
+                    self._fork_pin_limits,
+                    self._hold_prefix,
+                    lambda: self.impl.any_remote_level_failed,
+                )
+
+    def _fork_pin_limits(self) -> tuple[int, int]:
+        """The most fork pins and pinned prefix tokens that keep each life cycle within its share."""
+        slots: dict[int, int] = defaultdict(int)
+        remote_failed = self.impl.any_remote_level_failed
+        for level, tier in enumerate(self.impl.cache_tier_list):
+            # A failed remote level keeps its slot count but takes no more pages.
+            if remote_failed and tier == CacheTier.REMOTE:
+                continue
+            stats = self.impl.get_storage_statistics(level)
+            for life_cycle, group in enumerate(self.impl.get_life_cycle_pool_group_indices(level)):
+                slots[life_cycle] += int(stats[group].total)
+        windows = self._get_windowed_layer_group_sizes()
+        pins = _MAX_FORK_PINS
+        for life_cycle, window in windows.items():
+            # A pin holds the window and the block that it ends in.
+            blocks = ceil_div(window, self.tokens_per_block) + 1
+            pins = min(pins, slots[life_cycle] // _FORK_PIN_SHARE // blocks)
+        full = [count for life_cycle, count in slots.items() if life_cycle not in windows]
+        tokens = min(full, default=0) * self.tokens_per_block // _FORK_PIN_SHARE
+        return pins, tokens
+
+    def _hold_prefix(self, req: LlmRequest, num_tokens: int) -> _KVCache:
+        """A suspended cache matched to the first ``num_tokens`` of ``req``'s prompt."""
+        tokens = self._context_reuse_tokens(req, num_tokens)
+        cache = self.impl.create_kv_cache(
+            ReuseScope(lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt)),
+            tokens,
+            expected_prompt_length=len(tokens),
+        )
+        # A pin is not a request: its match is no reuse.
+        cache.discard_pending_stats()
+        return cache
+
+    def begin_prefix_wait_pass(self) -> None:
+        """Release the idle fork-window pins and read their limits again (once per planner pass)."""
+        if self._fork_windows is not None:
+            self._fork_windows.begin_pass()
+
+    def hold_prefix_for_claim(self, owner: LlmRequest, num_tokens: int) -> None:
+        """Keep the windows at ``owner``'s first ``num_tokens``, which a request claims in this pass."""
+        if self._fork_windows is not None:
+            self._fork_windows.request_pin(owner, num_tokens, claim=True)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -10076,11 +10345,15 @@ class KVCacheManagerV2(BaseResourceManager):
         called when :attr:`can_share_inflight_prefix`. Where only the SWA window
         at a context chunk end reaches the radix tree (SWA branch snapshots, see
         :meth:`_record_branch_snapshot_point`), ``owner`` ends a chunk at the
-        block-aligned depth. Returns False when that is no longer possible.
+        block-aligned depth. With fork-window pins, a pin keeps the windows at
+        that depth once ``owner`` computes them. Returns False when that is no
+        longer possible.
         """
-        if not self._record_branch_snapshots:
-            return True
-        return self._add_waiter_snapshot_point(owner, num_tokens)
+        if self._record_branch_snapshots:
+            return self._add_waiter_snapshot_point(owner, num_tokens)
+        if self._fork_windows is not None:
+            return self._fork_windows.request_pin(owner, num_tokens)
+        return True
 
     def _add_waiter_snapshot_point(self, owner: LlmRequest, point: int) -> bool:
         """Add the block-aligned ``point`` to ``owner``'s snapshot points.
@@ -10545,6 +10818,14 @@ class KVCacheManagerV2(BaseResourceManager):
                 kv_cache.stop_committing()
             else:
                 self._record_branch_snapshot_point(req, kv_cache, num_lookup_tokens)
+                if (
+                    self._fork_windows is not None
+                    and num_lookup_tokens is not None
+                    and req.is_context_only_request
+                    and not req.is_dummy_request
+                    and not self.is_estimating_kv_cache
+                ):
+                    self._fork_windows.note_claim(req, kv_cache)
 
             # The core stages the cached-token level attribution when it takes the reuse match and
             # commits it with the rest of this sequence's stats. Only the cases the core cannot see
@@ -14179,6 +14460,8 @@ class KVCacheManagerV2(BaseResourceManager):
             # TODO: On a disaggregated prefill server, pass is_end=True for
             # the last context chunk to improve performance.
             kv_cache.commit(tokens)
+            if self._fork_windows is not None:
+                self._fork_windows.on_commit(request, commit_end)
         keep_committing = self._can_commit_generation_blocks(request)
         if request.context_remaining_length == 0 and not keep_committing:
             kv_cache.stop_committing()
@@ -14514,6 +14797,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self.conversation_manager.finish_request(request)
         if self._waiter_snapshot_points is not None:
             self._waiter_snapshot_points.pop(request.py_request_id, None)
+        if self._fork_windows is not None:
+            self._fork_windows.forget(request.py_request_id)
         self._allocated_draft_lens.pop(request.py_request_id, None)
         self._retained_generation_allocations.pop(request.py_request_id, None)
         if self._reserves_disagg_completion:
@@ -15019,6 +15304,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self.conversation_manager.clear()
         if self._prefix_windows is not None:
             self._prefix_windows.clear()
+        if self._fork_windows is not None:
+            self._fork_windows.clear()
         if self._waiter_snapshot_points is not None:
             self._waiter_snapshot_points.clear()
         self.impl.shutdown()
@@ -16487,6 +16774,9 @@ class KVCacheManagerV2(BaseResourceManager):
             RuntimeError: Native ownership or transition state is invalid.
         """
         self.validate_sleep_config(mode)
+        if self._fork_windows is not None:
+            # Pins are open caches whose pages a release would have to keep.
+            self._fork_windows.clear()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         retiring = []
         if not discard and retiring_padding_ids is not None:
@@ -16524,6 +16814,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError("KV cache is already asleep with a different restore mode")
             return
         self.validate_sleep_config(mode)
+        if self._fork_windows is not None:
+            self._fork_windows.clear()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         if discard and any(
             not self.impl.is_stats_excluded(req_id) or cache.num_committed_tokens != 0
@@ -16624,6 +16916,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self.conversation_manager.clear()
         if self._prefix_windows is not None:
             self._prefix_windows.clear()
+        if self._fork_windows is not None:
+            self._fork_windows.clear()
 
     def forward_hot_reload_keep_cache_support(self) -> Optional[str]:
         """Return None when a hot reload can keep this manager's prefix cache, else why not."""

@@ -42,7 +42,9 @@ class PrefixWaitPlanner:
     The owner is asked to make the shared depth reusable
     (``KVCacheManagerV2.request_prefix_snapshot``); once it has, the waiting
     request's reuse probe finds the prefix and it is admitted. A request waits
-    at most ``MAX_WAIT_PASSES`` passes in total.
+    at most ``MAX_WAIT_PASSES`` passes in total. A request whose probe already
+    reaches most of an owner's prefix does not wait. The cache manager can keep
+    that prefix until the request claims it (``hold_prefix_for_claim``).
 
     Prefixes are compared by chained digests of ``PREFIX_UNIT_BLOCKS``-block
     units of the prompt, seeded with the request's reuse scope. Multimodal
@@ -52,7 +54,8 @@ class PrefixWaitPlanner:
     the same requests take the same decisions and spend the same wait budget.
 
     Owned by :class:`KVCacheV2Scheduler`, which calls :meth:`plan` once per
-    pass and :meth:`add_owner` for each context request it admits.
+    pass and :meth:`add_owner` for each context request it admits. Each pass
+    starts with ``KVCacheManagerV2.begin_prefix_wait_pass``.
     """
 
     def __init__(self, kv_cache_manager) -> None:
@@ -77,6 +80,7 @@ class PrefixWaitPlanner:
         scheduler admits that request ahead of it.
         """
         self._drop_finished_owners()
+        self._kv_cache_manager.begin_prefix_wait_pass()
         waiting: Dict[int, Optional[int]] = {}
         wait_passes: Dict[int, int] = {}
         # Candidates of this pass that do not wait, by each of their digests.
@@ -229,6 +233,9 @@ class PrefixWaitPlanner:
         if limit is not None:
             reusable = min(reusable, limit)
         if shared - reusable < self._min_gain_tokens:
+            if owner.py_request_id in self._owners:
+                # The request claims the prefix later in this pass: keep the owner's windows there.
+                self._kv_cache_manager.hold_prefix_for_claim(owner, shared)
             return None
         if not self._kv_cache_manager.request_prefix_snapshot(owner, shared):
             return None

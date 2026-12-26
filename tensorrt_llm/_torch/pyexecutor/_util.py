@@ -5499,7 +5499,8 @@ def _arm_kv_cache_fast_paths(manager, model) -> None:
     if hooks.limit_per_layer_block_offsets:
         manager.limit_per_layer_block_offsets = True
     if hooks.retain_prefix_windows:
-        manager.enable_prefix_window_retention()
+        manager.enable_prefix_window_retention(
+            pin_fork_windows=hooks.pin_fork_windows)
 
 
 def _honours_guaranteed_no_evict(

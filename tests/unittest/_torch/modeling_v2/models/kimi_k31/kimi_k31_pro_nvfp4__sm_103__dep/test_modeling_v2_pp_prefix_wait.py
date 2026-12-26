@@ -27,6 +27,7 @@ def test_pp_prefix_wait_search_preserves_owner_choice_and_depth():
         probe_context_reuse=lambda req: 0,
         context_reuse_claim_limit=lambda req: None,
         request_prefix_snapshot=lambda owner, depth: calls.append((owner, depth)) or True,
+        hold_prefix_for_claim=lambda owner, depth: None,
     )
     original = PrefixWaitPlanner(manager)
     bounded = PrefixWaitPlanner(manager)
@@ -76,6 +77,8 @@ def test_pp_prefix_wait_planner_holds_owner_until_commit_and_skips_short_uncache
 
         probe_context_reuse = staticmethod(probe_reuse)
         context_reuse_claim_limit = staticmethod(lambda req: None)
+        begin_prefix_wait_pass = staticmethod(lambda: None)
+        hold_prefix_for_claim = staticmethod(lambda owner, depth: None)
         _add_waiter_snapshot_point = KVCacheManagerV2._add_waiter_snapshot_point
         _merge_waiter_snapshot_points = KVCacheManagerV2._merge_waiter_snapshot_points
         request_prefix_snapshot = KVCacheManagerV2.request_prefix_snapshot
