@@ -839,3 +839,21 @@ class TestRMSNormCUDAvsTriton:
         output_triton = norm_triton(x, z=z)
 
         torch.testing.assert_close(output_triton, output_ref, rtol=1e-2, atol=1e-2)
+
+
+@skip_no_cuda
+@pytest.mark.no_xdist
+def test_layer_norm_row_offset_past_int32():
+    """(M - 1) * stride_row = 131087 * 16384 passes INT32_MAX: the last rows of
+    X and Y are read and written at int64 offsets."""
+    M, N = 131088, 16384
+    free, _ = torch.cuda.mem_get_info()
+    if free < 10e9:
+        pytest.skip(f"needs 10 GB of free GPU memory, {free / 1e9:.1f} GB free")
+    torch.manual_seed(0)
+    x = torch.randn(M, N, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(N, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(N, dtype=torch.bfloat16, device="cuda")
+    out, _, _ = layernorm_gated._layer_norm_fwd(x, weight, bias, 1e-6)
+    expected = F.layer_norm(x[-4:].float(), (N,), weight.float(), bias.float(), 1e-6)
+    torch.testing.assert_close(out[-4:].float(), expected, rtol=2e-2, atol=2e-2)
