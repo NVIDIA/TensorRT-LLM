@@ -347,6 +347,8 @@ l0_b200:
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2LoRA::test_lora_v2
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2LoRA::test_lora_multi_adapter_v2
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2LoRA::test_lora_chunked_prefill
+  - kv_cache/test_async_prefix_onboarding_e2e.py::test_async_prefix_onboarding_matches_admission_onboarding[overlap]
+  - kv_cache/test_async_prefix_onboarding_e2e.py::test_async_prefix_onboarding_matches_admission_onboarding[no_overlap]
   # ------------- KV Cache Iteration Stats ---------------
   - kv_cache/test_kv_cache_iteration_stats.py::TestKvCacheIterationStats::test_cold_start
   - kv_cache/test_kv_cache_iteration_stats.py::TestKvCacheIterationStats::test_partial_block_reuse

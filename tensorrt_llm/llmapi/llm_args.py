@@ -7996,6 +7996,18 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "Set to 0 to disable prefetch. Only effective with KV cache manager v2 and block reuse enabled."
     )
 
+    enable_async_prefix_onboarding: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Copy the reusable prefix of a waiting context request from the host "
+        "or disk tier to the GPU before admission. The copies run in chunks "
+        "on a side stream, so running generation requests do not wait for "
+        "them. Requires KV cache manager v2, block reuse and a host or disk "
+        "tier. Has no effect with attention data parallelism, pipeline or "
+        "context parallelism, a remote cache level, locality domains or KV "
+        "pool rebalance.")
+
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     fp8_context_mla_kv_len_cap: Optional[int] = Field(
         default=None,

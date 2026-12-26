@@ -1654,6 +1654,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 req_state_value == self._encoder_init_state_value
                 or req_state_value == self._context_init_state_value
             ):
+                if getattr(req, "py_async_prefix_onboarding_hold", False) is True:
+                    # The executor is copying this request's lower-tier prefix to the
+                    # GPU on a side stream (AsyncPrefixOnboarder); it waits until done.
+                    req_it += 1
+                    continue
                 # Defer to phase 2 so gen PEFT budget is settled first.
                 pending_ctx.append(req)
                 pending_ctx_index[req.py_request_id] = req_it
