@@ -166,7 +166,12 @@ from ..llm_request import (
     ATTENTION_DP_DUMMY_REQUEST_ID,
     LlmRequest,
     LlmRequestState,
+    find_mm_aligned_boundary_below,
     get_draft_token_length,
+    get_mm_bidirectional_runs,
+    get_mm_item_prompt_start,
+    get_mm_items_for_chunk,
+    mm_boundary_splits_run,
     rewind_context_after_cache_drop,
 )
 from ..resource_manager import (
@@ -9391,6 +9396,17 @@ class KVCacheManagerV2(BaseResourceManager):
         limit = end // self.tokens_per_block * self.tokens_per_block
         return None if limit == kv_cache.num_committed_tokens else limit
 
+    def _mm_bidirectional_reuse_limit(self, req: LlmRequest, kv_cache: _KVCache) -> int | None:
+        """If the locally claimed prefix ends inside a bidirectional MM run,
+        return the largest block-aligned boundary before that run (or 0); else None."""
+        committed = kv_cache.num_committed_tokens
+        if committed <= 0 or req.is_disagg_generation_init_state:
+            return None
+        runs = get_mm_bidirectional_runs(req)
+        if not runs or not mm_boundary_splits_run(runs, committed):
+            return None
+        return find_mm_aligned_boundary_below(runs, committed, 0, self.tokens_per_block)
+
     def _context_reuse_tokens(
         self, req: LlmRequest, reuse_limit: int | None = None
     ) -> Sequence[TokenIdExt]:
@@ -9443,6 +9459,11 @@ class KVCacheManagerV2(BaseResourceManager):
         point = _swa_branch_snapshot_point(
             divergence, num_lookup_tokens, reused, req.prompt_len, self._ledger_tokens_per_block
         )
+        if point is not None:
+            runs = get_mm_bidirectional_runs(req)
+            if runs and mm_boundary_splits_run(runs, point):
+                clipped = find_mm_aligned_boundary_below(runs, point, reused, self.tokens_per_block)
+                point = clipped if clipped > reused else None
         # A fresh lookup replaces the point of an earlier lookup of this request.
         # Points requested by waiting requests (request_prefix_snapshot) may
         # already be in the list, so they are merged back in.
@@ -9496,8 +9517,8 @@ class KVCacheManagerV2(BaseResourceManager):
         The point is also kept apart from the request, so that whatever rewrites
         ``expect_snapshot_points`` later (a fresh lookup's branch point, or a
         recurrent-state manager's per-pass placement) merges it back in with
-        :meth:`_merge_waiter_snapshot_points`. Returns False when the point is
-        not inside ``owner``'s prompt or not past the context ``owner`` has
+        :meth:`_merge_waiter_snapshot_points`. Returns False when the point splits a bidirectional MM run, is
+        not inside ``owner``'s prompt, or is not past the context ``owner`` has
         computed or holds pages for: a chunk already allocated (an in-flight
         chunk, or one grown under SWA scratch reuse whose forward was skipped)
         cannot end at the point any more.
@@ -9508,6 +9529,9 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(owner.py_request_id)
         if kv_cache is not None:
             allocated_end = max(allocated_end, kv_cache.capacity - self._kv_alloc_extra_tokens)
+        runs = get_mm_bidirectional_runs(owner)
+        if runs and mm_boundary_splits_run(runs, point):
+            return False
         if not allocated_end < point < owner.prompt_len:
             return False
         if self._waiter_snapshot_points is None:
@@ -9704,16 +9728,24 @@ class KVCacheManagerV2(BaseResourceManager):
                     and not self.is_draft
                     else 0
                 )
-                while (
-                    window_limit := self._mixed_precision_reuse_limit(req, kv_cache, back_off)
-                ) is not None:
+                while True:
+                    window_limit = self._mixed_precision_reuse_limit(req, kv_cache, back_off)
+                    mm_limit = self._mm_bidirectional_reuse_limit(req, kv_cache)
+                    if window_limit is None and mm_limit is None:
+                        break
+                    rematch_limit = (
+                        mm_limit
+                        if window_limit is None
+                        else (window_limit if mm_limit is None else min(window_limit, mm_limit))
+                    )
                     self._remove_kv_cache(req.py_request_id)
-                    tokens = self._context_reuse_tokens(req, window_limit)
+                    tokens = self._context_reuse_tokens(req, rematch_limit)
                     num_lookup_tokens = len(tokens)
                     kv_cache = create(tokens)
                     if kv_cache is None:
                         return None
-                    back_off = 0
+                    if window_limit is not None:
+                        back_off = 0
                 if locality_domain_id is not None:
                     # Only localized placement has a domain to honor; the non-localized
                     # path leaves locality_domain_id None and has nothing to check.
@@ -10551,6 +10583,12 @@ class KVCacheManagerV2(BaseResourceManager):
             self._completion_waiter = req.py_request_id
             self._completion_waiter_seq = req.py_arrival_seq
 
+    def is_completion_waiter(self, req: LlmRequest) -> bool:
+        """Whether ``req`` currently holds a completion-reservation admission gate."""
+        return (
+            self._reserves_completion or self._reserves_disagg_completion
+        ) and self._completion_waiter == req.py_request_id
+
     def _release_completion_waiter(self, req: LlmRequest) -> None:
         if self._completion_waiter == req.py_request_id:
             self._completion_waiter = None
@@ -11314,6 +11352,9 @@ class KVCacheManagerV2(BaseResourceManager):
         limit = self.context_reuse_claim_limit(req)
         if limit is not None:
             end = min(end, limit)
+        runs = get_mm_bidirectional_runs(req)
+        if runs and mm_boundary_splits_run(runs, end):
+            end = find_mm_aligned_boundary_below(runs, end, local_end, self.tokens_per_block)
         if end <= local_end:
             self.kv_connector_manager.release_prefix_reservation(req)
             return
@@ -11487,20 +11528,20 @@ class KVCacheManagerV2(BaseResourceManager):
         chunk_end = min(local_end + req.context_chunk_size, req.prompt_len)
         if offered_end <= local_end or offered_end < chunk_end:
             return True
-        end = self._shifted_chunk_end(req, offered_end)
-        if end <= offered_end:
+        ends = self._shifted_chunk_ends(req, offered_end, load_async=offer.load_async)
+        if not ends:
             return True
-        target = self._served_prefix_capacity(req, end)
         pre_cap = kv_cache.capacity
-        if target <= pre_cap:
-            return True
-        grown = kv_cache.resize(target)
-        if not grown:
-            return False
-        if req.py_ctx_pre_resize_cap is None:
-            # As in `_resize_for_served_prefix`: a revert must undo this growth.
-            req.py_ctx_pre_resize_cap = pre_cap
-        return True
+        for end in ends:
+            target = self._served_prefix_capacity(req, end)
+            if target <= pre_cap:
+                return True
+            if kv_cache.resize(target):
+                if req.py_ctx_pre_resize_cap is None:
+                    # As in `_resize_for_served_prefix`: a revert must undo this growth.
+                    req.py_ctx_pre_resize_cap = pre_cap
+                return True
+        return False
 
     def _connector_may_serve(self, req: LlmRequest) -> bool:
         """Whether the connector is allowed to serve a prefix for ``req``."""
@@ -11615,7 +11656,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         position = local_end
         if offered_end > local_end:
-            fitted = self._reserve_connector_prefix(req, kv_cache, local_end, offered_end)
+            fitted = self._reserve_connector_prefix(
+                req, kv_cache, local_end, offered_end, load_async=load_async
+            )
             if fitted is not None:
                 position, chunk_size = fitted
                 self._mark_connector_prefix_populated(req, position, chunk_size)
@@ -11699,7 +11742,13 @@ class KVCacheManagerV2(BaseResourceManager):
             kv_cache.record_connector_reuse(start, end)
 
     def _reserve_connector_prefix(
-        self, req: LlmRequest, kv_cache, local_end: int, offered_end: int
+        self,
+        req: LlmRequest,
+        kv_cache,
+        local_end: int,
+        offered_end: int,
+        *,
+        load_async: bool = False,
     ) -> Optional[Tuple[int, int]]:
         """Fit ``[local_end, offered_end)`` into this iteration's allocation.
 
@@ -11711,7 +11760,8 @@ class KVCacheManagerV2(BaseResourceManager):
         allocation, which is why that arm needs a fallback.
         """
         tokens_per_block = self.tokens_per_block
-        chunk_end = min(local_end + req.context_chunk_size, req.prompt_len)
+        scheduler_chunk = req.context_chunk_size
+        chunk_end = min(local_end + scheduler_chunk, req.prompt_len)
 
         candidates = []
         if offered_end < chunk_end:
@@ -11721,7 +11771,10 @@ class KVCacheManagerV2(BaseResourceManager):
             # exactly leaves the forward pass nothing to compute unless the
             # window moves. With an admission-time answer,
             # `cover_admission_offer` has normally grown the pages already.
-            candidates.append((offered_end, self._shifted_chunk_end(req, offered_end)))
+            for shifted_end in self._shifted_chunk_ends(
+                req, offered_end, require_ready_mm=True, load_async=load_async
+            ):
+                candidates.append((offered_end, shifted_end))
             # Fall back to the largest whole-block prefix the pages that already
             # exist can hold while still leaving a chunk to compute. Whole
             # blocks because that is the granularity a connector transfers in.
@@ -11731,19 +11784,109 @@ class KVCacheManagerV2(BaseResourceManager):
         for position, end in candidates:
             if position <= local_end or end <= position:
                 continue
+            if not self._is_connector_window_valid(
+                req, position, end, scheduler_chunk, load_async=load_async
+            ):
+                continue
             if self._resize_for_served_prefix(req, kv_cache, position, end):
                 return position, end - position
         return None
 
-    def _shifted_chunk_end(self, req: LlmRequest, offered_end: int) -> int:
-        """End of the scheduled chunk once a served prefix moves its start to `offered_end`."""
+    @staticmethod
+    def _is_connector_window_valid(
+        req: LlmRequest,
+        position: int,
+        end: int,
+        max_tokens: int,
+        *,
+        load_async: bool = False,
+    ) -> bool:
+        """Return whether ``[position, end)`` fits the sized chunk bound ``max_tokens``,
+        preserves bidirectional MM runs, and uses only ready MM encoder items.
+
+        An asynchronous load parks the request before the forward pass, so only
+        the loaded prefix boundary ``position`` must stay outside bidirectional
+        MM runs; the resumed forward chunk is sized on a later scheduling pass.
+        """
+        if end - position > max_tokens:
+            return False
+        runs = get_mm_bidirectional_runs(req)
+        if runs and mm_boundary_splits_run(runs, position):
+            return False
+        if load_async and runs:
+            return True
+        if runs and mm_boundary_splits_run(runs, end):
+            return False
+        state = getattr(req, "py_mm_encoder_state", None)
+        if state is not None and not all(
+            state.item_ready[item_idx] for item_idx in get_mm_items_for_chunk(req, position, end)
+        ):
+            return False
+        return True
+
+    def _shifted_chunk_ends(
+        self,
+        req: LlmRequest,
+        offered_end: int,
+        *,
+        require_ready_mm: bool = False,
+        load_async: bool = False,
+    ) -> list[int]:
+        """Candidate shifted ends past ``offered_end``, shared by admission and commit."""
+        ends: list[int] = []
+        primary = self._shifted_chunk_end(req, offered_end, require_ready_mm=require_ready_mm)
+        if primary > offered_end:
+            ends.append(primary)
+        if load_async:
+            runs = get_mm_bidirectional_runs(req)
+            if runs and not mm_boundary_splits_run(runs, offered_end):
+                min_end = min(offered_end + 1, req.prompt_len)
+                if min_end > offered_end and min_end not in ends:
+                    ends.append(min_end)
+        return ends
+
+    def _shifted_chunk_end(
+        self,
+        req: LlmRequest,
+        offered_end: int,
+        *,
+        require_ready_mm: bool = False,
+    ) -> int:
+        """End of the scheduled chunk once a served prefix moves its start to `offered_end`.
+
+        Admission-time capacity booking (``cover_admission_offer``) runs before
+        the encoder step and leaves ``require_ready_mm=False`` so it reserves
+        pages for the full run-safe shifted window even while an MM item is
+        still encoding. Commit-time selection (``_reserve_connector_prefix``)
+        passes ``require_ready_mm=True`` to clamp before any still-unready item.
+        """
         prompt_len = req.prompt_len
-        shifted_end = min(offered_end + req.context_chunk_size, prompt_len)
-        if shifted_end < prompt_len:
+        tokens_per_block = self.tokens_per_block
+        limit = min(offered_end + req.context_chunk_size, prompt_len)
+        if require_ready_mm:
+            state = getattr(req, "py_mm_encoder_state", None)
+            if state is not None:
+                for item_idx in get_mm_items_for_chunk(req, offered_end, limit):
+                    if not state.item_ready[item_idx]:
+                        limit = min(limit, get_mm_item_prompt_start(req, item_idx, offered_end))
+                        break
+        runs = get_mm_bidirectional_runs(req)
+        if runs:
+            if mm_boundary_splits_run(runs, offered_end):
+                return offered_end
+            if limit < prompt_len:
+                shifted_end = find_mm_aligned_boundary_below(
+                    runs, limit, offered_end, tokens_per_block
+                )
+                if shifted_end <= offered_end:
+                    shifted_end = find_mm_aligned_boundary_below(runs, limit, offered_end, 1)
+                return shifted_end
+            return limit
+        if limit < prompt_len:
             # A non-final chunk must end on a block boundary or the next chunk
             # fragments the cache.
-            shifted_end = (shifted_end // self.tokens_per_block) * self.tokens_per_block
-        return shifted_end
+            return (limit // tokens_per_block) * tokens_per_block
+        return limit
 
     def _served_prefix_capacity(self, req: LlmRequest, end: int) -> int:
         """The capacity covering `[0, end)` for a context chunk ending at `end`."""

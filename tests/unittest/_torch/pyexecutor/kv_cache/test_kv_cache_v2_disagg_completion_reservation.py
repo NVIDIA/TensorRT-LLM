@@ -27,7 +27,7 @@ assign either, so each test owns its reservation state.
 """
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -1866,3 +1866,144 @@ def test_in_place_expansion_measures_the_final_pool() -> None:
     # a 4,100-token request needing 129 pages fits after expansion too.
     fresh = _estimation_manager([160])
     assert expanded.completion_capacity() == fresh.completion_capacity() == 160
+
+
+@pytest.mark.cpu_only
+def test_queued_disagg_gen_init_rejection_gate_and_stall_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected disagg gen-init gate owner holding no KV pages still defers
+    deadlock victim selection so a younger waiter survives and runs once cleanup
+    releases the gate; rejected non-owners are excluded from both victim
+    selection and the stall summary when another request is genuinely stalled."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import BlockReusePolicy
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+
+    monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=Mock()))
+
+    manager = _context_reservation_manager(available=9)
+    manager._disagg_completion_capacity = 10
+    manager._completion_dummy_ids = set()
+    manager.tokens_per_block = 4
+    manager.max_beam_width = 1
+    manager.kv_cache_map = {}
+    manager.kv_connector_manager = None
+    manager.conversation_manager = None
+    manager._sharing = None
+    manager._stream = Mock()
+    manager._pending_preemption = {}
+    manager._waiter_snapshot_points = None
+    manager._allocated_draft_lens = {}
+    manager._retained_generation_allocations = {}
+    manager._inflight_draft_lens = {}
+    manager._completion_limits = {}
+    manager._keep_growth_block = False
+    manager._request_stats_enabled_ids = set()
+    manager._fresh_pages_filled = {}
+    manager._disagg_receive_ready = {}
+    manager._on_allocation_stream = set()
+    manager._allocation_ready = {}
+    manager._host_history_reservations = None
+    manager._fill_fresh_kv_pages = Mock()
+    manager._log_window_crossing = Mock()
+    manager.impl = SimpleNamespace(cache_tier_list=[0], any_remote_level_failed=False)
+    manager._remove_kv_cache = lambda rid: manager.kv_cache_map.pop(rid, None)
+
+    admittable: dict[int, bool] = {}
+
+    def prepare_context_cache(req: LlmRequest) -> int | None:
+        if not admittable.get(req.py_request_id, True):
+            return None
+        manager.kv_cache_map.setdefault(
+            req.py_request_id,
+            Mock(num_blocks=0, capacity=0, is_active=True, resize=Mock(return_value=True)),
+        )
+        return 0
+
+    manager.prepare_context_cache = prepare_context_cache
+    manager.has_pending_preemption = lambda: False
+    manager.can_share_inflight_prefix = False
+    manager.enable_partial_reuse = True
+    manager.enable_joint_kv_cache_reuse = False
+    manager.block_reuse_policy = BlockReusePolicy.PER_REQUEST
+    manager._can_evict = False
+    manager._only_remote_below_gpu = False
+    manager.is_vswa = False
+    manager.reuse_match_backoff = 0
+
+    scheduler = KVCacheV2Scheduler(
+        max_batch_size=8,
+        max_num_tokens=1000,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+    )
+    scheduler._DEADLOCK_STALL_ITERS = 3
+
+    # req1 needs ceil((32 + 7 + 1) / 4) = 10 blocks (> 9 available, <= 10 capacity)
+    # and owns _completion_waiter without allocating any KV pages; req2 needs 3 blocks
+    # and waits behind req1's disaggregated completion gate.
+    req1 = _gen_init_request(1, 32, 7)
+    req2 = _gen_init_request(2, 8, 3)
+
+    for expected_stall in (1, 2):
+        out = scheduler.schedule_request([req1, req2], set())
+        assert out.fitting_disagg_gen_init_requests == []
+        assert out.failed_requests == []
+        assert scheduler._stalled_schedules == expected_stall
+        assert 1 not in manager.kv_cache_map
+        assert manager._completion_waiter == 1
+
+    # Threshold pass: a live padding cache shrinks completion_capacity() 10 -> 9.
+    # req1 raises CompletionCapacityError with no KV cache yet still owns the
+    # disaggregated completion gate until terminal cleanup frees it.
+    manager._completion_dummy_ids.add(99)
+    manager.kv_cache_map[99] = Mock(num_blocks=1)
+    out = scheduler.schedule_request([req1, req2], set())
+    assert out.fitting_disagg_gen_init_requests == []
+    assert out.failed_requests == []
+    assert scheduler._stalled_schedules == 2
+    assert 1 not in manager.kv_cache_map
+    assert manager._completion_waiter == 1
+    [(failed, _)] = scheduler.take_lost_kv_requests()
+    assert failed is req1
+
+    # Terminal cleanup releases the disaggregated completion gate so req2 runs next.
+    req1.state = LlmRequestState.GENERATION_COMPLETE
+    manager.free_resources(req1)
+    out = scheduler.schedule_request([req2], set())
+    assert manager._completion_waiter is None
+    assert out.fitting_disagg_gen_init_requests == [req2]
+    assert out.failed_requests == []
+    assert scheduler._stalled_schedules == 0
+    manager.free_resources(req2)
+
+    # Rejected non-owners holding neither KV pages nor the gate must be excluded
+    # from both deadlock victim selection and the stall warning summary when
+    # another generation-init request is genuinely stalled.
+    stalled = _gen_init_request(6, 8, 3)
+    admittable[6] = False
+    for expected_stall in (1, 2):
+        out = scheduler.schedule_request([stalled], set())
+        assert out.failed_requests == []
+        assert scheduler._stalled_schedules == expected_stall
+
+    # Schedule the rejected non-owner after `stalled` so newest-first victim
+    # selection would pick it if queued rejections were not excluded.
+    newcomer = _gen_init_request(7, 36, 4)
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger.warning"
+    ) as warning_mock:
+        out = scheduler.schedule_request([stalled, newcomer], set())
+        assert manager._completion_waiter is None
+        assert [req for req, _ in scheduler.take_lost_kv_requests()] == [newcomer]
+        assert out.failed_requests == [stalled]
+        assert scheduler._stalled_schedules == 0
+
+    stall_warnings = [call.args[0] for call in warning_mock.call_args_list]
+    assert any(
+        "Failing stalled admissions" in msg
+        and "0 generation, 0 context and 1 generation-init request(s) blocked" in msg
+        and "sample_ids=[6]" in msg
+        for msg in stall_warnings
+    ), stall_warnings

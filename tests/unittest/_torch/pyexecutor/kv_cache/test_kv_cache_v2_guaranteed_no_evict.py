@@ -28,6 +28,7 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    BlockReusePolicy,
     CompletionCapacityError,
     KVCacheManagerV2,
 )
@@ -37,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequestState,
 )
 from tensorrt_llm._torch.pyexecutor.request_utils import merge_helix_requests
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
@@ -915,3 +917,128 @@ def test_refused_generation_init_resize_frees_instead_of_suspending() -> None:
     manager.free_resources.assert_called_once()
     kv_cache.suspend.assert_not_called()
     assert manager._completion_waiter == 7
+
+
+@pytest.mark.cpu_only
+def test_queued_completion_gate_rejection_defers_deadlock_victim_selection() -> None:
+    """A queued GUARANTEED_NO_EVICT rejection that still owns the completion
+    admission gate defers deadlock victim selection so a younger request waiting
+    on that gate survives and runs once terminal cleanup releases it, while
+    ordinary failed newcomers holding neither cache nor gate do not freeze
+    stall detection."""
+    manager = _context_reservation_manager(available=9)
+    manager._completion_capacity = 10
+    manager.tokens_per_block = 4
+    manager.max_beam_width = 1
+    manager.kv_cache_map = {}
+    manager.kv_connector_manager = None
+    manager.conversation_manager = None
+    manager.is_draft = False
+    manager._pending_preemption = {}
+    manager._waiter_snapshot_points = None
+    manager._allocated_draft_lens = {}
+    manager._retained_generation_allocations = {}
+    manager._inflight_draft_lens = {}
+    manager._disagg_completion_limits = {}
+    manager._keep_growth_block = False
+    manager._request_stats_enabled_ids = set()
+    manager._fresh_pages_filled = {}
+    manager._disagg_receive_ready = {}
+    manager._on_allocation_stream = set()
+    manager._allocation_ready = {}
+    manager._host_history_reservations = None
+    manager.impl = SimpleNamespace(cache_tier_list=[0], any_remote_level_failed=False)
+    manager._remove_kv_cache = lambda rid: manager.kv_cache_map.pop(rid, None)
+
+    resumable: dict[int, bool] = {}
+
+    def prepare_context(req: LlmRequest, reuse_limit: int | None = None) -> bool:
+        if not resumable.get(req.py_request_id, True):
+            return False
+        manager.kv_cache_map.setdefault(
+            req.py_request_id, Mock(num_blocks=0, capacity=0, is_active=True)
+        )
+        return True
+
+    manager.prepare_context = prepare_context
+    manager.resize_context = lambda req, n: True
+    manager.try_allocate_draft_context = lambda req, n: True
+    manager.has_pending_preemption = lambda: False
+    manager.can_share_inflight_prefix = False
+    manager.enable_partial_reuse = True
+    manager.enable_joint_kv_cache_reuse = False
+    manager.block_reuse_policy = BlockReusePolicy.PER_REQUEST
+    manager._can_evict = False
+    manager._only_remote_below_gpu = False
+    manager.probe_first_new_block_key = lambda req: None
+    manager.context_reuse_claim_limit = lambda req: None
+    manager.context_replay_tokens = lambda req: None
+    manager.is_vswa = False
+    manager.reuse_match_backoff = 0
+    manager.probe_context_reuse = lambda req: None
+    manager.probe_connector_prefix = lambda req: None
+
+    scheduler = KVCacheV2Scheduler(
+        max_batch_size=8,
+        max_num_tokens=1000,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        ctx_chunk_config=(None, 4),
+    )
+    scheduler._DEADLOCK_STALL_ITERS = 3
+
+    # req1 needs ceil((32 + 7 + 1) / 4) = 10 blocks (> 9 available, <= 10 capacity);
+    # req2 needs ceil((8 + 3 + 1) / 4) = 3 blocks and waits behind req1's gate.
+    req1 = _request(1, 32, 7, LlmRequestState.CONTEXT_INIT)
+    req2 = _request(2, 8, 3, LlmRequestState.CONTEXT_INIT)
+
+    for expected_stall in (1, 2):
+        out = scheduler.schedule_request([req1, req2], set())
+        assert out.context_requests == []
+        assert out.failed_requests == []
+        assert scheduler._stalled_schedules == expected_stall
+        assert manager._completion_waiter == 1
+
+    # Threshold pass: a live padding cache shrinks completion_capacity() 10 -> 9.
+    # req1 raises CompletionCapacityError and drops its KV cache, but still owns
+    # _completion_waiter until terminal cleanup finishes it.
+    manager._completion_dummy_ids.add(99)
+    manager.kv_cache_map[99] = Mock(num_blocks=1)
+    out = scheduler.schedule_request([req1, req2], set())
+    assert out.context_requests == []
+    assert out.failed_requests == []
+    assert scheduler._stalled_schedules == 2
+    assert 1 not in manager.kv_cache_map
+    assert manager._completion_waiter == 1
+    [(failed, _)] = scheduler.take_lost_kv_requests()
+    assert failed is req1
+
+    # Terminal executor cleanup marks req1 finished and calls real free_resources,
+    # releasing the gate so req2 runs on the next pass.
+    req1.state = LlmRequestState.GENERATION_COMPLETE
+    manager.free_resources(req1)
+    assert manager._completion_waiter is None
+    out = scheduler.schedule_request([req2], set())
+    assert out.context_requests == [req2]
+    assert out.failed_requests == []
+    assert scheduler._stalled_schedules == 0
+
+    # Ordinary failed newcomers holding neither cache nor gate must not freeze
+    # deadlock recovery for an unrelated stalled holder.
+    stalled = _request(3, 8, 3, LlmRequestState.CONTEXT_INIT)
+    stalled.context_chunk_size = 4
+    stalled.move_to_next_context_chunk()
+    manager.kv_cache_map[3] = Mock(num_blocks=1, capacity=4, is_active=True)
+    resumable[3] = False
+    for pass_idx in range(3):
+        newcomer = _request(10 + pass_idx, 36, 4, LlmRequestState.CONTEXT_INIT)
+        out = scheduler.schedule_request([stalled, newcomer], set())
+        assert newcomer.py_request_id not in manager.kv_cache_map
+        assert manager._completion_waiter is None
+        [(failed, _)] = scheduler.take_lost_kv_requests()
+        assert failed is newcomer
+        if pass_idx < 2:
+            assert out.failed_requests == []
+            assert scheduler._stalled_schedules == pass_idx + 1
+        else:
+            assert out.failed_requests == [stalled]

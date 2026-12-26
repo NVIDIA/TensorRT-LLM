@@ -2941,6 +2941,189 @@ def test_record_branch_snapshot_point(
     assert request.expect_snapshot_points == expected
 
 
+@pytest.mark.cpu_only
+def test_branch_and_waiter_snapshot_points_do_not_split_bidirectional_block() -> None:
+    manager = make_host_cache_manager()
+    manager._record_branch_snapshots = True
+    manager.tokens_per_block = 32
+    mask = torch.zeros(256, dtype=torch.int64)
+    mask[40:170] = 1
+    mask[172:240] = 1
+    request = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[0] * 256,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    request.py_multimodal_data = {
+        "mm_bidirectional_blocks": True,
+        "multimodal_embed_mask_cumsum": mask.cumsum(0),
+    }
+    request.expect_snapshot_points = []
+    kv_cache = Mock(num_committed_tokens=0, capacity=0)
+    kv_cache._get_num_reusable_tokens_before_pruning.return_value = 172
+
+    manager._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=256)
+    assert request.expect_snapshot_points == [32]
+
+    discard_mask = torch.zeros(256, dtype=torch.int64)
+    discard_mask[8:170] = 1
+    discard_request = LlmRequest(
+        request_id=2,
+        max_new_tokens=1,
+        input_tokens=[0] * 256,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    discard_request.py_multimodal_data = {
+        "mm_bidirectional_blocks": True,
+        "multimodal_embed_mask_cumsum": discard_mask.cumsum(0),
+    }
+    discard_request.expect_snapshot_points = []
+    manager._record_branch_snapshot_point(discard_request, kv_cache, num_lookup_tokens=256)
+    assert discard_request.expect_snapshot_points == []
+
+    request.expect_snapshot_points = []
+    assert manager._add_waiter_snapshot_point(request, 172) is False
+    assert request.expect_snapshot_points == []
+    assert manager._add_waiter_snapshot_point(request, 32) is True
+    assert request.expect_snapshot_points == [32]
+
+
+def test_mm_item_scheduled_trimmed_chunk_keeps_persistent_swa_history() -> None:
+    """With SWA scratch reuse enabled, a chunked item-scheduled MM request whose
+    chunk is shortened after KV growth must retain persistent SWA history pages
+    after update_context_resources advances native history, while unchunked MM
+    requests and chunked text requests keep scratch reuse."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from tensorrt_llm._torch.pyexecutor.llm_request import MultimodalEncoderRequestState
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
+    from tensorrt_llm.llmapi.llm_args import (
+        CapacitySchedulerPolicy,
+        ContextChunkingPolicy,
+        KvCacheConfig,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    torch.cuda.init()
+    manager = KVCacheManagerV2(
+        KvCacheConfig(
+            max_tokens=8192,
+            host_cache_size=0,
+            enable_block_reuse=False,
+            max_attention_window=[1024, 4096],
+            enable_swa_scratch_reuse=True,
+        ),
+        CacheType.SELF,
+        num_layers=2,
+        num_kv_heads=4,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=4096,
+        max_batch_size=4,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        vocab_size=32000,
+    )
+    try:
+        assert manager.enable_swa_scratch_reuse is True
+
+        def make_mm_req(request_id: int) -> LlmRequest:
+            prompt_len = 2200
+            request = LlmRequest(
+                request_id=request_id,
+                max_new_tokens=4,
+                input_tokens=list(range(prompt_len)),
+                sampling_config=SamplingConfig(1),
+                is_streaming=False,
+            )
+            mask = torch.zeros(prompt_len, dtype=torch.int64)
+            mask[6:1095] = 1
+            mask[1097:2186] = 1
+            request.py_multimodal_data = {
+                "mm_bidirectional_blocks": True,
+                "multimodal_embed_mask_cumsum": mask.cumsum(0),
+            }
+            request.py_mm_encoder_state = MultimodalEncoderRequestState(
+                item_metadata=MultimodalItemMetadata(
+                    [("image", 0), ("image", 1)],
+                    [1089, 1089],
+                    [1089, 1089],
+                ),
+                item_ready=[True, False],
+            )
+            return request
+
+        chunked_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=2200,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        unchunked_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=2200,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+            ctx_chunk_config=None,
+        )
+
+        # 1. Chunked item-scheduled MM request: scheduler grows KV for 2,200
+        # tokens, MultimodalScheduler trims the chunk to 1,097, and the forward
+        # pass advances native history via update_context_resources.
+        req = make_mm_req(1)
+        out = chunked_sched.schedule_request([req], set())
+        assert out.context_requests == [req]
+        assert req.context_chunk_size == 2200
+        kv_cache = manager.kv_cache_map[req.py_request_id]
+
+        req.context_chunk_size = 1097
+        req.move_to_next_context_chunk()
+        assert req.context_current_position == 1097
+        batch = ScheduledRequests()
+        batch.append_context_request(req)
+        manager.update_context_resources(batch)
+        assert kv_cache.history_length == 1097
+
+        # Next chunk starts at 1,097 with a 1,024-token sliding window needing
+        # history from position 74 (blocks 2..34) plus compute blocks 34..68.
+        swa_pages = manager.get_page_indices_by_layer_group(req)[0]
+        assert all(swa_pages[block_idx] != BAD_PAGE_INDEX for block_idx in range(2, 69))
+        assert kv_cache.has_scratch_slots is False
+        manager.free_resources(req)
+
+        # 2. Unchunked image request control: whole-request scheduling cannot
+        # shorten after KV growth and must retain SWA scratch reuse.
+        unchunked_mm_req = make_mm_req(2)
+        unchunked_out = unchunked_sched.schedule_request([unchunked_mm_req], set())
+        assert unchunked_out.context_requests == [unchunked_mm_req]
+        unchunked_kv = manager.kv_cache_map[unchunked_mm_req.py_request_id]
+        assert unchunked_kv.enable_swa_scratch_reuse is True
+        assert unchunked_kv.has_scratch_slots is True
+        manager.free_resources(unchunked_mm_req)
+
+        # 3. Chunked text-only control: retains SWA scratch reuse.
+        text_req = LlmRequest(
+            request_id=3,
+            max_new_tokens=4,
+            input_tokens=list(range(2200)),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+        text_out = chunked_sched.schedule_request([text_req], set())
+        assert text_out.context_requests == [text_req]
+        text_kv = manager.kv_cache_map[text_req.py_request_id]
+        assert text_kv.enable_swa_scratch_reuse is True
+        assert text_kv.has_scratch_slots is True
+        manager.free_resources(text_req)
+    finally:
+        manager.shutdown()
+
+
 def test_generation_allocation_reserves_dynamic_width() -> None:
     request = LlmRequest(
         request_id=80,
