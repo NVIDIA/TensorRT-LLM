@@ -247,9 +247,16 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             L0_PARENT, "getMergeRequestOneFileChanges", "getAutoTriggerTagList"
         )
 
+        self.assertIn(f"if ({infra_dry_run_check} ||", changed_files)
+        self.assertIn("boolean includeDryRun = false", one_file_diff)
+        self.assertIn(f"if ((!includeDryRun && {infra_dry_run_check}) ||", one_file_diff)
+        maintenance = _function_body(L0_PARENT, "getMaintenanceStageList", "preparation")
+        self.assertRegex(
+            maintenance,
+            r"getMergeRequestOneFileChanges\(\s*pipeline, globalVars, maintenanceConfigPath, true\)",
+        )
         for body, empty_result in ((changed_files, "return []"), (one_file_diff, 'return ""')):
             with self.subTest(empty_result=empty_result):
-                self.assertIn(f"if ({infra_dry_run_check} ||", body)
                 self.assertLess(body.index(infra_dry_run_check), body.index("getMRChangedFile("))
                 self.assertLess(body.index(empty_result), body.index("getMRChangedFile("))
 

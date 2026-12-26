@@ -14,23 +14,25 @@
 
 # WARNING: Do not add entries unless required for resource maintenance.
 #
-# Blank lines and lines starting with '#' are ignored. No active entries mean
-# that no stages are skipped for resource maintenance.
-#
-# The first non-empty, non-comment line is the shared maintenance reason:
-# Reason: <resource maintenance reason>
-#
-# Add one stage name or '*' wildcard pattern per subsequent line:
-# <stage-name-or-pattern>
-#
-# Example:
-# Reason: The H100 cluster is under maintenance.
-# H100_PCIe-*
-# DGX_H100-*
+# Keep the shared 'Reason:' as the first non-comment line for older PRs.
+# Optionally use '# Reason: <reason>' to start a group with a different reason.
+# Each group continues until the next reason. Blank lines and comments do not end it.
+# Add one exact stage name or '*' wildcard pattern per line.
+# Optional scopes: pre_merge, post_merge, nightly_release, dryrun.
+# Omit the scope to apply a rule to every pipeline, including dryrun.
+# Example stage entry: [pre_merge,post_merge] DGX_H100-*
+# Validate with:
+# python3 jenkins/scripts/mergeWaiveList.py --check-maintenance jenkins/config/maintenance_stages.txt
 
-Reason: Limited GH200 capacity requires temporarily pausing the Python 3.12 and 3.14 package sanity checks. AWS-PDX is unavailable for B300 tests during emergency maintenance. H100_PCIe-PyTorch-Perf-1 was retired from main.
+Reason: Resource maintenance. See jenkins/config/maintenance_stages.txt on the target branch for details.
+
+# Reason: H100_PCIe-PyTorch-Perf-1 was retired from main.
 H100_PCIe-PyTorch-Perf-1
+
+# Reason: AWS-PDX is unavailable for B300 tests during emergency maintenance.
 DGX_B300-*
+
+# Reason: Limited GH200 capacity requires pausing the Python 3.12 and 3.14 package sanity checks.
 GH200-PackageSanityCheck-PY312-UB2404
 GH200-PackageSanityCheck-PY312-DLFW
 GH200-PackageSanityCheck-PY314-UB2604
