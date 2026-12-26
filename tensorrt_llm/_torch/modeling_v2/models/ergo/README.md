@@ -399,8 +399,9 @@ On DP16, uniform verification with 6–16 requests per rank can run a single
 cooperative kernel for routed experts. The worker reserves its workspace only
 if a CUDA graph batch size can use the kernel. It reads MXFP4 weights and MXFP8
 activations. Pairs of ranks exchange BF16 rows for the shared expert through
-the same workspace. Up to 12 requests, the shared projections can overlap the
-cooperative kernel; larger batches finish the shared expert first.
+the same workspace. The same launch runs this rank's half of the shared expert
+over the rows of both ranks. Its up projection runs before the routed experts,
+and its down projection runs between and after them.
 The residual join sums the two BF16 contributions in FP32.
 
 This path requires the SM103a native library and the native PyTorch allocator.

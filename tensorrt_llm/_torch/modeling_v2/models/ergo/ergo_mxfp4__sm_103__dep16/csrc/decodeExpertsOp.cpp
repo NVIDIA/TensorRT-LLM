@@ -10,14 +10,23 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
     m.def(
         "decode_experts(Tensor(a!)[] buffers, int rank, Tensor fc1_w, Tensor fc1_s, Tensor fc2_w, "
         "Tensor fc2_s, Tensor gamma, int rows, float eps, int timeout_seconds) -> Tensor");
+    m.def("shared_decode_expert_layout() -> int[]");
+    m.def(
+        "shared_decode_experts(Tensor(a!)[] buffers, int rank, Tensor fc1_w, Tensor fc1_s, Tensor fc2_w, "
+        "Tensor fc2_s, Tensor gamma, int rows, float eps, int timeout_seconds, Tensor x, Tensor shared_up, "
+        "Tensor shared_down) -> (Tensor, Tensor)");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)
 {
     m.impl("decode_expert_layout", &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::DecodeExperts>::probe);
+    m.impl("shared_decode_expert_layout",
+        &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::SharedDecodeExperts>::probe);
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("decode_experts", &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::DecodeExperts>::run);
+    m.impl(
+        "shared_decode_experts", &TRTLLM_MV2_NS::ExpertBinding<TRTLLM_MV2_NS::kernels::SharedDecodeExperts>::runShared);
 }

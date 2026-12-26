@@ -40,4 +40,5 @@ def routed_and_shared_experts(
     shared_up: torch.Tensor,
     shared_down: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return x.new_empty((rows, 8192)), x.new_empty((rows, 8192))
+    # A decode launch's shared rows cover both ranks of a pair.
+    return x.new_empty((rows, 8192)), x.new_empty((x.shape[0], 8192))

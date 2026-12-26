@@ -39,6 +39,9 @@ struct SharedContextExperts : ExpertGroup<8, 8192, 2>
 {
     static constexpr int kAlignment = ContextExperts::kAlignment;
     static constexpr bool kAllowExtraSpace = ContextExperts::kAllowExtraSpace;
+    //! This rank's rows through the whole 8192-wide shared expert.
+    static constexpr int kSharedRowsPerRow = 1;
+    static constexpr int kSharedInter = kHidden;
 
     static bool accepts(int64_t rows) noexcept
     {

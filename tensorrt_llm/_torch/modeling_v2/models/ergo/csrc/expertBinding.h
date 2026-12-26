@@ -49,31 +49,33 @@ struct ExpertBinding
         return out;
     }
 
-    //! Return this rank's weighted BF16 sums and its rows of the BF16 shared expert, `x` [rows, hidden] through the
-    //! [out, in] `up` and `down` projections, from one launch.
+    //! Return this rank's weighted BF16 sums and the BF16 shared expert's rows for `x` through the [out, in] `up` and
+    //! `down` projections, from one launch. The group sets the shared rows per routed row and the shared width.
     static std::tuple<at::Tensor, at::Tensor> runShared(at::TensorList buffers, int64_t rank, at::Tensor const& fc1,
         at::Tensor const& fc1Scales, at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma,
         int64_t rows, double eps, int64_t timeoutSeconds, at::Tensor const& x, at::Tensor const& up,
         at::Tensor const& down)
     {
         using kernels::kHidden;
+        constexpr int64_t kInter = Group::kSharedInter;
         c10::cuda::CUDAGuard const deviceGuard(fc1.device());
         auto const peers = validate(buffers, rank, fc1, fc1Scales, fc2, fc2Scales, gamma, rows, eps, timeoutSeconds);
-        auto const check = [&](at::Tensor const& tensor, int64_t height)
+        auto const check = [&](at::Tensor const& tensor, int64_t height, int64_t width)
         {
             TORCH_CHECK(tensor.device() == fc1.device() && tensor.scalar_type() == at::kBFloat16
                     && tensor.is_contiguous() && tensor.dim() == 2 && tensor.size(0) == height
-                    && tensor.size(1) == kHidden && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 128 == 0,
-                "Expected contiguous, aligned BF16 on ", fc1.device(), " with shape [", height, ", ", kHidden, "]");
+                    && tensor.size(1) == width && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 128 == 0,
+                "Expected contiguous, aligned BF16 on ", fc1.device(), " with shape [", height, ", ", width, "]");
         };
-        check(x, rows);
-        check(up, kHidden);
-        check(down, kHidden);
+        int64_t const sharedRows = rows * Group::kSharedRowsPerRow;
+        check(x, sharedRows, kHidden);
+        check(up, kInter, kHidden);
+        check(down, kHidden, kInter);
         auto const stream = at::cuda::getCurrentCUDAStream(fc1.get_device());
         auto const options = fc1.options().dtype(at::kBFloat16);
         auto out = at::empty({rows, kHidden}, options);
-        auto shared = at::empty({rows, kHidden}, options);
-        auto inter = at::empty({rows, kHidden}, options);
+        auto shared = at::empty({sharedRows, kHidden}, options);
+        auto inter = at::empty({sharedRows, kInter}, options);
         kernels::SharedOperands const operands{x.const_data_ptr(), up.const_data_ptr(), down.const_data_ptr(),
             inter.mutable_data_ptr(), shared.mutable_data_ptr()};
         auto const result = Group::launchShared(peers, rank, fc1.const_data_ptr(), fc1Scales.const_data_ptr(),

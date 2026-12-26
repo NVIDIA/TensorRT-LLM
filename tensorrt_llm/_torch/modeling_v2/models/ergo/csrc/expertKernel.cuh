@@ -23,6 +23,7 @@
     } while (0)
 #endif
 #include "ergo/csrc/contextMegaMoe.cuh"
+#include "ergo/csrc/decodeMegaMoe.cuh"
 
 TRTLLM_MV2_NAMESPACE_BEGIN
 
@@ -56,6 +57,9 @@ struct Launch
     static constexpr int kCluster = 2;
     static constexpr int kThreads = 512;
     static_assert(Config::kCooperative == (kRanks == 16));
+    // Variants 2 (context) and 3 (decode) also run a BF16 shared expert; 3 covers both ranks of a pair.
+    static constexpr bool kShared = Variant == 2 || Variant == 3;
+    static_assert(Variant != 3 || Config::kCooperative);
 
     // The scheduler uses twice its intermediate width for the gated projection.
     static constexpr int kMaxBlocks = (kMaxRows * kTopK * kRanks + kBlockM - 1) / kBlockM + kExpertsPerRank;
@@ -69,7 +73,7 @@ struct Launch
     // The context kernel keeps the partials per pool row, with one counter per pool block, and sends one sum.
     static constexpr int64_t kPoolTokens
         = layout::get_num_max_pool_tokens<int64_t>(kRanks, kMaxRows, kTopK, kExpertsPerRank);
-    static constexpr int64_t kPartialBytes = Variant == 0
+    static constexpr int64_t kPartialBytes = Variant == 0 || Variant == 3
         ? 0
         : kPoolTokens * (kHidden / kTile) * sizeof(float) + (kPoolTokens / kBlockM + 1) * sizeof(uint32_t);
 
@@ -84,6 +88,17 @@ struct Launch
                 /*kActivationClamp=*/1.F, /*kFastMath=*/true, /*kUseSiTU=*/false, /*kSiTUBeta=*/0.F,
                 /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kZeroSkip=*/false,
                 /*kHasShared=*/false, /*kRelu2=*/true, /*kTrtllmWeights=*/true>;
+        }
+        else if constexpr (Variant == 3)
+        {
+            // This rank's 4096-wide half of the paired BF16 shared expert, one unit of the scheduler.
+            return &dg::sm100_fp8_fp4_decode_mega_moe_impl<kMaxRows, kHidden, kIntermediate, kExperts,
+                /*kNumSharedExperts=*/1, kTopK, kBlockM, kTile, kTile, kStoreM, /*SF_BLOCK_M=*/kScaleRows, kTile, kRing,
+                kSfRing, kStages, kHidden, /*kNumDispatchThreads=*/128, /*kNumNonEpilogueThreads=*/128,
+                /*kNumEpilogueThreads=*/256, kNumSms, kRanks,
+                /*kActivationClamp=*/1.F, /*kFastMath=*/true, /*kUseSiTU=*/false, /*kSiTUBeta=*/0.F,
+                /*kSiTULinearBeta=*/0.F, cutlass::detail::float_e2m1_unpacksmem_t, /*kRelu2=*/true,
+                /*kTrtllmWeights=*/true>;
         }
         else
         {
@@ -239,7 +254,7 @@ struct Launch
         }
         if (!projection(weight, scales, scratch, scratch, kIntermediate, kHidden)
             || !projection(weight, scales, scratch, scratch, kHidden, kIntermediate)
-            || (Variant == 2 && !bf16Rows(weight, scratch, kHidden, kHidden, kTile)))
+            || (kShared && !bf16Rows(weight, scratch, kHidden, kHidden, kTile)))
         {
             return false;
         }
@@ -252,8 +267,8 @@ struct Launch
         void const* fc1Scales, void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon,
         unsigned timeoutSeconds, void* output, cudaStream_t stream, SharedOperands const* shared = nullptr)
     {
-        // Only variant 2 takes, and requires, the shared expert's operands.
-        if ((shared != nullptr) != (Variant == 2))
+        // Only the shared variants take, and require, the shared expert's operands.
+        if ((shared != nullptr) != kShared)
         {
             return cudaErrorInvalidValue;
         }
@@ -278,10 +293,32 @@ struct Launch
             {
                 return cudaErrorInvalidValue;
             }
-            // The layout uses the shared expert arguments for eight partial activation maps.
-            return cudaLaunchKernelEx(&cfg, kKernel, output, norm, static_cast<uint32_t>(rows), timeoutSeconds, peers,
-                a1, sf1, w1, sw1, inter, a2, sf2, w2, sw2, maps.l1[0], maps.l1[1], maps.l1[2], maps.l1[3], inter,
-                maps.l2[0], maps.l2[1], maps.l2[2], maps.l2[3]);
+            if constexpr (Variant == 3)
+            {
+                // The paired shared expert covers both ranks' rows: [2 x rows, hidden] in and out, the
+                // [inter, hidden] up and [hidden, inter] down halves, and the [2 x rows, inter] intermediate.
+                U64 const pairRows = 2 * static_cast<U64>(rows);
+                CUtensorMap sx, sup, sstore, sload, sout, sdown;
+                if (!bf16Rows(sx, shared->x, pairRows, kHidden, kBlockM / 2)
+                    || !bf16Rows(sup, shared->up, kIntermediate, kHidden, kTile)
+                    || !bf16Rows(sstore, shared->inter, pairRows, kIntermediate, kStoreM)
+                    || !bf16Rows(sload, shared->inter, pairRows, kIntermediate, kBlockM / 2)
+                    || !bf16Rows(sout, shared->out, pairRows, kHidden, kStoreM)
+                    || !bf16Rows(sdown, shared->down, kHidden, kIntermediate, kTile))
+                {
+                    return cudaErrorInvalidValue;
+                }
+                return cudaLaunchKernelEx(&cfg, kKernel, output, norm, static_cast<uint32_t>(rows), timeoutSeconds,
+                    peers, a1, sf1, w1, sw1, inter, a2, sf2, w2, sw2, maps.l1[0], maps.l1[1], maps.l1[2], maps.l1[3],
+                    inter, maps.l2[0], maps.l2[1], maps.l2[2], maps.l2[3], sx, sup, sstore, sload, sout, sdown);
+            }
+            else
+            {
+                // The layout uses the shared expert arguments for eight partial activation maps.
+                return cudaLaunchKernelEx(&cfg, kKernel, output, norm, static_cast<uint32_t>(rows), timeoutSeconds,
+                    peers, a1, sf1, w1, sw1, inter, a2, sf2, w2, sw2, maps.l1[0], maps.l1[1], maps.l1[2], maps.l1[3],
+                    inter, maps.l2[0], maps.l2[1], maps.l2[2], maps.l2[3]);
+            }
         }
         else
         {

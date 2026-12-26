@@ -19,6 +19,27 @@ struct DecodeExperts : ExpertGroup<16, 256>
         return rows > 0 && rows % 9 == 0 && rows <= 16 * 9;
     }
 };
+
+//! The decode kernel that also runs this rank's half of the paired BF16 shared expert over both ranks' rows as tasks
+//! of the same launch (decodeMegaMoe.cuh). Its workspace layout and routed rows equal DecodeExperts'.
+struct SharedDecodeExperts : ExpertGroup<16, 256, 3>
+{
+    static constexpr int kAlignment = DecodeExperts::kAlignment;
+    static constexpr bool kAllowExtraSpace = DecodeExperts::kAllowExtraSpace;
+    //! Both ranks' rows of the pair through this rank's 4096-wide half.
+    static constexpr int kSharedRowsPerRow = 2;
+    static constexpr int kSharedInter = kIntermediate;
+
+    static bool accepts(int64_t rows) noexcept
+    {
+        return DecodeExperts::accepts(rows);
+    }
+
+    //! Run one layer's routed experts and this rank's shared expert half on the caller's stream.
+    static cudaError_t launchShared(Peers const& addresses, int rank, void const* fc1, void const* fc1Scales,
+        void const* fc2, void const* fc2Scales, float const* gamma, int rows, float epsilon, unsigned timeoutSeconds,
+        void* output, SharedOperands const& shared, cudaStream_t stream);
+};
 } // namespace kernels
 
 TRTLLM_MV2_NAMESPACE_END

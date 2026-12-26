@@ -27,8 +27,10 @@ struct ExpertLayout
     int64_t weights;    //!< Routing weight offset.
 };
 
-//! BF16 shared expert operands of a context launch: `x` and the outputs are [rows, kHidden]; `up` and `down` are
-//! [kHidden, kHidden] (out, in) row-major; `inter` holds the up projection's relu(x)^2 rows.
+//! BF16 shared expert operands, (out, in) row-major projections. A context launch takes `x` and `out` as [rows,
+//! kHidden] and [kHidden, kHidden] `up` and `down`; a decode launch takes both ranks' rows of a pair, [2 x rows,
+//! kHidden], and this rank's halves, [kIntermediate, kHidden] up and [kHidden, kIntermediate] down. `inter` holds
+//! relu(x)^2 rows.
 struct SharedOperands
 {
     void const* x;
