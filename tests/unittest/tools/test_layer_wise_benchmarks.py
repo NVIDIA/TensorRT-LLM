@@ -413,8 +413,10 @@ def test_gpt_oss_gen_engine(llm_root, world_size, tmp_path):
     print(result.stdout)
     assert result.returncode == 0
     # A model built whole would also run: check that 4 of the 36 layers were built.
-    assert "Layer-wise benchmarks: cut to 4 layers: num_hidden_layers" in result.stdout
-    assert re.search(r"hid [1-9]\d* checkpoint tensors of layers 4\.\.35", result.stdout)
+    assert "Layer-wise benchmarks: cut to [0, 4) (4 layers): num_hidden_layers" in result.stdout
+    assert re.search(
+        r"hid [1-9]\d* checkpoint tensors outside \[0, 4\), renumbered \d+", result.stdout
+    )
     assert "the route refused the 4-layer config" in result.stdout
 
 
