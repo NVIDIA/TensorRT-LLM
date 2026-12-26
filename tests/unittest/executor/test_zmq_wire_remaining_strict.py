@@ -1797,8 +1797,21 @@ def test_thinking_budget_submit_resolves_pool_claim_before_shutdown_rejection(
             assert resume_submit.wait(timeout=5)
         return finished
 
-    def _observed_claim_final(res_obj: Any, retire: Any, *, reason: str = "error") -> Any:
-        claimed = orig_claim_final(res_obj, retire, reason=reason)
+    def _observed_claim_final(
+        res_obj: Any,
+        retire: Any,
+        *,
+        reason: str = "error",
+        pending_output: Any = None,
+        pending_front: bool = False,
+    ) -> Any:
+        claimed = orig_claim_final(
+            res_obj,
+            retire,
+            reason=reason,
+            pending_output=pending_output,
+            pending_front=pending_front,
+        )
         if claimed is not None and captured_result and res_obj is captured_result[0]:
             claimed_in_pool.set()
         return claimed
@@ -2016,7 +2029,9 @@ def test_attached_shutdown_preserves_claimed_claim_unavailable_error(
     proxy._frontend_postproc_pool = pool
     proxy.rpc_client = None
     proxy._worker_process_monitor = None
-    monkeypatch.setattr(proxy, "_close_request_sender", lambda: None)
+    monkeypatch.setattr(
+        proxy, "_close_request_sender", lambda *, deadline_override=None, **kw: None
+    )
     monkeypatch.setattr(proxy, "_abandon_request_queue_if_sender_alive", lambda: False)
     monkeypatch.setattr(proxy, "_reset_proxy_wire_state", lambda **kw: None)
     try:
@@ -2057,7 +2072,9 @@ def test_attached_shutdown_late_dispatch_cannot_bypass_postproc_pool(
     proxy._frontend_postproc_pool = pool
     proxy.rpc_client = None
     proxy._worker_process_monitor = None
-    monkeypatch.setattr(proxy, "_close_request_sender", lambda: None)
+    monkeypatch.setattr(
+        proxy, "_close_request_sender", lambda *, deadline_override=None, **kw: None
+    )
     monkeypatch.setattr(proxy, "_abandon_request_queue_if_sender_alive", lambda: False)
     monkeypatch.setattr(proxy, "_reset_proxy_wire_state", lambda **kw: None)
     admin_close_entered = threading.Event()
@@ -2432,7 +2449,9 @@ def test_attached_shutdown_drains_results_without_thinking_lock(
     assert proxy._frontend_postproc_pool is None
     proxy.rpc_client = None
     proxy._worker_process_monitor = None
-    monkeypatch.setattr(proxy, "_close_request_sender", lambda: None)
+    monkeypatch.setattr(
+        proxy, "_close_request_sender", lambda *, deadline_override=None, **kw: None
+    )
     monkeypatch.setattr(proxy, "_abandon_request_queue_if_sender_alive", lambda: False)
     monkeypatch.setattr(proxy, "_reset_proxy_wire_state", lambda **kw: None)
     monkeypatch.setattr(

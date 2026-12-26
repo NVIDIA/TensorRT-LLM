@@ -1091,8 +1091,12 @@ def write_shm_bytes(
     return pb.common_pb2.ShmLocation(name=name, offset=0, size=size)
 
 
-def sweep_shm_token(token: str) -> int:
-    """Unlink all regular, same-UID SHM segments matching a per-engine token; return unlink count."""
+def sweep_shm_token(token: str, *, raise_on_error: bool = False) -> int:
+    """Unlink all regular, same-UID SHM segments matching a per-engine token; return unlink count.
+
+    When ``raise_on_error`` is True, directory-scan / stat / unlink I/O failures still continue
+    sweeping remaining entries but re-raise the first error so callers retain the token for retry.
+    """
     validated = _validate_shm_token(token)
     segment_prefixes = (
         f"{_SHM_DEFAULT_PREFIX}{validated}_",
@@ -1101,24 +1105,37 @@ def sweep_shm_token(token: str) -> int:
     try:
         entries = list(_shm_root_dir().iterdir())
     except OSError:
+        if raise_on_error:
+            raise
         return 0
     removed = 0
+    first_err: Exception | None = None
     for entry in entries:
         if not entry.name.startswith(segment_prefixes):
             continue
         loc = pb.common_pb2.ShmLocation(name="/" + entry.name, offset=0, size=0)
         try:
             st = os.lstat(entry)
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if raise_on_error and first_err is None:
+                first_err = exc
             continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             continue
         try:
             unlink_shm(loc)
-        except (OSError, ValueError, PermissionError):
+        except ValueError:
+            continue
+        except (OSError, PermissionError) as exc:
+            if raise_on_error and first_err is None:
+                first_err = exc
             continue
         if not entry.exists():
             removed += 1
+    if raise_on_error and first_err is not None:
+        raise first_err
     return removed
 
 

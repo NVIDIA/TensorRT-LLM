@@ -2301,19 +2301,29 @@ class BaseLLM:
 
     def _shutdown_resources(self) -> None:
         """Release executors and any LLM-owned MPI session."""
-        if hasattr(self, "_executor") and self._executor is not None:
-            self._executor.shutdown()
-            self._executor = None
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            executor.shutdown()
+            if getattr(executor, "shutdown_complete", True) is not False:
+                if getattr(self, "_executor", None) is executor:
+                    self._executor = None
 
-        if hasattr(self,
-                   "_encoder_executor") and self._encoder_executor is not None:
-            self._encoder_executor.shutdown()
-            self._encoder_executor = None
+        encoder_executor = getattr(self, "_encoder_executor", None)
+        if encoder_executor is not None:
+            encoder_executor.shutdown()
+            if getattr(encoder_executor, "shutdown_complete",
+                       True) is not False:
+                if getattr(self, "_encoder_executor", None) is encoder_executor:
+                    self._encoder_executor = None
 
-        if (hasattr(self, 'mpi_session') and self.mpi_session is not None
+        if (getattr(self, "_executor", None) is None
+                and getattr(self, "_encoder_executor", None) is None
                 and getattr(self, "_owns_mpi_session", True)):
-            self.mpi_session.shutdown()
-            self.mpi_session = None
+            mpi_session = getattr(self, "mpi_session", None)
+            if mpi_session is not None:
+                mpi_session.shutdown()
+                if getattr(self, "mpi_session", None) is mpi_session:
+                    self.mpi_session = None
 
     def _record_usage_shutdown(self) -> None:
         """Update the process counter at most once for this LLM object."""
@@ -2348,7 +2358,11 @@ class BaseLLM:
             bool: True if the LLM is healthy, False otherwise.
         """
         if self._encode_only:
-            return getattr(self, "_encoder_executor", None) is not None
+            encoder_executor = getattr(self, "_encoder_executor", None)
+            if encoder_executor is None:
+                return False
+            return (getattr(encoder_executor, "doing_shutdown", False)
+                    is not True)
         executor = getattr(self, "_executor", None)
         if executor is not None:
             return executor.check_health()
