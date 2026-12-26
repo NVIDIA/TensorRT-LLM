@@ -92,6 +92,11 @@ def reset(monkeypatch):
     monkeypatch.delenv(shd.DISABLE_ENV, raising=False)
     monkeypatch.delenv(shd.MASTER_ENV, raising=False)
     monkeypatch.delenv(shd.CONFIG_PATH_ENV, raising=False)
+    # The EGM latch writes MC_* variables; setenv first, so teardown restores
+    # keys the latch creates.
+    for name in (*shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     yield
     shd._ACTIVE = None
 
@@ -673,6 +678,7 @@ def config(**fields):
         late_delay_seconds=0.0,
         late_auto=None,
         master_timeout=60.0,
+        hbm_lend_size_per_gpu=0,
     )
     base.update(fields)
     return SimpleNamespace(**base)
@@ -1789,6 +1795,54 @@ def test_fleet_vote_and_late_phase():
     creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
     assert calls == ["wait"]
 
+    # Over EGM, a peer on this node whose segment the job cgroup missed stops
+    # lending here too, before the late shares; a peer elsewhere does not.
+    import platform
+
+    # The node's first rank names the marker scope on every rank there.
+    stopped = []
+    for host, expect in ((platform.node(), ["egm_uncharged"]), ("other-host", [])):
+        calls.clear()
+        stopped.clear()
+        scopes = []
+        donor = SimpleNamespace(
+            wait_startup=lambda: calls.append("wait"),
+            register_late=lambda: calls.append("late"),
+            late_delay_seconds=0.0,
+            egm=True,
+            egm_stop=None,
+            egm_scope_token="mine",
+            set_egm_scope=scopes.append,
+            stop_lending=stopped.append,
+        )
+        votes = ScriptedDist(
+            [
+                [None, None],
+                [None, (host, "egm_uncharged", "peer")],
+                [None, None],
+            ]
+        )
+        creator._register_store_host_donor_late(executor, donor, votes)
+        assert stopped == expect and calls == ["wait", "late"] and votes.answers == []
+        assert scopes == ["mine"]
+
+    # A follower adopts the token of an earlier rank on its node, not its own.
+    scopes = []
+    follower = SimpleNamespace(
+        egm=True,
+        egm_stop=None,
+        egm_scope_token="mine",
+        set_egm_scope=scopes.append,
+        stop_lending=stopped.append,
+    )
+
+    class FollowerDist:
+        def allgather(self, obj):
+            return [("other-host", None, "far"), (platform.node(), None, "first"), obj]
+
+    creator._share_egm_stop(follower, FollowerDist())
+    assert scopes == ["first"]
+
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)
 
@@ -1814,6 +1868,32 @@ def test_fleet_vote_and_late_phase():
     with pytest.raises(KeyboardInterrupt):
         creator._fleet_vote(RecordingDist(), interrupted)
     assert len(gathered) == 1 and gathered[0].startswith("rank 0:")
+
+
+def test_the_donor_reads_the_client_config_an_external_launcher_provisioned(monkeypatch, tmp_path):
+    """A rank without MOONCAKE_CONFIG_PATH finds the connector's config in run_dir."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import config as store_config
+
+    creator = _creator()
+    run_dir = tmp_path
+    rendered = run_dir / store_config.CLIENT_CONFIG_NAME
+    rendered.write_text("{}")
+    llm_args = SimpleNamespace(
+        kv_connector_config=SimpleNamespace(mooncake_store=SimpleNamespace(run_dir=str(run_dir)))
+    )
+    monkeypatch.delenv(store_config.CONFIG_PATH_ENV, raising=False)
+    environ = creator._donor_environ(llm_args)
+    assert environ[store_config.CONFIG_PATH_ENV] == str(rendered)
+    # An inherited config wins, and a server without the block changes nothing.
+    monkeypatch.setenv(store_config.CONFIG_PATH_ENV, "/elsewhere.json")
+    assert creator._donor_environ(llm_args) is None
+    monkeypatch.delenv(store_config.CONFIG_PATH_ENV)
+    assert creator._donor_environ(SimpleNamespace(kv_connector_config=None)) is None
+    # The connector's protocol comes from the same file; absent means rdma.
+    assert creator._connector_protocol(llm_args) == "rdma"
+    rendered.write_text('{"protocol": "nvlink"}')
+    assert creator._connector_protocol(llm_args) == "nvlink"
+    assert creator._connector_protocol(SimpleNamespace(kv_connector_config=None)) is None
 
 
 def test_start_vote_fails_every_rank_before_model_load(monkeypatch):

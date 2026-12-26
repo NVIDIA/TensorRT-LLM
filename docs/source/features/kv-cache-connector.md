@@ -573,10 +573,14 @@ These methods run on all workers (GPU processes) and interact with the actual GP
 * **`shares_prefixes_across_ranks(self) -> bool`** (property)
   * **Description**: Optional, `False` by default; only an explicit `True` counts. Declares that every attention-DP rank can load the prompts that this server computes. The worker saves them to storage that every rank shares, except for requests that it skips. It saves a prompt when the forward pass computes it, not when a cache tier below GPU drops it. Every rank loads prefixes from that storage, and a prefix stays there after one rank loads it. Routing by uncached prefill requires it (see [Attention data parallelism](#attention-data-parallelism)). That routing charges a request only its growth over an earlier request of the same conversation. It therefore undercharges the follow-ups of requests that the worker skips, and requests that the pool does not serve. Must be the same on every rank. The runtime ignores the declaration of a `capacity_only` worker.
 
+* **`wants_private_loop_stream: bool`** (class attribute)
+  * **Description**: Optional, `False` by default; may be set per instance in `__init__`. Asks the executor to run its loop on a private CUDA stream instead of the legacy default stream. Declare it when the connector's transfer engine host-waits on its own thread's per-thread default stream, which the legacy default stream would order behind every forward (the Mooncake store sets it under EGM). Must be the same on every rank.
+
 Only an explicit `True` counts for these declarations, and a `capacity_only` worker's are ignored.
 Under tensor parallelism, startup rejects ranks that disagree on `capacity_only`,
-`requires_block_aligned_reuse`, `drops_reuse_match_backoff`, `requires_completion_reservation` or
-`reports_failed_loads`; attention-DP owners are not checked against each other. If both reuse
+`requires_block_aligned_reuse`, `drops_reuse_match_backoff`, `requires_completion_reservation`,
+`reports_failed_loads` or `wants_private_loop_stream`; attention-DP owners are not checked against
+each other. If both reuse
 declarations are true, `drops_reuse_match_backoff` takes precedence: whole local blocks need no
 additional alignment. The block-aligned declaration still disables partial reuse.
 
@@ -927,7 +931,16 @@ kv_connector_config:
 
 Both are per-server settings like `transfer_batch_size`, rendered into the client config and read
 back from an inherited `MOONCAKE_CONFIG_PATH`. Servers sharing a pool should agree on
-`soft_pin_ttl_ms`, since the master evicts unpinned pages first.
+`soft_pin_ttl_ms`, since the master evicts unpinned pages first. With `group_blocks`, the
+`host_tier_chain` puts keep the store's defaults, so neither `soft_pin_ttl_ms` nor the eviction
+groups apply to them.
+
+With `host_tier_chain`, `exclusive_pool: true` removes the pool copy of a block that a load brought
+back into GPU pages, so each block lives in one tier. The removal starts `exclusive_delete_delay_s`
+(default 12) seconds after the load. That delay must exceed the master's `--default_kv_lease_ttl`,
+because the master refuses to remove a block whose read lease is still running. A request that the
+chain cannot write back, such as one with multimodal inputs, keeps its pool copies. These settings
+are read from the `mooncake_store` block or from an inherited client config.
 
 ### Settings this connector overrides
 
@@ -938,7 +951,7 @@ naming each, rather than rejected:
 
 | Setting | Effective value | Why |
 |---|---|---|
-| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. |
+| `kv_cache_config.host_cache_size`, `kv_cache_config.disk_cache_size` | `0` | Put the memory into `mooncake_store.segment_size`, where every server on the node can reuse what any of them stored. A role that saves with `host_tier_chain: true` keeps both as configured: its host tier then writes to the pool only what it drops, and the server refuses a nonzero `disk_cache_size`. |
 | `kv_cache_config.enable_partial_reuse` | `False` | The connector addresses whole blocks, so a partial match leaves the matched length off a block boundary and the lookup is declined — trading part of one block for every stored block of the remaining prefix. |
 
 Both are settled in the `LLM` constructor, before the ranks are spawned and before the usage report
@@ -1194,6 +1207,78 @@ store call stages, not how large a page may be: a budget below one page still pi
 a warning. The startup node memory check counts it per rank and direction, next to
 `segment_size`. A server whose pages go through a cold-page codec pins its encoded arenas from the
 same budget instead (see [Compressed pages](#compressed-pages)).
+
+### EGM over NVLink
+
+On systems whose GPUs reach host memory over NVLink (EGM), the store can keep its segments in that
+memory and move pages with NVLink copies instead of RDMA. Set `protocol: nvlink` in the Mooncake
+config of every server that shares the pool, and in its `store_host_donor`. It needs:
+
+- `store_host_donor` with `protocol: nvlink`, which provides every EGM segment, including this
+  server's own `segment_size`; a connector on another protocol next to such a donor is refused;
+- a Mooncake wheel whose `setup` can allocate the EGM store pool, and whose
+  `batch_get_into_multi_buffers` takes the argument that groups copies by segment;
+- the same protocol on every rank: the ranks compare it at startup and refuse to start otherwise.
+
+Under EGM the connector copies pages straight between the store and the KV pools, without
+registering or staging the KV pools; a `host_tier_chain` ring is still registered. It overrides
+`segment_size` (the donor provides the segment), `stage_through_host` and the RDMA devices. It refuses `tenant_id` and a cold-page codec. Saves keep the store's
+placement. Loads group their copies by source segment, and asynchronous loads of 64 pages or more
+are split over two copy streams. The executor runs its loop on a private CUDA stream, so a copy
+does not wait for the forward pass in flight.
+
+The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses a pool
+whose manifest names `nvlink`. A donor in a server with `protocol: nvlink` refuses a pool whose
+manifest or config file declares another protocol (for example, a master started without
+`--protocol nvlink`). A bare `host:port` declares no protocol. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
+`MC_*` variables EGM needs for the whole process before its first client. A late share that does not
+fit in one piece is lent as smaller segments, also on the node's other NUMA nodes that the rank can
+bind to. A late setup that fails ends all EGM lending on that rank for the run: its shares stay short
+and nothing is retried. The memory that the failed setup took, at most its size, stays charged to the
+job and is not lent. Under `late_size_per_node: auto`, whose size comes from the cgroup, a segment the
+job's memory cgroup does not account for also stops further lending on that rank. With a fixed late
+size such a segment is only logged and lending goes on: the room checks read the NUMA node's free
+memory, which does see it. A segment set up without a node reading or a cgroup reading, or while its
+binding cgroup appeared or changed, stops further lending on that rank whatever the late size. The
+server keeps the capacity it already lent. An uncharged segment that stops lending also stops the
+server's other ranks on the node. The ranks share a stop found at startup after startup. A stop
+found later leaves a marker file beside the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks
+the marker under the node lock before it lends a late share, so the stop also reaches a late pass
+that runs at the same time or after a delay.
+
+`store_host_donor.hbm_lend_size_per_gpu` also lends GPU memory to the pool. It needs a Mooncake
+binding whose `mount_segment` takes a caller buffer (`buffer_ptr`), which the pinned
+`mooncake-transfer-engine-cuda13` release does not have, or a native bridge that mounts the buffer
+through the Mooncake client instead: build it once per runtime image with
+`examples/disaggregated/mooncake_gpu_lend/build_bridge.sh`, check it with `check_bridge.py` next to
+it, and point `store_host_donor.hbm_lend_bridge_path` at it. The bridge is bound to the exact
+Mooncake store library it was built against: the lend refuses it unless the record its build wrote
+next to it (`<path>.mooncake_store.sha256`) names the library the server loaded. Without either,
+startup refuses the setting. The KV cache does not plan for the lend: lower
+`kv_cache_config.free_gpu_memory_fraction` to leave it free.
+
+```bash
+# Once per runtime image: the Mooncake commit and store library the image ships.
+THIRD_PARTY_SOURCE_DIR=/third-party-source \
+    examples/disaggregated/mooncake_gpu_lend/build_bridge.sh <mooncake commit> <store sha256> <out dir>
+python3 examples/disaggregated/mooncake_gpu_lend/check_bridge.py <out dir>/mooncake_gpu_lend_bridge.so
+```
+
+`THIRD_PARTY_SOURCE_DIR` keeps an archive of every source the build downloads, as
+`3rdparty/cpp-thirdparty.md` asks of an image build; `/third-party-source` is the directory the
+image's other third-party sources use.
+
+At shutdown the bridge retires the lent segment with a 10 s grace period. The master keeps the
+segment readable for that time and then removes it. The client deregisters the memory once it sees
+the segment removed, at least 20 s after the retirement. The server waits for that release and
+then keeps the buffer, unused, until it exits. A peer read that started before the removal and
+ends before the deregistration finishes first, and a lookup after the removal finds nothing and
+recomputes. A read still running at the deregistration can fail, and so can a load whose lookup
+found the page before the removal. If the release does not come within a minute, the
+server keeps the client too. Without the bridge, the
+binding refuses a grace period for caller memory, so the segment goes at once. A peer read in
+flight at that moment then fails, and the KV connector treats the failure as fatal. Use the
+bridge when other servers keep reading the pool while a server that lends GPU memory restarts.
 
 ### Asynchronous loads
 

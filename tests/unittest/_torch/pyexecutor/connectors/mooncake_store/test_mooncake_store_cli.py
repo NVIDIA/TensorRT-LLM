@@ -693,6 +693,31 @@ def test_the_donor_refuses_a_tcp_pool(
     assert mooncake_binding == []
 
 
+def test_the_donor_refuses_the_egm_store(pool_manifest, mooncake_binding, ample_host_memory):
+    # Its RDMA segment would join a pool that speaks nvlink.
+    manifest = json.loads(pool_manifest.read_text())
+    pool_manifest.write_text(json.dumps(dict(manifest, protocol="nvlink")))
+    with pytest.raises(ValueError, match="rdma pool"):
+        with donor_module.donate_segment(f"file://{pool_manifest}", 1024**3):
+            pass
+    assert mooncake_binding == []
+
+
+def test_the_donor_refuses_a_bare_master_whose_client_config_declares_nvlink(
+    monkeypatch, tmp_path, pool_manifest, mooncake_binding, ample_host_memory
+):
+    # The bare address declares nothing, but the client config for the same
+    # master says the pool speaks nvlink.
+    address = json.loads(pool_manifest.read_text())["master_server_address"]
+    client = tmp_path / "client.json"
+    client.write_text(json.dumps({"master_server_address": address, "protocol": "nvlink"}))
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(client))
+    with pytest.raises(ValueError, match="declares protocol 'nvlink'"):
+        with donor_module.donate_segment(address, 1024**3):
+            pass
+    assert mooncake_binding == []
+
+
 def test_a_donor_without_a_shared_lock_directory_is_refused(
     monkeypatch, pool_manifest, mooncake_binding, ample_host_memory
 ):

@@ -26,7 +26,7 @@ fails at startup instead of after the first cache hit.
 """
 
 import os
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
@@ -209,31 +209,50 @@ def _available_host_memory() -> Optional[int]:
         return None
 
 
-def _node_available_memory(ranks_on_node: int) -> Optional[int]:
-    """One available-memory figure every rank of this server on the node agrees on.
+def _node_reading(ranks_on_node: int, segment_bytes: int) -> Tuple[Optional[int], int]:
+    """The node's available memory and segment total, the same on every local rank.
 
-    Each rank reads the kernel's figure, then the local ranks take the smallest.
-    The exchange is a collective, so no rank leaves it, and so none mounts its
-    segment or pins staging, before every rank has read: a rank that read after
-    a peer mounted would otherwise count that segment twice and refuse a
-    deployment its peers accept. `HfWeightLoader._get_local_available_host_memory`
-    agrees on its reading the same way. A rank that cannot read makes every rank
-    skip the check, as one rank alone would.
+    Each rank reads the kernel's figure, then the local ranks exchange it with
+    the segment each of them lends. They take the smallest figure and the sum
+    of the segments. The exchange is a collective, so no rank leaves it, and so
+    none mounts its segment or pins staging, before every rank has read: a
+    rank that read after a peer mounted would otherwise count that segment
+    twice and refuse a deployment its peers accept. The sum counts each rank's
+    own segment, which can differ between ranks (a rank whose donor stopped
+    lending EGM lends none). `HfWeightLoader._get_local_available_host_memory`
+    agrees on its reading the same way. A rank that cannot read makes every
+    rank skip the check, as one rank alone would.
 
     Every local rank has to reach this call, as with the model loader's startup
     collectives: the checks before it depend only on `llm_args` and the local
     rank count, so they pass or fail on every rank alike. A rank that fails
     alone before this point leaves its peers waiting here.
     """
-    reading = _available_host_memory()
+    # A failed read counts as unknown, so the peers waiting in the exchange
+    # below are not stranded; an interruption is raised once it has joined.
+    interrupted: Optional[BaseException] = None
+    try:
+        reading = _available_host_memory()
+    except BaseException as exc:  # noqa: BLE001 - the peers wait in the exchange below
+        if ranks_on_node <= 1:
+            raise
+        if not isinstance(exc, Exception):
+            interrupted = exc
+        logger.warning(
+            "mooncake-store: reading available host memory failed, so the node "
+            f"budget check is skipped: {type(exc).__name__}: {exc}"
+        )
+        reading = None
     if ranks_on_node <= 1:
-        return reading
-    from mpi4py import MPI
-
+        return reading, segment_bytes
     from tensorrt_llm._utils import local_mpi_comm
 
-    agreed = local_mpi_comm().allreduce(-1 if reading is None else reading, op=MPI.MIN)
-    return None if agreed < 0 else agreed
+    shared = local_mpi_comm().allgather((reading, segment_bytes))
+    if interrupted is not None:
+        raise interrupted
+    readings = [r for r, _ in shared]
+    agreed = None if any(r is None for r in readings) else min(readings)
+    return agreed, sum(s for _, s in shared)
 
 
 def validate_node_budget(
@@ -259,7 +278,9 @@ def validate_node_budget(
             Defaults to the local MPI communicator's size.
         available_bytes: Host memory to measure against. Defaults to the
             smallest figure the local ranks read before any of them mounts or
-            pins (a collective over the local ranks; see `_node_available_memory`).
+            pins (a collective over the local ranks; see `_node_reading`). The
+            same exchange sums the segments the local ranks lend. Passed in,
+            every rank is taken to lend this rank's segment.
         may_encode_pages: Whether pages may go through the cache's cold-page
             codec, whose arenas are pinned staging of the same per-direction
             budget whether or not `stage_through_host` is set. Only the cache
@@ -282,7 +303,12 @@ def validate_node_budget(
         ranks_on_node = _local_ranks()
 
     segment_per_rank = max(0, config.global_segment_size)
-    segment_claim = ranks_on_node * segment_per_rank
+    # Read even when this rank claims nothing: the read is a collective over
+    # the local ranks, and a peer that does claim waits in it.
+    if available_bytes is None:
+        available_bytes, segment_claim = _node_reading(ranks_on_node, segment_per_rank)
+    else:
+        segment_claim = ranks_on_node * segment_per_rank
     # Staging is pinned for the process's lifetime and comes out of the same
     # DRAM, so it belongs in the sum even when no segment is mounted.
     staging_claim = 0
@@ -309,9 +335,6 @@ def validate_node_budget(
     transfers = config.role.loads or config.role.saves
     if claimed <= 0 and not transfers:
         return None
-
-    if available_bytes is None:
-        available_bytes = _node_available_memory(ranks_on_node)
     if claimed <= 0:
         return available_bytes
     if available_bytes is None:
@@ -366,7 +389,7 @@ def validate_node_budget(
     raise ValueError(
         f"mooncake-store: this node cannot afford what the pool is configured "
         f"to claim from it. {ranks_on_node} rank(s) here would lend "
-        f"{segment_per_rank / _GIB:.1f} GiB each and pin "
+        f"{segment_claim / _GIB:.1f} GiB and pin "
         f"{staging_claim / _GIB:.1f} GiB of staging between them, "
         f"{claimed / _GIB:.1f} GiB in total, but only "
         f"{available_bytes / _GIB:.1f} GiB is available and "

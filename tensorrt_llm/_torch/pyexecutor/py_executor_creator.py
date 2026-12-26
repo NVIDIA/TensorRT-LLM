@@ -5,6 +5,7 @@ import copy
 import functools
 import gc
 import importlib
+import json
 import os
 import platform
 import threading
@@ -1294,8 +1295,12 @@ def _create_py_executor(
     dist = _executor_dist(mapping)
 
     # Registers on background threads while the model loads.
-    store_host_donor = _start_store_host_donor(llm_args.store_host_donor, dist,
-                                               mapping.rank)
+    store_host_donor = _start_store_host_donor(
+        llm_args.store_host_donor,
+        dist,
+        mapping.rank,
+        environ=_donor_environ(llm_args),
+        connector_protocol=_connector_protocol(llm_args))
 
     vm_pools = {}
     sleep_config = llm_args.sleep_config
@@ -1723,6 +1728,8 @@ def _create_py_executor(
         # donation is still taking.
         with _startup_timer.phase("store_host_donor_startup"):
             _fleet_vote(dist, store_host_donor.wait_startup)
+            # Before the connector adopts its segment from the donor.
+            _share_egm_stop(store_host_donor, dist)
 
     if kv_connector_config is not None:
         logger.info(
@@ -2149,6 +2156,16 @@ def _create_py_executor(
                 py_executor.shutdown()
             raise
 
+    if store_host_donor is not None and store_host_donor.hbm_lend is not None:
+        # Before PyTorch's memory cap is set, so the cap counts the lent buffer.
+        try:
+            with _startup_timer.phase("store_hbm_lend"):
+                _fleet_vote(dist, store_host_donor.lend_hbm)
+        except BaseException:
+            # The final executor already runs its connector; stop it.
+            py_executor.shutdown()
+            raise
+
     torch_mem_fraction = _adjust_torch_mem_fraction(
         runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
     if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
@@ -2221,13 +2238,58 @@ def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:
                            "; ".join(failures))
 
 
-def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
-                            dist: Distributed,
-                            rank: int) -> Optional[StoreHostDonor]:
+def _donor_environ(llm_args: TorchLlmArgs) -> Optional[dict]:
+    """The environment the donor resolves its pool in, or None for the process's.
+
+    A rank that an external launcher started finds the KV connector's client
+    config in `mooncake_store.run_dir`, not in `MOONCAKE_CONFIG_PATH`. The
+    donor reads the same file, so it checks the pool's protocol before it
+    registers anything.
+    """
+    from .connectors.mooncake_store.config import (CONFIG_PATH_ENV, pool_config,
+                                                   provisioned_config_path)
+    if os.environ.get(CONFIG_PATH_ENV):
+        return None
+    pool = pool_config(llm_args)
+    path = provisioned_config_path(pool.run_dir if pool is not None else None)
+    return None if not path else {**os.environ, CONFIG_PATH_ENV: path}
+
+
+def _connector_protocol(llm_args: TorchLlmArgs) -> Optional[str]:
+    """The protocol this server's `mooncake-store` connector will use, if known.
+
+    The connector reads it from its client config, where an absent protocol
+    means rdma. None when the server runs no such connector or its config is
+    not there yet.
+    """
+    from .connectors.mooncake_store.config import (CONFIG_PATH_ENV, pool_config,
+                                                   provisioned_config_path)
+    pool = pool_config(llm_args)
+    if pool is None:
+        return None
+    path = os.environ.get(CONFIG_PATH_ENV) or provisioned_config_path(
+        pool.run_dir)
+    try:
+        with open(path or "") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    return str(document.get("protocol") or "rdma")
+
+
+def _start_store_host_donor(
+        config: Optional["StoreHostDonorConfig"],
+        dist: Distributed,
+        rank: int,
+        environ: Optional[dict] = None,
+        connector_protocol: Optional[str] = None) -> Optional[StoreHostDonor]:
     """Start the donor on every rank, or fail every rank before model loading.
 
     The vote runs only when the (rank-uniform) config is set, so executors
-    without a donor make no extra collective.
+    without a donor make no extra collective. ``environ`` replaces the
+    process environment for the donor; see `_donor_environ`.
     """
     if config is None:
         return None
@@ -2286,7 +2348,9 @@ def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
                                        rank=rank,
                                        local_rank=node_rank,
                                        local_size=node_size,
-                                       numa_nodes=numa_nodes)
+                                       numa_nodes=numa_nodes,
+                                       environ=environ,
+                                       connector_protocol=connector_protocol)
         owned = getattr(_construction_donors, "donors", None)
         if owned is not None and donor is not None:
             owned.append(donor)
@@ -2317,12 +2381,34 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     a no-op whose vote holds every rank until all have finished warmup. Then
     (with no late delay) the late ones run, each step followed by a vote so
     that one rank's failure fails all ranks instead of leaving them in a
-    collective.
+    collective. The GPU memory lend runs earlier, before PyTorch's memory cap.
     """
     py_executor.store_host_donor = donor
     _fleet_vote(dist, donor.wait_startup)
+    _share_egm_stop(donor, dist)
     if donor.late_delay_seconds == 0:
         _fleet_vote(dist, donor.register_late)
+
+
+def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
+    """Stop EGM lending on every rank of a node where any rank stopped it.
+
+    Ranks on one node lend from one memory budget, so a segment the job
+    cgroup missed on any of them makes the accounting of all of them unsafe.
+    Only that uncharged stop is shared; other stops stay on their rank. The
+    ranks on a node also agree on the scope of the marker that carries a stop
+    found later, during a late pass. A collective: every rank calls it, and
+    it is a no-op off EGM.
+    """
+    if not getattr(donor, "egm", False):
+        return
+    host = platform.node()
+    stops = dist.allgather((host, donor.egm_stop, donor.egm_scope_token))
+    peers = [(stop, token) for node, stop, token in stops if node == host]
+    # The first rank on the node names the scope, the same on every rank.
+    donor.set_egm_scope(peers[0][1])
+    if any(stop == "egm_uncharged" for stop, _ in peers):
+        donor.stop_lending("egm_uncharged")
 
 
 def _start_worker(py_executor: PyExecutor, donor: Optional[StoreHostDonor],

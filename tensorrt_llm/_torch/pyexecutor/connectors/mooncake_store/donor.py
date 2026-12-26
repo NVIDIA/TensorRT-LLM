@@ -28,13 +28,14 @@ else: no KV cache is registered and no page moves through it.
 """
 
 import contextlib
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
 from tensorrt_llm.logger import logger
 
-from ...store_host_donor import SLAB_BYTES, node_lock, require_shared_node_lock
+from ...store_host_donor import SLAB_BYTES, node_lock, pool_declarations, require_shared_node_lock
 from .config import local_address
 from .ledger import DONOR_ROLE, record_segment
 from .master import (
@@ -141,6 +142,15 @@ def donate_segment(
             f"{manifest.protocol!r}: a tcp segment is committed only when the pool "
             "writes it, so the budget check cannot hold"
         )
+    # A bare address declares nothing; another source for the same master can.
+    for protocol, where in pool_declarations(
+        None, os.environ, manifest.master_server_address, timeout
+    ):
+        if protocol != "rdma":
+            raise ValueError(
+                f"mooncake-store: a donation needs an rdma pool, but {where} declares "
+                f"protocol {protocol!r} for the pool at {manifest.master_server_address}"
+            )
     devices = resolve_donor_devices(device_name or None, "--device_name")
     # Before setup, so an absent master is reported as such rather than as the
     # status code setup returns for every kind of failure.
