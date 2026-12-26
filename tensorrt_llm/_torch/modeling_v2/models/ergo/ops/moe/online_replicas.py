@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Online replicas of hot TEP8 decode experts: each rank holds `count` copies of experts of its
-left neighbor, chosen from the routed tiles that all ranks count alike."""
+"""Online replicas of hot TEP8 and TEP16 decode experts: each rank holds `count` copies of experts
+of its left neighbor, chosen from the routed tiles that all ranks count alike."""
 
 from __future__ import annotations
 
@@ -21,8 +21,6 @@ if TYPE_CHECKING:
     from ...core import LayerWeights
 
 _EXPERTS = 256
-_RANKS = 8
-_LOCAL = 32
 # Executor iterations between two folds of the statistics into the history.
 _INTERVAL = 64
 # Folds between two rebalances; a rebalance synchronizes all ranks and moves weights.
@@ -37,10 +35,11 @@ _STAGE_EXPERTS = 14
 _MAX_MOVES = 4 * _STAGE_EXPERTS
 
 
-def initial_replicas(count: int) -> np.ndarray:
-    """`[owner, k]`: the expert in replica slot `32 + k` of rank `owner + 1` before any traffic."""
+def initial_replicas(count: int, ranks: int) -> np.ndarray:
+    """`[owner, k]`: the expert in replica slot `local + k` of rank `owner + 1` before any traffic."""
+    local = _EXPERTS // ranks
     return np.array(
-        [[owner * _LOCAL + _LOCAL - count + k for k in range(count)] for owner in range(_RANKS)]
+        [[owner * local + local - count + k for k in range(count)] for owner in range(ranks)]
     )
 
 
@@ -49,12 +48,13 @@ def plan_replicas(
 ) -> list[tuple[int, int, int]]:
     """`(owner, k, expert)` replacements that bring each window's hottest experts (by `history`)
     into the replica slots, where `held[owner, k]` is the expert in slot `k`."""
-    count = held.shape[1]
+    ranks, count = held.shape
+    local = history.shape[0] // ranks
     moves = []
-    for owner in range(_RANKS):
-        base = owner * _LOCAL
-        window = history[base : base + _LOCAL]
-        hot = base + np.lexsort((np.arange(_LOCAL), -window))[:count]
+    for owner in range(ranks):
+        base = owner * local
+        window = history[base : base + local]
+        hot = base + np.lexsort((np.arange(local), -window))[:count]
         current = held[owner]
         incoming = [int(e) for e in hot if e not in current]
         wanted = set(hot.tolist())
@@ -71,8 +71,8 @@ def plan_replicas(
 
 
 class OnlineReplicas:
-    """The TEP8 decode target's replica tables and statistics, and the executor events that
-    move the replicas between steps."""
+    """A TEP8 or TEP16 decode target's replica tables and statistics, and the executor events
+    that move the replicas between steps."""
 
     def __init__(
         self,
@@ -96,12 +96,14 @@ class OnlineReplicas:
         )
 
         self._rank = mapping.moe_ep_rank
+        self._ranks = mapping.moe_ep_size
+        self._local = _EXPERTS // self._ranks
         self._count = count
         self._layers = layers
         self._moe = [i for i, layer in enumerate(layers) if layer.router is not None]
         self._index = {layer: j for j, layer in enumerate(self._moe)}
         n = len(self._moe)
-        self._held = np.stack([initial_replicas(count) for _ in range(n)])
+        self._held = np.stack([initial_replicas(count, self._ranks) for _ in range(n)])
         self._table = torch.full((n, _EXPERTS), -1, dtype=torch.int32, device=device)
         self._write_table()
         self._stats = torch.zeros((n, STATS_WORDS), dtype=torch.int32, device=device)
@@ -128,7 +130,7 @@ class OnlineReplicas:
         )
         self._stage = self._buffer.get_uc_buffer(self._rank, (size,), torch.uint8, 0)
         self._left_stage = self._buffer.get_uc_buffer(
-            (self._rank - 1) % _RANKS, (size,), torch.uint8, 0
+            (self._rank - 1) % self._ranks, (size,), torch.uint8, 0
         )
 
     def rows(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -139,8 +141,8 @@ class OnlineReplicas:
     def _write_table(self) -> None:
         table = np.full((len(self._moe), _EXPERTS), -1, dtype=np.int32)
         for j in range(len(self._moe)):
-            for owner in range(_RANKS):
-                table[j, self._held[j, owner]] = _LOCAL + np.arange(self._count)
+            for owner in range(self._ranks):
+                table[j, self._held[j, owner]] = self._local + np.arange(self._count)
         with torch.inference_mode():
             self._table.copy_(torch.from_numpy(table).to(self._table.device), non_blocking=False)
 
@@ -222,7 +224,7 @@ class OnlineReplicas:
         before, after, tiles, steps = self._window if counts is None else counts
         if not steps:
             return "no balanced steps"
-        mean = tiles / steps / _RANKS
+        mean = tiles / steps / self._ranks
         return (
             f"{int(steps)} layer-steps, peak rank tiles {before / steps:.3f} owners only -> "
             f"{after / steps:.3f} with replicas (rank mean {mean:.3f}), "
@@ -235,7 +237,7 @@ class OnlineReplicas:
         for j in range(len(self._moe)):
             plan += [(j, *m) for m in plan_replicas(self._history[j], self._held[j], _MARGIN)]
         plan.sort(key=lambda m: (-self._history[m[0], m[3]], m))
-        per_owner = np.zeros(_RANKS, dtype=np.int64)
+        per_owner = np.zeros(self._ranks, dtype=np.int64)
         chosen = []
         for move in plan:
             if per_owner[move[1]] < _MAX_MOVES:
@@ -249,27 +251,27 @@ class OnlineReplicas:
         return [t[slot].reshape(-1).view(torch.uint8) for t in shard]
 
     def _move(self, moves: list[tuple[int, int, int, int]]) -> None:
-        """Copy each `(j, owner, k, expert)` from its owner into slot `32 + k` of the owner's
+        """Copy each `(j, owner, k, expert)` from its owner into slot `local + k` of the owner's
         right neighbor."""
         start = time.perf_counter()
-        by_owner = [[m for m in moves if m[1] == owner] for owner in range(_RANKS)]
+        by_owner = [[m for m in moves if m[1] == owner] for owner in range(self._ranks)]
         longest = max(len(m) for m in by_owner)
         # No step may still read a slot or the staging buffer.
         torch.cuda.synchronize()
         with torch.inference_mode():
             for begin in range(0, longest, _STAGE_EXPERTS):
                 staged = by_owner[self._rank][begin : begin + _STAGE_EXPERTS]
-                received = by_owner[(self._rank - 1) % _RANKS][begin : begin + _STAGE_EXPERTS]
+                received = by_owner[(self._rank - 1) % self._ranks][begin : begin + _STAGE_EXPERTS]
                 for slot, (j, _, _, expert) in enumerate(staged):
                     offset = slot * self._expert_bytes
-                    for part in self._parts(j, expert % _LOCAL):
+                    for part in self._parts(j, expert % self._local):
                         self._stage[offset : offset + part.numel()].copy_(part)
                         offset += part.numel()
                 torch.cuda.current_stream().synchronize()
                 self._comm.Barrier()
                 for slot, (j, _, k, _) in enumerate(received):
                     offset = slot * self._expert_bytes
-                    for part in self._parts(j, _LOCAL + k):
+                    for part in self._parts(j, self._local + k):
                         part.copy_(self._left_stage[offset : offset + part.numel()])
                         offset += part.numel()
                 torch.cuda.current_stream().synchronize()

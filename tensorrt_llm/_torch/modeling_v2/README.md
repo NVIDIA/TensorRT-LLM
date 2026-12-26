@@ -619,8 +619,8 @@ MoE layers into it:
 Under online standard EPLB, the engine creates no balancer for an architecture in
 `target_online_moe_model_arch_list` (`moe/core/moe_load_balancer.py`). Its targets
 move their own replicas, and its `route` checks `moe_config.load_balancer`. The
-[Ergo](models/ergo/README.md#online-expert-replicas-on-tp8-generation-workers) TP8
-generation worker is the example.
+[Ergo](models/ergo/README.md#online-expert-replicas-on-tp8-generation-workers-and-tp16)
+TP8 generation worker and TP16 deployments are examples.
 
 Modeling V1 and V2 register layers with the same [active load balancer](../moe/core/eplb/context.py).
 For static and online EPLB, the ModelCore owns the layers it registers through

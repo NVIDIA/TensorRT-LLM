@@ -116,6 +116,14 @@ class ErgoReplicaRouter(OpWrapper):
             why="online replicas with four paired verification blocks",
             spec=dict(tokens=36, ranks=8, rank=7, pdl=True, replicas=16),
         ),
+        Cell(
+            why="online replicas of half of each TP16 window",
+            spec=dict(tokens=9, ranks=16, rank=0, pdl=True, replicas=8),
+        ),
+        Cell(
+            why="online replicas with four TP16 verification blocks",
+            spec=dict(tokens=36, ranks=16, rank=5, pdl=True, replicas=8),
+        ),
     )
     note = """Scores and weights use FP32. Ties prefer the lower ID. Assignment is integer
     arithmetic over top-8 route counts. Compare slots exactly and check weights against

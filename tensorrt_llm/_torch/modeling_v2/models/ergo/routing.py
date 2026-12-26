@@ -738,14 +738,17 @@ def route(
         )
         if not met
     ]
-    # The paged TP8 generation worker balances online replicas in captured PDL steps and moves
-    # them in the overlap loop over MPI; a move can change the rounding of a repeated batch.
-    online_worker = (
+    # TP16 balances online replicas in every short decode step, paged TP8 in captured PDL steps.
+    online_layout = tep16 or (
         paged
         and layout == _TEP8
         and normalize_disagg_role(raw_role) == "generation"
         and llm_args.cuda_graph_config is not None
         and _worker_env(llm_args, "TRTLLM_ENABLE_PDL") in (None, "1")
+    )
+    # Moves run in the overlap loop over MPI and can change the rounding of a repeated batch.
+    online_worker = (
+        online_layout
         and not llm_args.disable_overlap_scheduler
         and not mpi_disabled()
         and _worker_env(llm_args, "FORCE_DETERMINISTIC") != "1"

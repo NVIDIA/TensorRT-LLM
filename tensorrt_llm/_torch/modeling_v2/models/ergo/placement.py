@@ -57,9 +57,9 @@ def placement_refusal(
     if lb.layer_updates_per_iter:
         if not online_worker:
             return (
-                "online expert replicas (layer_updates_per_iter > 0) require the paged TP8 "
-                "generation worker with CUDA graphs, programmatic dependent launch, the overlap "
-                "scheduler and MPI, outside deterministic mode"
+                "online expert replicas (layer_updates_per_iter > 0) require the overlap scheduler "
+                "and MPI outside deterministic mode, on TP16 or on the paged TP8 generation worker "
+                "with CUDA graphs and programmatic dependent launch"
             )
         slots = lb.num_slots or 0
         replicas = slots // ranks - local

@@ -69,6 +69,7 @@ class PrefillTarget(StagedPrefillTarget):
 class DecodeTarget(StagedDecodeTarget):
     """Fuse the verification projections with normalized QKV and the paged KV append."""
 
+    _online_replicas = True
     # A verification block's expert units are few and unequal, so CTAs claim them dynamically.
     _short_expert_rows = QUERY_ROWS
 
@@ -112,6 +113,24 @@ class DecodeTarget(StagedDecodeTarget):
                 device, eps=cfg.rms_norm_eps, theta=core.theta, enable_pdl=self._enable_pdl
             )
             self._sliding = SlidingAttention(device, self._enable_pdl)
+
+    def prepare_communication(self) -> None:
+        super().prepare_communication()
+        core = self.core
+        d = core.dims
+        if not d.online_replicas:
+            return
+        if self._router_plan is None or not self._router_plan.dynamic:
+            raise ValueError("Online expert replicas require the TEP16 replica router")
+        from ..ops.moe.online_replicas import OnlineReplicas
+
+        # All ranks allocate the replicas' staging buffer together, after the collective joins.
+        self._replicas = OnlineReplicas(
+            self._layers,
+            core.model_config.mapping,
+            d.local_slots - d.local_experts,
+            core.w["final_norm"].device,
+        )
 
     def _overlap_shared(
         self,
@@ -211,6 +230,10 @@ class _SingleRequestDraft(ErgoModel):
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
+        replicas = self.model.online_replicas
+        if replicas is not None:
+            # The executor loop moves the online replicas between steps.
+            self.runtime_hooks = replace(self.runtime_hooks, executor_events=replicas)
         if self.spec_worker is None or self.spec_config is None or not self._tp16_draft:
             return
         from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory

@@ -581,11 +581,12 @@ reproducibility. Changing the batch can change kernel selection, replica
 routing and BF16 rounding. Greedy output can therefore change with the other
 requests in the batch.
 
-### Online expert replicas on TP8 generation workers
+### Online expert replicas on TP8 generation workers and TP16
 
 Online replicas copy fewer experts than static replicas and follow the live traffic.
-Use the following configuration on a paged TP8/EP8 generation worker. The worker
-must capture CUDA graphs, enable PDL, keep the overlap scheduler and run under MPI.
+Use the following configuration on a paged TP8/EP8 generation worker or on TP16/EP16,
+aggregate or a single-request generation worker. The deployment must keep the overlap
+scheduler and run under MPI. The TP8 worker must also capture CUDA graphs and enable PDL.
 Deterministic mode (`FORCE_DETERMINISTIC=1` or deterministic PyTorch algorithms) declines
 online replicas, because a rebalance can change the rounding of a repeated batch.
 
@@ -596,11 +597,12 @@ moe_config:
     layer_updates_per_iter: 1
 ```
 
-Each rank holds `num_slots / 8 - 32` replica slots, an even count below 32, for
-experts of its left neighbor's window. With 384 slots, each rank holds 16 replicas,
-about 34 GiB of additional weights. Any positive `layer_updates_per_iter` selects online
-replicas. The ModelCore moves them on its own schedule, and the engine creates no load
-balancer for them.
+Each rank holds `num_slots / ep_size` slots: its own window of 32 experts at EP8 or 16 at
+EP16, then replica slots for experts of its left neighbor's window. The replica count must
+be even and smaller than the window. With 384 slots, each TP8 rank holds 16 replicas and
+each TP16 rank holds 8. Each replica adds about 2.1 GiB of weights per rank. Any positive
+`layer_updates_per_iter` selects online replicas. The ModelCore moves them on its own
+schedule, and the engine creates no load balancer for them.
 
 The slots first hold the last experts of the left neighbor's window. If you specify
 `initial_global_assignments`, all 63 layers must match this order. The decode balancers
@@ -613,9 +615,11 @@ The copies pause the executor between steps, usually for a few milliseconds.
 
 The balancers move only replicated experts, so routing does not change, and each copy
 computes the same rows as its owner. A route on another rank can change the BF16 rounding
-of the partial sums, as with static replicas. Steps of one to four requests route from the
-joint shared and router projection, then assign replicas by counting eight-row tiles.
-Steps of five to ten requests count 16-row tiles, as with static replicas.
+of the partial sums, as with static replicas. On TP8, steps of one to four requests route
+from the joint shared and router projection, then assign replicas by counting eight-row
+tiles. Steps of five to ten requests count 16-row tiles, as with static replicas. On TP16,
+the replica router assigns replicas by counting eight-row tiles for steps of up to 36 rows.
+Larger steps and prefill use the owners.
 
 ### Global target KV storage for aggregate DSpark
 

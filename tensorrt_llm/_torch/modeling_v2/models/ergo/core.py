@@ -812,7 +812,9 @@ class LayerTarget:
         cfg = core.checkpoint
         d = core.dims
         if decode and d.online_replicas and not self._online_replicas:
-            raise ValueError("Online expert replicas run only on the paged TP8 generation target")
+            raise ValueError(
+                "Online expert replicas run only on the paged TP8 generation and TP16 decode targets"
+            )
         w = core.w
         device = w["final_norm"].device
         mapping = core.model_config.mapping
