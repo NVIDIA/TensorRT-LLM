@@ -79,8 +79,12 @@ class GdpOrderedPrefill(OpWrapper):
         slots: torch.Tensor,
         resumed: torch.Tensor,
         bounds: torch.Tensor,
+        *,
+        prepared_state: bool = False,
     ) -> torch.Tensor:
-        return ordered_prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds)
+        return ordered_prefill(
+            q, k, v, log_decay, beta, pool, slots, resumed, bounds, prepared_state=prepared_state
+        )
 
     def reference(
         self,
@@ -93,7 +97,15 @@ class GdpOrderedPrefill(OpWrapper):
         slots: torch.Tensor,
         resumed: torch.Tensor,
         bounds: torch.Tensor,
+        *,
+        prepared_state: bool = False,
     ) -> torch.Tensor:
+        if prepared_state:
+            seq_slots = torch.arange(slots.numel(), device=slots.device, dtype=torch.int64)
+            all_resumed = torch.ones(slots.numel(), device=resumed.device, dtype=torch.bool)
+            return gdp_prefill_reference(
+                q, k, v, log_decay, beta, pool, seq_slots, all_resumed, bounds
+            )
         return gdp_prefill_reference(q, k, v, log_decay, beta, pool, slots, resumed, bounds)
 
     def is_valid(
@@ -107,11 +119,15 @@ class GdpOrderedPrefill(OpWrapper):
         slots: torch.Tensor,
         resumed: torch.Tensor,
         bounds: torch.Tensor,
+        *,
+        prepared_state: bool = False,
     ) -> None:
         assert supports_ordered_prefill(q, k, v, log_decay, beta, pool)
         assert slots.ndim == 1 and resumed.ndim == 1
         assert bounds.ndim == 1 and bounds.is_contiguous()
         assert bounds.numel() == slots.numel() + 1 and resumed.numel() == slots.numel()
+        if prepared_state:
+            assert pool.is_contiguous() and pool.shape[0] == slots.numel()
 
 
 gdp_ordered_prefill = GdpOrderedPrefill()

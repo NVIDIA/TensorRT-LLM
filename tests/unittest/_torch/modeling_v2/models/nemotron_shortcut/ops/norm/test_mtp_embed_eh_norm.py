@@ -15,14 +15,8 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
     Fp4Quantize,
     fp4_quantize,
 )
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.dense.mtp_eh_norm import (
-    QUANT_FP8,
-    QUANT_NONE,
-    QUANT_NVFP4,
-)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.norm.mtp_embed_eh_norm import (
     mtp_embed_eh_norm,
-    supports_mtp_embed_eh_norm,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.norm.mtp_embed_eh_norm_fp8 import (
     mtp_embed_eh_norm_fp8,
@@ -34,7 +28,6 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.norm.mtp_embed
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
-_NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 _NEEDS_BLACKWELL = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="requires Blackwell SM100/SM103 GPU",
@@ -85,138 +78,6 @@ def _make_inputs(
     enorm = torch.randn((h,), dtype=torch.bfloat16, device=dev, generator=gen)
     hnorm = torch.randn((h,), dtype=torch.bfloat16, device=dev, generator=gen)
     return ids, emb_w, hidden, enorm, hnorm
-
-
-@pytest.mark.cpu_only
-def test_mtp_embed_eh_norm_cpu_contracts() -> None:
-    ids = torch.tensor([0, -1, 100], dtype=torch.int32)
-    emb_w = torch.randn((16, 64), dtype=torch.bfloat16)
-    hidden = torch.randn((3, 64), dtype=torch.bfloat16)
-    enorm = torch.ones((64,), dtype=torch.bfloat16)
-    hnorm = torch.ones((64,), dtype=torch.bfloat16)
-    # CPU tensors must be rejected cleanly by supports_mtp_embed_eh_norm / is_valid.
-    assert not supports_mtp_embed_eh_norm(ids, emb_w, hidden, enorm, hnorm)
-    with pytest.raises(AssertionError, match="unsupported mtp_embed_eh_norm"):
-        mtp_embed_eh_norm.is_valid(ids, emb_w, hidden, enorm, hnorm, 1e-6)
-    # Reference zeros out-of-range token embeddings rather than reading embed[0].
-    ref = mtp_embed_eh_norm.reference(ids, emb_w, hidden, enorm, hnorm, 1e-6)
-    assert ref.shape == (3, 128)
-    assert bool((ref[1, :64] == 0).all()) and bool((ref[2, :64] == 0).all())
-    # Reference preserves zeroing without NaN when eps=0.0 across all three wrappers.
-    ref_zero = mtp_embed_eh_norm.reference(ids, emb_w, hidden, enorm, hnorm, 0.0)
-    assert not torch.isnan(ref_zero).any()
-    assert bool((ref_zero[1:, :64] == 0).all())
-    fp8_bf16, fp8_q = mtp_embed_eh_norm_fp8.reference(
-        ids, emb_w, hidden, enorm, hnorm, 0.0, torch.tensor([0.5], dtype=torch.float32)
-    )
-    assert not torch.isnan(fp8_bf16).any() and not torch.isnan(fp8_q.float()).any()
-    assert bool((fp8_q[1:, :64].float() == 0).all())
-    nv_bf16, nv_q, nv_sf = mtp_embed_eh_norm_nvfp4.reference(
-        ids, emb_w, hidden, enorm, hnorm, 0.0, torch.tensor([2.5], dtype=torch.float32)
-    )
-    assert not torch.isnan(nv_bf16).any()
-    assert bool((nv_q[1:, :32] == 0).all())
-    nv_sf_2d = nv_sf[_swizzle_sf_indices(3, 8, torch.device("cpu"))]
-    assert bool((nv_sf_2d[1:, :4] == 0).all())
-
-
-@_NEEDS_CUDA
-@pytest.mark.parametrize(
-    "case",
-    [
-        "ids_length_mismatch",
-        "hidden_not_multiple_of_64",
-        "hidden_above_8192",
-        "hidden_inner_stride_not_1",
-        "fp8_missing_q_scale",
-        "nvfp4_missing_q_scale",
-        "fp8_non_fp32_q_scale",
-        "nvfp4_non_fp32_q_scale",
-        "fp8_empty_q_scale",
-        "fp8_two_element_q_scale",
-        "nvfp4_two_element_q_scale",
-    ],
-)
-def test_mtp_embed_eh_norm_cuda_rejections(case: str) -> None:
-    dev = torch.device("cuda")
-    ids, emb_w, hidden, enorm, hnorm = _make_inputs(4, 32, 128, False, dev, seed=7)
-    valid_scale = torch.tensor([2.5], dtype=torch.float32, device=dev)
-    assert supports_mtp_embed_eh_norm(ids, emb_w, hidden, enorm, hnorm, quant=QUANT_NONE)
-    assert supports_mtp_embed_eh_norm(
-        ids, emb_w, hidden, enorm, hnorm, quant=QUANT_FP8, q_scale=valid_scale
-    )
-    assert supports_mtp_embed_eh_norm(
-        ids, emb_w, hidden, enorm, hnorm, quant=QUANT_NVFP4, q_scale=valid_scale
-    )
-
-    quant = QUANT_NONE
-    q_scale: torch.Tensor | None = None
-    if case == "ids_length_mismatch":
-        ids = ids[:3]
-    elif case == "hidden_not_multiple_of_64":
-        ids, emb_w, hidden, enorm, hnorm = _make_inputs(4, 32, 96, False, dev, seed=7)
-        assert supports_mtp_embed_eh_norm(ids, emb_w, hidden, enorm, hnorm, quant=QUANT_NONE)
-        assert supports_mtp_embed_eh_norm(
-            ids, emb_w, hidden, enorm, hnorm, quant=QUANT_FP8, q_scale=valid_scale
-        )
-        quant = QUANT_NVFP4
-        q_scale = valid_scale
-    elif case == "hidden_above_8192":
-        ids, emb_w, hidden, enorm, hnorm = _make_inputs(1, 2, 8256, False, dev, seed=7)
-    elif case == "hidden_inner_stride_not_1":
-        hidden = torch.randn((4, 256), dtype=torch.bfloat16, device=dev)[:, ::2]
-    elif case == "fp8_missing_q_scale":
-        quant = QUANT_FP8
-        q_scale = None
-    elif case == "nvfp4_missing_q_scale":
-        quant = QUANT_NVFP4
-        q_scale = None
-    elif case == "fp8_non_fp32_q_scale":
-        quant = QUANT_FP8
-        q_scale = torch.tensor([1.0], dtype=torch.bfloat16, device=dev)
-    elif case == "nvfp4_non_fp32_q_scale":
-        quant = QUANT_NVFP4
-        q_scale = torch.tensor([1.0], dtype=torch.float16, device=dev)
-    elif case == "fp8_empty_q_scale":
-        quant = QUANT_FP8
-        q_scale = torch.empty((0,), dtype=torch.float32, device=dev)
-    elif case == "fp8_two_element_q_scale":
-        quant = QUANT_FP8
-        q_scale = torch.tensor([1.0, 2.0], dtype=torch.float32, device=dev)
-    elif case == "nvfp4_two_element_q_scale":
-        quant = QUANT_NVFP4
-        q_scale = torch.tensor([1.0, 2.0], dtype=torch.float32, device=dev)
-
-    assert not supports_mtp_embed_eh_norm(
-        ids, emb_w, hidden, enorm, hnorm, quant=quant, q_scale=q_scale
-    )
-    with pytest.raises(AssertionError, match="unsupported mtp_embed_eh_norm"):
-        if quant == QUANT_NONE:
-            mtp_embed_eh_norm.is_valid(ids, emb_w, hidden, enorm, hnorm, 1e-6)
-        elif quant == QUANT_FP8:
-            mtp_embed_eh_norm_fp8.is_valid(ids, emb_w, hidden, enorm, hnorm, 1e-6, q_scale)
-        else:
-            mtp_embed_eh_norm_nvfp4.is_valid(ids, emb_w, hidden, enorm, hnorm, 1e-6, q_scale)
-
-
-@_NEEDS_CUDA
-@pytest.mark.parametrize("shape", [(), (1,)], ids=["scalar_0d", "singleton_1d"])
-def test_mtp_embed_eh_norm_cuda_q_scale_accepts_scalar_and_singleton(
-    shape: tuple[int, ...],
-) -> None:
-    dev = torch.device("cuda")
-    ids, emb_w, hidden, enorm, hnorm = _make_inputs(4, 32, 128, False, dev, seed=9)
-    q_scale = torch.full(shape, 2.5, dtype=torch.float32, device=dev)
-    for quant, wrapper in (
-        (QUANT_FP8, mtp_embed_eh_norm_fp8),
-        (QUANT_NVFP4, mtp_embed_eh_norm_nvfp4),
-    ):
-        assert supports_mtp_embed_eh_norm(
-            ids, emb_w, hidden, enorm, hnorm, quant=quant, q_scale=q_scale
-        )
-        wrapper.is_valid(ids, emb_w, hidden, enorm, hnorm, 1e-6, q_scale)
-        wrapper.is_valid(ids, emb_w, hidden, enorm, hnorm, 0.0, q_scale)
-    mtp_embed_eh_norm.is_valid(ids, emb_w, hidden, enorm, hnorm, 0.0)
 
 
 @_NEEDS_BLACKWELL

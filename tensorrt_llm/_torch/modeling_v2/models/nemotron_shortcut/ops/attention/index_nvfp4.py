@@ -16,6 +16,10 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
+    NVFP4_INDEX_KEY_DIMS,
+    NVFP4_INDEX_KEY_TOKENS_PER_BLOCK,
+)
 
 from ...kernels.attention.index_nvfp4 import _index_key_store_nvfp4_kernel
 
@@ -23,8 +27,8 @@ _TCGEN05_SCORES_FN = None
 _DEVICE_CAPS: dict[int, tuple[int, int]] = {}
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_SUPPORTED_SCORE_DIMS = (64, 128, 256)
-_SUPPORTED_SCORE_TPB = (32, 64, 128)
+_SUPPORTED_SCORE_DIMS = NVFP4_INDEX_KEY_DIMS
+_SUPPORTED_SCORE_TPB = NVFP4_INDEX_KEY_TOKENS_PER_BLOCK
 
 
 def _device_capability(device: torch.device) -> tuple[int, int]:

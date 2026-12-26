@@ -37,7 +37,9 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         decoder_mod,
         "gdp_mixer",
-        lambda core, p, x, md, layer_idx, step: torch.full((x.shape[0], 4), float(layer_idx + 1)),
+        lambda core, p, x, md, layer_idx, step, **kw: torch.full(
+            (x.shape[0], 4), float(layer_idx + 1)
+        ),
     )
 
     core = ShortcutDecoder.__new__(ShortcutDecoder)
@@ -55,9 +57,12 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     core._layers = [{"layer_idx": 0, "id": 0}]
     core._layer_by_id = {0: core._layers[0]}
     core.tp_reduce = lambda t: t
-    core.attention = lambda kv, p, x, step, md, red, plan, idx, lora: torch.full(
-        (x.shape[0], 6), 3.0
-    )
+
+    def _attend_stub(kv, p, qkv, iq, step, md, plan, idx, *, return_quantized: bool = False):
+        assert return_quantized is False
+        return torch.full((qkv.shape[0], 6), 3.0), None
+
+    core._attend = _attend_stub
 
     holder = ShortcutForCausalLM.__new__(ShortcutForCausalLM)
     holder.__dict__["model"] = core
@@ -72,7 +77,7 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     g_buf = torch.ones((8, 4))
     a_buf = torch.ones((8, 6))
     core._bcg_gdp_break(0, torch.zeros((8, 4)), g_buf)
-    core._bcg_attn_break(0, torch.zeros((8, 6)), a_buf)
+    core._bcg_attn_break(0, torch.zeros((8, 6)), torch.zeros((8, 6)), a_buf)
     assert torch.equal(g_buf, torch.zeros((8, 4)))
     assert torch.equal(a_buf, torch.zeros((8, 6)))
 
@@ -89,7 +94,7 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     g_buf.fill_(9.0)
     a_buf.fill_(9.0)
     core._bcg_gdp_break(0, torch.zeros((8, 4)), g_buf)
-    core._bcg_attn_break(0, torch.zeros((8, 6)), a_buf)
+    core._bcg_attn_break(0, torch.zeros((8, 6)), torch.zeros((8, 6)), a_buf)
     assert torch.equal(g_buf[:3], torch.full((3, 4), 1.0))
     assert torch.equal(g_buf[3:], torch.zeros((5, 4)))
     assert torch.equal(a_buf[:3], torch.full((3, 6), 3.0))
@@ -200,6 +205,10 @@ def test_moe_masks_padded_rows_before_dp_allgather(monkeypatch: pytest.MonkeyPat
 
     core = ShortcutDecoder.__new__(ShortcutDecoder)
     core.attn_dp = True
+    core.batch_invariant = False
+    core.dp_size = 2
+    core._dep_lam = None
+    core._dep_lam_rag = None
     core.tp_group = [0, 1]
     core.process_group = None
     core.topk = 2
@@ -207,9 +216,10 @@ def test_moe_masks_padded_rows_before_dp_allgather(monkeypatch: pytest.MonkeyPat
     core.moe_ep_rank = 0
     core.clamp = 10.0
     core.eps = 1e-6
-    core.mm = lambda x, w, out_dtype=None: (x @ w).to(out_dtype or x.dtype)
+    core.mm = lambda x, w, out_dtype=None, quantized=None: (x @ w).to(out_dtype or x.dtype)
     core._norm = lambda x, w: x
-    core._mlp = lambda x, up, down, red: torch.zeros_like(x)
+    core._norm_rounded_q = lambda x, w, plan=None: (x, None)
+    core._mlp = lambda x, up, down, red, x_q=None, plan_down=None: torch.zeros_like(x)
 
     n_rows, hidden, latent, num_experts = 6, 8, 4, 4
     routed_in = torch.ones((n_rows, hidden), dtype=torch.float32)
@@ -1161,12 +1171,12 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
         bcg_out = captured_out[: len(live_ids)].clone()
         bcg_caches = cache.snapshot()
 
-        # Eager invokes _apply_candidate_rows on the NVFP4 KV + MTP mixed step.
+        # Non-BI eager skips _apply_candidate_rows so wide_residual_reads stays active.
         cache.restore(base_snapshot)
         with torch.inference_mode():
             eager_out = core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)]).clone()
         eager_caches = cache.snapshot()
-        assert candidate_calls > 0
+        assert candidate_calls == 0
 
         # Context rows and MTP candidate rows both stay within BF16 rounding tolerance.
         torch.testing.assert_close(bcg_out[:3], eager_out[:3], rtol=3e-2, atol=3e-2)
@@ -1182,6 +1192,16 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
             num_contexts=1,
             verify_width=2,
         )
+
+        # BI eager invokes _apply_candidate_rows on the NVFP4 KV + MTP mixed step.
+        cache.restore(base_snapshot)
+        core.batch_invariant = True
+        try:
+            with torch.inference_mode():
+                core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)])
+        finally:
+            core.batch_invariant = False
+        assert candidate_calls > 0
     finally:
         stream.synchronize()
         graph.reset()

@@ -30,13 +30,13 @@ _OP = "trtllm::shortcut_fp8_merged"
 _BUCKETS = (1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32)
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit
 def _seg_rescale_split_kernel(
     inp,
     out0,
     out1,
+    input_scale,
     scales_col,
-    rows,
     SPLIT_OUT: tl.constexpr,
     N_TOT: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -47,15 +47,29 @@ def _seg_rescale_split_kernel(
     m = col < N_TOT
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    v = tl.load(inp + row * N_TOT + col, mask=m, other=0.0).to(tl.float32)
-    s = tl.load(scales_col + col, mask=m, other=1.0)
-    y = (v * s).to(tl.bfloat16)
+    v = tl.load(inp + row * N_TOT + col, mask=m, other=0.0).to(tl.float64)
+    s_in = tl.load(input_scale).to(tl.float64)
+    s_w = tl.load(scales_col + col, mask=m, other=1.0).to(tl.float64)
+    y = ((v * s_in) * s_w).to(tl.bfloat16)
     m0 = col < SPLIT_OUT
     m1 = (col >= SPLIT_OUT) & m
     tl.store(out0 + row * SPLIT_OUT + col, y, mask=m0)
     tl.store(out1 + row * (N_TOT - SPLIT_OUT) + (col - SPLIT_OUT), y, mask=m1)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+_UNIT_SCALE_F32: dict[int, torch.Tensor] = {}
+
+
+def _unit_scale_f32(device: torch.device) -> torch.Tensor:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    scale = _UNIT_SCALE_F32.get(idx)
+    if scale is None:
+        scale = torch.ones((1,), dtype=torch.float32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            _UNIT_SCALE_F32[idx] = scale
+    return scale
 
 
 def _validate_scales_and_weight(
@@ -150,13 +164,14 @@ def _cublas_rescale_split(
     )
     rows = packed.shape[0]
     n_tot = weight.shape[0]
+    unit = _unit_scale_f32(packed.device)
     raw = torch.ops.trtllm.cublas_scaled_mm(
         packed,
         weight.t(),
-        scale_a=input_scale.reshape(1),
-        scale_b=ws0.reshape(1),
+        scale_a=unit,
+        scale_b=unit,
         bias=None,
-        out_dtype=out_dtype,
+        out_dtype=torch.float32,
         output_buffer_kind=0,
         group=None,
     )
@@ -167,8 +182,8 @@ def _cublas_rescale_split(
         raw,
         out0,
         out1,
+        input_scale.reshape(1),
         scales_rel,
-        rows,
         SPLIT_OUT=split_out,
         N_TOT=n_tot,
         BLOCK_N=256,
@@ -599,18 +614,16 @@ def make_merged_fp8_scales(
     weight_scales: torch.Tensor,
     segment_rows: tuple[int, ...],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute base scale ``ws0`` and per-column relative scale vector ``scales_rel``."""
+    """Compute base scale ``ws0`` and per-column original weight scale vector."""
     ws = weight_scales.reshape(-1).float()
     ws0_val = ws[:1]
     ws0_safe = torch.where(ws0_val != 0, ws0_val, torch.ones_like(ws0_val)).contiguous()
-    scales_rel = torch.cat(
-        [
-            torch.full((sr,), 1.0, dtype=torch.float32, device=ws.device)
-            * (ws[i : i + 1] / ws0_safe)
-            for i, sr in enumerate(segment_rows)
-        ]
+    scales_col = torch.cat(
+        [ws[i : i + 1].expand(sr) for i, sr in enumerate(segment_rows)]
     ).contiguous()
-    return ws0_safe, scales_rel
+    if ws.is_cuda:
+        _unit_scale_f32(ws.device)
+    return ws0_safe, scales_col
 
 
 def pack_merged_fp8_weights(parts: Sequence[Any], split_out: int) -> MergedFp8Weights:

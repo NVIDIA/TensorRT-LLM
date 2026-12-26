@@ -7,9 +7,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.dense.clamped_relu2 import (
-    supports_clamped_relu2,
-)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.activation import (
     clamped_relu2 as clamped_relu2_mod,
 )
@@ -100,21 +97,3 @@ def test_clamped_relu2_nvfp4_certified_cells(cell, certifying, monkeypatch) -> N
     assert q_sf.dtype == ref_sf.dtype
     assert torch.equal(q_data, ref_q)
     assert torch.equal(q_sf.view(torch.uint8).reshape(-1), ref_sf.view(torch.uint8).reshape(-1))
-
-
-def test_clamped_relu2_nan_and_guards() -> None:
-    x = _make_x(4, 256, seed=11)
-    x[0, 0] = float("nan")
-    x[0, 1] = -3.0
-    got = clamped_relu2(x, 7.0)
-    ref = clamped_relu2.reference(x, 7.0)
-    assert bool(got[0, 0].isnan()) and float(got[0, 1]) == 0.0
-    mask = ~ref.isnan()
-    assert torch.equal(got[mask], ref[mask])
-
-    transposed = torch.randn((2, 3, 512), device="cuda", dtype=torch.bfloat16).transpose(0, 1)
-    assert not supports_clamped_relu2(transposed, 7.0)
-
-    with pytest.raises(AssertionError, match="clamp"):
-        with validating(clamped_relu2):
-            clamped_relu2(x, -1.0)

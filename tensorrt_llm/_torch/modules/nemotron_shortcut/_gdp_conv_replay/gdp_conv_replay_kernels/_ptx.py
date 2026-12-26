@@ -238,12 +238,15 @@ def log_alpha_of(
             Float32(dt_bias).ir_value(loc=loc, ip=ip),
             Float32(a_log).ir_value(loc=loc, ip=ip),
         ],
-        "{ .reg .b32 z, m, e, s, t, k, i, u, p, lg, sp; .reg .pred p2, p3, p5, p6; "
+        "{ .reg .b32 z, m, e, s, t, k, i, u, p, lg, sp, du, r; .reg .pred p2, p3, p5, p6; "
         "add.rn.f32 z, $1, $2; min.f32 m, z, 0f41A00000; mul.rn.f32 m, m, 0f3FB8AA3B; ex2.approx.f32 e, m; "
-        "add.rn.f32 s, e, 0f3F800000; "
+        "add.rn.f32 s, e, 0f3F800000; sub.rn.f32 du, s, 0f3F800000; "
         + _LOGF
-        + "setp.gt.f32 p5, z, 0f41A00000; setp.eq.f32 p6, s, 0f00000000; selp.f32 lg, 0fFF800000, lg, p6; "
-        "selp.f32 sp, z, lg, p5; mul.rn.f32 e, $3, 0f3FB8AA3B; ex2.approx.f32 e, e; sub.rn.f32 e, 0f00000000, e; "
+        + "setp.eq.f32 p6, s, 0f00000000; selp.f32 lg, 0fFF800000, lg, p6; "
+        "div.full.f32 r, e, du; mul.rn.f32 lg, lg, r; "
+        "setp.eq.f32 p6, du, 0f00000000; selp.f32 lg, e, lg, p6; "
+        "setp.gt.f32 p5, z, 0f41A00000; selp.f32 sp, z, lg, p5; "
+        "mul.rn.f32 e, $3, 0f3FB8AA3B; ex2.approx.f32 e, e; sub.rn.f32 e, 0f00000000, e; "
         + (
             "mul.rn.f32 $0, e, sp; }"
             if clamp is None
@@ -302,14 +305,17 @@ def log_alpha_bf16_half(
             Uint32(dt_bias).ir_value(loc=loc, ip=ip),
             Uint32(a_log).ir_value(loc=loc, ip=ip),
         ],
-        "{ .reg .b16 h0, h1; .reg .f32 z, m, e, s, t, k, u, p, lg, sp; .reg .b32 i, si, ui; "
+        "{ .reg .b16 h0, h1; .reg .f32 z, m, e, s, t, k, u, p, lg, sp, du, r; .reg .b32 i, si, ui; "
         ".reg .pred p2, p3, p5, p6; mov.b32 {h0, h1}, $1; "
         f"cvt.f32.bf16 z, h{half}; "
         + "add.rn.f32 z, z, $2; min.f32 m, z, 0f41A00000; mul.rn.f32 m, m, 0f3FB8AA3B; ex2.approx.f32 e, m; "
-        "add.rn.f32 s, e, 0f3F800000; "
+        "add.rn.f32 s, e, 0f3F800000; sub.rn.f32 du, s, 0f3F800000; "
         + _LOGF_TYPED
-        + "setp.gt.f32 p5, z, 0f41A00000; setp.eq.f32 p6, s, 0f00000000; selp.f32 lg, 0fFF800000, lg, p6; "
-        "selp.f32 sp, z, lg, p5; mul.rn.f32 e, $3, 0f3FB8AA3B; ex2.approx.f32 e, e; sub.rn.f32 e, 0f00000000, e; "
+        + "setp.eq.f32 p6, s, 0f00000000; selp.f32 lg, 0fFF800000, lg, p6; "
+        "div.full.f32 r, e, du; mul.rn.f32 lg, lg, r; "
+        "setp.eq.f32 p6, du, 0f00000000; selp.f32 lg, e, lg, p6; "
+        "setp.gt.f32 p5, z, 0f41A00000; selp.f32 sp, z, lg, p5; "
+        "mul.rn.f32 e, $3, 0f3FB8AA3B; ex2.approx.f32 e, e; sub.rn.f32 e, 0f00000000, e; "
         "mul.rn.f32 e, e, sp; "
         + ("" if clamp is None else f"max.f32 e, e, {f32_imm(-clamp)}; ")
         + "mov.b32 $0, e; }",

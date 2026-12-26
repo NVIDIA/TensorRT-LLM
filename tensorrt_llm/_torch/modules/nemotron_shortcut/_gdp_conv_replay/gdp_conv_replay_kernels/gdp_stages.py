@@ -215,11 +215,11 @@ def gate_log_alpha(a_raw, a_log, dt_bias, clamp: cutlass.Constexpr = None):
     (compile-time float c > 0, or None): then max(log_alpha, -c) in FP32 (gdp_conv_replay's g_clamp)."""
     x = Float32(a_raw) + dt_bias
     e = ex2_approx(cute.arch.fmin(x, Float32(20.0)) * Float32(LOG2E))
-    softplus = cutlass.select_(
-        x > Float32(20.0),
-        x,
-        cute.math.log(e + Float32(1.0)),  # pyrefly: ignore[missing-attribute]
-    )
+    s = e + Float32(1.0)
+    du = s - Float32(1.0)
+    lg = cute.math.log(s)  # pyrefly: ignore[missing-attribute]
+    sp_lo = cutlass.select_(du == Float32(0.0), e, lg * div_full(e, du))
+    softplus = cutlass.select_(x > Float32(20.0), x, sp_lo)
     log_alpha = (Float32(0.0) - ex2_approx(a_log * Float32(LOG2E))) * softplus
     if cutlass.const_expr(clamp is not None):
         log_alpha = cute.arch.fmax(log_alpha, Float32(-clamp))

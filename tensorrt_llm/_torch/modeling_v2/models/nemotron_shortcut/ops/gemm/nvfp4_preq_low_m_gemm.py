@@ -67,6 +67,10 @@ class Nvfp4PreqLowMGemm(OpWrapper):
         act_table: Optional[torch.Tensor] = None,
         allow_high_m: bool = False,
         tactic: Optional[tuple[int, int, int]] = None,
+        *,
+        out_features: Optional[int] = None,
+        enable_pdl: Optional[bool] = None,
+        use_fi_gemm: bool = True,
     ) -> Optional[torch.Tensor]:
         if tactic is not None:
             return nvfp4_preq_low_m(
@@ -86,6 +90,9 @@ class Nvfp4PreqLowMGemm(OpWrapper):
             alpha,
             act_table=act_table,
             allow_high_m=allow_high_m,
+            out_features=out_features,
+            enable_pdl=enable_pdl,
+            use_fi_gemm=use_fi_gemm,
         )
 
     def reference(
@@ -98,8 +105,13 @@ class Nvfp4PreqLowMGemm(OpWrapper):
         act_table: Optional[torch.Tensor] = None,
         allow_high_m: bool = False,
         tactic: Optional[tuple[int, int, int]] = None,
+        *,
+        out_features: Optional[int] = None,
+        enable_pdl: Optional[bool] = None,
+        use_fi_gemm: bool = True,
     ) -> torch.Tensor:
         """Compute reference NVFP4 matmul from packed codes/scales; ignores allow_high_m and tactic."""
+        del allow_high_m, tactic, out_features, enable_pdl, use_fi_gemm
         act = nvfp4_gemm._dequantize(x_q, x_sf)
         mat = nvfp4_gemm._dequantize(weight, weight_scale)
         with true_fp32_matmul():
@@ -116,7 +128,12 @@ class Nvfp4PreqLowMGemm(OpWrapper):
         act_table: Optional[torch.Tensor] = None,
         allow_high_m: bool = False,
         tactic: Optional[tuple[int, int, int]] = None,
+        *,
+        out_features: Optional[int] = None,
+        enable_pdl: Optional[bool] = None,
+        use_fi_gemm: bool = True,
     ) -> None:
+        del out_features, enable_pdl, use_fi_gemm
         assert x_q.ndim == 2 and x_q.dtype == torch.uint8 and x_q.is_cuda and x_q.is_contiguous(), (
             "x_q must be a contiguous 2-D CUDA uint8 tensor"
         )

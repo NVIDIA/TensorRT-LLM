@@ -11,9 +11,56 @@ import torch
 from torch.nn import functional as F
 
 from .attention_metadata import attention_step_args
+from .decoder import add_rms_norm, embedding_ids, fused_rms_norm
+from .kernels.dense.mtp_eh_norm import supports_mtp_embed_eh_norm
+from .ops.norm.mtp_embed_eh_norm import mtp_embed_eh_norm
+from .ops.norm.mtp_embed_eh_norm_fp8 import mtp_embed_eh_norm_fp8
+from .ops.norm.mtp_embed_eh_norm_nvfp4 import mtp_embed_eh_norm_nvfp4
+
+
+def _embed_eh_norm_q(
+    core: Any,
+    ids: torch.Tensor,
+    embed_tokens: torch.Tensor,
+    hidden_states: torch.Tensor,
+    enorm: torch.Tensor,
+    hnorm: torch.Tensor,
+    plan: Any,
+    fused: bool,
+) -> tuple[torch.Tensor, Any]:
+    """Fuse embedding lookup, dual RMSNorm, concatenation, and optional input quantization."""
+    eps = core.eps
+    if fused and supports_mtp_embed_eh_norm(ids, embed_tokens, hidden_states, enorm, hnorm):
+        rows = hidden_states.shape[0]
+        if plan is not None and plan.wants(rows):
+            if plan.kind == "fp8":
+                return mtp_embed_eh_norm_fp8(
+                    ids, embed_tokens, hidden_states, enorm, hnorm, eps, plan.scale
+                )
+            if plan.kind == "nvfp4":
+                joined, q_data, q_sf = mtp_embed_eh_norm_nvfp4(
+                    ids, embed_tokens, hidden_states, enorm, hnorm, eps, plan.scale
+                )
+                return joined, (q_data, q_sf)
+        return mtp_embed_eh_norm(ids, embed_tokens, hidden_states, enorm, hnorm, eps), None
+    embedding = F.embedding(ids, embed_tokens)
+    if fused:
+        width = embedding.shape[1]
+        joined = embedding.new_empty((embedding.shape[0], 2 * width))
+        fused_rms_norm(embedding, enorm, eps, out=joined[:, :width])
+        fused_rms_norm(hidden_states, hnorm, eps, out=joined[:, width:])
+        return joined, None
+    joined = torch.cat(
+        (core._norm(embedding, enorm), core._norm(hidden_states, hnorm)),
+        dim=-1,
+    )
+    return joined, None
 
 
 class DraftLayer:
+    # forward takes `pick_rows`: attention runs on every row, MoE + final norm on `pick_rows` only.
+    supports_pick_rows = True
+
     def __init__(self, core: Any, logits_processor: Any) -> None:
         self.core = core
         self.shared_head = logits_processor
@@ -26,11 +73,13 @@ class DraftLayer:
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
         attn_metadata: Any,
+        pick_rows: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         core = self.core
         rows = hidden_states.shape[0]
-        sizes = core._dp_sizes(all_rank_num_tokens, rows) if core.attn_dp else None
+        moe_rows = pick_rows.shape[0] if pick_rows is not None else rows
+        sizes = core._dp_sizes(all_rank_num_tokens, moe_rows) if core.attn_dp else None
         peer_active = core.attn_dp and any(all_rank_num_tokens)
         md = attn_metadata
         layer = core.num_layers
@@ -38,7 +87,17 @@ class DraftLayer:
         step = attention_step_args(md, decode=md.num_contexts == 0, n_rows=rows) if rows else None
         plan = core.index.plan(md, rows) if rows and core.index is not None else None
         return self.forward(
-            embed_tokens, input_ids, hidden_states, md, local_layer, step, plan, sizes, peer_active
+            embed_tokens,
+            input_ids,
+            hidden_states,
+            md,
+            local_layer,
+            step,
+            plan,
+            sizes,
+            peer_active,
+            pick_rows=pick_rows,
+            all_rank_num_tokens=all_rank_num_tokens,
         )
 
     def forward(
@@ -52,6 +111,9 @@ class DraftLayer:
         plan: Any,
         sizes: list[int] | None,
         peer_active: bool,
+        *,
+        pick_rows: torch.Tensor | None = None,
+        all_rank_num_tokens: Sequence[int] | None = None,
     ) -> torch.Tensor:
         """Run the MTP Target in checkpoint order on the core's prediction-layer weights."""
         core = self.core
@@ -67,35 +129,150 @@ class DraftLayer:
                     release_placement=False,
                 )
             return hidden_states
-        embedding = F.embedding(input_ids.long(), embed_tokens)
-        x = core.mm(
-            torch.cat(
-                (
-                    core._norm(embedding, weights["enorm"]),
-                    core._norm(hidden_states, weights["hnorm"]),
-                ),
-                dim=-1,
-            ),
-            weights["eh"],
+        fused = not core.batch_invariant
+        joined, joined_q = _embed_eh_norm_q(
+            core,
+            embedding_ids(input_ids),
+            embed_tokens,
+            hidden_states,
+            weights["enorm"],
+            weights["hnorm"],
+            weights.get("plan_eh"),
+            fused,
         )
+        x = core.mm(joined, weights["eh"], quantized=joined_q)
 
         layer = core.num_layers
-        x = x + core.attention(
+        attn_in, attn_in_q = core._norm_rounded_q(x, weights["norm_in"], weights.get("plan_x"))
+        mixed = core.attention(
             local_layer,
             weights,
-            core._norm(x, weights["norm_in"]),
+            attn_in,
             step,
             md,
             core.tp_reduce,
             plan,
             layer,
+            x_q=attn_in_q,
         )
+        if pick_rows is not None:
+            x = x[pick_rows]
+            mixed = mixed[pick_rows]
+        if core.batch_invariant:
+            x = x + mixed
+            moe_input = core._norm(x, weights["pre_moe_norm"])
+            x = x + core.moe(
+                weights, moe_input, moe_input, sizes, core.tp_reduce, release_placement=False
+            )
+            return core._norm(x, weights["final_norm"])
         # Both expert paths consume the post-attention state of this ordinary residual block.
-        moe_input = core._norm(x, weights["pre_moe_norm"])
-        x = x + core.moe(
-            weights, moe_input, moe_input, sizes, core.tp_reduce, release_placement=False
+        # Each residual addition runs in the norm that follows it.
+        x, moe_input = add_rms_norm(x, (mixed,), weights["pre_moe_norm"], core.eps, fused=fused)
+        if core._moe_stream is not None and moe_input.shape[0] > 0:
+            main_stream = torch.cuda.current_stream(moe_input.device)
+            ev_fork = core._fork_evs[0]
+            ev_join = core._join_evs[0]
+            if core.attn_dp:
+                use_lam = (
+                    core._dep_lam is not None
+                    and sizes is None
+                    and core._dep_lam.fits_rows(moe_input.shape[0])
+                )
+                use_ovl_rag = (
+                    not use_lam
+                    and all_rank_num_tokens is not None
+                    and all(n > 0 for n in all_rank_num_tokens)
+                )
+                if use_lam or use_ovl_rag:
+                    rag_sizes = None
+                    if use_ovl_rag:
+                        cand = sizes if sizes is not None else [moe_input.shape[0]] * core.dp_size
+                        if core._dep_lam_rag is not None and core._dep_lam_rag.fits_sizes(cand):
+                            rag_sizes = cand
+                    ev_fork.record(main_stream)
+                    core._moe_stream.wait_event(ev_fork)
+                    try:
+                        moe_input.record_stream(core._moe_stream)
+                        with torch.cuda.stream(core._moe_stream):
+                            if use_lam:
+                                routed = core._moe_routed_dep_lamport(
+                                    weights, moe_input, release_placement=False
+                                )
+                            else:
+                                routed = core._moe_routed_dep_nccl(
+                                    weights,
+                                    moe_input,
+                                    sizes,
+                                    rag_sizes,
+                                    release_placement=False,
+                                )
+                            routed.record_stream(main_stream)
+                            ev_join.record(core._moe_stream)
+                        shared = core._mlp(
+                            moe_input,
+                            weights["shared_up"],
+                            weights["shared_down"],
+                            core.tp_reduce,
+                            plan_down=weights.get("plan_shared_down"),
+                        )
+                    except BaseException:
+                        main_stream.wait_stream(core._moe_stream)
+                        raise
+                    main_stream.wait_event(ev_join)
+                else:
+                    routed, shared = core.moe(
+                        weights,
+                        moe_input,
+                        moe_input,
+                        sizes,
+                        core.tp_reduce,
+                        release_placement=False,
+                        split_output=True,
+                    )
+            else:
+                ev_fork.record(main_stream)
+                core._moe_stream.wait_event(ev_fork)
+                try:
+                    moe_input.record_stream(core._moe_stream)
+                    with torch.cuda.stream(core._moe_stream):
+                        mixed_r = core._moe_routed_tp_local(
+                            weights, moe_input, release_placement=False
+                        )
+                        mixed_r = core.tp_reduce(mixed_r)
+                        core._ar2_evs[0].record(core._moe_stream)
+                        fc2_in, fc2_q = core._norm_rounded_q(
+                            mixed_r, weights["fc2_norm"], weights.get("plan_fc2")
+                        )
+                        routed = core.mm(fc2_in, weights["fc2_latent"], quantized=fc2_q)
+                        routed.record_stream(main_stream)
+                        ev_join.record(core._moe_stream)
+                    shared_raw = core._mlp(
+                        moe_input,
+                        weights["shared_up"],
+                        weights["shared_down"],
+                        lambda t: t,
+                        plan_down=weights.get("plan_shared_down"),
+                    )
+                    main_stream.wait_event(core._ar2_evs[0])
+                    shared = core.tp_reduce(shared_raw)
+                except BaseException:
+                    main_stream.wait_stream(core._moe_stream)
+                    raise
+                main_stream.wait_event(ev_join)
+        else:
+            routed, shared = core.moe(
+                weights,
+                moe_input,
+                moe_input,
+                sizes,
+                core.tp_reduce,
+                release_placement=False,
+                split_output=True,
+            )
+        _, out = add_rms_norm(
+            x, (routed, shared), weights["final_norm"], core.eps, keep_sum=False, fused=fused
         )
-        return core._norm(x, weights["final_norm"])
+        return out
 
 
 class DraftModel:
