@@ -223,6 +223,25 @@ class ContextExperts(nn.Module):
             raise RuntimeError("Native expert workspace is detached")
         return self.data[:rows], self.scales[: rows * 256]
 
+    @classmethod
+    def rounds(cls, counts: list[int]) -> list[list[int]]:
+        """Every rank's rows in each launch: near-equal contiguous parts over the fewest launches
+        that hold the busiest rank. A rank with no rows left in a launch sends one dummy row."""
+        n = -(-max(counts) // cls.max_num_tokens_per_rank)
+        return [[max(1, c // n + (k < c % n)) for c in counts] for k in range(n)]
+
+    def spans(self, rows: int, rounds: list[list[int]]) -> list[tuple[slice, int]]:
+        """This rank's input rows in each launch of `rounds`, and how many of its outputs to keep:
+        all, or none for a dummy row, which resends the previous row."""
+        spans, start = [], 0
+        for k, counts in enumerate(rounds):
+            own = rows // len(rounds) + (k < rows % len(rounds))
+            assert counts[self.ep_rank] == max(1, own)
+            first = start if own else start - 1
+            spans.append((slice(first, first + max(1, own)), own))
+            start += own
+        return spans
+
 
 class PairBuffers(NamedTuple):
     """Both ranks' rows of the paired shared expert's inputs and partial outputs, this rank's

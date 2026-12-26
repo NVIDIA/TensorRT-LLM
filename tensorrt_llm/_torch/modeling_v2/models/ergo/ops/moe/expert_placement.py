@@ -63,8 +63,11 @@ def plan_swaps(
 class ExpertPlacement:
     """Expert-to-slot tables of the routed layers and the rebalancing that updates them."""
 
-    def __init__(self, plan: ContextExperts, experts: dict[int, ExpertShard]) -> None:
-        """`experts` holds this rank's expert weights of each routed decoder layer."""
+    def __init__(
+        self, plan: ContextExperts, experts: dict[int, ExpertShard], max_rows: int
+    ) -> None:
+        """`experts` holds this rank's expert weights of each routed decoder layer, and `max_rows`
+        bounds this rank's rows in one exchange step."""
         self._plan = plan
         self._rank = plan.ep_rank
         self._row = {layer: j for j, layer in enumerate(experts)}
@@ -74,7 +77,7 @@ class ExpertPlacement:
         self._expert_at = np.tile(np.arange(_EXPERTS), (n, 1))
         self.slot_of = torch.arange(_EXPERTS, dtype=torch.int32, device=device).repeat(n, 1)
         self._counts = torch.zeros(n, _EXPERTS, dtype=torch.int64, device=device)
-        self._ones = torch.ones(plan.max_num_tokens_per_rank * 8, dtype=torch.int64, device=device)
+        self._ones = torch.ones(max_rows * 8, dtype=torch.int64, device=device)
         self._history = np.zeros((n, _EXPERTS))
         self._steps = 0
         self.moved = 0

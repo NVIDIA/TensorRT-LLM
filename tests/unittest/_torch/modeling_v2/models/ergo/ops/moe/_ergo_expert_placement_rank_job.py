@@ -82,7 +82,7 @@ def main() -> None:
     assert plan is not None
     # Decoder layer 0 is dense; the routed layers follow it.
     experts = {layer + 1: _experts(1000 * layer + rank) for layer in range(LAYERS)}
-    placement = ExpertPlacement(plan, experts)
+    placement = ExpertPlacement(plan, experts, ROWS)
     gen = torch.Generator(device="cuda").manual_seed(7 + rank)
     raw = torch.randint(0, 256, (ROWS, 8192), dtype=torch.uint8, device="cuda", generator=gen)
     plan.data.view(torch.uint8).copy_((raw & 0x80) | (raw & 0x3F))

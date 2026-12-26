@@ -257,7 +257,7 @@ the least loaded rank with space. The subsequent pass uses
 `kv_cache_routing_fair_share_multiplier` and `kv_cache_routing_load_balance_weight`.
 
 On a two-tray DP8 context worker with MPI and multi-node NVLink,
-`max_num_tokens` up to 8,192 permits shared global attention. The
+`max_num_tokens` up to 16,384 permits shared global attention. The
 scheduler moves whole KV heads of long requests from the ranks that would
 finish last to the ranks that would finish first. It takes the largest
 eligible request of the slowest rank that has one. It gives each KV head of
@@ -298,36 +298,43 @@ With programmatic dependent launch (PDL) on one NVLink fabric, DP8 context
 workers can send MXFP8 rows directly to expert owners. This requires
 `cuda_graph_config: null` and at least one row on each rank.
 
-* With `max_num_tokens: 8192`, the SM103 DEP8 native library can fuse routing
-  communication, both expert projections, squared ReLU and per-expert
-  normalization. The rank of an expert adds the partial squared norms of each
-  route row and sends one sum to the token owner. The same launch runs the
-  BF16 shared expert of the rank's own rows: its up projection before the
-  routed experts and its down projection after them, or before them when the
-  rank has little routed work or one wave holds it. Each rank requests an
-  additional 4.44 GiB of symmetric memory (4.5 GiB with 512 MiB multicast
-  alignment).
+* With `max_num_tokens` from 8,192 to 16,384, the SM103 DEP8 native library
+  can fuse routing communication, both expert projections, squared ReLU and
+  per-expert normalization. The rank of an expert adds the partial squared
+  norms of each route row and sends one sum to the token owner. The same
+  launch runs the BF16 shared expert of the rank's own rows: its up
+  projection before the routed experts and its down projection after them,
+  or before them when the rank has little routed work or one wave holds it.
+  Each rank requests an additional 4.44 GiB of symmetric memory (4.5 GiB
+  with 512 MiB multicast alignment).
   The kernel reads the existing MXFP4 expert weights. When all ranks accept
   the layout, it runs for 1 to 8,192 rows per rank, including idle ranks
-  padded with a single row. KV sizing and serving use the same exchange.
+  padded with a single row. If the busiest rank holds more rows, each MoE
+  layer runs as two launches. Each rank splits its rows into two contiguous
+  halves, one for each launch. A rank with one row sends it again in the
+  second launch and drops that output. Larger steps spread the fixed cost of
+  an iteration over more rows, but delay the first token of short requests.
+  KV sizing and serving use the same exchange.
   Every 64 exchange steps, the ranks sum the routed tokens of each layer.
   They swap experts between the busiest rank and less busy ranks, and move
   the swapped weights through the exchange workspace. Routing and outputs
   do not change.
 * When the native exchange is unavailable and `max_num_tokens` is between
-  4,096 and 8,192, FlashInfer can process up to 4,096 rows per source rank
-  in each communication round. This requires at least 32,768 total rows
-  and at least five times as many total rows as the busiest rank holds.
+  4,096 and 16,384, FlashInfer can process up to 4,096 rows per source rank
+  in each communication round. This requires at most 8,192 rows on the
+  busiest rank, at least 32,768 total rows and at least five times as many
+  total rows as the busiest rank holds.
   Each rank participates even after sending all its rows. The exchange
   requests about 1,026 MiB per rank, including when the native kernel is available.
 
 On DP8 context workers, `TRTLLM_FORCE_COMM_METHOD=ALLGATHER` skips both
 expert workspaces and still allows head sharing. Setting `max_num_tokens`
-above 8,192 disables both direct expert exchange and head sharing.
+above 16,384 disables both direct expert exchange and head sharing.
 
 If neither direct exchange applies, the ranks gather the rows and use
 reduce-scatter to return the expert sums. Workers without the native exchange
-also run FlashInfer during KV sizing to account for its temporary buffers.
+and with `max_num_tokens` up to 8,192 also run FlashInfer during KV sizing to
+account for its temporary buffers.
 
 **Generation.** TP8 and DP16 share a transposed attention kernel for
 nine-row verification. It reads E4M3 pages, keeps queries in BF16 and

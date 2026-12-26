@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 
 # FlashInfer exchange width when native context experts are unavailable.
 _EXCHANGE_ROWS = ContextExperts.fallback_rows
+# Largest context step per rank: two launches of the native exchange.
+_MAX_CONTEXT_ROWS = 2 * ContextExperts.max_num_tokens_per_rank
 # The GPU work of decoder layers 0 to 2 covers the host's finish of the in-flight batch.
 _LATE_FINISH_LAYER = 2
 # The host fetches, schedules and prepares the next batch in the last 80 ms of the forward.
@@ -87,7 +89,7 @@ class ContextDecoder(StagedDecoder):
         enabled = (
             get_env_enable_pdl()
             and self.model_config.max_num_tokens is not None
-            and 4096 <= self.model_config.max_num_tokens <= 8192
+            and 4096 <= self.model_config.max_num_tokens <= _MAX_CONTEXT_ROWS
             and d.dtype == torch.bfloat16
             and (d.hidden, d.inter, d.top_k, d.local_experts, d.num_experts)
             == (8192, 4096, 8, 32, 256)
@@ -103,6 +105,7 @@ class ContextDecoder(StagedDecoder):
             self._expert_placement = ExpertPlacement(
                 self._context_experts,
                 {i: L.owner for i, L in enumerate(self._prefill._layers) if L.owner is not None},
+                _MAX_CONTEXT_ROWS,
             )
 
     def _context_expert_layout(self) -> tuple[list[int], Callable] | None:
@@ -116,7 +119,9 @@ class ContextDecoder(StagedDecoder):
             native_ops is None
             or self._prefill is None
             or not self.attention_dp
-            or self.model_config.max_num_tokens != 8192
+            or not ContextExperts.max_num_tokens_per_rank
+            <= self.model_config.max_num_tokens
+            <= _MAX_CONTEXT_ROWS
             or d.expert_offset != self.rank * 32
             or d.replica_offset is not None
             or d.shared_local != 8192
@@ -138,12 +143,9 @@ class ContextDecoder(StagedDecoder):
         plan = self._context_experts
         if plan is not None and not md.is_cuda_graph and md.kv_cache_manager is not None:
             counts = sizes if sizes is not None else [rows] * plan.ep_size
-            if (
-                len(counts) == plan.ep_size
-                and min(counts) > 0
-                and max(counts) <= plan.max_num_tokens_per_rank
-            ):
-                return plan, [counts]
+            if len(counts) == plan.ep_size and min(counts) > 0 and max(counts) <= _MAX_CONTEXT_ROWS:
+                # A busiest rank above one launch splits every rank's rows over two launches.
+                return plan, plan.rounds(counts)
         return None, self._context_exchange_chunks(rows, sizes)
 
     def _context_exchange_chunks(

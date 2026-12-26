@@ -1185,7 +1185,12 @@ class LayerTarget:
             core._expert_placement.step()
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
-        expert_output = context_plan.inputs(num_tokens) if context_plan is not None else None
+        # A step above one native launch quantizes into its own rows; each launch copies its part.
+        expert_output = (
+            context_plan.inputs(num_tokens)
+            if context_plan is not None and len(context_chunks) == 1
+            else None
+        )
         expert_join_sms = (
             context_plan.num_sms
             if context_plan is not None
@@ -1620,24 +1625,38 @@ class LayerTarget:
                 assert context_plan is None
                 expert_input = mxfp8_quantize(x_route, False)
         if context_plan is not None:
-            # One launch runs this rank's routed rows and its rows of the shared expert.
-            routed, shared = ergo_shared_context_experts(
-                expert_input,
-                ids,
-                weights,
-                expert.fc1_w,
-                expert.fc1_s,
-                expert.fc2_w,
-                expert.fc2_s,
-                expert.norm,
-                eps,
-                x,
-                L.shared_up.t(),
-                L.shared_down.t(),
-                exchange=context_plan,
-                exchange_rows=context_chunks[0],
-            )
-            parts = [routed]
+            # Each launch runs its part of this rank's routed rows and of the shared expert's rows.
+            parts, shared_parts = [], []
+            spans = context_plan.spans(num_tokens, context_chunks)
+            for (span, kept), exchange_rows in zip(spans, context_chunks, strict=True):
+                part = expert_input
+                if len(context_chunks) > 1:
+                    # The native exchange reads its inputs from the plan's own slots.
+                    data, scales = expert_input
+                    blocks = d.hidden // 32
+                    part = context_plan.inputs(span.stop - span.start)
+                    part[0].copy_(data[span])
+                    part[1].copy_(scales[span.start * blocks : span.stop * blocks])
+                out, shared_out = ergo_shared_context_experts(
+                    part,
+                    ids[span],
+                    weights[span],
+                    expert.fc1_w,
+                    expert.fc1_s,
+                    expert.fc2_w,
+                    expert.fc2_s,
+                    expert.norm,
+                    eps,
+                    x[span],
+                    L.shared_up.t(),
+                    L.shared_down.t(),
+                    exchange=context_plan,
+                    exchange_rows=exchange_rows,
+                )
+                if kept:
+                    parts.append(out)
+                    shared_parts.append(shared_out)
+            shared = shared_parts[0] if len(shared_parts) == 1 else torch.cat(shared_parts, 0)
         else:
             parts = []
             for start in range(0, route_rows, limit):

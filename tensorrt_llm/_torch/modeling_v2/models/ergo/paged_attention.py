@@ -352,7 +352,7 @@ class _HeadExchange:
                 comm.Get_size() == mapping.tp_size == 8
                 and mapping.local_rank == torch.cuda.current_device()
                 and limits.query_heads == 64
-                and limits.max_query_tokens <= 8192
+                and limits.max_query_tokens <= 16384
                 and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16)
             )
         finally:
