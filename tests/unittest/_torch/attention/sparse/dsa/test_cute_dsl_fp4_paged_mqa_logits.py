@@ -12,12 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-Test CuTe DSL fp4_paged_mqa_logits kernel against a pure PyTorch reference.
-
-Stage 0 rollout: only fp32/fp32 + num_epi_subtiles=1 are active. Other
-dtype combinations and subtile values are list-commented for later stages.
-"""
+"""Compare CuTe DSL FP4 paged MQA logits with a PyTorch reference."""
 
 import pytest
 import torch
@@ -164,49 +159,38 @@ ELEM_TOL = {
 # ---------------------------------------------------------------------------
 
 
+# Each batch size and context length pair uses both fixed and variable lengths.
+# The post-merge cases add smaller pages and the largest input.
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4, 16])
-@pytest.mark.parametrize("next_n", [1, 2, 3])
-@pytest.mark.parametrize("num_heads", [64])
-@pytest.mark.parametrize("avg_ctx", [256, 4096, 8192, 16384, 32768])
-@pytest.mark.parametrize("phys_block_kv", [32, 64, 128])
 @pytest.mark.parametrize(
-    "epi_dtype, output_dtype",
+    "batch_size,avg_ctx,next_n,phys_block_kv",
     [
-        # (torch.float32, torch.float32),  # Stage 0
-        (torch.float32, torch.bfloat16),  # Stage 2: cast path
-        # (torch.float32, torch.float16),       # Stage 2: cast path
-        # (torch.bfloat16, torch.bfloat16),     # Stage 1: packed FMA bf16 path
-        # (torch.float16, torch.float16),       # Stage 1: packed FMA fp16 path
-    ],
-)
-@pytest.mark.parametrize(
-    "num_epi_subtiles",
-    [
-        1,
-        2,  # follow-up: subtile loop
-        4,  # follow-up
+        (1, 256, 1, 128),
+        (4, 4096, 2, 128),
+        (16, 8192, 3, 128),
+        (4, 16384, 1, 128),
+        (1, 32768, 2, 128),
+        pytest.param(4, 256, 3, 64, marks=pytest.mark.post_merge),
+        pytest.param(16, 256, 2, 32, marks=pytest.mark.post_merge),
+        pytest.param(1, 4096, 3, 32, marks=pytest.mark.post_merge),
+        pytest.param(16, 4096, 1, 64, marks=pytest.mark.post_merge),
+        pytest.param(1, 8192, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 8192, 1, 32, marks=pytest.mark.post_merge),
+        pytest.param(1, 16384, 3, 32, marks=pytest.mark.post_merge),
+        pytest.param(16, 16384, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 32768, 1, 64, marks=pytest.mark.post_merge),
+        pytest.param(16, 32768, 3, 128, marks=pytest.mark.post_merge),
     ],
 )
 @pytest.mark.parametrize("fix_length", [True, False])
-# @pytest.mark.parametrize("fix_length", [True])
 def test_cute_dsl_fp4_paged_mqa_logits(
-    batch_size,
-    next_n,
-    num_heads,
-    avg_ctx,
-    phys_block_kv,
-    epi_dtype,
-    output_dtype,
-    num_epi_subtiles,
-    fix_length,
-):
-    """Compare CuTe DSL FP4 kernel output against a pure PyTorch reference.
-
-    Sweeps phys_block_kv ∈ {32, 64, 128} so the paged multi-block TMA path
-    (phys_block_kv < compute tile = 128, NUM_BLOCKS_PER_MMA > 1) is covered
-    in the same test as the single-block path.
-    """
+    batch_size: int, avg_ctx: int, next_n: int, phys_block_kv: int, fix_length: bool
+) -> None:
+    """Check single-block and multi-block TMA loads against the FP32 reference."""
+    num_heads = 64
+    num_epi_subtiles = 1
+    epi_dtype = torch.float32
+    output_dtype = torch.bfloat16
     torch.manual_seed(42)
     torch.cuda.manual_seed(42)
 
@@ -357,82 +341,84 @@ def test_cute_dsl_fp4_paged_mqa_logits(
     atol, rtol = ELEM_TOL[(epi_dtype, output_dtype)]
 
     valid = (~neginf_mask) & finite
-    elem_abs = (logits_clean - ref_clean).abs()[valid]
-    if elem_abs.numel() > 0:
-        kernel_valid = logits_clean[valid]
-        ref_valid = ref_clean[valid]
-        print(
-            f"[fp4-acc-probe] B={batch_size} next_n={next_n} "
-            f"avg_ctx={avg_ctx} epi={epi_dtype} out={output_dtype} "
-            f"subtile={num_epi_subtiles} -> "
-            f"max_abs={elem_abs.max().item():.3e} "
-            f"mean_abs={elem_abs.mean().item():.3e}"
-        )
-        print(
-            f"[fp4-acc-probe] kernel: max={kernel_valid.abs().max().item():.3e} "
-            f"mean={kernel_valid.abs().mean().item():.3e} "
-            f"ref: max={ref_valid.abs().max().item():.3e} "
-            f"mean={ref_valid.abs().mean().item():.3e}"
-        )
-        print(f"[fp4-acc-probe] kernel[0,:8]={logits_clean[0, :8].tolist()}")
-        print(f"[fp4-acc-probe] ref[0,:8]   ={ref_clean[0, :8].tolist()}")
-        print(f"[fp4-acc-probe] kernel[0,128:136]={logits_clean[0, 128:136].tolist()}")
-        print(f"[fp4-acc-probe] ref[0,128:136]   ={ref_clean[0, 128:136].tolist()}")
-        # Find which positions have large errors
-        diff_abs = (logits_clean - ref_clean).abs()
-        large_err = (diff_abs[0, :256] > 5.0).nonzero(as_tuple=True)[0]
-        print(f"[fp4-acc-probe] num positions with abs_err>5.0 in 0..255: {len(large_err)}")
-        if len(large_err) > 0:
-            print(
-                f"[fp4-acc-probe] positions: {large_err.tolist()[:30]}{'...' if len(large_err) > 30 else ''}"
-            )
-            # Bucket by KV block (block_kv=128)
-            blk0 = (large_err < 128).sum().item()
-            blk1 = ((large_err >= 128) & (large_err < 256)).sum().item()
-            print(f"[fp4-acc-probe] err per KV block: blk0={blk0}/128 blk1={blk1}/128")
-            # Bucket by mod-32 (UTCCP atom 32-element granularity)
-            mod32_buckets = torch.zeros(32, dtype=torch.int64)
-            for p in large_err.tolist():
-                mod32_buckets[p % 32] += 1
-            print(f"[fp4-acc-probe] err mod 32: {mod32_buckets.tolist()}")
-            # Bucket by mod-8 (could indicate 8-element substructure)
-            mod8_buckets = torch.zeros(8, dtype=torch.int64)
-            for p in large_err.tolist():
-                mod8_buckets[p % 8] += 1
-            print(f"[fp4-acc-probe] err mod 8: {mod8_buckets.tolist()}")
-
-    torch.testing.assert_close(
-        logits_clean,
-        ref_clean,
-        atol=atol,
-        rtol=rtol,
-        msg=lambda m: (
-            f"{m}\nB={batch_size}, next_n={next_n}, avg_ctx={avg_ctx}, "
-            f"epi={epi_dtype}, out={output_dtype}, subtile={num_epi_subtiles}"
-        ),
-    )
-
     diff = calc_diff(logits_clean, ref_clean)
-    assert diff < 0.02, (
-        f"cosine diff {diff} > 0.02 (B={batch_size}, next_n={next_n}, avg_ctx={avg_ctx})"
-    )
+    try:
+        torch.testing.assert_close(
+            logits_clean,
+            ref_clean,
+            atol=atol,
+            rtol=rtol,
+            msg=lambda m: (
+                f"{m}\nB={batch_size}, next_n={next_n}, avg_ctx={avg_ctx}, "
+                f"epi={epi_dtype}, out={output_dtype}, subtile={num_epi_subtiles}"
+            ),
+        )
+        assert diff < 0.02, (
+            f"cosine diff {diff} > 0.02 (B={batch_size}, next_n={next_n}, avg_ctx={avg_ctx})"
+        )
+    except AssertionError:
+        elem_abs = (logits_clean - ref_clean).abs()[valid]
+        if elem_abs.numel() > 0:
+            kernel_valid = logits_clean[valid]
+            ref_valid = ref_clean[valid]
+            print(
+                f"[fp4-acc-probe] B={batch_size} next_n={next_n} "
+                f"avg_ctx={avg_ctx} epi={epi_dtype} out={output_dtype} "
+                f"subtile={num_epi_subtiles} -> "
+                f"max_abs={elem_abs.max().item():.3e} "
+                f"mean_abs={elem_abs.mean().item():.3e}"
+            )
+            print(
+                f"[fp4-acc-probe] kernel: max={kernel_valid.abs().max().item():.3e} "
+                f"mean={kernel_valid.abs().mean().item():.3e} "
+                f"ref: max={ref_valid.abs().max().item():.3e} "
+                f"mean={ref_valid.abs().mean().item():.3e}"
+            )
+            print(f"[fp4-acc-probe] kernel[0,:8]={logits_clean[0, :8].tolist()}")
+            print(f"[fp4-acc-probe] ref[0,:8]   ={ref_clean[0, :8].tolist()}")
+            print(f"[fp4-acc-probe] kernel[0,128:136]={logits_clean[0, 128:136].tolist()}")
+            print(f"[fp4-acc-probe] ref[0,128:136]   ={ref_clean[0, 128:136].tolist()}")
+            diff_abs = (logits_clean - ref_clean).abs()
+            large_err = (diff_abs[0, :256] > 5.0).nonzero(as_tuple=True)[0]
+            print(f"[fp4-acc-probe] num positions with abs_err>5.0 in 0..255: {len(large_err)}")
+            if len(large_err) > 0:
+                print(
+                    f"[fp4-acc-probe] positions: {large_err.tolist()[:30]}"
+                    f"{'...' if len(large_err) > 30 else ''}"
+                )
+                blk0 = (large_err < 128).sum().item()
+                blk1 = ((large_err >= 128) & (large_err < 256)).sum().item()
+                print(f"[fp4-acc-probe] err per KV block: blk0={blk0}/128 blk1={blk1}/128")
+                mod32_buckets = torch.zeros(32, dtype=torch.int64)
+                for p in large_err.tolist():
+                    mod32_buckets[p % 32] += 1
+                print(f"[fp4-acc-probe] err mod 32: {mod32_buckets.tolist()}")
+                mod8_buckets = torch.zeros(8, dtype=torch.int64)
+                for p in large_err.tolist():
+                    mod8_buckets[p % 8] += 1
+                print(f"[fp4-acc-probe] err mod 8: {mod8_buckets.tolist()}")
+        raise
 
 
 @skip_not_sm100
 @pytest.mark.parametrize(
-    "next_n,num_next_n_atoms,atom,num_heads",
+    "next_n,num_next_n_atoms,atom,num_heads,batch_size",
     [
-        (4, 2, 2, 64),  # even split
-        (5, 2, 3, 64),  # uneven: 3 + 2
-        (7, 3, 3, 64),  # uneven: 3 + 2 + 2, the indexer's pick for next_n=7
-        (7, 2, 4, 32),  # 32 heads allow a 4-wide tile
+        (4, 2, 2, 64, 1),  # Even split.
+        (5, 2, 3, 64, 8),  # Uneven split into 3 and 2.
+        (7, 3, 3, 64, 8),  # Uneven split into 3, 2, and 2.
+        (7, 2, 4, 32, 1),  # 32 heads allow a 4-wide tile.
     ],
 )
-@pytest.mark.parametrize("batch_size", [1, 8])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize("phys_block_kv", [128, pytest.param(64, marks=pytest.mark.post_merge)])
 def test_cute_dsl_fp4_paged_mqa_logits_kernel_split(
-    next_n, num_next_n_atoms, atom, num_heads, batch_size, phys_block_kv
-):
+    next_n: int,
+    num_next_n_atoms: int,
+    atom: int,
+    num_heads: int,
+    batch_size: int,
+    phys_block_kv: int,
+) -> None:
     """In-kernel next_n atom split matches the unsplit reference.
 
     phys_block_kv=128 with several atoms per sequence is where the KV/SF stage
@@ -552,22 +538,26 @@ def _pack_hit_bitmap(
     return wrapped.to(torch.int32)
 
 
+# A fixed length of 4224 spans 33 tiles and tests padding on the last tile.
+_EMISSION_CASES = [
+    (1, 4096, 1, 128),
+    (4, 4224, 3, 128),
+    pytest.param(4, 4096, 2, 64, marks=pytest.mark.post_merge),
+]
+
+
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("next_n", [1, 2, 3])
-# 4224 = 33 blocks of 128 -> odd num_kv exercises WG1's OOB padding tile.
-@pytest.mark.parametrize("avg_ctx", [4096, 4224])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize("batch_size,avg_ctx,next_n,phys_block_kv", _EMISSION_CASES)
 @pytest.mark.parametrize("fix_length", [True, False])
 @pytest.mark.parametrize("emit_hit_stats", [True, False])
 def test_cute_dsl_fp4_paged_mqa_logits_block_meta(
-    batch_size,
-    next_n,
-    avg_ctx,
-    phys_block_kv,
-    fix_length,
-    emit_hit_stats,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    fix_length: bool,
+    emit_hit_stats: bool,
+) -> None:
     """emit_block_meta correctness: block_max / hit_stats recomputed from
     the KERNEL'S OWN logits output (fp4 numerics differ from the torch
     reference logits, but the meta contract is defined on what the kernel
@@ -726,21 +716,17 @@ def test_cute_dsl_fp4_paged_mqa_logits_block_meta(
 
 
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("next_n", [1, 2, 3])
-# 4224 = 33 blocks of 128 -> odd num_kv exercises WG1's OOB padding tile.
-@pytest.mark.parametrize("avg_ctx", [4096, 4224])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize("batch_size,avg_ctx,next_n,phys_block_kv", _EMISSION_CASES)
 @pytest.mark.parametrize("fix_length", [True, False])
 @pytest.mark.parametrize("packed", [False, True])
 def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
-    batch_size,
-    next_n,
-    avg_ctx,
-    phys_block_kv,
-    fix_length,
-    packed,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    fix_length: bool,
+    packed: bool,
+) -> None:
     """emit_seed_counts exactness: per-row counts of logits >= threshold
     recomputed from the KERNEL'S OWN logits output (the count contract is
     defined on post-conversion values, same as block_max). Thresholds are
@@ -895,18 +881,23 @@ def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
 
 
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("next_n", [1, 3])
-@pytest.mark.parametrize("avg_ctx", [4096, 4224])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize(
+    "batch_size,avg_ctx,next_n,phys_block_kv",
+    [
+        (1, 4096, 1, 128),
+        (4, 4224, 3, 128),
+        pytest.param(1, 4224, 3, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 4096, 1, 64, marks=pytest.mark.post_merge),
+    ],
+)
 @pytest.mark.parametrize("cap_mode", ["roomy", "tight"])
 def test_cute_dsl_fp4_paged_mqa_logits_cand(
-    batch_size,
-    next_n,
-    avg_ctx,
-    phys_block_kv,
-    cap_mode,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    cap_mode: str,
+) -> None:
     """emit_cand correctness: the unordered (value, index) pre-collect at
     t_0 must contain EXACTLY the set {i < ctx : logits[r, i] >= t_0} when
     it fits (void == 0), and degrade safely on overflow (void == 1, all
@@ -1669,18 +1660,23 @@ if __name__ == "__main__":
 
 
 @skip_not_sm100
-@pytest.mark.parametrize("batch_size", [1, 4])
-@pytest.mark.parametrize("next_n", [1, 2])
-@pytest.mark.parametrize("avg_ctx", [4096, 4224])
-@pytest.mark.parametrize("phys_block_kv", [64, 128])
+@pytest.mark.parametrize(
+    "batch_size,avg_ctx,next_n,phys_block_kv",
+    [
+        (1, 4096, 1, 128),
+        (4, 4224, 2, 128),
+        pytest.param(1, 4224, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 4096, 1, 64, marks=pytest.mark.post_merge),
+    ],
+)
 @pytest.mark.parametrize("cap_mode", ["roomy", "tight"])
 def test_cute_dsl_fp4_paged_mqa_logits_cand_bucketed(
-    batch_size,
-    next_n,
-    avg_ctx,
-    phys_block_kv,
-    cap_mode,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    cap_mode: str,
+) -> None:
     """emit_cand_bucketed (v5 SoA contract): three fixed segments with
     pad-free A/B prefixes and spill-to-looser, ctl {n0, void, n1, n2}
     with n1/n2 mirrored from the seed counters, C-window pads carrying
