@@ -74,7 +74,6 @@ import contextlib
 import copy
 import dataclasses
 import math
-import platform
 import socket
 import weakref
 from collections import deque
@@ -107,7 +106,6 @@ from tensorrt_llm._torch import kimi_k3_cache_policy as _kimi_k3_cache_policy
 from tensorrt_llm._torch.attention.backends import AttentionMetadata, TrtllmAttentionMetadata
 from tensorrt_llm._torch.custom_ops import BufferKind
 from tensorrt_llm._torch.distributed import HelixAllToAllNative
-from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.distributed.ops import (
     MNNVLAllReduce,
     allgather,
@@ -304,8 +302,15 @@ def mnnvl_serves(mapping: Mapping, dtype: torch.dtype, strategy: AllReduceStrate
         return False
     if dtype not in MNNVL_DTYPES or mapping.has_cp():
         return False
-    supported = MnnvlMemory.supports_mnnvl() and "aarch64" in platform.machine().lower()
-    return supported and (strategy == AllReduceStrategy.MNNVL or mapping.is_multi_node())
+    if strategy == AllReduceStrategy.AUTO:
+        from tensorrt_llm._torch.distributed.ops import _AUTO_PROBE_ERROR_FALLBACK
+
+        token = _AUTO_PROBE_ERROR_FALLBACK.set(True)
+        try:
+            return MNNVLAllReduce.is_mnnvl(mapping, dtype, explicitly_requested=False)
+        finally:
+            _AUTO_PROBE_ERROR_FALLBACK.reset(token)
+    return MNNVLAllReduce.is_mnnvl(mapping, dtype, explicitly_requested=True)
 
 
 def mnnvl_workspace_bytes(num_tokens: int, hidden: int, world: int, dtype: torch.dtype) -> int:
@@ -4929,7 +4934,14 @@ class _PairExchange:
         self.tp_rank = mapping.tp_rank
         self._mnnvl = None
         if self.tp_size > 1:
-            if MNNVLAllReduce.is_mnnvl(mapping, torch.float32):
+            from tensorrt_llm._torch.distributed.ops import _AUTO_PROBE_ERROR_FALLBACK
+
+            token = _AUTO_PROBE_ERROR_FALLBACK.set(True)
+            try:
+                use_mnnvl = MNNVLAllReduce.is_mnnvl(mapping, torch.float32)
+            finally:
+                _AUTO_PROBE_ERROR_FALLBACK.reset(token)
+            if use_mnnvl:
                 try:
                     self._mnnvl = MNNVLAllReduce(mapping, torch.float32)
                 except (RuntimeError, ValueError) as e:

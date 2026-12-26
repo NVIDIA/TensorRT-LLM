@@ -134,29 +134,47 @@ class HistTopkWorkspace:
 def hist_topk_supported(mapping: "Mapping") -> bool:
     """Whether the key-sharded top-k can serve this mapping: target native ops built and a pure
     tensor-parallel group of 2 to 16 ranks without attention DP or context parallelism, on an
-    MNNVL fabric."""
+    MNNVL fabric.
+
+    When the mapping layout qualifies (pure TP 2..16 without CP or attention DP), this is a
+    blocking TP-group collective: every rank in ``mapping.tp_group`` must call it in the same
+    order outside CUDA-graph capture so native-op availability, multi-node handle mode, and
+    multicast eligibility are agreed across the group before any rank compiles or allocates.
+    """
     import torch
 
-    from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
+    from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce, _tp_group_agree_or_raise
 
-    try:
-        native_ops = load_dsa_native_ops()
-    except NoTarget as exc:
-        from tensorrt_llm.logger import logger
-
-        logger.warning(
-            f"[ML4-ISS] native hist-topk library unavailable ({exc}); "
-            "falling back to local decode indexer top-k"
-        )
-        return False
-    return (
-        hasattr(native_ops, "ml4_dsa_hist_topk")
-        and hasattr(native_ops, "ml4_dsa_hist_shard_meta")
-        and 2 <= mapping.tp_size <= MAX_RANKS
+    if not (
+        2 <= mapping.tp_size <= MAX_RANKS
         and mapping.world_size == mapping.tp_size
         and not mapping.has_cp()
         and not mapping.enable_attention_dp
-        and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16)
+    ):
+        return False
+
+    def _local_supported() -> bool:
+        if not MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16, local_only=True):
+            return False
+        try:
+            native_ops = load_dsa_native_ops()
+        except NoTarget as exc:
+            from tensorrt_llm.logger import logger
+
+            logger.warning(
+                f"[ML4-ISS] native hist-topk library unavailable ({exc}); "
+                "falling back to local decode indexer top-k"
+            )
+            return False
+        return hasattr(native_ops, "ml4_dsa_hist_topk") and hasattr(
+            native_ops, "ml4_dsa_hist_shard_meta"
+        )
+
+    return _tp_group_agree_or_raise(
+        mapping,
+        _local_supported,
+        "hist_topk_supported",
+        mode_bit=mapping.is_multi_node(),
     )
 
 

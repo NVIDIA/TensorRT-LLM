@@ -110,6 +110,10 @@ _TEP4 = dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1)
 def _on_sm107(monkeypatch):
     """Route as if this were a Rubin GPU."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.ops.mcast_device_supported",
+        lambda *a, **k: True,
+    )
 
 
 def _glm52_config(**overrides):
@@ -1248,6 +1252,10 @@ def test_tp8_declines_other_mixed_precision(monkeypatch, changes, missed):
 
 def _sm107_low_latency(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.ops.mcast_device_supported",
+        lambda *a, **k: True,
+    )
     return _model_config(_glm52_config(), **_TP16), {}, _GLM52_TARGET
 
 
@@ -1305,3 +1313,375 @@ def test_mla_rope_mixing_keeps_the_high_throughput_target(
     _set_mla_rope_mixing(monkeypatch, True)
     args = _llm_args(mode, kv_cache_config=KvCacheConfig(dtype="nvfp4"))
     assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+
+
+def test_glm52_sm107_low_latency_routing_multicast_gate(monkeypatch):
+    """TP8/TP16 use one rank-local multicast probe before target import; TP4 stays routed."""
+    import builtins
+    import sys
+    import threading
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from test_common.rank_barrier import BoundedGroupComm, FullWorldMpiParent, run_ranks
+
+    from tensorrt_llm._torch.distributed import ops as dist_ops
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve_on_all_ranks
+    from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
+
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+
+    orig_import = builtins.__import__
+    glm_imports: list[str] = []
+    glm_mod_name = (
+        "tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa."
+        "glm_5_2_nvfp4__sm_107__low_latency.modeling"
+    )
+
+    def _forbid_glm_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if "glm_5_2_nvfp4__sm_107__low_latency" in name:
+            glm_imports.append(name)
+            raise AssertionError(f"declined GLM route imported target: {name}")
+        return orig_import(name, globals, locals, fromlist, level)
+
+    glm_route = _router_index.registered_routes()["GlmMoeDsaForCausalLM"]
+
+    # Direct route and standalone resolve: single rank-local probe with effective handle mode,
+    # zero TP votes, zero target imports when declined, and TP4 IPC decode preserved.
+    with monkeypatch.context() as mp:
+        tp8_parent = FullWorldMpiParent(8)
+        tp8_parent.set_rank(0)
+        mp.setattr(dist_ops, "mpi_comm", lambda p=tp8_parent: p)
+        probes: list[tuple[int, bool]] = []
+
+        def _record_probe(dev, use_fabric_handle=False):
+            probes.append((dev, use_fabric_handle))
+            return False
+
+        mp.setattr(dist_ops, "mcast_device_supported", _record_probe)
+        with monkeypatch.context() as mp_deny:
+            mp_deny.delitem(sys.modules, glm_mod_name, raising=False)
+            mp_deny.setattr(builtins, "__import__", _forbid_glm_import)
+            for tp, gpn, force_env, expected_fabric in (
+                (8, 8, None, False),
+                (8, 8, "1", True),
+                (16, 4, None, True),
+            ):
+                if force_env is None:
+                    mp_deny.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+                else:
+                    mp_deny.setenv("TRTLLM_FORCE_MNNVL_AR", force_env)
+                cfg = _model_config(
+                    _glm52_config(),
+                    world_size=tp,
+                    gpus_per_node=gpn,
+                    tp_size=tp,
+                    moe_ep_size=1,
+                    moe_tp_size=tp,
+                )
+                probes.clear()
+                with pytest.raises(_router_index.NoTarget, match="CUDA NVLink multicast"):
+                    glm_route(cfg, _llm_args("auto"), (10, 7))
+                assert probes == [(0, expected_fabric)]
+                probes.clear()
+                assert modeling_v2_resolve(cfg, _llm_args("auto")) is None
+                assert probes == [(0, expected_fabric)]
+                with pytest.raises(ValueError, match="CUDA NVLink multicast"):
+                    modeling_v2_resolve(cfg, _llm_args("require"))
+            assert glm_imports == []
+        assert tp8_parent.allreduce_calls == 0
+
+        # TP4 stays routed for IPC decode even when multicast is unsupported.
+        tp4_cfg = _model_config(
+            _glm52_config(), world_size=4, tp_size=4, moe_ep_size=1, moe_tp_size=4
+        )
+        assert _qualified(modeling_v2_resolve(tp4_cfg, _llm_args("auto"))) == _GLM52_TARGET
+        assert _qualified(modeling_v2_resolve(tp4_cfg, _llm_args("require"))) == _GLM52_TARGET
+
+        # Capable single-node forced-fabric TP8 queries once with use_fabric_handle=True.
+        probes.clear()
+        mp.setenv("TRTLLM_FORCE_MNNVL_AR", "1")
+        mp.setattr(
+            dist_ops,
+            "mcast_device_supported",
+            lambda dev, use_fabric_handle=False: probes.append((dev, use_fabric_handle)) or True,
+        )
+        tp8_cfg = _model_config(
+            _glm52_config(), world_size=8, gpus_per_node=8, tp_size=8, moe_ep_size=1, moe_tp_size=8
+        )
+        assert _qualified(glm_route(tp8_cfg, _llm_args("auto"), (10, 7))) == _GLM52_TARGET
+        assert probes == [(0, True)]
+        assert tp8_parent.allreduce_calls == 0
+
+        # Standalone probe error: unhonored pinned cutlass tactic and absent optional native
+        # library preserve their independent refusals; otherwise eligible target propagates error.
+        mp.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+        mp.setattr(
+            dist_ops,
+            "mcast_device_supported",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CUDA driver probe failed")),
+        )
+        cutlass_cfg = replace(tp8_cfg, moe_tactic="cutlass")
+        with _router_index.without_feature_checks():
+            assert modeling_v2_resolve(cutlass_cfg, _llm_args("auto")) is None
+            with pytest.raises(ValueError, match="cutlass"):
+                modeling_v2_resolve(cutlass_cfg, _llm_args("require"))
+            with pytest.raises(RuntimeError, match="CUDA driver probe failed"):
+                modeling_v2_resolve(tp8_cfg, _llm_args("auto"))
+        with monkeypatch.context() as mp_absent:
+            mp_absent.delitem(sys.modules, glm_mod_name, raising=False)
+            mp_absent.setattr(
+                builtins,
+                "__import__",
+                lambda name, globals=None, locals=None, fromlist=(), level=0: (
+                    (_ for _ in ()).throw(
+                        _router_index.NoTarget("missing optional GLM native library")
+                    )
+                    if "glm_5_2_nvfp4__sm_107__low_latency" in name
+                    else orig_import(name, globals, locals, fromlist, level)
+                ),
+            )
+            with _router_index.without_feature_checks():
+                assert modeling_v2_resolve(tp8_cfg, _llm_args("auto")) is None
+                with pytest.raises(ValueError, match="missing optional GLM native library"):
+                    modeling_v2_resolve(tp8_cfg, _llm_args("require"))
+        assert tp8_parent.allreduce_calls == 0
+
+    # Multi-rank modeling_v2_resolve_on_all_ranks: single outcome exchange, 0 TP votes.
+    for tp, gpus_per_node in ((8, 8), (16, 4)):
+        world = BoundedGroupComm(tp)
+        parent = FullWorldMpiParent(tp)
+        exchanges: list[int] = []
+        monkeypatch.setattr(dist_ops, "mpi_comm", lambda p=parent: p)
+        monkeypatch.setattr(
+            Distributed,
+            "get",
+            classmethod(
+                lambda cls, m, w=world, ex=exchanges, p=parent: SimpleNamespace(
+                    allgather=lambda obj: (
+                        ex.append(p.Get_rank()),
+                        w.allgather_ordered(p.Get_rank(), obj),
+                    )[1]
+                )
+            ),
+        )
+
+        def _run_tp(
+            r: int,
+            n=tp,
+            gpn=gpus_per_node,
+            p=parent,
+            mode: str = "auto",
+            moe_tactic: str | None = None,
+        ):
+            p.set_rank(r)
+            cfg = _model_config(
+                _glm52_config(),
+                world_size=n,
+                rank=r,
+                gpus_per_node=gpn,
+                tp_size=n,
+                moe_ep_size=1,
+                moe_tp_size=n,
+            )
+            if moe_tactic is not None:
+                cfg = replace(cfg, moe_tactic=moe_tactic)
+            with _router_index.without_feature_checks():
+                return modeling_v2_resolve_on_all_ranks(cfg, _llm_args(mode))
+
+        # Uniformly incapable: AUTO falls back to built-in, REQUIRE raises ValueError, 0 imports.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                dist_ops, "mcast_device_supported", lambda dev, use_fabric_handle=False: False
+            )
+            mp.delitem(sys.modules, glm_mod_name, raising=False)
+            mp.setattr(builtins, "__import__", _forbid_glm_import)
+            exchanges.clear()
+            assert (
+                run_ranks(
+                    [lambda r=r: _run_tp(r) for r in range(tp)],
+                    on_error=lambda: (world.abort(), parent.abort()),
+                )
+                == [None] * tp
+            )
+            assert len(exchanges) == tp
+            assert parent.allreduce_calls == 0
+            _, req_errs = run_ranks(
+                [lambda r=r: _run_tp(r, mode="require") for r in range(tp)],
+                on_error=lambda: (world.abort(), parent.abort()),
+                allow_errors=True,
+            )
+            assert all(
+                isinstance(e, ValueError)
+                and not isinstance(e, threading.BrokenBarrierError)
+                and "CUDA NVLink multicast" in str(e)
+                for e in req_errs
+            ), req_errs
+            assert glm_imports == []
+
+        # Uniformly capable: all ranks select the V2 target in one exchange with 0 TP votes.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                dist_ops, "mcast_device_supported", lambda dev, use_fabric_handle=False: True
+            )
+            exchanges.clear()
+            res = run_ranks(
+                [lambda r=r: _run_tp(r) for r in range(tp)],
+                on_error=lambda: (world.abort(), parent.abort()),
+            )
+            assert all(_qualified(t) == _GLM52_TARGET for t in res)
+            assert len(exchanges) == tp
+            assert parent.allreduce_calls == 0
+
+        if tp == 8:
+            # Mixed multicast capability reports rank disagreement cleanly without hanging.
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    dist_ops,
+                    "mcast_device_supported",
+                    lambda dev, use_fabric_handle=False, p=parent: p.Get_rank() != 7,
+                )
+                _, auto_errs = run_ranks(
+                    [lambda r=r: _run_tp(r, mode="auto") for r in range(8)],
+                    on_error=lambda: (world.abort(), parent.abort()),
+                    allow_errors=True,
+                )
+                assert all(
+                    isinstance(e, RuntimeError)
+                    and not isinstance(e, threading.BrokenBarrierError)
+                    and "ranks disagree" in str(e)
+                    for e in auto_errs
+                ), auto_errs
+                _, req_errs = run_ranks(
+                    [lambda r=r: _run_tp(r, mode="require") for r in range(8)],
+                    on_error=lambda: (world.abort(), parent.abort()),
+                    allow_errors=True,
+                )
+                assert isinstance(req_errs[7], ValueError) and "CUDA NVLink multicast" in str(
+                    req_errs[7]
+                )
+                assert all(
+                    isinstance(e, RuntimeError)
+                    and not isinstance(e, threading.BrokenBarrierError)
+                    and "other ranks failed to resolve" in str(e)
+                    for e in req_errs[:7]
+                ), req_errs
+                assert parent.allreduce_calls == 0
+
+            # Rank-0 probe error distinction: independent refusals (pinned cutlass tactic or
+            # absent optional native library) win in both AUTO and REQUIRE, while an otherwise
+            # eligible deployment propagates the driver error to all ranks.
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    dist_ops,
+                    "mcast_device_supported",
+                    lambda dev, use_fabric_handle=False, p=parent: (
+                        (_ for _ in ()).throw(RuntimeError("CUDA driver probe failed"))
+                        if p.Get_rank() == 0
+                        else True
+                    ),
+                )
+                assert (
+                    run_ranks(
+                        [
+                            lambda r=r: _run_tp(r, mode="auto", moe_tactic="cutlass")
+                            for r in range(8)
+                        ],
+                        on_error=lambda: (world.abort(), parent.abort()),
+                    )
+                    == [None] * 8
+                )
+                _, cutlass_req_errs = run_ranks(
+                    [
+                        lambda r=r: _run_tp(r, mode="require", moe_tactic="cutlass")
+                        for r in range(8)
+                    ],
+                    on_error=lambda: (world.abort(), parent.abort()),
+                    allow_errors=True,
+                )
+                assert all(
+                    isinstance(e, ValueError) and "cutlass" in str(e) for e in cutlass_req_errs
+                ), cutlass_req_errs
+                _, eligible_errs = run_ranks(
+                    [lambda r=r: _run_tp(r, mode="auto") for r in range(8)],
+                    on_error=lambda: (world.abort(), parent.abort()),
+                    allow_errors=True,
+                )
+                assert isinstance(
+                    eligible_errs[0], RuntimeError
+                ) and "CUDA driver probe failed" in str(eligible_errs[0])
+                assert all(
+                    isinstance(e, RuntimeError)
+                    and not isinstance(e, threading.BrokenBarrierError)
+                    and "other ranks failed to resolve" in str(e)
+                    for e in eligible_errs[1:]
+                ), eligible_errs
+                with monkeypatch.context() as mp_absent:
+                    mp_absent.delitem(sys.modules, glm_mod_name, raising=False)
+                    mp_absent.setattr(
+                        builtins,
+                        "__import__",
+                        lambda name, globals=None, locals=None, fromlist=(), level=0: (
+                            (_ for _ in ()).throw(
+                                _router_index.NoTarget("missing optional GLM native library")
+                            )
+                            if "glm_5_2_nvfp4__sm_107__low_latency" in name
+                            else orig_import(name, globals, locals, fromlist, level)
+                        ),
+                    )
+                    assert (
+                        run_ranks(
+                            [lambda r=r: _run_tp(r, mode="auto") for r in range(8)],
+                            on_error=lambda: (world.abort(), parent.abort()),
+                        )
+                        == [None] * 8
+                    )
+                    _, absent_req_errs = run_ranks(
+                        [lambda r=r: _run_tp(r, mode="require") for r in range(8)],
+                        on_error=lambda: (world.abort(), parent.abort()),
+                        allow_errors=True,
+                    )
+                    assert all(
+                        isinstance(e, ValueError)
+                        and "missing optional GLM native library" in str(e)
+                        for e in absent_req_errs
+                    ), absent_req_errs
+                assert parent.allreduce_calls == 0
+
+            # Broken built-in provider on rank 0 during AUTO decline propagates to all peers.
+            with monkeypatch.context() as mp:
+                orig_resolve_class = AutoModelForCausalLM._resolve_class
+                mp.setattr(
+                    dist_ops, "mcast_device_supported", lambda dev, use_fabric_handle=False: False
+                )
+                mp.setattr(
+                    AutoModelForCausalLM,
+                    "_resolve_class",
+                    classmethod(
+                        lambda cls, cfg, p=parent: (
+                            (_ for _ in ()).throw(
+                                ModuleNotFoundError("missing built-in provider dependency")
+                            )
+                            if p.Get_rank() == 0
+                            else orig_resolve_class(cfg)
+                        )
+                    ),
+                )
+                _, builtin_errs = run_ranks(
+                    [lambda r=r: _run_tp(r, mode="auto") for r in range(8)],
+                    on_error=lambda: (world.abort(), parent.abort()),
+                    allow_errors=True,
+                )
+                assert isinstance(builtin_errs[0], ModuleNotFoundError)
+                assert all(
+                    isinstance(e, RuntimeError)
+                    and not isinstance(e, threading.BrokenBarrierError)
+                    and "other ranks failed to resolve" in str(e)
+                    for e in builtin_errs[1:]
+                ), builtin_errs
+                assert parent.allreduce_calls == 0

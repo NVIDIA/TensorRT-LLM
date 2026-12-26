@@ -97,9 +97,15 @@ def mnnvl_serves(mapping: Mapping, dtype: torch.dtype, strategy: AllReduceStrate
         return False
     # The engine's own decision (its single-node test bypass included) on the dtype and the
     # mapping checked above.
-    return MNNVLAllReduce.is_mnnvl(
-        mapping, dtype, explicitly_requested=strategy == AllReduceStrategy.MNNVL
-    )
+    if strategy == AllReduceStrategy.AUTO:
+        from tensorrt_llm._torch.distributed.ops import _AUTO_PROBE_ERROR_FALLBACK
+
+        token = _AUTO_PROBE_ERROR_FALLBACK.set(True)
+        try:
+            return MNNVLAllReduce.is_mnnvl(mapping, dtype, explicitly_requested=False)
+        finally:
+            _AUTO_PROBE_ERROR_FALLBACK.reset(token)
+    return MNNVLAllReduce.is_mnnvl(mapping, dtype, explicitly_requested=True)
 
 
 def mnnvl_workspace_bytes(num_tokens: int, hidden: int, world: int, dtype: torch.dtype) -> int:
@@ -118,6 +124,8 @@ class TpAllReduce:
         mapping: Mapping,
         dtype: torch.dtype,
         strategy: AllReduceStrategy = AllReduceStrategy.AUTO,
+        *,
+        _mnnvl_eligible: Optional[bool] = None,
     ) -> None:
         self.mapping = mapping
         self.dtype = dtype
@@ -127,7 +135,12 @@ class TpAllReduce:
         self.workspace = None
         if mapping.tp_size <= 1 or mapping.enable_attention_dp:
             return
-        if mnnvl_serves(mapping, dtype, strategy):
+        use_mnnvl = (
+            mnnvl_serves(mapping, dtype, strategy)
+            if _mnnvl_eligible is None
+            else bool(_mnnvl_eligible)
+        )
+        if use_mnnvl:
             self.transport = "mnnvl"
             get_or_scale_allreduce_mnnvl_workspace(mapping, dtype)
             return

@@ -707,7 +707,17 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
         )
     if llm_args.moe_config.backend != "CUTEDSL_FC12":
         raise NoTarget("the sm107 Kimi K3 ULL target requires moe_config.backend CUTEDSL_FC12")
-    if getattr(llm_args, "allreduce_strategy", None) not in (None, "AUTO", "MNNVL"):
+    from tensorrt_llm.functional import AllReduceStrategy
+
+    if hasattr(llm_args, "allreduce_strategy") and llm_args.allreduce_strategy not in (
+        "AUTO",
+        "MNNVL",
+    ):
+        raise NoTarget("the sm107 Kimi K3 ULL target requires allreduce_strategy AUTO or MNNVL")
+    if hasattr(model_config, "allreduce_strategy") and model_config.allreduce_strategy not in (
+        AllReduceStrategy.AUTO,
+        AllReduceStrategy.MNNVL,
+    ):
         raise NoTarget("the sm107 Kimi K3 ULL target requires allreduce_strategy AUTO or MNNVL")
     preemption = getattr(getattr(llm_args, "scheduler_config", None), "gen_preemption", None)
     if getattr(preemption, "enabled", False):
@@ -752,6 +762,36 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
         raise NoTarget(
             f"the sm107 Kimi K3 ULL target serves 1..{_ULL_MAX_BATCH} requests per step, got "
             f"max_batch_size {llm_args.max_batch_size}"
+        )
+    from ..._router_index import _modeling_v2_set_explicitly
+
+    if hasattr(llm_args, "model_fields_set") and not _modeling_v2_set_explicitly(llm_args):
+        return
+    if (
+        getattr(model_config, "moe_tactic", None) is not None
+        or getattr(getattr(model_config, "spec_config", None), "moe_tactic", None) is not None
+    ):
+        return
+
+    import torch
+
+    from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
+
+    explicitly_requested = (
+        model_config.allreduce_strategy == AllReduceStrategy.MNNVL
+        if hasattr(model_config, "allreduce_strategy")
+        else getattr(llm_args, "allreduce_strategy", None) == "MNNVL"
+    )
+    ull_mapping = mapping.repurpose_helix_cp_to_tp().mapping_for_full_rows()
+    if not MNNVLAllReduce.is_mnnvl(
+        ull_mapping,
+        torch.bfloat16,
+        explicitly_requested=explicitly_requested,
+        local_only=True,
+    ):
+        raise NoTarget(
+            "the sm107 Kimi K3 ULL target requires MNNVL CUDA NVLink multicast for its "
+            "layer-0 pushed TP16 all-reduce"
         )
 
 

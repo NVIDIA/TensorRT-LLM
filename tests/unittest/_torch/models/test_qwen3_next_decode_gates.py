@@ -91,6 +91,11 @@ def _fabric(monkeypatch, aarch64: bool) -> None:
 
     monkeypatch.delenv("TLLM_TEST_MNNVL", raising=False)
     monkeypatch.setattr(mnnvl_memory.MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    monkeypatch.setattr(ops, "mcast_device_supported", lambda *args, **kwargs: True)
+    monkeypatch.setattr(ops, "mpi_disabled", lambda: False)
+    from test_common.rank_barrier import HomogeneousMpiParent
+
+    monkeypatch.setattr(ops, "mpi_comm", lambda: HomogeneousMpiParent())
     monkeypatch.setattr(ops.platform, "machine", lambda: "aarch64" if aarch64 else "x86_64")
 
 

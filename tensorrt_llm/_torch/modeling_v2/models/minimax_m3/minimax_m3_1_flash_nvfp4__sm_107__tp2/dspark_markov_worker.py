@@ -403,8 +403,11 @@ class S4WorkerMixin:
         block = int(self.max_draft_len)
         shard = vocab // tp
         rows = chain.padded_rows(shard, MAX_FAST_BATCH, w1.device)
-        local = rows != 0 and block <= chain.MAX_BLOCK
+        mc_ok = getattr(self, "_mc_supported", False)
+        local = mc_ok and rows != 0 and block <= chain.MAX_BLOCK
         if not self._s4_ranks_agree(local):
+            if not mc_ok:
+                return self._s4_decline("device does not support CUDA multicast")
             if rows == 0:
                 return self._s4_decline(_capacity_reason(shard))
             if block > chain.MAX_BLOCK:

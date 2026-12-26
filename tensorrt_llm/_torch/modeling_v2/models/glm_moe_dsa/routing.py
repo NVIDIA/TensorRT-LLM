@@ -320,6 +320,34 @@ def route(
             "ModelingV2Glm52Nvfp4Sm107LowLatency",
             "its decode kernels (q_b_fp8_rope, mla_kv_half_append and the decode megakernel)",
         )
+        if mapping.tp_size in (8, 16):
+            from tensorrt_llm._torch.distributed.ops import (
+                _mnnvl_device_index,
+                mcast_device_supported,
+                use_mnnvl_fabric_handle,
+            )
+
+            try:
+                capable = mcast_device_supported(
+                    _mnnvl_device_index(mapping),
+                    use_fabric_handle=use_mnnvl_fabric_handle(mapping),
+                )
+            except RuntimeError:
+                from ..._router_index import _refuse_unhonored_moe_tactics
+                from .glm_5_2_nvfp4__sm_107__low_latency.modeling import (
+                    ModelingV2Glm52Nvfp4Sm107LowLatency as _target,
+                )
+
+                arch = (
+                    getattr(pretrained_config, "architectures", None) or ["GlmMoeDsaForCausalLM"]
+                )[0]
+                _refuse_unhonored_moe_tactics(model_config, _target, arch)
+                raise
+            if not capable:
+                raise NoTarget(
+                    f"tp={mapping.tp_size} on sm107 without CUDA NVLink multicast; "
+                    "ModelingV2Glm52Nvfp4Sm107LowLatency TP8/TP16 decode fast paths require multicast"
+                )
         from .glm_5_2_nvfp4__sm_107__low_latency.modeling import ModelingV2Glm52Nvfp4Sm107LowLatency
 
         return ModelingV2Glm52Nvfp4Sm107LowLatency

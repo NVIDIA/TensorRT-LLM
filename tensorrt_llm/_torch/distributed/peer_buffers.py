@@ -118,7 +118,9 @@ class PeerBuffers:
 
         if can_access_peer(mapping):
             return PeerTransport.IPC
-        if mapping.is_multi_node() and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16):
+        if mapping.is_multi_node() and MNNVLAllReduce.is_mnnvl(
+            mapping, torch.bfloat16, require_multicast=False
+        ):
             return PeerTransport.MNNVL
         return None
 
