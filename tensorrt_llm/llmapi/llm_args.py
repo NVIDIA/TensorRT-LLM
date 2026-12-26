@@ -3298,6 +3298,7 @@ class _ParallelConfig(StrictBaseModel):
     moe_cluster_size: int = -1
     moe_tp_size: int = -1
     moe_ep_size: int = -1
+    moe_replica_size: int = Field(default=1, ge=1, strict=True)
     cp_config: Optional[CpConfig] = Field(default=None)
     pp_partition: Optional[List[int]] = Field(default=None)
     enable_attention_dp: bool = False
@@ -3321,7 +3322,7 @@ class _ParallelConfig(StrictBaseModel):
 
     @property
     def world_size(self) -> int:
-        return self.tp_size * self.pp_size * self.cp_size
+        return self.tp_size * self.pp_size * self.cp_size * self.moe_replica_size
 
     @property
     def world_size_per_node(self) -> int:
@@ -3331,7 +3332,11 @@ class _ParallelConfig(StrictBaseModel):
 
     @world_size.setter
     def world_size(self, world_size: int):
-        if world_size != self.tp_size * self.pp_size * self.cp_size:
+        if self.moe_replica_size > 1 and world_size != self.world_size:
+            raise ValueError(
+                f"world_size {world_size} must match the replicated layout ({self.world_size} ranks)"
+            )
+        if world_size != self.world_size:
             raise ValueError(
                 f"world_size {world_size} should be equal to tp_size * pp_size * cp_size {self.tp_size * self.pp_size * self.cp_size} "
             )
@@ -3359,7 +3364,8 @@ class _ParallelConfig(StrictBaseModel):
             enable_lm_head_tp_in_adp=self.enable_lm_head_tp_in_adp,
             moe_cluster_size=self.moe_cluster_size,
             moe_tp_size=self.moe_tp_size,
-            moe_ep_size=self.moe_ep_size)
+            moe_ep_size=self.moe_ep_size,
+            moe_replica_size=self.moe_replica_size)
 
 
 class CalibConfig(StrictBaseModel):
@@ -9470,6 +9476,7 @@ class BaseLlmArgs(StrictBaseModel):
             self.moe_expert_parallel_size = -1
 
         self._parallel_config = _ParallelConfig(
+            moe_replica_size=getattr(self, "moe_replica_size", 1),
             tp_size=self.tensor_parallel_size,
             pp_size=self.pipeline_parallel_size,
             cp_size=self.context_parallel_size,
@@ -10702,6 +10709,15 @@ class TorchLlmArgs(BaseLlmArgs):
     @quant_config.setter
     def quant_config(self, value: QuantConfig):
         self._quant_config = value
+
+    moe_replica_size: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        status="prototype",
+        description=
+        "Number of tensor-parallel groups that share MoE work for the same requests. "
+        "Supported counts depend on the model and backend.")
 
     modeling_v2: Literal["off", "auto", "require"] = Field(
         default="auto",

@@ -27,6 +27,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modules.mhc.mhc_lowm import hc_dkg_obar as hc_dkg_obar
 
 from .csa2_mxfp8_linear import SMALL_M_ROWS, _dequant, _lowm_fits, _quantized_gemm
 from .csa2_rope import csa2_rope_tail
@@ -70,6 +71,40 @@ def requantize_block128(weight: torch.Tensor):
     )
     expanded = scale.repeat_interleave(_BLOCK, 0).repeat_interleave(_BLOCK, 1)
     return (w / expanded)[:r, :c].to(torch.float8_e4m3fn).contiguous(), scale.contiguous()
+
+
+def csa2_o_a_latent(att, pos, cos_sin, wo_a, wo_a_scale):
+    """Inverse RoPE and O-A, with the same BF16 intermediate for either O-B consumer."""
+    from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm
+
+    g, r, d = wo_a.shape
+    return fp8_grouped_lowm(
+        att.contiguous(),
+        wo_a.view(g * r, d),
+        wo_a_scale.view(g * r // _BLOCK, d // _BLOCK),
+        r,
+        inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
+        n_tiles=2
+        if (att.shape[0], g, r, d) == (6, 1, 1024, 4096) and torch.ops.trtllm.mhc_sm103_supported()
+        else 1,
+    )
+
+
+def can_fuse_o_b(lamport, n, wo_a, wo_b):
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    return (
+        n == 6
+        and lamport is not None
+        and lamport.mnnvl
+        and lamport.nranks == 8
+        and wo_a.shape == (1, 1024, 4096)
+        and wo_b.shape == (5120, 1024)
+        and _lowm_fits(n, 1024, 4096, wo_a)
+        and _lowm_fits(n, 5120, 1024, wo_b)
+        and get_env_enable_pdl()
+        and torch.ops.trtllm.mhc_sm103_supported()
+    )
 
 
 class Csa2OProjection(OpWrapper):
@@ -194,13 +229,9 @@ class Csa2OProjection(OpWrapper):
             and _lowm_fits(m, g * r, d, wo_a)
             and _lowm_fits(m, wo_b.shape[0], g * r, wo_b)
         ):
-            from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
+            from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
 
-            latent = fp8_grouped_lowm(
-                att if att.is_contiguous() else att.contiguous(), wo_a.view(g * r, d),
-                wo_a_scale.view(g * r // _BLOCK, d // _BLOCK), r,
-                inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
-            )  # fmt: skip
+            latent = csa2_o_a_latent(att, pos, cos_sin, wo_a, wo_a_scale)
             y = mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
             return y if out is None else out.copy_(y)
         if m <= SMALL_M_ROWS:

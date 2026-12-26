@@ -395,6 +395,7 @@ class MnnvlMemory:
             mapping.moe_tp_size,
             mapping.moe_ep_size,
             mapping.moe_cluster_size,
+            mapping.moe_replica_size,
         )
 
     @classmethod
@@ -404,10 +405,9 @@ class MnnvlMemory:
 
     @classmethod
     def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
-        """Group ranks by PP+CP+MOE_TP, ordering each group by TP rank."""
+        """Group ranks by replica, PP, CP and MoE TP, ordered by TP rank."""
         return (
-            (mapping.pp_rank * mapping.cp_size + mapping.cp_rank) * mapping.moe_tp_size
-            + mapping.moe_tp_rank,
+            mapping.tp_group_index * mapping.moe_tp_size + mapping.moe_tp_rank,
             mapping.tp_rank,
         )
 
@@ -1142,9 +1142,10 @@ class HelixCpMnnvlMemory(MnnvlMemory):
 
     @classmethod
     def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
-        """Group ranks by PP+TP, ordering each group by CP rank."""
+        """Group ranks by replica, PP and TP, ordered by CP rank."""
         return (
-            mapping.pp_rank * mapping.tp_size + mapping.tp_rank,
+            (mapping.moe_replica_rank * mapping.pp_size + mapping.pp_rank) * mapping.tp_size
+            + mapping.tp_rank,
             mapping.cp_rank,
         )
 
@@ -1162,11 +1163,8 @@ class TpMnnvlMemory(MnnvlMemory):
 
     @classmethod
     def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
-        """Group ranks by PP+CP, ordering each group by TP rank."""
-        return (
-            mapping.pp_rank * mapping.cp_size + mapping.cp_rank,
-            mapping.tp_rank,
-        )
+        """Group ranks by replica, PP and CP, ordered by TP rank."""
+        return mapping.tp_group_index, mapping.tp_rank
 
 
 class EpMnnvlMemory(MnnvlMemory):
@@ -1182,8 +1180,8 @@ class EpMnnvlMemory(MnnvlMemory):
 
     @classmethod
     def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
-        """Group ranks by PP, CP, MoE TP and MoE cluster, ordering each group by EP rank."""
-        color = (mapping.pp_rank * mapping.cp_size + mapping.cp_rank) * mapping.moe_tp_size
+        """Keep EP groups within one replica, PP stage, CP rank, MoE TP rank and cluster."""
+        color = mapping.tp_group_index * mapping.moe_tp_size
         color = (color + mapping.moe_tp_rank) * mapping.moe_cluster_size + mapping.moe_cluster_rank
         return color, mapping.moe_ep_rank
 

@@ -1608,6 +1608,11 @@
       "path": "moe_expert_parallel_size"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "moe_replica_size"
+    },
+    {
       "capture_policy": "int|none",
       "kind": "value",
       "path": "moe_tensor_parallel_size"

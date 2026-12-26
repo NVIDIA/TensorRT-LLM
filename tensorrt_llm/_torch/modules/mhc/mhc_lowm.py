@@ -49,6 +49,41 @@ class Csa2ObPartials:
     layout: StreamKLayout
 
 
+def hc_dkg_obar(
+    latent, weight, scales, residual, post, comb, pre, norm, eps, global_scale, lamport
+):
+    """Consume a six-row O-A latent, advancing the same TP8 Lamport state as the split boundary."""
+    if not isinstance(lamport, MnnvlLamportAllReduce) or lamport.nranks != 8:
+        raise ValueError("DKG requires a TP8 MNNVL workspace")
+    local, multicast, flags = lamport.dkg_buffers()
+    res, h, quant, sf = torch.ops.trtllm.mhc_dkg_obar_sm103(
+        latent,
+        weight,
+        scales,
+        residual,
+        post.view(6, 4),
+        comb.view(6, 4, 4),
+        pre.view(6, 4),
+        norm,
+        global_scale.view(1),
+        local,
+        multicast,
+        flags,
+        eps,
+        lamport.rank,
+    )
+    return res, h, (quant, sf)
+
+
+@dataclass(frozen=True)
+class Csa2ObLatent:
+    """Unprojected O-A rows and linear O-B scales for the TP8 mHC boundary."""
+
+    latent: torch.Tensor
+    weight: torch.Tensor
+    scales: torch.Tensor
+
+
 @dataclass(frozen=True)
 class Csa2ObMhc:
     """The split FFN boundary that will consume this attention's O-B output."""
@@ -56,6 +91,7 @@ class Csa2ObMhc:
     norm_eps: float
     residual_after_wait: bool
     nvfp4: bool
+    defer_lowm: bool = False
 
     def project(self, inputs: list[torch.Tensor]) -> Csa2ObPartials | None:
         from ..mxfp8_swapab import (
@@ -314,13 +350,76 @@ class LamportAllReduce:
         return self.table
 
 
+class ReplicaLamportWorkspace:
+    """One multicast domain for the six-row verification step of three TP8 replicas."""
+
+    mnnvl = True
+    nranks = 8
+    buffer_bytes = 8 * 6 * 5120 * 2
+
+    def __init__(self, mapping):
+        import time
+
+        from tensorrt_llm._utils import mpi_comm
+        from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
+
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Create the replica workspace before graph capture")
+        if torch.cuda.get_device_capability() != (10, 3):
+            raise ValueError("The replica workspace requires SM103")
+        comm = mpi_comm()
+        if (
+            comm.Get_size() != 24
+            or comm.Get_rank() != mapping.rank
+            or mapping.tp_size != self.nranks
+            or mapping.moe_replica_size != 3
+            or mapping.world_size != 24
+        ):
+            raise ValueError(
+                "The replica workspace requires a 24-rank MPI session with three TP8 groups"
+            )
+        self.rank = mapping.tp_rank
+        self.replica = mapping.moe_replica_rank
+        self.rows = slice(2 * self.replica, 2 * self.replica + 2)
+        self.handle = McastGPUBuffer(
+            3 * self.buffer_bytes, 24, mapping.rank, torch.cuda.current_device(), True, comm.py2f()
+        )
+        shape = (3 * self.buffer_bytes // 4,)
+        self.local = self.handle.get_uc_buffer(mapping.rank, shape, torch.float32, 0)
+        self.multicast = self.handle.get_mc_buffer(shape, torch.float32, 0)
+        self.local.fill_(-0.0)
+        device = self.local.device
+        self.flags = torch.tensor(
+            [0, 2, self.buffer_bytes, 0, 0, 0, 0, 0, 0], dtype=torch.uint32, device=device
+        )
+        self.table = torch.tensor(
+            [self.local.data_ptr(), self.multicast.data_ptr(), self.flags.data_ptr()],
+            dtype=torch.int64,
+            device=device,
+        )
+        torch.cuda.current_stream().synchronize()
+        ready = comm.Ibarrier()
+        deadline = time.monotonic() + 60
+        while not ready.Test():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Replica multicast initialization timed out")
+            time.sleep(0.001)
+
+    def prepare(self, nbytes: int) -> torch.Tensor:
+        if nbytes != self.buffer_bytes:
+            raise ValueError(
+                f"Expected {self.buffer_bytes} bytes for replica exchange, got {nbytes}"
+            )
+        return self.table
+
+
 class MnnvlLamportAllReduce:
     """The MNNVL (fabric memory) Lamport workspace of a TP group spanning trays.
 
     It is ``MNNVLAllReduce``'s workspace for the group, so this kernel and the library's MNNVL
     all-reduce kernels advance the same triple buffer and flags. ``table`` holds the local
-    buffer, the multicast buffer and the flags; the kernel reads it at run time, so it stays
-    valid when the workspace is re-created at a larger size (between CUDA graph captures).
+    buffer, the multicast buffer and the flags. A captured graph keeps the same buffers for
+    both the split boundary and DKG when the engine grows its workspace between captures.
     """
 
     mnnvl = True
@@ -332,7 +431,13 @@ class MnnvlLamportAllReduce:
         self.table = None
         self._workspace = None
         self._views = None
+        self._captured_tables = []
         self.prepare(0)
+
+    def dkg_buffers(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the TP group's buffers with room for all eight six-row contributions."""
+        self.prepare(8 * 6 * 5120 * 2)
+        return self._views
 
     def prepare(self, nbytes: int) -> torch.Tensor:
         """The table for a launch writing ``nbytes`` per rank buffer (grows the workspace)."""
@@ -347,6 +452,10 @@ class MnnvlLamportAllReduce:
             local = workspace["uc_buffer"]
             mcast = workspace["handle"].get_mc_buffer(tuple(local.shape), local.dtype, 0)
             flags = workspace["buffer_flags"]
+            if self._workspace is not None and self._workspace["captured"]:
+                # The engine retains the old allocation. Keep its matching table for graph replay.
+                self._captured_tables.append(self.table)
+                self.table = None
             if self.table is None:
                 self.table = torch.zeros((3,), dtype=torch.int64, device=flags.device)
             self.table.copy_(
@@ -656,6 +765,7 @@ class MoeUnfinalized:
     fc2: torch.Tensor
     scales: torch.Tensor
     perm: torch.Tensor
+    replica_workspace: ReplicaLamportWorkspace | None = None
 
     @property
     def shape(self):
@@ -663,6 +773,8 @@ class MoeUnfinalized:
 
     def finalize(self) -> torch.Tensor:
         """The rank's partial MoE output (FP32 combine, one BF16 rounding)."""
+        if self.replica_workspace is not None:
+            raise RuntimeError("A replica partial needs the cross-replica boundary")
         perm = self.perm.long()
         valid = (perm >= 0).unsqueeze(-1)
         rows = self.fc2[perm.clamp(min=0)].float() * valid
@@ -725,6 +837,7 @@ def _compiled_allreduce_boundary(
     handover_warp: bool = False,
     l2_prefetch: bool = False,
     store_residual: bool = True,
+    replica: int | None = None,
 ):
     """``moe`` = (fc2 rows, top_k, scale dtype) for the MoE-finalize input, None otherwise."""
     import cuda.bindings.driver as cuda
@@ -733,7 +846,31 @@ def _compiled_allreduce_boundary(
 
     from ...kernels.blackwell.mhc.mhc_split_boundary import MhcAllReduceBoundaryKernel
 
+    if replica is not None and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("The replica mHC kernel needs eager warmup at this shape")
+    if replica is not None and use_pdl and not early_clear:
+        # A captured FC2 may enable early clear. Prime that specialization on the eager cache miss.
+        _compiled_allreduce_boundary(
+            m,
+            hidden,
+            norm_eps,
+            nranks,
+            use_pdl,
+            moe,
+            ctas_per_token,
+            mnnvl=mnnvl,
+            quant=quant,
+            mbar_exchange=mbar_exchange,
+            early_moe_rows=early_moe_rows,
+            replica=replica,
+            early_clear=True,
+            own_slot=own_slot,
+            handover_warp=handover_warp,
+            l2_prefetch=l2_prefetch,
+            store_residual=store_residual,
+        )
     kernel = MhcAllReduceBoundaryKernel(
+        replica=replica,
         hidden=hidden,
         norm_eps=norm_eps,
         nranks=nranks,
@@ -751,7 +888,8 @@ def _compiled_allreduce_boundary(
         store_residual=store_residual,
     )
     dev = torch.device("cuda")
-    x = torch.empty((m, hidden), dtype=torch.bfloat16, device=dev)
+    local_rows = m if replica is None else 2
+    x = torch.empty((local_rows, hidden), dtype=torch.bfloat16, device=dev)
     res = torch.empty((m, 4 * hidden), dtype=torch.bfloat16, device=dev)
     post = torch.empty((m, 4), dtype=torch.float32, device=dev)
     comb = torch.empty((m, 16), dtype=torch.float32, device=dev)
@@ -761,8 +899,8 @@ def _compiled_allreduce_boundary(
     if moe:
         rows, top_k, scale_dtype = moe
         fc2 = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
-        scales = torch.empty((m, top_k), dtype=scale_dtype, device=dev)
-        perm = torch.empty((m, top_k), dtype=torch.int32, device=dev)
+        scales = torch.empty((local_rows, top_k), dtype=scale_dtype, device=dev)
+        perm = torch.empty((local_rows, top_k), dtype=torch.int32, device=dev)
         shared = x
     else:
         fc2, scales, perm, shared = _placeholder_moe_operands(hidden, torch.cuda.current_device())
@@ -776,7 +914,7 @@ def _compiled_allreduce_boundary(
         graph_safe_from_dlpack(pre),
         graph_safe_from_dlpack(w),
         graph_safe_from_dlpack(res),
-        graph_safe_from_dlpack(x),
+        graph_safe_from_dlpack(torch.empty((m, hidden), dtype=torch.bfloat16, device=dev)),
         graph_safe_from_dlpack(table),
         cutlass.Int32(0),
         graph_safe_from_dlpack(fc2),
@@ -795,14 +933,14 @@ def _compiled_allreduce_boundary(
 
 
 def mhc_allreduce_post_collapse_norm(
-    x_partial: "torch.Tensor | MoeUnfinalized",
+    x_partial: "torch.Tensor | MoeUnfinalized | Csa2ObLatent",
     residual_prev: torch.Tensor,
     post_mix_prev: torch.Tensor,
     comb_mix_prev: torch.Tensor,
     pre_mix: torch.Tensor,
     norm_weight: torch.Tensor,
     norm_eps: float,
-    allreduce: "LamportAllReduce | MnnvlLamportAllReduce",
+    allreduce: "LamportAllReduce | MnnvlLamportAllReduce | ReplicaLamportWorkspace",
     mxfp8: bool = False,
     nvfp4_scale: torch.Tensor | None = None,
     l2_prefetch: tuple[torch.Tensor, ...] = (),
@@ -828,17 +966,41 @@ def mhc_allreduce_post_collapse_norm(
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
     res_flat = residual_prev.reshape(m, mult * hidden).contiguous()
     moe_key = None
+    if isinstance(x_partial, Csa2ObLatent):
+        if nvfp4_scale is None or mxfp8 or not store_residual or l2_prefetch:
+            raise ValueError("DKG requires a full NVFP4 FFN boundary")
+        return hc_dkg_obar(
+            x_partial.latent,
+            x_partial.weight,
+            x_partial.scales,
+            residual_prev,
+            post_mix_prev.float().contiguous(),
+            comb_mix_prev.float().contiguous(),
+            pre_mix.float().contiguous(),
+            norm_weight.bfloat16().contiguous(),
+            norm_eps,
+            nvfp4_scale,
+            allreduce,
+        )
+    replica = None
+    local_rows = m
     if isinstance(x_partial, MoeUnfinalized):
+        if x_partial.replica_workspace is not None:
+            if (m, hidden) != (6, 5120) or nvfp4_scale is not None:
+                raise ValueError("Unsupported row-split mHC boundary")
+            allreduce = x_partial.replica_workspace
+            replica = x_partial.replica_workspace.replica
+            local_rows = 2
         fc2 = x_partial.fc2
         scales = x_partial.scales
         perm = x_partial.perm
         shared = x_partial.shared
         assert fc2.dtype == torch.bfloat16 and fc2.shape[-1] == hidden and fc2.is_contiguous()
-        assert perm.dtype == torch.int32 and perm.shape[0] == m and perm.is_contiguous()
+        assert perm.dtype == torch.int32 and perm.shape[0] == local_rows and perm.is_contiguous()
         assert scales.shape == perm.shape and scales.is_contiguous()
         assert shared.dtype == torch.bfloat16 and shared.is_contiguous()
         moe_key = (fc2.shape[0], perm.shape[1], scales.dtype)
-        x = shared.view(m, hidden)
+        x = shared.view(local_rows, hidden)
     else:
         x = x_partial.reshape(m, hidden).to(torch.bfloat16).contiguous()
         fc2, scales, perm, shared = _placeholder_moe_operands(hidden, x.device.index)
@@ -856,8 +1018,13 @@ def mhc_allreduce_post_collapse_norm(
         for t in (res_flat, post, comb, pre, weight, fc2, scales, perm, shared)
     ]
     # Unfinalized MoE uses shared as x too; keep the alias to avoid a second copy.
-    x = shared.view(m, hidden) if moe_key is not None else (x.clone() if x.data_ptr() % 16 else x)
+    x = (
+        shared.view(local_rows, hidden)
+        if moe_key is not None
+        else (x.clone() if x.data_ptr() % 16 else x)
+    )
     use_pdl = get_env_enable_pdl()
+    early_clear = _early_clear(x_partial, allreduce, use_pdl, m)
     fn = _compiled_allreduce_boundary(
         m,
         hidden,
@@ -872,7 +1039,8 @@ def mhc_allreduce_post_collapse_norm(
         quant=quant,
         mbar_exchange=is_blackwell_datacenter(),
         early_moe_rows=is_blackwell_datacenter(),
-        early_clear=_early_clear(x_partial, allreduce, use_pdl, m),
+        replica=replica,
+        early_clear=early_clear,
         own_slot=is_blackwell_datacenter(),
         handover_warp=is_blackwell_datacenter(),
         l2_prefetch=bool(l2_prefetch),

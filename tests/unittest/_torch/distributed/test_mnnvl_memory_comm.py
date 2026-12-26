@@ -63,6 +63,8 @@ class _FakeMapping:
         self.moe_tp_rank = 0
         self.moe_ep_size = 1
         self.moe_cluster_size = 1
+        self.moe_replica_size = 1
+        self.tp_group_index = 0
         self.tp_group_pg = tp_group_pg
         self.cp_group_pg = cp_group_pg
 

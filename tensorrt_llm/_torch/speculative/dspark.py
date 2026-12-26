@@ -2064,6 +2064,30 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             main_x=draft_model.project_captured_rows(captured, rows.unsqueeze(1)),
         )
 
+    def _replica_decisions(self, *values: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Use the first replica's integer decisions before advancing any local window.
+
+        Corresponding TP ranks gather in replica order. Reuse the engine's NCCL
+        group for both eager warmup and graph replay. A different draft or
+        acceptance length would make the next RSAR mix unrelated token rows.
+        """
+        gathered = torch.ops.trtllm.allgather_list(
+            [value.contiguous() for value in values], None, self.mapping.moe_replica_group
+        )
+        return tuple(result[: value.shape[0]] for result, value in zip(gathered, values))
+
+    def _commit_accepted_tokens(
+        self,
+        accepted: tuple[torch.Tensor, torch.Tensor],
+        batch_size: int,
+        spec_metadata: SpecMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Record the same penalty counts and bad-word history on all replicas.
+        if getattr(self.mapping, "moe_replica_size", 1) == 3:
+            tokens, lengths = self._replica_decisions(*accepted)
+            accepted = tokens, lengths
+        return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
+
     def _forward_without_drafting(
         self,
         input_ids,
@@ -2095,6 +2119,13 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             spec_metadata,
             draft_model,
         )
+        if (
+            getattr(self.mapping, "moe_replica_size", 1) == 3
+            and getattr(spec_metadata, "enable_penalty", False) is not True
+        ):
+            # With penalties, skip_drafting already synchronized the committed token.
+            (tokens,) = self._replica_decisions(outputs["new_tokens"])
+            outputs["new_tokens"] = outputs["next_new_tokens"] = tokens
         batch_size = attn_metadata.num_seqs
         num_contexts = attn_metadata.num_contexts
         num_gens = batch_size - num_contexts
@@ -2243,6 +2274,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             if spec_metadata.runtime_draft_len != K or captured is None
             else (position_ids, captured.shape[0])
         )
+        replicas = getattr(self.mapping, "moe_replica_size", 1) == 3
+        if replicas:
+            # Advance the rolling windows only after the replicas agree.
+            prepare = None
         accepted = self._fused_accept(
             logits,
             attn_metadata,
@@ -2258,6 +2293,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     "Fused target head emitted zero-width logits without fused acceptance"
                 )
             accepted = self.sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
+        elif replicas:
+            # Fused acceptance bypasses the base worker's commit hook.
+            accepted = self._replica_decisions(*accepted[:2])
         accepted_tokens, num_accepted_tokens = accepted[:2]
         prepared = accepted[2:] or None
 
@@ -2292,7 +2330,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
         # Gen-only batches (arange batch indices) take [bonus, drafts] from the fused Markov chain.
         markov_next = (
-            num_contexts == 0
+            not replicas
+            and num_contexts == 0
             and num_gens > 0
             and is_blackwell_datacenter()
             and hasattr(draft_model, "take_next_new_tokens")
@@ -2355,6 +2394,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
         self._rollback_guided_decoder_after_verify(num_accepted_tokens)
 
+        if replicas and num_gens:
+            (next_draft_tokens,) = self._replica_decisions(next_draft_tokens)
         next_new_tokens = draft_model.take_next_new_tokens() if markov_next else None
         if next_new_tokens is None or next_new_tokens.shape != (
             batch_size,

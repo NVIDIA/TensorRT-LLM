@@ -262,6 +262,14 @@ CASES = [
     _case("cep2", "cep2"),
     _case("tep8-dspark", "tep8", modes=("unset", "auto", "require")),
     _case("tep8", "tep8", spec=None),
+    _case("tp8-three-replicas", "tep8", target=_DEFAULT_TARGET, modes=("require",),
+          args=dict(tensor_parallel_size=8, moe_expert_parallel_size=1, moe_replica_size=3),
+          mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
+    _case("replicas-without-dspark", "tep8", "MoE replicas require DSpark", spec=None,
+          mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
+    _case("replicas-with-three-drafts", "tep8", "MoE replicas require DSpark",
+          spec=DSparkDecodingConfig(max_draft_len=3),
+          mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
     _case("dep8-dspark", "dep8", modes=("unset", "auto", "require")),
     _case("dep8", "dep8", spec=None),
     _case("dep8-lm-head-tp", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True)),
@@ -538,6 +546,22 @@ def test_routing(case, monkeypatch):
             assert got is None
         else:
             assert got is not None and _qualified(got) == want, mode
+
+
+@pytest.mark.parametrize("mode", ["off", "auto", "require"])
+def test_unsupported_replica_count_cannot_fall_back(mode):
+    args = TorchLlmArgs(
+        model=_DUMMY_MODEL,
+        modeling_v2=mode,
+        moe_replica_size=2,
+        tensor_parallel_size=8,
+        moe_expert_parallel_size=1,
+        disable_mm_encoder=True,
+        gpus_per_node=4,
+    )
+    config = ModelConfig(pretrained_config=_config(), mapping=args.parallel_config.to_mapping())
+    with pytest.raises(ValueError, match="moe_replica_size=2 is unsupported"):
+        modeling_v2_resolve(config, args)
 
 
 def test_cep2_is_opt_in(monkeypatch):

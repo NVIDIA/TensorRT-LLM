@@ -4685,3 +4685,70 @@ def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
         pre = layer.hc_attn.hc_coeffs(residual)[0]
         state = layer(torch.arange(rows), HCState.resolved(residual, pre_mix=pre), None)
         torch.testing.assert_close(state.x_prev, residual[:, 0])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("replica", [0, 1, 2])
+def test_v41_replica_rows(monkeypatch, replica):
+    """Keep packed, scale, router and routing rows aligned without shortening the residual."""
+    layer, _ = _build_layer(monkeypatch, tp_size=8, attention_dp=False, eager_fusion=True)
+    rows = slice(2 * replica, 2 * replica + 2)
+    workspace = SimpleNamespace(rows=rows)
+    layer._replica_workspace = workspace
+    layer._v41_defer_post_mapping = True
+    layer._mhc_split = lambda *args, **kwargs: True
+    layer._mhc_fused_allreduce = lambda: object()
+    layer._moe_supports_unfinalized = lambda: True
+    layer.mlp.allreduce = lambda x: x
+    layer.self_attn.reduce_output = False
+    layer.self_attn.takes_mxfp8_input_for = lambda n: False
+    layer._ob_weights = lambda: ()
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: False)
+    ids = torch.arange(6)
+    residual = torch.randn(6, 4, 8)
+    pre, post, comb = layer.hc_attn.hc_coeffs(residual)
+    packed = torch.arange(24, dtype=torch.uint8).view(6, 4)
+    sf = torch.arange(12, dtype=torch.uint8)
+    router = residual[:, 0].contiguous()
+    fp4 = v41.Fp4QuantizedTensor(packed, sf, False, router)
+
+    def entry(x, r, *args, **kwargs):
+        return r, pre, post, comb, router, None
+
+    def ffn(x, r, *args, **kwargs):
+        return r, pre, post, comb, fp4, None
+
+    def moe(**kwargs):
+        x = kwargs["hidden_states"]
+        assert kwargs["unfinalized"]
+        torch.testing.assert_close(x.fp4_tensor, packed[expected])
+        torch.testing.assert_close(x.scaling_factor, sf.view(6, -1)[expected].flatten())
+        torch.testing.assert_close(x.unquantized_hidden_states, router[expected])
+        torch.testing.assert_close(kwargs["input_ids"], ids[expected])
+        torch.testing.assert_close(kwargs["unrouted_rows"], ids[expected, None] == 2)
+        return router[expected], router, pre[expected], ids[expected]
+
+    monkeypatch.setattr(layer.hc_attn, "split_hc_lagged", entry, raising=False)
+    monkeypatch.setattr(layer.hc_ffn, "split_hc_lagged", ffn, raising=False)
+    layer.forward_MoE = moe
+    for last, contexts, requests, replay, split in (
+        (False, 0, 1, None, True),
+        (True, 0, 1, None, False),
+        (False, 1, 1, None, False),
+        (False, 0, 2, None, False),
+        (False, 0, 1, "decoder", False),
+    ):
+        layer._v41_is_last_layer = last
+        expected = rows if split else slice(None)
+        metadata = SimpleNamespace(
+            num_contexts=contexts, num_seqs=requests, csa2_replay_mode=replay
+        )
+        state = layer(
+            ids,
+            HCState.resolved(residual, pre_mix=pre),
+            metadata,
+            input_ids=ids,
+            unrouted_rows=ids[:, None] == 2,
+        )
+        assert state.x_prev.replica_workspace is (workspace if split else None)
+        torch.testing.assert_close(state.residual, residual)

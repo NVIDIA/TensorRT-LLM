@@ -233,9 +233,7 @@ def _get_mnnvl_workspace_comm(mapping: Mapping):
         pg = mapping.tp_group_pg
         assert pg is not None, "TP ProcessGroup not initialised"
         return pg
-    return mpi_comm().Split(
-        int(mapping.pp_rank * mapping.cp_size + mapping.cp_rank),
-        mapping.tp_rank)
+    return mpi_comm().Split(mapping.tp_group_index, mapping.tp_rank)
 
 
 def _mnnvl_device_index(mapping: Mapping) -> int:
