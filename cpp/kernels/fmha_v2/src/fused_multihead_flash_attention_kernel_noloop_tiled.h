@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -287,7 +287,9 @@ inline __device__ void device_flash_attention_nl_tiled(Params const& params)
         // It is possible that all tokens are masked out (sliding-window-attention).
         bool const apply_sliding_window_mask
             = (mask_sliding_window && (kv_loop <= sliding_window_mask_left || kv_loop >= sliding_window_mask_right));
-        bool const apply_mask = params.has_alibi || (kv_loop >= kv_mask_loop_start) || apply_sliding_window_mask;
+        // A custom mask can exclude keys in any tile, including tiles before the causal diagonal.
+        bool const apply_mask = Kernel_traits::CUSTOM_MASK || params.has_alibi || (kv_loop >= kv_mask_loop_start)
+            || apply_sliding_window_mask;
 
         // Declare the accumulators for the 1st gemm.
         fmha::Fragment_accumulator<Traits_p> acc_p[Mma_tile_p::MMAS_M][Mma_tile_p::MMAS_N];
