@@ -879,6 +879,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         PersistentDenseGemmKernel
     from ..kernels.blackwell.top_k.filtered_top_k_decode_varlen import \
         FilteredTopKKernelVarlenDecode
+    from ..kernels.blackwell.top_k import filtered_top_k_varlen_util
     from ..kernels.blackwell.top_k.filtered_top_k_prefill_varlen import \
         FilteredTopKKernelVarlenPrefill
     from ..kernels.blackwell.top_k.single_pass_multi_cta_radix_topk import \
@@ -7402,7 +7403,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      overflow_policy,
                      cache_smem_values=False,
                      max_row_len=0,
-                     wide_fp32_rows=False):
+                     wide_fp32_rows=False,
+                     max_smem_per_block=None):
             """Compile and cache a single-CTA top-k kernel for the given config."""
             key = (
                 dtype,
@@ -7416,6 +7418,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 cache_smem_values,
                 max_row_len,
                 wide_fp32_rows,
+                max_smem_per_block,
             )
             if key in cls.kernel_cache:
                 return
@@ -7469,6 +7472,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 cache_smem_values=cache_smem_values,
                 max_row_len=max_row_len,
                 wide_fp32_rows=wide_fp32_rows,
+                max_smem_per_block=max_smem_per_block,
             )
             compiled_kernel = cute.compile(
                 filtered_topk_func,
@@ -7508,6 +7512,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             num_sms = _get_num_sms()
             large_occupancy = num_rows > num_sms
+            max_smem_per_block = (
+                filtered_top_k_varlen_util._get_max_smem_per_block(
+                    input_values.device))
 
             key = (
                 dtype,
@@ -7521,6 +7528,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 cache_smem_values,
                 max_row_len,
                 wide_fp32_rows,
+                max_smem_per_block,
             )
             cls._compile(*key)
             compiled_kernel = cls.kernel_cache[key]
@@ -7605,6 +7613,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             overflow_policy,
             cache_smem_values=False,
             min_row_len=0,
+            max_smem_per_block=None,
         ):
             key = (
                 dtype,
@@ -7618,6 +7627,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 overflow_policy,
                 cache_smem_values,
                 min_row_len,
+                max_smem_per_block,
             )
             if key in cls.kernel_cache:
                 return
@@ -7665,6 +7675,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 cache_smem_values=cache_smem_values,
                 single_pass_multi_cta=True,
                 min_row_len=min_row_len,
+                max_smem_per_block=max_smem_per_block,
             )
             compiled_kernel = cute.compile(
                 filtered_topk_func,
@@ -7776,6 +7787,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 overflow_policy,
                 cache_smem_values,
                 min_row_len,
+                filtered_top_k_varlen_util._get_max_smem_per_block(
+                    input_values.device),
             )
             cls._compile(*key)
             compiled_kernel = cls.kernel_cache[key]
@@ -7934,10 +7947,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      return_val,
                      num_copy_bits,
                      overflow_policy,
-                     cache_smem_values=False):
+                     cache_smem_values=False,
+                     max_smem_per_block=None):
             """Compile and cache a single-CTA prefill top-k kernel."""
             key = (dtype, bucketed_num_cols, top_k, return_val, num_copy_bits,
-                   overflow_policy, cache_smem_values)
+                   overflow_policy, cache_smem_values, max_smem_per_block)
             if key in cls.kernel_cache:
                 return
             n_rows = cute.sym_int()
@@ -7991,6 +8005,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 return_val=return_val,
                 overflow_policy=overflow_policy,
                 cache_smem_values=cache_smem_values,
+                max_smem_per_block=max_smem_per_block,
             )
             compiled_kernel = cute.compile(
                 filtered_topk_func,
@@ -8001,7 +8016,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 output_indices_fake,
                 output_values_fake,
                 stream=fake_stream,
-                min_blocks_per_mp=4,
+                min_blocks_per_mp=filtered_topk_func.blocks_per_sm,
                 options="--enable-tvm-ffi",
             )
             cls.kernel_cache[key] = compiled_kernel
@@ -8025,8 +8040,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
             num_rows, num_cols = input_values.shape
             bucketed_num_cols = next_positive_power_of_2(num_cols)
 
+            max_smem_per_block = (
+                filtered_top_k_varlen_util._get_max_smem_per_block(
+                    input_values.device))
             key = (dtype, bucketed_num_cols, top_k, return_val, num_copy_bits,
-                   overflow_policy, cache_smem_values)
+                   overflow_policy, cache_smem_values, max_smem_per_block)
             cls._compile(*key)
             compiled_kernel = cls.kernel_cache[key]
             reserve = torch.cuda.is_current_stream_capturing()
@@ -8181,7 +8199,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      num_ctas_per_row,
                      overflow_policy="REREAD",
                      dynamic=False,
-                     cache_smem_values=False):
+                     cache_smem_values=False,
+                     max_smem_per_block=None):
             """Compile and cache multi-CTA top-k kernels for the given config."""
             key = (
                 dtype,
@@ -8195,6 +8214,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 overflow_policy,
                 dynamic,
                 cache_smem_values,
+                max_smem_per_block,
             )
             if key in cls.kernel_cache:
                 return
@@ -8253,6 +8273,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 enable_dynamic_multi_cta=dynamic,
                 overflow_policy=overflow_policy,
                 cache_smem_values=cache_smem_values,
+                max_smem_per_block=max_smem_per_block,
             )
             compiled_kernel_first = cute.compile(
                 filtered_topk_func_first,
@@ -8301,6 +8322,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 varlen_merge_input=dynamic,
                 overflow_policy=overflow_policy,
                 cache_smem_values=cache_smem_values,
+                max_smem_per_block=max_smem_per_block,
             )
             compiled_kernel_second = cute.compile(
                 filtered_topk_func_second,
@@ -8343,6 +8365,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             num_ctas_per_row = math.ceil(num_cols / chunk_size_per_cta)
             merge_cols = num_ctas_per_row * top_k
 
+            max_smem_per_block = (
+                filtered_top_k_varlen_util._get_max_smem_per_block(
+                    input_values.device))
             key = (
                 dtype,
                 top_k,
@@ -8355,6 +8380,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 overflow_policy,
                 dynamic,
                 cache_smem_values,
+                max_smem_per_block,
             )
             cls._compile(*key)
             compiled_kernel_first, compiled_kernel_second = \
