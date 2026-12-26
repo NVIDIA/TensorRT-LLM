@@ -95,16 +95,21 @@ def extract_subagent_affinity_id_from_headers(
     return affinity_id or None
 
 
+def normalize_conversation_id(value: Any) -> Optional[str]:
+    """Normalize a conversation id value, returning None when absent or blank."""
+    if value is None:
+        return None
+    conversation_id = str(value).strip()
+    return conversation_id or None
+
+
 def extract_conversation_id_from_headers(headers: Optional[Mapping[str, str]]) -> Optional[str]:
     if headers is None:
         return None
     lower_headers = {str(key).lower(): value for key, value in headers.items()}
     for header_name in CONVERSATION_ID_HEADERS:
-        conversation_id = lower_headers.get(header_name)
-        if conversation_id is None:
-            continue
-        conversation_id = str(conversation_id).strip()
-        if conversation_id:
+        conversation_id = normalize_conversation_id(lower_headers.get(header_name))
+        if conversation_id is not None:
             return conversation_id
     return None
 

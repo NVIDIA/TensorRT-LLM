@@ -121,6 +121,7 @@ from tensorrt_llm.serve.exception_handling.register import (
     OPENAI, default_error_renderers, install_exception_handlers)
 from tensorrt_llm.serve.metadata_server import create_metadata_server
 from tensorrt_llm.serve.middleware.register import register_middlewares
+from tensorrt_llm.serve.middleware.request_trace import RequestTrace
 from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
                                                AttachedFrontendWatchdog,
                                                LauncherForwarder,
@@ -173,11 +174,14 @@ from tensorrt_llm.serve.reranker import (Qwen3RerankInputBuilder,
                                          rerank_probability)
 from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
                                                 ConversationHistoryStore,
-                                                ResponsesStreamingProcessor)
+                                                ResponsesStreamingProcessor,
+                                                classify_stream_termination)
 from tensorrt_llm.serve.responses_utils import \
     create_response as responses_api_create_response
-from tensorrt_llm.serve.responses_utils import (guard_responses_stream,
-                                                keep_responses_stream_alive)
+from tensorrt_llm.serve.responses_utils import (describe_stream_termination,
+                                                guard_responses_stream,
+                                                keep_responses_stream_alive,
+                                                note_stream_termination)
 from tensorrt_llm.serve.responses_utils import \
     request_preprocess as responses_api_request_preprocess
 from tensorrt_llm.serve.responses_web_search import web_search_rejection_reason
@@ -286,6 +290,54 @@ def _relayed_prompt_token_ids(request: ChatCompletionRequest) -> Any:
 # yapf: enable
 
 TIMEOUT_KEEP_ALIVE = 5  # seconds.
+
+
+def _trace_facts(raw_request: Optional[Union[Request, RequestContext]]):
+    """The request-trace facts the middleware seeded for this request, or None.
+
+    None whenever the trace is off or the request is not recorded; a handler
+    then does nothing more, so the untraced path pays one attribute lookup.
+    """
+    if raw_request is None:
+        return None
+    return getattr(raw_request.state, "request_trace", None)
+
+
+def _prompt_token_source(promise: Any) -> Any:
+    """Return prompt tokens without forcing a lazy int32 buffer into a Python list."""
+    gen_req = getattr(promise, "_generation_request", None)
+    if gen_req is None:
+        gen_res = getattr(promise, "_generation_result", None)
+        gen_req = getattr(gen_res, "_generation_request", None)
+    if gen_req is not None:
+        req_dict = getattr(gen_req, "__dict__", None)
+        if isinstance(req_dict, dict):
+            if getattr(gen_req, "_prompt_trimmed_prefix", 0):
+                return None
+            buf = req_dict.get("_prompt_token_ids_i32")
+            if buf is not None:
+                return buf
+            ptids = req_dict.get("_prompt_token_ids")
+            if ptids is not None:
+                return ptids
+    return getattr(promise, "prompt_token_ids", None)
+
+
+def _note_engine_request(facts, promise, served_model: str) -> None:
+    """Record the engine request behind a reply and the prompt it was given.
+
+    The promise's prompt token ids (or lazy int32 buffer) are held by reference
+    and digested on the trace writer's thread. A failure here costs the facts,
+    never the reply.
+    """
+    try:
+        facts.served_model = served_model
+        facts.add_engine_request(promise.request_id,
+                                 _prompt_token_source(promise))
+    except Exception as error:  # noqa: BLE001 - a trace must not break serving
+        logger.warning(
+            f"Request trace: cannot record the engine request: {error}")
+
 
 _warned_unresolvable_thinking = False
 
@@ -1057,6 +1109,13 @@ class OpenAIServer:
         ) if server_role is not None else "server"
         self._perf_metrics_writer = PerfMetricsJsonlWriter(
             perf_metrics_output_dir, server_kind)
+        # None unless TRTLLM_REQUEST_TRACE_DIR is set; see serve/middleware/request_trace.py.
+        self._request_trace = RequestTrace.from_env(
+            skip_internal_disagg_hops=server_role in (
+                ServerRole.CONTEXT,
+                ServerRole.GENERATION,
+                ServerRole.MM_ENCODER,
+            ))
         # Multi-frontend serving: see serve/multi_frontend.py.
         self._multi_frontend = multi_frontend_serving
         self._frontend_affinity_ready = (multi_frontend_serving is None or
@@ -1122,102 +1181,125 @@ class OpenAIServer:
 
         @asynccontextmanager
         async def lifespan(app: FastAPI):
-            await self._perf_metrics_writer.start()
-            self._register_server()
+            registration_started = False
+            encode_batcher_starting = False
+            try:
+                await self._perf_metrics_writer.start()
+                if self._request_trace is not None:
+                    await self._request_trace.start()
+                registration_started = True
+                self._register_server()
 
-            # Start energy monitoring if enabled
-            if getattr(self.generator.args, "enable_energy_metrics", False):
-                try:
-                    world_size = self.generator.args.parallel_config.world_size
-                    self.energy_monitor = EnergyMonitor(world_size)
-                    logger.info("Initialized GPU energy monitoring")
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to initialize GPU energy monitoring: {e}")
-                    self.energy_monitor = None
-
-            # Start background iteration stats collector if metrics are enabled
-            # The PyTorch backend args include `enable_iter_perf_stats`.
-            # Attached frontends leave the engine queue to the launcher.
-            if self._launcher_watchdog is not None:
-                self._launcher_watchdog_task = asyncio.create_task(
-                    self._launcher_watchdog.run())
-                self._clock_offset_task = asyncio.create_task(
-                    follow_clock_offset(self._shared_clock_offset,
-                                        self._apply_shared_clock_offset))
-                logger.info(
-                    "Attached frontend: forwarding launcher-owned routes "
-                    f"to {self._multi_frontend.launcher_uds}")
-            elif self.metrics_collector and getattr(
-                    self.generator.args, "enable_iter_perf_stats", True):
-                # The background loop becomes the sole consumer of the
-                # engine stats queue; /metrics reads from a tee buffer
-                # bounded by iter_stats_max_iterations to avoid racing
-                # the loop for the queue (nvbug 6102381).
-                # One shared buffer is sufficient while this collector task
-                # is the only consumer of the engine iteration-stats queue.
-                # Other consumers can read it through get_iteration_stats(),
-                # which clears the buffer. Adding another queue consumer
-                # requires revisiting the buffering and clearing ownership.
-                max_buf = self._iteration_stats_buffer_maxlen(
-                    getattr(self.generator.args, "iter_stats_max_iterations",
-                            1000))
-                self._iteration_stats_buffer = deque(maxlen=max_buf)
-                self._iteration_stats_collector_task = asyncio.create_task(
-                    self._iteration_stats_collector_loop())
-                # Wake up the collector immediately so it processes the
-                # initial stats emitted by the executor at startup (e.g.
-                # cache_config_info).
-                self._iteration_stats_wakeup_event.set()
-                logger.info("Started background iteration stats collector task")
-
-            # The encode batcher must start inside the running event loop,
-            # hence here rather than __init__.
-            if self.encode_batcher is not None:
-                await self.encode_batcher.start()
-                logger.info("Started encode dynamic batcher")
-
-            yield
-
-            if self._registration_task is not None:
-                self._registration_task.cancel()
-                await asyncio.gather(self._registration_task,
-                                     return_exceptions=True)
-            await self._perf_metrics_writer.close()
-            for task in (self._launcher_watchdog_task, self._clock_offset_task):
-                if task is not None:
-                    task.cancel()
+                # Start energy monitoring if enabled
+                if getattr(self.generator.args, "enable_energy_metrics", False):
                     try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
-            if self._launcher_forwarder is not None:
-                await self._launcher_forwarder.close()
-            if self._tokenization_owners is not None:
-                await asyncio.to_thread(self._tokenization_owners.close)
-            if self.encode_batcher is not None:
-                await self.encode_batcher.shutdown()
-                logger.info("Stopped encode dynamic batcher")
+                        world_size = self.generator.args.parallel_config.world_size
+                        self.energy_monitor = EnergyMonitor(world_size)
+                        logger.info("Initialized GPU energy monitoring")
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to initialize GPU energy monitoring: {e}")
+                        self.energy_monitor = None
 
-            # Stop background iteration stats collector
-            if self._iteration_stats_collector_task is not None:
-                self._iteration_stats_collector_task.cancel()
+                # Start background iteration stats collector if metrics are enabled
+                # The PyTorch backend args include `enable_iter_perf_stats`.
+                # Attached frontends leave the engine queue to the launcher.
+                if self._launcher_watchdog is not None:
+                    self._launcher_watchdog_task = asyncio.create_task(
+                        self._launcher_watchdog.run())
+                    self._clock_offset_task = asyncio.create_task(
+                        follow_clock_offset(self._shared_clock_offset,
+                                            self._apply_shared_clock_offset))
+                    logger.info(
+                        "Attached frontend: forwarding launcher-owned routes "
+                        f"to {self._multi_frontend.launcher_uds}")
+                elif self.metrics_collector and getattr(
+                        self.generator.args, "enable_iter_perf_stats", True):
+                    # The background loop becomes the sole consumer of the
+                    # engine stats queue; /metrics reads from a tee buffer
+                    # bounded by iter_stats_max_iterations to avoid racing
+                    # the loop for the queue (nvbug 6102381).
+                    # One shared buffer is sufficient while this collector task
+                    # is the only consumer of the engine iteration-stats queue.
+                    # Other consumers can read it through get_iteration_stats(),
+                    # which clears the buffer. Adding another queue consumer
+                    # requires revisiting the buffering and clearing ownership.
+                    max_buf = self._iteration_stats_buffer_maxlen(
+                        getattr(self.generator.args,
+                                "iter_stats_max_iterations", 1000))
+                    self._iteration_stats_buffer = deque(maxlen=max_buf)
+                    self._iteration_stats_collector_task = asyncio.create_task(
+                        self._iteration_stats_collector_loop())
+                    # Wake up the collector immediately so it processes the
+                    # initial stats emitted by the executor at startup (e.g.
+                    # cache_config_info).
+                    self._iteration_stats_wakeup_event.set()
+                    logger.info(
+                        "Started background iteration stats collector task")
+
+                # The encode batcher must start inside the running event loop,
+                # hence here rather than __init__.
+                if self.encode_batcher is not None:
+                    encode_batcher_starting = True
+                    await self.encode_batcher.start()
+                    logger.info("Started encode dynamic batcher")
+
+                yield
+            finally:
                 try:
-                    await self._iteration_stats_collector_task
-                except asyncio.CancelledError:
-                    pass
-                logger.info("Stopped background iteration stats collector task")
+                    if self._registration_task is not None:
+                        self._registration_task.cancel()
+                        await asyncio.gather(self._registration_task,
+                                             return_exceptions=True)
+                finally:
+                    try:
+                        if self._request_trace is not None:
+                            await self._request_trace.close()
+                    finally:
+                        try:
+                            await self._perf_metrics_writer.close()
+                        finally:
+                            for task in (self._launcher_watchdog_task,
+                                         self._clock_offset_task):
+                                if task is not None:
+                                    task.cancel()
+                                    try:
+                                        await task
+                                    except asyncio.CancelledError:
+                                        pass
+                            if self._launcher_forwarder is not None:
+                                await self._launcher_forwarder.close()
+                            if self._tokenization_owners is not None:
+                                await asyncio.to_thread(
+                                    self._tokenization_owners.close)
+                            if encode_batcher_starting and self.encode_batcher is not None:
+                                await self.encode_batcher.shutdown()
+                                logger.info("Stopped encode dynamic batcher")
 
-            await self._deregister_server()
-            if self.resource_governor is not None:
-                self.resource_governor.close()
-            self.generator.shutdown()
-            # A stats read still in flight fails fast now that the executor is
-            # down; the /metrics handler already treats that as no stats.
-            self._metrics_stats_executor.shutdown(wait=False,
-                                                  cancel_futures=True)
-            BaseMediaIO.clear_executor(self._media_load_executor)
-            self._media_load_executor.shutdown(wait=False, cancel_futures=True)
+                            # Stop background iteration stats collector
+                            if self._iteration_stats_collector_task is not None:
+                                self._iteration_stats_collector_task.cancel()
+                                try:
+                                    await self._iteration_stats_collector_task
+                                except asyncio.CancelledError:
+                                    pass
+                                logger.info(
+                                    "Stopped background iteration stats collector task"
+                                )
+
+                            if registration_started:
+                                await self._deregister_server()
+                            if self.resource_governor is not None:
+                                self.resource_governor.close()
+                            self.generator.shutdown()
+                            # A stats read still in flight fails fast now that the executor is
+                            # down; the /metrics handler already treats that as no stats.
+                            self._metrics_stats_executor.shutdown(
+                                wait=False, cancel_futures=True)
+                            BaseMediaIO.clear_executor(
+                                self._media_load_executor)
+                            self._media_load_executor.shutdown(
+                                wait=False, cancel_futures=True)
 
         self.app = build_http_app(
             lifespan=lifespan,
@@ -1326,11 +1408,13 @@ class OpenAIServer:
                                  adjusted_clock=self._adjusted_steady_clock,
                                  input_processing_observer=(
                                      self.metrics_collector.log_input_processing
-                                     if self.metrics_collector else None))
+                                     if self.metrics_collector else None),
+                                 request_trace=self._request_trace)
         else:
             register_middlewares(app,
                                  collect_perf_metrics=False,
-                                 adjusted_clock=self._adjusted_steady_clock)
+                                 adjusted_clock=self._adjusted_steady_clock,
+                                 request_trace=self._request_trace)
 
     @property
     def _media_processor(self) -> Any:
@@ -3330,12 +3414,19 @@ class OpenAIServer:
             if not self.postproc_worker_enabled:
                 postproc_args.tokenizer = self.tokenizer
                 postproc_args.num_prompt_tokens = _prompt_token_count(promise)
+            trace_facts = _trace_facts(ctx)
+            if trace_facts is not None:
+                _note_engine_request(trace_facts, promise, self.model)
 
             if request.stream:
-                return chat_stream_generator(promise,
-                                             postproc_params,
-                                             server=self,
-                                             ctx=ctx)
+                response_generator = chat_stream_generator(promise,
+                                                           postproc_params,
+                                                           server=self,
+                                                           ctx=ctx)
+                if trace_facts is not None:
+                    response_generator = note_stream_termination(
+                        response_generator, trace_facts.note_termination)
+                return response_generator
             else:
                 response = await self._create_chat_response(
                     promise, postproc_params, ctx, disaggregated_params)
@@ -3509,6 +3600,7 @@ class OpenAIServer:
 
     async def openai_completion(self, request: CompletionRequest,
                                 raw_request: Request) -> Response:
+        trace_facts = _trace_facts(raw_request)
 
         async def completion_response(
                 promise: RequestOutput,
@@ -3566,6 +3658,12 @@ class OpenAIServer:
                 await self._extract_metrics(output, raw_request)
             except Exception as e:
                 logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+                # The failure ends here, as an SSE error event: this is
+                # where the request trace learns why the stream stopped.
+                if trace_facts is not None:
+                    cause = classify_stream_termination(e)
+                    trace_facts.note_termination(
+                        cause, describe_stream_termination(e, cause))
                 # StreamingResponse commits HTTP 200 before the first
                 # chunk, so we cannot change the status code.  Yield
                 # an SSE error event so the stream terminates cleanly
@@ -3721,6 +3819,8 @@ class OpenAIServer:
                     postproc_args.tokenizer = self.tokenizer
                     postproc_args.num_prompt_tokens = len(
                         promise.prompt_token_ids)
+                if trace_facts is not None:
+                    _note_engine_request(trace_facts, promise, self.model)
                 postproc_params_collection.append(
                     None if self.postproc_worker_enabled else postproc_params)
 
@@ -3922,11 +4022,17 @@ class OpenAIServer:
 
             # Disconnect cancellation
             asyncio.create_task(self.await_disconnected(raw_request, promise))
+            trace_facts = _trace_facts(raw_request)
+            if trace_facts is not None:
+                _note_engine_request(trace_facts, promise, self.model)
 
             # Handle streaming
             if request.stream:
-                return StreamingResponse(content=create_streaming_generator(
-                    promise, postproc_params),
+                stream = create_streaming_generator(promise, postproc_params)
+                if trace_facts is not None:
+                    stream = note_stream_termination(
+                        stream, trace_facts.note_termination)
+                return StreamingResponse(content=stream,
                                          media_type="text/event-stream")
             else:
                 response = await self._create_chat_response(
@@ -4266,6 +4372,9 @@ class OpenAIServer:
                     "Postproc workers are enabled, request will not be stored!")
 
             asyncio.create_task(self.await_disconnected(raw_request, promise))
+            trace_facts = _trace_facts(raw_request)
+            if trace_facts is not None:
+                _note_engine_request(trace_facts, promise, self.model)
 
             if request.stream:
                 return ClosingStreamingResponse(
@@ -4274,6 +4383,8 @@ class OpenAIServer:
                             create_streaming_generator(promise, postproc_params,
                                                        streaming_processor),
                             streaming_processor.get_stream_failed_events,
+                            on_termination=None if trace_facts is None else
+                            trace_facts.note_termination,
                         )),
                     media_type="text/event-stream")
             else:
