@@ -10530,6 +10530,8 @@ class TorchLlmArgs(BaseLlmArgs):
         "into the page cache while the weights are copied to GPU. It needs a "
         "compatible built-in PyTorch/HF load, and the bytes that a node reads "
         "must fit in the available host memory. "
+        "'auto' uses 'prefetch' when the checkpoint files are on NFS and the "
+        "whole checkpoint fits in the available host memory. Otherwise, "
         "'auto' uses 'read_ahead', then 'prefetch', then 'native': the first "
         "one that the load supports. An explicit 'read_ahead' falls back in "
         "the same way. 'rank_striped_read_ahead' is another name for "

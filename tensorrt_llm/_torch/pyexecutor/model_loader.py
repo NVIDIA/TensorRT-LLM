@@ -705,7 +705,8 @@ def _resolve_checkpoint_io_policy(
         return CheckpointIOPolicy.MODEL_STREAMER, None
 
     if reason is None:
-        # Compatible: AUTO and READ_AHEAD both use read-ahead.
+        # Compatible: select read-ahead. For AUTO, the read-ahead preflight
+        # can still select prefetch for a checkpoint on NFS.
         return CheckpointIOPolicy.READ_AHEAD, None
 
     # Not compatible: fall back to the prefetch policy.

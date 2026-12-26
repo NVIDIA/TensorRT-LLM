@@ -55,6 +55,7 @@ __all__ = [
     "AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS",
     "has_lustre_client",
     "lustre_lock_max_age_ms",
+    "is_nfs_file",
     "populate_tensor_pages",
     "READ_AHEAD_DIRS",
     "register_read_ahead_dir",
@@ -374,6 +375,8 @@ AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = 10 * 60 * 1000
 _LUSTRE_LDLM_NAMESPACES_DIR = "/sys/fs/lustre/ldlm/namespaces"
 # Linux kernel Lustre superblock magic (LL_SUPER_MAGIC).
 _LUSTRE_SUPER_MAGIC = 0x0BD00BD0
+# Linux kernel NFS superblock magic (NFS_SUPER_MAGIC), for all NFS versions.
+_NFS_SUPER_MAGIC = 0x6969
 
 
 class _Statfs(ctypes.Structure):
@@ -408,6 +411,21 @@ def _fd_fs_type(fd: int) -> int | None:
     if fstatfs(fd, ctypes.byref(buf)) != 0:
         return None
     return int(buf.f_type)
+
+
+def is_nfs_file(path: str) -> bool:
+    """Return whether the file at ``path``, after symlinks, is on an NFS file system.
+
+    Returns False when the file cannot be opened or its file system is unknown.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        return _fd_fs_type(fd) == _NFS_SUPER_MAGIC
+    finally:
+        os.close(fd)
 
 
 # Checkpoint directories this process is reading ahead, each with the number of

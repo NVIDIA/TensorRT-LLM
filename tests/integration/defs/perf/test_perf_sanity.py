@@ -1274,6 +1274,7 @@ def checkpoint_io_fallback_category(reason: str) -> str:
         ("safetensors checkpoint files", "checkpoint_files"),
         ("backing files", "checkpoint_discovery"),
         ("discovery", "checkpoint_discovery"),
+        ("on nfs", "storage"),
         ("host memory", "host_memory"),
         ("communicator", "communication"),
         ("reader", "reader_setup"),

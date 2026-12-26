@@ -33,7 +33,7 @@ import tqdm
 from mpi4py import MPI as _MPI
 
 from tensorrt_llm._errors import ModelLoadError
-from tensorrt_llm._torch.mmap_utils import (SafetensorsPreader,
+from tensorrt_llm._torch.mmap_utils import (SafetensorsPreader, is_nfs_file,
                                             populate_file_pages,
                                             read_safetensors_header_bytes,
                                             register_read_ahead_dir,
@@ -68,6 +68,12 @@ _SUPPORTED_IO_POLICIES = (CheckpointIOPolicy.NATIVE,
 _SUPPORTED_REQUESTED_IO_POLICIES = (
     CheckpointIOPolicy.AUTO,
     CheckpointIOPolicy.MODEL_STREAMER) + _SUPPORTED_IO_POLICIES
+# The reason that `auto` records when it selects prefetch for a load that
+# read-ahead supports. On NFS, prefetch reads a checkpoint that fits in host
+# memory faster than read-ahead does.
+_AUTO_NFS_PREFETCH_REASON = (
+    "auto selects prefetch for a checkpoint on NFS that fits in the available "
+    "memory of each node")
 # Model families whose checkpoints are too large to materialize in host RAM;
 # their models stream rank-local slices out of the lazy mmapped handles. The
 # gate reads the raw config.json, so it names the checkpoint's own model_type.
@@ -1033,6 +1039,7 @@ class HfWeightLoader(BaseWeightLoader):
         stats = []
         available_memory = 0
         read_set = None
+        on_nfs = False
         eligibility_reason = None
         preflight_error = None
         try:
@@ -1041,6 +1048,11 @@ class HfWeightLoader(BaseWeightLoader):
                                                  use_consolidated),
                 kwargs.get("key_prefixes"))
             stats = [(path, os.stat(path)) for path in weight_files]
+            if (self._requested_checkpoint_io_policy == CheckpointIOPolicy.AUTO
+                    and stats):
+                # Check one file of each device that holds the checkpoint.
+                files_by_device = {stat.st_dev: path for path, stat in stats}
+                on_nfs = all(map(is_nfs_file, files_by_device.values()))
             if not weight_files:
                 eligibility_reason = "no SafeTensors checkpoint files were found"
             elif (self._is_weight_cache_enabled()
@@ -1066,6 +1078,7 @@ class HfWeightLoader(BaseWeightLoader):
         local_size = 1
         read_sets = [read_set]
         extents = []
+        prefers_prefetch = False
         node_error = None
         try:
             backing_signature = tuple(
@@ -1088,6 +1101,7 @@ class HfWeightLoader(BaseWeightLoader):
             # when the checkpoint does not fit.
             fits, _ = memory_admission(sum(s.st_size for _, s in stats),
                                        available_memory)
+            prefers_prefetch = eligibility_reason is None and fits and on_nfs
             if eligibility_reason is None and None not in read_sets and not fits:
                 with _gc_paused():
                     extents = _node_read_extents(stats, read_sets)
@@ -1126,10 +1140,10 @@ class HfWeightLoader(BaseWeightLoader):
 
         discovery_signature = tuple(
             (os.path.basename(path), size) for path, size in file_sizes)
-        selections = ([
-            (discovery_signature, eligibility_reason)
-        ] if active_communicator is None else active_communicator.allgather(
-            (discovery_signature, eligibility_reason)))
+        local_selection = (discovery_signature, eligibility_reason,
+                           prefers_prefetch)
+        selections = ([local_selection] if active_communicator is None else
+                      active_communicator.allgather(local_selection))
         if any(selection[0] != selections[0][0]
                for selection in selections[1:]):
             self._close_unactivated_session(
@@ -1146,6 +1160,15 @@ class HfWeightLoader(BaseWeightLoader):
             return self._fallback_from_read_ahead(checkpoint_dir, mapping,
                                                   use_consolidated,
                                                   f"rank {rank}: {reason}",
+                                                  active_communicator,
+                                                  node_communicator,
+                                                  **kwargs), None
+        # Prefetch only when every rank prefers it, so that a node that needs
+        # its narrowed share keeps read-ahead.
+        if all(selection[2] for selection in selections):
+            return self._fallback_from_read_ahead(checkpoint_dir, mapping,
+                                                  use_consolidated,
+                                                  _AUTO_NFS_PREFETCH_REASON,
                                                   active_communicator,
                                                   node_communicator,
                                                   **kwargs), None

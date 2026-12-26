@@ -47,6 +47,8 @@ def _isolated_loader_environment(monkeypatch):
     monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", False)
     monkeypatch.setattr(weight_loader_module, "effective_available_host_memory", lambda: 1 << 40)
     monkeypatch.setattr(read_ahead, "effective_available_host_memory", lambda: 1 << 40)
+    # Make `auto` independent of the file system that holds tmp_path.
+    monkeypatch.setattr(weight_loader_module, "is_nfs_file", lambda path: False)
 
 
 def _write_checkpoint(tmp_path: Path) -> tuple[Path, dict[str, torch.Tensor]]:
@@ -626,6 +628,53 @@ def test_ineligible_request_uses_exact_prefetch_fallback(
             "falling back before model materialization" in call.args[0]
             for call in info.call_args_list
         )
+
+
+@pytest.mark.parametrize(
+    "requested_policy,on_nfs,uses_prefetch",
+    [
+        ("auto", True, True),
+        ("auto", False, False),
+        ("read_ahead", True, False),
+    ],
+)
+def test_auto_selects_prefetch_for_a_checkpoint_on_nfs_that_fits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested_policy: str,
+    on_nfs: bool,
+    uses_prefetch: bool,
+) -> None:
+    checkpoint_dir, _ = _write_checkpoint(tmp_path)
+    loader = HfWeightLoader(
+        checkpoint_io_policy="read_ahead",
+        requested_checkpoint_io_policy=requested_policy,
+    )
+    native_weights = {"native": object()}
+    native_load = _native_load_mock(loader, native_weights)
+    warning = mock.Mock()
+    monkeypatch.setattr(loader, "_load_weights_native", native_load)
+    monkeypatch.setattr(weight_loader_module.logger, "warning", warning)
+    monkeypatch.setattr(weight_loader_module, "is_nfs_file", lambda path: on_nfs)
+
+    with loader.open_weight_session(str(checkpoint_dir), mapping=Mapping()) as weights:
+        assert (weights is native_weights) is uses_prefetch
+
+    status = loader.last_checkpoint_io_status
+    if uses_prefetch:
+        native_load.assert_called_once()
+        assert native_load.call_args.kwargs["_allow_prefetch"] is True
+        assert status.selected == "prefetch"
+        assert not status.activated
+        assert status.effective == "prefetch"
+        assert status.fallback_reason == weight_loader_module._AUTO_NFS_PREFETCH_REASON
+        # A selection of auto is not a fallback of an explicit read_ahead.
+        warning.assert_not_called()
+    else:
+        native_load.assert_not_called()
+        assert status.selected == "read_ahead"
+        assert status.activated
+        assert status.effective == "read_ahead"
 
 
 def test_disabled_weight_cache_does_not_force_fallback(tmp_path, monkeypatch):
