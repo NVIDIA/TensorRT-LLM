@@ -65,12 +65,10 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     DISABLE_OUTPUT_CALCULATION: tl.
     constexpr,  # whether to disable output calculation
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
-    SWAP_GRID: tl.constexpr = False,
 ):
-    if SWAP_GRID:
-        i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    else:
-        i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    NV: tl.constexpr = (V + BV - 1) // BV
+    pid = tl.program_id(0)
+    i_nh, i_v, i_k = pid // NV, pid % NV, 0
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -100,7 +98,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
 
     b_h = tl.zeros([BK, BV], dtype=tl.float32)
     if USE_INITIAL_STATE:
-        idx = tl.load(h0_indices + i_n)
+        idx = tl.load(h0_indices + i_n).to(tl.int64)
         # Add bounds checking for idx
         if idx >= 0:  # Assuming negative indices are invalid
             # Pool layout [slots, HV, V, K], K innermost (stride 1).
@@ -109,9 +107,8 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     # Prepare intermediate state cache variables if enabled
-    cache_idx = -1
     if CACHE_INTERMEDIATE_STATES:
-        cache_idx = tl.load(h0_indices + i_n)
+        cache_idx = tl.load(h0_indices + i_n).to(tl.int64)
 
     step_idx = 0
     for _ in range(0, T):
@@ -166,7 +163,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     # Store final state back to h0_source with bounds checking
     # ssm states (pool layout [slots, HV, V, K], K innermost).
     if not DISABLE_STATE_UPDATE:
-        idx = tl.load(h0_indices + i_n)
+        idx = tl.load(h0_indices + i_n).to(tl.int64)
         if idx >= 0:  # Add bounds checking
             p_h0 = (h0_source + idx * HV * V * K + i_hv * V * K + o_k[:, None] +
                     o_v[None, :] * K)
@@ -206,10 +203,9 @@ def fused_recurrent_gated_delta_rule_update_fwd(
         o = output.unsqueeze(0) if output is not None else q.new_empty(
             NK, *v.shape)
 
-    # CUDA limits gridDim.z to 65535. Preserve the existing launch geometry
-    # when possible and move N * HV to gridDim.x when it exceeds the limit.
-    swap_grid = N * HV > 65535
-    grid = (N * HV, NV, NK) if swap_grid else (NK, NV, N * HV)
+    # Launch a 1D grid along gridDim.x (limit 2^31 - 1) so N * HV > 65535 is valid.
+    # NK == 1 is asserted above; each (i_nh, i_v) tile maps to pid = i_nh * NV + i_v.
+    grid = (NV * N * HV,)
 
     fused_recurrent_gated_delta_rule_update_fwd_kernel[grid](
         q=q,
@@ -236,7 +232,6 @@ def fused_recurrent_gated_delta_rule_update_fwd(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         DISABLE_STATE_UPDATE=disable_state_update,
         DISABLE_OUTPUT_CALCULATION=disable_output_calculation,
-        SWAP_GRID=swap_grid,
         num_warps=num_warps,
         num_stages=num_stages,
     )

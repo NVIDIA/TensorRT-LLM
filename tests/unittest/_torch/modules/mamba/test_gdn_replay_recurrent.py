@@ -1331,28 +1331,19 @@ def test_gdn_replay_batch_schedule(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("use_varlen", [True, False])
-def test_fused_recurrent_large_batch_exceeds_griddim_z(use_varlen: bool):
-    """N * HV > 65535 (e.g. N=1024, HV=64) must not exceed CUDA gridDim.z limit."""
+def test_fused_recurrent_large_batch_varlen_exceeds_griddim_z():
+    """Varlen launch with N * HV > 65535 must not exceed CUDA's gridDim.z limit."""
     torch.manual_seed(0)
-    N, H, HV, K, V = 1024, 16, 64, 64, 64
+    N, H, HV, K, V = 1024, 16, 64, 16, 16
     scale = K**-0.5
-    if use_varlen:
-        q = torch.randn(1, N, H, K, device="cuda", dtype=torch.bfloat16)
-        k = torch.randn(1, N, H, K, device="cuda", dtype=torch.bfloat16)
-        v = torch.randn(1, N, HV, V, device="cuda", dtype=torch.bfloat16)
-        g = -0.1 * torch.rand(1, N, HV, device="cuda", dtype=torch.float32)
-        beta = torch.sigmoid(torch.randn(1, N, HV, device="cuda", dtype=torch.float32))
-        cu_seqlens = torch.arange(0, N + 1, device="cuda", dtype=torch.long)
-    else:
-        q = torch.randn(N, 1, H, K, device="cuda", dtype=torch.bfloat16)
-        k = torch.randn(N, 1, H, K, device="cuda", dtype=torch.bfloat16)
-        v = torch.randn(N, 1, HV, V, device="cuda", dtype=torch.bfloat16)
-        g = -0.1 * torch.rand(N, 1, HV, device="cuda", dtype=torch.float32)
-        beta = torch.sigmoid(torch.randn(N, 1, HV, device="cuda", dtype=torch.float32))
-        cu_seqlens = None
+    q = torch.randn(1, N, H, K, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, N, H, K, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, N, HV, V, device="cuda", dtype=torch.bfloat16)
+    g = -0.1 * torch.rand(1, N, HV, device="cuda", dtype=torch.float32)
+    beta = torch.sigmoid(torch.randn(1, N, HV, device="cuda", dtype=torch.float32))
+    cu_seqlens = torch.arange(0, N + 1, device="cuda", dtype=torch.long)
 
-    h0 = torch.randn(N, HV, V, K, device="cuda", dtype=torch.bfloat16) * 0.1
+    h0 = torch.randn(N, HV, V, K, device="cuda", dtype=torch.bfloat16).mul_(0.1)
     h0_ref_0 = h0[0].float().clone()
     h0_ref_last = h0[-1].float().clone()
     h0_indices = torch.arange(N, device="cuda", dtype=torch.int32)
@@ -1371,17 +1362,86 @@ def test_fused_recurrent_large_batch_exceeds_griddim_z(use_varlen: bool):
     )
 
     for seq_idx, init_s in ((0, h0_ref_0), (N - 1, h0_ref_last)):
-        if use_varlen:
-            q_s = q[0, seq_idx : seq_idx + 1]
-            k_s = k[0, seq_idx : seq_idx + 1]
-            v_s = v[0, seq_idx : seq_idx + 1]
-            g_s = g[0, seq_idx : seq_idx + 1]
-            b_s = beta[0, seq_idx : seq_idx + 1]
-            out_s = out[0, seq_idx]
-        else:
-            q_s, k_s, v_s = q[seq_idx], k[seq_idx], v[seq_idx]
-            g_s, b_s = g[seq_idx], beta[seq_idx]
-            out_s = out[seq_idx, 0]
-        ref_o, ref_states = _seq_ref_step(init_s, q_s, k_s, v_s, g_s, b_s, scale)
-        torch.testing.assert_close(out_s.float(), ref_o[0], atol=1e-2, rtol=1e-2)
+        ref_o, ref_states = _seq_ref_step(
+            init_s,
+            q[0, seq_idx : seq_idx + 1],
+            k[0, seq_idx : seq_idx + 1],
+            v[0, seq_idx : seq_idx + 1],
+            g[0, seq_idx : seq_idx + 1],
+            beta[0, seq_idx : seq_idx + 1],
+            scale,
+        )
+        torch.testing.assert_close(out[0, seq_idx].float(), ref_o[0], atol=1e-2, rtol=1e-2)
         torch.testing.assert_close(h0[seq_idx].float(), ref_states[-1], atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.no_xdist
+def test_fused_recurrent_large_batch_verify_int64_state_offsets():
+    """Dense verify with N=1025, T=2, HV=64, K=V=128 passes gridDim.z and int32 offsets."""
+    free, _ = torch.cuda.mem_get_info()
+    if free < 8e9:
+        pytest.skip(f"needs 8 GB of free GPU memory, {free / 1e9:.1f} GB free")
+    torch.manual_seed(0)
+    N, T, H, HV, K, V = 1025, 2, 16, 64, 128, 128
+    scale = K**-0.5
+    q = torch.randn(N, T, H, K, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(N, T, H, K, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(N, T, HV, V, device="cuda", dtype=torch.bfloat16)
+    g = -0.1 * torch.rand(N, T, HV, device="cuda", dtype=torch.float32)
+    beta = torch.sigmoid(torch.randn(N, T, HV, device="cuda", dtype=torch.float32))
+
+    h0 = torch.randn(N, HV, V, K, device="cuda", dtype=torch.bfloat16).mul_(0.1)
+    h0_ref_0 = h0[0].float().clone()
+    h0_ref_last = h0[-1].float().clone()
+    h0_indices = torch.arange(N, device="cuda", dtype=torch.int32)
+    intermediate_states = torch.zeros(N, T, HV, V, K, device="cuda", dtype=torch.bfloat16)
+
+    out = fused_recurrent_gated_delta_rule_update(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state_source=h0,
+        initial_state_indices=h0_indices,
+        use_qk_l2norm_in_kernel=True,
+        disable_state_update=True,
+        intermediate_states_buffer=intermediate_states,
+        cache_steps=T,
+    )
+
+    for seq_idx, init_s in ((0, h0_ref_0), (N - 1, h0_ref_last)):
+        ref_o, ref_states = _seq_ref_step(
+            init_s, q[seq_idx], k[seq_idx], v[seq_idx], g[seq_idx], beta[seq_idx], scale
+        )
+        torch.testing.assert_close(out[seq_idx].float(), ref_o, atol=1e-2, rtol=1e-2)
+        for step_idx, ref_s in enumerate(ref_states):
+            torch.testing.assert_close(
+                intermediate_states[seq_idx, step_idx].float(), ref_s, atol=1e-2, rtol=1e-2
+            )
+        torch.testing.assert_close(h0[seq_idx].float(), init_s, atol=0, rtol=0)
+
+    # Also verify h0_source read and writeback past INT32_MAX (slot 2048 -> offset 2^31).
+    del intermediate_states, h0, out
+    slot_idx = 2048
+    h0_pool = torch.empty(slot_idx + 1, HV, V, K, device="cuda", dtype=torch.bfloat16)
+    h0_pool[slot_idx] = torch.randn(HV, V, K, device="cuda", dtype=torch.bfloat16).mul_(0.1)
+    h0_slot_ref = h0_pool[slot_idx].float().clone()
+    out_slot = fused_recurrent_gated_delta_rule_update(
+        q=q[:1, :1].contiguous(),
+        k=k[:1, :1].contiguous(),
+        v=v[:1, :1].contiguous(),
+        g=g[:1, :1].contiguous(),
+        beta=beta[:1, :1].contiguous(),
+        scale=scale,
+        initial_state_source=h0_pool,
+        initial_state_indices=torch.tensor([slot_idx], device="cuda", dtype=torch.int32),
+        use_qk_l2norm_in_kernel=True,
+    )
+    ref_o, ref_states = _seq_ref_step(
+        h0_slot_ref, q[0, :1], k[0, :1], v[0, :1], g[0, :1], beta[0, :1], scale
+    )
+    torch.testing.assert_close(out_slot[0].float(), ref_o, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(h0_pool[slot_idx].float(), ref_states[-1], atol=1e-2, rtol=1e-2)
