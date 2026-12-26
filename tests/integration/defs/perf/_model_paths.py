@@ -16,6 +16,7 @@
 
 # Model PATH of local dir synced from internal LLM models repo
 MODEL_PATH_DICT = {
+    "inkling_2_small_nvfp4": "Inkling-2-Small",
     "kimi_k3_nvfp4_dep8": "Kimi-K3-NVFP4",
     "glm_5.3_flash_nvfp4_mtp_bf16_kv": "GLM-5.3-Flash-NVFP4",
     "qwen3.8_flash_next_nvfp4_mtp_tep4": "Qwen3.8-Flash-Next-NVFP4",
