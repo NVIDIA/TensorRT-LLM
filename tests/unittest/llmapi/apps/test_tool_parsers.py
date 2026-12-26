@@ -5858,6 +5858,7 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
                             "integer_value": {
                                 "type": "integer"
                             },
+                            "large_number": {"type": "number"},
                             "number_value": {
                                 "type": "number"
                             },
@@ -5880,6 +5881,8 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
                 "<arg_value>true</arg_value>\n"
                 "<arg_key>integer_value</arg_key>\n"
                 "<arg_value>42</arg_value>\n"
+                "<arg_key>large_number</arg_key>\n"
+                "<arg_value>9007199254740993</arg_value>\n"
                 "<arg_key>number_value</arg_key>\n"
                 "<arg_value>3.5</arg_value>\n"
                 "<arg_key>boolean_value</arg_key>\n"
@@ -5896,6 +5899,7 @@ class TestPoolsideV1ToolParser(BaseToolParserTestClass):
         assert params == {
             "string_value": "true",
             "integer_value": 42,
+            "large_number": 9007199254740993,
             "number_value": 3.5,
             "boolean_value": True,
             "array_value": [1, 2],
