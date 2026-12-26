@@ -27,7 +27,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
 from ...logger import logger
-from ...models.modeling_utils import QuantConfig
+from ...models.modeling_utils import QuantAlgo, QuantConfig
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..distributed.communicator import pp_recv_tensors, pp_send_tensors
@@ -535,6 +535,41 @@ def apply_layerwise_quant_config(
                         break
 
 
+def apply_layerwise_kv_cache_quant_config(
+        recipe: dict[str, str],
+        named_modules: Iterator[tuple[str, nn.Module]]) -> None:
+    """Bind storage quantization to both the attention op and its scale loader."""
+    unresolved = set(recipe)
+    for name, module in named_modules:
+        if not isinstance(module, Attention):
+            continue
+        prefixes = [name]
+        if name.startswith("model.layers.") and name.endswith(".mixer"):
+            prefixes.append(f"backbone.{name.removeprefix('model.')}")
+        aliases = [
+            key for prefix in prefixes for key in (prefix, f"{prefix}.attn")
+            if key in recipe
+        ]
+        if not aliases:
+            continue
+        if len({recipe[key] for key in aliases}) != 1:
+            raise ValueError(f"Conflicting KV-cache formats for {name!r}.")
+        if not hasattr(getattr(module, "qkv_proj", None), "quant_config"):
+            raise ValueError(
+                f"Layer {name!r} needs a QKV projection with a quantization config."
+            )
+        unresolved.difference_update(aliases)
+        for component in (module, module.qkv_proj):
+            quant_config = component.quant_config or QuantConfig()
+            config = quant_config._copy_for_kv_cache()
+            config.kv_cache_quant_algo = QuantAlgo(recipe[aliases[0]])
+            component.quant_config = config
+    if unresolved:
+        raise ValueError(
+            f"ModelOpt KV-cache recipe names unknown attention layers: {sorted(unresolved)}"
+        )
+
+
 def apply_quant_config_exclude_modules(
         model_config: ModelConfig,
         named_modules: Iterator[tuple[str, nn.Module]]) -> None:
@@ -895,6 +930,11 @@ class DecoderModelForCausalLM(nn.Module,
     def __post_init__(self):
         self.apply_layerwise_quant_config()
         self.apply_quant_config_exclude_modules()
+
+        if self.model_config.layerwise_kv_cache_quant_algos:
+            apply_layerwise_kv_cache_quant_config(
+                self.model_config.layerwise_kv_cache_quant_algos,
+                self._quantization_named_modules())
 
         for _, module in self.named_modules():
             if callable(getattr(module, "create_weights", None)):
@@ -2347,6 +2387,30 @@ FUSED_MODULE_COMPONENTS = {
 }
 
 
+def _validate_layerwise_fp8_kv_scales(
+        model: nn.Module, weights: dict[str, torch.Tensor],
+        should_skip_module: Callable[[str], bool]) -> None:
+    """Check mapped checkpoint scales before the QKV loader consumes them."""
+    if (not isinstance(model, DecoderModelForCausalLM)
+            or not model.model_config.layerwise_kv_cache_quant_algos):
+        return
+    for name, layer in model._quantization_named_modules():
+        if (not isinstance(layer, Attention) or layer.quant_config is None
+                or layer.quant_config.kv_cache_quant_algo != QuantAlgo.FP8):
+            continue
+        name = strip_torch_compile_wrapper(name)
+        if should_skip_module(f"{name}.qkv_proj"):
+            continue
+        for prefix in (name, f"{name}.attn"):
+            for suffix in ("k_proj.k_scale", "v_proj.v_scale", "k_scale",
+                           "v_scale"):
+                key = f"{prefix}.{suffix}"
+                if key in weights and not torch.all(weights[key][...] == 1):
+                    raise ValueError(
+                        "Layer-wise FP8 KV cache requires unit scales. "
+                        f"Found a non-unit scale in {key!r}.")
+
+
 def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
                        weights: Dict,
                        skip_modules: List[str] = [],
@@ -2368,6 +2432,11 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
         weights = rename_weights_with_regex(params_map, weights)
         logger.info(f"Renamed weights with params_map: {params_map}")
 
+    def should_skip_module(name: str) -> bool:
+        return any(skip_module in name for skip_module in skip_modules)
+
+    _validate_layerwise_fp8_kv_scales(model, weights, should_skip_module)
+
     tp_size = 1 if model.model_config.mapping.enable_attention_dp else model.model_config.mapping.tp_size
     num_kv_heads = model.config.num_key_value_heads if hasattr(
         model.config, 'num_key_value_heads'
@@ -2384,7 +2453,7 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
             # never carry it.
             name = strip_torch_compile_wrapper(name)
             # skip load weights if module is in skip_modules
-            if any(skip_module in name for skip_module in skip_modules):
+            if should_skip_module(name):
                 return
 
             # skip load weights if tie word embeddings is enabled and layer is lm_head
@@ -2530,6 +2599,8 @@ def _load_weights_impl_v2(model: Union[nn.Module, DecoderModelForCausalLM],
     if params_map is not None:
         weights = weight_mapper.rename_by_params_map(params_map, weights)
         logger.info(f"Renamed weights with params_map: {params_map}")
+    _validate_layerwise_fp8_kv_scales(model, weights,
+                                      weight_mapper.should_skip_module)
     device_id = local_mpi_rank()
 
     def load_single_module(name, module):
