@@ -142,6 +142,49 @@ class TestIterationStatsTopLevel:
             "trtllm_multimodal_encoder_gpu_time_seconds_sum", labels
         ) == pytest.approx(0.006)
 
+    def test_encoder_cache_counters_advance_by_the_change_between_snapshots(
+        self, collector: MetricsCollector
+    ) -> None:
+        def samples(*names: str) -> list[float | None]:
+            return [
+                REGISTRY.get_sample_value(
+                    f"trtllm_multimodal_encoder_cache_{name}", collector.labels
+                )
+                for name in names
+            ]
+
+        def log(
+            hits: int, misses: int, evictions: int, current_bytes: int, item_count: int
+        ) -> None:
+            cache = {
+                "hits": hits,
+                "misses": misses,
+                "evictions": evictions,
+                "currentBytes": current_bytes,
+                "itemCount": item_count,
+                "maxBytes": 64,
+            }
+            collector.log_iteration_stats(
+                {"multimodalEncoderStats": {"gpuTimesMS": [], "cache": cache}}
+            )
+
+        counters = ("hits_total", "misses_total", "evictions_total")
+        gauges = ("bytes", "items", "max_bytes")
+        # A row without the cache totals, as with reuse off, exports no series.
+        collector.log_iteration_stats({"multimodalEncoderStats": {"gpuTimesMS": [2.0]}})
+        assert samples(*counters, *gauges) == [None] * 6
+
+        log(0, 2, 0, 32, 2)
+        log(3, 4, 1, 48, 3)
+        collector.log_iteration_stats({})
+        log(3, 4, 1, 48, 3)  # A repeated snapshot adds nothing.
+        assert samples(*counters) == [3, 4, 1]
+        assert samples(*gauges) == [48, 3, 64]
+
+        log(1, 4, 0, 16, 1)  # A total went down: a new cache, counted from zero.
+        assert samples(*counters) == [4, 8, 1]
+        assert samples(*gauges) == [16, 1, 64]
+
     def test_input_processing_separates_stages_and_worker_queue(self, collector):
         collector.log_input_processing("media_load", 0.25)
         collector.log_input_processing("processor", 0.04)

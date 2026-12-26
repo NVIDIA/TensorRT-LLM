@@ -168,7 +168,7 @@ return_perf_metrics: true
 enable_iter_perf_stats: true
 ```
 
-`/prometheus/metrics` exposes these histograms; `/metrics` serves iteration statistics as JSON.
+`/prometheus/metrics` exposes these metrics, histograms unless a row says otherwise; `/metrics` serves iteration statistics as JSON.
 
 | Metric | Measurement |
 | --- | --- |
@@ -181,6 +181,12 @@ enable_iter_perf_stats: true
 | `trtllm_media_processing_seconds{stage="decode", modality="image"}` | Per-item decode execution in the common media worker, separate from queue time. Local file decoding includes file IO; inline decoding includes base64 conversion. |
 | `trtllm_media_processing_seconds{stage="decode_queue", modality="image"}` | Per-item wait for a media decode worker. |
 | `trtllm_multimodal_encoder_gpu_time_seconds` | Rank-0 CUDA-event elapsed time per encoder call through `MultimodalModelMixin`, including item scheduling, inline encoding and side-stream prefetch. |
+| `trtllm_multimodal_encoder_cache_hits_total` | Counter. Lookups of one media item in the multimodal encoder cache that found a stored encoder output. |
+| `trtllm_multimodal_encoder_cache_misses_total` | Counter. Lookups of one media item that found no stored output. |
+| `trtllm_multimodal_encoder_cache_evictions_total` | Counter. Stored outputs the cache removed, least recently used first, to make room. |
+| `trtllm_multimodal_encoder_cache_bytes` | Gauge. Bytes of encoder outputs stored in the cache. |
+| `trtllm_multimodal_encoder_cache_items` | Gauge. Entries in the cache, including outputs that are being encoded. |
+| `trtllm_multimodal_encoder_cache_max_bytes` | Gauge. Cache capacity in bytes: `multimodal_config.encoder_cache_max_bytes`, or, with item scheduling, the output budget of one encoder iteration when that is larger. |
 
 Input timings are captured in a request context independently of Prometheus. When a route emits a completed executor metrics record, it also carries them in `perf_metrics.input_processing_metrics` in the existing JSONL output (`perf_metrics_output_dir`). Values are seconds: request-level stages use keys such as `total`, `media_load`, `chat_template`, `processor` and `processor_queue`. Per-item times are summed by stage and modality within each request, for example `media_download_image` and `media_decode_image`; these sums can exceed elapsed request time when items overlap. Batched completion inputs share the HTTP request's frontend timings. Anthropic Message Batch items have separate request contexts and JSONL records.
 
@@ -191,6 +197,16 @@ Encoder-only servers expose the same Prometheus endpoint and completed-request i
 For selected requests, send `X-TRTLLM-return-metrics: 1` to receive the same values in `Server-Timing`, for example `server_input_total;dur=150.000000` (milliseconds). Streaming responses use the existing `trtllm.perf_metrics` SSE event. These fields survive context/generation worker handoff and remain separate from executor timing and batch-level encoder GPU measurements. Stage histograms include failed attempts; request JSONL records follow the existing completed-request reporting path.
 
 Processor metrics cover the chat and text completion paths that offload preprocessing to the input processor pool. Encoder metrics exclude warmup, cache-only lookups and H2D transfers performed before the encoder call. Calls using precomputed embeddings or legacy paths outside `MultimodalModelMixin` do not produce encoder observations. The count is encoder calls, not requests or media items. The timings describe rank 0; they are not a sum or maximum across GPUs. Completed encoder observations may appear in a later iteration's JSON field, `multimodalEncoderStats.gpuTimesMS`, because collection does not wait for the GPU.
+
+The `trtllm_multimodal_encoder_cache_*` metrics describe the [multimodal encoder cache](../models/supported-models.md#side-streams-and-embeddings-cache). They exist only while cross-request reuse is on. Reuse needs a model that supports the cache and `multimodal_config.encoder_cache_max_bytes` above `0` (the default is 128 MiB). A text-only model, a disabled cache or `disable_mm_encoder` exports none of them.
+
+Hits and misses count lookups of one media item, not requests. `hits / (hits + misses)` is the fraction of counted lookups that found a stored output. It is a lookup ratio, not the share of encoder work saved. To measure what the cache saves, use the number of `trtllm_multimodal_encoder_gpu_time_seconds` observations and client TTFT.
+
+An item that needs no lookup counts as neither a hit nor a miss. A request with precomputed embeddings needs none. With item scheduling, a lookup that finds an output another request is already encoding also counts as neither. So does a lookup that the cache refuses because it has no free room. An item also counts as neither when its prompt tokens are reused from the KV cache before the lookup. Inline encoding skips a request whose media tokens are all reused, but looks up every item of a partly reused request. Item scheduling with KV cache manager V2 skips each item that confirmed KV reuse covers. The `EAGER` scheduling policy can look an item up before reuse is known, and then the item counts. Side-stream prefetch looks items up before reuse is known, so reused items count. Item scheduling with KV cache manager V1 does the same.
+
+An item can be counted more than once. With item scheduling, a request can wait for room in an encoder iteration or in the cache. A scheduling pass can then release items it looked up for that request, hits included. A later pass looks them up again. Under load, hits, misses or both can therefore grow with the number of passes a request waits. An item whose output was released under memory pressure is also looked up again. With item scheduling, an item of a request without content hashes never counts as a hit. It counts as a miss each time the cache reserves room for it. Inline encoding counts such an item as neither. After a side-stream prefetch fails, inline encoding can look its items up again. With inline encoding or side-stream prefetch, some models cannot encode only the missing items of a request. When only some items hit, such a model encodes all items again (Gemma 4 video).
+
+Like the encoder timings, the numbers are rank 0's and not a sum across GPUs. Tensor-parallel ranks hold the same requests, so rank 0 sees every item. With attention data parallelism, each rank caches only the items of its own requests. The gauges hold the values of the latest measured rank-0 iteration. Every measured rank-0 iteration carries the same numbers in the JSON field `multimodalEncoderStats.cache`. Its keys are `hits`, `misses`, `evictions`, `currentBytes`, `itemCount` and `maxBytes`. The counts are cumulative since the cache was created, so the latest record that has the field is enough.
 
 Media loading and chat rendering can overlap. Encoder work can overlap LLM execution. Do not add these histogram averages to reconstruct TTFT or divide a shared encoder call across requests. Use client TTFT and throughput alongside the stage distributions to identify bottlenecks.
 
