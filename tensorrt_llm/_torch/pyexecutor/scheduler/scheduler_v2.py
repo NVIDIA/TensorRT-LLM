@@ -28,7 +28,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConnectorAdmissionConfig,
 )
 from tensorrt_llm.logger import logger
-from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
+from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL, RemoteMemError
 
 from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
@@ -56,8 +56,8 @@ if TYPE_CHECKING:
 # ---- Out-of-pages context retry gate ----
 # With the KV pool full, every pass re-runs the reuse probe and claim (prepare_context) and the
 # resize of each waiting first-chunk context request, and each attempt fails again. The gate
-# remembers such a failure together with the pools' page counts (available and evictable, every
-# pool group, every cache level, target and draft pools) and replays the outcome without the
+# remembers such a failure together with the available GPU page counts (free and evictable pages
+# together, every pool group, target and draft pools) and replays the outcome without the
 # prepare/resize work until a count rises, the token budget or chunk cap would give a smaller
 # chunk than the failed one, or MAX_SKIP + (request id mod MAX_SKIP) passes have gone by. A
 # replayed out-of-pages failure still calls preempt_for_pages exactly as an attempt does, so
@@ -389,7 +389,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 its own requests. TLLM_CTX_SRPT_MAX_WAIT_PASSES overrides the
                 pass bound, and 0 turns aging off.
             ctx_oop_retry_gate: Replay an out-of-pages context failure without
-                the prepare and resize work until a page count rises.
+                the prepare and resize work until an available GPU page count rises.
                 TRTLLM_CTX_OOP_RETRY_GATE overrides it.
             context_chunk_cap: `scheduler_config.context_chunk_cap`, or None.
                 With context chunking, it caps each context request's chunk
@@ -4744,9 +4744,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._oop_gate_sig_cache = None
 
     def _oop_gate_signature(self) -> tuple:
-        """(available, evictable) page counts of every pool group at every cache level, target
-        then draft pool. Both, because a finished request's pages can turn into reusable cached
-        pages (evictable) rather than free ones; a rise in either ends the gate for everyone."""
+        """Available page count of every GPU pool group, target then draft pool. A rise ends the
+        gate for everyone. The count holds free and evictable pages together. A finished
+        request's pages count whether they turn free or evictable, and pages that only move
+        between free and evictable leave it unchanged. Lower cache levels are left out, because
+        their counts do not measure room on the GPU."""
         sig = self._oop_gate_sig_cache
         if sig is None:
             vals = []
@@ -4754,10 +4756,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 impl = getattr(mgr, "impl", None)
                 if impl is None:
                     continue
-                for level in range(len(impl.cache_tier_list)):
-                    for st in impl.get_storage_statistics(level):
-                        vals.append(int(st.available))
-                        vals.append(int(st.evictable))
+                vals.extend(int(st.available) for st in impl.get_storage_statistics(GPU_LEVEL))
             sig = self._oop_gate_sig_cache = tuple(vals)
         return sig
 
