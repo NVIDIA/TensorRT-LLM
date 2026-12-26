@@ -807,6 +807,27 @@ def _forward_phase_scope_name(num_context_tokens: int,
 
 
 @dataclasses.dataclass
+class _EarlyFetch:
+    """What an attention-DP early fetch (``PyExecutor._adp_fetch_after_launch``) took.
+
+    The next ``_prepare_and_schedule_batch`` applies it where the stock fetch
+    would: ``requests`` are scheduled, the fetch counters advance, and the
+    queue items held back here are handled.
+    """
+    # Requests the fetch activated.
+    requests: List[LlmRequest] = dataclasses.field(default_factory=list)
+    # num_fetch_requests / num_fetch_requests_cur_rank the fetch added.
+    num_fetched: int = 0
+    num_fetched_cur_rank: int = 0
+    # Cancellation ids the fetch added that no queued request consumed.
+    cancel_ids: List[int] = dataclasses.field(default_factory=list)
+    # Shutdown, control, profiling, benchmark-vote and prefix-load items, in
+    # arrival order (see PyExecutor._hold_special_queue_items).
+    special_items: List[RequestQueueItem] = dataclasses.field(
+        default_factory=list)
+
+
+@dataclasses.dataclass
 class _ADPLoopHeadResult:
     """Outcome of ``PyExecutor._adp_loop_head_exchange`` (enable_packed_sync).
 
@@ -906,6 +927,49 @@ def _ctx_batch_wait_skip_enabled(hooks: RuntimeHooks) -> bool:
     """Whether an executor installs the busy-fetch batch-wait skip
     (RuntimeHooks.ctx_batch_wait_skip), unless killed."""
     return bool(hooks.ctx_batch_wait_skip) and not _CTX_BATCH_WAIT_SKIP_KILLED
+
+
+def _num_inflight_kv_sends(executor: "PyExecutor") -> int:
+    """Count the KV-transfer work `executor`'s rank must not idle-block on (RuntimeHooks.kv_send_reap), else 0.
+
+    That is the context requests whose KV send is in flight, plus responses
+    buffered for the next synced flush: under attention DP a failed request
+    (a KV transfer error or timeout) leaves `active_requests` at once while
+    its error response waits in `_pending_transfer_responses` (or, for a
+    timeout, in the coordinator's buffer of timed-out requests). Counting
+    them keeps the fetch from blocking on the request queue before that
+    flush runs, and keeps a worker with sends outstanding polling them.
+    """
+    if (not getattr(executor, "_kv_send_reap", False)
+            or executor.kv_cache_transceiver is None):
+        return 0
+    pending = (len(executor._pending_transfer_responses) +
+               len(executor._pending_response_terminations) +
+               executor.disagg.num_pending_timed_out_requests)
+    transfers = getattr(executor, "async_transfer_manager", None)
+    if transfers is None:
+        return pending
+    return pending + len(transfers.requests_in_transfer())
+
+
+def _kv_send_reap_armed(dist: Distributed) -> bool:
+    """Whether RuntimeHooks.kv_send_reap arms on this worker; logs why it does not.
+
+    With synchronous KV transfers (TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP=1)
+    on more than one rank, a send's status check is a collective, which
+    DisaggTransferCoordinator.poll_progress_when_idle enters only when the
+    scheduled batch is empty, where every rank is known to reach it. The reap
+    before the timeout check would not run there, so such a worker keeps the
+    stock behaviour.
+    """
+    if (uses_async_gen_transfer() or is_gen_only_no_context_benchmark()
+            or dist.world_size == 1):
+        return True
+    logger.warning(
+        "RuntimeHooks.kv_send_reap not armed: KV transfers are synchronous "
+        "(TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP=1) on more than one rank, "
+        f"where the send status check is a collective (rank {dist.rank})")
+    return False
 
 
 def _arm_runtime_opt_ins(hooks: RuntimeHooks) -> bool:
@@ -1077,6 +1141,20 @@ class PyExecutor:
     # Skip the batch wait on busy fetches while context work is held
     # (RuntimeHooks.ctx_batch_wait_skip); read once at construction.
     _ctx_batch_wait_skip = False
+    # RuntimeHooks.kv_send_reap; read once at construction.
+    _kv_send_reap = False
+    # RuntimeHooks.adp_fetch_after_launch (see _adp_fetch_after_launch).
+    # Opted in at construction; armed when the configuration allows it (None
+    # until the overlap loop first asks).
+    _adp_fetch_after_launch_opted_in = False
+    _adp_early_fetch: Optional[bool] = None
+    # What an early fetch took, until the next _prepare_and_schedule_batch
+    # applies it; None when no early fetch is pending.
+    _adp_early: Optional[_EarlyFetch] = None
+    # True while _adp_fetch_after_launch runs its fetch.
+    _adp_fetching_after_launch = False
+    # RuntimeHooks.lean_request_admission; read once at construction.
+    _lean_request_admission = False
     # Post-launch admission on an attention-DP disaggregated generation
     # server; see _init_postlaunch_admit. ``_postlaunch_build`` stages the
     # LlmRequest build of fetched generation-only requests,
@@ -1546,6 +1624,12 @@ class PyExecutor:
                 model_hooks)
         if model_hooks.postlaunch_admission:
             self._postlaunch_admission_opted_in = True
+        if model_hooks.kv_send_reap:
+            self._kv_send_reap = _kv_send_reap_armed(self.dist)
+        if model_hooks.adp_fetch_after_launch:
+            self._adp_fetch_after_launch_opted_in = True
+        if model_hooks.lean_request_admission:
+            self._lean_request_admission = True
         if model_hooks.gpu_timestamps:
             arm_gpu_timestamps()
         timing_side_stream = False
@@ -2399,6 +2483,11 @@ class PyExecutor:
                 "Cannot rebind an executor after an execution failure")
         self._resources_released = False
         self._perf_metrics.reset()
+        # The early-fetch decision reads the bound resources (a KV cache
+        # connector refuses it), so the new ones decide it again; nothing an
+        # early fetch took before the release carries over.
+        self._adp_early_fetch = None
+        self._adp_early = None
         try:
             # The step counter restarts at 0, and so does the placement schedule.
             moe_warmup_placement_restart()
@@ -4876,6 +4965,174 @@ class PyExecutor:
                 and transfers is not None and any(
                     self.disagg.supports_logical_context_cancellation(req)
                     for req in transfers.requests_in_transfer().values()))
+
+    def _adp_early_fetch_armed(self) -> bool:
+        """Whether the overlap loop fetches new requests right after each launch.
+
+        The model opts in (RuntimeHooks.adp_fetch_after_launch) under attention
+        DP. Decided once, from configuration only, so every rank decides the
+        same: the fetch holds collectives (the rank-state gather and the
+        request broadcast). Refused with context parallelism, a KV cache
+        connector, conditional attention DP (remote tails), the packed
+        loop-head exchange (it gathers the rank states the fetch reads at the
+        loop head) and post-launch admission builds (they stage the fetch's
+        items for after the launch), whose fetch-side work is tied to the
+        schedule that follows it.
+        """
+        armed = self._adp_early_fetch
+        if armed is not None:
+            return armed
+        armed = False
+        if self._adp_fetch_after_launch_opted_in:
+            reason = None
+            if not self.enable_attention_dp:
+                reason = "attention DP is off"
+            elif self.dist.cp_size > 1:
+                reason = "context parallelism is on"
+            elif getattr(self, "kv_connector_manager", None) is not None:
+                reason = "a KV cache connector is attached"
+            elif getattr(self, "_enable_remote_tail_adp", False):
+                reason = "conditional attention DP is on"
+            elif getattr(self, "_packed_sync_enabled", False):
+                reason = "the packed loop-head exchange is on"
+            elif self._postlaunch_build:
+                reason = "post-launch admission builds are on"
+            if reason is None:
+                armed = True
+                logger.info(
+                    "Attention-DP early fetch: new requests are fetched right "
+                    f"after each forward launch (rank {self.dist.rank})")
+            else:
+                logger.warning(f"Attention-DP early fetch not armed: {reason} "
+                               f"(rank {self.dist.rank})")
+        self._adp_early_fetch = armed
+        return armed
+
+    def _adp_fetch_after_launch(self) -> None:
+        """Run the next iteration's request fetch while the launched forward runs.
+
+        Under attention DP the fetch (rank-state gather, request broadcast,
+        routing, LlmRequest construction) sits between the previous step's
+        sampler wait and the next launch, so a fetch that admits requests
+        delays every rank's launch. Right after a launch it overlaps the GPU
+        step instead.
+
+        Only the fetch moves. What it takes is applied at the next
+        _prepare_and_schedule_batch, where the stock fetch would apply it
+        (_take_adp_early_fetch): the requests are scheduled there, the fetch
+        counters advance there, and every queue item other than a request is
+        handled there, in arrival order. That covers cancellations,
+        shutdown, control, profiling and benchmark-vote items. The one
+        exception is a cancellation of a request still in the waiting queue,
+        which the fetch consumes as the stock fetch does: that request is in
+        no batch, so nothing else sees it. Each iteration still holds one fetch,
+        and the waiting queue is popped in the same order.
+
+        The rank state is gathered before the previous step's finished
+        requests are retired, so it can count them for one more fetch. When
+        the fleet drains, that count can pad one dummy-only step on every rank;
+        the fetch after it counts none, and the ranks go idle. The
+        launched batch's pad dummy (the last active request until it is
+        retired) is set aside during the fetch, as the stock fetch, which runs
+        after it is retired, never counts it.
+        """
+        if not self._adp_early_fetch_armed():
+            return
+        if self._adp_early is None:
+            self._adp_early = _EarlyFetch()
+        early = self._adp_early
+        counts = (self.num_fetch_requests, self.num_fetch_requests_cur_rank)
+        cancel_ids_before = set(self.canceled_req_ids)
+        pad_dummy = None
+        if (self.active_requests
+                and self.active_requests[-1].is_attention_dp_dummy):
+            pad_dummy = self.active_requests.pop()
+        # Keeps this fetch off the idle wait (see _fetch_and_enqueue_requests)
+        # and holds back its special queue items (_hold_special_queue_items).
+        self._adp_fetching_after_launch = True
+        try:
+            new_requests = self._fetch_and_activate_new_requests()
+        finally:
+            self._adp_fetching_after_launch = False
+            if pad_dummy is not None:
+                self.active_requests.append(pad_dummy)
+        early.num_fetched += self.num_fetch_requests - counts[0]
+        early.num_fetched_cur_rank += (self.num_fetch_requests_cur_rank -
+                                       counts[1])
+        self.num_fetch_requests, self.num_fetch_requests_cur_rank = counts
+        if self.canceled_req_ids:
+            # Every cancellation the fetch added and no queued request took.
+            added = [
+                req_id for req_id in self.canceled_req_ids
+                if req_id not in cancel_ids_before
+            ]
+            if added:
+                held = set(added)
+                self.canceled_req_ids[:] = [
+                    req_id for req_id in self.canceled_req_ids
+                    if req_id not in held
+                ]
+                early.cancel_ids.extend(added)
+        early.requests.extend(new_requests)
+
+    def _hold_special_queue_items(
+            self, items: List[RequestQueueItem]) -> List[RequestQueueItem]:
+        """During an early fetch, hold back the special queue items for the next schedule.
+
+        Requests and cancellations stay; every other special item goes to
+        the pending early fetch, in arrival order. A shutdown item ends the
+        list there, and a control item puts the rest back on rank 0's queue,
+        as _handle_special_queue_items does with them.
+        """
+        early = cast(_EarlyFetch, self._adp_early)
+        kept = []
+        for idx, item in enumerate(items):
+            if item.is_normal_request or item.is_canceled_request:
+                kept.append(item)
+                continue
+            early.special_items.append(item)
+            if item.is_shutdown_request:
+                break
+            if item.is_control_request:
+                if self.dist.rank == 0:
+                    self.request_accumulated.extend(items[idx + 1:])
+                break
+        return kept
+
+    def _check_transfer_timeouts(self) -> None:
+        """Flag KV transfers past their timeout.
+
+        With RuntimeHooks.kv_send_reap, sends that finished while the loop
+        waited are reaped first, so they are not measured as still running.
+        The hook is not armed where that status check is a collective
+        (_kv_send_reap_armed).
+        """
+        if self._kv_send_reap and self.kv_cache_transceiver is not None:
+            self.disagg.poll_progress_when_idle()
+        self.disagg.check_transfer_timeouts()
+
+    def _take_adp_early_fetch(self) -> List[LlmRequest]:
+        """Apply the pending early fetch; return its requests that are still active."""
+        early = cast(_EarlyFetch, self._adp_early)
+        self._adp_early = None
+        if early.special_items:
+            self._handle_special_queue_items(early.special_items)
+        if early.cancel_ids:
+            self.canceled_req_ids.extend(early.cancel_ids)
+        self.num_fetch_requests += early.num_fetched
+        self.num_fetch_requests_cur_rank += early.num_fetched_cur_rank
+        if not early.requests:
+            return early.requests
+        # Error handling between the fetch and this schedule (a failed step)
+        # takes the requests it fails out of active_requests; only the ones
+        # still active go on.
+        active = {id(req) for req in self.active_requests}
+        return [req for req in early.requests if id(req) in active]
+
+    def _early_fetched_ids(self) -> Set[int]:
+        """Return the object ids of the early-fetched requests waiting for the next schedule."""
+        early = self._adp_early
+        return set() if early is None else {id(req) for req in early.requests}
 
     def _has_pending_connector_transfers(self) -> bool:
         connector = getattr(self, "kv_connector_manager", None)
@@ -7971,7 +8228,12 @@ class PyExecutor:
         """
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
-        new_requests = self._fetch_and_activate_new_requests()
+        if self._adp_early is not None:
+            # This iteration's fetch ran right after the previous launch
+            # (_adp_fetch_after_launch).
+            new_requests = self._take_adp_early_fetch()
+        else:
+            new_requests = self._fetch_and_activate_new_requests()
         if self.should_stop_processing:
             self._kv_connector_drain_shutdown()
             return None, None
@@ -7989,7 +8251,7 @@ class PyExecutor:
             # Apply same-iteration decisions without a second empty TP vote.
             new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self._activate_completed_remote_tails()
-        self.disagg.check_transfer_timeouts()
+        self._check_transfer_timeouts()
         # After the polls so a transfer that completed this iteration releases
         # its parked failure before scheduling can admit the request.
         self._sweep_transfer_held_failures()
@@ -9076,7 +9338,8 @@ class PyExecutor:
             self.active_requests,
             extra_ints,
             iter_stats_payload=iter_stats_payload,
-            num_pending_new_requests=num_pending_new_requests)
+            num_pending_new_requests=num_pending_new_requests,
+            num_inflight_kv_sends=_num_inflight_kv_sends(self))
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
 
@@ -10760,6 +11023,9 @@ class PyExecutor:
                     else:
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
+                    # Every rank launched (can_queue is the fleet's vote), so
+                    # every rank runs the next fetch's collectives here.
+                    self._adp_fetch_after_launch()
 
                 if defer_kv_close:
                     # Closes left by the previous iteration's terminations.
@@ -11127,7 +11393,10 @@ class PyExecutor:
             if token_bound is not None:
                 if token_bound >= self._num_embeddings:
                     raise ValueError("Token ID out of range")
-            elif not request.check_token_id_range(self._num_embeddings):
+            elif not (request.check_token_id_range(self._num_embeddings,
+                                                   single_pass=True)
+                      if self._lean_request_admission else
+                      request.check_token_id_range(self._num_embeddings)):
                 raise ValueError("Token ID out of range")
 
     def _warn_if_kv_block_budget_unchecked(self) -> None:
@@ -11787,11 +12056,15 @@ class PyExecutor:
         pending_cancel_holds_vote = (
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
+        # The attention-DP early fetch runs on every rank right after a launch,
+        # before the pass flushes its responses and buffered errors, so it never
+        # takes the idle wait.
         idle = (not control_pending and total_num_live_requests == 0
                 and len(waiting_queue) == 0 and not pending_cancel_holds_vote
                 and not self.is_shutdown
                 and not self._has_pending_connector_transfers()
-                and not pending_retirement)
+                and not pending_retirement
+                and not getattr(self, "_adp_fetching_after_launch", False))
         # Only trust the hint on the busy path; `idle`, `control_pending` and
         # the hint are identical on all ranks, so every rank takes the same
         # branch. A connector delivers prefix-load completions through this
@@ -12614,7 +12887,10 @@ class PyExecutor:
                     if remote_tail_adp else None,
                     num_pending_new_requests=num_pending_new_requests,
                     include_kv_cache_load=self._kv_load_tracker.enabled,
-                    iter_stats_enabled=self.enable_iter_perf_stats)
+                    iter_stats_enabled=self.enable_iter_perf_stats,
+                    **({
+                        "num_inflight_kv_sends": _num_inflight_kv_sends(self)
+                    } if getattr(self, "_kv_send_reap", False) else {}))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
@@ -12655,8 +12931,9 @@ class PyExecutor:
                     (s.num_pending_new_requests
                      for s in all_rank_states if s.rank == 0), None)
         else:
-            total_num_live_requests = len(active_requests)
-            total_num_active_requests = total_num_live_requests
+            total_num_active_requests = len(active_requests)
+            total_num_live_requests = (total_num_active_requests +
+                                       _num_inflight_kv_sends(self))
             if self.adp_router.exclude_retiring_requests:
                 # Retiring requests hold a seat from the overlap headroom, not
                 # one that admission hands out (see
@@ -12864,6 +13141,8 @@ class PyExecutor:
             self,
             new_requests: List[RequestQueueItem]) -> List[RequestQueueItem]:
         """Handle special signals."""
+        if getattr(self, "_adp_fetching_after_launch", False):
+            new_requests = self._hold_special_queue_items(new_requests)
         accepted_new_requests = []
         finished_prefix_load_ids = []
         for idx, req_item in enumerate(new_requests):
@@ -15766,8 +16045,19 @@ class PyExecutor:
                 # responses, to stay peer-aligned.
                 self._enqueue_responses(waiting_responses)
 
-        failed_requests = (list(self.active_requests)
-                           if requests is None else requests)
+        # Requests an early fetch activated after the failed step's launch
+        # (_adp_fetch_after_launch) took no part in it: a recoverable error
+        # without a request subset leaves them active for the next schedule.
+        early_ids = (self._early_fetched_ids() if requests is None
+                     and not is_fatal and self._adp_early is not None else None)
+        if requests is None:
+            failed_requests = (list(self.active_requests)
+                               if early_ids is None else [
+                                   request for request in self.active_requests
+                                   if id(request) not in early_ids
+                               ])
+        else:
+            failed_requests = requests
         if not is_fatal:
             # Async work enqueued before the failure -- the model engine's
             # input H2D copy in particular -- can still be reading the failed
@@ -15855,11 +16145,13 @@ class PyExecutor:
                 ends_sequence_group=group is not None and group.size > 1)
         if requests is None:
             parked = self._held_transfer_failures()
-            if parked:
-                held_ids = {id(request) for request, _ in parked.values()}
+            if parked or early_ids:
+                kept_ids = {id(request) for request, _ in parked.values()}
+                if early_ids:
+                    kept_ids |= early_ids
                 self.active_requests = [
                     request for request in self.active_requests
-                    if id(request) in held_ids
+                    if id(request) in kept_ids
                 ]
             else:
                 self.active_requests.clear()

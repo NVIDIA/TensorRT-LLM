@@ -487,7 +487,9 @@ def test_pp_disagg_pipeline_overlap_hooks(monkeypatch):
             num_retiring_requests=stage,
         )
         router = SimpleNamespace(
-            dist=dist, _build_local_rank_state=lambda *args, local=state: local
+            dist=dist,
+            _build_local_rank_state=lambda *args, local=state: local,
+            _planner_payload_source=lambda: None,
         )
         (received,) = ADPRouter.gather_all_rank_states(router, [])
         assert (

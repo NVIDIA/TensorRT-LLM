@@ -87,6 +87,15 @@ _SOFTMAX_OVERRIDE: Optional[
 _SAMPLING_FROM_PROBS_OVERRIDE: Optional[
     Callable[[torch.Tensor, torch.Tensor, torch.Tensor], Optional[torch.Tensor]]
 ] = None
+# A replacement for all of compute_probs_from_logits_op (logits, temperatures,
+# top_k, top_p) -> probs, tried before its steps. It returns None to decline an
+# input, which then takes the steps.
+_COMPUTE_PROBS_OVERRIDE: Optional[
+    Callable[
+        [torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]],
+        Optional[torch.Tensor],
+    ]
+] = None
 
 
 # MV2-EXCEPTION(op): set_top_p_renorm_override / set_softmax_override / set_sampling_from_probs_override - the M3.1
@@ -119,6 +128,23 @@ def set_sampling_from_probs_override(
     and no NaN check."""
     global _SAMPLING_FROM_PROBS_OVERRIDE
     _SAMPLING_FROM_PROBS_OVERRIDE = fn
+
+
+# MV2-EXCEPTION(op): set_compute_probs_override - a model installs one op for the speculative workers' probability
+# computation (softmax with temperature, then the top-p renorm) where it matches those steps; the workers' sampling
+# methods are static helpers of the shared SpecWorkerBase with no model-owned override point. None keeps the steps.
+def set_compute_probs_override(
+    fn: Optional[
+        Callable[
+            [torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]],
+            Optional[torch.Tensor],
+        ]
+    ],
+) -> None:
+    """Install (or, with None, remove) the override `compute_probs_from_logits_op`
+    tries first with `(logits, temperatures, top_k, top_p)`."""
+    global _COMPUTE_PROBS_OVERRIDE
+    _COMPUTE_PROBS_OVERRIDE = fn
 
 
 def _softmax(logits: torch.Tensor, temperature: Optional[torch.Tensor]) -> torch.Tensor:
@@ -368,6 +394,10 @@ def compute_probs_from_logits_op(
     temperature / top-k / top-p values.  Note: temperature is applied AFTER
     optional top-k masking (via fused flashinfer softmax+temp).
     """
+    if _COMPUTE_PROBS_OVERRIDE is not None:
+        overridden = _COMPUTE_PROBS_OVERRIDE(logits, temperatures, top_k, top_p)
+        if overridden is not None:
+            return overridden
     if top_k is not None:
         logits = flashinfer.sampling.top_k_mask_logits(logits, top_k)
     probs: torch.Tensor = _softmax(logits, temperatures)

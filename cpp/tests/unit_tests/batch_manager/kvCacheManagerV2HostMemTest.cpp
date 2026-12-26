@@ -304,6 +304,18 @@ TEST(KvCacheManagerV2HostMemTest, HostGranularityDoesNotFollowTierSize)
     EXPECT_GT(tierAllocationGranularity(CacheTier::GPU_MEM, size_t{1} << 40), HostMem::sizeGranularity());
 }
 
+//! The device unit grows with the tier up to 2 MiB << maxPhysPieceExponent: 32 MiB by default, 128 MiB for a 70 GiB
+//! tier with the cap raised to 512 MiB.
+TEST(KvCacheManagerV2HostMemTest, GpuGranularityFollowsThePieceCap)
+{
+    size_t const quota = size_t{70} << 30;
+    EXPECT_EQ(tierAllocationGranularity(CacheTier::GPU_MEM, quota), size_t{32} << 20);
+    EXPECT_EQ(tierAllocationGranularity(CacheTier::GPU_MEM, quota, kDefaultGpuPhysPieceMaxExponent), size_t{32} << 20);
+    EXPECT_EQ(tierAllocationGranularity(CacheTier::GPU_MEM, quota, kMaxGpuPhysPieceMaxExponent), size_t{128} << 20);
+    EXPECT_EQ(
+        tierAllocationGranularity(CacheTier::GPU_MEM, size_t{512} << 20, kMaxGpuPhysPieceMaxExponent), size_t{2} << 20);
+}
+
 TEST(KvCacheManagerV2HostMemTest, ResizeBeyondReservationIsRejected)
 {
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);

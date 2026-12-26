@@ -1905,6 +1905,7 @@ def _create_py_executor(
                     "decode-only worker, disable it.")
         skip_est = True
 
+    creator_hooks = runtime_hooks_of(model_engine.model)
     kv_cache_creator = KvCacheCreator(
         model_engine=model_engine,
         mapping=mapping,
@@ -1926,6 +1927,8 @@ def _create_py_executor(
                                         0),
         skip_est=skip_est,
         is_disagg=is_disagg,
+        kv_estimation_without_host_tier=creator_hooks.
+        kv_estimation_without_host_tier,
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 

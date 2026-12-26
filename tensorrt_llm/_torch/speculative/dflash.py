@@ -37,6 +37,7 @@ from ..pyexecutor.resource_manager import BaseResourceManager, SpeculativeAccept
 from .accept_stats import maybe_create_recorder
 from .dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
+    dflash_kv_for_pool,
     get_dflash_paged_append,
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
@@ -1766,6 +1767,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_counts = None
         self._paged_latent_prepare = False
         self._ctx_reuse_addressable = False
+        self._ctx_kv_converts = False
 
         # ctx_len is 1:1 with the target's positions, so max_seq_len bounds it.
         # max_position_embeddings does not: K3's drafter advertises 1048576,
@@ -1869,10 +1871,21 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_paged = use_paged
         if use_paged:
             # FA4 pages, but on the private arena with its own kernel.
+            # The KV cache creator allocates the pool in the drafter's declared draft_kv_dtype.
+            pool_dtype = getattr(draft_model, "draft_kv_dtype", None) or dtype
+            if pool_dtype != dtype and (
+                kv_factor != 2 or self._dflash_attention_backend != "TRTLLM"
+            ):
+                raise ValueError(
+                    f"DFlash draft_kv_dtype {pool_dtype} needs a K/V pool read by the TRTLLM backend; this drafter "
+                    f"has kv_factor {kv_factor} on {self._dflash_attention_backend}."
+                )
             pool = (
                 None
                 if self._dflash_attention_backend == "FA4"
-                else self._managed_ctx_pool(draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor)
+                else self._managed_ctx_pool(
+                    draft_kv_cache_manager, L, nkv, hd, pool_dtype, kv_factor
+                )
             )
             # The manager's page size wins when bound to it: its pool is already
             # carved, so the drafter adopts the geometry rather than imposing one.
@@ -1935,6 +1948,12 @@ class DFlashWorker(SpecWorkerBase):
                 # block table one iteration at a time, so the footprint follows
                 # the sequences served rather than max_batch x max_seq_len.
                 self._ctx_kv_buf = pool
+                # A pool declared in another dtype (draft_kv_dtype): the context is projected in the activation
+                # dtype and converted on store, and fused stores that do not write that dtype stand down
+                # (enable_pool_dtype_writers). Any other pool, a single-latent one included, is projected in its own
+                # dtype.
+                self._ctx_kv_converts = pool_dtype != dtype
+                self._ctx_compute_dtype = dtype
                 self._ctx_kv_ptrs = torch.tensor(
                     [layer.data_ptr() for layer in pool], dtype=torch.int64, device="cuda"
                 )
@@ -2284,6 +2303,19 @@ class DFlashWorker(SpecWorkerBase):
         draft_model._dflash_fused_ar_norm = True
         return True
 
+    def enable_fused_norm_mxfp8(self, draft_model, op) -> bool:
+        """Install a target's add + RMSNorm that also writes the MXFP8 input of the projection it feeds.
+
+        Hook contract: see SpecWorkerBase._spec_tail. Used for the draft model's input_layernorm (feeding qkv_proj) and
+        post_attention_layernorm (feeding the MLP's gate_up_proj) with a residual and no block convolution, except
+        where the fused all-reduce + norm (enable_fused_ar_norm) takes the norm. `op(norm, consumer, x, residual)`
+        returns `norm(x, residual)`'s result, having handed `consumer` the MXFP8 form of the new `x` (the bytes its
+        own quantize would write)."""
+        if not hasattr(draft_model, "_dflash_norm_mxfp8"):
+            return False
+        object.__setattr__(draft_model, "_dflash_norm_mxfp8", op)
+        return op is not None
+
     def enable_fused_ar_norm_op(self, draft_model, op) -> bool:
         """Install a target's one-launch all-reduce + add + RMSNorm for the fused AR + norm (None, the default, keeps
         each Linear's own fused all-reduce). Only while the fused AR + norm is on (enable_fused_ar_norm).
@@ -2397,6 +2429,16 @@ class DFlashWorker(SpecWorkerBase):
         self._int32_accept_counts = tag
         return True
 
+    def enable_drafter_mlp(self, draft_model, mlp) -> bool:
+        """Install a target's forward of the draft model's MLP in place of `layer.mlp(x)`.
+
+        Hook contract: see SpecWorkerBase._spec_tail. `mlp(layer_mlp, x, final_all_reduce_params)` returns what
+        `layer_mlp(x, final_all_reduce_params=...)` returns (without the keyword when it is None)."""
+        if not hasattr(draft_model, "_dflash_mlp"):
+            return False
+        object.__setattr__(draft_model, "_dflash_mlp", mlp)
+        return mlp is not None
+
     def enable_fused_forward_indices(self, draft_model, indices) -> bool:
         """Install a target's one-launch index prelude for the draft model's paged block decode (None, the default,
         keeps the stock lines).
@@ -2409,6 +2451,16 @@ class DFlashWorker(SpecWorkerBase):
             return False
         draft_model._dflash_fused_indices = indices
         return indices is not None
+
+    def enable_residual_clone(self, draft_model, clone) -> bool:
+        """Install a target's clone of the first draft layer's residual in place of `hidden_states.clone()`.
+
+        Hook contract: see SpecWorkerBase._spec_tail. `clone(hidden_states)` returns a new tensor equal to its input
+        and is called only while the current stream is capturing."""
+        if not hasattr(draft_model, "_dflash_residual_clone"):
+            return False
+        object.__setattr__(draft_model, "_dflash_residual_clone", clone)
+        return clone is not None
 
     def enable_fused_qk_norm_rope(self, draft_model, fused) -> bool:
         """Install a target's one-launch q / k RMSNorm + RoPE for the draft model's flashinfer-RoPE branch (None, the
@@ -2436,6 +2488,19 @@ class DFlashWorker(SpecWorkerBase):
         draft_model._dflash_fused_qk_norm_rope_append = fused
         return fused is not None
 
+    def enable_fused_qkv_norm_rope_append(self, draft_model, fused) -> bool:
+        """Install a target's q | k | v projection fused with the q / k RMSNorm + RoPE and the block's K / V append.
+
+        Hook contract: see SpecWorkerBase._spec_tail. Used on the draft model's flashinfer-RoPE branch on the TRTLLM
+        backend. `fused(qkv_proj, x, q_size, kv_size, head_dim, q_norm, k_norm, positions, cos_sin_cache, is_neox,
+        paged_kv_cache, append_batch_indices, append_positions, kv_indices, kv_indptr)` returns `(qkv, q, k)`: the v
+        columns of `qkv` as `qkv_proj(x)` computes them, (q, k) as `enable_fused_qk_norm_rope`'s op leaves them on
+        `qkv_proj(x)`, and the cache as flashinfer's append_paged_kv_cache of that K / V leaves it."""
+        if not hasattr(draft_model, "_dflash_fused_qkv_norm_rope_append"):
+            return False
+        object.__setattr__(draft_model, "_dflash_fused_qkv_norm_rope_append", fused)
+        return fused is not None
+
     def enable_attention_pdl(self, draft_model, enabled: bool) -> bool:
         """Launch the draft model's TRTLLM-backend block attention (trtllm-gen decode / context) with programmatic
         dependent launch: the same kernel and inputs, launched to overlap the previous kernel's tail (it waits for that
@@ -2444,6 +2509,18 @@ class DFlashWorker(SpecWorkerBase):
             return False
         draft_model._dflash_attn_pdl = bool(enabled)
         return draft_model._dflash_attn_pdl
+
+    # enable_target_rows_projection's hook. Class-level so workers built without __init__ keep the stock path.
+    _target_rows_projection = None
+
+    def enable_target_rows_projection(self, project) -> bool:
+        """Install a target's projection of the generation step's captured target rows.
+
+        Hook contract: see SpecWorkerBase._spec_tail. `project(draft_model, rows)` returns
+        `draft_model.project_target_hidden(rows)`; it may compute it earlier in the step (for example on a side
+        stream) and join that work here."""
+        object.__setattr__(self, "_target_rows_projection", project)
+        return project is not None
 
     def enable_fused_drafter_inputs(self, inputs) -> bool:
         """Install a target's one-launch drafter step inputs (None, the default, keeps the stock path).
@@ -2455,6 +2532,26 @@ class DFlashWorker(SpecWorkerBase):
         self._fused_drafter_inputs = inputs
         return inputs is not None
 
+    # enable_fused_prep_fold's hook.
+    _fused_prep_fold = None
+
+    def enable_fused_prep_fold(self, fold) -> bool:
+        """Install a target's fold of the generation step's context advance.
+
+        Hook contract: see SpecWorkerBase._spec_tail. With the fused drafter inputs, context advance and context store
+        installed (bound draft pool, int32 accept counts), it is called right after the step's drafter inputs with
+        `enable_fused_ctx_advance`'s op arguments and the keywords `seq_lens` (the generation rows'
+        `attn_metadata._seq_lens_cuda`), `seq_len_value` (the K + 1 tokens each generation row processed),
+        `query_positions` (the block's query positions) and `early=(draft_model, ctx_kv_buf)`. It does what the fused
+        advance does, may also store `seq_lens[:] = seq_len_value`, may start the work there (for example on a side
+        stream), and returns `(context lengths, seq_lens_written, join)`; `join()` then runs at the advance's place
+        and nothing else does. If it returns None, having started nothing, the fused advance runs at its place. It
+        touches none of the tensors the projection and the fused context store use, and is allowed only for a step
+        that store takes: the store derives its columns from the positions, not from the context lengths the advance
+        moves. A store that declines after the fold started raises."""
+        object.__setattr__(self, "_fused_prep_fold", fold)
+        return fold is not None
+
     def enable_fused_kv_rewind(self, rewind) -> bool:
         """Install a target's one-launch draft-forward KV bookkeeping (None, the default, keeps the stock lines).
 
@@ -2464,6 +2561,37 @@ class DFlashWorker(SpecWorkerBase):
         self._fused_kv_rewind = rewind
         return rewind is not None
 
+    def enable_block_attention(self, draft_model, attention) -> bool:
+        """Install a target's block attention for the draft model's TRTLLM backend.
+
+        Hook contract: see SpecWorkerBase._spec_tail. It replaces the trtllm-gen decode and the later-key merge.
+        `attention(q, layer_cache, block_tables, seq_lens, out, block_size, num_heads, scale, window_size, causal)`
+        attends the block's queries `q` [B * block_size, num_heads, head_dim] over the layer's paged cache (the
+        block's own K / V already appended; `seq_lens` the lengths after the append) with the stock key set, writes
+        `out` [B * block_size, num_heads, head_dim] and returns True."""
+        if not hasattr(draft_model, "_dflash_block_attention"):
+            return False
+        object.__setattr__(draft_model, "_dflash_block_attention", attention)
+        return attention is not None
+
+    def enable_decode_merge(self, draft_model, decode_merge) -> bool:
+        """Install a target's trtllm-gen decode and later-key merge in one, for the draft model's non-causal
+        windowed layers on the TRTLLM backend.
+
+        Hook contract: see SpecWorkerBase._spec_tail. Tried after the block attention hook (enable_block_attention)
+        declines. `decode_merge(query, block_key, block_value, layer_cache, block_tables, seq_lens, max_seq_len,
+        window_size, out)` (query [B, block_size, num_heads, head_dim]; block_key / block_value [B, block_size,
+        num_kv_heads, head_dim], already appended to `layer_cache`) writes `out` [B * block_size, num_heads, head_dim]
+        as the stock decode followed by the installed later-key merge would, and returns True.
+
+        `block_key` / `block_value` arrive in the drafter's activation dtype even when `layer_cache` holds another (a
+        declared FP8 pool); the hook owns any conversion and may merge them unconverted. The stock merge takes them
+        converted to the pool dtype, so on such a pool the outputs may differ by that rounding and saturation."""
+        if not hasattr(draft_model, "_dflash_decode_merge"):
+            return False
+        object.__setattr__(draft_model, "_dflash_decode_merge", decode_merge)
+        return decode_merge is not None
+
     def enable_fused_block_refresh(self, refresh) -> bool:
         """Install a target's one-launch block-table refresh (None, the default, keeps the stock path).
 
@@ -2472,6 +2600,36 @@ class DFlashWorker(SpecWorkerBase):
         (writing nothing) for a layout it does not reproduce."""
         self._fused_block_refresh = refresh
         return refresh is not None
+
+    # Whether the bound draft pool stores K/V in another dtype than the drafter's activations (draft_kv_dtype), and
+    # that activation dtype. Class-level so workers built without __init__, and private arenas, keep the stock path.
+    _ctx_kv_converts = False
+    _ctx_compute_dtype = None
+    # Whether the installed fused context store writes such a pool's dtype itself
+    # (enable_pool_dtype_writers); otherwise it stands down while the pool converts.
+    _ctx_store_writes_pool_dtype = False
+
+    def enable_pool_dtype_writers(
+        self,
+        draft_model,
+        *,
+        ctx_store: bool = False,
+        qk_norm_rope_append: bool = False,
+    ) -> None:
+        """Declare which installed hooks write a draft KV pool in another dtype than the drafter's activations
+        (draft_kv_dtype) themselves: the fused context store and the draft model's fused q / k norm + RoPE + append.
+        A declared hook takes its stock inputs in the activation dtype and leaves the pool as the stock conversion
+        (`dflash_kv_for_pool`) and write would; undeclared hooks (the default) stand down on such a pool."""
+        self._ctx_store_writes_pool_dtype = bool(ctx_store)
+        if hasattr(draft_model, "_dflash_qk_append_writes_pool_dtype"):
+            draft_model._dflash_qk_append_writes_pool_dtype = bool(qk_norm_rope_append)
+
+    def _ctx_input_dtype(self) -> torch.dtype:
+        """Dtype the stored context is projected in: the cache's own, or the drafter's activation dtype when the pool
+        stores another (draft_kv_dtype), which _store_context_kv_paged converts into."""
+        if self._ctx_kv_converts:
+            return self._ctx_compute_dtype
+        return self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
 
     def _store_context_kv_paged(
         self,
@@ -2503,6 +2661,10 @@ class DFlashWorker(SpecWorkerBase):
         rows_i32 = rows.to(torch.int32)
         positions_i32 = positions.to(torch.int32)
         kv_indices, kv_indptr = self._ctx_paged_index_args()
+        if self._ctx_kv_converts:
+            # Convert once for all layers, into the pool dtype.
+            k = dflash_kv_for_pool(k, self._ctx_kv_buf[0].dtype)
+            v = dflash_kv_for_pool(v, self._ctx_kv_buf[0].dtype)
         for layer_idx in range(k.size(1)):
             # Lean glue: flashinfer's append is stride-aware (last dim contiguous), so the per-layer slices go
             # in as views; the values written are bitwise the same.
@@ -2565,6 +2727,11 @@ class DFlashWorker(SpecWorkerBase):
     def _apply_kv_rewind_after_draft(self, attn_metadata, spec_metadata):
         """Apply the deferred kv_lens rewind after the draft forward."""
         self._kv_rewind_pending = False
+        spec_tail = getattr(self, "_spec_tail", None)
+        if spec_tail is not None and spec_tail.apply_kv_rewind_after_draft(
+            self, attn_metadata, spec_metadata
+        ):
+            return
         is_warmup = spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
         if is_warmup:
             # kv_lens_cuda was saved by prepare_for_spec_dec in this mode and
@@ -2614,6 +2781,16 @@ class DFlashWorker(SpecWorkerBase):
         mapping = [self._req_to_slot.get(rid, self._dummy_slot) for rid in request_ids]
         self._batch_to_slot_buffer.update(torch.tensor(mapping, dtype=torch.long))
 
+    # Whether a slot-write call uploads every slot id and value in one copy (enable_batch_slot_writes).
+    _batch_slot_writes = False
+
+    def enable_batch_slot_writes(self, enabled: bool = True) -> bool:
+        """Make each `_write_ctx_len` call upload its slot ids and values for the context lengths and base pages in
+        one host-to-device copy, then one `index_copy_` per buffer, instead of two copies and one `index_copy_` per
+        buffer (False, the default). The buffers end with the same values."""
+        self._batch_slot_writes = bool(enabled)
+        return self._batch_slot_writes
+
     def _write_ctx_len(
         self, updates: dict[int, int], base_updates: Optional[dict[int, int]] = None
     ) -> None:
@@ -2632,6 +2809,21 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_base_host[slot] = value
 
         pinned = prefer_pinned()
+        if getattr(self, "_batch_slot_writes", False):
+            # Per buffer its slot ids then its values, in one int64 upload.
+            words = []
+            spans = []
+            for target, mapping in ((self._ctx_len, updates), (self._ctx_base_pages, bases)):
+                if mapping:
+                    spans.append((target, len(words), len(mapping)))
+                    words.extend(mapping.keys())
+                    words.extend(mapping.values())
+            staged = torch.tensor(words, dtype=torch.long, pin_memory=pinned).to(
+                self._ctx_len.device, non_blocking=True
+            )
+            for target, start, n in spans:
+                target.index_copy_(0, staged[start : start + n], staged[start + n : start + 2 * n])
+            return
         for target, mapping in ((self._ctx_len, updates), (self._ctx_base_pages, bases)):
             if not mapping:
                 continue
@@ -2766,7 +2958,9 @@ class DFlashWorker(SpecWorkerBase):
         # A target's per-chunk fused store (enable_fused_prefill_store): paged caches only; the stock lines run for
         # any chunk it declines. With it installed, the chunk's position copy is made only where it is read (no
         # host_pos), so the loop launches nothing per chunk beyond the store itself.
-        fused_prefill = self._fused_prefill_store if self._ctx_paged else None
+        fused_prefill = (
+            self._fused_prefill_store if self._ctx_paged and not self._ctx_kv_converts else None
+        )
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
             slen = int(attn_metadata._seq_lens[i])
@@ -2846,13 +3040,10 @@ class DFlashWorker(SpecWorkerBase):
             # continuation.
             self._req_ctx_pos[req_id] = first_pos + slen
             if actual > 0:
-                cache_dtype = (
-                    self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
-                )
                 start = cur
                 if self._ctx_paged and retention is not None:
                     start = max(cur, end - retention)
-                kept_proj = chunk_proj[start - cur : actual].to(cache_dtype)
+                kept_proj = chunk_proj[start - cur : actual].to(self._ctx_input_dtype())
                 ctx_len_updates[slot] = end
                 # Manager block tables are keyed by batch position, the
                 # private arena's by slot. See _ctx_paged_index_args.
@@ -2923,22 +3114,25 @@ class DFlashWorker(SpecWorkerBase):
         # wholesale), then apply any pending rewind for the other modes so a
         # failed draft forward does not leave kv_lens_cuda incremented.
         super()._ensure_spec_dec_state_restored(attn_metadata, spec_metadata)
-        if (
-            getattr(self, "_kv_rewind_pending", False)
-            and attn_metadata is not None
-            and spec_metadata is not None
-        ):
-            self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
-        if (
-            getattr(self, "_ctx_len_restore_pending", False)
-            and self._ctx_len is not None
-            and self._saved_ctx_len is not None
-        ):
-            # A failed forward must not keep this iteration's in-place
-            # _ctx_len updates: roll back to the pre-forward snapshot.
-            self._restore_ctx_len_device()
-            self._restore_ctx_len_host()
-            self._ctx_len_restore_pending = False
+        try:
+            if (
+                getattr(self, "_kv_rewind_pending", False)
+                and attn_metadata is not None
+                and spec_metadata is not None
+            ):
+                self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
+        finally:
+            # Runs even when a model's rewind (SpecTail) raises.
+            if (
+                getattr(self, "_ctx_len_restore_pending", False)
+                and self._ctx_len is not None
+                and self._saved_ctx_len is not None
+            ):
+                # A failed forward must not keep this iteration's in-place
+                # _ctx_len updates: roll back to the pre-forward snapshot.
+                self._restore_ctx_len_device()
+                self._restore_ctx_len_host()
+                self._ctx_len_restore_pending = False
 
     def _forward_impl(
         self,
@@ -3698,123 +3892,188 @@ class DFlashWorker(SpecWorkerBase):
                     draft_model, bonus, mask_token_id, query_tokens_per_req, trained_mask_embedding
                 )
 
+            # enable_fused_prep_fold's early start, beside the projection and the fused store below.
+            # seq_lens_written: whether the fold stored the generation rows' device lengths.
+            early_fold = None
+            seq_lens_written = False
+            if (
+                self._fused_prep_fold is not None
+                and fused_inputs is not None
+                and has_target_features
+                and self._ctx_block_tables is not None
+                and not self._ctx_unified_cache
+                and self._fused_ctx_advance is not None
+                and self._fused_ctx_store is not None
+                and self._ctx_paged
+                and (not self._ctx_kv_converts or self._ctx_store_writes_pool_dtype)
+                and gen_num_accepted.dtype == torch.int32
+            ):
+                early_fold = self._fused_prep_fold(
+                    slots,
+                    gen_rows_out,
+                    gen_num_accepted,
+                    self._ctx_len,
+                    self._max_ctx,
+                    self._dummy_slot,
+                    self._ctx_block_counts,
+                    self._ctx_base_pages,
+                    self._ctx_block_tables,
+                    self._ctx_block_tables_read,
+                    self._ctx_page_size,
+                    block_size,
+                    seq_lens=attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens],
+                    seq_len_value=total_tokens_per_req,
+                    query_positions=query_position_ids,
+                    early=(draft_model, self._ctx_kv_buf),
+                )
+
             # Accumulate new accepted features into context buffers
             fused_num_ctx = None
             if has_target_features:
-                gen_start = attn_metadata.num_ctx_tokens
-                # The K+1 target rows per gen req are the full set we need to project.
-                gen_hs = self._gen_target_rows(captured_hs, spec_metadata, gen_start, num_gens)
-                gen_hs_to_project = gen_hs.reshape(-1, gen_hs.shape[-1])
-                projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
-                if getattr(draft_model, "lilicorr", None) is not None:
-                    # The last accepted output is predicted by the corresponding input
-                    # row; the newly committed token itself has no target row yet.
-                    projected_rows = projected_to_store.reshape(num_gens, K_plus_1, -1)
-                    lilicorr_anchor = last_accepted_hidden(projected_rows, gen_num_accepted)
-                # enable_int32_accept_counts: the fused store / advance take the
-                # int32 counts as they are; the stock lines convert on first use.
-                int32_counts = self._int32_accept_counts is not None
-                fused_counts = gen_num_accepted if int32_counts else gen_num_accepted.long()
-                gen_num_accepted_long = None if int32_counts else fused_counts
-                # A model's fused store (enable_fused_ctx_store) first derives each
-                # row's column from its position itself (the stock clamp below), so
-                # the column glue runs only when it declines.
-                fused_stored = False
-                if self._fused_ctx_store is not None and self._ctx_paged:
-                    bound = self._ctx_block_tables is not None
-                    fused_stored = self._fused_ctx_store(
-                        draft_model,
-                        projected_to_store.to(self._ctx_kv_buf[0].dtype),
-                        ctx_position_ids.long().reshape(-1),
-                        fused_counts,
-                        gen_rows_out if bound else slots,
-                        None,
-                        self._ctx_block_tables if bound else self._ctx_page_table,
-                        self._ctx_kv_buf,
-                        K + 1,
-                        capacity_counts=self._ctx_block_counts if bound else None,
-                        max_col=None if bound else self._max_ctx - 1,
+                try:
+                    gen_start = attn_metadata.num_ctx_tokens
+                    # The K+1 target rows per gen req are the full set we need to project.
+                    gen_hs = self._gen_target_rows(captured_hs, spec_metadata, gen_start, num_gens)
+                    gen_hs_to_project = gen_hs.reshape(-1, gen_hs.shape[-1])
+                    projected_to_store = (
+                        self._target_rows_projection(draft_model, gen_hs_to_project)
+                        if self._target_rows_projection is not None
+                        else None
                     )
-                if not fused_stored:
-                    if gen_num_accepted_long is None:
-                        gen_num_accepted_long = gen_num_accepted.long()
-                    if ctx_len_gen is None:
-                        ctx_len_gen = self._ctx_len[slots]
-                    col_idx = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
-                    write_mask = offsets_kp1.unsqueeze(0) < gen_num_accepted_long.unsqueeze(1)
-                    if self._ctx_block_tables is not None:
-                        # Bound by what the manager handed THIS request: the masked
-                        # entries below are still written (fixed-size, for graph
-                        # safety) and a placeholder page resolves to another's.
-                        gen_capacity = self._ctx_block_counts[gen_rows_out] * self._ctx_page_size
-                        col_idx = torch.minimum(col_idx, (gen_capacity - 1).unsqueeze(1)).clamp_(
-                            min=0
-                        )
-                    else:
-                        col_idx = col_idx.clamp(max=self._max_ctx - 1)
-
-                    # Fixed-size writes for CUDA graph compatibility:
-                    # Write ALL entries but zero out invalid ones. Invalid
-                    # writes land at clamped column indices beyond valid
-                    # _ctx_len range, so they're harmless.
-                    slot_flat = slots.unsqueeze(1).expand(-1, K + 1).reshape(-1)
-                    col_flat = col_idx.reshape(-1)
-                    proj_flat = projected_to_store  # already [num_gens*(K+1), proj_dim]
-                    pos_flat = ctx_position_ids.long().reshape(-1)
-                    mask_1d = write_mask.reshape(-1)
-
-                    # Fast path: store the pre-projected/pre-RoPE'd K/V.
-                    # dflash_forward reads these directly via cache_batch_idx.
-                    cache_dtype = (
-                        self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
-                    )
-                    # The fused store with the stock columns: the K / V epilogue,
-                    # the accept mask and the paged write in one launch.
-                    fused_stored = (
+                    if projected_to_store is None:
+                        projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
+                    if getattr(draft_model, "lilicorr", None) is not None:
+                        # The last accepted output is predicted by the corresponding input
+                        # row; the newly committed token itself has no target row yet.
+                        projected_rows = projected_to_store.reshape(num_gens, K_plus_1, -1)
+                        lilicorr_anchor = last_accepted_hidden(projected_rows, gen_num_accepted)
+                    # enable_int32_accept_counts: the fused store / advance take the
+                    # int32 counts as they are; the stock lines convert on first use.
+                    int32_counts = self._int32_accept_counts is not None
+                    fused_counts = gen_num_accepted if int32_counts else gen_num_accepted.long()
+                    gen_num_accepted_long = None if int32_counts else fused_counts
+                    # A model's fused store (enable_fused_ctx_store) first derives each
+                    # row's column from its position itself (the stock clamp below), so
+                    # the column glue runs only when it declines.
+                    fused_stored = False
+                    if (
                         self._fused_ctx_store is not None
                         and self._ctx_paged
-                        and self._fused_ctx_store(
+                        and (not self._ctx_kv_converts or self._ctx_store_writes_pool_dtype)
+                    ):
+                        bound = self._ctx_block_tables is not None
+                        fused_stored = self._fused_ctx_store(
                             draft_model,
-                            proj_flat.to(cache_dtype),
-                            pos_flat,
-                            gen_num_accepted_long,
-                            gen_rows_out if self._ctx_block_tables is not None else slots,
-                            col_flat,
-                            self._ctx_block_tables
-                            if self._ctx_block_tables is not None
-                            else self._ctx_page_table,
+                            projected_to_store.to(self._ctx_input_dtype()),
+                            ctx_position_ids.long().reshape(-1),
+                            fused_counts,
+                            gen_rows_out if bound else slots,
+                            None,
+                            self._ctx_block_tables if bound else self._ctx_page_table,
                             self._ctx_kv_buf,
                             K + 1,
+                            capacity_counts=self._ctx_block_counts if bound else None,
+                            max_col=None if bound else self._max_ctx - 1,
                         )
-                    )
+                    if early_fold is not None and not fused_stored:
+                        # The early advance already moved the context lengths the stock columns are derived from.
+                        raise RuntimeError(
+                            "DFlash: a target's prep fold started the context advance early, but its fused context "
+                            "store declined the step; the fold must not start early for a step its store declines."
+                        )
                     if not fused_stored:
-                        k_new, v_new = draft_model.precompute_context_kv(
-                            proj_flat.to(cache_dtype), pos_flat
+                        if gen_num_accepted_long is None:
+                            gen_num_accepted_long = gen_num_accepted.long()
+                        if ctx_len_gen is None:
+                            ctx_len_gen = self._ctx_len[slots]
+                        col_idx = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
+                        write_mask = offsets_kp1.unsqueeze(0) < gen_num_accepted_long.unsqueeze(1)
+                        if self._ctx_block_tables is not None:
+                            # Bound by what the manager handed THIS request: the masked
+                            # entries below are still written (fixed-size, for graph
+                            # safety) and a placeholder page resolves to another's.
+                            gen_capacity = (
+                                self._ctx_block_counts[gen_rows_out] * self._ctx_page_size
+                            )
+                            col_idx = torch.minimum(
+                                col_idx, (gen_capacity - 1).unsqueeze(1)
+                            ).clamp_(min=0)
+                        else:
+                            col_idx = col_idx.clamp(max=self._max_ctx - 1)
+
+                        # Fixed-size writes for CUDA graph compatibility:
+                        # Write ALL entries but zero out invalid ones. Invalid
+                        # writes land at clamped column indices beyond valid
+                        # _ctx_len range, so they're harmless.
+                        slot_flat = slots.unsqueeze(1).expand(-1, K + 1).reshape(-1)
+                        col_flat = col_idx.reshape(-1)
+                        proj_flat = projected_to_store  # already [num_gens*(K+1), proj_dim]
+                        pos_flat = ctx_position_ids.long().reshape(-1)
+                        mask_1d = write_mask.reshape(-1)
+
+                        # Fast path: store the pre-projected/pre-RoPE'd K/V.
+                        # dflash_forward reads these directly via cache_batch_idx.
+                        cache_dtype = self._ctx_input_dtype()
+                        # The fused store with the stock columns: the K / V epilogue,
+                        # the accept mask and the paged write in one launch.
+                        fused_stored = (
+                            self._fused_ctx_store is not None
+                            and self._ctx_paged
+                            and (not self._ctx_kv_converts or self._ctx_store_writes_pool_dtype)
+                            and self._fused_ctx_store(
+                                draft_model,
+                                proj_flat.to(cache_dtype),
+                                pos_flat,
+                                gen_num_accepted_long,
+                                gen_rows_out if self._ctx_block_tables is not None else slots,
+                                col_flat,
+                                self._ctx_block_tables
+                                if self._ctx_block_tables is not None
+                                else self._ctx_page_table,
+                                self._ctx_kv_buf,
+                                K + 1,
+                            )
                         )
-                        mask_bc = mask_1d.view(-1, 1, 1, 1).to(k_new.dtype)
-                        k_new.mul_(mask_bc)
-                        if v_new is not None:
-                            v_new.mul_(mask_bc)
-                        slot_long = slot_flat.long()
-                        col_long = col_flat.long()
-                        if self._ctx_paged:
-                            if self._ctx_block_tables is not None:
-                                # Batch positions of the gen requests, matching the
-                                # per-request block table's row order.
-                                rows_long = gen_rows_out.unsqueeze(1).expand(-1, K + 1).reshape(-1)
-                            else:
-                                rows_long = slot_long
-                            self._store_context_kv_paged(k_new, v_new, rows_long, col_long)
-                        else:  # VANILLA DFlash backend (FlashAttention)
-                            self._ctx_k_buf[slot_long, :, col_long] = k_new
+                        if not fused_stored:
+                            k_new, v_new = draft_model.precompute_context_kv(
+                                proj_flat.to(cache_dtype), pos_flat
+                            )
+                            mask_bc = mask_1d.view(-1, 1, 1, 1).to(k_new.dtype)
+                            k_new.mul_(mask_bc)
                             if v_new is not None:
-                                self._ctx_v_buf[slot_long, :, col_long] = v_new
+                                v_new.mul_(mask_bc)
+                            slot_long = slot_flat.long()
+                            col_long = col_flat.long()
+                            if self._ctx_paged:
+                                if self._ctx_block_tables is not None:
+                                    # Batch positions of the gen requests, matching the
+                                    # per-request block table's row order.
+                                    rows_long = (
+                                        gen_rows_out.unsqueeze(1).expand(-1, K + 1).reshape(-1)
+                                    )
+                                else:
+                                    rows_long = slot_long
+                                self._store_context_kv_paged(k_new, v_new, rows_long, col_long)
+                            else:  # VANILLA DFlash backend (FlashAttention)
+                                self._ctx_k_buf[slot_long, :, col_long] = k_new
+                                if v_new is not None:
+                                    self._ctx_v_buf[slot_long, :, col_long] = v_new
+                except BaseException:
+                    if early_fold is not None:
+                        # The early context advance may still be running: join it before the step's failure
+                        # handling restores the context lengths it writes.
+                        early_fold[2]()
+                    raise
 
                 # A model's one-launch advance + read view (enable_fused_ctx_advance):
                 # the stock lines' context lengths and read rows, or None. Not for a
                 # unified cache, whose read also checks the allocation below.
+                if early_fold is not None:
+                    fused_num_ctx, seq_lens_written, join = early_fold
+                    join()
                 if (
-                    self._fused_ctx_advance is not None
+                    fused_num_ctx is None
+                    and self._fused_ctx_advance is not None
                     and self._ctx_block_tables is not None
                     and not self._ctx_unified_cache
                 ):
@@ -3872,9 +4131,11 @@ class DFlashWorker(SpecWorkerBase):
 
             # Update seq_lens for gen requests to K+1 (the number of tokens
             # the target forward actually processed).
-            attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens] = (
-                total_tokens_per_req
-            )
+            # A target's prep fold (enable_fused_prep_fold) may have stored the device lengths already.
+            if not (has_target_features and seq_lens_written):
+                attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens] = (
+                    total_tokens_per_req
+                )
             attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = total_tokens_per_req
         else:
             noise_embedding = hidden_states.new_empty(0, 0, hidden_dim)

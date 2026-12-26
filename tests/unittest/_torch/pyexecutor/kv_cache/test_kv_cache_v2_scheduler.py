@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2 as scheduler_v2_module
 from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
     MIN_GAIN_BLOCKS,
@@ -7415,6 +7416,116 @@ def test_shortest_first_order(lengths, chunks):
     out = _make_srpt_scheduler().schedule_request(reqs, set())
     scheduled = ids(out.context_requests)
     assert [r.context_chunk_size if r.request_id in scheduled else 0 for r in reqs] == chunks
+
+
+def _make_aging_scheduler(from_progress, max_wait_passes):
+    """Shortest-uncached-first with aging after ``max_wait_passes`` passes, from arrival or from progress."""
+    return make_scheduler(
+        make_kv_cache_manager(tokens_per_block=64),
+        max_num_tokens=8192,
+        ctx_chunk_config=(None, 64),
+        context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        srpt_aging=True,
+        srpt_max_wait_passes=max_wait_passes,
+        srpt_aging_from_progress=from_progress,
+    )
+
+
+def _aging_pass(sched, reqs):
+    """One scheduling pass of the aging clock; the request ids in context order."""
+    sched._advance_ctx_srpt_clock(reqs)
+    return ids(sched._order_ctx_shortest_first(reqs))
+
+
+@pytest.mark.parametrize("from_progress", [False, True])
+def test_a_request_that_gets_a_chunk_every_pass_ages_only_from_arrival(from_progress):
+    """A long prompt that advances every pass is aged 4 passes after its arrival and then runs ahead of the
+    shorter requests that keep arriving; aged from progress it does not age before the total-age cap and stays
+    behind them."""
+    sched = _make_aging_scheduler(from_progress, max_wait_passes=4)
+    long_req = make_ctx_request(0, context_remaining_length=50000, is_first_context_chunk=False)
+    firsts = []
+    for n in range(8):
+        long_req.context_current_position = 4096 * n
+        short_req = make_ctx_request(
+            10 + n, context_remaining_length=3000, is_first_context_chunk=False
+        )
+        firsts.append(_aging_pass(sched, [long_req, short_req])[0])
+    expected_long_first = [False] * 8 if from_progress else [n >= 4 for n in range(8)]
+    assert [first == 0 for first in firsts] == expected_long_first
+    if from_progress:
+        # Only the requests of the last pass are tracked.
+        assert set(sched._ctx_srpt_positions) == {0, 17}
+
+
+@pytest.mark.parametrize("from_progress, order", [(False, [0, 2, 1]), (True, [0, 1, 2])])
+def test_aged_requests_order(from_progress, order):
+    """Two stalled started requests age 2 passes after they last advanced. Aged from arrival, one goes ahead of
+    the shortest-first order and the other behind it; aged from progress, both go ahead, as each holds pages."""
+    sched = _make_aging_scheduler(from_progress, max_wait_passes=2)
+    stalled_a = make_ctx_request(0, context_remaining_length=40000, is_first_context_chunk=False)
+    stalled_b = make_ctx_request(1, context_remaining_length=30000, is_first_context_chunk=False)
+    stalled_a.context_current_position = stalled_b.context_current_position = 16384
+    _aging_pass(sched, [stalled_a])
+    _aging_pass(sched, [stalled_a, stalled_b])
+    _aging_pass(sched, [stalled_a, stalled_b])
+    fresh = make_ctx_request(2, context_remaining_length=1000, is_first_context_chunk=False)
+    assert _aging_pass(sched, [stalled_a, stalled_b, fresh]) == order
+
+
+def test_aging_from_progress_keeps_the_wait_of_a_request_that_moved_back():
+    """A request whose prefill position moves back (preempted) keeps its wait. Once aged, it stays aged until its
+    prefill completes, however it advances."""
+    sched = _make_aging_scheduler(True, max_wait_passes=2)
+    stalled = make_ctx_request(0, context_remaining_length=40000, is_first_context_chunk=False)
+    stalled.context_current_position = 8192
+    fresh = [
+        make_ctx_request(10 + n, context_remaining_length=1000, is_first_context_chunk=False)
+        for n in range(5)
+    ]
+    _aging_pass(sched, [stalled, fresh[0]])
+    stalled.context_current_position = 0
+    _aging_pass(sched, [stalled, fresh[1]])
+    assert _aging_pass(sched, [stalled, fresh[2]]) == [0, 12]
+    stalled.context_current_position = 4096
+    assert _aging_pass(sched, [stalled, fresh[3]]) == [0, 13]
+
+
+def test_aging_from_progress_starts_one_aged_prefill_at_a_time():
+    """Four aged prompts that have not started: one goes ahead, and the others wait until no aged prefill that
+    has started is left, so aging never holds several partial prefills at once. Unaged requests keep their
+    shortest-first order behind it."""
+    sched = _make_aging_scheduler(True, max_wait_passes=2)
+    prompts = [make_ctx_request(n, context_remaining_length=4096) for n in range(4)]
+    _aging_pass(sched, prompts)
+    _aging_pass(sched, prompts)
+    assert _aging_pass(sched, prompts) == [0]
+    # The first one started; it stays ahead until its prefill completes, and the others wait.
+    prompts[0].is_first_context_chunk = False
+    prompts[0].context_current_position = 1024
+    short = make_ctx_request(10, context_remaining_length=500)
+    assert _aging_pass(sched, [*prompts, short]) == [0, 10]
+    prompts[0].context_current_position = 2048
+    assert _aging_pass(sched, [*prompts, short]) == [0, 10]
+    # It completed and left the context state; the next aged prompt goes ahead.
+    assert _aging_pass(sched, prompts[1:]) == [1]
+
+
+def test_aging_from_progress_bounds_the_total_wait():
+    """A long prompt that advances every pass but stays behind shorter requests ages once it has waited
+    _CTX_SRPT_MAX_AGE_FACTOR times the limit since its arrival, and then goes ahead of them."""
+    max_wait_passes = 2
+    cap = scheduler_v2_module._CTX_SRPT_MAX_AGE_FACTOR * max_wait_passes
+    sched = _make_aging_scheduler(True, max_wait_passes=max_wait_passes)
+    long_req = make_ctx_request(0, context_remaining_length=50000, is_first_context_chunk=False)
+    firsts = []
+    for n in range(cap + 2):
+        long_req.context_current_position = 64 * (n + 1)
+        short_req = make_ctx_request(
+            10 + n, context_remaining_length=3000, is_first_context_chunk=False
+        )
+        firsts.append(_aging_pass(sched, [long_req, short_req])[0])
+    assert [first == 0 for first in firsts] == [n >= cap for n in range(cap + 2)]
 
 
 def test_shortest_first_reusable_prefix_is_probed_every_pass():
