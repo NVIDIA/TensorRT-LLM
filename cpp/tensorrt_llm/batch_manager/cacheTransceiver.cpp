@@ -656,8 +656,14 @@ CacheTransceiver::CacheTransceiver(kv_cache_manager::BaseKVCacheManager* cacheMa
     auto makeCacheTransferLayer
         = [&]() { return CacheTransferLayer(*mCacheState, makeFormatter(), makeRnnFormatter()); };
 
-    mCacheSender
-        = std::make_unique<CacheSender>(mManager.get(), worldConfig.getRank(), makeCacheTransferLayer(), mInstanceId);
+    std::optional<std::chrono::milliseconds> senderResponseWaitTimeout = std::nullopt;
+    if (mCacheTransceiverConfig.has_value() && mCacheTransceiverConfig->getKvTransferTimeoutMs().has_value())
+    {
+        senderResponseWaitTimeout
+            = std::chrono::milliseconds(mCacheTransceiverConfig->getKvTransferTimeoutMs().value());
+    }
+    mCacheSender = std::make_unique<CacheSender>(
+        mManager.get(), worldConfig.getRank(), makeCacheTransferLayer(), mInstanceId, senderResponseWaitTimeout);
     mCacheReceiver
         = std::make_unique<CacheReceiver>(mManager.get(), worldConfig.getRank(), makeCacheTransferLayer(), mInstanceId);
 

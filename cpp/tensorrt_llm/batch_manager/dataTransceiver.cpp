@@ -32,11 +32,14 @@
 #include <algorithm>
 #include <chrono>
 #include <future>
+#include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 
 namespace tensorrt_llm::batch_manager
@@ -278,14 +281,20 @@ class CacheSender::Impl
 {
 public:
     using RequestIdType = LlmRequest::RequestIdType;
+    static constexpr std::chrono::milliseconds kDefaultResponseWaitTimeout{std::chrono::seconds(300)};
+    static constexpr size_t kMaxRetiredRequests{4096};
 
     Impl(executor::kv_cache::ConnectionManager* manager, SizeType32 selfIndex, CacheTransferLayer cacheLayer,
-        std::string instanceId = "")
+        std::string instanceId = "", std::optional<std::chrono::milliseconds> responseWaitTimeout = std::nullopt)
         : mManager{manager}
         , mSelfState{cacheLayer.getCacheState(), executor::kv_cache::CommState{manager->getCommState()}}
         , mCacheTransferLayer{std::move(cacheLayer)}
         , mBufferManager{std::make_shared<runtime::CudaStream>()}
         , mInstanceId{std::move(instanceId)}
+        , mResponseWaitTimeout{
+              responseWaitTimeout.has_value() && responseWaitTimeout.value() > std::chrono::milliseconds::zero()
+                  ? responseWaitTimeout.value()
+                  : kDefaultResponseWaitTimeout}
     {
         TLLM_CHECK(mManager);
         TLLM_CHECK(mManager->getCommState().getSelfIdx() == selfIndex);
@@ -305,18 +314,55 @@ public:
         std::promise<void> promise;
         auto future = promise.get_future();
         llmRequest->setKvCacheTransferStart(LlmRequest::getSteadyClockNow());
-        if (common::getEnvDisaggEnableInflightCancel())
-        {
-            (void) getOrCreateInFlightCancelFlag(llmRequest->mRequestId);
-        }
+        bool alreadyRejected{false};
+        RetirementReason rejectReason{RetirementReason::kCompleted};
         {
             std::scoped_lock lock(mSenderMutex);
             TLLM_CHECK_WITH_INFO(
                 !mTerminate, "Cannot enqueue request %zu after CacheSender termination", llmRequest->mRequestId);
-            auto const result
-                = mReadyResponses.emplace(llmRequest->mRequestId, Response{llmRequest, std::move(promise)});
-            TLLM_CHECK_WITH_INFO(
-                result.second, "Request %zu is already queued for KV cache transfer", llmRequest->mRequestId);
+            TLLM_CHECK_WITH_INFO(mActiveTransfers.find(llmRequest->mRequestId) == mActiveTransfers.end(),
+                "Request %zu already has an active KV cache transfer", llmRequest->mRequestId);
+            if (mCancelledRequests.find(llmRequest->mRequestId) != mCancelledRequests.end())
+            {
+                alreadyRejected = true;
+                rejectReason = RetirementReason::kCancelled;
+            }
+            else if (auto retiredIt = mRetiredRequestMap.find(llmRequest->mRequestId);
+                     retiredIt != mRetiredRequestMap.end())
+            {
+                if (retiredIt->second.reason == RetirementReason::kTimedOut
+                    || retiredIt->second.reason == RetirementReason::kCancelled)
+                {
+                    alreadyRejected = true;
+                    rejectReason = retiredIt->second.reason;
+                }
+                else
+                {
+                    // Explicit request-ID reuse after a normal completed transfer.
+                    clearRetiredRequestLocked(llmRequest->mRequestId);
+                }
+            }
+            if (!alreadyRejected)
+            {
+                auto const result
+                    = mReadyResponses.emplace(llmRequest->mRequestId, Response{llmRequest, std::move(promise)});
+                TLLM_CHECK_WITH_INFO(
+                    result.second, "Request %zu is already queued for KV cache transfer", llmRequest->mRequestId);
+            }
+        }
+        if (alreadyRejected)
+        {
+            promise.set_exception(std::make_exception_ptr(TLLM_REQUEST_EXCEPTION(llmRequest->mRequestId,
+                common::RequestErrorCode::kNETWORK_ERROR,
+                rejectReason == RetirementReason::kTimedOut
+                    ? "KV cache transfer for request %zu timed out before sendAsync()"
+                    : "KV cache transfer for request %zu was cancelled before sendAsync()",
+                llmRequest->mRequestId)));
+            return future;
+        }
+        if (common::getEnvDisaggEnableInflightCancel())
+        {
+            (void) getOrCreateInFlightCancelFlag(llmRequest->mRequestId);
         }
         mSenderCv.notify_all();
         return future;
@@ -418,65 +464,97 @@ public:
         auto* agentConnectionManager = dynamic_cast<executor::kv_cache::AgentConnectionManager*>(mManager);
         bool isAgent = agentConnectionManager != nullptr;
 
-        TransceiverTag::Id id;
-        RequestInfo info;
-        auto const* connection = isAgent
-            ? agentConnectionManager->recvConnectionAndRequestInfo(info, mTerminate)
-            : mManager->recvConnect(DataContext{TransceiverTag::kID_TAG, mTerminate}, &id, sizeof(id));
-        if (connection == nullptr)
+        while (true)
         {
-            return std::nullopt;
-        }
-
-        if (!isAgent)
-        {
-            TLLM_CHECK(id == TransceiverTag::Id::REQUEST_SEND);
-            std::uint64_t infoSize{0};
-            connection->recv(DataContext{TransceiverTag::kINFO_SIZE_TAG}, &infoSize, sizeof(infoSize));
-            std::string serializedInfo;
-            serializedInfo.resize(infoSize);
-            connection->recv(DataContext{TransceiverTag::kINFO_TAG}, serializedInfo.data(), infoSize);
-            std::istringstream iss(serializedInfo);
-            info = RequestInfo::deserialize(iss);
-        }
-
-        auto requestId = info.getRequestId();
-        mCacheTransferLayer.validateSupport(info.getTransState());
-
-        auto allCounterparts = mCacheTransferLayer.computeCounterparts(
-            mSelfState.getCommState().value().getSelfIdx(), info.getTransState());
-
-        auto peerSelfIdx = info.getTransState().getCommState()->getSelfIdx();
-        int peerIdx = std::distance(
-            allCounterparts.begin(), std::find(allCounterparts.begin(), allCounterparts.end(), peerSelfIdx));
-
-        TLLM_CHECK_WITH_INFO(peerIdx < static_cast<int>(allCounterparts.size()),
-            "Peer rank %d not found in expected counterparts", peerSelfIdx);
-        std::shared_ptr<std::atomic<bool>> cancelFlag;
-        if (common::getEnvDisaggEnableInflightCancel())
-        {
-            cancelFlag = getOrCreateInFlightCancelFlag(requestId);
-        }
-        {
-            std::unique_lock<std::mutex> lk(mMtxForMap);
-            auto it = mRequestToSession.find(requestId);
-            if (it == mRequestToSession.end())
+            TransceiverTag::Id id;
+            RequestInfo info;
+            auto const* connection = isAgent
+                ? agentConnectionManager->recvConnectionAndRequestInfo(info, mTerminate)
+                : mManager->recvConnect(DataContext{TransceiverTag::kID_TAG, mTerminate}, &id, sizeof(id));
+            if (connection == nullptr)
             {
-                auto session = cancelFlag != nullptr
-                    ? TransferSession(std::vector<Connection const*>(allCounterparts.size(), nullptr),
-                        DataContext{tagFromRequestId(requestId), *cancelFlag}, allCounterparts, mSelfState,
-                        info.getTransState(), mBufferManager, info.getIndexFromEnd(), info.getLastBlockKey(), nullptr,
-                        !common::getEnvKVCacheTimeOutputPath().empty())
-                    : TransferSession(std::vector<Connection const*>(allCounterparts.size(), nullptr),
-                        DataContext{tagFromRequestId(requestId), mTerminate}, allCounterparts, mSelfState,
-                        info.getTransState(), mBufferManager, info.getIndexFromEnd(), info.getLastBlockKey(), nullptr,
-                        !common::getEnvKVCacheTimeOutputPath().empty());
-                session.setTime(TransferSession::kTimeRequestInfo);
-                it = mRequestToSession.emplace(requestId, std::move(session)).first;
+                return std::nullopt;
             }
-            it->second.setConnection(peerIdx, connection);
+
+            if (!isAgent)
+            {
+                TLLM_CHECK(id == TransceiverTag::Id::REQUEST_SEND);
+                std::uint64_t infoSize{0};
+                connection->recv(DataContext{TransceiverTag::kINFO_SIZE_TAG}, &infoSize, sizeof(infoSize));
+                std::string serializedInfo;
+                serializedInfo.resize(infoSize);
+                connection->recv(DataContext{TransceiverTag::kINFO_TAG}, serializedInfo.data(), infoSize);
+                std::istringstream iss(serializedInfo);
+                info = RequestInfo::deserialize(iss);
+            }
+
+            auto requestId = info.getRequestId();
+            if (!info.isArbitraryTransfer())
+            {
+                bool rejectDuplicateOrRetired{false};
+                {
+                    std::scoped_lock lock(mSenderMutex);
+                    bool const isActive = mActiveTransfers.find(requestId) != mActiveTransfers.end();
+                    bool const hasResponse = mReadyResponses.find(requestId) != mReadyResponses.end();
+                    bool const isCancelled = mCancelledRequests.find(requestId) != mCancelledRequests.end();
+                    bool const isRetired = mRetiredRequestMap.find(requestId) != mRetiredRequestMap.end();
+                    if (isActive || (!hasResponse && !isCancelled && isRetired))
+                    {
+                        rejectDuplicateOrRetired = true;
+                    }
+                }
+                if (rejectDuplicateOrRetired)
+                {
+                    TLLM_LOG_WARNING(
+                        "Received late or duplicate RequestInfo for active/retired request %llu; rejecting peer "
+                        "without modifying active transfer state.",
+                        static_cast<unsigned long long>(requestId));
+                    sendNotReadyToConnection(connection, requestId);
+                    if (mTerminate || !mManager->isRunning())
+                    {
+                        return std::nullopt;
+                    }
+                    continue;
+                }
+            }
+
+            mCacheTransferLayer.validateSupport(info.getTransState());
+
+            auto allCounterparts = mCacheTransferLayer.computeCounterparts(
+                mSelfState.getCommState().value().getSelfIdx(), info.getTransState());
+
+            auto peerSelfIdx = info.getTransState().getCommState()->getSelfIdx();
+            int peerIdx = std::distance(
+                allCounterparts.begin(), std::find(allCounterparts.begin(), allCounterparts.end(), peerSelfIdx));
+
+            TLLM_CHECK_WITH_INFO(peerIdx < static_cast<int>(allCounterparts.size()),
+                "Peer rank %d not found in expected counterparts", peerSelfIdx);
+            std::shared_ptr<std::atomic<bool>> cancelFlag;
+            if (common::getEnvDisaggEnableInflightCancel())
+            {
+                cancelFlag = getOrCreateInFlightCancelFlag(requestId);
+            }
+            {
+                std::unique_lock<std::mutex> lk(mMtxForMap);
+                auto it = mRequestToSession.find(requestId);
+                if (it == mRequestToSession.end())
+                {
+                    auto session = cancelFlag != nullptr
+                        ? TransferSession(std::vector<Connection const*>(allCounterparts.size(), nullptr),
+                            DataContext{tagFromRequestId(requestId), *cancelFlag}, allCounterparts, mSelfState,
+                            info.getTransState(), mBufferManager, info.getIndexFromEnd(), info.getLastBlockKey(),
+                            nullptr, !common::getEnvKVCacheTimeOutputPath().empty())
+                        : TransferSession(std::vector<Connection const*>(allCounterparts.size(), nullptr),
+                            DataContext{tagFromRequestId(requestId), mTerminate}, allCounterparts, mSelfState,
+                            info.getTransState(), mBufferManager, info.getIndexFromEnd(), info.getLastBlockKey(),
+                            nullptr, !common::getEnvKVCacheTimeOutputPath().empty());
+                    session.setTime(TransferSession::kTimeRequestInfo);
+                    it = mRequestToSession.emplace(requestId, std::move(session)).first;
+                }
+                it->second.setConnection(peerIdx, connection);
+            }
+            return info;
         }
-        return info;
     }
 
     void sendSync(LlmRequest const& llmRequest)
@@ -503,9 +581,9 @@ public:
         {
             std::scoped_lock lock(mSenderMutex);
             auto it = mReadyResponses.find(llmRequest.mRequestId);
+            isCurrentRequest = mCurrentRequest.has_value() && mCurrentRequest.value() == llmRequest.mRequestId;
             if (it != mReadyResponses.end())
             {
-                isCurrentRequest = mCurrentRequest.has_value() && mCurrentRequest.value() == llmRequest.mRequestId;
                 // The legacy path cannot interrupt a ready/active transfer, so
                 // preserve its false return until the opt-in is enabled.
                 if (!isCurrentRequest || inflightCancelEnabled)
@@ -524,6 +602,14 @@ public:
                         mReadyResponses.erase(it);
                     }
                 }
+            }
+            else if (isCurrentRequest && mWaitingForResponse)
+            {
+                // RequestInfo arrived ahead of sendAsync() and response() is blocked waiting
+                // for this request. Record cancellation so response() wakes immediately and
+                // notifies the peer instead of waiting for the timeout.
+                mCancelledRequests.insert(llmRequest.mRequestId);
+                isCancelled = true;
             }
         }
         if (inflightCancelEnabled && (!isCancelled || isCurrentRequest))
@@ -670,12 +756,14 @@ private:
                 sendSyncFromReuseTree(id);
             }
             release(id);
+            finishActiveTransfer(id, RetirementReason::kCompleted);
             resp.mPromise.set_value();
         }
         catch (tensorrt_llm::common::RequestSpecificException const& e)
         {
             TLLM_LOG_ERROR("Exception in sendAndRemoveResponse: %s ", e.what());
             discardTransferState(id);
+            finishActiveTransfer(id, RetirementReason::kCompleted);
             auto new_exception = TLLM_REQUEST_EXCEPTION(id, e.getErrorCode(), "%s", e.what());
             failResponse(resp, std::make_exception_ptr(new_exception));
         }
@@ -684,6 +772,7 @@ private:
             auto const exception = std::current_exception();
             TLLM_LOG_ERROR("Exception in sendAndRemoveResponse: %s request id: %ld", e.what(), id);
             discardTransferState(id);
+            finishActiveTransfer(id, RetirementReason::kCompleted);
             failResponse(resp, exception);
         }
         catch (...)
@@ -691,6 +780,7 @@ private:
             auto const exception = std::current_exception();
             TLLM_LOG_ERROR("Unknown exception in sendAndRemoveResponse for request id: %ld", id);
             discardTransferState(id);
+            finishActiveTransfer(id, RetirementReason::kCompleted);
             failResponse(resp, exception);
         }
         releasePinnedBlocks(resp);
@@ -708,19 +798,21 @@ private:
         {
             TLLM_LOG_ERROR("Failed to queue asynchronous KV cache send for request %zu: %s", id, err.what());
             discardTransferState(id);
+            finishActiveTransfer(id, RetirementReason::kCompleted);
             failResponse(resp, std::current_exception());
         }
         catch (...)
         {
             TLLM_LOG_ERROR("Unknown error while queueing asynchronous KV cache send for request %zu", id);
             discardTransferState(id);
+            finishActiveTransfer(id, RetirementReason::kCompleted);
             failResponse(resp, std::current_exception());
         }
     }
 
     void sendResponse(RequestIdType reqId)
     {
-        bool isReady = true;
+        bool rejectCancelled = false;
         bool allCounterpartsReady = false;
         std::optional<Response> cancelledResponse;
         {
@@ -733,19 +825,26 @@ private:
             TLLM_CHECK(countIt != mRemainSendCount.end());
             auto const count = --countIt->second;
             TLLM_CHECK(count >= 0);
-            if (isCancelled && responseIt != mReadyResponses.end())
+            if (isCancelled)
             {
-                cancelledResponse.emplace(std::move(responseIt->second));
-                mReadyResponses.erase(responseIt);
+                if (responseIt != mReadyResponses.end())
+                {
+                    cancelledResponse.emplace(std::move(responseIt->second));
+                    mReadyResponses.erase(responseIt);
+                }
+                mRemainSendCount.erase(countIt);
+                mCancelledRequests.erase(reqId);
+                recordRetiredRequestLocked(reqId, RetirementReason::kCancelled);
+                mCurrentRequest = std::nullopt;
+                rejectCancelled = true;
             }
-            if (count > 0)
+            else if (count > 0)
             {
                 mCurrentRequest = std::nullopt;
             }
             else
             {
                 mRemainSendCount.erase(countIt);
-                isReady = !isCancelled;
                 allCounterpartsReady = true;
             }
         }
@@ -756,6 +855,12 @@ private:
                 std::make_exception_ptr(TLLM_REQUEST_EXCEPTION(reqId, common::RequestErrorCode::kNETWORK_ERROR,
                     "KV cache transfer for request %zu was cancelled", reqId)));
         }
+        if (rejectCancelled)
+        {
+            sendNotReadyToConnectedPeers(reqId);
+            discardTransferState(reqId);
+            return;
+        }
         if (!allCounterpartsReady)
         {
             return;
@@ -763,40 +868,31 @@ private:
 
         // Keep mCurrentRequest set while notifying the peer so cancellation cannot change the decision after it has
         // been made. The network operation must not run under mSenderMutex.
-        sendReadySignal(reqId, isReady);
+        sendReadySignal(reqId, true);
 
         Response response;
         {
             std::scoped_lock lock(mSenderMutex);
             auto it = mReadyResponses.find(reqId);
-            if (isReady)
-            {
-                TLLM_CHECK(it != mReadyResponses.end());
-                response = std::move(it->second);
-                mReadyResponses.erase(it);
-            }
+            TLLM_CHECK(it != mReadyResponses.end());
+            response = std::move(it->second);
+            mReadyResponses.erase(it);
             mCancelledRequests.erase(reqId);
+            mActiveTransfers.insert(reqId);
             mCurrentRequest = std::nullopt;
         }
 
-        if (isReady)
+        if (dynamic_cast<executor::kv_cache::AgentConnectionManager*>(mManager) != nullptr)
         {
-            if (dynamic_cast<executor::kv_cache::AgentConnectionManager*>(mManager) != nullptr)
-            {
-                // Our NIXL implementation only supports recv and send in the same thread. Using ZMQ for the control
-                // path may avoid this limitation.
-                sendAndRemoveResponse(reqId, std::move(response));
-            }
-            else
-            {
-                // If we send data in another thread, multiple ranks may send data for different requests at the same
-                // time with generation attention DP.
-                asyncSendAndRemoveResponse(reqId, std::move(response));
-            }
+            // Our NIXL implementation only supports recv and send in the same thread. Using ZMQ for the control
+            // path may avoid this limitation.
+            sendAndRemoveResponse(reqId, std::move(response));
         }
         else
         {
-            discardTransferState(reqId);
+            // If we send data in another thread, multiple ranks may send data for different requests at the same
+            // time with generation attention DP.
+            asyncSendAndRemoveResponse(reqId, std::move(response));
         }
     }
 
@@ -905,21 +1001,67 @@ private:
                 }
                 else
                 {
-                    // The RequestInfo may race ahead of sendAsync; wait for the specific response.
+                    // The RequestInfo may race ahead of sendAsync; wait up to mResponseWaitTimeout for the
+                    // specific response, and fail fast if the request was already cancelled or timed out.
+                    bool shouldReject{false};
+                    bool timedOut{false};
                     {
                         std::unique_lock lock(mSenderMutex);
                         mCurrentRequest = reqId;
-                        mSenderCv.wait(lock,
+                        mWaitingForResponse = true;
+                        bool const ready = mSenderCv.wait_for(lock, mResponseWaitTimeout,
                             [this, reqId]()
                             {
                                 return mTerminate || mReadyResponses.find(reqId) != mReadyResponses.end()
                                     || mCancelledRequests.find(reqId) != mCancelledRequests.end();
                             });
+                        mWaitingForResponse = false;
                         if (mTerminate)
                         {
                             mCurrentRequest = std::nullopt;
                             break;
                         }
+                        if (!ready)
+                        {
+                            timedOut = true;
+                            shouldReject = true;
+                            mCurrentRequest = std::nullopt;
+                            mRemainSendCount.erase(reqId);
+                            mCancelledRequests.erase(reqId);
+                            recordRetiredRequestLocked(reqId, RetirementReason::kTimedOut);
+                        }
+                        else if (mCancelledRequests.find(reqId) != mCancelledRequests.end()
+                            && mReadyResponses.find(reqId) == mReadyResponses.end())
+                        {
+                            // Cancelled before sendAsync() arrived (or pre-removed by inflight cancel):
+                            // reject all currently connected peers immediately, clean up the session,
+                            // and retire the request so any late counterparts are rejected immediately.
+                            shouldReject = true;
+                            mCurrentRequest = std::nullopt;
+                            mRemainSendCount.erase(reqId);
+                            mCancelledRequests.erase(reqId);
+                            recordRetiredRequestLocked(reqId, RetirementReason::kCancelled);
+                        }
+                    }
+                    if (shouldReject)
+                    {
+                        if (timedOut)
+                        {
+                            TLLM_LOG_WARNING(
+                                "Timed out after %lld ms waiting for local sendAsync() for request %llu; rejecting "
+                                "peer.",
+                                static_cast<long long>(mResponseWaitTimeout.count()),
+                                static_cast<unsigned long long>(reqId));
+                        }
+                        else
+                        {
+                            TLLM_LOG_WARNING(
+                                "Request %llu was cancelled before local sendAsync(); rejecting connected peers.",
+                                static_cast<unsigned long long>(reqId));
+                        }
+                        sendNotReadyToConnectedPeers(reqId);
+                        discardTransferState(reqId);
+                        continue;
                     }
                     sendResponse(reqId);
                 }
@@ -1015,8 +1157,11 @@ private:
             std::scoped_lock lock(mSenderMutex);
             pendingResponses.swap(mReadyResponses);
             mCurrentRequest = std::nullopt;
+            mWaitingForResponse = false;
             mCancelledRequests.clear();
             mRemainSendCount.clear();
+            mRetiredRequestMap.clear();
+            mRetiredRequestOrder.clear();
         }
         for (auto& entry : pendingResponses)
         {
@@ -1034,8 +1179,136 @@ public:
     }
 
 private:
+    enum class RetirementReason
+    {
+        kCompleted,
+        kTimedOut,
+        kCancelled
+    };
+
+    struct RetiredEntry
+    {
+        std::list<RequestIdType>::iterator orderIt;
+        RetirementReason reason;
+    };
+
+    void recordRetiredRequestLocked(RequestIdType reqId, RetirementReason reason)
+    {
+        auto it = mRetiredRequestMap.find(reqId);
+        if (it != mRetiredRequestMap.end())
+        {
+            it->second.reason = reason;
+            mRetiredRequestOrder.splice(mRetiredRequestOrder.end(), mRetiredRequestOrder, it->second.orderIt);
+            return;
+        }
+        if (mRetiredRequestOrder.size() >= kMaxRetiredRequests)
+        {
+            mRetiredRequestMap.erase(mRetiredRequestOrder.front());
+            mRetiredRequestOrder.pop_front();
+        }
+        mRetiredRequestOrder.push_back(reqId);
+        mRetiredRequestMap.emplace(reqId, RetiredEntry{std::prev(mRetiredRequestOrder.end()), reason});
+    }
+
+    void clearRetiredRequestLocked(RequestIdType reqId)
+    {
+        auto it = mRetiredRequestMap.find(reqId);
+        if (it != mRetiredRequestMap.end())
+        {
+            mRetiredRequestOrder.erase(it->second.orderIt);
+            mRetiredRequestMap.erase(it);
+        }
+    }
+
+    void finishActiveTransfer(RequestIdType reqId, RetirementReason reason) noexcept
+    {
+        try
+        {
+            std::scoped_lock lock(mSenderMutex);
+            if (mActiveTransfers.erase(reqId) > 0)
+            {
+                recordRetiredRequestLocked(reqId, reason);
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void sendNotReadyToConnection(
+        executor::kv_cache::Connection const* connection, LlmRequest::RequestIdType requestId) noexcept
+    {
+        if (connection == nullptr)
+        {
+            return;
+        }
+        try
+        {
+            auto* agentConnectionManager = dynamic_cast<executor::kv_cache::AgentConnectionManager*>(mManager);
+            bool const isReady = false;
+            if (agentConnectionManager != nullptr)
+            {
+                auto const* agentConnection = dynamic_cast<executor::kv_cache::AgentConnection const*>(connection);
+                TLLM_CHECK(agentConnection);
+                agentConnection->sendReadySignal(
+                    executor::kv_cache::DataContext{tagFromRequestId(requestId), mTerminate}, isReady);
+            }
+            else
+            {
+                connection->send(
+                    executor::kv_cache::DataContext{TransceiverTag::kREADY_SIGNAL_TAG}, &isReady, sizeof(isReady));
+            }
+        }
+        catch (std::exception const& e)
+        {
+            TLLM_LOG_WARNING("Failed to send ready=false signal for request %llu: %s",
+                static_cast<unsigned long long>(requestId), e.what());
+        }
+        catch (...)
+        {
+            TLLM_LOG_WARNING("Failed to send ready=false signal for request %llu: unknown exception",
+                static_cast<unsigned long long>(requestId));
+        }
+    }
+
+    void sendNotReadyToConnectedPeers(LlmRequest::RequestIdType requestId) noexcept
+    {
+        try
+        {
+            TransferSession* session = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(mMtxForMap);
+                auto it = mRequestToSession.find(requestId);
+                if (it == mRequestToSession.end())
+                {
+                    return;
+                }
+                session = std::addressof(it->second);
+            }
+            auto const& connections = session->getConnections();
+            for (auto const* connection : connections)
+            {
+                sendNotReadyToConnection(connection, requestId);
+            }
+        }
+        catch (std::exception const& e)
+        {
+            TLLM_LOG_WARNING("Failed to notify peers for timed-out/retired request %llu: %s",
+                static_cast<unsigned long long>(requestId), e.what());
+        }
+        catch (...)
+        {
+            TLLM_LOG_WARNING("Failed to notify peers for timed-out/retired request %llu: unknown exception",
+                static_cast<unsigned long long>(requestId));
+        }
+    }
+
     std::optional<RequestIdType> mCurrentRequest;
+    bool mWaitingForResponse{false};
     std::set<LlmRequest::RequestIdType> mCancelledRequests;
+    std::unordered_set<RequestIdType> mActiveTransfers;
+    std::list<RequestIdType> mRetiredRequestOrder;
+    std::unordered_map<RequestIdType, RetiredEntry> mRetiredRequestMap;
     std::map<RequestIdType, Response> mReadyResponses;
     std::mutex mSenderMutex;
     std::atomic<bool> mTerminate{false};
@@ -1056,6 +1329,7 @@ private:
     std::mutex mInFlightCancelMutex;
     std::unordered_map<LlmRequest::RequestIdType, std::shared_ptr<std::atomic<bool>>> mInFlightCancelFlags;
     std::string mInstanceId;
+    std::chrono::milliseconds mResponseWaitTimeout{kDefaultResponseWaitTimeout};
 };
 
 class CacheReceiver::Impl
@@ -1816,9 +2090,10 @@ void CacheReceiver::ImplDeleter::operator()(Impl* ptr)
 }
 
 CacheSender::CacheSender(executor::kv_cache::ConnectionManager* manager, SizeType32 selfIndex,
-    CacheTransferLayer cacheLayer, std::string instanceId)
-    : mImpl{
-        std::unique_ptr<Impl, ImplDeleter>(new Impl(manager, selfIndex, std::move(cacheLayer), std::move(instanceId)))}
+    CacheTransferLayer cacheLayer, std::string instanceId,
+    std::optional<std::chrono::milliseconds> responseWaitTimeout)
+    : mImpl{std::unique_ptr<Impl, ImplDeleter>(
+        new Impl(manager, selfIndex, std::move(cacheLayer), std::move(instanceId), responseWaitTimeout))}
 {
 }
 
