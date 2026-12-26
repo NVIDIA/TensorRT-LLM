@@ -124,7 +124,7 @@ FMA_MAX_ROWS = 8  # the engine's `FMA_COEFF_MAX_ROWS` (`mhc_coefficient_fma.MAX_
 
 def hc_fma_fits(num_tokens: int, hidden: int, mult: int) -> bool:
     """Whether a boundary of `num_tokens` rows takes `hc_coefficients_fma` (a setup-free predicate, shapes only):
-    up to 8 rows, 4 copies, a width the kernel splits into 256-column CTAs, an sm_100 / sm_103 device. The engine also
+    up to 8 rows, 4 copies, a hidden size divisible by 64, an sm_100 / sm_103 device. The engine also
     requires the stream to be replicated over the TP group (attention TP), which is the caller's to know.
     """
     from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_coefficient_fma import (
@@ -147,17 +147,17 @@ def hc_fma_state(hc_fn: torch.Tensor, hidden: int, sinkhorn_iters: int) -> tuple
     """
     from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
 
-    fma.compile_all(hidden, sinkhorn_iters)
+    fma.compile_all(hidden, sinkhorn_iters, tf32_device=hc_fn.device)
     return fma.prepare_fma_weight(hc_fn), fma.fma_counter(hc_fn.device)
 
 
 class HcCoefficientsFma(OpWrapper):
-    """`hc_coefficients` of up to 8 rows in one CUDA-core launch (the engine's `MhcCoefficientFmaKernel`, the
-    built-in model's coefficients of small TP-replicated boundaries, #22360): a CTA per 256 residual columns forms the
-    24-wide mixer product and the sum of squares with FP32 FMAs, the last CTA to arrive sums the partials in CTA
-    order and runs the RMS scale, sigmoids and Sinkhorn. Runs at the direct decode's 58% shared-memory carveout, so
-    its CTAs share SMs with the attention it overlaps. With `release_after_wait` it lets its dependents launch from
-    its dependency wait on (a consumer that reads the coefficients only after its own wait, a split boundary).
+    """Compute the mixer and sum of squares in one launch. The six-row SM103 kernel
+    uses TF32 MMA on the same rounded weights as the FMA path. Both accumulate in FP32.
+    The last CTA reduces the partials before the RMS scale, sigmoids and Sinkhorn iterations.
+    Both attention and FFN use the direct decode shared memory preference.
+    With `release_after_wait`, dependents can launch after the dependency wait.
+    A split-boundary consumer reads the coefficients after its own wait.
 
     `weight` / `counter` are `hc_fma_state`'s; the other arguments are `hc_coefficients`'s.
     """
@@ -199,7 +199,7 @@ class HcCoefficientsFma(OpWrapper):
         n, _, d = residual.shape
         pre, post, comb = mhc_coefficients_fma(
             residual.view(n, hc_mult * d), weight, hc_scale, hc_base, rms_eps, hc_eps, hc_eps, post_mult,
-            sinkhorn_iters, counter, release_after_wait=release_after_wait,
+            sinkhorn_iters, counter, release_after_wait=release_after_wait, tf32_weight=True,
         )  # fmt: skip
         return pre.view(n, hc_mult), post.view(n, hc_mult), comb.view(n, hc_mult, hc_mult)
 
@@ -241,7 +241,7 @@ class HcCoefficientsFma(OpWrapper):
             residual, weight, hc_scale, hc_base, hc_mult, sinkhorn_iters, rms_eps, hc_eps, post_mult
         )
         n, _, d = residual.shape
-        assert hc_fma_fits(n, d, hc_mult), "1..8 rows, 4 copies, 256-column CTAs"
+        assert hc_fma_fits(n, d, hc_mult), "1..8 rows, 4 copies, hidden size divisible by 64"
         assert counter.dtype == torch.int32 and counter.numel() == 1, "hc_fma_state's ticket"
 
 
