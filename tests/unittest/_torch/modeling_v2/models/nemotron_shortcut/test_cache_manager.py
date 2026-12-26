@@ -8,13 +8,44 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextCo
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import NemotronShortcutCacheManager
+from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
+    NemotronShortcutCacheManager,
+    auto_fp16_gdp_state_enabled,
+    index_key_bytes_per_token,
+    nvfp4_index_key_enabled,
+    nvfp4_index_key_supported,
+)
+from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_region import GdpReplayRegion
+from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_state import (
+    GdpReplaySpec,
+    GdpReplayState,
+)
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _compute_index_mapper_capacity,
+    _min_native_gpu_bytes,
+)
+from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig, MTPDecodingConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    BatchDesc,
+    BufferConfig,
+    DataRole,
+    GpuCacheTierConfig,
+    KVCacheDesc,
+    LayerId,
+    RegionAllocationUnit,
+    RegionBuffer,
+    RegionConfig,
+    ReusePolicy,
+    SsmLayerConfig,
+)
+from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 
 
 def _config(layer_types=None):
@@ -55,9 +86,72 @@ def test_sparse_kv_replication_and_gdp_sharding(tp, attention_dp, local_heads, k
     temporal_bytes = local_heads * 16 * 32 * torch.float32.itemsize
     assert params.get_states_bytes_per_layer(mapping) == conv_bytes + temporal_bytes
     assert NemotronShortcutCacheManager._estimate_attention_cache_cost(model, mapping) == (
-        kv_bytes + 32 * torch.bfloat16.itemsize,
+        kv_bytes + index_key_bytes_per_token(32),
         0,
         0,
+    )
+
+
+@pytest.mark.cpu_only
+def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPatch):
+    from tensorrt_llm._torch.modules.nemotron_shortcut import cache_manager as cm_mod
+
+    monkeypatch.delenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", raising=False)
+    monkeypatch.delenv("TLLM_SHORTCUT_GDP_STATE_FP16", raising=False)
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+
+    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: True)
+    assert nvfp4_index_key_enabled() is True
+    assert nvfp4_index_key_supported(128, 32, is_disagg=False) is True
+    assert nvfp4_index_key_supported(128, 32, is_disagg=True) is False
+    assert nvfp4_index_key_supported(128, 16, is_disagg=False) is False
+    assert nvfp4_index_key_supported(32, 32, is_disagg=False) is False
+    assert index_key_bytes_per_token(128, tokens_per_block=32, is_disagg=False) == 72
+    assert index_key_bytes_per_token(128, tokens_per_block=32, is_disagg=True) == 256
+    assert index_key_bytes_per_token(128, tokens_per_block=16, is_disagg=False) == 256
+    assert index_key_bytes_per_token(32, tokens_per_block=32, is_disagg=False) == 64
+    assert auto_fp16_gdp_state_enabled() is True
+
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "0")
+    monkeypatch.setenv("TLLM_SHORTCUT_GDP_STATE_FP16", "0")
+    assert nvfp4_index_key_enabled() is False
+    assert index_key_bytes_per_token(128, tokens_per_block=32) == 256
+    assert auto_fp16_gdp_state_enabled() is False
+
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "1")
+    monkeypatch.setenv("TLLM_SHORTCUT_GDP_STATE_FP16", "1")
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    assert nvfp4_index_key_enabled() is False
+    assert index_key_bytes_per_token(128, tokens_per_block=32) == 256
+    assert auto_fp16_gdp_state_enabled() is False
+
+    # Unsupported architectures (SM90, SM107, CPU) keep both flags off even when env vars are "1".
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: False)
+    assert nvfp4_index_key_enabled() is False
+    assert index_key_bytes_per_token(128, tokens_per_block=32) == 256
+    assert auto_fp16_gdp_state_enabled() is False
+
+    # Disaggregated servers keep auto GDP state in FP32 so context and generation layouts agree.
+    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: True)
+    auto_cache = KvCacheConfig(mamba_ssm_cache_dtype="auto")
+    fp32_cache = KvCacheConfig(mamba_ssm_cache_dtype="float32")
+    probe = object()
+    assert (
+        cm_mod._should_auto_promote_fp16_gdp_state(
+            probe, torch.float32, auto_cache, is_disagg=False
+        )
+        is True
+    )
+    assert (
+        cm_mod._should_auto_promote_fp16_gdp_state(probe, torch.float32, auto_cache, is_disagg=True)
+        is False
+    )
+    assert (
+        cm_mod._should_auto_promote_fp16_gdp_state(
+            probe, torch.float32, fp32_cache, is_disagg=False
+        )
+        is False
     )
 
 
@@ -69,7 +163,8 @@ def test_repeated_mtp_layer_owns_one_index_page_per_block():
     spec = MTPDecodingConfig(max_draft_len=2)
     spec.num_nextn_predict_layers = 1
     estimate = NemotronShortcutCacheManager._estimate_attention_cache_cost
-    layer_bytes = (2 * config.head_dim + config.index_head_dim) * torch.bfloat16.itemsize
+    idx_bpt = index_key_bytes_per_token(config.index_head_dim)
+    layer_bytes = 2 * config.head_dim * torch.bfloat16.itemsize + idx_bpt
     assert (
         estimate(model, mapping, spec_config=spec, use_separate_draft_kv_cache=True)[0]
         == 2 * layer_bytes
@@ -99,8 +194,12 @@ def test_repeated_mtp_layer_owns_one_index_page_per_block():
         assert manager.pp_layers == [layer]
         assert manager.mamba_pp_layers == []
         index = manager.get_index_k_buffer(layer, num_heads=1, head_dim=config.index_head_dim)
-        assert index.dtype == torch.bfloat16
-        assert index.shape[1:] == (32, 1, config.index_head_dim)
+        if manager.nvfp4_index_key:
+            assert index.dtype == torch.uint8
+            assert index.shape[1:] == (32, 1, idx_bpt)
+        else:
+            assert index.dtype == torch.bfloat16
+            assert index.shape[1:] == (32, 1, config.index_head_dim)
         assert manager.get_cache_bytes_per_token() == layer_bytes
     finally:
         manager.shutdown()
@@ -127,7 +226,10 @@ def _disagg_manager(model, cache, manager_cls, spec):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
-def test_nvfp4_data_and_scale_views_share_slot_indices_with_bf16_index():
+def test_nvfp4_data_and_scale_views_share_slot_indices_with_bf16_index(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "0")
     config = _config(["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"])
     model = ModelConfig(
         pretrained_config=config,
@@ -204,10 +306,14 @@ def test_gdp_and_index_page_views(mtp):
         assert state.temporal.dtype == torch.float32
         assert (getattr(state, "intermediate_ssm", None) is not None) == mtp
         index = manager.get_index_k_buffer(2, num_heads=1, head_dim=config.index_head_dim)
+        idx_bpt = index_key_bytes_per_token(
+            config.index_head_dim, tokens_per_block=32, is_disagg=True
+        )
+        assert manager.nvfp4_index_key is False
         assert index.shape[1:] == (32, 1, 32)
         assert index.dtype == torch.bfloat16
         assert manager.get_index_k_buffer(3, head_dim=config.index_head_dim) is None
-        assert manager.get_cache_bytes_per_token() == (2 * 64 + 32) * torch.bfloat16.itemsize
+        assert manager.get_cache_bytes_per_token() == 2 * 64 * torch.bfloat16.itemsize + idx_bpt
 
         page_table = build_page_table_from_manager(manager)
         views = {
@@ -218,9 +324,7 @@ def test_gdp_and_index_page_views(mtp):
         }
         assert views["key"].mapper_kind == views["value"].mapper_kind == MapperKind.INDEXED
         assert views["index_key"].mapper_kind == MapperKind.REPLICATED
-        assert (
-            views["index_key"].bytes_per_layer == 32 * config.index_head_dim * index.element_size()
-        )
+        assert views["index_key"].bytes_per_layer == 32 * idx_bpt
         assert views["conv_state"].section_bytes == [512] * 5 + [1024] * 6
         assert views["ssm_state"].bytes_per_head == 16 * 32 * state.temporal.element_size()
     finally:
@@ -228,7 +332,10 @@ def test_gdp_and_index_page_views(mtp):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
-def test_bf16_hnd_views_share_slot_indices_with_bf16_index() -> None:
+def test_bf16_hnd_views_share_slot_indices_with_bf16_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "0")
     config = _config(["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"])
     model = ModelConfig(pretrained_config=config, mapping=Mapping())
     cache = KvCacheConfig(max_tokens=128, enable_block_reuse=False, use_kv_cache_manager_v2=True)
@@ -281,3 +388,682 @@ def test_direct_selection_rejects_block_reuse_with_pool_rebalance(
 
     cache.enable_kv_pool_rebalance = False
     assert get_kv_cache_manager_cls(model, cache) is NemotronShortcutCacheManager
+
+
+def _replay_config(index_head_dim=128):
+    return NemotronShortcutTextConfig(
+        layer_types=["linear_attention", "shortcut_moe_attn"],
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        dtype=torch.bfloat16,
+        head_dim=64,
+        index_topk=32,
+        index_head_dim=index_head_dim,
+        gdp_num_heads=8,
+        gdp_num_groups=8,
+        gdp_num_householder=3,
+        gdp_head_dim=64,
+        gdp_key_head_dim=128,
+        gdp_conv_kernel=4,
+    )
+
+
+class _StubGdpNc:
+    @staticmethod
+    def hist_slots(tokens: int) -> int:
+        return 8 + tokens
+
+    @staticmethod
+    def conv_state_rows(tokens: int) -> int:
+        return 4 if tokens <= 2 else (8 if tokens <= 6 else 12)
+
+    @staticmethod
+    def ring_start_modulus(ring: int, conv_rows: int) -> int:
+        return ring * conv_rows
+
+    @staticmethod
+    def workspace_bytes(tokens: int, capacity: int, heads: int) -> int:
+        def align256(n: int) -> int:
+            return ((n + 255) // 256) * 256
+
+        n_rows = capacity * tokens * heads
+        return (
+            align256(n_rows * 128 * 2)
+            + align256(n_rows * 64 * 2)
+            + align256(n_rows * 4)
+            + align256(n_rows * 4)
+        )
+
+
+class _StubGeom:
+    WIDTH = 4
+    DV = 64
+    DK = 128
+    NU = 3
+    C_HEAD = 3 * (64 + 128) + 128
+
+
+def _stub_replay_env(monkeypatch: pytest.MonkeyPatch):
+    from tensorrt_llm._torch.modules.nemotron_shortcut import cache_manager as cm_mod
+    from tensorrt_llm._torch.modules.nemotron_shortcut import gdp_replay_state as replay_mod
+
+    monkeypatch.delenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", raising=False)
+    monkeypatch.delenv("TLLM_SHORTCUT_GDP_STATE_FP16", raising=False)
+    monkeypatch.delenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", raising=False)
+    monkeypatch.delenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_CHECKPOINT", raising=False)
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=0: (10, 3))
+    monkeypatch.setattr(replay_mod, "get_gdp_replay_kernels", lambda: (_StubGdpNc, _StubGeom))
+    return cm_mod, replay_mod
+
+
+@pytest.mark.cpu_only
+def test_constructor_fp16_promotion_refusal_exemptions_and_index_key_gating(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+
+    cm_mod, replay_mod = _stub_replay_env(monkeypatch)
+    captured = {}
+
+    def fake_super_init(self, *args, **kwargs):
+        captured["state_layout"] = kwargs.get("state_layout")
+        captured["mamba_params"] = kwargs.get("mamba_params")
+
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", fake_super_init)
+
+    mapping = Mapping(world_size=4, tp_size=4)
+    model = ModelConfig(pretrained_config=_replay_config(index_head_dim=128), mapping=mapping)
+    spec = MTPDecodingConfig(max_draft_len=2)
+    mamba_params = extract_mamba_kv_cache_params(model.pretrained_config, spec_config=spec)
+
+    # 1. Auto-promotion to FP16 when replay is eligible + NVFP4 index key enabled for (128, 32).
+    auto_cache = KvCacheConfig(mamba_ssm_cache_dtype="auto", enable_block_reuse=False)
+    mgr = NemotronShortcutCacheManager(
+        dtype=DataType.BF16,
+        model_config=model,
+        mamba_params=mamba_params,
+        mapping=mapping,
+        kv_cache_config=auto_cache,
+        tokens_per_block=32,
+        spec_config=spec,
+    )
+    assert mgr.nvfp4_index_key is True
+    assert mgr._index_key_bpt == 72
+    assert mgr._gdp_replay_spec is not None
+    assert mgr._gdp_replay_spec.checkpoint_dtype == torch.float16
+    assert mgr._gdp_replay_spec.warm_single_token is False
+    assert captured["mamba_params"].mamba_ssm_cache_dtype == torch.float16
+    mgr.local_num_mamba_layers = 1
+    assert mgr.commits_every_generation_step is True
+
+    # 1b. Acceptance-rate cutoffs (including threshold=0.0) enable T=1 warmup and dummy-slot reserve.
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        _get_num_cuda_graph_padding_dummy_slots,
+    )
+
+    for threshold in (0.0, 0.5):
+        cutoff_spec = MTPDecodingConfig(
+            max_draft_len=2, acceptance_rate_window_size=4, acceptance_rate_threshold=threshold
+        )
+        cutoff_mp = extract_mamba_kv_cache_params(model.pretrained_config, spec_config=cutoff_spec)
+        mgr_cutoff = NemotronShortcutCacheManager(
+            dtype=DataType.BF16,
+            model_config=model,
+            mamba_params=cutoff_mp,
+            mapping=mapping,
+            kv_cache_config=auto_cache,
+            tokens_per_block=32,
+            spec_config=cutoff_spec,
+        )
+        assert mgr_cutoff._gdp_replay_spec is not None
+        assert mgr_cutoff._gdp_replay_spec.warm_single_token is True
+        mgr_cutoff.local_num_mamba_layers = 1
+        assert mgr_cutoff.commits_every_generation_step is True
+        assert _get_num_cuda_graph_padding_dummy_slots(cutoff_spec, max_batch_size=8) == 2
+
+    mgr_no_spec = NemotronShortcutCacheManager(
+        dtype=DataType.BF16,
+        model_config=model,
+        mamba_params=extract_mamba_kv_cache_params(model.pretrained_config, spec_config=None),
+        mapping=mapping,
+        kv_cache_config=auto_cache,
+        tokens_per_block=32,
+        spec_config=None,
+    )
+    mgr_no_spec.local_num_mamba_layers = 1
+    assert mgr_no_spec.commits_every_generation_step is False
+
+    # 2. Disaggregated server and unsupported (dim, tokens_per_block) layouts keep BF16 index keys.
+    for index_dim, tpb, is_disagg, expected_nvfp4, expected_bpt in [
+        (128, 32, True, False, 256),
+        (128, 16, False, False, 256),
+        (32, 32, False, False, 64),
+    ]:
+        cfg = _replay_config(index_head_dim=index_dim)
+        m = ModelConfig(pretrained_config=cfg, mapping=mapping)
+        mp = extract_mamba_kv_cache_params(cfg, spec_config=spec)
+        mgr_layout = NemotronShortcutCacheManager(
+            dtype=DataType.BF16,
+            model_config=m,
+            mamba_params=mp,
+            mapping=mapping,
+            kv_cache_config=auto_cache,
+            tokens_per_block=tpb,
+            spec_config=spec,
+            is_disagg=is_disagg,
+        )
+        assert mgr_layout.nvfp4_index_key is expected_nvfp4
+        assert mgr_layout._index_key_bpt == expected_bpt
+
+    # 3. Explicit FP32 resolves replay spec only once (no duplicate probe).
+    orig_resolve = replay_mod.resolve_gdp_replay_spec
+    calls = []
+
+    def counting_resolve(*args, **kwargs):
+        calls.append(kwargs["ssm_dtype"])
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(cm_mod, "resolve_gdp_replay_spec", counting_resolve)
+    fp32_cache = KvCacheConfig(mamba_ssm_cache_dtype="float32", enable_block_reuse=False)
+    NemotronShortcutCacheManager(
+        dtype=DataType.BF16,
+        model_config=model,
+        mamba_params=mamba_params,
+        mapping=mapping,
+        kv_cache_config=fp32_cache,
+        tokens_per_block=32,
+        spec_config=spec,
+    )
+    assert calls == [torch.float32]
+
+    # 4. Explicit FP16 without replay raises ValueError, except for draft or disagg context servers.
+    fp16_layout = SimpleNamespace(
+        conv_state_dtype=torch.bfloat16,
+        ssm_state_dtype=torch.float16,
+        conv_state_shape=(_StubGeom.C_HEAD * 2, 3),
+        ssm_state_shape=(2, 64, 128),
+    )
+    fp16_cache = KvCacheConfig(mamba_ssm_cache_dtype="float16", enable_block_reuse=False)
+    with pytest.raises(ValueError, match="FP16 GDP state"):
+        NemotronShortcutCacheManager(
+            dtype=DataType.BF16,
+            model_config=model,
+            state_layout=fp16_layout,
+            mapping=mapping,
+            kv_cache_config=fp16_cache,
+            tokens_per_block=32,
+            spec_config=None,
+        )
+
+    NemotronShortcutCacheManager(
+        dtype=DataType.BF16,
+        model_config=model,
+        state_layout=fp16_layout,
+        mapping=mapping,
+        kv_cache_config=fp16_cache,
+        tokens_per_block=32,
+        spec_config=None,
+        is_draft=True,
+    )
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    NemotronShortcutCacheManager(
+        dtype=DataType.BF16,
+        model_config=model,
+        state_layout=fp16_layout,
+        mapping=mapping,
+        kv_cache_config=fp16_cache,
+        tokens_per_block=32,
+        spec_config=spec,
+        is_disagg=True,
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enable_block_reuse", [False, True], ids=["no_reuse", "reuse"])
+def test_estimate_cache_cost_auto_fp16_matches_promoted_native_state(
+    monkeypatch: pytest.MonkeyPatch, enable_block_reuse: bool
+):
+    _stub_replay_env(monkeypatch)
+    mapping = Mapping(world_size=4, tp_size=4)
+    model = ModelConfig(pretrained_config=_replay_config(), mapping=mapping)
+    spec = MTPDecodingConfig(max_draft_len=2)
+    auto_cache = KvCacheConfig(
+        mamba_ssm_cache_dtype="auto",
+        enable_block_reuse=enable_block_reuse,
+        use_kv_cache_manager_v2=True,
+    )
+    fp32_cache = KvCacheConfig(
+        mamba_ssm_cache_dtype="float32",
+        enable_block_reuse=enable_block_reuse,
+        use_kv_cache_manager_v2=True,
+    )
+    _, auto_fixed = NemotronShortcutCacheManager.get_cache_size_per_token(
+        model,
+        mapping,
+        max_batch_size=4,
+        kv_cache_config=auto_cache,
+        tokens_per_block=32,
+        max_seq_len=128,
+        spec_config=spec,
+    )
+    # Compare auto-FP16 against FP32 native with FP16 replay checkpoints to isolate native state.
+    monkeypatch.setenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_CHECKPOINT", "fp16")
+    _, fp32_fixed = NemotronShortcutCacheManager.get_cache_size_per_token(
+        model,
+        mapping,
+        max_batch_size=4,
+        kv_cache_config=fp32_cache,
+        tokens_per_block=32,
+        max_seq_len=128,
+        spec_config=spec,
+    )
+    # Five native slots (max_batch_size=4 + 1 CUDA-graph dummy slot) each save 2*64*128*2 = 32 KiB.
+    expected_native_savings = 5 * 2 * 64 * 128 * (torch.float32.itemsize - torch.float16.itemsize)
+    assert expected_native_savings == 160 * 1024
+    if enable_block_reuse:
+        # Both configurations keep own_slots=True with identical FP16 replay regions.
+        assert fp32_fixed - auto_fixed == expected_native_savings
+    else:
+        # With block reuse off, explicit FP32 + FP32 checkpoint and auto-FP16 both share native
+        # slots without a separate checkpoint plane, so auto-FP16 saves exactly 160 KiB.
+        monkeypatch.setenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_CHECKPOINT", "fp32")
+        _, fp32_in_slot_fixed = NemotronShortcutCacheManager.get_cache_size_per_token(
+            model,
+            mapping,
+            max_batch_size=4,
+            kv_cache_config=fp32_cache,
+            tokens_per_block=32,
+            max_seq_len=128,
+            spec_config=spec,
+        )
+        assert fp32_in_slot_fixed - auto_fixed == expected_native_savings
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "prefetch_requests, expected_slots, expected_bytes",
+    [(0, 4, 424_704), (1, 5, 530_880)],
+)
+def test_gdp_replay_region_estimate_includes_disagg_prefetch_leases(
+    monkeypatch: pytest.MonkeyPatch,
+    prefetch_requests: int,
+    expected_slots: int,
+    expected_bytes: int,
+):
+    _stub_replay_env(monkeypatch)
+    monkeypatch.setenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_CHECKPOINT", "fp16")
+    monkeypatch.setenv("TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS", str(prefetch_requests))
+    mapping = Mapping(world_size=4, tp_size=4)
+    model = ModelConfig(pretrained_config=_replay_config(), mapping=mapping)
+    spec = MTPDecodingConfig(max_draft_len=2)
+    cache = KvCacheConfig(
+        mamba_ssm_cache_dtype="float32",
+        enable_block_reuse=False,
+        max_util_for_resume=0.95,
+        use_kv_cache_manager_v2=True,
+    )
+    _, capacity = _compute_index_mapper_capacity(
+        max_batch_size=1,
+        mapping=mapping,
+        is_disagg=True,
+        disable_overlap_scheduler=False,
+        num_reserved_index_slots=1,
+        has_guard_page=True,
+    )
+    assert capacity == expected_slots
+    fixed_bytes = NemotronShortcutCacheManager._estimate_fixed_region_bytes(
+        model,
+        mapping,
+        max_batch_size=1,
+        kv_cache_config=cache,
+        spec_config=spec,
+        is_disagg=True,
+        disable_overlap_scheduler=False,
+    )
+    assert fixed_bytes == expected_bytes
+
+
+@pytest.mark.cpu_only
+def test_gdp_replay_reserved_device_bytes_and_min_native_budget(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _stub_replay_env(monkeypatch)
+    mapping = Mapping(world_size=4, tp_size=4)
+    model = ModelConfig(pretrained_config=_replay_config(), mapping=mapping)
+    spec = MTPDecodingConfig(max_draft_len=2)
+    cache = KvCacheConfig(
+        mamba_ssm_cache_dtype="auto",
+        enable_block_reuse=False,
+        use_kv_cache_manager_v2=True,
+    )
+    reserved = NemotronShortcutCacheManager._estimate_reserved_device_bytes(
+        model,
+        mapping,
+        max_batch_size=255,
+        kv_cache_config=cache,
+        spec_config=spec,
+    )
+    replay_spec = GdpReplaySpec(
+        tokens=3,
+        heads=2,
+        value_dim=64,
+        key_dim=128,
+        householder=3,
+        conv_channels=_StubGeom.C_HEAD * 2,
+        ring_slots=11,
+        conv_rows=8,
+        base_modulus=88,
+        own_slots=False,
+        checkpoint_dtype=torch.float16,
+    )
+
+    # 255 + 1 CUDA-graph dummy slot = 256 state index rows; each allocation rounds up to 512 B.
+    def _q512(n: int) -> int:
+        return ((n + 511) // 512) * 512
+
+    expected_ws = _q512(_StubGdpNc.workspace_bytes(3, 256, 2))
+    expected_meta = 7 * _q512(256 * 4) + _q512(1 * 2 * 8) + _q512(1 * 8 * 8)
+    assert reserved == expected_ws + expected_meta
+    assert GdpReplayState.reserved_gpu_bytes(replay_spec, 1, 256) == reserved
+    # Private-slot replay adds one aligned per-row vector (region.cuda_indices).
+    from dataclasses import replace
+
+    own_spec = replace(replay_spec, own_slots=True)
+    assert GdpReplayState.metadata_bytes(own_spec, 1, 2) == 8 * 512 + 512 + 512
+
+    # Verify _min_native_gpu_bytes accounts for rounded pool granularities and fixed regions.
+    granularity = 2 << 20
+    cfg = KVCacheManagerConfigPy(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=16 << 20)],
+        layers=[
+            AttentionLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=DataRole("key"), size=4096)],
+                sliding_window_size=None,
+                num_sink_tokens=0,
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+            SsmLayerConfig(
+                layer_id=LayerId(1),
+                buffers=[BufferConfig(role=DataRole("ssm_state"), size=65536)],
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+        ],
+        regions=[
+            RegionConfig(
+                name="gdp_replay",
+                buffers=[
+                    RegionBuffer(
+                        layer_id=LayerId(1),
+                        buffer=BufferConfig(role=DataRole("gdp_replay_checkpoint"), size=131072),
+                    )
+                ],
+                allocation_unit=RegionAllocationUnit.REQUEST,
+                reuse_policy=ReusePolicy.PRIVATE,
+                fixed_slot_count=4,
+            )
+        ],
+        constraints=[
+            BatchDesc(
+                [KVCacheDesc(capacity=64, history_length=32, prompt_length=32)],
+                system_prompt_length=32,
+            )
+        ],
+        max_util_for_resume=0.95,
+        commit_min_snapshot=True,
+    )
+    # Three distinct pool groups (attention, SSM, fixed replay region), each rounding up to 2 MiB.
+    assert _min_native_gpu_bytes(cfg, granularity) == 3 * granularity
+    assert _min_native_gpu_bytes(cfg, granularity, num_locality_domains=2) == 6 * granularity
+    assert (
+        GdpReplayRegion.estimate_fixed_bytes(replay_spec, 1, mapping, 1, 0.95, is_disagg=False) > 0
+    )
+
+
+@pytest.mark.cpu_only
+def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.MonkeyPatch):
+    """Ensure rank-local byte-limit clamping preserves identical KV pool capacity across ranks."""
+    import concurrent.futures
+    import threading
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    granularity = 2 << 20
+    monkeypatch.setattr(kv_mod, "_gpu_alloc_granularity", lambda _q: granularity)
+
+    base_cfg = KVCacheManagerConfigPy(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=9 << 20)],
+        layers=[
+            AttentionLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=DataRole("key"), size=4096)],
+                sliding_window_size=None,
+                num_sink_tokens=0,
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+        ],
+        regions=[],
+        constraints=[],
+        max_util_for_resume=1.0,
+        commit_min_snapshot=False,
+    )
+
+    class _BarrierDist:
+        def __init__(self, world_size: int) -> None:
+            self._barrier = threading.Barrier(world_size, timeout=5.0)
+            self._lock = threading.Lock()
+            self._vals: list[float] = []
+            self._result: float = 0
+            self.calls: int = 0
+
+        def allreduce(self, val, op=kv_mod.ReduceOp.MIN):
+            with self._lock:
+                self._vals.append(val)
+            idx = self._barrier.wait()
+            if idx == 0:
+                self._result = min(self._vals) if op == kv_mod.ReduceOp.MIN else max(self._vals)
+                self._vals.clear()
+                self.calls += 1
+            self._barrier.wait()
+            return self._result
+
+    def _make_stub_mgr(rank: int) -> KVCacheManagerV2:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.mapping = Mapping(world_size=2, tp_size=2, rank=rank)
+        mgr._model_reserved_bytes = 1 << 20
+        mgr.enable_swa_scratch_reuse = False
+        mgr._max_tokens_for_gpu_quota = lambda q, _u: float(q // 4096)
+        mgr._gpu_quota_for_max_tokens = lambda t, _u: int(t) * 4096
+        return mgr
+
+    # 1. Pre-sync alignment + sync + post-sync validation keeps both ranks at 8 MiB,
+    # while leaving a smaller max_tokens-derived quota (pad_up <= limit) unchanged.
+    assert (
+        _make_stub_mgr(0)._align_reserved_gpu_quota(5 << 20, 9 << 20, enable_locality_domains=False)
+        == 5 << 20
+    )
+    dist_pre = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_pre))
+
+    def _run_full(rank: int, limit: int) -> tuple[int, int]:
+        mgr = _make_stub_mgr(rank)
+        q = mgr._align_reserved_gpu_quota(limit, limit, enable_locality_domains=False)
+        q = mgr._sync_gpu_quota_across_ranks(q, 1.0)
+        cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=q)])
+        cfg, q = mgr._enforce_model_reserved_gpu_budget(
+            cfg,
+            q,
+            gpu_byte_limit=limit,
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr.mapping,
+        )
+        return cfg.cache_tiers[0].quota, q
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(_run_full, 0, 9 << 20)
+        f1 = pool.submit(_run_full, 1, 10 << 20)
+        r0, r1 = f0.result(), f1.result()
+    assert r0 == (8 << 20, 8 << 20)
+    assert r1 == (8 << 20, 8 << 20)
+    # 1 token sync + 1 error check + 1 clamped flag check (no post-clamp re-sync needed).
+    assert dist_pre.calls == 3
+
+    # 2. Direct post-sync clamp (e.g. rank 0 limit=9 MiB, rank 1 limit=10 MiB, synced quota=9 MiB)
+    # enters the collective on every rank and converges both ranks to identical 8 MiB pools.
+    dist_post = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_post))
+
+    def _run_post(rank: int, limit: int) -> tuple[int, int]:
+        mgr = _make_stub_mgr(rank)
+        cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=9 << 20)])
+        cfg, q = mgr._enforce_model_reserved_gpu_budget(
+            cfg,
+            9 << 20,
+            gpu_byte_limit=limit,
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr.mapping,
+        )
+        return cfg.cache_tiers[0].quota, q
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(_run_post, 0, 9 << 20)
+        f1 = pool.submit(_run_post, 1, 10 << 20)
+        p0, p1 = f0.result(), f1.result()
+    assert p0 == (8 << 20, 8 << 20)
+    assert p1 == (8 << 20, 8 << 20)
+    # 1 error check + 1 clamped flag check + 1 post-clamp quota re-sync.
+    assert dist_post.calls == 3
+
+    # 3. B-05: SWA scratch reuse still aligns when locality is disabled, while locality enabled
+    #    defers rounding to native sizing.
+    mgr_swa = _make_stub_mgr(0)
+    mgr_swa.enable_swa_scratch_reuse = True
+    six_gib = 6 << 30
+    monkeypatch.setattr(kv_mod, "_gpu_alloc_granularity", lambda _q: 8 << 20)
+    assert mgr_swa._align_reserved_gpu_quota(
+        six_gib - 1, six_gib - 1, enable_locality_domains=False
+    ) == six_gib - (8 << 20)
+    assert mgr_swa._align_reserved_gpu_quota(
+        5 << 30, six_gib - 1, enable_locality_domains=False
+    ) == (5 << 30)
+    assert (
+        mgr_swa._align_reserved_gpu_quota(six_gib - 1, six_gib - 1, enable_locality_domains=True)
+        == six_gib - 1
+    )
+
+    # 4. B-08: Single-rank 2048 MiB granularity transition (4 MiB -> 2 MiB) steps down to
+    #    2048 MiB - 1 so native pools round to 2048 MiB instead of rejecting a 2052 MiB minimum.
+    gib2 = 2048 << 20
+    monkeypatch.setattr(
+        kv_mod, "_gpu_alloc_granularity", lambda q: (4 << 20) if q >= gib2 else (2 << 20)
+    )
+    assert kv_mod._lower_gpu_granularity_boundary(gib2) == gib2 - 1
+    mgr_1r = object.__new__(KVCacheManagerV2)
+    mgr_1r.mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    mgr_1r._model_reserved_bytes = 1 << 20
+    mgr_1r._independent_draft_layers = lambda: set()
+    mgr_1r._minimum_live_gpu_quota = lambda: 2040 << 20
+    monkeypatch.setattr(
+        kv_mod,
+        "_min_native_gpu_bytes",
+        lambda _cfg, gran, num_locality_domains=1: (
+            (2052 << 20) if gran >= (4 << 20) else (2042 << 20)
+        ),
+    )
+    cfg_2g = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=gib2)])
+    cfg_out, q_out = mgr_1r._enforce_model_reserved_gpu_budget(
+        cfg_2g,
+        gib2,
+        gpu_byte_limit=gib2,
+        max_util_for_resume=1.0,
+        enable_locality_domains=False,
+        mapping=mgr_1r.mapping,
+    )
+    assert cfg_out.cache_tiers[0].quota == gib2 - 1
+    assert q_out == gib2 - 1
+
+    # 5. B-06: Rank-local ValueError during config build raises on every rank instead of hanging.
+    dist_err = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_err))
+
+    def _run_build_err(rank: int) -> None:
+        err = ValueError("tight rank below live minimum") if rank == 0 else None
+        kv_mod._raise_on_every_rank(
+            err,
+            Mapping(world_size=2, tp_size=2, rank=rank),
+            "Building the KV cache configuration beside model-reserved device buffers",
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(_run_build_err, 0)
+        f1 = pool.submit(_run_build_err, 1)
+        with pytest.raises(ValueError, match="tight rank below live minimum"):
+            f0.result()
+        with pytest.raises(RuntimeError, match="failed on another rank"):
+            f1.result()
+
+
+@pytest.mark.cpu_only
+def test_min_native_gpu_bytes_tie_break_is_order_independent() -> None:
+    """Ensure P-05 equal-size dense/sparse buffer tie-breaks match C++ sorted key order."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _min_native_gpu_bytes
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        BufferConfig,
+        DataRole,
+        GpuCacheTierConfig,
+        LayerId,
+        ReusePolicy,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        KVCacheManagerConfig as KVCacheManagerConfigPy,
+    )
+
+    dense_buf = BufferConfig(role=DataRole("k_dense"), size=4096, is_sparse=False)
+    sparse_buf = BufferConfig(role=DataRole("k_sparse"), size=4096, is_sparse=True)
+
+    def _cfg(order_a: list[BufferConfig], order_b: list[BufferConfig]) -> KVCacheManagerConfigPy:
+        return KVCacheManagerConfigPy(
+            tokens_per_block=32,
+            cache_tiers=[GpuCacheTierConfig(quota=16 << 20)],
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=LayerId(0),
+                    buffers=order_a,
+                    sliding_window_size=32,
+                    num_sink_tokens=0,
+                    reuse_policy=ReusePolicy.REQUIRED,
+                ),
+                AttentionLayerConfig(
+                    layer_id=LayerId(1),
+                    buffers=order_b,
+                    sliding_window_size=64,
+                    num_sink_tokens=0,
+                    reuse_policy=ReusePolicy.REQUIRED,
+                ),
+            ],
+            regions=[],
+            constraints=[],
+            max_util_for_resume=1.0,
+            commit_min_snapshot=False,
+        )
+
+    gran = 2 << 20
+    # Reversed buffer declaration order across the two lifecycles must still coalesce identically.
+    bytes_same = _min_native_gpu_bytes(_cfg([dense_buf, sparse_buf], [dense_buf, sparse_buf]), gran)
+    bytes_rev = _min_native_gpu_bytes(_cfg([dense_buf, sparse_buf], [sparse_buf, dense_buf]), gran)
+    assert bytes_same == gran
+    assert bytes_rev == bytes_same

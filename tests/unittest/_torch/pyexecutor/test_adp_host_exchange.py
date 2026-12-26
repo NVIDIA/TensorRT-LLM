@@ -79,6 +79,7 @@ def _make_runner(dist, max_batch=64, dummy_ok=True, rank=0):
     runner = object.__new__(CUDAGraphRunner)
     runner.enabled = True
     runner.padding_enabled = True
+    runner._capture_allowed = False
     runner.max_supported_batch_size = max_batch
     runner.enable_encoder_decoder_mixed_cuda_graph = False
     runner.config = SimpleNamespace(
@@ -160,7 +161,6 @@ def test_agreed_replay_counts_skip_one_collective_and_are_consumed(variant: str)
         runner.config.skip_adp_count_gather = True
         runner.config.enable_in_graph_sampling = True
         runner.config.sampling_variants = None
-        runner._capture_allowed = False
         runner._capture_sample_type = None
         runner._capture_variants = (None, None)
         runner.supported_batch_sizes = [4]

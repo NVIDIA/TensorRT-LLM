@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -16,9 +18,13 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
+from ..rubin_tcgen05 import is_sm107
+
 MAX_TOPK = 32
 #: Rows up to which the logits come from ``_router_partials`` instead of cuBLAS.
 MAX_GEMV_ROWS = 128
+# Diagnostic A/B threshold (defaults to 128 rows on SM107; override to profile 212-SM GEMV router vs cuBLAS).
+_SM107_MAX_GEMV_ROWS = int(os.environ.get("TLLM_SHORTCUT_SM107_ROUTER_MAX_GEMV_ROWS", "128"))
 _BLOCK_E = 16
 _BLOCK_K = 128
 _ENABLE_PDL = get_env_enable_pdl()
@@ -134,17 +140,35 @@ def _splits(hidden: int) -> int:
     return max(1, min(8, hidden // 512))
 
 
+def _sm107_router_config(rows: int, hidden: int, experts: int) -> tuple[int, int, int]:
+    """Return 212-SM tuned ``(splits, block_e, num_stages)`` for SM107 ``_router_partials``."""
+    if 16 < rows <= 64:
+        block_e = 32 if experts % 32 == 0 else _BLOCK_E
+        return max(1, min(8, hidden // 512)), block_e, 4
+    if rows <= 16:
+        block_e = _BLOCK_E if experts % _BLOCK_E == 0 else (32 if experts % 32 == 0 else _BLOCK_E)
+        e_blocks = max(1, experts // block_e)
+        max_splits = max(1, 212 // e_blocks)
+        return max(1, min(max_splits, hidden // 256)), block_e, 4
+    block_e = 32 if experts % 32 == 0 else _BLOCK_E
+    return max(1, min(12, hidden // 512)), block_e, 3
+
+
 def router_partials(
     x: torch.Tensor, w: torch.Tensor, *, enable_pdl: bool = _ENABLE_PDL
 ) -> torch.Tensor:
     """Compute ``[SPLITS, rows, E]`` FP32 partial logits of ``x @ w.T``."""
     rows, hidden = x.shape
     experts = w.shape[0]
-    splits = _splits(hidden)
+    if is_sm107(x.device):
+        splits, block_e, num_stages = _sm107_router_config(rows, hidden, experts)
+    else:
+        splits = _splits(hidden)
+        block_e = 32 if experts % 32 == 0 else _BLOCK_E
+        num_stages = 4
     part = torch.empty((splits, rows, experts), dtype=torch.float32, device=x.device)
     k_per_split = triton.cdiv(triton.cdiv(hidden, splits), _BLOCK_K) * _BLOCK_K
     block_t = max(16, triton.next_power_of_2(rows))
-    block_e = 32 if experts % 32 == 0 else _BLOCK_E
     _router_partials[(experts // block_e, splits)](
         x,
         w,
@@ -160,7 +184,7 @@ def router_partials(
         BLOCK_K=_BLOCK_K,
         USE_PDL=enable_pdl,
         num_warps=4,
-        num_stages=4,
+        num_stages=num_stages,
         launch_pdl=enable_pdl,
     )
     return part
@@ -240,8 +264,24 @@ def fused_router_launch(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute ``(weights, ids)`` for ``routing_weights(x @ router, bias, topk, scale)``."""
     x_c = x.contiguous()
-    if x_c.shape[0] <= MAX_GEMV_ROWS:
+    max_gemv = _SM107_MAX_GEMV_ROWS if is_sm107(x_c.device) else MAX_GEMV_ROWS
+    if x_c.shape[0] <= max_gemv:
         part = router_partials(x_c, router.t(), enable_pdl=enable_pdl)
     else:
         part = cublas_mm(x_c, router, out_dtype=torch.float32).unsqueeze(0)
     return select_experts(part, bias, topk, scale, enable_pdl=enable_pdl)
+
+
+def fused_router(
+    x: torch.Tensor,
+    router: torch.Tensor,
+    bias: torch.Tensor,
+    topk: int,
+    scale: float,
+    *,
+    enable_pdl: bool = _ENABLE_PDL,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return ``(weights, ids)`` when ``supports_fused_router`` holds, else ``None``."""
+    if not supports_fused_router(x, router, bias, topk):
+        return None
+    return fused_router_launch(x, router, bias, topk, scale, enable_pdl=enable_pdl)

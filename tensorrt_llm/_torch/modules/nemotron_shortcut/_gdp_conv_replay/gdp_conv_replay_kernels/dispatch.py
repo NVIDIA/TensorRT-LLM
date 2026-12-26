@@ -8740,7 +8740,11 @@ def device_arch(device):
 
 @functools.cache
 def _arch_of_index(index):
-    return "sm_103" if tuple(torch.cuda.get_device_capability(index)) == (10, 3) else "sm_100"
+    return (
+        "sm_103"
+        if tuple(torch.cuda.get_device_capability(index)) in ((10, 3), (10, 7))
+        else "sm_100"
+    )
 
 
 @dataclass(frozen=True)

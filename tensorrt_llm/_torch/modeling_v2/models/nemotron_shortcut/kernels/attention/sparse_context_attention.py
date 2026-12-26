@@ -1239,7 +1239,10 @@ def _compile(heads: int, head_dim: int, options: tuple):
 def compiled(heads: int, head_dim: int, **config):
     """Compile and cache the kernel for this head geometry and effective options."""
     opts = {**DEFAULT_CONFIG, **config}
-    opts["use_pdl"] = bool(opts["use_pdl"] and get_env_enable_pdl())
+    if "use_pdl" not in config:
+        opts["use_pdl"] = bool(opts["use_pdl"] and get_env_enable_pdl())
+    else:
+        opts["use_pdl"] = bool(opts["use_pdl"])
     return _compile(heads, head_dim, tuple(sorted(opts.items())))
 
 

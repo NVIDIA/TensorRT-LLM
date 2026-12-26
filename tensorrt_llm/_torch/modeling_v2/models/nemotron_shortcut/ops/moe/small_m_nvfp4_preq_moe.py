@@ -39,7 +39,7 @@ def _dequantize_linear_nvfp4(x_q: torch.Tensor, x_sf: torch.Tensor) -> torch.Ten
 class SmallMNvfp4PreQMoe(OpWrapper):
     """Run persistent swap-AB NVFP4 routed experts on pre-quantized tokens up to 256 rows."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="single-token pre-quantized DEP4 decode",

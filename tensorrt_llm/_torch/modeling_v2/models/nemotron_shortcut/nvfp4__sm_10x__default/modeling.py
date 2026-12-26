@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -11,11 +12,22 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._utils import is_blackwell_datacenter
 
 from ..decoder import ShortcutDecoder, ShortcutForCausalLM, bind_projection
+from ..ops.gemm.nvfp4_fi_gemm import nvfp4_fi_gemm_device_supported
 from ..ops.moe.nvfp4_fused_moe import _F32_MAX_RECIP_NORMAL, _F32_MIN_NORMAL
-from .ops import Nvfp4Projection, fused_nvfp4_experts, grouped_quantized_experts
+from .ops import (
+    Fp8Projection,
+    Nvfp4Projection,
+    fused_nvfp4_experts,
+    grouped_quantized_experts,
+    make_merged_fp8_outputs,
+    nvfp4_low_m_available,
+    quant_plan,
+    warm_nvfp4_relu2_table,
+)
 from .weights import load, plan_weights
 
 
@@ -26,6 +38,12 @@ class Nvfp4Decoder(ShortcutDecoder):
         self.nvfp4_kv = self.quant_config.quant_mode.has_fp4_kv_cache()
         self.weight_manifest, self.logical_shapes, self.projections = plan_weights(model_config)
         super().__init__(model_config)
+        # Batch-invariant runs keep one kernel for every row count. Context-only
+        # disaggregated servers run only prefills and skip decode-row autotuning.
+        ctx_only = os.getenv("TRTLLM_DISAGG_ROLE") == "context"
+        self.nvfp4_low_m = not self.batch_invariant and not ctx_only and nvfp4_low_m_available()
+        self.merge_fp8_inputs = not self.batch_invariant and not ctx_only
+        self.enable_pdl = bool(get_env_enable_pdl())
 
     def _declare_matrix(
         self,
@@ -47,8 +65,22 @@ class Nvfp4Decoder(ShortcutDecoder):
         if name not in self.projections:
             return super()._matrix_view(name)
         parts = [part.view(self.w) for part in self.projections[name]]
+        for part in parts:
+            if isinstance(part, Nvfp4Projection) and part.weight.dim() == 2:
+                part.low_m = self.nvfp4_low_m
+                part.high_m_preq = self.nvfp4_low_m and ("shared" not in name)
+                part.deterministic = self.batch_invariant
+                part.enable_pdl = self.enable_pdl
+                part.fi_gemm_eligible = nvfp4_fi_gemm_device_supported(part.weight.device)
         view = parts[0] if len(parts) == 1 else parts
         return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view
+
+    def build_layer_views(self) -> None:
+        super().build_layer_views()
+        if self.nvfp4_low_m and self.w:
+            dev = next(iter(self.w.values())).device
+            if dev.type == "cuda":
+                warm_nvfp4_relu2_table(self.clamp, dev)
 
     def _declare_attention(
         self,
@@ -66,9 +98,76 @@ class Nvfp4Decoder(ShortcutDecoder):
         if self.nvfp4_kv:
             views["kv_scales"] = self.w[prefix + "kv_scales"]
             views["inv_kv_scales"] = self.w[prefix + "inv_kv_scales"]
+        self._merge_input_projections(views)
         return views
 
-    def _moe_views(self, prefix: str) -> dict:
+    def _merge_input_projections(self, views: dict[str, Any]) -> None:
+        """Merge FP8 QKV and index projections when they share one input scale."""
+        if not self.merge_fp8_inputs:
+            return
+        qkv_bound, idx_bound = views.get("qkv"), views.get("idx")
+        qkv_parts = self._fp8_parts(qkv_bound)
+        idx_parts = self._fp8_parts(idx_bound)
+        if not qkv_parts or not idx_parts:
+            return
+        parts = qkv_parts + idx_parts
+        scale = parts[0].input_scale
+        if not all(torch.equal(part.input_scale, scale) for part in parts[1:]):
+            return
+        merged_qkv, merged_idx = make_merged_fp8_outputs(qkv_parts, idx_parts)
+        views["qkv"] = bind_projection(merged_qkv)
+        views["idx"] = bind_projection(merged_idx)
+
+    @staticmethod
+    def _fp8_parts(bound: Any) -> list[Fp8Projection] | None:
+        kw = getattr(bound, "keywords", None)
+        if not isinstance(kw, dict):
+            return None
+        if "parts" in kw:
+            out: list[Fp8Projection] = []
+            for p in kw["parts"]:
+                pkw = getattr(p, "keywords", None)
+                w = pkw.get("weight") if isinstance(pkw, dict) else None
+                if not isinstance(w, Fp8Projection):
+                    return None
+                out.append(w)
+            return out
+        w = kw.get("weight")
+        return [w] if isinstance(w, Fp8Projection) else None
+
+    def _mlp(
+        self,
+        x: torch.Tensor,
+        up: Any,
+        down: Any,
+        tp_reduce: Callable[[torch.Tensor], torch.Tensor],
+        layer: int | None = None,
+        lora_params: Any = None,
+        *,
+        x_q: Any = None,
+        plan_down: Any = None,
+    ) -> torch.Tensor:
+        up_kw = getattr(up, "keywords", None)
+        up_weight = up_kw.get("weight") if isinstance(up_kw, dict) else up
+        if self.nvfp4_low_m and not lora_params and isinstance(up_weight, Nvfp4Projection):
+            h, h_q = up_weight.apply(x, quantized=x_q, relu2_clamp=self.clamp, plan=plan_down)
+            return tp_reduce(self._adapted_mm(h, down, "down", layer, lora_params, quantized=h_q))
+        return super()._mlp(
+            x,
+            up,
+            down,
+            tp_reduce,
+            layer,
+            lora_params,
+            x_q=x_q,
+            plan_down=plan_down,
+        )
+
+    def _quant_plan(self, *consumers: Any) -> Any:
+        # Batch-invariant runs keep the separate quantizers at their fixed launch shapes.
+        return None if self.batch_invariant else quant_plan(consumers)
+
+    def _moe_views(self, prefix: str) -> dict[str, Any]:
         views = super()._moe_views(prefix)
         up, down = views["experts_up"], views["experts_down"]
         placement = views.get("placement")
@@ -101,6 +200,10 @@ class Nvfp4Decoder(ShortcutDecoder):
                 batch_invariant=self.batch_invariant
                 or self.model_config.moe_disable_finalize_fusion,
             )
+        else:
+            views["use_nvfp4_ag"] = False
+            if not isinstance(up, torch.Tensor):
+                views["expert_op"] = grouped_quantized_experts
         return views
 
     _grouped_experts = staticmethod(grouped_quantized_experts)

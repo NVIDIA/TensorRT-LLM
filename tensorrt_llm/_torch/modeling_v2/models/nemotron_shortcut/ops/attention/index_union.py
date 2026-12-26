@@ -48,7 +48,7 @@ def _validate_mtp_union_smem(
 class MtpUnionSmem(OpWrapper):
     """Compute O(1)-in-seqlen sorted union and compact uint8 row masks for ``1 <= w <= 4`` rows/req."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="MTP width-3 decode verify union with compact uint8 mask",
@@ -154,7 +154,7 @@ def mtp_union_smem(
 class SortRowsSmem(OpWrapper):
     """Sort single-row selection tiles directly in SMEM, padding invalid slots with ``-1``."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -263,7 +263,7 @@ class IndexUnion(OpWrapper):
     ``expand=True`` to omit the unused scratch buffer.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

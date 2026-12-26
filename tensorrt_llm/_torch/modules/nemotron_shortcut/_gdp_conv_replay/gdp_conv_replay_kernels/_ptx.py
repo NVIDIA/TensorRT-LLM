@@ -19,7 +19,7 @@ Most are NVVM dialect ops or LLVM NVVM intrinsics. This is the only module with 
 
 from __future__ import annotations
 
-from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm, vector
 from cutlass.cutlass_dsl import T as IRT
@@ -80,8 +80,22 @@ def _pack(convert, element, lo, hi, rbits, loc, ip):
 
 @dsl_user_op
 def pack_f16x2_rs(lo: Float32, hi: Float32, rbits: Uint32, *, loc=None, ip=None) -> Uint32:
-    """cvt.rs.f16x2.f32 (stochastic rounding, sm_100a / sm_103a): lo rounded with rbits[12:0], hi with rbits[28:16]."""
-    return _pack(nvvm.convert_f32x2_to_f16x2, Float16, lo, hi, rbits, loc, ip)
+    """Stochastic round f32x2 to f16x2 (sm_100a / sm_103a / sm_107a) using rbits."""
+    r = llvm.inline_asm(
+        IRT.i32(),
+        [
+            Float32(hi).ir_value(loc=loc, ip=ip),
+            Float32(lo).ir_value(loc=loc, ip=ip),
+            Uint32(rbits).ir_value(loc=loc, ip=ip),
+        ],
+        "cvt.rs.f16x2.f32 $0, $1, $2, $3;",
+        "=r,f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(r)
 
 
 @dsl_user_op
@@ -92,9 +106,22 @@ def pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
 
 @dsl_user_op
 def pack_bf16x2_rs(lo: Float32, hi: Float32, rbits: Uint32, *, loc=None, ip=None) -> Uint32:
-    """cvt.rs.bf16x2.f32 (stochastic rounding, sm_100a / sm_103a): lo rounded with rbits[15:0], hi with rbits[31:16]
-    (16 dropped mantissa bits per value)."""
-    return _pack(nvvm.convert_f32x2_to_bf16x2, BFloat16, lo, hi, rbits, loc, ip)
+    """Stochastic round f32x2 to bf16x2 (sm_100a / sm_103a / sm_107a) using rbits."""
+    r = llvm.inline_asm(
+        IRT.i32(),
+        [
+            Float32(hi).ir_value(loc=loc, ip=ip),
+            Float32(lo).ir_value(loc=loc, ip=ip),
+            Uint32(rbits).ir_value(loc=loc, ip=ip),
+        ],
+        "cvt.rs.bf16x2.f32 $0, $1, $2, $3;",
+        "=r,f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(r)
 
 
 @dsl_user_op
@@ -238,12 +265,15 @@ def log_alpha_of(
             Float32(dt_bias).ir_value(loc=loc, ip=ip),
             Float32(a_log).ir_value(loc=loc, ip=ip),
         ],
-        "{ .reg .b32 z, m, e, s, t, k, i, u, p, lg, sp; .reg .pred p2, p3, p5, p6; "
+        "{ .reg .b32 z, m, e, s, t, k, i, u, p, lg, sp, du, r; .reg .pred p2, p3, p5, p6; "
         "add.rn.f32 z, $1, $2; min.f32 m, z, 0f41A00000; mul.rn.f32 m, m, 0f3FB8AA3B; ex2.approx.f32 e, m; "
-        "add.rn.f32 s, e, 0f3F800000; "
+        "add.rn.f32 s, e, 0f3F800000; sub.rn.f32 du, s, 0f3F800000; "
         + _LOGF
-        + "setp.gt.f32 p5, z, 0f41A00000; setp.eq.f32 p6, s, 0f00000000; selp.f32 lg, 0fFF800000, lg, p6; "
-        "selp.f32 sp, z, lg, p5; mul.rn.f32 e, $3, 0f3FB8AA3B; ex2.approx.f32 e, e; sub.rn.f32 e, 0f00000000, e; "
+        + "setp.eq.f32 p6, s, 0f00000000; selp.f32 lg, 0fFF800000, lg, p6; "
+        "div.full.f32 r, e, du; mul.rn.f32 lg, lg, r; "
+        "setp.eq.f32 p6, du, 0f00000000; selp.f32 lg, e, lg, p6; "
+        "setp.gt.f32 p5, z, 0f41A00000; selp.f32 sp, z, lg, p5; "
+        "mul.rn.f32 e, $3, 0f3FB8AA3B; ex2.approx.f32 e, e; sub.rn.f32 e, 0f00000000, e; "
         + (
             "mul.rn.f32 $0, e, sp; }"
             if clamp is None
@@ -302,14 +332,17 @@ def log_alpha_bf16_half(
             Uint32(dt_bias).ir_value(loc=loc, ip=ip),
             Uint32(a_log).ir_value(loc=loc, ip=ip),
         ],
-        "{ .reg .b16 h0, h1; .reg .f32 z, m, e, s, t, k, u, p, lg, sp; .reg .b32 i, si, ui; "
+        "{ .reg .b16 h0, h1; .reg .f32 z, m, e, s, t, k, u, p, lg, sp, du, r; .reg .b32 i, si, ui; "
         ".reg .pred p2, p3, p5, p6; mov.b32 {h0, h1}, $1; "
         f"cvt.f32.bf16 z, h{half}; "
         + "add.rn.f32 z, z, $2; min.f32 m, z, 0f41A00000; mul.rn.f32 m, m, 0f3FB8AA3B; ex2.approx.f32 e, m; "
-        "add.rn.f32 s, e, 0f3F800000; "
+        "add.rn.f32 s, e, 0f3F800000; sub.rn.f32 du, s, 0f3F800000; "
         + _LOGF_TYPED
-        + "setp.gt.f32 p5, z, 0f41A00000; setp.eq.f32 p6, s, 0f00000000; selp.f32 lg, 0fFF800000, lg, p6; "
-        "selp.f32 sp, z, lg, p5; mul.rn.f32 e, $3, 0f3FB8AA3B; ex2.approx.f32 e, e; sub.rn.f32 e, 0f00000000, e; "
+        + "setp.eq.f32 p6, s, 0f00000000; selp.f32 lg, 0fFF800000, lg, p6; "
+        "div.full.f32 r, e, du; mul.rn.f32 lg, lg, r; "
+        "setp.eq.f32 p6, du, 0f00000000; selp.f32 lg, e, lg, p6; "
+        "setp.gt.f32 p5, z, 0f41A00000; selp.f32 sp, z, lg, p5; "
+        "mul.rn.f32 e, $3, 0f3FB8AA3B; ex2.approx.f32 e, e; sub.rn.f32 e, 0f00000000, e; "
         "mul.rn.f32 e, e, sp; "
         + ("" if clamp is None else f"max.f32 e, e, {f32_imm(-clamp)}; ")
         + "mov.b32 $0, e; }",

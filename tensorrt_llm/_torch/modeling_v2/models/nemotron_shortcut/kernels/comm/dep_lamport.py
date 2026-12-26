@@ -45,6 +45,7 @@ escaped identically across ranks:
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -58,6 +59,22 @@ from tensorrt_llm._torch.kernels.nvfp4_quant import _e2m1x2
 from tensorrt_llm._torch.kernels.nvfp4_quant import _rcp_approx_ftz as _rcp_approx
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm.logger import logger
+
+from ..dense.aten_reduce import VECTOR as _RUBIN_VEC
+from ..rubin_tcgen05 import is_sm107
+from .rubin_dep_lamport import (
+    _ag_v2_split_and_block,
+    _compile_dep_ragged_sc_ag_nvfp4,
+    _compile_dep_ragged_sc_rs_bf16_rmsnorm,
+    _compile_dep_sc_rs_rmsnorm,
+    _nvls_poll_block,
+    build_rubin_dep_ragged_sc_ag,
+    build_rubin_dep_ragged_sc_rs_bf16,
+    build_rubin_dep_sc_rings,
+    rubin_dep_allgather_ragged_nvfp4,
+    rubin_dep_reducescatter_ragged_bf16_rmsnorm,
+    rubin_dep_reducescatter_rmsnorm,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers
@@ -100,6 +117,11 @@ _STATE_OWN_END_BASE_C = tl.constexpr(_STATE_OWN_END_BASE)
 
 # Negative quiet NaN in FP32 / high half of BF16x2 & FP16x2 / byte 3 of FP8x4; lossless in NVFP4.
 SENTINEL = 0xFFC08000
+
+# Diagnostic A/B switches (default on): enable SM107 1-hop self-clean ragged AG and BF16 RS rings.
+_RUBIN_RAGGED_SC_AG = os.environ.get("TLLM_SHORTCUT_RUBIN_RAGGED_SC_AG", "1") == "1"
+_RUBIN_RAGGED_SC_RS_BF16 = os.environ.get("TLLM_SHORTCUT_RUBIN_RAGGED_SC_RS_BF16", "1") == "1"
+
 SENTINEL_I32 = -4161536
 _SENTINEL_C = tl.constexpr(SENTINEL_I32)
 # Flips only the sign bit of the NaN lane (0xFFC08000 -> 0x7FC08000), preserving all finite lanes.
@@ -427,17 +449,19 @@ class DepLamport:
     topk: int
     ag: _Ring
     rs: _Ring
+    rubin_sc: Any = None
 
     def fits_rows(self, rows: int) -> bool:
         return 0 < rows <= self.max_rows
 
     def close(self, mapping: Mapping | None = None) -> None:
-        """Synchronize the ring device and release `PeerBuffers` mappings.
+        """Synchronize the ring device and release `PeerBuffers` and self-clean mappings.
 
         In-process teardown keeps `IpcMemory`'s per-rank close/free order until `IpcMemory`
         supports two-phase collective unmap-before-free release.
         """
-        _close_rings((self.ag, self.rs), mapping=mapping)
+        sc = (self.rubin_sc.ag, self.rubin_sc.rs) if self.rubin_sc is not None else ()
+        _close_rings((self.ag, self.rs, *sc), mapping=mapping)
 
 
 def _build_ring(
@@ -1164,6 +1188,12 @@ def _launch_reducescatter_rmsnorm(
 ):
     total_rows, lat = mixed.shape
     assert mixed.dtype == torch.float32 and lat == lam.latent and total_rows % lam.world == 0
+    own_rows_chk = total_rows // lam.world
+    assert lam.fits_rows(own_rows_chk) and lat % 64 == 0
+    if warmup_specs is None and lam.rubin_sc is not None and lam.rubin_sc.rs is not None:
+        return rubin_dep_reducescatter_rmsnorm(
+            mixed, norm_weight, eps, lam.rubin_sc.rs, quant_kind=quant_kind, scale=scale
+        )
     assert lat > 0 and lat % 64 == 0
     mixed = mixed.contiguous()
     norm_weight = norm_weight.contiguous()
@@ -1365,6 +1395,8 @@ class DepLamportRagged:
     ag: _Ring
     rs: _Ring | None = None
     max_rs_rank_rows: int = 0
+    rubin_rs_bf16: Any = None
+    rubin_ag: Any = None
 
     def fits_sizes(self, sizes: list[int]) -> bool:
         if (
@@ -1377,17 +1409,17 @@ class DepLamportRagged:
         return total <= self.max_total_rows and max(sizes) <= self.max_rank_rows
 
     def fits_rs_sizes(self, sizes: list[int]) -> bool:
-        if self.rs is None or not self.fits_sizes(sizes):
+        if (self.rs is None and self.rubin_rs_bf16 is None) or not self.fits_sizes(sizes):
             return False
         return max(sizes) <= self.max_rs_rank_rows
 
     def close(self, mapping: Mapping | None = None) -> None:
-        """Synchronize the ring device and release `PeerBuffers` mappings.
+        """Synchronize the ring device and release `PeerBuffers` and self-clean mappings.
 
         In-process teardown keeps `IpcMemory`'s per-rank close/free order until `IpcMemory`
         supports two-phase collective unmap-before-free release.
         """
-        _close_rings((self.ag, self.rs), mapping=mapping)
+        _close_rings((self.ag, self.rs, self.rubin_ag, self.rubin_rs_bf16), mapping=mapping)
 
 
 @triton.jit(
@@ -2007,9 +2039,27 @@ def _launch_reducescatter_ragged_rmsnorm(
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ):
     total_rows, lat = mixed.shape
-    assert lam.rs is not None and lam.fits_rs_sizes(sizes)
+    assert lam.fits_rs_sizes(sizes)
     assert mixed.dtype == torch.float32 and lat == lam.latent and total_rows == sum(sizes)
     assert lat > 0 and lat % 64 == 0
+    if (
+        wire_bf16
+        and warmup_specs is None
+        and lam.rubin_rs_bf16 is not None
+        and max(sizes) <= lam.rubin_rs_bf16.max_rows
+    ):
+        rs_ctas = 848 if max(sizes) >= 4096 else 424
+        return rubin_dep_reducescatter_ragged_bf16_rmsnorm(
+            mixed,
+            sizes,
+            norm_weight,
+            eps,
+            lam.rubin_rs_bf16,
+            quant_kind=quant_kind,
+            scale=scale,
+            max_ctas=rs_ctas,
+        )
+    assert lam.rs is not None
     mixed = mixed.contiguous()
     norm_weight = norm_weight.contiguous()
     s0 = sizes[0]
@@ -2355,6 +2405,15 @@ def _launch_allgather_ragged_nvfp4(
     assert latent.dtype == torch.bfloat16 and lat == lam.latent and lat % 64 == 0 and topk <= 32
     assert ids.dtype == torch.int32 and ids.shape == (rows, topk) and topk == lam.topk
     assert weights.dtype == torch.float32 and weights.shape == (rows, topk)
+    if (
+        warmup_specs is None
+        and lam.rubin_ag is not None
+        and lat % 256 == 0
+        and max(sizes) <= lam.rubin_ag.max_rows
+    ):
+        return rubin_dep_allgather_ragged_nvfp4(
+            latent, inv_scale_1, ids, weights, sizes, lam.rubin_ag
+        )
     latent = latent.contiguous()
     ids = ids.contiguous()
     weights = weights.contiguous()
@@ -2454,7 +2513,7 @@ def build_dep_lamport_ragged(
     with _cuda_device_ctx(device):
         ag = None
         rs = None
-        max_rs_rank = min(max_rank_rows, max_total_rows, 8192)
+        max_rs_rank = min(max_rank_rows, max_total_rows, 16384)
         alloc_ok = False
         try:
             max_ag_words = max_total_rows * (latent // 2 + 2 * topk) + world
@@ -2482,6 +2541,40 @@ def build_dep_lamport_ragged(
         if not all_rs:
             _close_rings((rs,), mapping=mapping)
             rs = None
+        rubin_ag = None
+        rubin_rs_bf16 = None
+        if is_sm107(device):
+            if _RUBIN_RAGGED_SC_AG and latent % 256 == 0 and topk <= 32:
+                rubin_ag = build_rubin_dep_ragged_sc_ag(
+                    mapping, latent, topk, min(max_rank_rows, 16384), device
+                )
+            if _RUBIN_RAGGED_SC_RS_BF16 and latent % 64 == 0:
+                rubin_rs_bf16 = build_rubin_dep_ragged_sc_rs_bf16(
+                    mapping, latent, min(max_rank_rows, 16384), device
+                )
+            if not all(dist.tp_allgather(rubin_ag is not None)):
+                _close_rings((rubin_ag,), mapping=mapping)
+                rubin_ag = None
+            if not all(dist.tp_allgather(rubin_rs_bf16 is not None)):
+                _close_rings((rubin_rs_bf16,), mapping=mapping)
+                rubin_rs_bf16 = None
+            if rubin_ag is not None:
+                ag_nvls = rubin_ag.mc_ptr != 0
+                ag_ctas = 636 if ag_nvls else 424
+                for pr in (1, 64, 256, 4096):
+                    rs_v, blk_v = _ag_v2_split_and_block(latent, topk, pr, max_ctas=ag_ctas)
+                    _compile_dep_ragged_sc_ag_nvfp4(
+                        latent, topk, world, rs_v, blk_v, ag_ctas, use_nvls=ag_nvls
+                    )
+            if rubin_rs_bf16 is not None:
+                rs_blk = _nvls_poll_block(latent, _RUBIN_VEC)
+                for qk in (0, 1, 2):
+                    _compile_dep_ragged_sc_rs_bf16_rmsnorm(latent, world, rs_blk, 424, qk)
+                    _compile_dep_ragged_sc_rs_bf16_rmsnorm(latent, world, rs_blk, 848, qk)
+        eff_rs_rows = max(
+            max_rs_rank if rs is not None else 0,
+            rubin_rs_bf16.max_rows if rubin_rs_bf16 is not None else 0,
+        )
         lam = DepLamportRagged(
             rank=rank,
             world=world,
@@ -2491,7 +2584,9 @@ def build_dep_lamport_ragged(
             topk=topk,
             ag=ag,
             rs=rs,
-            max_rs_rank_rows=max_rs_rank if rs is not None else 0,
+            max_rs_rank_rows=eff_rs_rows,
+            rubin_rs_bf16=rubin_rs_bf16,
+            rubin_ag=rubin_ag,
         )
 
         def _prepare_warmup(specs: list[_WarmupSpec]) -> None:
@@ -2599,6 +2694,21 @@ def build_dep_lamport(
         if not all(dist.tp_allgather(alloc_ok)) or ag is None or rs is None:
             _close_rings((ag, rs), mapping=mapping)
             return None
+        rubin_sc = (
+            build_rubin_dep_sc_rings(mapping, latent, topk, max_rows, device)
+            if is_sm107(device)
+            else None
+        )
+        sc_ok = rubin_sc is not None and rubin_sc.rs is not None
+        if not all(dist.tp_allgather(sc_ok)):
+            if rubin_sc is not None:
+                _close_rings((rubin_sc.ag, rubin_sc.rs), mapping=mapping)
+                rubin_sc = None
+        if rubin_sc is not None and rubin_sc.rs is not None:
+            rs_blk = _nvls_poll_block(latent, _RUBIN_VEC)
+            for cap in (128, 192, 212):
+                for qk in (0, 1, 2):
+                    _compile_dep_sc_rs_rmsnorm(latent, world, rs_blk, cap, qk, False)
         lam = DepLamport(
             rank=rank,
             world=world,
@@ -2607,6 +2717,7 @@ def build_dep_lamport(
             topk=topk,
             ag=ag,
             rs=rs,
+            rubin_sc=rubin_sc,
         )
 
         def _prepare_warmup(specs: list[_WarmupSpec]) -> None:

@@ -307,6 +307,20 @@ def fast_causal_conv1d_fwd(
         longest_val = longest
     if n == 0 or c == 0 or raw.shape[0] == 0 or longest_val == 0:
         return True
+    from .rubin_gdp_conv_prefill import rubin_gdp_conv1d_prefill
+
+    if rubin_gdp_conv1d_prefill(
+        raw,
+        weight,
+        conv_state,
+        offsets,
+        slots,
+        resumed,
+        out,
+        longest_val,
+        conv_ring=conv_ring,
+    ):
+        return True
     t_chunk = 64
     n_chunks = max(1, triton.cdiv(longest_val, t_chunk))
     if n * n_chunks > _MAX_CUDA_GRID_Y:

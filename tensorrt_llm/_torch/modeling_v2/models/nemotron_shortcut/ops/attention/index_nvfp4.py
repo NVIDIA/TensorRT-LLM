@@ -7,7 +7,7 @@ Each page of ``TPB`` tokens stores a structure-of-arrays layout inside one conti
   - bytes ``[0, TPB * D // 2)``: packed E2M1 nibbles ``[TPB, D // 2]`` uint8 (even in low nibble)
   - bytes ``[TPB * D // 2, TPB * (D // 2 + D // 16))``: E4M3 scales ``[TPB, D // 16]`` uint8
 
-``IndexScoresNvfp4`` executes the SM100/SM103 ``tcgen05.mma.kind::mxf4nvf4`` CuTe DSL kernel.
+``IndexScoresNvfp4`` executes the SM100/SM103/SM107 ``tcgen05.mma.kind::mxf4nvf4`` CuTe DSL kernel.
 The kernel quantizes aligned BF16 query rows online to NVFP4 with unit global scale.
 """
 
@@ -16,6 +16,10 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
+    NVFP4_INDEX_KEY_DIMS,
+    NVFP4_INDEX_KEY_TOKENS_PER_BLOCK,
+)
 
 from ...kernels.attention.index_nvfp4 import _index_key_store_nvfp4_kernel
 
@@ -23,8 +27,8 @@ _TCGEN05_SCORES_FN = None
 _DEVICE_CAPS: dict[int, tuple[int, int]] = {}
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_SUPPORTED_SCORE_DIMS = (64, 128, 256)
-_SUPPORTED_SCORE_TPB = (32, 64, 128)
+_SUPPORTED_SCORE_DIMS = NVFP4_INDEX_KEY_DIMS
+_SUPPORTED_SCORE_TPB = NVFP4_INDEX_KEY_TOKENS_PER_BLOCK
 
 
 def _device_capability(device: torch.device) -> tuple[int, int]:
@@ -287,7 +291,7 @@ class IndexKeyStoreNvfp4(OpWrapper):
     E4M3 scale bytes inside a single ``[num_slots, TPB, 1, D // 2 + D // 16]`` uint8 buffer.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -380,14 +384,14 @@ class IndexKeyStoreNvfp4(OpWrapper):
 
 
 class IndexScoresNvfp4(OpWrapper):
-    """Score causal NVFP4 index keys against BF16 query rows via SM100/SM103 tcgen05.
+    """Score causal NVFP4 index keys against BF16 query rows via SM100/SM103/SM107 tcgen05.
 
     Each tile ``(tile_row0[t], tile_rows[t])`` groups 1 to ``block_m`` consecutive rows from
     one request with non-decreasing ``row_len``. Each cache page uses the single-view SoA byte
     layout written by ``IndexKeyStoreNvfp4``: packed E2M1 nibbles followed by E4M3 scales.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -472,7 +476,7 @@ class IndexScoresNvfp4(OpWrapper):
         block_m: int = 16,
         is_decode: bool | None = None,
     ) -> torch.Tensor:
-        """Compute causal NVFP4 index-key dot products into ``logits`` on SM100/SM103.
+        """Compute causal NVFP4 index-key dot products into ``logits`` on SM100/SM103/SM107.
 
         Args:
             q: ``[N, D]`` 16-byte aligned BF16 query rows with ``D in (64, 128, 256)``.
@@ -501,15 +505,19 @@ class IndexScoresNvfp4(OpWrapper):
             splits,
             block_m,
         )
-        assert q.is_cuda and _device_capability(q.device) in ((10, 0), (10, 3)), (
-            "IndexScoresNvfp4 requires a Blackwell SM100/SM103 CUDA device"
+        assert q.is_cuda and _device_capability(q.device) in ((10, 0), (10, 3), (10, 7)), (
+            "IndexScoresNvfp4 requires a Blackwell SM100/SM103/SM107 CUDA device"
         )
         num_tiles = tile_row0.numel()
         if num_tiles == 0:
             return logits
         d = q.shape[1]
         tile_n = 8 if block_m <= 8 else (16 if block_m <= 16 else (32 if block_m <= 32 else 64))
-        eff_splits = compute_effective_splits(d, tile_n, num_tiles, splits, is_decode=is_decode)
+        eff_splits = (
+            max(1, int(splits))
+            if _device_capability(q.device) == (10, 7)
+            else compute_effective_splits(d, tile_n, num_tiles, splits, is_decode=is_decode)
+        )
         return _tcgen05_scores_fn()(
             q,
             cache,

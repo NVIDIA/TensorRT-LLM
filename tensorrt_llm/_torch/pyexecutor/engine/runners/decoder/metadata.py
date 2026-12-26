@@ -470,6 +470,7 @@ def create_spec_metadata(
     )
     if metadata is not None:
         metadata.samples_from_vocab_shards = config.samples_from_vocab_shards
+        metadata.samples_greedy_from_vocab_shards = config.samples_greedy_from_vocab_shards
         listed = getattr(config.cuda_graph_config, "sampling_variants", None)
         metadata.greedy_graphs = listed is None or "greedy" in listed
         metadata.shard_temperature_only_graphs = listed is None or "temperature_only" in listed
@@ -523,11 +524,14 @@ def update_spec_metadata(
 
 
 def samples_from_adp_head_shards(spec_metadata: SpecMetadata | None, mapping: Mapping) -> bool:
-    """Whether attention-DP ranks sample target rows from shards of a shared LM head."""
+    """Whether attention-DP ranks sample target or draft rows from shards of a shared LM head."""
     return (
         mapping.enable_attention_dp
         and spec_metadata is not None
-        and spec_metadata.samples_from_vocab_shards
+        and (
+            spec_metadata.samples_from_vocab_shards
+            or getattr(spec_metadata, "samples_greedy_from_vocab_shards", False)
+        )
     )
 
 
@@ -592,7 +596,7 @@ def sync_group_all_greedy_sample(
     # key reads the flag next -- the stored override only takes effect on
     # the NEXT rescan (populate), which is after key selection.
     spec_metadata.is_all_greedy_sample = spec_metadata.group_all_greedy_sample
-    if shard_sampling:
+    if shard_sampling and spec_metadata.samples_from_vocab_shards:
         spec_metadata.group_all_temperature_only = all(mode & 2 for mode in modes)
         spec_metadata.is_all_temperature_only = (
             spec_metadata.group_all_temperature_only and not spec_metadata.is_all_greedy_sample
