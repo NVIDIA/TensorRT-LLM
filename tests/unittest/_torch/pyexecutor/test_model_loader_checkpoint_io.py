@@ -92,7 +92,9 @@ def test_model_loader_snapshots_final_policy_before_draft_reset(
     weight_loader = checkpoint_loader.weight_loader
     assert isinstance(weight_loader, HfWeightLoader)
     weights = {"model.weight": object()}
-    monkeypatch.setattr(weight_loader, "_load_weights_native", MagicMock(return_value=weights))
+    monkeypatch.setattr(
+        weight_loader, "_load_weights_native", _native_load_mock(weight_loader, weights)
+    )
     monkeypatch.setattr(weight_loader, "_active_communicator", lambda: None)
     monkeypatch.setattr(checkpoint_loader, "get_initialized_weight_mapper", MagicMock())
     monkeypatch.setattr(model_loader_module.torch.cuda, "is_available", lambda: False)
@@ -111,19 +113,20 @@ def test_model_loader_snapshots_final_policy_before_draft_reset(
     def start_read_ahead(*_args: Any, **_kwargs: Any) -> tuple[dict[str, object], Any]:
         status = weight_loader._last_checkpoint_io_status
         if outcome == "fallback":
-            status.selected = "native"
-            status.effective = "native"
+            status.selected = "prefetch"
+            status.effective = "prefetch"
             status.fallback_reason = fallback_reason
             return weights, None
         status.activated = True
         return weights, session
 
     monkeypatch.setattr(weight_loader, "_start_rank_striped_read_ahead", start_read_ahead)
+    selected = {"native": "native", "fallback": "prefetch"}.get(outcome, "read_ahead")
     expected = {
         "requested": requested,
-        "selected": "rank_striped_read_ahead" if activated else "native",
+        "selected": selected,
         "activated": activated,
-        "effective": "rank_striped_read_ahead" if outcome == "activated" else "native",
+        "effective": "native" if outcome == "degraded" else selected,
         "fallback_reason": fallback_reason,
     }
 
@@ -164,8 +167,8 @@ def test_model_loader_snapshots_final_policy_before_draft_reset(
 
 
 @pytest.mark.parametrize("checkpoint_format", ["mistral", "MX"])
-@pytest.mark.parametrize("requested", ["native", "auto", "rank_striped_read_ahead"])
-def test_hf_subclass_disk_loads_report_final_native_policy(
+@pytest.mark.parametrize("requested", ["native", "prefetch", "auto", "read_ahead"])
+def test_hf_subclass_disk_loads_report_final_policy(
     monkeypatch: pytest.MonkeyPatch, checkpoint_format: str, requested: str
 ) -> None:
     checkpoint_loader = construct_checkpoint_loader(
@@ -173,7 +176,7 @@ def test_hf_subclass_disk_loads_report_final_native_policy(
     )
     weight_loader = checkpoint_loader.weight_loader
     assert isinstance(weight_loader, HfWeightLoader)
-    native_load = MagicMock(return_value={})
+    native_load = _native_load_mock(weight_loader, {})
     assert checkpoint_io_policy_metadata(checkpoint_loader, weights_preloaded=False) is None
     monkeypatch.setattr(weight_loader, "_load_weights_native", native_load)
     _record_weight_copies(monkeypatch, [])
@@ -191,14 +194,16 @@ def test_hf_subclass_disk_loads_report_final_native_policy(
     )
 
     native_load.assert_called_once()
+    # Only `native` reads nothing in advance; the other requests use `prefetch`.
+    selected = "native" if requested == "native" else "prefetch"
     assert checkpoint_io_policy == {
         "requested": requested,
-        "selected": "native",
+        "selected": selected,
         "activated": False,
-        "effective": "native",
+        "effective": selected,
         "fallback_reason": fallback_reason,
     }
-    if requested == "native":
+    if requested in ("native", "prefetch"):
         assert fallback_reason is None
     else:
         assert "checkpoint_format='HF'" in fallback_reason
@@ -229,9 +234,7 @@ def test_hf_subclasses_keep_polymorphic_load_weights(
     loader_cls: type[MistralCheckpointLoader] | type[MXCheckpointLoader],
 ) -> None:
     checkpoint_loader = loader_cls.__new__(loader_cls)
-    checkpoint_loader._weight_loader = HfWeightLoader(
-        checkpoint_io_policy="rank_striped_read_ahead"
-    )
+    checkpoint_loader._weight_loader = HfWeightLoader(checkpoint_io_policy="read_ahead")
     weights = {"subclass.weight": object()}
     checkpoint_loader.load_weights = MagicMock(return_value=weights)
     if isinstance(checkpoint_loader, MXCheckpointLoader):
@@ -264,7 +267,7 @@ def test_hf_subclasses_keep_polymorphic_load_weights(
     assert metrics["checkpoint_finalization_seconds"] == 0.0
 
 
-@pytest.mark.parametrize("policy", ["native", "rank_striped_read_ahead"])
+@pytest.mark.parametrize("policy", ["native", "prefetch", "read_ahead"])
 @pytest.mark.parametrize("via_model_loader", [False, True])
 def test_context_only_loading_keeps_unused_checkpoint_tensors_lazy(
     monkeypatch: pytest.MonkeyPatch, policy: str, via_model_loader: bool
@@ -340,9 +343,12 @@ def test_full_model_loading_retains_existing_checkpoint_reader(
     )
 
     assert call_load_weights.call_args.args[1] is expected
-    eager_load.assert_called_once_with("/checkpoint", mapping, False, model=model)
+    # The default policy is `prefetch`.
+    eager_load.assert_called_once_with(
+        "/checkpoint", mapping, False, _allow_prefetch=True, model=model
+    )
     lazy_load.assert_not_called()
-    # A native read is timed as preparation, with nothing to finalize.
+    # A read outside a weight session is timed as preparation, with nothing to finalize.
     assert metrics["checkpoint_preparation_seconds"] > 0
     assert metrics["checkpoint_finalization_seconds"] == 0.0
 
@@ -387,11 +393,12 @@ def test_context_only_flag_preserves_custom_checkpoint_loader(
     lazy_load.assert_not_called()
 
 
+# "rank_striped_read_ahead" is another name for "read_ahead".
 @pytest.mark.parametrize(
-    "requested", [CheckpointIOPolicy.AUTO, CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD]
+    "requested", [CheckpointIOPolicy.AUTO, CheckpointIOPolicy.READ_AHEAD, "rank_striped_read_ahead"]
 )
 def test_construct_checkpoint_loader_selects_rank_striped_for_builtin_hf(
-    requested: CheckpointIOPolicy,
+    requested: CheckpointIOPolicy | str,
 ) -> None:
     loader = construct_checkpoint_loader(
         None,
@@ -400,31 +407,31 @@ def test_construct_checkpoint_loader_selects_rank_striped_for_builtin_hf(
     )
 
     assert isinstance(loader.weight_loader, HfWeightLoader)
-    assert loader.weight_loader.checkpoint_io_policy == "rank_striped_read_ahead"
+    assert loader.weight_loader.checkpoint_io_policy is CheckpointIOPolicy.READ_AHEAD
     status = loader.weight_loader.last_checkpoint_io_status
-    assert status.requested == requested
-    assert status.selected == "rank_striped_read_ahead"
+    assert status.requested is CheckpointIOPolicy(requested)
+    assert status.selected is CheckpointIOPolicy.READ_AHEAD
 
 
 @pytest.mark.parametrize("requested", list(CheckpointIOPolicy))
 def test_resolve_checkpoint_io_policy_returns_enum(requested: CheckpointIOPolicy) -> None:
     selected, reason = _resolve_checkpoint_io_policy(None, "HF", LoadFormat.AUTO, requested, False)
-    expected = (
-        CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
-        if requested is CheckpointIOPolicy.AUTO
-        else requested
-    )
+    expected = CheckpointIOPolicy.READ_AHEAD if requested is CheckpointIOPolicy.AUTO else requested
     assert selected is expected
     assert reason is None
 
 
 @pytest.mark.parametrize(
-    "policy", [CheckpointIOPolicy.NATIVE, CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD]
+    ("value", "policy"),
+    [
+        ("native", CheckpointIOPolicy.NATIVE),
+        ("prefetch", CheckpointIOPolicy.PREFETCH),
+        ("read_ahead", CheckpointIOPolicy.READ_AHEAD),
+        ("rank_striped_read_ahead", CheckpointIOPolicy.READ_AHEAD),
+    ],
 )
-def test_hf_reader_normalizes_policy_strings(policy: CheckpointIOPolicy) -> None:
-    loader = HfWeightLoader(
-        checkpoint_io_policy=policy.value, requested_checkpoint_io_policy="auto"
-    )
+def test_hf_reader_normalizes_policy_strings(value: str, policy: CheckpointIOPolicy) -> None:
+    loader = HfWeightLoader(checkpoint_io_policy=value, requested_checkpoint_io_policy="auto")
     assert loader.checkpoint_io_policy is policy
     assert loader.last_checkpoint_io_status.requested is CheckpointIOPolicy.AUTO
     assert loader.last_checkpoint_io_status.selected is policy
@@ -432,7 +439,7 @@ def test_hf_reader_normalizes_policy_strings(policy: CheckpointIOPolicy) -> None
 
 def test_hf_reader_policy_error_shows_plain_values() -> None:
     with pytest.raises(
-        ValueError, match=r"one of \('native', 'rank_striped_read_ahead'\), got 'auto'$"
+        ValueError, match=r"one of \('native', 'prefetch', 'read_ahead'\), got 'auto'$"
     ):
         HfWeightLoader(checkpoint_io_policy=CheckpointIOPolicy.AUTO)
 
@@ -879,25 +886,25 @@ def test_construct_checkpoint_loader_falls_back_before_incompatible_request(
     loader = construct_checkpoint_loader(
         None,
         checkpoint_format,
-        checkpoint_io_policy=CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD,
+        checkpoint_io_policy=CheckpointIOPolicy.READ_AHEAD,
         **options,
     )
 
     assert isinstance(loader.weight_loader, HfWeightLoader)
-    assert loader.weight_loader.checkpoint_io_policy == "native"
+    assert loader.weight_loader.checkpoint_io_policy == "prefetch"
     status = loader.weight_loader.last_checkpoint_io_status
-    assert status.requested == "rank_striped_read_ahead"
-    assert status.selected == "native"
+    assert status.requested == "read_ahead"
+    assert status.selected == "prefetch"
     assert reason in status.fallback_reason
     warning.assert_called_once()
-    assert "selected=native" in warning.call_args.args[0]
+    assert "selected=prefetch" in warning.call_args.args[0]
 
 
 def test_construct_checkpoint_loader_preserves_explicit_loader_on_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     provided_loader = HfCheckpointLoader(
-        weight_loader=HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
+        weight_loader=HfWeightLoader(checkpoint_io_policy="read_ahead")
     )
     warning = MagicMock()
     monkeypatch.setattr(model_loader_module.logger, "warning", warning)
@@ -905,15 +912,15 @@ def test_construct_checkpoint_loader_preserves_explicit_loader_on_fallback(
     loader = construct_checkpoint_loader(
         provided_loader,
         "HF",
-        checkpoint_io_policy=CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD,
+        checkpoint_io_policy=CheckpointIOPolicy.READ_AHEAD,
     )
 
     assert loader is provided_loader
     assert isinstance(provided_loader.weight_loader, HfWeightLoader)
-    assert provided_loader.weight_loader.checkpoint_io_policy == "native"
+    assert provided_loader.weight_loader.checkpoint_io_policy == "prefetch"
     status = provided_loader.weight_loader.last_checkpoint_io_status
-    assert status.requested == "rank_striped_read_ahead"
-    assert status.selected == "native"
+    assert status.requested == "read_ahead"
+    assert status.selected == "prefetch"
     assert "explicit checkpoint loader" in status.fallback_reason
     warning.assert_called_once()
     assert "explicit checkpoint loader" in warning.call_args.args[0]
@@ -938,7 +945,7 @@ def test_construct_checkpoint_loader_preserves_explicit_loader_on_fallback(
     active_communicator.assert_not_called()
 
 
-def test_auto_selects_native_for_incompatible_config_without_warning(
+def test_auto_selects_prefetch_for_incompatible_config_without_warning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     warning = MagicMock()
@@ -955,18 +962,18 @@ def test_auto_selects_native_for_incompatible_config_without_warning(
     assert isinstance(loader.weight_loader, HfWeightLoader)
     status = loader.weight_loader.last_checkpoint_io_status
     assert status.requested == "auto"
-    assert status.selected == "native"
+    assert status.selected == "prefetch"
     warning.assert_not_called()
-    assert any("selected=native" in call.args[0] for call in info.call_args_list)
+    assert any("selected=prefetch" in call.args[0] for call in info.call_args_list)
 
 
-def test_static_native_selection_skips_rank_striped_setup(
+def test_static_prefetch_selection_skips_rank_striped_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     loader = construct_checkpoint_loader(
         None,
         "HF",
-        checkpoint_io_policy=CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD,
+        checkpoint_io_policy=CheckpointIOPolicy.READ_AHEAD,
         partial_model_loading=True,
     )
     native_weights = {"native": object()}
@@ -979,6 +986,8 @@ def test_static_native_selection_skips_rank_striped_setup(
 
     assert weights is native_weights
     native_load.assert_called_once()
+    # The load that replaces read-ahead can prefetch the checkpoint files.
+    assert native_load.call_args.kwargs["_allow_prefetch"] is True
     active_communicator.assert_not_called()
 
 
@@ -1004,11 +1013,11 @@ def test_construct_checkpoint_loader_preserves_custom_hf_weight_loader(
     fallback_loader = construct_checkpoint_loader(
         None,
         "HF",
-        checkpoint_io_policy=CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD,
+        checkpoint_io_policy=CheckpointIOPolicy.READ_AHEAD,
     )
     assert isinstance(fallback_loader.weight_loader, _CustomWeightLoader)
     warning.assert_called_once()
-    assert "selected=native" in warning.call_args.args[0]
+    assert "selected=prefetch" in warning.call_args.args[0]
 
 
 def test_construct_checkpoint_loader_detects_custom_hf_wrapper(
@@ -1028,12 +1037,12 @@ def test_construct_checkpoint_loader_detects_custom_hf_wrapper(
     loader = construct_checkpoint_loader(
         None,
         "HF",
-        checkpoint_io_policy=CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD,
+        checkpoint_io_policy=CheckpointIOPolicy.READ_AHEAD,
     )
 
     assert isinstance(loader, _CustomCheckpointLoader)
     assert isinstance(loader.weight_loader, HfWeightLoader)
-    assert loader.weight_loader.checkpoint_io_policy == "native"
+    assert loader.weight_loader.checkpoint_io_policy == "prefetch"
     warning.assert_called_once()
     assert "checkpoint loader is not the built-in" in warning.call_args.args[0]
 
@@ -1073,6 +1082,22 @@ def _record_weight_copies(monkeypatch: pytest.MonkeyPatch, events: list[str]) ->
     call_load_weights = MagicMock(side_effect=lambda *_args: events.append("materialize"))
     monkeypatch.setattr(model_hooks, "call_load_weights", call_load_weights)
     return call_load_weights
+
+
+def _native_load_mock(weight_loader: HfWeightLoader, weights: dict[str, object]) -> MagicMock:
+    """Return a mock of `_load_weights_native` that records its policy as the real load does.
+
+    The mock acts as if the checkpoint files fit in host memory: a load that
+    can prefetch records `prefetch`, and other loads record `native`.
+    """
+
+    def load(*_args: Any, _allow_prefetch: bool = False, **_kwargs: Any) -> dict[str, object]:
+        weight_loader._last_checkpoint_io_status.effective = (
+            CheckpointIOPolicy.PREFETCH if _allow_prefetch else CheckpointIOPolicy.NATIVE
+        )
+        return weights
+
+    return MagicMock(side_effect=load)
 
 
 def test_sessionless_loader_times_its_read_as_preparation(
@@ -1179,7 +1204,7 @@ def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events = []
-    weight_loader = HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
+    weight_loader = HfWeightLoader(checkpoint_io_policy="read_ahead")
     checkpoint_loader = HfCheckpointLoader(weight_loader=weight_loader)
     weights = {"model.weight": object()}
     session_kwargs = {}
@@ -1573,7 +1598,7 @@ def test_mtp_draft_reuses_target_mapper(
 @pytest.mark.parametrize("headers", ["readable", "one_unreadable", "no_draft_keys"])
 @pytest.mark.parametrize(
     "load_format, policy",
-    [("auto", "native"), ("auto", "rank_striped_read_ahead"), ("gms", "native")],
+    [("auto", "native"), ("auto", "prefetch"), ("auto", "read_ahead"), ("gms", "native")],
 )
 def test_draft_load_reads_only_the_shards_holding_draft_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, load_format: str, policy: str, headers: str
@@ -1712,8 +1737,9 @@ def test_draft_load_reads_only_the_shards_holding_draft_keys(
     assert sorted(read_files) == sorted(shards)
     assert set(full) == {key for tensors in shards.values() for key in tensors}
     draft, effective = load_draft(dspark)
-    # An unreadable header sends the rank-striped preflight to the native fallback.
-    assert effective == ("native" if headers == "one_unreadable" else policy)
+    # An unreadable header sends the rank-striped preflight to the prefetch fallback.
+    unreadable_read_ahead = headers == "one_unreadable" and policy == "read_ahead"
+    assert effective == ("prefetch" if unreadable_read_ahead else policy)
     assert sorted(read_files) == (holders if headers == "readable" else sorted(shards))
     assert_same_draft_tensors(draft, full)
 

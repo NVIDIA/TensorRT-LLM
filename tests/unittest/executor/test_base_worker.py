@@ -382,7 +382,7 @@ def test_get_startup_metrics_preserves_loader_policy_metadata(
     """Forward nested target and draft policies without conflating their status."""
     primary_policy = {
         "requested": "auto",
-        "selected": "rank_striped_read_ahead",
+        "selected": "read_ahead",
         "activated": True,
         "effective": "native",
         "fallback_reason": "reader failed after activation",

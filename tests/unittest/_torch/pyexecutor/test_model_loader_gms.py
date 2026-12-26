@@ -297,7 +297,7 @@ def test_load_releases_checkpoint_cache_without_changing_gms(
     monkeypatch.setattr(_TinyModel, "post_load_weights", record_cache_state)
     monkeypatch.setattr(_TinyModel, "cache_derived_state", record_cache_state)
     if load_format == LoadFormat.AUTO:
-        weight_loader = HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
+        weight_loader = HfWeightLoader(checkpoint_io_policy="read_ahead")
         checkpoint_loader = HfCheckpointLoader(
             weight_loader=weight_loader, weight_mapper=MagicMock()
         )
@@ -463,9 +463,9 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
     assert isinstance(weight_loader, HfWeightLoader)
     expected = {
         "requested": "auto",
-        "selected": "native",
+        "selected": "prefetch",
         "activated": False,
-        "effective": "native",
+        "effective": "prefetch",
         "fallback_reason": weight_loader.last_checkpoint_io_status.fallback_reason,
     }
     assert "load_format='auto'" in expected["fallback_reason"]
@@ -477,12 +477,15 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
         # A reader must not publish a previous disk load's status.
         weight_loader._last_checkpoint_io_status.effective = "native"
 
-    def read_native(checkpoint_dir: str, *_args: object, **_kwargs: object) -> dict[str, object]:
+    def read_native(
+        checkpoint_dir: str, *_args: object, _allow_prefetch: bool = False, **_kwargs: object
+    ) -> dict[str, object]:
         """Stub storage access while observing the real loader's status reset.
 
         Args:
             checkpoint_dir: Target or draft checkpoint path.
             *_args: Unused native-reader positional arguments.
+            _allow_prefetch: Whether the read can prefetch the checkpoint files.
             **_kwargs: Unused native-reader keyword arguments.
 
         Returns:
@@ -491,6 +494,10 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
         if checkpoint_dir == "/draft":
             assert loader.startup_metadata["checkpoint_io_policy"] == expected
             assert weight_loader.last_checkpoint_io_status.effective == "none"
+        # Record the policy as the real read does when the files fit in host memory.
+        weight_loader._last_checkpoint_io_status.effective = (
+            CheckpointIOPolicy.PREFETCH if _allow_prefetch else CheckpointIOPolicy.NATIVE
+        )
         return {"weight": object()}
 
     native_read = MagicMock(side_effect=read_native)

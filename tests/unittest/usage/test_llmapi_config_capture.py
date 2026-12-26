@@ -757,7 +757,14 @@ def test_collect_llm_api_config_captures_gms_load_format():
 
 
 def test_collect_llm_api_config_captures_checkpoint_io_policy() -> None:
-    for policy in ("auto", "native", "rank_striped_read_ahead", "model_streamer"):
+    for policy, captured in (
+        ("auto", "auto"),
+        ("native", "native"),
+        ("prefetch", "prefetch"),
+        ("read_ahead", "read_ahead"),
+        ("rank_striped_read_ahead", "read_ahead"),
+        ("model_streamer", "model_streamer"),
+    ):
         args = TorchLlmArgs(
             model="/customer/private/Llama",
             skip_tokenizer_init=True,
@@ -766,7 +773,7 @@ def test_collect_llm_api_config_captures_checkpoint_io_policy() -> None:
 
         config, meta = _loads_payloads(args)
 
-        assert config["checkpoint_io_policy"] == policy
+        assert config["checkpoint_io_policy"] == captured
         assert meta["capture_succeeded"] is True
 
 

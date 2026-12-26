@@ -533,6 +533,31 @@ def test_release_file_page_cache_lustre_only_advises_only_lustre_inodes_once(
     assert advised == [(shard.stat().st_ino, 0, 0, os.POSIX_FADV_DONTNEED)]
 
 
+def test_is_nfs_file_follows_symlinks_and_treats_unknown_as_not_nfs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nfs_file = tmp_path / "nfs.safetensors"
+    nfs_file.write_bytes(b"n")
+    local_file = tmp_path / "local.safetensors"
+    local_file.write_bytes(b"l")
+    unknown_file = tmp_path / "unknown.safetensors"
+    unknown_file.write_bytes(b"u")
+    nfs_link = tmp_path / "link.safetensors"
+    nfs_link.symlink_to(nfs_file)
+    fs_by_inode: dict[int, int | None] = {
+        nfs_file.stat().st_ino: mmap_utils._NFS_SUPER_MAGIC,
+        local_file.stat().st_ino: 0xEF53,
+        unknown_file.stat().st_ino: None,
+    }
+    monkeypatch.setattr(mmap_utils, "_fd_fs_type", lambda fd: fs_by_inode.get(os.fstat(fd).st_ino))
+
+    assert mmap_utils.is_nfs_file(str(nfs_file))
+    assert mmap_utils.is_nfs_file(str(nfs_link))
+    assert not mmap_utils.is_nfs_file(str(local_file))
+    assert not mmap_utils.is_nfs_file(str(unknown_file))
+    assert not mmap_utils.is_nfs_file(str(tmp_path / "missing.safetensors"))
+
+
 def _write_safetensors(path: Path, header: dict, payload: bytes) -> None:
     encoded = json.dumps(header).encode()
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)

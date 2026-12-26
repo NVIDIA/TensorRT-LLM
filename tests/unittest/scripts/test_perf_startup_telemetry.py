@@ -46,8 +46,8 @@ def test_make_startup_observation_uses_legacy_logs_only_when_field_is_absent(
     [
         ("native", False, "native", None),
         ("native", False, "native", "insufficient host memory"),
-        ("rank_striped_read_ahead", True, "rank_striped_read_ahead", None),
-        ("rank_striped_read_ahead", True, "native", "reader failed after activation"),
+        ("read_ahead", True, "read_ahead", None),
+        ("read_ahead", True, "native", "reader failed after activation"),
     ],
 )
 def test_make_startup_observation_prefers_final_primary_policy(
@@ -106,9 +106,9 @@ def test_make_startup_observation_prefers_final_primary_policy(
         },
         {
             "requested": "auto",
-            "selected": "rank_striped_read_ahead",
+            "selected": "read_ahead",
             "activated": False,
-            "effective": "rank_striped_read_ahead",
+            "effective": "read_ahead",
             "fallback_reason": None,
         },
         {
@@ -154,9 +154,9 @@ def test_add_startup_metric_values_checks_timing_and_policy_completeness(
         "total_model_loading_seconds": 4.0,
         "checkpoint_io_policy": {
             "requested": "auto",
-            "selected": "rank_striped_read_ahead",
+            "selected": "read_ahead",
             "activated": True,
-            "effective": "rank_striped_read_ahead",
+            "effective": "read_ahead",
             "fallback_reason": None,
         },
     }
@@ -203,9 +203,9 @@ def test_make_startup_observation_rejects_invalid_timing(value: object) -> None:
 def test_add_startup_metric_values_does_not_classify_partial_policy_coverage() -> None:
     policy = {
         "requested": "auto",
-        "selected": "rank_striped_read_ahead",
+        "selected": "read_ahead",
         "activated": True,
-        "effective": "rank_striped_read_ahead",
+        "effective": "read_ahead",
         "fallback_reason": None,
     }
     observations = [

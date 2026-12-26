@@ -185,7 +185,7 @@ class _FakeRawRequest:
         None,
         {
             "requested": "auto",
-            "selected": "rank_striped_read_ahead",
+            "selected": "read_ahead",
             "activated": True,
             "effective": "native",
             "fallback_reason": "reader failed after activation",
