@@ -4872,6 +4872,27 @@ class TestDisagg:
         assert ids(out.fitting_disagg_gen_init_requests) == [1]
         assert ids(out.context_requests) == []
 
+    @pytest.mark.parametrize("landed_last", [False, True])
+    def test_prefetched_request_landing_late_waits_for_a_slot(self, landed_last):
+        """GEN KV prefetch: request 0 arrived first, but its KV landed after request 1 started.
+
+        In arrival order it takes request 1's only slot and pauses it mid-decode; ordered after
+        the running decodes it runs once that slot frees.
+        """
+        sched = make_scheduler(
+            make_kv_cache_manager(), max_batch_size=1, landed_generation_last=landed_last
+        )
+        landed, started = make_gen_request(0), make_gen_request(1)
+        landed.state_value = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
+        landed.is_generation_in_progress_state = False
+        out = sched.schedule_request([landed, started], set())
+        assert ids(out.generation_requests) == ([1] if landed_last else [0])
+
+        started.state_value = GEN_TO_COMPLETE
+        started.is_generation_in_progress_state = False
+        out = sched.schedule_request([landed, started], set())
+        assert ids(out.generation_requests) == [0]
+
     def test_disagg_prepare_fail_continues_to_next_disagg(self):
         """prepare_disagg_gen_init failure for one disagg does not stop other disaggs."""
         call_count = [0]

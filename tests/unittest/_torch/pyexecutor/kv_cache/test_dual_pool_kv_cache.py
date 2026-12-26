@@ -1126,6 +1126,7 @@ class TestKVCacheV2SchedulerCrossParam:
             spec_config=None,
             model=SimpleNamespace(model_config=_make_model_config()),
             mm_encoder_item_scheduling_enabled=False,
+            disagg_gen_prefetch_requests=0,
         )
         llm_args = TorchLlmArgs(
             model=_DUMMY_MODEL,

@@ -37,6 +37,8 @@ Other models widen three capacities by ``N``:
   the standalone draft pool's per-request mirrors sized from the same count.
 
 ``N = 0`` leaves every pool and the admission cap unchanged.
+With ``N > 0`` the scheduler orders a request whose KV has landed after the
+running decodes (``landed_generation_last``), so a late landing waits for a free slot.
 
 Prefetch is turned off when ``TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1``.
 That scheduler option orders generation-only requests that have not emitted
