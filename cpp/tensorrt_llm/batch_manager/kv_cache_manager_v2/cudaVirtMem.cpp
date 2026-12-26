@@ -277,14 +277,35 @@ VirtMem::~VirtMem() noexcept
 
 void VirtMem::push(PooledPhysMemAllocator::PooledPhysMem handle, size_t offset, LocalityDomainId localityDomainId)
 {
-    size_t physSize = mPhysMemAllocator.physMemSize();
-    CUdeviceptr ptr = mAddr + offset;
+    size_t const physSize = mPhysMemAllocator.physMemSize();
+    CUdeviceptr const ptr = mAddr + offset;
     TLLM_CHECK_DEBUG(offset + physSize <= mVmSize);
 
     cuCheck(cuMemMap(ptr, physSize, 0, handle->handle(), 0));
-    cuCheck(cuMemSetAccess(ptr, physSize, &mAccessDesc, 1));
-    mMappings[localityDomainId].push_back(Mapping{offset, std::move(handle)});
-    mMappedOffsets.insert(offset);
+    try
+    {
+        cuCheck(cuMemSetAccess(ptr, physSize, &mAccessDesc, 1));
+        // Insert the offset first so an allocation failure leaves mMappings untouched;
+        // vector::push_back with a noexcept-movable Mapping is rolled back if needed.
+        auto const [it, inserted] = mMappedOffsets.insert(offset);
+        TLLM_CHECK_DEBUG(inserted);
+        try
+        {
+            mMappings[localityDomainId].push_back(Mapping{offset, std::move(handle)});
+        }
+        catch (...)
+        {
+            mMappedOffsets.erase(it);
+            throw;
+        }
+    }
+    catch (...)
+    {
+        // Unmap the chunk that cuMemMap just placed before returning the handle to the pool,
+        // otherwise destroy()'s cuMemAddressFree fails with CUDA_ERROR_INVALID_VALUE.
+        KVCM2_POISON_ON_EXCEPT([ptr, physSize]() { cuCheck(cuMemUnmap(ptr, physSize)); });
+        throw;
+    }
 }
 
 void VirtMem::pop(LocalityDomainId localityDomainId)

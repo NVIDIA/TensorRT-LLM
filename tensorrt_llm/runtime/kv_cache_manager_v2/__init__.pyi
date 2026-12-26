@@ -306,6 +306,7 @@ class CacheTierConfig(Protocol):
 class GpuCacheTierConfig:
     quota: int
     enable_locality_domains: bool = False
+    granularity_quota: int | None = None
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...

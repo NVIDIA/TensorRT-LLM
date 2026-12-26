@@ -681,4 +681,16 @@ TEST(KvCacheManagerV2ConfigTest, RemoteCacheTierConfigAsyncAndStagingValidation)
     EXPECT_THROW(mixedCounts.validate(), AssertionError);
 }
 
+TEST(KvCacheManagerV2ConfigTest, GpuCacheTierConfigValidatesGranularityQuota)
+{
+    GpuCacheTierConfig validEqual{.quota = 32ULL << 20, .granularityQuota = 32ULL << 20};
+    EXPECT_NO_THROW(validEqual.validate());
+
+    GpuCacheTierConfig validLarger{.quota = 32ULL << 20, .granularityQuota = 16ULL << 30};
+    EXPECT_NO_THROW(validLarger.validate());
+
+    GpuCacheTierConfig invalidSmaller{.quota = 32ULL << 20, .granularityQuota = 16ULL << 20};
+    EXPECT_THROW(invalidSmaller.validate(), std::invalid_argument);
+}
+
 } // namespace

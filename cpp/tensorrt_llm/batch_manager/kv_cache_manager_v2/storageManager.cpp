@@ -398,7 +398,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     auto const& gpuTierConfig = std::get<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]);
     size_t const gpuQuota = cacheTierQuota(config.cacheTiers[kHotLevel]);
-    size_t const gpuTierGranularity = tierAllocationGranularity(CacheTier::GPU_MEM, gpuQuota);
+    size_t const gpuGranularityQuota = gpuTierConfig.granularityQuota.value_or(gpuQuota);
+    size_t const gpuTierGranularity = tierAllocationGranularity(CacheTier::GPU_MEM, gpuGranularityQuota);
     mNumLocalityDomains = resolveNumLocalityDomains(gpuTierConfig.enableLocalityDomains);
     if (mNumLocalityDomains > 1)
     {
@@ -410,7 +411,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             chunkBytes += localityDomainChunkSlots(slotSizeList, gpuTierGranularity)
                 * std::accumulate(slotSizeList.begin(), slotSizeList.end(), size_t{0});
         }
-        size_t const maxChunkBytes = std::max(gpuQuota / mNumLocalityDomains / 16, 64 * gpuTierGranularity);
+        size_t const maxChunkBytes = std::max(gpuGranularityQuota / mNumLocalityDomains / 16, 64 * gpuTierGranularity);
         if (chunkBytes > maxChunkBytes)
         {
             TLLM_LOG_WARNING(
@@ -422,6 +423,12 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
     mGpuPhysMemAllocator = std::make_unique<PooledPhysMemAllocator>(gpuTierGranularity, mNumLocalityDomains);
     size_t const gpuGranularity = mGpuPhysMemAllocator->physMemSize();
+    // Separate initial pool-slot sizing from physical chunk allocation when `granularityQuota` is
+    // hinted: sizing against the larger serving chunk would round each pool of a multi-pool group
+    // (such as NVFP4 data + block-scale) separately and drop initial profiling slots.
+    size_t const gpuSizingGranularity = gpuTierConfig.granularityQuota.has_value()
+        ? tierAllocationGranularity(CacheTier::GPU_MEM, gpuQuota)
+        : gpuGranularity;
 
     // Constraints are hot-level feasibility floors. They are scaled by
     // 1/maxUtilForResume because KvCache::resume rejects a pool group above that
@@ -470,20 +477,21 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
     else if (typicalBatch.has_value())
     {
-        lifeCycleRatio = ratioFromBatch(*typicalBatch, tokensPerBlock, mSwaScratchReuse, gpuGranularity, sparsePools);
+        lifeCycleRatio
+            = ratioFromBatch(*typicalBatch, tokensPerBlock, mSwaScratchReuse, gpuSizingGranularity, sparsePools);
     }
     else if (!constraints.empty())
     {
         auto lifeCycleSlots
             = computeSlotsFromConstraints(constraints, tokensPerBlock, mSwaScratchReuse, maxUtilForResume);
-        lifeCycleRatio = normalizeToRatio(slotsToBytes(lifeCycleSlots, gpuGranularity, sparsePools));
+        lifeCycleRatio = normalizeToRatio(slotsToBytes(lifeCycleSlots, gpuSizingGranularity, sparsePools));
     }
     else
     {
         // Fallback: average history length 2048.
         BatchDesc fallback;
         fallback.kvCaches.push_back(KVCacheDesc{2049, 2048});
-        lifeCycleRatio = ratioFromBatch(fallback, tokensPerBlock, mSwaScratchReuse, gpuGranularity, sparsePools);
+        lifeCycleRatio = ratioFromBatch(fallback, tokensPerBlock, mSwaScratchReuse, gpuSizingGranularity, sparsePools);
     }
 
     auto const hotRatio = toPoolGroupRatio(kHotLevel, lifeCycleRatio);
@@ -506,9 +514,12 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mHostSparsePoolQuota = config.hostSparsePoolQuota.has_value() ? *config.hostSparsePoolQuota
                                                                   : defaultHostSparsePoolQuota(config.cacheTiers);
     // From the descriptors: the level's storage does not exist yet.
+    // Use `gpuSizingGranularity` so a larger `granularityQuota` hint preserves the exact initial
+    // slot counts an unhinted construction produces (while GpuPoolGroup commits each pool in
+    // `mGpuPhysMemAllocator`'s serving chunk size).
     auto gpuSlotCounts = computeSlotCountForLevel(config.cacheTiers[kHotLevel], slotSizeLists, hotRatio, mHotMinSlots,
-        gpuGranularity, _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota), mFixedSlots,
-        mNumLocalityDomains);
+        gpuSizingGranularity, _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota),
+        mFixedSlots, mNumLocalityDomains);
     mLevels.emplace_back(lifeCycleGrouping(kHotLevel), kHotLevel, config.cacheTiers[kHotLevel], slotDescList(kHotLevel),
         gpuSlotCounts, mGpuPhysMemAllocator.get(), HostMemBackingOptions{}, mHostSparsePoolQuota);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(); ++pgIdx)
@@ -638,7 +649,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         {
             continue;
         }
-        size_t const granularity = tierCommitUnit(tierConfig, gpuGranularity);
+        size_t const granularity = tierCommitUnit(tierConfig, gpuSizingGranularity);
         if (size_t const minQuota = minQuotaForLevel(coldSlotSizeLists, granularity, coldMinSlots);
             *maxQuota < minQuota)
         {
@@ -671,7 +682,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         // No second budget: a cold group is a single pool holding whatever the codec packs
         // into it, dense and sparse buffers alike, so its quota pays for all of it.
         auto slotCounts = computeSlotCountForLevel(
-            config.cacheTiers[level], coldSlotSizeLists, coldRatio, coldMinSlots, gpuGranularity);
+            config.cacheTiers[level], coldSlotSizeLists, coldRatio, coldMinSlots, gpuSizingGranularity);
         auto* gpuPhysMemAllocator
             = cacheTierOf(config.cacheTiers[level]) == CacheTier::GPU_MEM ? mGpuPhysMemAllocator.get() : nullptr;
         // The shared allocator would place this tier per domain while allocation always targets
@@ -6727,10 +6738,9 @@ std::optional<SecondaryPoolBudget> StorageManager::_secondaryBudget(
 
 size_t StorageManager::tierCommitUnit(CacheTierConfig const& tierConfig, size_t gpuPhysMemSize)
 {
-    // Every GPU level shares one allocator, whose unit was derived from the hot
-    // level's quota. A cold GPU level must report that unit rather than one
-    // recomputed from its own quota, which is smaller and would not match the
-    // chunks the allocator actually hands out.
+    // Every GPU level shares one allocator, whose chunk unit comes from the hot
+    // level's `granularityQuota` when set (otherwise its `quota`). A cold GPU
+    // level reports that unit rather than recomputing one from its own quota.
     return cacheTierOf(tierConfig) == CacheTier::GPU_MEM
         ? gpuPhysMemSize
         : tierAllocationGranularity(cacheTierOf(tierConfig), cacheTierQuota(tierConfig));

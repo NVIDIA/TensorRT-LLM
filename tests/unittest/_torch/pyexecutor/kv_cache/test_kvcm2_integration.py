@@ -470,6 +470,7 @@ def _make_manager_for_cache_tier_test(
     spec_config=None,
     is_draft: bool = False,
     is_disagg: bool = False,
+    is_estimating_kv_cache: bool = False,
     joint_reuse: bool = False,
     mapping: Mapping | None = None,
     vocab_size: int | None = 16,
@@ -583,6 +584,7 @@ def _make_manager_for_cache_tier_test(
             spec_config=spec_config,
             is_draft=is_draft,
             is_disagg=is_disagg,
+            is_estimating_kv_cache=is_estimating_kv_cache,
             joint_kv_cache_reuse=joint_reuse,
             vocab_size=vocab_size,
             execution_stream=Mock(),
@@ -919,6 +921,217 @@ def test_estimation_expansion_honors_peer_rebuild() -> None:
             assert torch.equal(manager.kv_cache_pool_pointers, initial_addresses)
         finally:
             manager.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_estimation_granularity_hint_is_min_synced_across_ranks() -> None:
+    """TP/multi-rank estimation syncs the granularity hint in tokens and disables it if any rank is ineligible."""
+    mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    kv_cfg = KvCacheConfig(max_gpu_total_bytes=16 << 30, max_tokens=64, host_cache_size=0)
+
+    # Case 1: peer has a smaller serving budget in tokens -> hint follows the smaller peer budget.
+    dist_smaller = Mock()
+    seen_values: list[float] = []
+
+    def _allreduce_smaller(value, op):
+        seen_values.append(float(value))
+        if op == ReduceOp.MIN and len(seen_values) == 2:
+            # Second MIN allreduce is the granularity hint; peer reports half the tokens.
+            return float(value) / 2.0
+        return value
+
+    dist_smaller.allreduce.side_effect = _allreduce_smaller
+    with patch.object(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: dist_smaller)
+        ),
+    ):
+        mgr, _ = _make_manager_for_cache_tier_test(
+            kv_cfg,
+            [Mock()],
+            mapping=mapping,
+            is_estimating_kv_cache=True,
+        )
+    tier = mgr.kv_cache_manager_py_config.cache_tiers[0]
+    assert isinstance(tier, GpuCacheTierConfig)
+    assert tier.granularity_quota is not None
+    assert tier.granularity_quota < (16 << 30)
+    assert tier.granularity_quota > tier.quota
+
+    # Case 2: peer is ineligible (sends 0.0) -> hint is disabled (None) on every rank.
+    dist_zero = Mock()
+    zero_calls: list[float] = []
+
+    def _allreduce_zero(value, op):
+        zero_calls.append(float(value))
+        if op == ReduceOp.MIN and len(zero_calls) == 2:
+            return 0.0
+        return value
+
+    dist_zero.allreduce.side_effect = _allreduce_zero
+    with patch.object(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: dist_zero)
+        ),
+    ):
+        mgr_zero, _ = _make_manager_for_cache_tier_test(
+            kv_cfg,
+            [Mock()],
+            mapping=mapping,
+            is_estimating_kv_cache=True,
+        )
+    tier_zero = mgr_zero.kv_cache_manager_py_config.cache_tiers[0]
+    assert isinstance(tier_zero, GpuCacheTierConfig)
+    assert tier_zero.granularity_quota is None
+
+    # Case 3: ineligible local rank (is_draft=True) still joins the collective with 0.0.
+    dist_draft = Mock()
+    draft_calls: list[tuple[float, object]] = []
+
+    def _allreduce_draft(value, op):
+        draft_calls.append((float(value), op))
+        return value
+
+    dist_draft.allreduce.side_effect = _allreduce_draft
+    with patch.object(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: dist_draft)
+        ),
+    ):
+        mgr_draft, _ = _make_manager_for_cache_tier_test(
+            kv_cfg,
+            [Mock()],
+            mapping=mapping,
+            is_draft=True,
+            is_estimating_kv_cache=True,
+        )
+    assert (0.0, ReduceOp.MIN) in draft_calls
+    tier_draft = mgr_draft.kv_cache_manager_py_config.cache_tiers[0]
+    assert isinstance(tier_draft, GpuCacheTierConfig)
+    assert tier_draft.granularity_quota is None
+
+
+@pytest.mark.no_xdist
+def test_estimation_granularity_hint_enables_in_place_expansion() -> None:
+    """Estimation managers hinted with max_gpu_total_bytes allocate serving-sized GPU chunks upfront."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    # Small estimation max_tokens (< 2 MiB of KV) paired with a 2 GiB serving-budget upper bound
+    # selects 4 MiB chunks (vs 2 MiB unhinted) so expanding to 2 GiB succeeds in place at low VRAM.
+    serving_budget = 2 << 30
+    required_free_bytes = serving_budget + (1 << 30)
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < required_free_bytes:
+        pytest.skip(
+            f"requires at least {required_free_bytes / (1 << 30):.0f} GiB free GPU memory "
+            f"(2 GiB serving budget + 1 GiB headroom), found {free_bytes / (1 << 30):.1f} GiB"
+        )
+    profiling_config = KvCacheConfig(
+        max_gpu_total_bytes=serving_budget,
+        max_tokens=64,
+        host_cache_size=0,
+    )
+    # Ineligible estimation manager (is_draft=True) must not set granularity_quota and keeps 2 MiB.
+    draft_manager = KVCacheManagerV2(
+        profiling_config,
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=64,
+        max_batch_size=1,
+        max_num_tokens=32,
+        mapping=Mapping(),
+        dtype=DataType.HALF,
+        is_draft=True,
+        is_estimating_kv_cache=True,
+    )
+    try:
+        draft_tier = draft_manager.kv_cache_manager_py_config.cache_tiers[0]
+        assert isinstance(draft_tier, GpuCacheTierConfig)
+        assert draft_tier.granularity_quota is None
+        assert _introspection.gpu_allocation_granularity(draft_manager.impl) == (2 << 20)
+    finally:
+        draft_manager.shutdown()
+
+    manager = KVCacheManagerV2(
+        profiling_config,
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=64,
+        max_batch_size=1,
+        max_num_tokens=32,
+        mapping=Mapping(),
+        dtype=DataType.HALF,
+        is_estimating_kv_cache=True,
+    )
+    try:
+        expected_granularity = _introspection.tier_allocation_granularity(
+            CacheTier.GPU_MEM, serving_budget
+        )
+        assert expected_granularity == 4 << 20
+        assert _introspection.gpu_allocation_granularity(manager.impl) == expected_granularity
+        gpu_tier = manager.kv_cache_manager_py_config.cache_tiers[0]
+        assert isinstance(gpu_tier, GpuCacheTierConfig)
+        assert gpu_tier.granularity_quota == serving_budget
+        # Estimation still maps only one 4 MiB chunk rather than the full 2 GiB budget.
+        assert manager.impl.get_quota(GPU_LEVEL) == expected_granularity
+        initial_native_addresses = [
+            int(pool.base_address)
+            for group in manager.impl.pool_group_descs
+            for pool in group.pools
+        ]
+        initial_buffer_ptr = manager.get_buffers(0, kv_layout="HND").data_ptr()
+
+        # Final serving quota in a smaller granularity tier (1 GiB -> 2 MiB vs hinted 4 MiB)
+        # declines before resetting reuse state or zero-filling, preserving estimation state.
+        buf_view = manager.get_buffers(0, kv_layout="HND")
+        buf_view[0].fill_(3.25)
+        smaller_serving_config = KvCacheConfig(max_gpu_total_bytes=1 << 30, host_cache_size=0)
+        with (
+            patch.object(
+                manager, "reset_reuse_state", wraps=manager.reset_reuse_state
+            ) as reset_spy,
+            patch.object(
+                manager,
+                "check_invalid_values_in_kv_cache",
+                wraps=manager.check_invalid_values_in_kv_cache,
+            ) as scrub_spy,
+        ):
+            assert not manager.expand_from_estimation(smaller_serving_config, max_seq_len=64)
+            reset_spy.assert_not_called()
+            scrub_spy.assert_not_called()
+        assert manager.is_estimating_kv_cache
+        assert manager.impl.get_quota(GPU_LEVEL) == expected_granularity
+        assert torch.all(manager.get_buffers(0, kv_layout="HND")[0] == 3.25)
+
+        # When final serving quota matches the hinted 4 MiB tier (2 GiB), in-place expansion
+        # succeeds without moving native pool base addresses.
+        matching_serving_config = KvCacheConfig(
+            max_gpu_total_bytes=serving_budget, host_cache_size=0
+        )
+        assert manager.expand_from_estimation(matching_serving_config, max_seq_len=64)
+        assert not manager.is_estimating_kv_cache
+        assert manager.impl.get_quota(GPU_LEVEL) == serving_budget
+        expanded_native_addresses = [
+            int(pool.base_address)
+            for group in manager.impl.pool_group_descs
+            for pool in group.pools
+        ]
+        assert expanded_native_addresses == initial_native_addresses
+        assert manager.get_buffers(0, kv_layout="HND").data_ptr() == initial_buffer_ptr
+    finally:
+        manager.shutdown()
 
 
 def _layer_api_snapshot(manager: KVCacheManagerV2) -> dict:

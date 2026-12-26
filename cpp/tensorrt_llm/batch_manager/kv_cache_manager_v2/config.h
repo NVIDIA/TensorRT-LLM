@@ -42,6 +42,14 @@ struct GpuCacheTierConfig
     size_t quota = 0; // bytes
     // Place KV pages in per-locality-domain physical memory when the device exposes locality domains.
     bool enableLocalityDomains = false;
+    //! Optional quota (bytes) used to select the GPU physical-chunk allocation granularity instead of `quota`.
+    //!
+    //! A small initial tier that will soon grow via `resize()` can set this to the expected post-growth quota.
+    //! `PooledPhysMemAllocator` then allocates serving-sized chunks from construction, and locality-domain chunk caps
+    //! follow the same quota.
+    //! Initial slot counts stay sized from `quota` so multi-pool groups do not lose profiling capacity.
+    //! Must be >= `quota` when set.
+    std::optional<size_t> granularityQuota;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -51,7 +59,13 @@ struct GpuCacheTierConfig
     void validate() const
     {
         if (quota == 0)
+        {
             throw std::invalid_argument("GpuCacheTierConfig: quota must be > 0");
+        }
+        if (granularityQuota.has_value() && *granularityQuota < quota)
+        {
+            throw std::invalid_argument("GpuCacheTierConfig: granularityQuota must be >= quota");
+        }
     }
 };
 
