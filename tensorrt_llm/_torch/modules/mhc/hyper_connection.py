@@ -146,7 +146,6 @@ except Exception as _e:
 def _boundary_kernel(device: torch.device, hidden_size: int):
     """The CuTe DSL single-pass boundary module if it runs on ``device`` at ``hidden_size``."""
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-    from tensorrt_llm._utils import get_sm_version
 
     if (
         device.type != "cuda"
@@ -269,17 +268,17 @@ class mHC(nn.Module):
         self._tc_counters: Optional[torch.Tensor] = None
         self._tc_max_rows = 0
         # Mixer weight and arrival ticket of the CUDA-core coefficient kernel, built lazily.
+        self._fma_fp32 = False
         self._fma_weight: Optional[torch.Tensor] = None
         self._fma_counter: Optional[torch.Tensor] = None
 
     @torch.no_grad()
     def _prepare_fma_weight(self) -> torch.Tensor:
-        """Keep the SM107 small-row FMA mixer in FP32 and alias contiguous weights.
+        """Keep FP32 weights for SM107 and the SM103 cluster kernel's six-row alternative.
 
-        Larger SM107 row buckets can still use the TF32 DeepGEMM path. The FMA
-        mixer on SM100/SM103 uses TF32-rounded weights to match its GEMM reference.
+        Other FMA paths use TF32 weights to match their GEMM reference.
         """
-        if get_sm_version() == 107:
+        if self._fma_fp32:
             return self.fn.detach().contiguous()
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
 
@@ -796,16 +795,21 @@ class mHC(nn.Module):
         return _tc_min_rows() <= num_tokens <= self._tc_max_rows and self._tc_weight is not None
 
     @torch.no_grad()
-    def _fma_coefficients_ready(self, num_tokens: int) -> bool:
+    def _fma_coefficients_ready(self, num_tokens: int, *, sm103: bool = False) -> bool:
         """Whether :meth:`lagged_coefficients` runs ``num_tokens`` rows as one CUDA-core launch."""
         if not (
             self.replicated
+            and self.fn.is_cuda
             and 0 < num_tokens <= FMA_COEFF_MAX_ROWS
             and self.mult == 4
-            and (
-                is_blackwell_datacenter() or (get_sm_version() == 107 and self.hidden_size == 5120)
-            )
         ):
+            return False
+        major, minor = torch.cuda.get_device_capability(self.fn.device)
+        sm = 10 * major + minor
+        if not (is_blackwell_datacenter(sm) or (sm == 107 and self.hidden_size == 5120)):
+            return False
+        fp32 = sm103 or sm == 107
+        if self._fma_weight is not None and self._fma_fp32 != fp32:
             return False
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
 
@@ -817,10 +821,12 @@ class mHC(nn.Module):
                 num_tokens, self.hidden_size, self.sinkhorn_iters
             )
         if self._fma_weight is None:
+            self._fma_fp32 = fp32
             self._fma_weight = self._prepare_fma_weight()
             self._fma_counter = fma.fma_counter(self.fn.device)
-            # Every row count compiles at this first eager call (warm-up), not in a later step.
-            fma.compile_all(self.hidden_size, self.sinkhorn_iters)
+            # SM103 warms up only the six-row kernel. Other row counts use the cluster kernel.
+            if not sm103:
+                fma.compile_all(self.hidden_size, self.sinkhorn_iters)
         return True
 
     def _sm103_coefficient_eligible(self, num_tokens: int) -> bool:
@@ -899,8 +905,9 @@ class mHC(nn.Module):
 
         The coefficient half of a split boundary (see ``split_hc_lagged``), computed from the BF16
         residual like the reference ``hc_mixes``. On SM103 for ``1 <= M <= 128`` and eligible
-        geometries (:meth:`_sm103_coefficient_eligible`), it runs the AOT-compiled cluster MMA
-        coefficient kernel with PDL support. Otherwise, above ``LOWM_MAX_TOKENS`` rows it runs the
+        geometries, the cluster kernel handles all cases except replicated six-row decode.
+        That case can use FP32 FMA with the same weight precision.
+        Otherwise, above ``LOWM_MAX_TOKENS`` rows it runs the
         CuTe DSL coefficient kernel (no PDL; tcgen05 from ``_tc_min_rows()`` rows), smaller batches
         may take one launch (:meth:`_small_coefficients_ready`, :meth:`_fma_coefficients_ready`),
         and fallback runs :meth:`pre_mapping_lagged` kernels.
@@ -918,12 +925,27 @@ class mHC(nn.Module):
                 and residual.is_cuda
                 and residual.dtype == torch.bfloat16
             ):
-                return self._run_sm103_coefficients(residual, release_after_wait)
-            if self._fma_coefficients_ready(m):
+                # Keep the cluster kernel for cold captures and all other SM103 shapes.
+                if not (
+                    m == 6
+                    and self.hidden_size == 5120
+                    and self.sinkhorn_iters == 20
+                    and self.scale.dtype == self.base.dtype == torch.float32
+                    and self.scale.is_contiguous()
+                    and self.base.is_contiguous()
+                    and residual.device == self.fn.device
+                    and residual.get_device() == torch.cuda.current_device()
+                    and self._fma_coefficients_ready(m, sm103=True)
+                ):
+                    return self._run_sm103_coefficients(residual, release_after_wait)
+                use_fma = True
+            else:
+                use_fma = self._fma_coefficients_ready(m)
+            if use_fma:
                 from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
 
                 pre, post, comb = fma.mhc_coefficients_fma(
-                    residual.reshape(m, self.hc_dim),
+                    residual.reshape(m, self.hc_dim).contiguous(),
                     self._fma_weight,
                     self.scale,
                     self.base,
