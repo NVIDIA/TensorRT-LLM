@@ -1427,7 +1427,7 @@ class DecodeExpertPlan:
 
     Order all uses of a plan on the GPU, including graph replays. The final FC2
     arrival on each active tile resets both of its counters for the next launch,
-    and the last CTA of a short launch resets the unit counters in `queue`.
+    and the last CTA of a claiming launch resets the unit counters in `queue`.
     """
 
     small: Callable | None
@@ -1441,6 +1441,8 @@ class DecodeExpertPlan:
     short: Callable | None = None
     short_rows: int = 0
     queue: torch.Tensor | None = None
+    # The large launcher's CTAs claim units from `queue` too (balanced plans).
+    large_claims: bool = False
 
     @classmethod
     def build(
@@ -1453,8 +1455,8 @@ class DecodeExpertPlan:
         balanced_rows: int | None = None,
         short_rows: int = 0,
     ) -> DecodeExpertPlan:
-        """Balanced verification always uses the same 16-row tile as its slot assignment.
-        Launches of at most `short_rows` tokens claim their units dynamically."""
+        """Balanced verification always uses the same 16-row tile as its slot assignment. Its
+        launches, and those of at most `short_rows` tokens, claim their units dynamically."""
         balanced = balanced_rows is not None
         max_rows = balanced_rows if balanced_rows is not None else _LARGE_ROWS
         if not 0 < max_rows <= _LARGE_ROWS or (balanced and prefill):
@@ -1467,8 +1469,15 @@ class DecodeExpertPlan:
                 None
                 if balanced
                 else _compile_routed_experts(_SMALL_TILE, local_experts, _SMALL_ROWS, enable_pdl),
+                # A balanced launch hands each CTA many units of two sizes: claiming evens out
+                # the last round.
                 _compile_routed_experts(
-                    _LARGE_TILE, local_experts, max_rows, enable_pdl, early_tma=balanced
+                    _LARGE_TILE,
+                    local_experts,
+                    max_rows,
+                    enable_pdl,
+                    early_tma=balanced,
+                    dynamic=balanced,
                 ),
                 torch.cuda.get_device_properties(device).multi_processor_count,
                 local_experts,
@@ -1486,7 +1495,10 @@ class DecodeExpertPlan:
                 if short_rows
                 else None,
                 short_rows,
-                torch.zeros(2, dtype=torch.int32, device=device) if short_rows else None,
+                torch.zeros(2, dtype=torch.int32, device=device)
+                if short_rows or balanced
+                else None,
+                balanced,
             )
 
     def routed_rows(
@@ -1513,6 +1525,8 @@ class DecodeExpertPlan:
             launcher, tile = self.small, _SMALL_TILE
         else:
             launcher, tile = self.large, _LARGE_TILE
+            if self.large_claims:
+                queue = self.queue.data_ptr()
         tiles = max_tiles_for(tokens, self.local_experts, tile)
         counters = self.counters
         if counters.device != device or tiles > counters.shape[1]:
