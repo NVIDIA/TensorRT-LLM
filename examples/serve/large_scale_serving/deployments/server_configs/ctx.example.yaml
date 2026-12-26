@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example disaggregated context (prefill) worker engine configuration for
+# deployments/fleet.example.yaml (4 GPUs = 1 node at gpus_per_node=4).
+
+tensor_parallel_size: 4
+disable_overlap_scheduler: true
+cache_transceiver_config:
+  backend: NIXL

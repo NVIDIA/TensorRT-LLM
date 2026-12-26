@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example disaggregated proxy topology for deployments/fleet.example.yaml.
+# `hostname`, `port`, `perf_metrics_output_dir`, and `*.urls` are injected by
+# slurm/serve.sh at launch and must not be set here.
+
+backend: pytorch
+context_servers:
+  num_instances: 2
+generation_servers:
+  num_instances: 1

@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Generic example fleet configuration for large-scale serving on Slurm
+# (supports both aggregated `server:` and disaggregated `topology:`/`ctx:`/`gen:` instances).
+# Copy to deployments/fleet.yaml (gitignored) and fill in your cluster paths, image,
+# Slurm account/partition, and model checkpoint.
+
+defaults:
+  cluster_name: fleet
+  repo_dir: /path/to/TensorRT-LLM
+  model:
+    name: model-a
+    path: /path/to/model/checkpoint
+    tool_parser: default
+  slurm:
+    account: your_slurm_account
+    partition: batch
+    qos: normal
+    time: "2-00:00:00"
+    gpus_per_node: 4
+    segment: 4
+  container:
+    image: /path/to/trtllm-container.sqsh
+    mounts:
+      - /shared/storage:/shared/storage
+  server:
+    install_repo: false
+    numactl: "0,1"
+    capture: false
+    raw_output: true
+    extra_args:
+      - --served_model_name
+      - model-a
+    env:
+      TLLM_LOG_LEVEL: INFO
+      TRTLLM_SERVER_DISABLE_GC: "0"
+      TRTLLM_DISAGG_SERVER_DISABLE_GC: "0"
+      TRTLLM_WORKER_DISABLE_GC: "1"
+    disagg:
+      start_timeout: 3600
+  gateway:
+  trace:
+    root: /path/to/TensorRT-LLM/examples/serve/large_scale_serving/var
+
+instances:
+  - name: i00
+    port: 8700
+    topology: server_configs/disagg_topology.example.yaml
+    ctx: server_configs/ctx.example.yaml
+    gen: server_configs/gen.example.yaml
+  - name: i01
+    port: 8720
+    topology: server_configs/disagg_topology.example.yaml
+    ctx: server_configs/ctx.example.yaml
+    gen: server_configs/gen.example.yaml
