@@ -513,7 +513,7 @@ def test_gdp_gated_rmsnorm_padded_gate_dispatch():
     ref_unaligned = gated_rmsnorm(x, z_unaligned, w, 1e-6)
     torch.testing.assert_close(got_unaligned, ref_unaligned, atol=1e-3, rtol=1e-3)
 
-    # 16-byte aligned padded gate (stride 520) matches reference and takes CuTe on SM100/SM103.
+    # 16-byte aligned padded gate (stride 520) matches reference and takes CuTe on SM100/SM103/SM107.
     z_aligned = torch.randn((rows, cols + 8), dtype=torch.bfloat16, device=dev)[:, :cols]
     assert z_aligned.stride(0) == 520
     got_aligned = gdp_gated_rmsnorm_fast(x, z_aligned, w, 1e-6)
@@ -535,7 +535,7 @@ def test_gdp_gated_rmsnorm_padded_gate_dispatch():
     assert got_3d is out_3d and got_3d.shape == (rows, heads, dv)
     torch.testing.assert_close(got_3d, ref_3d, atol=2e-2, rtol=2e-2)
 
-    if torch.cuda.get_device_capability(dev) in ((10, 0), (10, 3)):
+    if torch.cuda.get_device_capability(dev) in ((10, 0), (10, 3), (10, 7)):
         from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm import (
             gdp_norm as gdp_norm_op,
         )
@@ -546,7 +546,8 @@ def test_gdp_gated_rmsnorm_padded_gate_dispatch():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 def test_gdp_gated_rmsnorm_extreme_gate_no_underflow():
@@ -568,7 +569,8 @@ def test_gdp_gated_rmsnorm_extreme_gate_no_underflow():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 def test_gdp_replay_t2_fp32_row_inverse_bounds():
@@ -668,7 +670,8 @@ def test_gdp_ordered_prefill_cells(cell):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 @pytest.mark.parametrize("cell", gdp_chunked_prefill.CELLS, ids=lambda c: c.why)
@@ -936,7 +939,8 @@ def test_gdp_replay_bookkeeping_kernels():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 @pytest.mark.parametrize("cell", gdp_replay_decode_op.CELLS, ids=lambda c: c.why)
@@ -1064,7 +1068,8 @@ def test_gdp_replay_decode_zeroes_inactive_nan_padding(cell):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 def test_gdp_replay_decode_partial_accept_and_flush():

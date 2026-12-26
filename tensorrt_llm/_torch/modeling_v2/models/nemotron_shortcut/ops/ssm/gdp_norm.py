@@ -65,7 +65,7 @@ def _supports_cute_gated_rmsnorm(
         return False
     if x.device.index != torch.cuda.current_device():
         return False
-    if torch.cuda.get_device_capability(x.device) not in ((10, 0), (10, 3)):
+    if torch.cuda.get_device_capability(x.device) not in ((10, 0), (10, 3), (10, 7)):
         return False
     if (
         isinstance(eps, bool)
@@ -140,7 +140,7 @@ def gdp_gated_rmsnorm_fast(
 class GdpGatedRmsnorm(OpWrapper):
     """Per-head SiLU-gated RMSNorm matching ATen butterfly reduction order."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="small prefill gated RMSNorm", spec=dict(rows=4, heads=8, dv=64)),
         Cell(why="strided in_proj gate slice", spec=dict(rows=32, heads=16, dv=32)),

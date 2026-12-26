@@ -1074,8 +1074,8 @@ def gdp_conv_replay_materialize(
     if any(t.device != device for t in tables + metadata):
         raise ValueError("all tensors must share one CUDA device")
     capability = torch.cuda.get_device_capability(device)
-    if capability not in ((10, 0), (10, 3)):
-        raise ValueError("B200/B300 required")
+    if capability not in ((10, 0), (10, 3), (10, 7)):
+        raise ValueError("SM100/SM103/SM107 required")
     sms = torch.cuda.get_device_properties(
         device
     ).multi_processor_count  # default: one CTA per SM (see max_ctas)
