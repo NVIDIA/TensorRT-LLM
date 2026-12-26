@@ -31,6 +31,7 @@ from tensorrt_llm._torch.speculative.interface import (
 )
 from tensorrt_llm.logger import logger
 
+from ..ops.comm.allgather_cast import sm_count_agreed
 from ..ops.step_copy import rows_copy
 from .dspark_drafter_glue import DrafterPrep, merge_later_keys_
 from .dspark_s4 import MAX_FAST_BATCH, S4WorkerMixin
@@ -712,6 +713,9 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             return None
         cols = int(getattr(lm_head, "out_features", 0))
         sms = torch.cuda.get_device_properties(lm_head.weight.device).multi_processor_count
+        # Every rank must pick the same grid, and the grid depends on the SM count capped at MAX_GRID. Every rank asks
+        # here, before any rank can decline.
+        same_sms = sm_count_agreed(mapping, sms, _allgather_cast.MAX_GRID)
         off = [
             why
             for why, bad in (
@@ -733,8 +737,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
                     cols <= 0 or cols % 8 != 0,
                 ),
                 (
-                    f"{sms} SMs (fewer than {_allgather_cast.MAX_GRID})",
-                    sms < _allgather_cast.MAX_GRID,
+                    f"{sms} SMs: not the same count on every rank",
+                    not same_sms,
                 ),
             )
             if bad
