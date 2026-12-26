@@ -555,6 +555,7 @@ def test_failed_preprocess_releases_prepared_exports_once(tmp_path, monkeypatch,
     from utils.native_encoder import _cache
 
     from tensorrt_llm.llmapi.llm import BaseLLM
+    from tensorrt_llm.sampling_params import SamplingParams
 
     producer = oe.EncoderCache(str(tmp_path)) if backend == "shared" else _cache("encoder:1")
 
@@ -567,7 +568,7 @@ def test_failed_preprocess_releases_prepared_exports_once(tmp_path, monkeypatch,
     llm = object.__new__(BaseLLM)
     llm.input_processor = template.input_processor
     llm.tokenizer = template.tokenizer
-    llm._prepare_sampling_params = lambda sampling: sampling
+    llm._prepare_sampling_params = lambda sampling: SamplingParams()
     llm._preprocess = lambda *args: (_ for _ in ()).throw(ValueError("bad handoff"))
 
     released = []

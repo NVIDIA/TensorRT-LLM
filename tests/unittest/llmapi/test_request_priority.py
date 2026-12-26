@@ -237,6 +237,7 @@ class TestBaseLLMGeneratePriority:
                 pass
 
         llm = SpyLLM.__new__(SpyLLM)
+        llm._encode_only = False
         llm._executor = MagicMock()
         llm._executor.is_shutdown.return_value = False
         llm.args = MagicMock()

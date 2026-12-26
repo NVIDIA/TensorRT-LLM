@@ -343,6 +343,14 @@ If `LLM.preprocess` or `LLM.generate_async` raises during frontend setup before
 executor submission, it releases the multimodal exports carried by
 `disaggregated_params` (or `inputs.multimodal_params`); callers must not
 resubmit or release them again.
+
+`LLM.generate()` performs guided-decoding batch preflight only for two or more
+prompts. If that preflight rejects, the caller retains every export and remains
+responsible for releasing it. A one-prompt call follows `LLM.generate_async()`
+cleanup on guided-admission failure and releases its exports. Do not resubmit or
+release those exports again. Once individual calls reach `LLM.generate_async()`,
+its export-ownership rules apply.
+
 Custom E/P hooks must follow the tuple return contract. Review Python hook
 compatibility separately from transport fields when changing this interface.
 

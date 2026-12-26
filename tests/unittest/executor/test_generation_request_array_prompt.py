@@ -235,6 +235,7 @@ def test_a_request_keeps_the_wire_encoding_only_when_asked() -> None:
 @pytest.mark.parametrize("keep", [None, True], ids=["omitted", "true"])
 def test_the_keep_flag_reaches_the_request_through_both_generate_async_methods(
     keep: bool | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """LLM.generate_async passes the keep flag to the executor, which passes it to the request.
 
@@ -242,9 +243,11 @@ def test_the_keep_flag_reaches_the_request_through_both_generate_async_methods(
     The executor also runs alone, as its own generate method calls it. When a caller omits the
     flag, no request keeps bytes: both defaults are off.
     """
+    from test_common.llm_stubs import ExecutorStubLLM
+
     from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
     from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs, RequestOutput
+    from tensorrt_llm.llmapi.llm import PreprocessedInputs, RequestOutput
 
     submitted = []
     executor = SimpleNamespace(
@@ -255,22 +258,14 @@ def test_the_keep_flag_reaches_the_request_through_both_generate_async_methods(
     executor.generate_async = lambda *args, **kwargs: GenerationExecutor.generate_async(
         executor, *args, **kwargs
     )
-    llm = SimpleNamespace(
-        _encode_only=False,
-        _executor=executor,
-        _prepare_sampling_params=lambda sampling_params: sampling_params,
-        _check_arguments=lambda *args, **kwargs: None,
-        args=SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False),
-        tokenizer=None,
-        _post_processor_hook=None,
-    )
-    llm_kwargs = {} if keep is None else {"_keep_prompt_int32": keep}
-    output = BaseLLM.generate_async(
-        llm,
-        PreprocessedInputs(prompt_token_ids=_ids().tolist()),
-        SamplingParams(max_tokens=1),
-        **llm_kwargs,
-    )
+    with ExecutorStubLLM() as llm:
+        monkeypatch.setattr(llm._stub_executor, "generate_async", executor.generate_async)
+        llm_kwargs = {} if keep is None else {"_keep_prompt_int32": keep}
+        output = llm.generate_async(
+            PreprocessedInputs(prompt_token_ids=_ids().tolist()),
+            SamplingParams(max_tokens=1, end_id=2),
+            **llm_kwargs,
+        )
     executor_kwargs = {} if keep is None else {"keep_prompt_int32": keep}
     executor.generate_async(_ids().tolist(), SamplingParams(max_tokens=1), **executor_kwargs)
     assert [("_prompt_token_ids_wire" in req.__dict__) for req in submitted] == [bool(keep)] * 2
