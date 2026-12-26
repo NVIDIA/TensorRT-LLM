@@ -134,6 +134,35 @@ def test_fp8_quantize_1x128_vectorized_matches_elementwise(use_ue8m0):
     assert torch.equal(written(scale_a), written(scale_b))
 
 
+@pytest.mark.skipif(
+    getSMVersion() != 100 and getSMVersion() != 90,
+    reason="Only test on Blackwell and Hopper",
+)
+@pytest.mark.parametrize("m,b,n", [(64, 8, 64), (64, 2, 192), (64, 2, 256)])
+def test_fp8_batched_quantize_1x128_permute102_partial_n_block(m, b, n):
+    # Each batch entry has its own ceil(n / 128) scale blocks, so sizing the
+    # scale buffer from b * n is too small when n is not a multiple of 128
+    # and b > 1. The (64, 2, 256) case is the multiple-of-128 control.
+    torch.random.manual_seed(0)
+    a = torch.randn((m, b, n), device='cuda', dtype=torch.bfloat16)
+    fp8_a, fp8_a_scale = torch.ops.trtllm.fp8_batched_quantize_1x128_permute102(
+        a)
+    num_n_blocks = (n + 127) // 128
+    m_padded = (m + 3) // 4 * 4
+    assert fp8_a.shape == (b, m, n)
+    assert fp8_a_scale.shape == (b, num_n_blocks, m_padded)
+    for batch in range(b):
+        a_dequant = _dequant_fp8(fp8_a[batch],
+                                 fp8_a_scale[batch, :, :m],
+                                 True,
+                                 False,
+                                 True)
+        torch.testing.assert_close(a_dequant.cpu().to(torch.float32),
+                                   a[:, batch].cpu().to(torch.float32),
+                                   atol=1e-1,
+                                   rtol=1e-1)
+
+
 def mxfp8_quantize_check_accuracy(a, b, atol, rtol, percent):
     if torch.any(torch.isnan(a)):
         raise Exception("NaN in a")
