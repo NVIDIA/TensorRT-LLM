@@ -1018,3 +1018,95 @@ def test_mistral_encoder_batches_mixed_sizes_across_requests():
         (pixels[0, :, :2].flatten(), pixels[1, :, :, :2].flatten(), small.flatten())
     )
     torch.testing.assert_close(encoder.encode_multimodal_inputs(params).flatten(), expected)
+
+
+@pytest.mark.cpu_only
+def test_mistral_extract_llama_4_scaling_params():
+    # HF Ministral3Config format (rope_parameters with llama_4_scaling_beta).
+    hf_cfg = SimpleNamespace(
+        rope_parameters={
+            "type": "yarn",
+            "llama_4_scaling_beta": 0.1,
+            "original_max_position_embeddings": 16384,
+        }
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(hf_cfg) == (0.1, 16384)
+
+    # Mistral native params.json format (llama_4_scaling dict and object).
+    native_dict_cfg = SimpleNamespace(
+        llama_4_scaling={"beta": 0.1, "original_max_position_embeddings": 16384}
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(native_dict_cfg) == (0.1, 16384)
+    native_obj_cfg = SimpleNamespace(
+        llama_4_scaling=SimpleNamespace(beta=0.2, original_max_position_embeddings=8192)
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(native_obj_cfg) == (0.2, 8192)
+
+    # Standard YaRN / plain Mistral without llama_4_scaling_beta -> disabled.
+    yarn_only_cfg = SimpleNamespace(
+        rope_parameters={"type": "yarn", "original_max_position_embeddings": 16384}
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(yarn_only_cfg) == (None, None)
+    zero_beta_cfg = SimpleNamespace(
+        rope_parameters={
+            "llama_4_scaling_beta": 0.0,
+            "original_max_position_embeddings": 16384,
+        }
+    )
+    assert modeling_mistral._extract_llama_4_scaling_params(zero_beta_cfg) == (None, None)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fused_qkv", [True, False], ids=["fused_qkv", "unfused_qkv"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_mistral_attention_llama_4_scaling_matches_hf(fused_qkv, dtype):
+    from transformers.models.ministral3.modeling_ministral3 import get_llama_4_attn_scale
+
+    beta = 0.1
+    orig_max_pos = 16384
+    q_size, kv_size = 16, 8
+
+    attn = modeling_mistral.MistralAttention.__new__(modeling_mistral.MistralAttention)
+    torch.nn.Module.__init__(attn)
+    attn.q_size = q_size
+    attn.kv_size = kv_size
+    attn.rope_fusion = fused_qkv
+    attn.llama_4_scaling_beta = beta
+    attn.llama_4_scaling_original_max_position_embeddings = orig_max_pos
+
+    positions = torch.tensor([0, 1023, 16383, 16384, 24576, 32768], dtype=torch.int32)
+    torch.manual_seed(0)
+    qkv = torch.randn((positions.numel(), q_size + 2 * kv_size), dtype=dtype)
+    q_orig, k_orig, v_orig = qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+    expected_scale = (
+        get_llama_4_attn_scale(positions.unsqueeze(0), beta, orig_max_pos)
+        .reshape(positions.numel(), 1)
+        .to(dtype=dtype)
+    )
+    expected_q = q_orig * expected_scale
+
+    if fused_qkv:
+        out_q, out_k, out_v = attn.apply_rope(qkv.clone(), None, None, positions)
+        assert out_k is None and out_v is None
+        scaled_q, scaled_k, scaled_v = out_q.split([q_size, kv_size, kv_size], dim=-1)
+    else:
+        attn.rotary_emb = lambda pos, tensors: tensors
+        scaled_q, scaled_k, scaled_v = attn.apply_rope(
+            q_orig.clone(), k_orig.clone(), v_orig.clone(), positions
+        )
+
+    # Positions < 16384 must be strictly unchanged (scale == 1.0).
+    torch.testing.assert_close(scaled_q[:3], q_orig[:3], rtol=0, atol=0)
+    # Positions >= 16384 must match HF get_llama_4_attn_scale exactly.
+    torch.testing.assert_close(scaled_q, expected_q, rtol=0, atol=0)
+    assert not torch.equal(scaled_q[3:], q_orig[3:])
+    # K and V slices must remain untouched.
+    torch.testing.assert_close(scaled_k, k_orig, rtol=0, atol=0)
+    torch.testing.assert_close(scaled_v, v_orig, rtol=0, atol=0)
+
+    # Disabled config must be a strict no-op.
+    attn.llama_4_scaling_beta = None
+    noop_q, noop_k, noop_v = attn.apply_rope(qkv.clone(), None, None, positions)
+    assert noop_k is None and noop_v is None
+    torch.testing.assert_close(noop_q, qkv, rtol=0, atol=0)

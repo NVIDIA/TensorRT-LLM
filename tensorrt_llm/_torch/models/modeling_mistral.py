@@ -3,8 +3,7 @@
 
 import copy
 import dataclasses
-from typing import (TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence,
-                    Tuple)
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -12,32 +11,41 @@ import torchvision
 from mistral_common.tokens.tokenizers.multimodal import ImageEncoder
 from PIL import Image
 from torch import nn
-from transformers import (AutoProcessor, AutoTokenizer, Mistral3Config,
-                          MistralConfig, PretrainedConfig, PreTrainedModel)
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    Mistral3Config,
+    MistralConfig,
+    PretrainedConfig,
+    PreTrainedModel,
+)
 from transformers.activations import ACT2FN
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.interface import (
-    PositionalEmbeddingParams, RopeParams)
+from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_pixtral
-from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import \
-    MistralTokenizer
-from tensorrt_llm._torch.models.checkpoints.mistral.weight_mapper import \
-    MistralWeightMapper
+from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer
+from tensorrt_llm._torch.models.checkpoints.mistral.weight_mapper import MistralWeightMapper
 from tensorrt_llm._torch.models.modeling_mistral_large3 import (
-    Mistral3Gate, MistralLarge3ForCausalLM)
+    Mistral3Gate,
+    MistralLarge3ForCausalLM,
+)
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
-    EncoderGroup, MultimodalModelMixin, PreparedLlmInputs,
-    make_multimodal_encoder_model_config)
-from tensorrt_llm._torch.models.modeling_multimodal_utils import (
-    _MULTIMODAL_ENV_NAME, _is_mm_disagg)
-from tensorrt_llm._torch.models.modeling_utils import (DecoderModel,
-                                                       DecoderModelForCausalLM,
-                                                       _load_weights_impl,
-                                                       filter_weights,
-                                                       register_auto_model)
+    EncoderGroup,
+    MultimodalModelMixin,
+    PreparedLlmInputs,
+    make_multimodal_encoder_model_config,
+)
+from tensorrt_llm._torch.models.modeling_multimodal_utils import _MULTIMODAL_ENV_NAME, _is_mm_disagg
+from tensorrt_llm._torch.models.modeling_utils import (
+    DecoderModel,
+    DecoderModelForCausalLM,
+    _load_weights_impl,
+    filter_weights,
+    register_auto_model,
+)
 from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
@@ -47,28 +55,74 @@ from tensorrt_llm._torch.peft.lora.ownership import DecoderLoraOwner
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
-from tensorrt_llm.inputs import (BaseMultimodalDummyInputsBuilder,
-                                 BaseMultimodalInputProcessor, ContentFormat,
-                                 ExtraProcessedInputs,
-                                 MultimodalPlaceholderMetadata,
-                                 MultimodalPlaceholderPlacement, TextPrompt,
-                                 register_input_processor)
+from tensorrt_llm.inputs import (
+    BaseMultimodalDummyInputsBuilder,
+    BaseMultimodalInputProcessor,
+    ContentFormat,
+    ExtraProcessedInputs,
+    MultimodalPlaceholderMetadata,
+    MultimodalPlaceholderPlacement,
+    TextPrompt,
+    register_input_processor,
+)
 from tensorrt_llm.inputs.media_io import convert_image_mode
 from tensorrt_llm.inputs.multimodal import (
-    MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams)
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalItemPartition,
+    MultimodalParams,
+)
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from mistral_common.tokens.tokenizers.instruct import InstructTokenizerBase
-    from transformers.models.pixtral.image_processing_pixtral import \
-        PixtralImageProcessor
+    from transformers.models.pixtral.image_processing_pixtral import PixtralImageProcessor
     from transformers.models.pixtral.processing_pixtral import PixtralProcessor
 
     class _PixtralProcessor(PixtralProcessor):
         image_processor: PixtralImageProcessor
+
+
+def _extract_llama_4_scaling_params(
+    config: PretrainedConfig,
+) -> Tuple[Optional[float], Optional[int]]:
+    """Extract (beta, original_max_position_embeddings) for Ministral 3 llama_4_scaling."""
+    beta = None
+    orig_max_pos = None
+
+    # Mistral native params.json format (via mistral/config_loader.py).
+    llama_4_scaling = getattr(config, "llama_4_scaling", None)
+    if llama_4_scaling is not None:
+        if isinstance(llama_4_scaling, Mapping):
+            beta = llama_4_scaling.get("beta")
+            orig_max_pos = llama_4_scaling.get("original_max_position_embeddings")
+        else:
+            beta = getattr(llama_4_scaling, "beta", None)
+            orig_max_pos = getattr(
+                llama_4_scaling, "original_max_position_embeddings", None
+            )
+
+    # Hugging Face config.json format (e.g. Ministral3Config / Mistral3Config.text_config).
+    if beta is None or orig_max_pos is None:
+        for attr in ("rope_parameters", "rope_scaling"):
+            rope_cfg = getattr(config, attr, None)
+            if isinstance(rope_cfg, Mapping):
+                if beta is None:
+                    beta = rope_cfg.get("llama_4_scaling_beta")
+                if orig_max_pos is None:
+                    orig_max_pos = rope_cfg.get("original_max_position_embeddings")
+
+    # Fallback if RopeParams.from_config(config) already copied rope keys onto config.
+    if beta is None:
+        beta = getattr(config, "llama_4_scaling_beta", None)
+    if orig_max_pos is None:
+        orig_max_pos = getattr(config, "original_max_position_embeddings", None)
+
+    if beta is None or beta == 0 or orig_max_pos is None or orig_max_pos <= 0:
+        return None, None
+    return float(beta), int(orig_max_pos)
 
 
 class MistralAttention(Attention):
@@ -113,6 +167,55 @@ class MistralAttention(Attention):
             self.attention_window_size = config.sliding_window if is_sliding else None
         else:
             self.attention_window_size = getattr(config, "sliding_window", None)
+
+        (
+            self.llama_4_scaling_beta,
+            self.llama_4_scaling_original_max_position_embeddings,
+        ) = _extract_llama_4_scaling_params(config)
+
+    def _apply_llama_4_scaling(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        position_ids: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if self.llama_4_scaling_beta is None or position_ids is None:
+            return q, k, v
+
+        positions = position_ids.to(device=q.device, dtype=torch.float32)
+        scale = (
+            1.0
+            + self.llama_4_scaling_beta
+            * torch.log(
+                1.0
+                + torch.floor(
+                    positions / self.llama_4_scaling_original_max_position_embeddings
+                )
+            )
+        ).to(dtype=q.dtype)
+        scale = scale.reshape(*q.shape[:-1], 1)
+
+        if k is None and v is None:
+            # Fused QKV layout: scale only the Q slice. RoPE is linear in Q, so
+            # scaling before fused RoPE in TrtllmAttention matches post-RoPE scaling.
+            if q.requires_grad:
+                q = torch.cat([q[..., :self.q_size] * scale, q[..., self.q_size:]], dim=-1)
+            else:
+                q[..., :self.q_size].mul_(scale)
+        else:
+            q = q * scale
+        return q, k, v
+
+    def apply_rope(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        position_ids: Optional[torch.Tensor],
+    ):
+        q, k, v = super().apply_rope(q, k, v, position_ids)
+        return self._apply_llama_4_scaling(q, k, v, position_ids)
 
     def forward(
         self,
@@ -401,8 +504,7 @@ class MistralCommonImageProcessor:
         """
         from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
         from mistral_common.protocol.instruct.messages import UserMessage
-        from mistral_common.protocol.instruct.request import \
-            ChatCompletionRequest
+        from mistral_common.protocol.instruct.request import ChatCompletionRequest
 
         images = self.image_list(images)
         image_chunks = [
