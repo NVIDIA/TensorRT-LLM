@@ -175,8 +175,8 @@ def _run(
     return SimpleNamespace(keys=keys, calls=results, notices=notices, vocab_size=VOCAB_SIZE)
 
 
-def _greedy_reference(target_dir: Path):
-    """The target's greedy outputs without speculation, with each step's top two logprobs."""
+def _greedy_reference(target_dir: Path, sampled_first_token: int):
+    """Greedy references for the original prompts and the sampled request after its first token."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         with LLM(
@@ -192,10 +192,16 @@ def _greedy_reference(target_dir: Path):
                 max_tokens=GREEDY.max_tokens, temperature=0, end_id=-1, logprobs=2
             )
             outputs = [output.outputs[0] for output in llm.generate(PROMPTS, params)]
+            sampled_reference = llm.generate(
+                [PROMPTS[0] + [sampled_first_token]],
+                SamplingParams(
+                    max_tokens=SAMPLED.max_tokens - 1, temperature=0, end_id=-1, logprobs=2
+                ),
+            )[0].outputs[0]
         del llm
         gc.collect(2)
         torch.cuda.empty_cache()
-        return outputs
+        return outputs, sampled_reference
 
 
 def _assert_greedy(outputs, reference) -> None:
@@ -220,9 +226,17 @@ def test_sampling_variants_capture_only_the_listed_graphs(tmp_path: Path):
     greedy = _run(
         target_dir, draft_dir, _graph_config(["greedy"]), (PROMPTS, GREEDY), (PROMPTS[:1], SAMPLED)
     )
-    advanced = _run(target_dir, draft_dir, _graph_config(["advanced"]), (PROMPTS, GREEDY))
+    advanced = _run(
+        target_dir,
+        draft_dir,
+        _graph_config(["advanced"]),
+        (PROMPTS, GREEDY),
+        (PROMPTS[:1], SAMPLED),
+    )
     (greedy_outputs, greedy_replays), ((sampled,), sampled_replays) = greedy.calls
-    ((advanced_outputs, advanced_replays),) = advanced.calls
+    (advanced_outputs, advanced_replays), ((advanced_sampled,), advanced_sampled_replays) = (
+        advanced.calls
+    )
 
     # Each engine captures one variant of the same graph shapes.
     assert greedy.keys and all(key.is_all_greedy_sample for key in greedy.keys)
@@ -231,9 +245,21 @@ def test_sampling_variants_capture_only_the_listed_graphs(tmp_path: Path):
 
     # Without greedy graphs, greedy requests replay the advanced ones and still decode greedily.
     assert advanced_replays > 0 and advanced.notices == set()
-    reference = _greedy_reference(target_dir)
+    assert advanced_sampled_replays > 0
+    assert len(advanced_sampled.token_ids) == SAMPLED.max_tokens
+    assert all(0 <= token < advanced.vocab_size for token in advanced_sampled.token_ids)
+    reference, sampled_reference = _greedy_reference(target_dir, advanced_sampled.token_ids[0])
     _assert_greedy(greedy_outputs, reference)
     _assert_greedy(advanced_outputs, reference)
+    assert (
+        len(sampled_reference.token_ids)
+        == len(sampled_reference.logprobs)
+        == SAMPLED.max_tokens - 1
+    )
+    with pytest.raises(AssertionError):
+        _assert_greedy(
+            [SimpleNamespace(token_ids=advanced_sampled.token_ids[1:])], [sampled_reference]
+        )
 
     # Without advanced graphs, the sampled request runs eagerly under the once-per-variant warning.
     assert greedy_replays > 0 and sampled_replays == 0
