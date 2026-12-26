@@ -1012,8 +1012,14 @@ def _setup_distributed(rank, world_size, master_port, backend="nccl"):
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
 
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     torch.cuda.set_device(rank)
+    init_torch_distributed(
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
+    )
 
 
 def _cleanup_distributed():

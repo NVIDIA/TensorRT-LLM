@@ -64,6 +64,7 @@ def test_ulysses_expert_mesh_shares_the_tp_cp_world(
 
     monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda: "gloo")
     monkeypatch.setattr(device_mesh, "get_process_group_ranks", lambda pg: pg._ranks)
     for name in ("device_mesh", "tp_mesh", "moe_mesh"):
         monkeypatch.setattr(DeviceMeshTopologyImpl, name, None)

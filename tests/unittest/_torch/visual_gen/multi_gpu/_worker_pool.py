@@ -34,8 +34,8 @@ Failure contract
   re-checked at every later shutdown.
 - Ranks die with the parent: ``PR_SET_PDEATHSIG`` at rank start (kernel
   delivered SIGKILL, works even when the rank is wedged in a collective) and,
-  when ``preload`` brought ``tensorrt_llm`` in, the library's native
-  coordinator watchdog on top.
+  when the rank imports ``tensorrt_llm``, the library's native coordinator
+  watchdog on top.
 
 Deadline
 --------
@@ -295,7 +295,16 @@ def _rank_main(
 
         if torch.cuda.is_available():
             torch.cuda.set_device(rank % torch.cuda.device_count())
-        dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+        initialize = dist.init_process_group
+        if "nccl" in backend:
+            from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+            initialize = init_torch_distributed
+        initialize(
+            backend=backend,
+            rank=rank,
+            world_size=world_size,
+        )
         for name in preload:
             importlib.import_module(name)
         importlib.import_module("test_common.magic_import")
@@ -304,7 +313,7 @@ def _rank_main(
         result_conn.send((_ERROR, traceback.format_exc()))
         return
     env_snapshot = dict(os.environ)
-    if "tensorrt_llm" in sys.modules:  # brought in by preload
+    if "tensorrt_llm" in sys.modules:
         _try_start_native_watchdog(parent_pid)
     result_conn.send((_READY, None))
 

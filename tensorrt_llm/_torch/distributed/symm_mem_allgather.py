@@ -19,6 +19,7 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as torch_symm_mem
 from torch import nn
 
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -145,7 +146,7 @@ class SymmetricMemoryAllGather(nn.Module):
                 logger.warning("SymmetricMemoryAllGather: torch.distributed not initialized")
                 return
             tp_group_ranks = mapping.tp_group
-            self.group = dist.new_group(tp_group_ranks) if len(tp_group_ranks) > 1 else None
+            self.group = new_process_group(tp_group_ranks) if len(tp_group_ranks) > 1 else None
 
         try:
             if not hasattr(self.group, "group_name"):

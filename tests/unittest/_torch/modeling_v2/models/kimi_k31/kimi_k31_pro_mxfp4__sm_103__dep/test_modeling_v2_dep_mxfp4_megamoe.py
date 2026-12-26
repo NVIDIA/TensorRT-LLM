@@ -4,11 +4,46 @@
 
 from importlib import import_module
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
+
+from tensorrt_llm.mapping import Mapping
 
 _PKG = "tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep"
+
+
+@pytest.mark.cpu_only
+def test_tray_process_group_keeps_nccl2_startup_policy(
+    monkeypatch: pytest.MonkeyPatch, fresh_nccl_backend: None
+) -> None:
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    tray_weights = import_module(f"{_PKG}.ops.gemm.tray_weights")
+    create_group = Mock()
+    monkeypatch.setattr(tray_weights, "ensure_cutedsl_torch_distributed", Mock())
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=SimpleNamespace(bound_device_id=None)))
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(dist, "new_group", create_group)
+
+    mapping = Mapping(world_size=8, rank=5, tp_size=8)
+    assert tray_weights.tray_process_group(mapping) is create_group.return_value
+
+    options = create_group.call_args.kwargs["pg_options"]
+    assert getattr(options, "lazy_init", False) is hasattr(
+        dist.ProcessGroupNCCL.Options(), "lazy_init"
+    )
+    create_group.assert_called_once_with(
+        ranks=[4, 5, 6, 7],
+        backend="nccl",
+        use_local_synchronization=True,
+        pg_options=options,
+        device_id=torch.device("cuda", 1),
+    )
 
 
 @pytest.mark.parametrize("m,cap,live", [(40, 40, 40), (84, 120, 60), (192, 192, 132)])

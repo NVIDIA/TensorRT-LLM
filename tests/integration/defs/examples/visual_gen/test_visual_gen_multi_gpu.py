@@ -165,7 +165,13 @@ def init_distributed_worker(rank: int, world_size: int, backend: str = "nccl", p
     os.environ["WORLD_SIZE"] = str(world_size)
     os.environ["TLLM_DISABLE_MPI"] = "1"
     torch.cuda.set_device(rank % torch.cuda.device_count())
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+    init_torch_distributed(
+        backend=backend,
+        rank=rank,
+        world_size=world_size,
+    )
 
 
 def cleanup_distributed():

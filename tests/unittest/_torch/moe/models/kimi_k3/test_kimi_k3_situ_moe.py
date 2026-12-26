@@ -53,6 +53,8 @@ situ_supported = pytest.mark.skipif(
 
 @pytest.fixture
 def _single_rank_nccl_process_group(monkeypatch):
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     if dist.is_initialized():
         yield
         return
@@ -62,7 +64,7 @@ def _single_rank_nccl_process_group(monkeypatch):
     monkeypatch.setenv("WORLD_SIZE", "1")
     monkeypatch.setenv("LOCAL_RANK", "0")
     torch.cuda.set_device(0)
-    dist.init_process_group(backend="nccl", rank=0, world_size=1)
+    init_torch_distributed(backend="nccl", rank=0, world_size=1)
     try:
         yield
     finally:

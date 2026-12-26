@@ -23,6 +23,8 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     Fp4GemmAllreduceRunner,
     GemmAllreduceRunner,
 )
+from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm.bindings import ipc_nvls_supported
@@ -44,7 +46,7 @@ def _init_dist(rank: int, world_size: int, port: int) -> None:
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
     torch.cuda.set_device(rank)
-    dist.init_process_group(backend="cuda:nccl,cpu:gloo", rank=rank, world_size=world_size)
+    init_torch_distributed(backend="cuda:nccl,cpu:gloo", rank=rank, world_size=world_size)
 
 
 def _assert_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -391,7 +393,7 @@ def _run_fp8_blockscale_runner(rank: int, cleanup: ExitStack) -> None:
 
 
 def _run_distinct_process_groups(rank: int) -> None:
-    groups = [dist.new_group([0, 1], backend="cuda:nccl,cpu:gloo") for _ in range(2)]
+    groups = [new_process_group([0, 1], backend="cuda:nccl,cpu:gloo") for _ in range(2)]
     torch.manual_seed(4321 + rank)
     input = torch.randn(8, 128, device="cuda", dtype=torch.float16)
     weight = torch.randn(64, 128, device="cuda", dtype=torch.float16)
@@ -559,7 +561,7 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
 
 
 def _run_nccl_only_rejection() -> None:
-    group = dist.new_group(backend="nccl")
+    group = new_process_group(backend="nccl")
     assert isinstance(group, dist.ProcessGroup)
     try:
         with pytest.raises(RuntimeError, match="CPU collective backend"):
@@ -948,7 +950,8 @@ def _fp4_worker(rank: int, port: int) -> None:
         runner = Fp4GemmAllreduceRunner(torch.bfloat16, process_group=dist.group.WORLD)
         output = runner.forward([x_fp4, w_fp4, x_sf, w_sf, alpha])
         _assert_close(output, expected)
-        group = dist.new_group(backend="nccl")
+        group = new_process_group(backend="nccl")
+        assert isinstance(group, dist.ProcessGroup)
         try:
             with pytest.raises(RuntimeError, match="CPU collective backend"):
                 Fp4GemmAllreduceRunner(torch.bfloat16, process_group=group)

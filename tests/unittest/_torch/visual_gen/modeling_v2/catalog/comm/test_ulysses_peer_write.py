@@ -45,9 +45,11 @@ def _poison(exchange: UlyssesPeerWrite) -> None:
 
 
 def _run_cell(rank, world_size, rendezvous, spec):
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     torch.cuda.set_device(rank)
-    dist.init_process_group(
-        "nccl",
+    init_torch_distributed(
+        backend="nccl",
         init_method=rendezvous,
         rank=rank,
         world_size=world_size,

@@ -463,10 +463,12 @@ def push_wrapper(
 
 
 def _run_rank(rank, world_size, rendezvous, check, args):
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     os.environ.update(RANK=str(rank), WORLD_SIZE=str(world_size))
     torch.cuda.set_device(rank)
-    dist.init_process_group(
-        "nccl",
+    init_torch_distributed(
+        backend="nccl",
         init_method=rendezvous,
         rank=rank,
         world_size=world_size,

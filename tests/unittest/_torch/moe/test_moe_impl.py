@@ -2289,6 +2289,8 @@ def test_a_backend_that_does_finalize_still_gets_the_workspace_payload():
 
 def _ensure_single_proc_dist_for_megamoe(backend_type: MoeTestFamily, rank: int) -> None:
     """Initialize the process group required by MegaMoE constructors."""
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     if backend_type not in _MEGAMOE_TEST_FAMILIES:
         return
     if not torch.cuda.is_available():
@@ -2296,7 +2298,7 @@ def _ensure_single_proc_dist_for_megamoe(backend_type: MoeTestFamily, rank: int)
     if dist.is_initialized():
         return
     torch.cuda.set_device(rank)
-    dist.init_process_group(
+    init_torch_distributed(
         backend="nccl",
         store=dist.HashStore(),
         rank=0,
@@ -4476,7 +4478,9 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatch):
+def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A launcher env describing another world must not seed this MPI world.
 
     A disaggregated launcher can export its outer RANK/WORLD_SIZE into each
